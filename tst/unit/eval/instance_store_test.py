@@ -8,6 +8,7 @@ import pytest
 from agent_env.config import configure, get_config, reset_config
 from agent_env.eval import instance_store
 from agent_env.eval.instance import (
+    ID_SUFFIX_CHARS,
     Attempt,
     EvalInstance,
     EvalInstanceStatus,
@@ -133,7 +134,7 @@ def test_a_registry_evals_records_go_to_the_configured_store(routed):
 def test_an_eval_instance_id_keeps_the_evals_namespace():
     for root in (REGISTRY_EVAL, LOCAL_EVAL, HUB_EVAL):
         made = new_eval_instance_id(root)
-        assert made.startswith(f"{root}-") and len(made) == len(root) + 9
+        assert made.startswith(f"{root}-") and len(made) == len(root) + 1 + ID_SUFFIX_CHARS
     assert new_eval_instance_id(LOCAL_EVAL) != new_eval_instance_id(LOCAL_EVAL)
 
 

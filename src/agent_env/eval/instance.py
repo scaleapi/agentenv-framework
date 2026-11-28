@@ -45,10 +45,14 @@ class SourceKind(StrEnum):
     TASKS = "tasks"
 
 
+ID_SUFFIX_CHARS = 8  # as many random characters as a task run's id ends with
+
+
 def new_eval_instance_id(root_id: str) -> str:
     """A fresh id for a run of the eval ``root_id``, derived from it, as a task run's is, so the record keeps the eval's
     namespace."""
-    return f"{root_id}-{''.join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(8))}"
+    suffix = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(ID_SUFFIX_CHARS))
+    return f"{root_id}-{suffix}"
 
 
 def utc_timestamp(value: str) -> str:
