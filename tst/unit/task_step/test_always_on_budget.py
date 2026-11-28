@@ -113,7 +113,8 @@ def _ask_live_oak(rig, contact: dict) -> None:
 @pytest.mark.asyncio
 async def test_a_settle_is_capped_by_the_limit_the_contact_was_registered_with(monkeypatch, tmp_path):
     """The contact was registered with a 0.3 s limit and overruns it: the settle stops at that limit, its grace and
-    settle_timeout_seconds (0.5 s), not at the gateway's default, which a poll or two on a busy machine stays far below."""
+    settle_timeout_seconds (0.5 s), not at the gateway's default, which a poll or two on a busy machine stays far
+    below."""
     monkeypatch.setattr(ao, "CONTACT_GRACE_SECONDS", 0.1)
     rig = Rig(monkeypatch, tmp_path)
     await rig.arm()
