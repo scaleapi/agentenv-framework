@@ -221,14 +221,15 @@ def eval_instances_list_newest_first_and_by_eval(root):
     other_root = f"{root}-other"
     times = ["2026-11-27T10:00:00+00:00", "2026-11-27T05:01:00.5-05:00", "2026-11-27T10:02:00Z"]
     made = [created_instance(root, created_at=when) for when in times]
-    created_instance(other_root, created_at="2026-11-27T10:05:00+00:00")
+    other = created_instance(other_root, created_at="2026-11-27T10:05:00+00:00")
 
     ours = instance_store.list_eval_instances(eval_id=root)
     assert [i.id for i in ours] == [i.id for i in reversed(made)]
     assert made[1].created_at == "2026-11-27T10:01:00.500000+00:00"
     assert [i.id for i in instance_store.list_eval_instances(eval_id=root, limit=1, offset=1)] == [made[1].id]
-    every = instance_store.list_eval_instances()
-    assert [i.created_at for i in every] == sorted((i.created_at for i in every), reverse=True)
+    mine = {i.id for i in (*made, other)}
+    every = [i.id for i in instance_store.list_eval_instances(limit=0) if i.id in mine]
+    assert every == [other.id, *(i.id for i in reversed(made))]
 
 
 def an_unknown_status_state_kind_or_time_is_refused_when_written(root):
