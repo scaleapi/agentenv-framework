@@ -5,10 +5,14 @@ protocol's adapter kit, so the live rule holds after every record and the docume
 bridge and the server, which feed the relay's calls only to a task that builds an atif/1 copy, and the card."""
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import json
 import random
 import struct
+import threading
+import time
 import uuid
 import zlib
 from contextlib import asynccontextmanager
@@ -782,6 +786,36 @@ async def test_the_bridge_reads_only_what_the_turns_sub_agents_wrote(turn, monke
     assert [record for name, record in fed if name == "subagents"] == [
         {**entry, "id": "e2", "agent_id": "agent-local-sub"}]
     assert opened == ["sub"]
+
+@pytest.mark.asyncio
+async def test_a_turn_cancelled_while_its_sub_agents_entries_are_read_still_feeds_them(turn, monkeypatch, tmp_path):
+    home = bridge.context_data_dir("ctx")
+    entry = {"type": "message", "id": "e1", "message": {"role": "assistant", "content": []}}
+    reading, real = threading.Event(), bridge._subagent_entries
+
+    def slow(*args):
+        reading.set()
+        time.sleep(0.3)
+        return real(*args)
+
+    async def stream(proc, on_line):
+        write_conversation(home, "sub", "agent-local-sub", entry)
+        on_line(json.dumps({"type": "result", "subtype": "success", "result": "ok", "conversation_id": "c-1"}))
+        return b""
+
+    monkeypatch.setattr(bridge, "_subagent_entries", slow)
+    monkeypatch.setattr(bridge, "_stream_cli", stream)
+    monkeypatch.setattr(bridge, "_stop_leftovers", lambda marker: [])
+    fed = []
+    run = asyncio.ensure_future(bridge.run_letta_code(
+        "hi", "ctx", model="gpt-4.1-mini", workspace=str(tmp_path),
+        aux_callback=lambda name, record: fed.append((name, record))))
+    await asyncio.to_thread(reading.wait, 5)
+    run.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await run
+
+    assert [record for name, record in fed if name == "subagents"] == [{**entry, "agent_id": "agent-local-sub"}]
 
 @pytest.mark.asyncio
 async def test_without_an_aux_callback_the_relay_hands_its_calls_to_no_one(turn, tmp_path):

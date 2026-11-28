@@ -459,7 +459,8 @@ def _transcripts(home: Path) -> dict[Path, int]:
 def _subagent_entries(home: Path, agent_id: str, before: Mapping[Path, int]) -> list[dict]:
     """The entries agents other than the context's own, its sub-agents, wrote to their transcripts after ``before``'s
     sizes, each with its agent's id: a sub-agent runs as a CLI of its own, whose output never reaches the turn's
-    stdout, and writes its conversation to the context's store. Only what each wrote since is read."""
+    stdout, and writes its conversation to the context's store. Only what each wrote since is read, which is little, so
+    it's read on the event loop: a turn cancelled meanwhile still feeds it."""
     entries = []
     for path in sorted((home / _CONVERSATIONS).glob("*/messages.jsonl")):
         try:
@@ -557,7 +558,7 @@ async def _turn(prompt, context_id, session_id, model, mcp_servers, system_promp
             if stopped := _stop_leftovers(env[_TURN_MARKER]):
                 logger.info(f"stopped {len(stopped)} Letta Code processes the turn left running")
             if transcripts is not None:
-                for entry in await asyncio.to_thread(_subagent_entries, home, agent_id, transcripts):
+                for entry in _subagent_entries(home, agent_id, transcripts):
                     aux_callback("subagents", entry)
 
 
