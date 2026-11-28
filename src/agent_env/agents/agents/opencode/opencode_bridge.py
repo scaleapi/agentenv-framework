@@ -171,6 +171,10 @@ class OpencodeResult:
     attempts: int = 1
     # The steps, OpenCode's model requests, the turn's runs finished.
     steps: int = 0
+    # The reason the run's last step ended with, and whether the CLI printed an error event: what tells a stream the
+    # endpoint broke from another failure (``_resumable_failure``).
+    last_step_reason: object = None
+    error_event: bool = False
 
 
 def validate_output_format(output_format: dict) -> dict:
@@ -496,11 +500,8 @@ def _resumable_failure(result: OpencodeResult) -> str | None:
     with none, a last step that ended without a reason, as one does when the connection drops mid-stream."""
     if result.error is None or not result.session_id:
         return None
-    if not any(event.get("type") == "error" for event in result.trajectory):
-        finish = next((event.get("part") or event for event in reversed(result.trajectory)
-                       if event.get("type") == "step_finish"), None)
-        return "the model's response stream ended before it finished" if (finish or {}).get("reason") == "unknown" \
-            else None
+    if not result.error_event:
+        return "the model's response stream ended before it finished" if result.last_step_reason == "unknown" else None
     try:
         status = int(result.error_code) if result.error_code is not None else None
     except ValueError:
@@ -692,7 +693,6 @@ async def _run_opencode(
         _RUNNING.discard(proc)
 
     result = parser.result(stderr, proc.returncode)
-    result.steps = len(parser.steps)
     if at_turn_limit():
         # Claude Code's words, which callers already read as the turn limit.
         result.error = f"Reached maximum number of turns ({max_turns})"
@@ -803,6 +803,7 @@ class _EventParser:
         self.completed = False
         self.event_errors: list[str] = []
         self.error_code: str | None = None
+        self.error_event = False
 
     def on_line(self, line: str) -> None:
         line = line.strip()
@@ -825,6 +826,7 @@ class _EventParser:
         ptype = part.get("type") if part else None
 
         if etype == "error":
+            self.error_event = True
             # JSON mode emits provider/session failures on stdout and commonly
             # leaves stderr empty. Extract only useful bounded fields; the full
             # payload can contain response headers and remains in trajectory.
@@ -928,6 +930,9 @@ class _EventParser:
             trajectory=self.trajectory,
             error=err,
             error_code=error_code if err else None,
+            steps=len(self.steps),
+            last_step_reason=self.last_step_reason,
+            error_event=self.error_event,
         )
 
     def _output_limit_error(self) -> str | None:

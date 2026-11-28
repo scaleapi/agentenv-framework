@@ -7,7 +7,6 @@ the new version."""
 import asyncio
 import json
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -19,20 +18,6 @@ from tst.util import fake_openai
 pytestmark = [pytest.mark.integration]
 
 VERSION = json.loads((AGENT_DIR / "package.json").read_text())["dependencies"]["opencode-ai"]
-
-
-@pytest.fixture(scope="module")
-def opencode_bin(tmp_path_factory) -> Path:
-    """The CLI installed as the image installs it: npm ci from the lockfile, then opencode-ai's own postinstall."""
-    npm, node = shutil.which("npm"), shutil.which("node")
-    assert npm and node, "node and npm install the pinned OpenCode CLI"
-    folder = tmp_path_factory.mktemp("opencode")
-    for name in ("package.json", "package-lock.json"):
-        shutil.copy(AGENT_DIR / name, folder / name)
-    subprocess.run([npm, "ci", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund", "--loglevel=error"],
-                   cwd=folder, check=True, timeout=600)
-    subprocess.run([node, "node_modules/opencode-ai/postinstall.mjs"], cwd=folder, check=True, timeout=120)
-    return folder / "node_modules" / ".bin" / "opencode"
 
 
 @pytest.fixture
