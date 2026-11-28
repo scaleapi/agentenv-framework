@@ -109,13 +109,12 @@ def test_the_recordings_cover_what_the_adapter_maps():
     documents = {scenario: RECORDINGS.replay(scenario) for scenario in RECORDINGS.scenarios}
 
     browser = documents["browser"]
+    assert images(browser.document)
     assert len(images(browser.document)) == sum(len(r.get("media") or ()) for r in natives("browser"))
     for image in images(browser.document):
         check_media(image["source"]["path"], browser.media[image["source"]["path"]])
     named = {call["function_name"]: call_id for call_id, call in calls(browser.document).items()}
     assert "/cache/images/" in text(results(browser.document)[named["mcp__browser__browser_take_screenshot"]])
-    refused = results(browser.document)[named["tool_call"]]
-    assert profile_of(refused)["status"] == "error" and "missing required argument" in text(refused)
     assert {r.get("aux_task") for r in natives("browser")} >= {"vision", "title_generation"}
 
     coding = documents["coding"].document

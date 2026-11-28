@@ -6,25 +6,25 @@
    "turn": {
     "index": 0,
     "context_id": "ctx-openhands-retried",
-    "task_id": "832724b0-5ae8-440e-b6c2-3d8f9ce0d71f",
-    "message_id": "aa47236d05f942f5a5b002e89fcacef6",
+    "task_id": "a126fc21-0eda-4d6b-a5be-71cdef601b6a",
+    "message_id": "a9780822a2744685bdd89ed63acbb939",
     "agent_name": "OpenHands",
     "agent_version": "1.58.2",
     "agent_model": "anthropic/claude-haiku-4-5",
-    "started_at": "2026-11-28T06:55:20.282854Z",
+    "started_at": "2026-11-28T17:30:16.593820Z",
     "inbound": [
      "Run `echo first` with your shell tool, then run `echo second` with it, then reply with both outputs on one line."
     ],
     "state": "completed",
     "final": [
-     "Both outputs on one line: **first second**"
+     "Both outputs on one line: `first second`"
     ],
-    "ended_at": "2026-11-28T06:55:50.992069Z"
+    "ended_at": "2026-11-28T17:30:46.503723Z"
    },
    "native": [
     {
-     "id": "09b3612d-4abb-4cc1-9492-d107add95808",
-     "timestamp": "2026-11-28T06:55:20.949645",
+     "id": "f7fb2aa2-0339-4d6a-8228-bf198cae9b0c",
+     "timestamp": "2026-11-28T17:30:17.054209",
      "source": "agent",
      "parent_id": null,
      "system_prompt": {
@@ -408,15 +408,15 @@
      "dynamic_context": {
       "cache_prompt": false,
       "type": "text",
-      "text": "<CURRENT_DATETIME>\nThe current date and time is: 2026-11-28T06:55\n</CURRENT_DATETIME>"
+      "text": "<CURRENT_DATETIME>\nThe current date and time is: 2026-11-28T17:30\n</CURRENT_DATETIME>"
      },
      "kind": "SystemPromptEvent"
     },
     {
-     "id": "f8c2955f-1ffb-4480-8b03-a5a39d598b63",
-     "timestamp": "2026-11-28T06:55:21.016878",
+     "id": "fd37b0b6-cf72-41c3-adee-b71d33c2a50e",
+     "timestamp": "2026-11-28T17:30:17.063583",
      "source": "user",
-     "parent_id": "09b3612d-4abb-4cc1-9492-d107add95808",
+     "parent_id": "f7fb2aa2-0339-4d6a-8228-bf198cae9b0c",
      "llm_message": {
       "role": "user",
       "content": [
@@ -441,10 +441,10 @@
      "kind": "MessageEvent"
     },
     {
-     "id": "73ea5f91-9eac-4aec-b5f2-7d21c74d7b24",
-     "timestamp": "2026-11-28T06:55:23.569973",
+     "id": "b92fcb74-6dee-42a5-bad1-ea4fb875a086",
+     "timestamp": "2026-11-28T17:30:19.584206",
      "source": "agent",
-     "parent_id": "f8c2955f-1ffb-4480-8b03-a5a39d598b63",
+     "parent_id": "fd37b0b6-cf72-41c3-adee-b71d33c2a50e",
      "thought": [
       {
        "cache_prompt": false,
@@ -452,12 +452,12 @@
        "text": ""
       }
      ],
-     "reasoning_content": "The user is asking me to:\n1. Run `echo first` with the terminal tool\n2. Run `echo second` with the terminal tool\n3. Reply with both outputs on one line\n\nSince these commands are sequential and don't depend on each other's output for execution, I can run them in sequence. Let me start with the first one.\n\nActually, looking at the instructions more carefully, the user says \"then run\" which suggests they should be sequential. Let me first run the first command, then run the second one.",
+     "reasoning_content": "The user wants me to:\n1. Run `echo first` with the terminal tool\n2. Run `echo second` with the terminal tool\n3. Reply with both outputs on one line\n\nSince these commands are sequential and independent (the second doesn't depend on the first), I could technically run them together. However, the user explicitly asked me to run them in sequence (\"then run\"), so I should execute them one at a time.\n\nLet me start with the first command.",
      "thinking_blocks": [
       {
        "type": "thinking",
-       "thinking": "The user is asking me to:\n1. Run `echo first` with the terminal tool\n2. Run `echo second` with the terminal tool\n3. Reply with both outputs on one line\n\nSince these commands are sequential and don't depend on each other's output for execution, I can run them in sequence. Let me start with the first one.\n\nActually, looking at the instructions more carefully, the user says \"then run\" which suggests they should be sequential. Let me first run the first command, then run the second one.",
-       "signature": "Es8FCoQBCBQQAhgCKkBmnP95YA3WUcpqSSsnoChgvCG7iTpnx2cG1S8GtiH4WWF3RIXrQoTnlGO3QMCwmh3B3f21sbyJ8TaV5Pzsa4ajMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAdv1qdgGEgzCvo+DYbrh4YXthZgaDN1YSE/xPL3E7fc9MyIwqDgFo9eWBAfxjLoc3q0kEHZ4y5W9upd8gWMlIUk2+v3sdoQl5OrauPoAb2xQqHfjKvcDeudU/TNTXNzmjkMlA3rnh+fMIdmSTGL0lapDb0a1wLG9iePjNXTlkNTA5bzoqg9eAqNkpXbpa17H1lkXmxnfmHtjVvOPELcm8A9WtqNWanmIvL/giIrZlHn+004R2wxOh3ga40Zas1liXF97HbHmAAoUlVE+ExQYsjJkI3GKED4pfDdQ4Y2MYaD+7rF8gKv376IlyNAkDSUccC8j29dw4NlGfXcKQohRGePHjdGT4i7ezctw2X5veVuejTEC/3KYrvAy1LXWPqfb3EpuGWKv8x6u1XV5/SrG79jKzZQrM0Vh5JPowPuYmGFHYQ3+AV/Cj8mq253I0R6D749vyuPpmkhrvWRawba8tymmAYqGrtjtEewo8Y1FNSlf6wWJXr8ugeISmkslRwYBFW2J1OaRrs2ZHIB7MgmSQqNBCbUdSlvVKA5bK9VEKtpWv3bc769Wt/78JqSKI/TcuGhZV03d3m7Qw89gA53InxRtU5icGMKh5wOnmfSBryhvLA6jbvpfOYNqmtrQ2ayEVIZ4ZTH+mg7UjuQneFJmdmlOR50aebu1CKHY5QRVcFAhxzuOajrVWgT8ZO8t5biwQ0x9wW8bdoLq7sh/uzmow3wg3SpcFVum/5JgNJUcZOfQVK6KP/Ssk4oA7q3vROxnRVkUjt70SLMhhljYFPMYAQ=="
+       "thinking": "The user wants me to:\n1. Run `echo first` with the terminal tool\n2. Run `echo second` with the terminal tool\n3. Reply with both outputs on one line\n\nSince these commands are sequential and independent (the second doesn't depend on the first), I could technically run them together. However, the user explicitly asked me to run them in sequence (\"then run\"), so I should execute them one at a time.\n\nLet me start with the first command.",
+       "signature": "EpsFCoQBCBQQAhgCKkDZpndz8WT1ceJA30fYTI8h48aZzaCr/+1Q+H4/Nolp2XMCnP7pBK3C8HuMemHGHj0rJS2wDM8Uq5TRdTskHWJYMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAaufrNgGEgxjXd1qwxZD2t4GS+caDHYJBSQsmM8RgAUEHCIwIgf8qU+AQrJkUknOVLgg7PjpXCz3jAKet01rpNdRnNhblOEy5IpRRITOg2r26avwKsMDwk/p2AHpOLedSOsmAt73Lz02XYu7XL8rDhb6hJCYc6IIUUOMDHcJGUaYgB2zOEq3n+u+GD20uMyp2/i5987UwOkEFsSsRRNctWj5c2fBkYOoZr530YW4OeofGRj6DhxHepJrBX8qK9BxTy1uVATzeZN8Zj+bRn5OF7p6DvY5U3RlYd1kSnyd1/8P7JtMsGIfBKe7veSnAnHhQlwm/XasEdNt4RfuZc3Xws/yKPWo77vOF8yTzH6zM0F9d3pw7DQmGrOhpknFFNnDfcwps2o8qA2XOdDmA5JUXLS1gihRADkRiUABKek6Y4T3zh4lq+drdgLlU8gEBFA91N4RYHFZwlb4LXrsuN3wsVcyHjkW4akhMwKuE8vkesyjEHknKQO7Sck50Fs3o0gh3XcwFlPKylge0OgOOdm9WUbqF3W7GS7DsxQ1DNPEONwK3Ti7bbjAmSU95AvOBowLB9aSlunqvma/umDs2rxzs6V6JfDY0+FD6vufj5iru6zJkMFSgA3fcaOQZLtEywOL86gQ57ykXaxyWIidL3/FyhP+J3fhlxbxzqENYVJeiWatBLZzLvU8agctlLhSsYhyDr3JCdRkdbdgpBgB"
       }
      ],
      "responses_reasoning_item": null,
@@ -469,27 +469,27 @@
       "kind": "TerminalAction"
      },
      "tool_name": "terminal",
-     "tool_call_id": "toolu_vrtx_01Vxc9CF1BxshvKuzTiPT4Pp",
+     "tool_call_id": "toolu_vrtx_01Aq2Y1vhQEkpTDdDkjuJZGr",
      "tool_call": {
-      "id": "toolu_vrtx_01Vxc9CF1BxshvKuzTiPT4Pp",
+      "id": "toolu_vrtx_01Aq2Y1vhQEkpTDdDkjuJZGr",
       "responses_item_id": null,
       "name": "terminal",
       "arguments": "{\"command\": \"echo first\", \"summary\": \"Run echo first command\"}",
       "origin": "completion"
      },
-     "llm_response_id": "chatcmpl-1c1157d9",
+     "llm_response_id": "chatcmpl-effdc4a2",
      "security_risk": "UNKNOWN",
      "critic_result": null,
      "summary": "Run echo first command",
      "kind": "ActionEvent"
     },
     {
-     "id": "61f230fe-ca27-4b8d-b3d8-02243ad5d9d9",
-     "timestamp": "2026-11-28T06:55:24.205451",
+     "id": "8fbb8a58-270e-4ed7-9b42-6c7a6960a30e",
+     "timestamp": "2026-11-28T17:30:19.939862",
      "source": "environment",
-     "parent_id": "73ea5f91-9eac-4aec-b5f2-7d21c74d7b24",
+     "parent_id": "b92fcb74-6dee-42a5-bad1-ea4fb875a086",
      "tool_name": "terminal",
-     "tool_call_id": "toolu_vrtx_01Vxc9CF1BxshvKuzTiPT4Pp",
+     "tool_call_id": "toolu_vrtx_01Aq2Y1vhQEkpTDdDkjuJZGr",
      "observation": {
       "content": [
        {
@@ -506,7 +506,7 @@
        "exit_code": 0,
        "pid": -1,
        "username": "agent",
-       "hostname": "117503188bd7",
+       "hostname": "6070ee745a2c",
        "working_dir": "/workspace",
        "py_interpreter_path": "/opt/openhands-a2a-venv/bin/python",
        "prefix": "",
@@ -515,15 +515,15 @@
       "full_output_save_dir": "/home/agent/.openhands-a2a/conversations/1cc8d953fe595d9c85aea8d990ef5e24/observations",
       "kind": "TerminalObservation"
      },
-     "action_id": "73ea5f91-9eac-4aec-b5f2-7d21c74d7b24",
+     "action_id": "b92fcb74-6dee-42a5-bad1-ea4fb875a086",
      "extended_content": [],
      "kind": "ObservationEvent"
     },
     {
-     "id": "d9dffb55-0fb8-45ea-940f-389f7eca4962",
-     "timestamp": "2026-11-28T06:55:49.589659",
+     "id": "8ab2697f-467a-47e5-aabf-e519fe40fd57",
+     "timestamp": "2026-11-28T17:30:45.266363",
      "source": "agent",
-     "parent_id": "61f230fe-ca27-4b8d-b3d8-02243ad5d9d9",
+     "parent_id": "8fbb8a58-270e-4ed7-9b42-6c7a6960a30e",
      "thought": [
       {
        "cache_prompt": false,
@@ -531,12 +531,12 @@
        "text": ""
       }
      ],
-     "reasoning_content": "Good, the first command ran and output \"first\". Now let me run the second command.",
+     "reasoning_content": "Good, the first command returned \"first\". Now let me run the second command.",
      "thinking_blocks": [
       {
        "type": "thinking",
-       "thinking": "Good, the first command ran and output \"first\". Now let me run the second command.",
-       "signature": "ErkCCoQBCBQQAhgCKkB/ef17WM7tKNEgo6DUMrqqOdHA7PbsUbsI9bRIXW6kgRGkDDjVOE/bROToCVTRdJLK+HVY/HHR4bri6bdqjbZnMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAfX1qdgGEgw+dcTKAftDVu8qdv4aDGLJskmuZ707xFE7VSIwjeYNEJR4PMPLRx5vGFSpllJZwHvsqEM5P1kK7dh1716ZqLdCjRY9Y4jqh3V2mPFvKmIGqkdDk6BMV1GOa6teYahYsP9hBntJQsAuc9EzYJIL0TivUWi68ESmO6Zpiy1Rjux+d3nJxEVaOmON7qYngR28N6f9kVBaiCzbbSwWF2vzMbVVEcLuYR+ObAWMJg9CtA4RjRgB"
+       "thinking": "Good, the first command returned \"first\". Now let me run the second command.",
+       "signature": "ErMCCoQBCBQQAhgCKkCOreytyLmUYTf0bKLlojuUOXsJcRvZ03onOY1TVBpqK4FlJrVMt8x8TqN4ixyxUY00K1g5AFP78VwWjDGJLLgzMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAcSfrNgGEgyU9LjPfjUHSpyKHBcaDEfGJhcZ6jRlioebUiIwltKfZVdmyDKQSC3P2nghY+7bQ/i6blzqlNotvGEHQ8XfIJaUnC0vrCPREV2qKvPRKlxOsQddB6Ti0iP0TjTG/MHQK5KGqo2Y0R83zH3+1SfE7VbG8UsnOJS5Lekj2YVgwlpUN6On1lyHgx8VsHgD4rSC4JHDIUnJekkSc9igtmv6hJut1sCQX4CdLFhuCxgB"
       }
      ],
      "responses_reasoning_item": null,
@@ -548,27 +548,27 @@
       "kind": "TerminalAction"
      },
      "tool_name": "terminal",
-     "tool_call_id": "toolu_vrtx_01HaBpPwyRvneqxpbSvcsLQF",
+     "tool_call_id": "toolu_vrtx_01QjvqrzhfYotLJYtXpYrdga",
      "tool_call": {
-      "id": "toolu_vrtx_01HaBpPwyRvneqxpbSvcsLQF",
+      "id": "toolu_vrtx_01QjvqrzhfYotLJYtXpYrdga",
       "responses_item_id": null,
       "name": "terminal",
       "arguments": "{\"command\": \"echo second\", \"summary\": \"Run echo second command\"}",
       "origin": "completion"
      },
-     "llm_response_id": "chatcmpl-c49f4860",
+     "llm_response_id": "chatcmpl-1b1d0853",
      "security_risk": "UNKNOWN",
      "critic_result": null,
      "summary": "Run echo second command",
      "kind": "ActionEvent"
     },
     {
-     "id": "8f70b4b5-e6a5-499b-8a21-e1814ce1942d",
-     "timestamp": "2026-11-28T06:55:49.742080",
+     "id": "26c95d0b-6842-4080-b6ac-bac758a9cef1",
+     "timestamp": "2026-11-28T17:30:45.397891",
      "source": "environment",
-     "parent_id": "d9dffb55-0fb8-45ea-940f-389f7eca4962",
+     "parent_id": "8ab2697f-467a-47e5-aabf-e519fe40fd57",
      "tool_name": "terminal",
-     "tool_call_id": "toolu_vrtx_01HaBpPwyRvneqxpbSvcsLQF",
+     "tool_call_id": "toolu_vrtx_01QjvqrzhfYotLJYtXpYrdga",
      "observation": {
       "content": [
        {
@@ -585,7 +585,7 @@
        "exit_code": 0,
        "pid": -1,
        "username": "agent",
-       "hostname": "117503188bd7",
+       "hostname": "6070ee745a2c",
        "working_dir": "/workspace",
        "py_interpreter_path": "/opt/openhands-a2a-venv/bin/python",
        "prefix": "",
@@ -594,38 +594,38 @@
       "full_output_save_dir": "/home/agent/.openhands-a2a/conversations/1cc8d953fe595d9c85aea8d990ef5e24/observations",
       "kind": "TerminalObservation"
      },
-     "action_id": "d9dffb55-0fb8-45ea-940f-389f7eca4962",
+     "action_id": "8ab2697f-467a-47e5-aabf-e519fe40fd57",
      "extended_content": [],
      "kind": "ObservationEvent"
     },
     {
-     "id": "23f95c14-c325-4c57-88fb-4896e807b9fe",
-     "timestamp": "2026-11-28T06:55:50.975408",
+     "id": "d8a356b6-ff0b-4ec4-b79d-667b0f573094",
+     "timestamp": "2026-11-28T17:30:46.487297",
      "source": "agent",
-     "parent_id": "8f70b4b5-e6a5-499b-8a21-e1814ce1942d",
+     "parent_id": "26c95d0b-6842-4080-b6ac-bac758a9cef1",
      "llm_message": {
       "role": "assistant",
       "content": [
        {
         "cache_prompt": false,
         "type": "text",
-        "text": "Both outputs on one line: **first second**"
+        "text": "Both outputs on one line: `first second`"
        }
       ],
       "tool_calls": null,
       "tool_call_id": null,
       "name": null,
-      "reasoning_content": "Perfect! Now I have both outputs:\n- First command: \"first\"\n- Second command: \"second\"\n\nThe user wants me to reply with both outputs on one line. So the reply should be something like: first second",
+      "reasoning_content": "Perfect! I've run both commands. Now I need to reply with both outputs on one line. The outputs were \"first\" and \"second\", so I'll put them on one line.",
       "thinking_blocks": [
        {
         "type": "thinking",
-        "thinking": "Perfect! Now I have both outputs:\n- First command: \"first\"\n- Second command: \"second\"\n\nThe user wants me to reply with both outputs on one line. So the reply should be something like: first second",
-        "signature": "EqwDCoQBCBQQAhgCKkB71zTtE/PGHTtPODJfCM6mxniA0exbZjpXkZD994gleRL8qz3nMBOlnR4Kti7CpvXWwHoXFmzB3VY+i/S5uMnwMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAfb1qdgGEgzfgs0r3OKUazXfKm4aDDEkSn7Rv2INEBALJSIwhs2rayiZ1Fe3K+ibY36il2iccH6ysWLSZWrT3ymtIWpzmMbecZNhQilb00SUMrDMKtQBUxluPHiYmMs7rK4OzoUvjlZVP1nAYVo44JsbeuEH7fyuvd+vMWQsAyK+LacKhmga5sLD8OOk39DkSOl28RUs7QpK8QoU+tK9DzYsA9l4sBj1B7W9rV7E1ppOU8Fv5MZDaaaW/MoXcte41+H1Hyh11fCQ2UaC/vGXeIKZcK10yU3tYXf9uIbNUzZYV12+CRRJ6PwXh5uAWsHBOAohpIDJmcl6URbHCe4clLBBGK64auV4Uvy09OriIZR8i2O5hGru6CblbNlvHnOGuRT4xg4ej7mj9pcYAQ=="
+        "thinking": "Perfect! I've run both commands. Now I need to reply with both outputs on one line. The outputs were \"first\" and \"second\", so I'll put them on one line.",
+        "signature": "EoADCoQBCBQQAhgCKkBtQnFxp2edhqnL6thgRRgu0hcUnXSvPWqELFdoKk8PKt1prNOd6AbI92FFm7ZYMMvyJmRHlJ27OdAY1avA8HkXMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAcafrNgGEgzu3vZY7Yrr51Mp5xkaDIXaZTpmSC43tdAjqSIwJHeNX1nvWZ81RKh4OdxL44QyxLYWb67v/yZHAImupSBa59GnAuHyJPRZ80D429wOKqgBmaiiKSaDRhSUfO8LIf5JenE9zWoY6o8K99rjowzonhn7YkOeYpiEixwXowYUagOV0go0wyNNmRW+JoolvihWn4q+1JFoOAdPyX1paXSXUksSUFr8cWL7BBk9SYzayUFnCHo5k13sQnaSAChLIXLAKiCtiZy3Y0DAHM1pFleNdKLCbriT002wHbVIvWogb/SU7MwkB433/I3f8SZNfA1aNWcej+VB3BO5GAE="
        }
       ],
       "responses_reasoning_item": null
      },
-     "llm_response_id": "chatcmpl-71c85094",
+     "llm_response_id": "chatcmpl-1332d85c",
      "activated_skills": [],
      "extended_content": [],
      "sender": null,
@@ -1107,16 +1107,17 @@
      "record": {
       "type": "llm_call",
       "outcome": "answered",
-      "response_id": "chatcmpl-1c1157d9",
+      "response_id": "chatcmpl-effdc4a2",
       "model": "anthropic/claude-haiku-4-5",
-      "timestamp": "2026-11-28T06:55:23.854616Z",
-      "latency_s": 2.399606227874756,
-      "reasoning_tokens": 117,
+      "timestamp": "2026-11-28T17:30:19.590394Z",
+      "latency_s": 2.4144961833953857,
+      "reasoning_tokens": 105,
       "input_tokens": 10377,
-      "output_tokens": 192,
+      "output_tokens": 180,
       "cache_read_tokens": 0,
       "cache_write_tokens": 10367,
-      "cost_usd": 0.013928750000000002
+      "cost_usd": 0.013868750000000001,
+      "reasoning_effort": "high"
      },
      "after": 2
     },
@@ -1126,7 +1127,7 @@
       "type": "llm_call",
       "outcome": "failed",
       "model": "anthropic/claude-haiku-4-5",
-      "timestamp": "2026-11-28T06:55:24.510195Z",
+      "timestamp": "2026-11-28T17:30:19.973070Z",
       "attempt": 1,
       "error_type": "ServiceUnavailableError",
       "error": "litellm.ServiceUnavailableError: ServiceUnavailableError: Litellm_proxyException - service unavailable"
@@ -1139,7 +1140,7 @@
       "type": "llm_call",
       "outcome": "failed",
       "model": "anthropic/claude-haiku-4-5",
-      "timestamp": "2026-11-28T06:55:32.531026Z",
+      "timestamp": "2026-11-28T17:30:27.994761Z",
       "attempt": 2,
       "error_type": "ServiceUnavailableError",
       "error": "litellm.ServiceUnavailableError: ServiceUnavailableError: Litellm_proxyException - service unavailable"
@@ -1151,16 +1152,17 @@
      "record": {
       "type": "llm_call",
       "outcome": "answered",
-      "response_id": "chatcmpl-c49f4860",
+      "response_id": "chatcmpl-1b1d0853",
       "model": "anthropic/claude-haiku-4-5",
-      "timestamp": "2026-11-28T06:55:49.595675Z",
-      "latency_s": 1.0460126399993896,
-      "reasoning_tokens": 24,
-      "input_tokens": 10642,
-      "output_tokens": 99,
+      "timestamp": "2026-11-28T17:30:45.271848Z",
+      "latency_s": 1.2544562816619873,
+      "reasoning_tokens": 22,
+      "input_tokens": 10630,
+      "output_tokens": 97,
       "cache_read_tokens": 10367,
-      "cache_write_tokens": 262,
-      "cost_usd": 0.0018722
+      "cache_write_tokens": 250,
+      "cost_usd": 0.0018472,
+      "reasoning_effort": "high"
      },
      "after": 4
     },
@@ -1169,16 +1171,17 @@
      "record": {
       "type": "llm_call",
       "outcome": "answered",
-      "response_id": "chatcmpl-71c85094",
+      "response_id": "chatcmpl-1332d85c",
       "model": "anthropic/claude-haiku-4-5",
-      "timestamp": "2026-11-28T06:55:50.980357Z",
-      "latency_s": 1.2141838073730469,
-      "reasoning_tokens": 54,
-      "input_tokens": 10814,
-      "output_tokens": 69,
-      "cache_read_tokens": 10629,
-      "cache_write_tokens": 172,
-      "cost_usd": 0.0016358999999999998
+      "timestamp": "2026-11-28T17:30:46.492060Z",
+      "latency_s": 1.07069730758667,
+      "reasoning_tokens": 44,
+      "input_tokens": 10800,
+      "output_tokens": 60,
+      "cache_read_tokens": 10617,
+      "cache_write_tokens": 170,
+      "cost_usd": 0.0015872,
+      "reasoning_effort": "high"
      },
      "after": 6
     },
@@ -1186,22 +1189,22 @@
      "name": "turn",
      "record": {
       "type": "turn",
-      "cost_usd": 0.01743685
+      "cost_usd": 0.01730315
      },
      "after": 7
     }
    ],
    "usage": {
     "tool_call_count": 2,
-    "input_tokens": 31833,
-    "output_tokens": 360,
-    "total_tokens": 32193,
-    "cache_read_tokens": 20996,
-    "cache_write_tokens": 10801,
+    "input_tokens": 31807,
+    "output_tokens": 337,
+    "total_tokens": 32144,
+    "cache_read_tokens": 20984,
+    "cache_write_tokens": 10787,
     "input_includes_cache": true,
-    "cost_usd": 0.01743685,
+    "cost_usd": 0.01730315,
     "provider_details": {
-     "reasoning_tokens": 195
+     "reasoning_tokens": 171
     }
    }
   }

@@ -115,7 +115,7 @@
      "timestamp": "2026-11-28T06:54:31.232350Z",
      "kind": "response",
      "provider_name": "openai",
-     "provider_url": "https://litellm-proxy.ml.scale.com",
+     "provider_url": "http://litellm.test",
      "provider_details": {
       "timestamp": "2026-11-28T06:54:30Z",
       "service_tier": "standard",
@@ -200,7 +200,7 @@
      "timestamp": "2026-11-28T06:54:32.642623Z",
      "kind": "response",
      "provider_name": "openai",
-     "provider_url": "https://litellm-proxy.ml.scale.com",
+     "provider_url": "http://litellm.test",
      "provider_details": {
       "timestamp": "2026-11-28T06:54:32Z",
       "service_tier": "standard",
@@ -275,7 +275,7 @@
      "timestamp": "2026-11-28T06:54:34.036725Z",
      "kind": "response",
      "provider_name": "openai",
-     "provider_url": "https://litellm-proxy.ml.scale.com",
+     "provider_url": "http://litellm.test",
      "provider_details": {
       "timestamp": "2026-11-28T06:54:33Z",
       "service_tier": "standard",

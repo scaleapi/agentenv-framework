@@ -6,20 +6,20 @@
    "turn": {
     "index": 0,
     "context_id": "ctx-pydantic-ai-reasoning",
-    "task_id": "ea62c944-60f6-407e-800e-ff88e1f0cfc7",
-    "message_id": "4e0ef81221214926b6d477a6705e69ce",
+    "task_id": "02b1981a-ba5f-42fe-b563-937e515f9fcf",
+    "message_id": "1e23a0de35dc44f0b529c568919bfe93",
     "agent_name": "Pydantic AI",
     "agent_version": "2.61.0",
     "agent_model": "anthropic/claude-haiku-4-5",
-    "started_at": "2026-11-28T06:55:01.335722Z",
+    "started_at": "2026-11-28T17:29:20.460133Z",
     "inbound": [
      "Think it through, then reply with only the answer: how many positive integers below 1000 are divisible by 3 or 5 but not by 15?"
     ],
     "state": "completed",
     "final": [
-     "I need to find positive integers below 1000 that are divisible by 3 or 5, but not by 15.\n\nLet me think through this:\n\n1. Numbers divisible by 3: ⌊999/3⌋ = 333\n2. Numbers divisible by 5: ⌊999/5⌋ = 199\n3. Numbers divisible by both 3 and 5 (i.e., divisible by 15): ⌊999/15⌋ = 66\n\nUsing inclusion-exclusion:\n- Numbers divisible by 3 OR 5: 333 + 199 - 66 = 466\n\nNow I need to exclude those divisible by 15:\n- Numbers divisible by (3 or 5) but NOT by 15: 466 - 66 = 400\n\n**400**"
+     "I need to find positive integers below 1000 that are divisible by 3 or 5, but not by 15.\n\nLet me think through this:\n\n1. Numbers divisible by 3: ⌊999/3⌋ = 333\n2. Numbers divisible by 5: ⌊999/5⌋ = 199\n3. Numbers divisible by both 3 and 5 (i.e., divisible by 15): ⌊999/15⌋ = 66\n\nUsing inclusion-exclusion:\n- Numbers divisible by 3 OR 5 = 333 + 199 - 66 = 466\n\nHowever, we need to exclude numbers divisible by 15 from our count:\n- Numbers divisible by 3 OR 5, but NOT by 15 = (Numbers divisible by 3 but not 15) + (Numbers divisible by 5 but not 15)\n\nAnother way to think about it:\n- Numbers divisible by 3 but not 15 = 333 - 66 = 267\n- Numbers divisible by 5 but not 15 = 199 - 66 = 133\n- Total = 267 + 133 = 400\n\n**400**"
     ],
-    "ended_at": "2026-11-28T06:55:03.422274Z"
+    "ended_at": "2026-11-28T17:29:23.164909Z"
    },
    "native": [
     {
@@ -28,7 +28,7 @@
        "content": [
         "Think it through, then reply with only the answer: how many positive integers below 1000 are divisible by 3 or 5 but not by 15?"
        ],
-       "timestamp": "2026-11-28T06:55:01.582855Z",
+       "timestamp": "2026-11-28T17:29:20.702029Z",
        "part_kind": "user-prompt"
       },
       {
@@ -63,18 +63,18 @@
        "part_kind": "instruction-baseline"
       }
      ],
-     "timestamp": "2026-11-28T06:55:01.583777Z",
+     "timestamp": "2026-11-28T17:29:20.702871Z",
      "instructions": "You are a software engineering agent. Use tools to investigate, implement, and\nverify the requested work. Read existing code and follow repository instructions\nand conventions. Prefer focused changes that fix causes, not symptoms.\n\nApply DRY, YAGNI, SOLID, and the Zen of Python pragmatically: simple, explicit,\ncohesive code beats abstractions without a present need.\n\nWork autonomously until complete. Ask only for missing requirements, credentials,\nconsequential ambiguity, or approval for irreversible actions. Use reasonable\ndefaults for minor ambiguities. Run focused tests and appropriate lint/type checks;\nreport what you actually verified, assumptions, and remaining limitations.\n\nLeave only the requested change in the project. Check behavior with inline shell\nscripts (e.g. a heredoc) rather than new files, add tests only where the project\nalready has them, and delete any scratch files you created before finishing.\n\nFinish required long-running work before responding: do other useful work, then\npoll status and output until complete or blocked. Servers may remain running once\nreadiness is verified; shut them down when no longer needed.\n\nYou can delegate self-contained tasks to these sub-agents using the `delegate_task` tool. Each runs in its own fresh context and does not see this conversation, so pass everything it needs.\n\nAvailable sub-agents:\n- self: A fresh run of this same agent, with all of your tools, instructions, and capabilities. Use it to hand off a self-contained part of the work.\n\nYour project is `/workspace`. Shell commands start there, and relative file paths resolve from it.",
      "kind": "request",
-     "run_id": "01a220ef-9388-70dd-8eaf-fb2c966ae5f9",
-     "conversation_id": "01a220ef-9388-70dd-8eaf-fb2d3a4ff00b",
+     "run_id": "01a22334-4ff8-729d-9752-4b6c9d4c3f55",
+     "conversation_id": "01a22334-4ff8-729d-9752-4b6dfe9c8773",
      "metadata": null,
      "state": "complete"
     },
     {
      "parts": [
       {
-       "content": "I need to find positive integers below 1000 that are divisible by 3 or 5, but not by 15.\n\nLet me think through this:\n\n1. Numbers divisible by 3: ⌊999/3⌋ = 333\n2. Numbers divisible by 5: ⌊999/5⌋ = 199\n3. Numbers divisible by both 3 and 5 (i.e., divisible by 15): ⌊999/15⌋ = 66\n\nUsing inclusion-exclusion:\n- Numbers divisible by 3 OR 5: 333 + 199 - 66 = 466\n\nNow I need to exclude those divisible by 15:\n- Numbers divisible by (3 or 5) but NOT by 15: 466 - 66 = 400\n\n**400**",
+       "content": "I need to find positive integers below 1000 that are divisible by 3 or 5, but not by 15.\n\nLet me think through this:\n\n1. Numbers divisible by 3: ⌊999/3⌋ = 333\n2. Numbers divisible by 5: ⌊999/5⌋ = 199\n3. Numbers divisible by both 3 and 5 (i.e., divisible by 15): ⌊999/15⌋ = 66\n\nUsing inclusion-exclusion:\n- Numbers divisible by 3 OR 5 = 333 + 199 - 66 = 466\n\nHowever, we need to exclude numbers divisible by 15 from our count:\n- Numbers divisible by 3 OR 5, but NOT by 15 = (Numbers divisible by 3 but not 15) + (Numbers divisible by 5 but not 15)\n\nAnother way to think about it:\n- Numbers divisible by 3 but not 15 = 333 - 66 = 267\n- Numbers divisible by 5 but not 15 = 199 - 66 = 133\n- Total = 267 + 133 = 400\n\n**400**",
        "id": null,
        "provider_name": null,
        "provider_details": null,
@@ -87,7 +87,7 @@
       "cache_write_tokens": 0,
       "cache_write_1h_tokens": 0,
       "cache_read_tokens": 0,
-      "output_tokens": 207,
+      "output_tokens": 303,
       "output_reasoning_tokens": 0,
       "input_audio_tokens": 0,
       "cache_audio_read_tokens": 0,
@@ -97,24 +97,24 @@
        "cache_creation_input_tokens": 0,
        "cache_read_input_tokens": 0,
        "reasoning_tokens": 0,
-       "text_tokens": 207
+       "text_tokens": 303
       },
       "cost": null
      },
      "model_name": "claude-haiku-4-5",
-     "timestamp": "2026-11-28T06:55:02.219904Z",
+     "timestamp": "2026-11-28T17:29:21.386116Z",
      "kind": "response",
      "provider_name": "openai",
-     "provider_url": "https://litellm-proxy.ml.scale.com",
+     "provider_url": "http://litellm.test",
      "provider_details": {
-      "timestamp": "2026-11-28T06:55:01Z",
+      "timestamp": "2026-11-28T17:29:20Z",
       "service_tier": "standard",
       "finish_reason": "stop"
      },
-     "provider_response_id": "chatcmpl-08c0d702",
+     "provider_response_id": "chatcmpl-e82c619c",
      "finish_reason": "stop",
-     "run_id": "01a220ef-9388-70dd-8eaf-fb2c966ae5f9",
-     "conversation_id": "01a220ef-9388-70dd-8eaf-fb2d3a4ff00b",
+     "run_id": "01a22334-4ff8-729d-9752-4b6c9d4c3f55",
+     "conversation_id": "01a22334-4ff8-729d-9752-4b6dfe9c8773",
      "metadata": null,
      "workspace_ref": {
       "provider": "local",
@@ -129,7 +129,7 @@
     {
      "name": "turn",
      "record": {
-      "effort": "high"
+      "effort": null
      },
      "after": 0
     }
@@ -137,8 +137,8 @@
    "usage": {
     "tool_call_count": 0,
     "input_tokens": 3929,
-    "output_tokens": 207,
-    "total_tokens": 4136,
+    "output_tokens": 303,
+    "total_tokens": 4232,
     "cache_read_tokens": 0,
     "cache_write_tokens": 0,
     "input_includes_cache": true,

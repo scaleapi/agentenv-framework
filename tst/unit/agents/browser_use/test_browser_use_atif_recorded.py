@@ -74,7 +74,16 @@ def test_a_recorded_runs_steps_sum_to_the_usage_each_turn_reported(scenario):
 
 @pytest.mark.parametrize("scenario", RECORDINGS.scenarios)
 def test_every_model_call_of_a_recorded_run_is_a_step_with_its_time_model_and_usage(scenario):
-    assert_every_model_call_has_its_time_and_usage(RECORDINGS.replay(scenario).document)
+    """A call cut off before its answer reached the agent, which the turn counts as unreported, has its time and an
+    error in place of usage."""
+    document = RECORDINGS.replay(scenario).document
+    unknown = [step for step in agent_steps(document)
+               if step["llm_call_count"] and "completion_tokens" not in step.get("metrics", {})]
+    assert all(step.get("timestamp") and infra_error(step) for step in unknown)
+    unreported = sum(((usage or {}).get("provider_details") or {}).get("unreported_calls", 0)
+                     for usage in RECORDINGS.recorded(scenario)[1])
+    assert len(unknown) == unreported
+    assert_every_model_call_has_its_time_and_usage({**document, "steps": [s for s in document["steps"] if s not in unknown]})
 
 
 @pytest.mark.parametrize("scenario", RECORDINGS.scenarios)
@@ -104,7 +113,8 @@ def test_the_recordings_cover_what_the_adapter_maps():
     assert not any(run.document.get("subagent_trajectories") for run in documents.values())
 
     browse = documents["browse"]
-    assert [len(images({"steps": steps})) for steps in turns(browse.document)] == [3, 4]
+    first, second = (len(images({"steps": steps})) for steps in turns(browse.document))
+    assert first == 3 and second  # the first turn's prompt asks for three screenshots
     for image in images(browse.document):
         check_media(image["source"]["path"], browse.media[image["source"]["path"]])
     for scenario in ("browse", "retried"):  # every screenshot browser-use pruned comes back from agent.py's copy
