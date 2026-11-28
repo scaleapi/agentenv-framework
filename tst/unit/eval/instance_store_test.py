@@ -2,6 +2,7 @@
 ``@hf`` eval's records land in this machine's local store and a registry eval's in the configured one."""
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 
@@ -147,6 +148,45 @@ def test_a_renewal_that_lands_before_a_takeover_keeps_the_lease_and_its_slots(sq
     assert (held.driver.holder, held.driver_epoch) == ("first", first)
     written = instance_store.append_attempt(instance.id, "tasks/a@1#1", Attempt("run-1", "task-1"), n=1, epoch=first)
     assert [a.run_id for a in written.attempts] == ["run-1"]
+
+
+def test_a_long_takeover_renews_its_lease_while_it_fences_the_slots(sqlite, monkeypatch):
+    instance = _instance(REGISTRY_EVAL)
+    instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=3))
+    instance_store.take_driver(instance.id, "first", now=T0)
+    clock = iter(range(0, 10_000, instance_store.DRIVER_LEASE_SECONDS // 3))
+    monkeypatch.setattr(instance_store, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    renew = instance_store.renew_driver
+    renewals = []
+    monkeypatch.setattr(instance_store, "renew_driver", lambda *a, **kw: renewals.append(a) or renew(*a, **kw))
+
+    assert instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2) == 2
+    assert len(renewals) == 4  # before each of the 3 slots, a third of a lease apart, and once at the end
+    assert {s.epoch for s in instance_store.get_slots(instance.id)} == {2}
+
+
+def test_a_takeover_that_loses_its_lease_while_fencing_raises_instead_of_returning(sqlite, monkeypatch):
+    """Its fence outlasts its lease and a third driver takes over: the take raises LeaseLostError, so its caller never
+    writes under an epoch already moved past."""
+    instance = _instance(REGISTRY_EVAL)
+    instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=2))
+    instance_store.take_driver(instance.id, "first", now=T0)
+    write = instance_store.compare_and_swap
+    started, overtaken = [], []
+
+    def a_third_driver_first(*args, **kwargs):
+        if not started:
+            started.append(True)
+            overtaken.append(instance_store.take_driver(instance.id, "third", now=T0 + LEASE * 4))
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(instance_store, "compare_and_swap", a_third_driver_first)
+    with pytest.raises(LeaseLostError):
+        instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2)
+
+    held = instance_store.get_eval_instance(instance.id)
+    assert (held.driver.holder, held.driver_epoch, overtaken) == ("third", 3, [3])
+    assert {s.epoch for s in instance_store.get_slots(instance.id)} == {3}
 
 
 @pytest.mark.parametrize("lose", ["take", "takeover", "release"])

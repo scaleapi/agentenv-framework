@@ -22,6 +22,7 @@ machine's local store and a registry eval's in the configured one.
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Optional
 
@@ -167,13 +168,14 @@ def take_driver(eval_instance_id: str, holder: str, *, now: Optional[datetime] =
     The take lands only on the lease as read, so a renewal that comes first wins. Taking over from a holder that
     stopped renewing, rather than one that released the lease, then writes the new epoch into every slot before
     returning, so that holder, should it wake mid-write, can't change even a slot its successor only reads; a take
-    sent again finishes that."""
-    now = now or datetime.now(timezone.utc)
+    sent again finishes that. The lease is renewed while the slots are written and once after, so a take that lost
+    its lease meanwhile raises LeaseLostError rather than returning an epoch already moved past."""
+    renew_at, now = now, now or datetime.now(timezone.utc)
     for _ in range(_TAKE_TRIES):
         doc = _recorded(eval_instance_id)
         epoch, driver = doc.get("driver_epoch", 0), doc.get("driver")
         if driver and driver.get("holder") == holder:
-            _fence_slots(eval_instance_id, epoch)
+            _fence_slots(eval_instance_id, epoch, holder, renew_at)
             return epoch
         as_read = {"id": eval_instance_id, "driver_epoch": epoch}
         if driver:
@@ -184,22 +186,28 @@ def take_driver(eval_instance_id: str, holder: str, *, now: Optional[datetime] =
         taken = UpdateSpec(set={"driver": Driver(holder, now.isoformat()).to_dict(), "driver_epoch": epoch + 1})
         if _docs().update(EVAL_INSTANCES_COLLECTION, Filter.of(**as_read), taken):
             if driver:
-                _fence_slots(eval_instance_id, epoch + 1)
+                _fence_slots(eval_instance_id, epoch + 1, holder, renew_at)
             return epoch + 1
     raise LeaseHeldError(f"eval instance {eval_instance_id}'s lease changed hands on each of {_TAKE_TRIES} tries")
 
 
-def _fence_slots(eval_instance_id: str, epoch: int) -> None:
-    """Write ``epoch`` into every slot last written under an earlier one."""
+def _fence_slots(eval_instance_id: str, epoch: int, holder: str, renew_at: Optional[datetime]) -> None:
+    """Write ``epoch`` into every slot last written under an earlier one, renewing the lease taken at ``epoch`` every
+    quarter lease while it goes and once at the end."""
     docs = _docs()
 
     def fence(doc: dict) -> Optional[UpdateSpec]:
         return UpdateSpec(set={"epoch": epoch}) if doc.get("epoch", 0) < epoch else None
 
+    renewed = time.monotonic()
     for doc in docs.query(EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id)):
+        if time.monotonic() - renewed > DRIVER_LEASE_SECONDS / 4:
+            renew_driver(eval_instance_id, epoch, holder, now=renew_at)
+            renewed = time.monotonic()
         if doc.get("epoch", 0) < epoch:
             compare_and_swap(docs, EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id, id=doc["id"]),
                              fence, counter_field="rev")
+    renew_driver(eval_instance_id, epoch, holder, now=renew_at)
 
 
 def _lapsed(driver: dict, now: datetime) -> bool:
