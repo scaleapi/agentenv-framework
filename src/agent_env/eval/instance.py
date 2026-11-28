@@ -199,6 +199,7 @@ class EvalInstance:
     created_by: Optional[str] = None
     invocation_id: Optional[str] = None
     slots_rev: int = 0
+    slots_writing: int = 0
     rev: int = 0
 
     def __post_init__(self) -> None:
@@ -215,6 +216,11 @@ class EvalInstance:
     @property
     def eval_id(self) -> Optional[str]:
         return self.source.eval_id
+
+    def settled_rev(self) -> Optional[int]:
+        """The ``slots_rev`` a summary of the slots must be stamped with to be current, or None while a slot write is
+        unfinished, when none is."""
+        return self.slots_rev if self.slots_writing == 0 else None
 
     def to_dict(self) -> dict:
         return {
@@ -233,6 +239,7 @@ class EvalInstance:
             "created_by": self.created_by,
             "invocation_id": self.invocation_id,
             "slots_rev": self.slots_rev,
+            "slots_writing": self.slots_writing,
             "rev": self.rev,
         }
 
@@ -253,6 +260,7 @@ class EvalInstance:
             created_by=data.get("created_by"),
             invocation_id=data.get("invocation_id"),
             slots_rev=data.get("slots_rev", 0),
+            slots_writing=data.get("slots_writing", 0),
             rev=data.get("rev", 0),
         )
 

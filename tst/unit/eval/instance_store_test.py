@@ -71,7 +71,7 @@ def test_a_local_evals_records_stay_in_its_namespaces_store(root, namespace, rou
         f"{root}/tasks/a@1#1", f"{root}/tasks/a@1#2"}
     for collection in (instance_store.EVAL_INSTANCES_COLLECTION, instance_store.EVAL_SLOTS_COLLECTION):
         assert configured.query(collection, Filter()) == []
-    assert instance_store.get_eval_instance(instance.id).slots_rev == 2
+    assert instance_store.get_eval_instance(instance.id).slots_rev == 1
 
 
 def test_a_slot_naming_a_task_in_another_local_namespace_is_refused_and_nothing_is_written(routed):
@@ -84,8 +84,9 @@ def test_a_slot_naming_a_task_in_another_local_namespace_is_refused_and_nothing_
         assert all(store.query(collection, Filter()) == [] for store in stores)
 
 
-def test_a_summary_taken_during_a_slot_write_is_stamped_older_than_the_write(sqlite, monkeypatch):
-    """A reader between a write's first count and its landing sees the old slot and a slots_rev the write moves past."""
+def test_a_summary_read_during_a_slot_write_gets_no_stamp_and_none_is_current_if_the_writer_dies(sqlite, monkeypatch):
+    """A reader between a write's start and its end sees the old slot and gets no stamp; a writer that dies after its
+    slot landed leaves slots_writing above zero, so no summary reads as current afterwards."""
     instance = _instance(REGISTRY_EVAL)
     instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=1))
     taken = []
@@ -95,12 +96,24 @@ def test_a_summary_taken_during_a_slot_write_is_stamped_older_than_the_write(sql
         taken.append(instance_store.read_slots(instance.id))
         return write(*args, **kwargs)
 
+    docs = get_config().get_document_store()
+    update = docs.update
+
+    def dies_before_it_ends(collection, filter, spec, **kwargs):
+        if spec.inc.get("slots_writing") == -1:
+            raise ConnectionError("the writer died before its write ended")
+        return update(collection, filter, spec, **kwargs)
+
     monkeypatch.setattr(instance_store, "compare_and_swap", a_reader_first)
-    instance_store.record_slot(instance.id, "tasks/a@1#1", SlotState.CANCELLED, run_id=None)
+    monkeypatch.setattr(docs, "update", dies_before_it_ends)
+    with pytest.raises(ConnectionError):
+        instance_store.record_slot(instance.id, "tasks/a@1#1", SlotState.CANCELLED, run_id=None)
 
     [(stamp, slots)] = taken
-    assert slots[0].state is SlotState.PLANNED
-    assert instance_store.read_slots(instance.id)[0] > stamp
+    assert (stamp, slots[0].state) == (None, SlotState.PLANNED)
+    assert instance_store.get_slot(instance.id, "tasks/a@1#1").state is SlotState.CANCELLED
+    assert instance_store.read_slots(instance.id)[0] is None
+    assert instance_store.get_eval_instance(instance.id).settled_rev() is None
 
 
 def test_a_registry_evals_records_go_to_the_configured_store(routed):

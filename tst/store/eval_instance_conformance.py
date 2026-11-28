@@ -27,7 +27,7 @@ from agent_env.eval.instance import (
     planned_slots,
     slot_id,
 )
-from agent_env.store import DuplicateKeyError
+from agent_env.store import DuplicateKeyError, Filter, UpdateSpec
 
 
 def an_eval_instance_and_its_slots_round_trip(root):
@@ -102,17 +102,25 @@ def a_result_lands_only_for_the_slots_last_attempt(root):
         SlotState.NOT_RUN_BUDGET)
 
 
-def a_slot_write_is_counted_before_and_after_it_lands(root):
-    """A summary takes slots_rev before the slots, so one taken during a write, or before a driver stopped between the
-    steps of one, is stamped older than slots_rev."""
+def a_summary_is_current_only_when_no_slot_write_is_unfinished(root):
+    """read_slots stamps slots only when no write was unfinished while it read them, and a summary is current only at
+    settled_rev: a write begun since moves slots_rev, and one whose writer died keeps slots_writing above zero."""
     instance = created_instance(root)
     slot = f"{root}/tasks/a@2#1"
     assert instance_store.read_slots(instance.id)[0] == 0
     instance_store.append_attempt(instance.id, slot, _attempt("first"))
-    assert instance_store.read_slots(instance.id)[0] == 2
+    assert instance_store.read_slots(instance.id)[0] == instance_store.get_eval_instance(instance.id).settled_rev() == 1
     with pytest.raises(LookupError):
         instance_store.record_slot(instance.id, f"{root}/tasks/never@1#1", SlotState.GRADED, run_id=None)
-    assert instance_store.get_eval_instance(instance.id).slots_rev == 3
+    with pytest.raises(instance_store.StaleAttemptError):
+        instance_store.record_slot(instance.id, slot, SlotState.GRADED, run_id="run-never")
+    refused = instance_store.get_eval_instance(instance.id)
+    assert (refused.slots_rev, refused.slots_writing, refused.settled_rev()) == (3, 0, 3)
+
+    get_config().get_document_store().update(  # what a writer that died mid-write leaves
+        instance_store.EVAL_INSTANCES_COLLECTION, Filter.of(id=instance.id), UpdateSpec(inc={"slots_writing": 1}))
+    assert instance_store.read_slots(instance.id)[0] is None
+    assert instance_store.get_eval_instance(instance.id).settled_rev() is None
     with pytest.raises(LookupError):
         instance_store.append_attempt(f"{root}-missing0", slot, _attempt("x"))
     with pytest.raises(LookupError):
@@ -266,7 +274,7 @@ CASES = [
     an_attempt_is_added_after_the_earlier_ones_and_never_replaces_them,
     an_attempt_sent_again_is_not_added_twice,
     a_result_lands_only_for_the_slots_last_attempt,
-    a_slot_write_is_counted_before_and_after_it_lands,
+    a_summary_is_current_only_when_no_slot_write_is_unfinished,
     each_eval_instance_keeps_its_own_slots,
     a_creation_stopped_partway_is_not_seen_and_running_it_again_finishes_it,
     a_different_record_under_a_recorded_id_is_refused_and_writes_nothing,

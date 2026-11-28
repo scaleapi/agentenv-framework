@@ -7,9 +7,11 @@ through JSON before they are written, so every backend stores, and a retry compa
 
 Only the process driving an eval instance writes it after that, but a retry may overlap it, so every slot write is
 checked against the slot as read: an attempt already on the slot isn't added again, and a result is recorded only for
-the slot's last attempt. Each slot write is counted in the instance's ``slots_rev`` both before and after it lands, and
-``read_slots`` takes ``slots_rev`` before the slots: a summary stamped with what it took is current only while no slot
-write has begun since, even when a driver stopped between the steps of one.
+the slot's last attempt. A slot write first counts itself in the instance's ``slots_rev`` and ``slots_writing``, then
+lands, then takes itself off ``slots_writing``. ``read_slots`` gives a stamp only when no slot write was unfinished
+while it read, and a summary carrying that stamp is current while it equals ``EvalInstance.settled_rev()``: a write
+begun since moves ``slots_rev``, and one whose writer died keeps ``slots_writing`` above zero, so no summary reads as
+current until whoever takes over the eval clears it.
 
 The per-run secrets the run index strips from a run's overrides (``task_step.context._REDACTED_KEYS``) are stripped
 here too, so a resume reads them from its own environment and config again. An eval instance's slots must name tasks
@@ -121,15 +123,22 @@ def get_slots(eval_instance_id: str) -> list[Slot]:
     return read_slots(eval_instance_id)[1]
 
 
-def read_slots(eval_instance_id: str) -> tuple[int, list[Slot]]:
-    """The eval instance's ``slots_rev``, read before its slots, and its slots: a summary of them stamped with that
-    ``slots_rev`` is current while it still equals the instance's."""
-    instance = _docs().find_one(EVAL_INSTANCES_COLLECTION, Filter.of(id=eval_instance_id))
-    if instance is None:
-        raise LookupError(f"no eval instance {eval_instance_id}")
+def read_slots(eval_instance_id: str) -> tuple[Optional[int], list[Slot]]:
+    """The eval instance's slots, with the ``slots_rev`` to stamp a summary of them with: None when a slot write was
+    unfinished while they were read, since a summary of them would miss it."""
+    before = _instance_doc(eval_instance_id)
     docs = _docs().query(EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id))
     slots = sorted((Slot.from_dict(doc) for doc in docs), key=lambda slot: (slot.replica, slot.task_id, slot.task_version))
-    return instance.get("slots_rev", 0), slots
+    after = _instance_doc(eval_instance_id)
+    settled = [(doc.get("slots_rev", 0), doc.get("slots_writing", 0)) for doc in (before, after)]
+    return (settled[0][0] if settled[0] == settled[1] and settled[0][1] == 0 else None), slots
+
+
+def _instance_doc(eval_instance_id: str) -> dict:
+    doc = _docs().find_one(EVAL_INSTANCES_COLLECTION, Filter.of(id=eval_instance_id))
+    if doc is None:
+        raise LookupError(f"no eval instance {eval_instance_id}")
+    return doc
 
 
 def get_slot(eval_instance_id: str, slot_id: str) -> Optional[Slot]:
@@ -175,14 +184,17 @@ def record_slot(eval_instance_id: str, slot_id: str, state: SlotState, result: O
 
 def _write_slot(eval_instance_id: str, slot_id: str, change: Callable[[dict], Optional[UpdateSpec]]) -> Slot:
     """Apply ``change`` to the slot as read, under a compare-and-swap on its ``rev``, counted in the instance's
-    ``slots_rev`` before and after. ``change`` returns None when the slot already holds what it asks."""
+    ``slots_rev`` and, until it ends, ``slots_writing``. ``change`` returns None when the slot already holds what it
+    asks."""
     docs = _docs()
-    key = Filter.of(eval_instance_id=eval_instance_id, id=slot_id)
-    count = UpdateSpec(inc={"slots_rev": 1})
-    if not docs.update(EVAL_INSTANCES_COLLECTION, Filter.of(id=eval_instance_id), count):
+    instance = Filter.of(id=eval_instance_id)
+    if not docs.update(EVAL_INSTANCES_COLLECTION, instance, UpdateSpec(inc={"slots_rev": 1, "slots_writing": 1})):
         raise LookupError(f"no eval instance {eval_instance_id}")
-    written = compare_and_swap(docs, EVAL_SLOTS_COLLECTION, key, change, counter_field="rev")
-    if written is None and (written := docs.find_one(EVAL_SLOTS_COLLECTION, key)) is None:
-        raise LookupError(f"eval instance {eval_instance_id} has no slot {slot_id}")
-    docs.update(EVAL_INSTANCES_COLLECTION, Filter.of(id=eval_instance_id), count)
-    return Slot.from_dict(written)
+    try:
+        key = Filter.of(eval_instance_id=eval_instance_id, id=slot_id)
+        written = compare_and_swap(docs, EVAL_SLOTS_COLLECTION, key, change, counter_field="rev")
+        if written is None and (written := docs.find_one(EVAL_SLOTS_COLLECTION, key)) is None:
+            raise LookupError(f"eval instance {eval_instance_id} has no slot {slot_id}")
+        return Slot.from_dict(written)
+    finally:
+        docs.update(EVAL_INSTANCES_COLLECTION, instance, UpdateSpec(inc={"slots_writing": -1}))
