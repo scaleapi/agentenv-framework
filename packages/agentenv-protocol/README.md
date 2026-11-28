@@ -502,6 +502,13 @@ async with ToolSession(mcp_url=mcp_url, role="alice@example.com") as session:
 - **Tools:** `list_tools()` returns the tools the role may use as `EnvironmentTool`, the type a card's
   `capabilities.tools` holds. Each `inputSchema` is the JSON Schema a model API takes as the tool's parameters.
 
+## Running a website
+
+`WebsiteEnvironment.serve()` runs a site with uvicorn on `PORT`. Install the `website` extra in the site's image
+(`pip install 'agentenv-framework-protocol[website]'`: uvicorn and websockets): a WebSocket a page opens, which a mounted
+`app` answers, needs a WebSocket library, and uvicorn without one serves the upgrade as a plain request, which the site
+answers 404.
+
 ## Website readiness
 
 `agentenv_protocol.website` is the one definition of whether a website env is healthy. A site's card advertises
