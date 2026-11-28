@@ -23,7 +23,7 @@ from pydantic_ai_harness import Skills
 from pydantic_ai_harness.coder import Coder
 
 from pydantic_ai_agent import MESSAGES, Outcome, Turn, effort_sent, to_completion, turn_usage
-from pydantic_ai_atif import DELEGATE_TOOL, DELEGATED, FAILED, TURN
+from pydantic_ai_atif import CANCELLED, DELEGATE_TOOL, DELEGATED, FAILED, TURN
 
 # Consecutive retries a tool gets for arguments it refuses, as many as Coder gives its file tools, so a model that
 # fumbles a command twice doesn't end the task.
@@ -198,6 +198,8 @@ class PydanticAIRuntime:
             result = run.result
         except asyncio.CancelledError:
             turn.on_usage(_usage(responses, usage))
+            if turn.on_aux is not None and run is not None:
+                turn.on_aux(CANCELLED, {"messages": _events(run.all_messages()[recorded:])})
             raise
         except Exception as exc:  # every failure is the task's, typed by whose it was
             failure = _failure(exc, _usage(responses, usage))

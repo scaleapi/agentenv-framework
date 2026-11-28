@@ -141,6 +141,11 @@ class Feed:
         self.state, self.reply = "failed", message
         return self
 
+    def cancelled(self, *unsent: dict[str, Any]) -> Feed:
+        self.records.append(Fed({"messages": [self._count(message) for message in unsent]}, aux="cancelled"))
+        self.state, self.reply = "canceled", None
+        return self
+
     def ending(self, reply: str | None, state: str = "completed") -> Feed:
         self.state, self.reply = state, reply
         return self
@@ -359,6 +364,41 @@ def test_a_call_a_cancelled_run_never_answered_is_answered_canceled():
     assert results(step) == [{"source_call_id": "call_1", "content": "",
                               "extra": {"agentenv": {"status": "canceled"}}}]
     assert profile_of(step)["state"] == "canceled"
+
+
+def test_a_cancelled_run_answers_its_calls_from_the_request_it_had_sent():
+    feed = Feed().native(request(prompt("go")), response(call("call_1", command="echo a")))
+    feed.cancelled(request(returned("call_1", "a\n")), response(usage=counts(0, 0), state="interrupted"))
+    kit = run(feed)
+    (step,) = agent_steps(kit.document)
+
+    assert results(step) == [{"source_call_id": "call_1", "content": "a\n"}]
+    assert profile_of(step)["state"] == "canceled" and "error" not in profile_of(step)
+    assert_sums_to_the_turns(kit.document, feed)
+
+
+def test_a_cancelled_run_keeps_an_answer_it_had_got_but_not_yet_appended():
+    feed = Feed().native(request(prompt("go")), response(call("call_1", command="echo a")))
+    feed.cancelled(request(returned("call_1", "a\n")),
+                   response(call("call_2", command="sleep 600"), usage=counts(7, 3)))
+    kit = run(feed)
+    first, second = agent_steps(kit.document)
+
+    assert results(first) == [{"source_call_id": "call_1", "content": "a\n"}]
+    assert results(second) == [{"source_call_id": "call_2", "content": "",
+                                "extra": {"agentenv": {"status": "canceled"}}}]
+    assert_sums_to_the_turns(kit.document, feed)
+
+
+def test_a_run_cancelled_in_its_calls_keeps_the_results_of_those_that_returned():
+    feed = Feed().native(request(prompt("go")),
+                         response(call("call_1", "read_file", path="notes.txt"), call("call_2", command="sleep 600")))
+    interrupted = request(returned("call_1", "the notes\n", name="read_file"))
+    interrupted["state"] = "interrupted"
+    (step,) = agent_steps(run(feed.cancelled(interrupted)).document)
+
+    assert results(step) == [{"source_call_id": "call_1", "content": "the notes\n"},
+                             {"source_call_id": "call_2", "content": "", "extra": {"agentenv": {"status": "canceled"}}}]
 
 
 SUB = "01a220d1-e9d6-746d-95fb-f2eb68fb7db9"

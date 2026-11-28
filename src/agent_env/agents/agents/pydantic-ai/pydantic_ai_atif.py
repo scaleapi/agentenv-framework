@@ -2,13 +2,14 @@
 appends each ModelRequest once it's sent and each ModelResponse once it's answered, so a step is one ModelResponse, one
 model call, with its own usage, model and time, and the calls it makes are answered by the next request's tool returns.
 
-Three aux files hold what the messages don't, fed only while a task builds an atif/1 copy: the turn's settings
+Four aux files hold what the messages don't, fed only while a task builds an atif/1 copy: the turn's settings
 (``turn``: the reasoning effort its model's requests carry); the requests and responses of each run delegate_task starts
 (``delegated``), which keep messages of their own, each naming the run, the call it runs under and that call's run, so a
-delegated run is a sub-agent embedded under its call; and the turn's run failing (``failed``), with the request it had
-sent, whose tool returns never reach the messages, and its error, a step with no model call whose message is the task's
-reply. A call still unanswered when its run ends, a failed or cancelled one's, is answered canceled. This module imports
-only the protocol, so it loads where Pydantic AI isn't installed."""
+delegated run is a sub-agent embedded under its call; the turn's run failing (``failed``), with the request it had sent,
+whose tool returns never reach the messages, and its error, a step with no model call whose message is the task's
+reply; and the turn's run cancelled (``cancelled``), as a timeout does, with that request too. A call still unanswered
+when its run ends, a failed or cancelled one's, is answered canceled. This module imports only the protocol, so it
+loads where Pydantic AI isn't installed."""
 from __future__ import annotations
 
 import base64
@@ -22,7 +23,7 @@ from agentenv_protocol.atif import Adapter, Native, atif_adapter, aux, finish, i
 NATIVE_FORMAT = "pydantic-ai-messages/v1"
 #: The Pydantic AI versions the adapter was checked against; a unit test holds the image's pin to this list.
 TESTED_WITH = ("2.61.0",)
-TURN, DELEGATED, FAILED = "turn", "delegated", "failed"
+TURN, DELEGATED, FAILED, CANCELLED = "turn", "delegated", "failed", "cancelled"
 DELEGATE_TOOL = "delegate_task"
 #: The sub-agent name delegate_task gives the running agent itself.
 _SELF = "self"
@@ -114,16 +115,27 @@ class PydanticAIAtif(Adapter):
         """The turn's run failing: the messages it added after its last node, then a step with no model call holding
         the error and, as its message, the task's reply. A response the failure cut off (``interrupted``) is the
         failed call that step stands for."""
-        for message in record["messages"]:
-            if message.get("kind") == "request":
-                self._request(message, None, turn)
-            elif message.get("state") != "interrupted":
-                self._response(message, None, turn)
+        self._unseen(record["messages"], turn)
         error = record["error"]
         key = self._key()
         turn.step(key=key, llm_call_count=0, time=record.get("at"))
         turn.message(step=key, text=error["message"])
         turn.error(message=error["message"], kind=error["kind"], code=_string(error.get("code")), step=key)
+
+    @aux(CANCELLED)
+    def cancelled(self, record: dict[str, Any], turn: Any) -> None:
+        """The turn's run cancelled: the messages it added after its last node, so the calls whose returns it had sent
+        are answered by them."""
+        self._unseen(record["messages"], turn)
+
+    def _unseen(self, messages: list[dict[str, Any]], turn: Any) -> None:
+        """What the turn's run added after its last node, which its messages never get: the request it sent and got no
+        answer to, and any response it got meanwhile; one its end cut off (``interrupted``) is no step."""
+        for message in messages:
+            if message.get("kind") == "request":
+                self._request(message, None, turn)
+            elif message.get("state") != "interrupted":
+                self._response(message, None, turn)
 
     @finish
     def end(self, turn: Any) -> None:
