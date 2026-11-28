@@ -7,10 +7,8 @@ Bumping the CLI runs this against the new version, so a version that moves or re
 import asyncio
 import json
 import os
-import shutil
 import subprocess
 import time
-from pathlib import Path
 
 import pytest
 
@@ -24,20 +22,6 @@ ENV_TODAY, ENV_YEAR = "Sun Jan 01 1950", 1950
 _DAY_S = 86400
 _DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
-@pytest.fixture(scope="module")
-def opencode_bin(tmp_path_factory) -> Path:
-    """The CLI installed as the image installs it: npm ci from the lockfile, then opencode-ai's own postinstall."""
-    npm, node = shutil.which("npm"), shutil.which("node")
-    assert npm and node, "node and npm install the pinned OpenCode CLI"
-    folder = tmp_path_factory.mktemp("opencode")
-    for name in ("package.json", "package-lock.json"):
-        shutil.copy(AGENT_DIR / name, folder / name)
-    subprocess.run([npm, "ci", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund", "--loglevel=error"],
-                   cwd=folder, check=True, timeout=600)
-    subprocess.run([node, "node_modules/opencode-ai/postinstall.mjs"], cwd=folder, check=True, timeout=120)
-    return folder / "node_modules" / ".bin" / "opencode"
 
 
 def test_the_cli_is_its_native_binary_so_the_real_time_marker_reaches_it(opencode_bin):
