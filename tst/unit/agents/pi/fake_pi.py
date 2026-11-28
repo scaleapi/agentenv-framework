@@ -48,7 +48,7 @@ def assistant(text, stop_reason="stop", call_id=None, **extra):
 
 def session_file(directory, session_id):
     for path in directory.glob("*.jsonl"):
-        header = json.loads(path.read_text().splitlines()[0])
+        header = json.loads(path.read_text(errors="replace").splitlines()[0])
         if header["id"] == session_id and header["cwd"] == os.getcwd():
             return path
     return None
@@ -70,7 +70,7 @@ Path(os.environ["FAKE_PI_RECORD"]).write_text(json.dumps({
     "mcp": json.loads((agent_dir / "mcp.json").read_text()),
     "env": {key: value for key, value in os.environ.items() if key.startswith(("AGENTENV_MCP_", "PI_"))},
     "attachments": {arg: Path(arg[1:]).read_bytes().decode() for arg in argv if arg.startswith("@")},
-    "history": existing.read_text().splitlines()[1:] if existing else None,
+    "history": existing.read_text(errors="replace").splitlines()[1:] if existing else None,
 }))
 resumed = existing is not None
 if existing is None:

@@ -295,10 +295,16 @@ def _usage(run: _Run) -> Usage:
 
 def _declared_tools(session: Path) -> list[dict[str, Any]]:
     """The tools a pi session last offered its model, replayed from its system messages and its compactions'
-    checkpoints as pi replays them: a resumed session declares only the tools that changed."""
+    checkpoints as pi replays them: a resumed session declares only the tools that changed. A line pi can't read, such
+    as one a kill tore mid-write, it skips, and so does this."""
     tools: dict[str, dict[str, Any]] = {}
-    for line in session.read_text().splitlines():
-        entry = json.loads(line)
+    for line in session.read_text(errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
         if entry.get("type") == "compaction" and isinstance(entry.get("systemMessage"), dict):
             tools.clear()
             system = entry["systemMessage"]

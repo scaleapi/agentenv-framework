@@ -5,6 +5,7 @@ as a producer's; then the bridge, with the fake pi, feeding the copy and the car
 from __future__ import annotations
 
 import base64
+import json
 import re
 import struct
 import sys
@@ -509,6 +510,27 @@ def test_a_new_document_on_a_resumed_session_is_fed_the_sessions_tools_once(tmp_
     assert [entry["record"] for entry in first["aux"]] == [{"type": "tools", "tools": [BASH]}]
     assert first["trajectory"]["agent"]["tool_definitions"] == [{"type": "function", "function": BASH}]
     assert second["aux"] == []
+
+
+def test_a_session_line_a_kill_tore_is_skipped_as_pi_skips_it(tmp_path, record):
+    """A kill mid-write leaves a line cut anywhere, even inside a character, which pi skips and ends with a newline on
+    its next load; a new document on that session gets the tools pi offers, and the turn runs."""
+    with _client(tmp_path) as before:
+        before.post("/ext/agent-config", json={"model": MODEL}).raise_for_status()
+        _send(before, "one")
+    (session,) = (tmp_path / "home" / "sessions").glob("*.jsonl")
+    torn = json.dumps({"type": "message", "message": {"role": "toolResult", "content": "café"}}, ensure_ascii=False)
+    added = {"type": "message", "message": {"role": "system", "content": "", "toolsAdded": [SCREENSHOT]}}
+    with session.open("ab") as handle:
+        handle.write(torn.encode()[:torn.index("é") + 1] + b"\n\n" + json.dumps(added).encode() + b"\n")
+    with _client(tmp_path) as after:
+        after.post("/ext/agent-config", json={"model": MODEL}).raise_for_status()
+        _prescribe(after)
+        task = _send(after, "two")
+        read = _atif(after, task)
+
+    assert task["status"]["state"] == "completed"
+    assert [entry["record"] for entry in read["aux"]] == [{"type": "tools", "tools": [BASH, SCREENSHOT]}]
 
 
 def test_a_task_that_builds_no_atif_copy_feeds_nothing_beside_its_events(tmp_path, record, monkeypatch):
