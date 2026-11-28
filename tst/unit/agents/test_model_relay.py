@@ -170,7 +170,6 @@ def test_a_call_whose_cli_hung_up_is_read_to_its_end_and_counted():
     assert [usage.input_tokens for _, usage in calls.answered] == [20948]
 
 
-
 def test_a_sink_is_handed_each_call_as_it_ends_with_its_counts_and_times():
     records = []
     endpoint, calls = Endpoint(), model_relay.Calls(sink=records.append)
