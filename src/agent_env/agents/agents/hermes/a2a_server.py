@@ -418,6 +418,7 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                         skills_dir=SKILLS_DIR,
                         event_callback=record,
                         workspace=str(WORKSPACE_DIR),
+                        record_media=request.trajectory.builds_atif,
                     )
                 except Exception:
                     logger.exception("Hermes invocation failed")

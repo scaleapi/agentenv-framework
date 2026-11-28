@@ -47,6 +47,7 @@ _PLUGIN_NAME = "agentenv"
 # Marks a SOUL.md this agent wrote, so a later turn with no system prompt gives Hermes its own back.
 _SOUL_MARKER = ".agentenv-soul"
 _EVENTS_FD_ENV = "AGENTENV_EVENTS_FD"
+_RECORD_MEDIA_ENV = "AGENTENV_RECORD_MEDIA"
 # How long the event pipe may stay open after the turn's process exits, held by something it left behind.
 _EVENTS_DRAIN_S = 2
 
@@ -337,9 +338,11 @@ async def run_hermes(
     skills_dir: Path = HERMES_ROOT / "agentenv-skills",
     event_callback: Callable[[dict], None] | None = None,
     workspace: str = "/app",
+    record_media: bool = False,
 ) -> HermesResult:
     """Run one Hermes turn in ``workspace``. ``event_callback`` gets each event as the plugin writes it: exactly the
-    events of the returned trajectory, in order."""
+    events of the returned trajectory, in order. ``record_media``, for a task that builds an atif/1 copy, has the plugin
+    keep the bytes of the images a tool's result names."""
     model = model or DEFAULT_MODEL
     attribution = _attribution_headers(project_id, task_id)
     if attribution:
@@ -378,7 +381,8 @@ async def run_hermes(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=workspace,
-                env={**os.environ, "HERMES_HOME": str(home), _EVENTS_FD_ENV: str(write_end)},
+                env={**os.environ, "HERMES_HOME": str(home), _EVENTS_FD_ENV: str(write_end),
+                     **({_RECORD_MEDIA_ENV: "1"} if record_media else {})},
                 pass_fds=(write_end,),
                 start_new_session=True,
             ))

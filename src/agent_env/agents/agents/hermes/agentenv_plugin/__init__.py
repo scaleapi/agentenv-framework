@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 
 _EVENTS_FD = "AGENTENV_EVENTS_FD"
+#: Set by the bridge only for a task that builds an atif/1 copy, the one reader of a result's image bytes.
+_RECORD_MEDIA = "AGENTENV_RECORD_MEDIA"
 _write_lock = threading.Lock()
 _MEDIA_TAG = re.compile(r"MEDIA:(/[^\s\"'\\]+)")
 
@@ -40,9 +42,10 @@ def _answer(response) -> str | None:
 
 def _media(payload: dict) -> list[dict] | None:
     """The images a tool's result names by ``MEDIA:<path>`` in Hermes' media cache, as a screenshot an MCP tool
-    returned, read while the file is there: a route that takes no images hands the model that path alone."""
+    returned, read while the file is there: a route that takes no images hands the model that path alone. Only for a
+    task that builds an atif/1 copy (``_RECORD_MEDIA``), so no other run's native log holds its screenshots twice."""
     result, home = payload.get("result"), os.environ.get("HERMES_HOME")
-    if not isinstance(result, str) or not home:
+    if not isinstance(result, str) or not home or os.environ.get(_RECORD_MEDIA) != "1":
         return None
     cache, media = Path(home, "cache").resolve(), []
     for tagged in dict.fromkeys(_MEDIA_TAG.findall(result)):

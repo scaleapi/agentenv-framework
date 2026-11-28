@@ -115,6 +115,7 @@ def test_a_tool_result_naming_an_image_in_hermes_media_cache_carries_its_bytes(h
     """Hermes hands a route that takes no images an MCP screenshot as ``MEDIA:<path>`` alone, the file in its cache; a
     path outside the cache, or to a file not an image, is left a path."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTENV_RECORD_MEDIA", "1")
     (tmp_path / "cache" / "images").mkdir(parents=True)
     shot = tmp_path / "cache" / "images" / "img_7d5bbce47a8d.png"
     shot.write_bytes(b"\x89PNG\r\n\x1a\nscreenshot")
@@ -133,6 +134,23 @@ def test_a_tool_result_naming_an_image_in_hermes_media_cache_carries_its_bytes(h
                                     "data": base64.b64encode(b"\x89PNG\r\n\x1a\nscreenshot").decode()}]
     assert screenshot["result"].endswith(f"MEDIA:{shot}\"}}") and "media" not in shell
 
+
+
+def test_a_run_that_builds_no_atif_copy_keeps_no_image_bytes(hooks, monkeypatch, tmp_path):
+    """Without the bridge's say-so, a screenshot's result stays its cache path, so no other run's native log holds its
+    screenshots twice."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("AGENTENV_RECORD_MEDIA", raising=False)
+    shot = tmp_path / "cache" / "images" / "img_7d5bbce47a8d.png"
+    shot.parent.mkdir(parents=True)
+    shot.write_bytes(b"\x89PNG\r\n\x1a\nscreenshot")
+    hooks.hooks["post_tool_call"](
+        tool_name="mcp__browser__browser_take_screenshot", args={}, result=json.dumps({"result": f"MEDIA:{shot}"}),
+        task_id="t", session_id=SESSION, tool_call_id="toolu_1", turn_id=TURN, api_request_id=f"{TURN}:api:1",
+        duration_ms=51, status="ok", error_type=None, error_message=None, middleware_trace=[])
+    (screenshot,) = hooks.read()
+
+    assert "media" not in screenshot
 
 def test_a_childs_start_names_its_session_and_its_parents(hooks):
     hooks.hooks["subagent_start"](parent_session_id=SESSION, parent_turn_id=TURN, parent_subagent_id=None,
@@ -161,13 +179,18 @@ PRICED = {"model": MODEL, "input_tokens": 100, "output_tokens": 20, "total_token
 
 @pytest.fixture
 def turns(monkeypatch):
-    """run_hermes, as Hermes would answer: each event handed to the server as the plugin writes it."""
+    """run_hermes, as Hermes would answer: each event handed to the server as the plugin writes it. Returns what each
+    call was given."""
+    given: list[dict] = []
+
     async def run(**kwargs):
+        given.append(kwargs)
         for event in EVENTS:
             kwargs["event_callback"](event)
         return result(response="42", session_id=SESSION, usage=PRICED, trajectory=EVENTS)
 
     monkeypatch.setattr(a2a_server, "run_hermes", run)
+    return given
 
 
 @pytest.fixture
@@ -207,3 +230,15 @@ async def test_a_task_that_builds_no_atif_copy_is_fed_nothing_beside_its_events(
     assert task["status"]["state"] == "completed"
     assert fed == []
     assert native == {"format": "hermes-hook-events/1", "trajectory": EVENTS}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prescribed", [True, False])
+async def test_only_a_task_that_builds_an_atif_copy_has_the_plugin_keep_image_bytes(hermes, turns, prescribed):
+    async with hermes.client() as client:
+        if prescribed:
+            (await client.post("/ext/trajectory/prescribe", json={"formats": ["atif/1"]})).raise_for_status()
+        await hermes.send(client, "what is 6*7?")
+
+    assert [given["record_media"] for given in turns] == [prescribed]
+

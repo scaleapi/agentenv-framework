@@ -32,6 +32,16 @@ def _gone(pid: int, within: float = 5.0) -> bool:
         time.sleep(0.05)
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("record_media", "told"), [(True, "1"), (False, None)])
+async def test_hermes_is_told_to_keep_image_bytes_only_when_asked(fake_hermes, folders, tmp_path, record_media,
+                                                                   told):
+    await hermes_bridge.run_hermes(prompt="hi", context_id="ctx-m", skills_dir=tmp_path / "skills",
+                                   workspace=str(folders), web_tools=True, record_media=record_media)
+
+    assert json.loads(fake_hermes.read_text())["record_media"] == told
+
 @pytest.mark.asyncio
 async def test_a_turn_runs_in_its_contexts_profile_with_the_endpoint_and_servers_it_was_given(
         monkeypatch, fake_hermes, folders, tmp_path):
