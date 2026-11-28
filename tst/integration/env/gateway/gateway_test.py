@@ -2601,6 +2601,10 @@ async def test_gateway_with_website_env_v1(agentenv_website_env, monkeypatch, tm
         await env.close()
 
 
+_SOCKET_OPEN_TIMEOUT_S = 60
+_SOCKET_MESSAGE_TIMEOUT_S = 30
+
+
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_gateway_relays_a_website_environments_websocket(socket_website_env):
@@ -2611,10 +2615,10 @@ async def test_gateway_relays_a_website_environments_websocket(socket_website_en
     try:
         result = await env.deploy()
         url = "ws" + result.gateway_url.removeprefix("http") + "/website/sockets/socket"
-        async with connect_websocket(url, open_timeout=60) as websocket:
-            opening = [await asyncio.wait_for(websocket.recv(), 30) for _ in range(2)]
+        async with connect_websocket(url, open_timeout=_SOCKET_OPEN_TIMEOUT_S) as websocket:
+            opening = [await asyncio.wait_for(websocket.recv(), _SOCKET_MESSAGE_TIMEOUT_S) for _ in range(2)]
             await websocket.send("ping")
-            answer = await asyncio.wait_for(websocket.recv(), 30)
+            answer = await asyncio.wait_for(websocket.recv(), _SOCKET_MESSAGE_TIMEOUT_S)
     finally:
         await env.close()
     assert opening == ["hello", "unread:2"]
