@@ -14,6 +14,7 @@ import zlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from itertools import count
+from pathlib import Path
 
 import pytest
 from agentenv_protocol.atif import Fed, RecordedTask, TurnContext, check_adapter, errors_in, profile_of, validate
@@ -744,6 +745,43 @@ async def test_the_bridge_feeds_what_the_turns_sub_agents_wrote_once_its_process
         {**answer, "agent_id": "agent-local-sub"}]
     assert all(seen for name, _, seen in fed if name == "subagents")
 
+
+@pytest.mark.asyncio
+async def test_the_bridge_reads_only_what_the_turns_sub_agents_wrote(turn, monkeypatch, tmp_path):
+    """Neither the context's own transcript, which grows every turn, nor what a sub-agent wrote before the turn is
+    read again: only each sub-agent's transcript, from where it ended."""
+    home = bridge.context_data_dir("ctx")
+    entry = {"type": "message", "id": "e1", "message": {"role": "assistant", "content": []}}
+    write_conversation(home, "main", "agent-local-1", entry)
+    write_conversation(home, "sub", "agent-local-sub", entry)
+    opened = []
+    real_open = Path.open
+
+    def tracked_open(path, *args, **kwargs):
+        opened.append(path.parent.name) if path.name == "messages.jsonl" else None
+        return real_open(path, *args, **kwargs)
+
+    def whole(path, *args, **kwargs):
+        raise AssertionError(f"read whole: {path}")
+
+    async def stream(proc, on_line):
+        write_conversation(home, "main", "agent-local-1", entry)
+        write_conversation(home, "sub", "agent-local-sub", {**entry, "id": "e2"})
+        monkeypatch.setattr(Path, "open", tracked_open)
+        monkeypatch.setattr(Path, "read_bytes", whole)
+        on_line(json.dumps({"type": "result", "subtype": "success", "result": "ok", "conversation_id": "c-1"}))
+        return b""
+
+    monkeypatch.setattr(bridge, "_stream_cli", stream)
+    monkeypatch.setattr(bridge, "_stop_leftovers", lambda marker: [])
+    fed = []
+
+    await bridge.run_letta_code("hi", "ctx", model="gpt-4.1-mini", workspace=str(tmp_path),
+                                aux_callback=lambda name, record: fed.append((name, record)))
+
+    assert [record for name, record in fed if name == "subagents"] == [
+        {**entry, "id": "e2", "agent_id": "agent-local-sub"}]
+    assert opened == ["sub"]
 
 @pytest.mark.asyncio
 async def test_without_an_aux_callback_the_relay_hands_its_calls_to_no_one(turn, tmp_path):

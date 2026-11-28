@@ -456,18 +456,23 @@ def _transcripts(home: Path) -> dict[Path, int]:
     return {path: path.stat().st_size for path in (home / _CONVERSATIONS).glob("*/messages.jsonl")}
 
 
-def _feed_subagents(home: Path, agent_id: str, before: Mapping[Path, int],
-                    aux_callback: Callable[[str, dict], None]) -> None:
-    """Feed the entries agents other than the context's own, its sub-agents, wrote to their transcripts after
-    ``before``'s sizes, each with its agent's id, as the ``subagents`` aux file: a sub-agent runs as a CLI of its own,
-    whose output never reaches the turn's stdout, and writes its conversation to the context's store."""
+def _subagent_entries(home: Path, agent_id: str, before: Mapping[Path, int]) -> list[dict]:
+    """The entries agents other than the context's own, its sub-agents, wrote to their transcripts after ``before``'s
+    sizes, each with its agent's id: a sub-agent runs as a CLI of its own, whose output never reaches the turn's
+    stdout, and writes its conversation to the context's store. Only what each wrote since is read."""
+    entries = []
     for path in sorted((home / _CONVERSATIONS).glob("*/messages.jsonl")):
         try:
             owner = json.loads((path.parent / "conversation.json").read_text()).get("agent_id")
-            written = path.read_bytes()[before.get(path, 0):]
         except (OSError, ValueError):
             continue
         if not isinstance(owner, str) or owner == agent_id:
+            continue
+        try:
+            with path.open("rb") as transcript:
+                transcript.seek(before.get(path, 0))
+                written = transcript.read()
+        except OSError:
             continue
         for line in written.splitlines():
             try:
@@ -475,7 +480,8 @@ def _feed_subagents(home: Path, agent_id: str, before: Mapping[Path, int],
             except ValueError:
                 continue
             if isinstance(entry, dict):
-                aux_callback("subagents", {**entry, "agent_id": owner})
+                entries.append({**entry, "agent_id": owner})
+    return entries
 
 
 async def _turn(prompt, context_id, session_id, model, mcp_servers, system_prompt, output_format,
@@ -551,7 +557,8 @@ async def _turn(prompt, context_id, session_id, model, mcp_servers, system_promp
             if stopped := _stop_leftovers(env[_TURN_MARKER]):
                 logger.info(f"stopped {len(stopped)} Letta Code processes the turn left running")
             if transcripts is not None:
-                _feed_subagents(home, agent_id, transcripts, aux_callback)
+                for entry in await asyncio.to_thread(_subagent_entries, home, agent_id, transcripts):
+                    aux_callback("subagents", entry)
 
 
 # How much of the CLI's stdout one read takes; a line may span several reads.

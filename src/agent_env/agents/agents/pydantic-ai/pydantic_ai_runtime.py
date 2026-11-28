@@ -72,19 +72,29 @@ def _agent(turn: Turn, model: OpenAIChatModel, responses: list[ModelResponse]) -
     turn's messages, and which it feeds the atif/1 copy when the task builds one. Listed last, the recorder is the first
     to see each response."""
 
-    async def keep(ctx: Any, /, *, request_context: Any, response: ModelResponse) -> ModelResponse:
-        responses.append(response)
+    def feed(ctx: Any, message: ModelMessage) -> None:
         if turn.on_aux is not None and (delegation := _DELEGATION.get()) is not None:
             parent, call = delegation
-            for message in _events([request_context.messages[-1], response]):
-                turn.on_aux(DELEGATED, {"run": ctx.run_id, "parent": parent, "spawned_by": call, "message": message})
+            (event,) = _events([message])
+            turn.on_aux(DELEGATED, {"run": ctx.run_id, "parent": parent, "spawned_by": call, "message": event})
+
+    async def sent(ctx: Any, request_context: Any, /) -> Any:
+        """A delegated run's request, fed as it's sent, so the tool results it carries reach the copy even when the
+        call it starts fails."""
+        feed(ctx, request_context.messages[-1])
+        return request_context
+
+    async def keep(ctx: Any, /, *, request_context: Any, response: ModelResponse) -> ModelResponse:
+        responses.append(response)
+        feed(ctx, response)
         return response
 
     # The agent runs in a sandbox of its own, so its file tools reach the files attached outside the workspace.
     capabilities: list[Any] = [LocalWorkspace(turn.workspace), Coder(unrestricted_filesystem=True)]
     if turn.skill_names:
         capabilities.append(Skills(turn.skills_dir, include=turn.skill_names))
-    capabilities.append(Hooks(after_model_request=keep, tool_execute=_delegating if turn.on_aux else None))
+    capabilities.append(Hooks(before_model_request=sent if turn.on_aux else None, after_model_request=keep,
+                              tool_execute=_delegating if turn.on_aux else None))
     toolsets = [
         MCPToolset(registration["url"], id=name, headers=dict(registration.get("headers") or {}))
         for name, registration in turn.mcp_servers.items()
