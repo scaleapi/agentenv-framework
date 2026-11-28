@@ -23,8 +23,9 @@ import os
 import re
 import signal
 import threading
+import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -166,6 +167,14 @@ class OpencodeResult:
     structured_output: object | None = None
     # What the turn's model calls used, as its model relay counted them.
     usage: Usage | None = None
+    # The CLI runs the turn took: more than one when it was resumed after the endpoint broke a stream.
+    attempts: int = 1
+    # The steps, OpenCode's model requests, the turn's runs finished.
+    steps: int = 0
+    # The reason the run's last step ended with, and whether the CLI printed an error event: what tells a stream the
+    # endpoint broke from another failure (``_resumable_failure``).
+    last_step_reason: object = None
+    error_event: bool = False
 
 
 def validate_output_format(output_format: dict) -> dict:
@@ -453,15 +462,110 @@ def _descendants(pid: int) -> list[int]:
     return found
 
 
+_DEFAULT_API_ERROR_RETRIES = 2
+_MIN_RETRY_BUDGET_S = 120
+# agent-env polls with the timeout it posts, so a resume that spent the budget to zero would leave it no answer.
+_DEADLINE_HEADROOM_S = 30
+_RETRY_BACKOFF_S = (5, 15)
+# The CLI retries a failed request itself, but not a stream the endpoint breaks after it started: an error chunk then
+# reaches the turn as an UnknownError holding the endpoint's words.
+_RESUMABLE_ERROR_MARKERS = ("response stream started", "internal server error", "bad gateway", "service unavailable",
+                            "overloaded", "timed out", "socket connection was closed")
+# The 4xx a resume may clear: LiteLLM answers its own timeout with 408.
+_RETRYABLE_CLIENT_ERRORS = (408, 425)
+# How much of the first attempt's failure a resumed turn's error keeps.
+_FIRST_FAILURE_LIMIT = 300
+# A real user turn, kept in the session; the CLI's events never show it.
+_RESUME_PROMPT = (
+    "Your previous turn was interrupted by a transient API error before it finished. "
+    "The conversation above is intact. Continue the original request from where you "
+    "stopped, without redoing work that is already complete, and finish it."
+)
+
+
+def _configured_api_error_retries() -> int:
+    raw = os.environ.get("OPENCODE_API_ERROR_RETRIES", "").strip()
+    if not raw:
+        return _DEFAULT_API_ERROR_RETRIES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning(f"ignoring non-integer OPENCODE_API_ERROR_RETRIES={raw!r}")
+        return _DEFAULT_API_ERROR_RETRIES
+
+
+def _resumable_failure(result: OpencodeResult) -> str | None:
+    """What cut the turn short when the endpoint broke a stream the CLI had started reading, which a resume of its
+    session may get past, else None: an error event that is no client error and reads as the endpoint's failure, or,
+    with none, a last step that ended without a reason, as one does when the connection drops mid-stream."""
+    if result.error is None or not result.session_id:
+        return None
+    if not result.error_event:
+        return "the model's response stream ended before it finished" if result.last_step_reason == "unknown" else None
+    try:
+        status = int(result.error_code) if result.error_code is not None else None
+    except ValueError:
+        status = None
+    if status is not None:
+        return result.error if status >= 500 or status in _RETRYABLE_CLIENT_ERRORS else None
+    return result.error if any(marker in result.error.lower() for marker in _RESUMABLE_ERROR_MARKERS) else None
+
+
 async def run_opencode(prompt: str, context_id: str, **kwargs) -> OpencodeResult:
     """Run one turn, ``_run_opencode``'s, with OpenCode's provider pointed at a model relay of the turn's own, which
     counts every model call the CLI makes: its steps', its subagents' sessions', its compaction's, its title's and its
     answered retries'. The turn's usage is theirs, a call answered without usage counted as unreported. The relay
-    tells the model the env's date on an armed clock (``opencode_date``)."""
+    tells the model the env's date on an armed clock (``opencode_date``).
+
+    A turn the endpoint cut short by breaking a stream (``_resumable_failure``) is resumed in its session, up to
+    ``OPENCODE_API_ERROR_RETRIES`` times (2 by default) while what is left of ``timeout_s`` and of ``max_turns`` allows;
+    its result holds every attempt's events, tool calls and steps."""
+    timeout_s = kwargs.pop("timeout_s", 600)
+    max_turns = kwargs.pop("max_turns", None)
+    deadline = time.monotonic() + timeout_s
+    retries_left = _configured_api_error_retries()
     calls = Calls()
+    trajectory: list[dict] = []
+    tool_calls = steps = 0
+    attempts = 1
+    first_failure: str | None = None
     async with model_relay(_base_url(os.environ).removesuffix("/v1"), calls, rewrite=env_date_rewrite) as relay:
-        result = await _run_opencode(prompt, context_id, base_url=relay, **kwargs)
-    result.usage = calls.usage(result.tool_call_count, kwargs.get("model"))
+        result = await _run_opencode(prompt, context_id, base_url=relay, timeout_s=timeout_s, max_turns=max_turns,
+                                     **kwargs)
+        while True:
+            trajectory += result.trajectory
+            tool_calls += result.tool_call_count
+            steps += result.steps
+            # A run stopped at its step limit has none left, so it is never resumed.
+            turns_left = None if max_turns is None else max_turns - steps
+            failure = _resumable_failure(result)
+            budget_left = deadline - time.monotonic()
+            if (failure is None or retries_left <= 0 or budget_left < _MIN_RETRY_BUDGET_S
+                    or (turns_left is not None and turns_left <= 0)):
+                if failure is not None:
+                    logger.warning(f"opencode turn cut short ({failure[:200]!r}) and not resumed "
+                                   f"(retries_left={retries_left}, budget_left={int(budget_left)}s, "
+                                   f"turns_left={turns_left})")
+                break
+            retries_left -= 1
+            first_failure = first_failure or failure
+            backoff = _RETRY_BACKOFF_S[min(attempts - 1, len(_RETRY_BACKOFF_S) - 1)]
+            logger.warning(f"opencode turn cut short ({failure[:200]!r}); resuming session {result.session_id} in "
+                           f"{backoff}s with {int(budget_left)}s of the original {timeout_s}s left")
+            await asyncio.sleep(backoff)
+            attempts += 1
+            # The attachments are in the session already.
+            result = await _run_opencode(
+                _RESUME_PROMPT, context_id, base_url=relay,
+                **{**kwargs, "session_id": result.session_id, "attachment_paths": None, "max_turns": max_turns,
+                   "steps_done": steps,
+                   "timeout_s": max(int(deadline - time.monotonic()) - _DEADLINE_HEADROOM_S, 1)})
+    error = result.error
+    if error and first_failure:
+        error = f"{error} on attempt {attempts} (attempt 1: {first_failure[:_FIRST_FAILURE_LIMIT]})"
+    result = replace(result, trajectory=trajectory, tool_call_count=tool_calls, attempts=attempts, steps=steps,
+                     error=error[:ERROR_MESSAGE_LIMIT] if error else None)
+    result.usage = calls.usage(tool_calls, kwargs.get("model"))
     return result
 
 
@@ -485,6 +589,7 @@ async def _run_opencode(
     event_callback: Callable[[dict], None] | None = None,
     workspace: str = "/app",
     max_turns: int | None = None,
+    steps_done: int = 0,
     base_url: str | None = None,
     max_output_tokens: int | None = None,
 ) -> OpencodeResult:
@@ -495,7 +600,8 @@ async def _run_opencode(
 
     ``max_turns`` bounds the turn's steps, OpenCode's model requests, as ``--max-turns`` bounds Claude Code's: once
     the last step it allows asks for another, the CLI is killed and the turn fails. OpenCode v1's own ``steps`` limit
-    only asks the model to stop, and still offers it every tool (anomalyco/opencode#55921).
+    only asks the model to stop, and still offers it every tool (anomalyco/opencode#55921). A resumed run counts the
+    ``steps_done`` before it against the limit.
 
     ``max_output_tokens`` raises or lowers the output tokens, reasoning included, one model request may produce; None
     keeps OpenCode's default of 32,000."""
@@ -561,7 +667,7 @@ async def _run_opencode(
     parser = _EventParser(event_callback)
 
     def at_turn_limit() -> bool:
-        return max_turns is not None and parser.needs_step_past(max_turns)
+        return max_turns is not None and parser.needs_step_past(max_turns - steps_done)
 
     try:
         stderr = await asyncio.wait_for(_stream_cli(proc, prompt.encode(), parser.on_line, at_turn_limit),
@@ -697,6 +803,7 @@ class _EventParser:
         self.completed = False
         self.event_errors: list[str] = []
         self.error_code: str | None = None
+        self.error_event = False
 
     def on_line(self, line: str) -> None:
         line = line.strip()
@@ -719,6 +826,7 @@ class _EventParser:
         ptype = part.get("type") if part else None
 
         if etype == "error":
+            self.error_event = True
             # JSON mode emits provider/session failures on stdout and commonly
             # leaves stderr empty. Extract only useful bounded fields; the full
             # payload can contain response headers and remains in trajectory.
@@ -822,6 +930,9 @@ class _EventParser:
             trajectory=self.trajectory,
             error=err,
             error_code=error_code if err else None,
+            steps=len(self.steps),
+            last_step_reason=self.last_step_reason,
+            error_event=self.error_event,
         )
 
     def _output_limit_error(self) -> str | None:

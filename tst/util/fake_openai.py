@@ -1,8 +1,8 @@
 """A fake OpenAI Chat Completions endpoint, so an agent that calls the model through LiteLLM runs with no model key:
 ``POST .../chat/completions`` is answered by a responder, as one JSON completion or, to a request that asks for a
 stream, as server-sent chunks, and every request is recorded. Each answer carries the usage ``usage`` gives for its
-request, none when it gives None. A fault queued with ``fail_next`` replaces the next answer: an HTTP error, or an
-answer that stalls."""
+request, none when it gives None. A fault queued with ``fail_next`` replaces the next answer: an HTTP error, an
+answer that stalls, or a streamed answer broken off partway."""
 
 import json
 import threading
@@ -28,11 +28,18 @@ class ToolCall:
 
 @dataclass(frozen=True, slots=True)
 class Fault:
-    """``status``: answer with that HTTP error; ``stall``: send nothing for ``seconds``, then the answer."""
+    """``status``: answer with that HTTP error; ``stall``: send nothing for ``seconds``, then the answer;
+    ``midstream``: start a streamed answer, then send an error chunk, as LiteLLM does when its upstream fails after
+    the stream started; ``drop``: start a streamed answer, then close the connection."""
 
     kind: str
     status: int = 500
     seconds: float = 0.0
+
+
+# The error a gateway sends once the upstream it was streaming from fails mid-stream.
+MIDSTREAM_ERROR: Final[str] = ("Provider fake failed after the response stream started; retry the request. Provider "
+                               "said: Internal server error")
 
 
 @dataclass(slots=True)
@@ -85,14 +92,24 @@ class FakeOpenAI:
     usage: Callable[[dict], dict | None] = lambda body: USAGE
     seen: list[Seen] = field(default_factory=list)
     _faults: deque = field(default_factory=deque)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
     _server: ThreadingHTTPServer | None = None
 
     @property
     def url(self) -> str:
         return f"http://{self.host}:{self._server.server_address[1]}"
 
-    def fail_next(self, fault: Fault, times: int = 1) -> None:
-        self._faults.extend([fault] * times)
+    def fail_next(self, fault: Fault, times: int = 1, when: Callable[[dict], bool] | None = None) -> None:
+        """Replace the next ``times`` answers, of the requests ``when`` takes when given, with ``fault``."""
+        self._faults.extend([(fault, when)] * times)
+
+    def _take_fault(self, body: dict) -> Fault | None:
+        with self._lock:
+            for index, (fault, when) in enumerate(self._faults):
+                if when is None or when(body):
+                    del self._faults[index]
+                    return fault
+        return None
 
     def completions(self) -> list[Seen]:
         return [seen for seen in self.seen if seen.path.endswith("/chat/completions")]
@@ -114,14 +131,16 @@ class FakeOpenAI:
                 if not self.path.endswith("/chat/completions"):
                     self._send(404, {"error": {"message": f"no route {self.path}"}})
                     return
-                fault = fake._faults.popleft() if fake._faults else None
+                fault = fake._take_fault(body)
                 if fault is not None and fault.kind == "status":
                     self._send(fault.status, {"error": {"message": f"fake {fault.status}", "type": "fake_error"}})
                     return
                 if fault is not None and fault.kind == "stall":
                     time.sleep(fault.seconds)
                 completion = _completion(body, fake.respond(body), fake.usage(body))
-                if body.get("stream"):
+                if fault is not None and fault.kind in ("midstream", "drop"):
+                    self._broken_stream(completion, fault.kind)
+                elif body.get("stream"):
                     self._stream(completion)
                 else:
                     self._send(200, completion)
@@ -136,6 +155,23 @@ class FakeOpenAI:
                     self.wfile.write(b"data: [DONE]\n\n")
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+
+            def _broken_stream(self, completion: dict, kind: str) -> None:
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                head = {key: completion[key] for key in ("id", "created", "model")} | {"object": "chat.completion.chunk"}
+                partial = {**head, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Work"},
+                                                "finish_reason": None}]}
+                try:
+                    self.wfile.write(f"data: {json.dumps(partial)}\n\n".encode())
+                    if kind == "midstream":
+                        error = {"error": {"message": MIDSTREAM_ERROR, "type": "None", "param": "None", "code": "500"}}
+                        self.wfile.write(f"data: {json.dumps(error)}\n\n".encode())
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                self.close_connection = True
 
             def _send(self, status: int, payload: dict) -> None:
                 data = json.dumps(payload).encode()
