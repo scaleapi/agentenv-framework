@@ -157,3 +157,49 @@ def test_a_turn_cancelled_while_it_waits_to_resume_starts_no_other_run(cli, monk
     asyncio.run(scenario())
 
     assert len(started) == 1
+
+
+def _step(reason: str, id: str) -> dict:
+    return {"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-finish", "reason": reason, "id": id}}
+
+
+def test_a_resumed_attempt_counts_the_steps_before_it_against_max_turns(cli, monkeypatch):
+    queue, _ = cli
+    limits: list[tuple[int | None, int]] = []
+    real = opencode_bridge._run_opencode
+
+    async def recording(prompt, context_id, **kwargs):
+        limits.append((kwargs["max_turns"], kwargs.get("steps_done", 0)))
+        return await real(prompt, context_id, **kwargs)
+
+    monkeypatch.setattr(opencode_bridge, "_run_opencode", recording)
+    queue += [lambda: FakeCLI(_lines(_START, _TOOL, _step("tool-calls", "s1"), _TOOL2, _step("tool-calls", "s2"),
+                                     _error(_MIDSTREAM)), returncode=1),
+              lambda: FakeCLI(_lines(_START, _TEXT, _step("stop", "s3")))]
+
+    result, _ = _run(max_turns=5)
+
+    assert result.error is None
+    assert limits == [(5, 0), (5, 2)] and result.steps == 3
+
+
+def test_a_resumed_attempt_that_reaches_the_step_limit_names_the_turns_limit(cli):
+    queue, started = cli
+    queue += [lambda: FakeCLI(_lines(_START, _TOOL, _step("tool-calls", "s1"), _error(_MIDSTREAM)), returncode=1),
+              lambda: FakeCLI(_lines(_START, _TOOL2, _step("tool-calls", "s2")), hang=True)]
+
+    result, _ = _run(max_turns=2)
+
+    assert len(started) == 2 and result.steps == 2
+    assert result.error.startswith("Reached maximum number of turns (2) on attempt 2 (attempt 1: ")
+
+
+def test_a_turn_stopped_at_its_step_limit_is_not_resumed(cli):
+    """Its last allowed step ended without a reason, as a dropped stream's does, but it has no step left."""
+    queue, started = cli
+    queue.append(lambda: FakeCLI(_lines(_START, _TOOL, _step("unknown", "s1")), hang=True))
+
+    result, _ = _run(max_turns=1)
+
+    assert result.error == "Reached maximum number of turns (1)"
+    assert result.attempts == 1 and len(started) == 1

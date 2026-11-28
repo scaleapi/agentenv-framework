@@ -43,6 +43,7 @@ def turn(opencode_bin, tmp_path, monkeypatch):
         monkeypatch.setenv(name, str(tmp_path / name.lower()))
     monkeypatch.setenv("PATH", f"{opencode_bin.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("LITELLM_API_KEY", "sk-fake")
+    monkeypatch.delenv("OPENCODE_API_ERROR_RETRIES", raising=False)
     monkeypatch.setattr(opencode_bridge, "SESSIONS_ROOT", str(tmp_path / "sessions"))
     monkeypatch.setattr(opencode_bridge, "_RETRY_BACKOFF_S", (0,))
     (tmp_path / "work").mkdir()
