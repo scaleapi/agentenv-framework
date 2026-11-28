@@ -7,6 +7,7 @@ Every document store must pass every case in ``CASES``.
 """
 
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -18,24 +19,23 @@ from agent_env.eval.instance import (
     EvalInstanceStatus,
     EvalSettings,
     EvalSource,
-    Lineage,
     RunnerDeclarations,
-    Slot,
     SlotState,
     SourceKind,
+    attempt_key,
     new_eval_instance_id,
     planned_slots,
     slot_id,
 )
+from agent_env.eval.instance_store import LeaseHeldError, LeaseLostError, StaleAttemptError
 from agent_env.store import DuplicateKeyError, Filter, UpdateSpec
+
+T0 = datetime(2026, 11, 28, 12, tzinfo=timezone.utc)
+LEASE = timedelta(seconds=instance_store.DRIVER_LEASE_SECONDS)
 
 
 def an_eval_instance_and_its_slots_round_trip(root):
-    instance = _instance(root, status=EvalInstanceStatus.RUNNING, intent_lock={"task": {"id": "t", "version": 2}},
-                         framework={"agentenv-framework": "0.9.1", "result_rules_version": 0},
-                         summary={"slots_rev": 0}, driver={"host": "h", "pid": 1, "seen": "2026-11-27T00:00:00+00:00"},
-                         lineage=Lineage(rerun_of=f"{root}-before", not_like_for_like=True), created_by="me",
-                         invocation_id="inv-1")
+    instance = _instance(root, status=EvalInstanceStatus.RUNNING, settings=EvalSettings(k=2))
     slots = planned_slots(instance.id, [(f"{root}/tasks/a", 2), (f"{root}/tasks/b", 5)], k=2)
     instance_store.create_eval_instance(instance, slots)
 
@@ -46,100 +46,153 @@ def an_eval_instance_and_its_slots_round_trip(root):
     assert instance_store.get_eval_instance(f"{root}-missing0") is None
 
 
-def slot_ids_name_the_task_version_and_replica_counted_from_one(root):
+def slot_and_attempt_ids_count_from_one(root):
     instance = created_instance(root, k=3)
-    assert [slot.id for slot in instance_store.get_slots(instance.id)] == [
-        f"{root}/tasks/a@2#1", f"{root}/tasks/a@2#2", f"{root}/tasks/a@2#3"]
-    with pytest.raises(ValueError):
-        slot_id(f"{root}/tasks/a", 2, 0)
-    with pytest.raises(ValueError):
-        planned_slots(instance.id, [(f"{root}/tasks/a", 2)], k=0)
-    with pytest.raises(ValueError):
-        planned_slots(instance.id, [(f"{root}/tasks/a", 2), (f"{root}/tasks/b", 1), (f"{root}/tasks/a", 2)], k=1)
+    slot = f"{root}/tasks/a@2#1"
+    assert [s.id for s in instance_store.get_slots(instance.id)] == [slot, f"{root}/tasks/a@2#2", f"{root}/tasks/a@2#3"]
+    assert attempt_key(instance.id, slot, 1) == f"{instance.id}:{slot}:1" != attempt_key(instance.id, slot, 2)
+    for refused in (lambda: slot_id(f"{root}/tasks/a", 2, 0), lambda: attempt_key(instance.id, slot, 0),
+                    lambda: planned_slots(instance.id, [(f"{root}/tasks/a", 2)], k=0),
+                    lambda: planned_slots(instance.id, [(f"{root}/tasks/a", 2), (f"{root}/tasks/a", 2)], k=1)):
+        with pytest.raises(ValueError):
+            refused()
     assert len(planned_slots(instance.id, [(f"{root}/tasks/a", 2), (f"{root}/tasks/a", 3)], k=2)) == 4
 
 
-def an_attempt_is_added_after_the_earlier_ones_and_never_replaces_them(root):
+def one_process_drives_an_eval_instance_at_a_time(root):
+    """Another process takes the lease only once its holder stops renewing it; every write under the lease it lost is
+    refused, and releasing the lease moves the epoch on too."""
     instance = created_instance(root)
     slot = f"{root}/tasks/a@2#1"
+    assert instance_store.take_driver(instance.id, "first", now=T0) == 1
+    assert instance_store.take_driver(instance.id, "first", now=T0) == 1
+    with pytest.raises(LeaseHeldError):
+        instance_store.take_driver(instance.id, "second", now=T0 + LEASE)
+    instance_store.renew_driver(instance.id, 1, "first", now=T0 + LEASE / 2)
+    with pytest.raises(LeaseHeldError):
+        instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 1.2)
+    assert instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 1.6) == 2
+
+    for stale_write in (
+        lambda: instance_store.renew_driver(instance.id, 1, "first"),
+        lambda: instance_store.update_eval_instance(instance.id, 1, status=EvalInstanceStatus.RUNNING),
+        lambda: instance_store.release_driver(instance.id, 1, status=EvalInstanceStatus.FINISHED),
+        lambda: instance_store.append_attempt(instance.id, slot, _attempt("late"), n=1, epoch=1),
+    ):
+        with pytest.raises(LeaseLostError):
+            stale_write()
+    held = instance_store.get_eval_instance(instance.id)
+    assert (held.driver.holder, held.driver_epoch, held.status) == ("second", 2, EvalInstanceStatus.PLANNING)
+    assert instance_store.get_slot(instance.id, slot).attempts == []
+
+    instance_store.release_driver(instance.id, 2, status=EvalInstanceStatus.FINISHED)
+    instance_store.release_driver(instance.id, 2, status=EvalInstanceStatus.FINISHED)
+    released = instance_store.get_eval_instance(instance.id)
+    assert (released.driver, released.driver_epoch, released.status) == (None, 3, EvalInstanceStatus.FINISHED)
+    with pytest.raises(LeaseLostError):
+        instance_store.append_attempt(instance.id, slot, _attempt("late"), n=1, epoch=2)
+    assert instance_store.take_driver(instance.id, "third", now=T0 + LEASE * 1.7) == 4
+    with pytest.raises(LookupError):
+        instance_store.take_driver(f"{root}-missing0", "first")
+
+
+def a_slot_written_under_a_later_epoch_refuses_an_earlier_one(root):
+    """As when a driver read the instance's epoch just before another took the lease over, and writes the slot after
+    its successor did."""
+    instance, epoch = driven_instance(root)
+    slot = f"{root}/tasks/a@2#1"
+    get_config().get_document_store().update(
+        instance_store.EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=instance.id, id=slot),
+        UpdateSpec(set={"epoch": epoch + 2}))
+    with pytest.raises(LeaseLostError):
+        instance_store.append_attempt(instance.id, slot, _attempt("late"), n=1, epoch=epoch)
+    assert instance_store.get_slot(instance.id, slot).attempts == []
+
+
+def attempts_are_numbered_and_never_replace_earlier_ones(root):
+    instance, epoch = driven_instance(root, k=2)
+    slot, other = f"{root}/tasks/a@2#1", f"{root}/tasks/a@2#2"
     first, second = _attempt("first"), _attempt("second")
 
-    assert instance_store.append_attempt(instance.id, slot, first).attempts == [first]
-    instance_store.record_slot(instance.id, slot, SlotState.INTERRUPTED, {"result": "ungraded", "cause": "interrupted"},
-                               run_id=first.run_id)
-    instance_store.append_attempt(instance.id, slot, second)
-    graded = instance_store.record_slot(instance.id, slot, SlotState.GRADED, {"result": "passed"}, run_id=second.run_id)
+    assert instance_store.append_attempt(instance.id, slot, first, n=1, epoch=epoch).attempts == [first]
+    for sent_again in (1, 2):  # as a retry that read the slot again after its first send landed would number it
+        assert instance_store.append_attempt(instance.id, slot, first, n=sent_again, epoch=epoch).attempts == [first]
+    assert instance_store.get_slot(instance.id, slot).state is SlotState.RUNNING
+    interrupted = {"cause": "interrupted"}
+    instance_store.end_attempt(instance.id, slot, first.run_id, SlotState.INTERRUPTED, interrupted, epoch=epoch)
+    for taken_or_skipped in (1, 3, 0):
+        with pytest.raises(StaleAttemptError):
+            instance_store.append_attempt(instance.id, slot, second, n=taken_or_skipped, epoch=epoch)
+    instance_store.append_attempt(instance.id, slot, second, n=2, epoch=epoch)
+    instance_store.end_attempt(instance.id, slot, second.run_id, SlotState.GRADED, {"result": "passed"}, epoch=epoch)
+    graded = instance_store.end_attempt(instance.id, slot, second.run_id, SlotState.GRADED, {"result": "passed"},
+                                        epoch=epoch)
 
-    assert graded.attempts == [first, second]
-    assert (graded.state, graded.result) == (SlotState.GRADED, {"result": "passed"})
+    assert [(a.run_id, a.state, a.result) for a in graded.attempts] == [
+        (first.run_id, SlotState.INTERRUPTED, interrupted), (second.run_id, SlotState.GRADED, {"result": "passed"})]
+    assert (graded.state, graded.result, graded.epoch) == (SlotState.GRADED, {"result": "passed"}, epoch)
     assert instance_store.get_slot(instance.id, slot) == graded
 
-
-def an_attempt_sent_again_is_not_added_twice(root):
-    """As when a write that landed is retried because its answer was lost."""
-    instance = created_instance(root)
-    slot = f"{root}/tasks/a@2#1"
-    first = _attempt("first")
-    instance_store.append_attempt(instance.id, slot, first)
-    assert instance_store.append_attempt(instance.id, slot, first).attempts == [first]
+    reused = Attempt(run_id="run-reused", instance_id="task-reused", state=SlotState.GRADED, result={"result": "passed"})
+    assert instance_store.append_attempt(instance.id, other, reused, n=1, epoch=epoch).state is SlotState.GRADED
+    with pytest.raises(ValueError):
+        instance_store.append_attempt(instance.id, other, Attempt("run-x", "task-x", state=SlotState.RUNNING), n=2,
+                                      epoch=epoch)
 
 
 def a_result_lands_only_for_the_slots_last_attempt(root):
     """So a late result from an attempt a retry replaced never overwrites the slot."""
-    instance = created_instance(root, k=2)
+    instance, epoch = driven_instance(root, k=2)
     slot, untouched = f"{root}/tasks/a@2#1", f"{root}/tasks/a@2#2"
     first, second = _attempt("first"), _attempt("second")
-    instance_store.append_attempt(instance.id, slot, first)
-    instance_store.append_attempt(instance.id, slot, second)
+    instance_store.append_attempt(instance.id, slot, first, n=1, epoch=epoch)
+    instance_store.append_attempt(instance.id, slot, second, n=2, epoch=epoch)
 
-    for stale in (first.run_id, None, "run-never"):
-        with pytest.raises(instance_store.StaleAttemptError):
-            instance_store.record_slot(instance.id, slot, SlotState.GRADED, {"result": "passed"}, run_id=stale)
+    for stale in (first.run_id, "run-never"):
+        with pytest.raises(StaleAttemptError):
+            instance_store.end_attempt(instance.id, slot, stale, SlotState.GRADED, epoch=epoch)
+    with pytest.raises(StaleAttemptError):
+        instance_store.end_attempt(instance.id, untouched, first.run_id, SlotState.GRADED, epoch=epoch)
+    for not_an_end in (SlotState.RUNNING, SlotState.PLANNED):
+        with pytest.raises(ValueError):
+            instance_store.end_attempt(instance.id, slot, second.run_id, not_an_end, epoch=epoch)
     assert instance_store.get_slot(instance.id, slot).state is SlotState.RUNNING
-    with pytest.raises(instance_store.StaleAttemptError):
-        instance_store.record_slot(instance.id, untouched, SlotState.GRADED, run_id=first.run_id)
-    assert instance_store.record_slot(instance.id, untouched, SlotState.NOT_RUN_BUDGET, run_id=None).state is (
-        SlotState.NOT_RUN_BUDGET)
+    assert instance_store.get_slot(instance.id, untouched).state is SlotState.PLANNED
+    with pytest.raises(LookupError):
+        instance_store.end_attempt(instance.id, f"{root}/tasks/never@1#1", "run-never", SlotState.GRADED, epoch=epoch)
 
 
-def a_summary_is_current_only_when_no_slot_write_is_unfinished(root):
-    """read_slots stamps slots only when no write was unfinished while it read them, and a summary is current only at
-    settled_rev: a write begun since moves slots_rev, and one whose writer died keeps slots_writing above zero."""
-    instance = created_instance(root)
+def a_summary_is_final_once_no_driver_holds_the_eval_instance(root):
+    """While a driver holds the lease its summary is progress; the one it releases the lease with is final."""
+    instance, epoch = driven_instance(root)
+    instance_store.update_eval_instance(instance.id, epoch, status=EvalInstanceStatus.RUNNING, summary={"graded": 0})
+    running = instance_store.get_eval_instance(instance.id)
+    assert (running.status, running.summary, running.final_summary) == (EvalInstanceStatus.RUNNING, {"graded": 0}, None)
+
+    instance_store.release_driver(instance.id, epoch, status=EvalInstanceStatus.FINISHED, summary={"graded": 1})
+    finished = instance_store.get_eval_instance(instance.id)
+    assert (finished.status, finished.final_summary) == (EvalInstanceStatus.FINISHED, {"graded": 1})
+
+    instance_store.take_driver(instance.id, "a review")
+    assert instance_store.get_eval_instance(instance.id).final_summary is None
+
+
+def each_eval_instance_keeps_its_own_slots_and_lease(root):
+    first, epoch = driven_instance(root)
+    second = created_instance(root)
     slot = f"{root}/tasks/a@2#1"
-    assert instance_store.read_slots(instance.id).stamp == 0
-    instance_store.append_attempt(instance.id, slot, _attempt("first"))
-    assert instance_store.read_slots(instance.id).stamp == instance_store.get_eval_instance(instance.id).settled_rev() == 1
-    with pytest.raises(LookupError):
-        instance_store.record_slot(instance.id, f"{root}/tasks/never@1#1", SlotState.GRADED, run_id=None)
-    with pytest.raises(instance_store.StaleAttemptError):
-        instance_store.record_slot(instance.id, slot, SlotState.GRADED, run_id="run-never")
-    refused = instance_store.get_eval_instance(instance.id)
-    assert (refused.slots_rev, refused.slots_writing, refused.settled_rev()) == (3, 0, 3)
+    instance_store.append_attempt(first.id, slot, _attempt("first"), n=1, epoch=epoch)
 
-    get_config().get_document_store().update(  # what a writer that died mid-write leaves
-        instance_store.EVAL_INSTANCES_COLLECTION, Filter.of(id=instance.id), UpdateSpec(inc={"slots_writing": 1}))
-    assert instance_store.read_slots(instance.id).stamp is None
-    assert instance_store.get_eval_instance(instance.id).settled_rev() is None
-    with pytest.raises(LookupError):
-        instance_store.append_attempt(f"{root}-missing0", slot, _attempt("x"))
-    with pytest.raises(LookupError):
-        instance_store.read_slots(f"{root}-missing0")
-
-
-def each_eval_instance_keeps_its_own_slots(root):
-    first, second = created_instance(root), created_instance(root)
-    slot = f"{root}/tasks/a@2#1"
-    instance_store.record_slot(first.id, slot, SlotState.CANCELLED, run_id=None)
-
-    assert instance_store.get_slot(first.id, slot).state is SlotState.CANCELLED
+    assert instance_store.get_slot(first.id, slot).state is SlotState.RUNNING
     assert instance_store.get_slot(second.id, slot).state is SlotState.PLANNED
     assert {s.eval_instance_id for s in instance_store.get_slots(second.id)} == {second.id}
+    with pytest.raises(LeaseLostError):
+        instance_store.append_attempt(second.id, slot, _attempt("first"), n=1, epoch=epoch)
 
 
 def a_creation_stopped_partway_is_not_seen_and_running_it_again_finishes_it(root):
     """The slots are written before the instance, so slots left without one are read by nobody."""
-    instance = _instance(root)
+    instance = _instance(root, settings=EvalSettings(k=2))
     slots = planned_slots(instance.id, [(f"{root}/tasks/a", 2), (f"{root}/tasks/b", 2)], k=2)
     instance_store.ensure_indexes()
     for slot in slots[:3]:
@@ -147,12 +200,12 @@ def a_creation_stopped_partway_is_not_seen_and_running_it_again_finishes_it(root
 
     assert instance_store.get_eval_instance(instance.id) is None
     assert instance.id not in [i.id for i in instance_store.list_eval_instances(eval_id=root)]
-    with pytest.raises(LookupError):
-        instance_store.get_slots(instance.id)
-    with pytest.raises(LookupError):
-        instance_store.get_slot(instance.id, slots[0].id)
-    with pytest.raises(LookupError):
-        instance_store.append_attempt(instance.id, slots[0].id, _attempt("early"))
+    for unrecorded in (lambda: instance_store.get_slots(instance.id),
+                       lambda: instance_store.get_slot(instance.id, slots[0].id),
+                       lambda: instance_store.take_driver(instance.id, "early"),
+                       lambda: instance_store.append_attempt(instance.id, slots[0].id, _attempt("early"), n=1, epoch=0)):
+        with pytest.raises(LookupError):
+            unrecorded()
 
     instance_store.create_eval_instance(instance, slots)
     instance_store.create_eval_instance(instance, slots)
@@ -163,7 +216,6 @@ def a_creation_stopped_partway_is_not_seen_and_running_it_again_finishes_it(root
 def a_different_record_under_a_recorded_id_is_refused_and_writes_nothing(root):
     instance = created_instance(root)
     planned = planned_slots(instance.id, [(f"{root}/tasks/a", 2)], k=1)
-    slot = planned[0].id
     more = planned_slots(instance.id, [(f"{root}/tasks/a", 2), (f"{root}/tasks/b", 2)], k=2)
     for differing in ((_instance(root, id=instance.id, settings=EvalSettings(k=9)), more), (instance, more), (instance, [])):
         with pytest.raises(DuplicateKeyError):
@@ -171,26 +223,35 @@ def a_different_record_under_a_recorded_id_is_refused_and_writes_nothing(root):
     assert instance_store.get_slots(instance.id) == planned
     assert instance_store.get_eval_instance(instance.id) == instance
 
-    instance_store.append_attempt(instance.id, slot, _attempt("first"))
+    epoch = instance_store.take_driver(instance.id, "first")
+    instance_store.append_attempt(instance.id, planned[0].id, _attempt("first"), n=1, epoch=epoch)
     with pytest.raises(DuplicateKeyError):
         instance_store.create_eval_instance(instance, planned)
-    assert len(instance_store.get_slot(instance.id, slot).attempts) == 1
+    assert len(instance_store.get_slot(instance.id, planned[0].id).attempts) == 1
 
 
-def a_record_is_stored_as_json_so_a_retry_compares_equal(root):
-    """Tuples become lists and keys text on every backend alike; what JSON can't hold is refused before any write."""
-    instance = _instance(root, intent_lock={"pins": ("a", 1)}, settings=EvalSettings(k=1, overrides={7: "seven"}))
-    slots = planned_slots(instance.id, [(f"{root}/tasks/a", 2)], k=1)
-    instance_store.create_eval_instance(instance, slots)
-    instance_store.create_eval_instance(instance, slots)
-    stored = instance_store.get_eval_instance(instance.id)
-    assert (stored.intent_lock, stored.settings.overrides) == ({"pins": ["a", 1]}, {"7": "seven"})
+def results_and_summaries_are_stored_as_json_without_per_run_secrets(root):
+    """Tuples become lists and keys text on every backend alike, and what JSON can't hold is refused before any
+    write. Per-run secrets are stripped as the run index strips them; a bare env: or secret: reference names one and is
+    kept."""
+    instance, epoch = driven_instance(root)
+    slot = f"{root}/tasks/a@2#1"
+    run = _attempt("first")
+    instance_store.append_attempt(instance.id, slot, run, n=1, epoch=epoch)
+    result = {"pins": ("a", 1), 7: "seven",
+              "overrides": {"litellm_api_key": "sk-not-stored", "judge_litellm_api_key": "env:JUDGE_KEY"}}
+    ended = instance_store.end_attempt(instance.id, slot, run.run_id, SlotState.GRADED, result, epoch=epoch)
+    assert ended.result == {"pins": ["a", 1], "7": "seven", "overrides": {"judge_litellm_api_key": "env:JUDGE_KEY"}}
+    instance_store.update_eval_instance(instance.id, epoch, summary={"keys": ({"usersim_api_key": "sk-not-stored"},)})
+    assert instance_store.get_eval_instance(instance.id).summary == {"keys": [{}]}
 
     for unstorable in ({"seen": {"a"}}, {"score": float("nan")}):
-        bad = _instance(root, intent_lock=unstorable)
         with pytest.raises((TypeError, ValueError)):
-            instance_store.create_eval_instance(bad, planned_slots(bad.id, [(f"{root}/tasks/a", 2)], k=1))
-        assert instance_store.get_eval_instance(bad.id) is None
+            instance_store.end_attempt(instance.id, slot, run.run_id, SlotState.GRADED, unstorable, epoch=epoch)
+        with pytest.raises((TypeError, ValueError)):
+            instance_store.release_driver(instance.id, epoch, summary=unstorable)
+    assert instance_store.get_slot(instance.id, slot).result == ended.result
+    assert instance_store.get_eval_instance(instance.id).driver_epoch == epoch
 
 
 def a_slot_must_name_a_task_in_its_eval_instances_namespace(root):
@@ -200,21 +261,6 @@ def a_slot_must_name_a_task_in_its_eval_instances_namespace(root):
     with pytest.raises(ValueError):
         instance_store.create_eval_instance(instance, planned_slots(instance.id, [(elsewhere, 1)], k=1))
     assert instance_store.get_eval_instance(instance.id) is None
-
-
-def per_run_secrets_are_not_stored(root):
-    """As the run index strips them from a run's overrides; a bare env: or secret: reference names one and is kept."""
-    overrides = {"litellm_api_key": "sk-not-stored", "judge_litellm_api_key": "env:JUDGE_KEY", "judge_model": "m",
-                 "keys": ({"usersim_api_key": "sk-not-stored"},)}
-    instance = _instance(root, settings=EvalSettings(k=1, overrides=overrides))
-    instance_store.create_eval_instance(instance, planned_slots(instance.id, [(f"{root}/tasks/a", 2)], k=1))
-    instance_store.create_eval_instance(instance, planned_slots(instance.id, [(f"{root}/tasks/a", 2)], k=1))
-    graded = instance_store.record_slot(instance.id, f"{root}/tasks/a@2#1", SlotState.CANCELLED,
-                                        {"overrides": {"usersim_api_key": "sk-not-stored"}}, run_id=None)
-
-    stored = instance_store.get_eval_instance(instance.id).settings.overrides
-    assert stored == {"judge_litellm_api_key": "env:JUDGE_KEY", "judge_model": "m", "keys": [{}]}
-    assert graded.result == {"overrides": {}}
 
 
 def eval_instances_list_newest_first_and_by_eval(root):
@@ -233,58 +279,69 @@ def eval_instances_list_newest_first_and_by_eval(root):
 
 
 def an_unknown_status_state_kind_or_time_is_refused_when_written(root):
-    known = _instance(root)
-    unknown = [
-        (_instance(root, status="done"), None),
-        (_instance(root, source=EvalSource(kind="folder", eval_id=root)), None),
-        (_instance(root, created_at="2026-11-27T10:00:00"), None),
-        (_instance(root, created_at="yesterday"), None),
-        (known, Slot(known.id, f"{root}/tasks/a", 2, 1, state="passed")),
-    ]
-    for instance, slot in unknown:
+    for instance in (_instance(root, status="done"), _instance(root, source=EvalSource(kind="folder", eval_id=root)),
+                     _instance(root, created_at="2026-11-27T10:00:00"), _instance(root, created_at="yesterday")):
         with pytest.raises(ValueError):
-            instance_store.create_eval_instance(instance, [slot] if slot else [])
+            instance_store.create_eval_instance(instance, [])
         assert instance_store.get_eval_instance(instance.id) is None
-    instance = created_instance(root)
-    with pytest.raises(ValueError):
-        instance_store.record_slot(instance.id, f"{root}/tasks/a@2#1", "passed", run_id=None)
-    assert instance_store.get_slot(instance.id, f"{root}/tasks/a@2#1").state is SlotState.PLANNED
+
+    instance, epoch = driven_instance(root)
+    slot = f"{root}/tasks/a@2#1"
+    run = _attempt("first")
+    instance_store.append_attempt(instance.id, slot, run, n=1, epoch=epoch)
+    for unknown in (lambda: instance_store.end_attempt(instance.id, slot, run.run_id, "passed", epoch=epoch),
+                    lambda: instance_store.update_eval_instance(instance.id, epoch, status="done"),
+                    lambda: instance_store.release_driver(instance.id, epoch, status="done")):
+        with pytest.raises(ValueError):
+            unknown()
+    stored = instance_store.get_eval_instance(instance.id)
+    assert (stored.status, stored.driver_epoch) == (EvalInstanceStatus.PLANNING, epoch)
+    assert instance_store.get_slot(instance.id, slot).state is SlotState.RUNNING
 
 
-def a_record_a_newer_version_wrote_still_loads(root):
-    """Several versions share a store, so values this one doesn't know load as stored rather than failing a listing."""
+def a_record_a_newer_version_wrote_loads_and_keeps_what_this_one_doesnt_know(root):
+    """Several versions share a store, so values this one doesn't know load as stored rather than failing a listing,
+    and a write by this version leaves the fields it doesn't know in place."""
     instance = created_instance(root)
     docs = get_config().get_document_store()
-    newer = {**instance.to_dict(), "id": f"{instance.id}n", "status": "paused", "created_at": "2026-11-27 10:00:00",
-             "source": {**instance.source.to_dict(), "kind": "workspace"}}
-    docs.insert(instance_store.EVAL_INSTANCES_COLLECTION, newer)
+    newer_id = f"{instance.id}n"
+    docs.insert(instance_store.EVAL_INSTANCES_COLLECTION, {
+        **instance.to_dict(), "id": newer_id, "status": "paused", "created_at": "2026-11-27 10:00:00",
+        "source": {**instance.source.to_dict(), "kind": "workspace"}, "labels": ["nightly"]})
     docs.insert(instance_store.EVAL_SLOTS_COLLECTION, {
-        **planned_slots(newer["id"], [(f"{root}/tasks/a", 2)], k=1)[0].to_dict(), "id": "a newer scheme's id",
-        "state": "queued"})
+        **planned_slots(newer_id, [(f"{root}/tasks/a", 2)], k=1)[0].to_dict(), "id": "a newer scheme's id",
+        "attempts": [{"run_id": "run-1", "instance_id": "task-1", "state": "queued", "cost": 1.5}], "flags": ["x"]})
 
-    loaded = instance_store.get_eval_instance(newer["id"])
+    loaded = instance_store.get_eval_instance(newer_id)
     assert (loaded.status, loaded.source.kind, loaded.created_at) == ("paused", "workspace", "2026-11-27 10:00:00")
-    assert newer["id"] in [i.id for i in instance_store.list_eval_instances(eval_id=root)]
-    [slot] = instance_store.get_slots(newer["id"])
+    assert newer_id in [i.id for i in instance_store.list_eval_instances(eval_id=root)]
+    [slot] = instance_store.get_slots(newer_id)
     assert (slot.id, slot.state) == ("a newer scheme's id", "queued")
+
+    epoch = instance_store.take_driver(newer_id, "this version")
+    instance_store.end_attempt(newer_id, slot.id, "run-1", SlotState.GRADED, {"result": "passed"}, epoch=epoch)
+    instance_store.update_eval_instance(newer_id, epoch, summary={"graded": 1})
+    kept = docs.find_one(instance_store.EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=newer_id, id=slot.id))
+    assert (kept["flags"], kept["attempts"][0]["cost"], kept["attempts"][0]["state"]) == (["x"], 1.5, "graded")
+    assert docs.find_one(instance_store.EVAL_INSTANCES_COLLECTION, Filter.of(id=newer_id))["labels"] == ["nightly"]
 
 
 CASES = [
     an_eval_instance_and_its_slots_round_trip,
-    slot_ids_name_the_task_version_and_replica_counted_from_one,
-    an_attempt_is_added_after_the_earlier_ones_and_never_replaces_them,
-    an_attempt_sent_again_is_not_added_twice,
+    slot_and_attempt_ids_count_from_one,
+    one_process_drives_an_eval_instance_at_a_time,
+    a_slot_written_under_a_later_epoch_refuses_an_earlier_one,
+    attempts_are_numbered_and_never_replace_earlier_ones,
     a_result_lands_only_for_the_slots_last_attempt,
-    a_summary_is_current_only_when_no_slot_write_is_unfinished,
-    each_eval_instance_keeps_its_own_slots,
+    a_summary_is_final_once_no_driver_holds_the_eval_instance,
+    each_eval_instance_keeps_its_own_slots_and_lease,
     a_creation_stopped_partway_is_not_seen_and_running_it_again_finishes_it,
     a_different_record_under_a_recorded_id_is_refused_and_writes_nothing,
-    a_record_is_stored_as_json_so_a_retry_compares_equal,
+    results_and_summaries_are_stored_as_json_without_per_run_secrets,
     a_slot_must_name_a_task_in_its_eval_instances_namespace,
-    per_run_secrets_are_not_stored,
     eval_instances_list_newest_first_and_by_eval,
     an_unknown_status_state_kind_or_time_is_refused_when_written,
-    a_record_a_newer_version_wrote_still_loads,
+    a_record_a_newer_version_wrote_loads_and_keeps_what_this_one_doesnt_know,
 ]
 
 
@@ -292,7 +349,7 @@ def _instance(root, **fields) -> EvalInstance:
     return EvalInstance(**{
         "id": new_eval_instance_id(root),
         "source": EvalSource(kind=SourceKind.EVAL, eval_id=root, eval_version=3),
-        "settings": EvalSettings(k=2, max_concurrency=4, overrides={"judge_model": "m"}),
+        "settings": EvalSettings(k=1),
         "runner": RunnerDeclarations(type="local"),
         "created_at": "2026-11-27T10:00:00+00:00",
         **fields,
@@ -300,11 +357,16 @@ def _instance(root, **fields) -> EvalInstance:
 
 
 def created_instance(root, k=1, **fields) -> EvalInstance:
-    instance = _instance(root, **fields)
+    instance = _instance(root, settings=EvalSettings(k=k), **fields)
     instance_store.create_eval_instance(instance, planned_slots(instance.id, [(f"{root}/tasks/a", 2)], k=k))
     return instance
 
 
+def driven_instance(root, k=1) -> tuple[EvalInstance, int]:
+    """A created eval instance and the epoch of a lease taken on it."""
+    instance = created_instance(root, k=k)
+    return instance, instance_store.take_driver(instance.id, f"driver-{uuid.uuid4().hex[:8]}")
+
+
 def _attempt(name) -> Attempt:
-    return Attempt(run_id=f"run-{name}-{uuid.uuid4().hex[:8]}", instance_id=f"task-{name}",
-                   submitted_at="2026-11-27T10:00:00+00:00")
+    return Attempt(run_id=f"run-{name}-{uuid.uuid4().hex[:8]}", instance_id=f"task-{name}")
