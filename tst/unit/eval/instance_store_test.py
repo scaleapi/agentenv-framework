@@ -1,11 +1,14 @@
 """Eval instances and their slots: the conformance kit on SQLite and through namespace routing, where an ``@local`` or
 ``@hf`` eval's records land in this machine's local store and a registry eval's in the configured one."""
 
+import dataclasses
+
 import pytest
 
 from agent_env.config import configure, get_config, reset_config
 from agent_env.eval import instance_store
 from agent_env.eval.instance import (
+    Attempt,
     EvalInstance,
     EvalInstanceStatus,
     EvalSettings,
@@ -142,6 +145,34 @@ def test_a_record_written_before_later_fields_still_loads():
         EvalInstanceStatus.PLANNING, EvalSettings(), Lineage(), 0)
     slot = Slot.from_dict({"eval_instance_id": instance.id, "task_id": "t", "task_version": 1, "replica": 1})
     assert (slot.id, slot.state, slot.attempts, slot.result) == ("t@1#1", SlotState.PLANNED, [], None)
+
+
+def test_every_field_of_every_record_survives_a_round_trip():
+    """The records' to_dict and from_dict are written by hand, so each sample sets every field away from its default
+    and must come back equal: a field either one leaves out fails here."""
+    at = "2026-11-27T10:00:00.000000+00:00"
+    attempt = Attempt(run_id="run-1", instance_id="tasks/a-abcd1234", submitted_at=at)
+    source = EvalSource(kind=SourceKind.BUNDLE, eval_id=LOCAL_EVAL, eval_version=2, ref="./bench",
+                        content_hash="sha256:ab", tasks=[{"task_id": "tasks/a", "task_version": 1}])
+    settings = EvalSettings(k=3, max_concurrency=8, max_cost_usd=2.5, min_passing_score=0.5, grade="judge",
+                            fail_under=0.7, overrides={"judge_model": "m"})
+    runner = RunnerDeclarations(type="hub", runs_outlive_submitter=True, retries_infra=True)
+    lineage = Lineage(rerun_of="evals/a-1", regrade_of="evals/a-2", not_like_for_like=True)
+    samples = [
+        source, settings, runner, lineage, attempt,
+        Slot(eval_instance_id="evals/a-3", task_id="tasks/a", task_version=4, replica=2, state=SlotState.GRADED,
+             attempts=[attempt], result={"result": "passed"}, rev=3, id="tasks/a@4#2 as stored"),
+        EvalInstance(id="evals/a-3", source=source, settings=settings, runner=runner, created_at=at,
+                     status=EvalInstanceStatus.FINISHED, intent_lock={"task": "tasks/a"}, framework={"core": "1"},
+                     summary={"stamp": 5}, driver={"pid": 1}, lineage=lineage, created_by="me", invocation_id="inv-1",
+                     slots_rev=5, slots_writing=1, rev=2),
+    ]
+    for sample in samples:
+        for f in dataclasses.fields(sample):
+            default = f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
+            assert default is dataclasses.MISSING or getattr(sample, f.name) != default, (type(sample), f.name)
+            assert f.name in sample.to_dict(), (type(sample), f.name)
+        assert type(sample).from_dict(sample.to_dict()) == sample
 
 
 def test_an_eval_instance_records_what_its_runner_declared():

@@ -91,7 +91,7 @@ def slot_id(task_id: str, task_version: int, replica: int) -> str:
 class EvalSource:
     """What the eval instance runs: a stored eval, a bundle's eval, or tasks named on their own."""
 
-    kind: SourceKind
+    kind: SourceKind | str
     eval_id: Optional[str] = None
     eval_version: Optional[int] = None
     ref: Optional[str] = None
@@ -183,14 +183,16 @@ class EvalInstance:
 
     ``intent_lock`` is what every run was pinned to before the first submit, ``framework`` the versions that planned
     it, ``summary`` a cache of the slots' results stamped with the ``slots_rev`` it was computed at, and ``driver``
-    the process driving it. ``slots_rev`` counts slot writes; ``rev`` counts writes to this record."""
+    the process driving it. ``slots_rev`` counts slot writes begun and ``slots_writing`` those not yet finished, which
+    a writer that died leaves above zero; ``rev`` counts writes to this record. ``status`` keeps a value this version
+    doesn't know as the string stored, as ``Slot.state`` and ``EvalSource.kind`` do."""
 
     id: str
     source: EvalSource
     settings: EvalSettings
     runner: RunnerDeclarations
     created_at: str
-    status: EvalInstanceStatus = EvalInstanceStatus.PLANNING
+    status: EvalInstanceStatus | str = EvalInstanceStatus.PLANNING
     intent_lock: dict[str, Any] = field(default_factory=dict)
     framework: dict[str, Any] = field(default_factory=dict)
     summary: Optional[dict[str, Any]] = None
@@ -291,7 +293,7 @@ class Slot:
     task_id: str
     task_version: int
     replica: int
-    state: SlotState = SlotState.PLANNED
+    state: SlotState | str = SlotState.PLANNED
     attempts: list[Attempt] = field(default_factory=list)
     result: Optional[dict[str, Any]] = None
     rev: int = 0

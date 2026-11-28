@@ -22,7 +22,7 @@ registry eval's in the configured one.
 from __future__ import annotations
 
 import json
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, NamedTuple, Optional
 
 from agent_env.config import get_config
 from agent_env.eval.instance import Attempt, EvalInstance, Slot, SlotState
@@ -38,6 +38,14 @@ _indexed = None
 
 class StaleAttemptError(RuntimeError):
     """A result recorded for an attempt that is no longer the slot's last."""
+
+
+class SlotsRead(NamedTuple):
+    """An eval instance's slots, replica 1 of each task first, and the ``slots_rev`` a summary of them is stamped with:
+    None when a slot write was unfinished while they were read, since a summary of them would miss it."""
+
+    stamp: Optional[int]
+    slots: list[Slot]
 
 
 def _docs():
@@ -120,25 +128,18 @@ def list_eval_instances(eval_id: Optional[str] = None, limit: int = 50, offset: 
 
 def get_slots(eval_instance_id: str) -> list[Slot]:
     """Every slot of the eval instance, replica 1 of each task first."""
-    return read_slots(eval_instance_id)[1]
+    return read_slots(eval_instance_id).slots
 
 
-def read_slots(eval_instance_id: str) -> tuple[Optional[int], list[Slot]]:
-    """The eval instance's slots, with the ``slots_rev`` to stamp a summary of them with: None when a slot write was
-    unfinished while they were read, since a summary of them would miss it."""
-    before = _instance_doc(eval_instance_id)
+def read_slots(eval_instance_id: str) -> SlotsRead:
+    """The eval instance's slots with the stamp for a summary of them, from the instance as read before and after the
+    slots."""
+    before = _recorded(eval_instance_id)
     docs = _docs().query(EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id))
     slots = sorted((Slot.from_dict(doc) for doc in docs), key=lambda slot: (slot.replica, slot.task_id, slot.task_version))
-    after = _instance_doc(eval_instance_id)
+    after = _recorded(eval_instance_id)
     settled = [(doc.get("slots_rev", 0), doc.get("slots_writing", 0)) for doc in (before, after)]
-    return (settled[0][0] if settled[0] == settled[1] and settled[0][1] == 0 else None), slots
-
-
-def _instance_doc(eval_instance_id: str) -> dict:
-    doc = _docs().find_one(EVAL_INSTANCES_COLLECTION, Filter.of(id=eval_instance_id))
-    if doc is None:
-        raise LookupError(f"no eval instance {eval_instance_id}")
-    return doc
+    return SlotsRead(settled[0][0] if settled[0] == settled[1] and settled[0][1] == 0 else None, slots)
 
 
 def get_slot(eval_instance_id: str, slot_id: str) -> Optional[Slot]:
@@ -147,10 +148,13 @@ def get_slot(eval_instance_id: str, slot_id: str) -> Optional[Slot]:
     return Slot.from_dict(doc) if doc else None
 
 
-def _recorded(eval_instance_id: str) -> None:
-    """Refuse an eval instance that isn't recorded, so no reader takes up the slots a stopped creation left behind."""
-    if _docs().find_one(EVAL_INSTANCES_COLLECTION, Filter.of(id=eval_instance_id)) is None:
+def _recorded(eval_instance_id: str) -> dict:
+    """The eval instance's document, refused when it isn't recorded, so no reader takes up the slots a stopped
+    creation left behind."""
+    doc = _docs().find_one(EVAL_INSTANCES_COLLECTION, Filter.of(id=eval_instance_id))
+    if doc is None:
         raise LookupError(f"no eval instance {eval_instance_id}")
+    return doc
 
 
 def append_attempt(eval_instance_id: str, slot_id: str, attempt: Attempt) -> Slot:

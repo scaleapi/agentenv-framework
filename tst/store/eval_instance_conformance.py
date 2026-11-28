@@ -107,9 +107,9 @@ def a_summary_is_current_only_when_no_slot_write_is_unfinished(root):
     settled_rev: a write begun since moves slots_rev, and one whose writer died keeps slots_writing above zero."""
     instance = created_instance(root)
     slot = f"{root}/tasks/a@2#1"
-    assert instance_store.read_slots(instance.id)[0] == 0
+    assert instance_store.read_slots(instance.id).stamp == 0
     instance_store.append_attempt(instance.id, slot, _attempt("first"))
-    assert instance_store.read_slots(instance.id)[0] == instance_store.get_eval_instance(instance.id).settled_rev() == 1
+    assert instance_store.read_slots(instance.id).stamp == instance_store.get_eval_instance(instance.id).settled_rev() == 1
     with pytest.raises(LookupError):
         instance_store.record_slot(instance.id, f"{root}/tasks/never@1#1", SlotState.GRADED, run_id=None)
     with pytest.raises(instance_store.StaleAttemptError):
@@ -119,7 +119,7 @@ def a_summary_is_current_only_when_no_slot_write_is_unfinished(root):
 
     get_config().get_document_store().update(  # what a writer that died mid-write leaves
         instance_store.EVAL_INSTANCES_COLLECTION, Filter.of(id=instance.id), UpdateSpec(inc={"slots_writing": 1}))
-    assert instance_store.read_slots(instance.id)[0] is None
+    assert instance_store.read_slots(instance.id).stamp is None
     assert instance_store.get_eval_instance(instance.id).settled_rev() is None
     with pytest.raises(LookupError):
         instance_store.append_attempt(f"{root}-missing0", slot, _attempt("x"))

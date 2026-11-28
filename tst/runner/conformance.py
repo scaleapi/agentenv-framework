@@ -161,10 +161,9 @@ async def _until_ended(runner, run_id):
 
 async def _submit_from_a_process_that_exits(task, runner) -> str:
     """The run id a second process submitted ``task`` under, with a runner of ``runner``'s type, before it exited."""
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(_REPO), os.environ.get("PYTHONPATH"))))}
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "tst.runner.conformance", type(runner).__module__, type(runner).__qualname__, task.id,
-        str(task.version), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
+        str(task.version), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=child_env())
     out, err = await asyncio.wait_for(process.communicate(), ENDED_WITHIN_SECONDS)
     assert process.returncode == 0, err.decode()[-2000:]
     return next(line for line in out.decode().splitlines() if line.startswith(_RUN_ID)).removeprefix(_RUN_ID)
@@ -181,6 +180,11 @@ async def _submit_and_leave(module: str, qualname: str, task_id: str, task_versi
     await _until(runner, handle.run_id, lambda record: record.status is not RunStatus.QUEUED)
     print(f"{_RUN_ID}{handle.run_id}", flush=True)
     os._exit(0)
+
+
+def child_env() -> dict[str, str]:
+    """This process's environment, with the repository on ``PYTHONPATH`` so a child can import ``tst``."""
+    return {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(_REPO), os.environ.get("PYTHONPATH"))))}
 
 
 def register_step() -> None:
