@@ -271,6 +271,20 @@ def test_an_error_that_cuts_a_step_short_is_that_steps():
     assert step["metrics"]["prompt_tokens"] == 1020
 
 
+
+def test_a_turn_the_bridge_resumed_marks_the_resumed_attempts_steps():
+    """The endpoint broke the first attempt's stream mid-step, and the bridge resumed the session: the cut step keeps
+    its error, and the resumed attempt's steps are attempt 2's."""
+    feed = Feed().turn().call().start("msg_1").tool("msg_1", "call_1")
+    feed.error("stream broke", name="UnknownError", status=None)
+    feed.records.append(Fed({"type": "agentenv.attempt", "attempt": 2}, aux="attempt"))
+    feed.call(1030, 23).start("msg_2").text("msg_2", "done").finish("msg_2", inputs=430, output=23)
+    cut, resumed = agent_steps(run(feed, finals=["done"]).document)
+
+    assert profile_of(cut)["error"]["message"] == "UnknownError: stream broke"
+    assert "attempt" not in profile_of(cut) and profile_of(resumed)["attempt"] == 2
+    assert resumed["message"] == "done"
+
 def test_a_task_call_is_a_sub_agent_with_a_step_per_call_inside_its_run_the_last_its_answer():
     feed = Feed().turn().call().start("msg_1")
     begun = Feed.now()

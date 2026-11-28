@@ -12,6 +12,14 @@ later task resumes it with `-s <session_id>`; each context keeps its sessions in
 at once, as many as memory fits at about 900 MB each past the first 1 GB (`OPENCODE_MAX_CONCURRENT_TURNS` sets the
 number), and a context's turns one at a time.
 
+The CLI retries a model request that fails, but not a stream the endpoint breaks after it started: an error chunk,
+which reaches it as an `UnknownError`, or a dropped connection, which ends its step without a reason. Such a task is
+resumed in its session, with a message saying the turn was interrupted, up to `OPENCODE_API_ERROR_RETRIES` times (2 by
+default) while the task's deadline allows; its trajectory holds every attempt's events.
+
+The CLI's bash tool tells the model to work in `$TMPDIR/opencode`, which the CLI creates when it starts; the image keeps
+none of its own, so it is the agent's user's.
+
 Each run's settings reach the CLI as `OPENCODE_CONFIG_CONTENT`, so nothing but the system prompt is written for it on
 disk:
 

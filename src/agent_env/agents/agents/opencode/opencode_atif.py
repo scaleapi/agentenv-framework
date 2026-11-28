@@ -220,6 +220,16 @@ class OpenCodeAtif(Adapter):
         """A sub-agent session's events, fed before the event of the task call that ran it."""
         self._sessions[record["session"]] = record["events"]
 
+    @aux("attempt", type="agentenv.attempt")
+    def attempt(self, record: dict[str, Any], turn: Any) -> None:
+        """The bridge resuming the turn in its session, the endpoint having cut it short: what the attempt before made
+        is written, every call the relay ended so far among it, and the steps from here on are the new attempt's."""
+        self._flush(turn)
+        for held in self._held:
+            self._side(held, turn)
+        self._held = []
+        turn.attempt(record["attempt"])
+
     @native(type="step_start")
     def step_start(self, record: dict[str, Any], turn: Any) -> None:
         self._step_of(record, turn)

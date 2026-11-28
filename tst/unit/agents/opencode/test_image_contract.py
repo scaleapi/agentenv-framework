@@ -106,6 +106,14 @@ def test_the_cli_is_installed_from_the_lockfile_exactly_with_its_build_for_the_t
         assert "-name 'opencode-*' ! -name opencode-ai -exec rm -rf {} +" in text
 
 
+def test_the_build_leaves_the_cli_no_folder_of_roots_in_tmp():
+    """opencode-ai's postinstall checks the build with `opencode --version`, which makes the CLI's folders, among them
+    $TMPDIR/opencode, the folder its bash tool tells the model to work in: run as root, it would leave that folder in
+    the image, which the agent's user can't write to."""
+    assert "HOME=$scratch TMPDIR=$scratch node node_modules/opencode-ai/postinstall.mjs" in DOCKERFILE
+    assert 'rm -rf "$scratch"' in DOCKERFILE
+
+
 def test_tls_checks_stay_on():
     for name in ("Dockerfile", "entrypoint.sh", "install.sh", "run.sh", "opencode_bridge.py", "a2a_server.py"):
         assert "NODE_TLS_REJECT_UNAUTHORIZED=0" not in (AGENT_DIR / name).read_text()

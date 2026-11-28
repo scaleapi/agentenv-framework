@@ -30,10 +30,13 @@ RUN set -eu; \
     rm /tmp/node.tar.gz
 WORKDIR /opt/agent
 # The CLI as package-lock.json pins it: opencode-ai's own postinstall links its build for this CPU and libc into
-# place, and the other builds the lockfile brings are removed.
+# place, and the other builds the lockfile brings are removed. The postinstall checks the build with `opencode
+# --version`, which creates the CLI's folders, $TMPDIR/opencode among them, the one its bash tool tells the model to
+# work in; run as root here, it gets a home and a TMPDIR of its own, so the agent's user creates its own at runtime.
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error && npm cache clean --force \
-    && node node_modules/opencode-ai/postinstall.mjs \
+    && scratch=$(mktemp -d) && HOME=$scratch TMPDIR=$scratch node node_modules/opencode-ai/postinstall.mjs \
+    && rm -rf "$scratch" \
     && find node_modules -mindepth 1 -maxdepth 1 -name 'opencode-*' ! -name opencode-ai -exec rm -rf {} + \
     && ln -s /opt/agent/node_modules/.bin/opencode /usr/local/bin/opencode
 COPY requirements.txt ./
