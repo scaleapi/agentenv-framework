@@ -22,7 +22,7 @@ from agent_env.eval.instance import (
     new_eval_instance_id,
     planned_slots,
 )
-from agent_env.eval.instance_store import LeaseLostError
+from agent_env.eval.instance_store import LeaseHeldError, LeaseLostError
 from agent_env.runner.local_runner import LocalRunner
 from agent_env.store import Filter, LocalSqliteDocumentStore
 from agent_env.store.routing import RoutingDocumentStore
@@ -92,35 +92,68 @@ def test_a_slot_naming_a_task_in_another_local_namespace_is_refused_and_nothing_
         assert all(store.query(collection, Filter()) == [] for store in stores)
 
 
-def test_a_driver_that_missed_a_takeover_is_refused_at_the_slot(sqlite, monkeypatch):
-    """The first driver checks the instance's epoch, then stalls; its successor takes the lease and writes the slot;
-    the first driver's write, landing last, is refused by the slot's epoch rather than undoing its successor's."""
+@pytest.mark.parametrize("successor_writes", [False, True], ids=["successor-only-reads", "successor-writes"])
+def test_a_driver_that_missed_a_takeover_cannot_change_a_slot_after_it(successor_writes, sqlite, monkeypatch):
+    """The first driver checks the instance's epoch, then stalls; its successor takes the lease over, writes the slot
+    or only reads it, and releases the instance with its final summary; the first driver's write, landing last, is
+    refused, so the final summary still matches the slots."""
     instance = _instance(REGISTRY_EVAL)
     instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=1))
     first = instance_store.take_driver(instance.id, "first", now=T0)
     write = instance_store.compare_and_swap
-    stalled = []
+    stalled, final = [], []
 
     def a_takeover_first(*args, **kwargs):
         if not stalled:
             stalled.append(True)
             second = instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2)
-            instance_store.append_attempt(instance.id, "tasks/a@1#1", Attempt("run-second", "task-2"), n=1,
-                                          epoch=second)
+            if successor_writes:
+                instance_store.append_attempt(instance.id, "tasks/a@1#1", Attempt("run-second", "task-2"), n=1,
+                                              epoch=second)
+            final.append(instance_store.get_slot(instance.id, "tasks/a@1#1"))
+            instance_store.release_driver(instance.id, second, status=EvalInstanceStatus.FINISHED,
+                                          summary={"attempts": len(final[0].attempts)})
         return write(*args, **kwargs)
 
     monkeypatch.setattr(instance_store, "compare_and_swap", a_takeover_first)
     with pytest.raises(LeaseLostError):
         instance_store.append_attempt(instance.id, "tasks/a@1#1", Attempt("run-first", "task-1"), n=1, epoch=first)
 
-    slot = instance_store.get_slot(instance.id, "tasks/a@1#1")
-    assert ([a.run_id for a in slot.attempts], slot.epoch) == (["run-second"], first + 1)
+    assert instance_store.get_slot(instance.id, "tasks/a@1#1") == final[0]
+    assert instance_store.get_eval_instance(instance.id).final_summary == {"attempts": int(successor_writes)}
 
 
-@pytest.mark.parametrize("lose", ["take", "release"])
-def test_a_take_or_release_that_landed_unanswered_is_recognised_when_sent_again(lose, sqlite, monkeypatch):
+def test_a_renewal_that_lands_before_a_takeover_keeps_the_lease_and_its_slots(sqlite, monkeypatch):
+    """The taker read a lapsed lease; its holder renews before the take lands; the take is refused, and nothing was
+    fenced, so the holder writes on."""
     instance = _instance(REGISTRY_EVAL)
-    instance_store.create_eval_instance(instance, [])
+    instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=1))
+    first = instance_store.take_driver(instance.id, "first", now=T0)
+    docs = get_config().get_document_store()
+    update = docs.update
+    renewed = []
+
+    def a_renewal_first(collection, filter, spec, **kwargs):
+        if "driver_epoch" in spec.set and not renewed:
+            renewed.append(True)
+            instance_store.renew_driver(instance.id, first, "first", now=T0 + LEASE * 2)
+        return update(collection, filter, spec, **kwargs)
+
+    monkeypatch.setattr(docs, "update", a_renewal_first)
+    with pytest.raises(LeaseHeldError):
+        instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2)
+
+    held = instance_store.get_eval_instance(instance.id)
+    assert (held.driver.holder, held.driver_epoch) == ("first", first)
+    written = instance_store.append_attempt(instance.id, "tasks/a@1#1", Attempt("run-1", "task-1"), n=1, epoch=first)
+    assert [a.run_id for a in written.attempts] == ["run-1"]
+
+
+@pytest.mark.parametrize("lose", ["take", "takeover", "release"])
+def test_a_take_or_release_that_landed_unanswered_is_recognised_when_sent_again(lose, sqlite, monkeypatch):
+    """A takeover sent again also finishes fencing the slots, which its first send didn't get to."""
+    instance = _instance(REGISTRY_EVAL)
+    instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=2))
     docs = get_config().get_document_store()
     update = docs.update
     lost = []
@@ -137,6 +170,14 @@ def test_a_take_or_release_that_landed_unanswered_is_recognised_when_sent_again(
         with pytest.raises(ConnectionError):
             instance_store.take_driver(instance.id, "driver")
         assert instance_store.take_driver(instance.id, "driver") == 1
+    elif lose == "takeover":
+        instance_store.take_driver(instance.id, "first", now=T0)
+        monkeypatch.setattr(docs, "update", lands_then_fails)
+        with pytest.raises(ConnectionError):
+            instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2)
+        assert {s.epoch for s in instance_store.get_slots(instance.id)} == {0}
+        assert instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2) == 2
+        assert {s.epoch for s in instance_store.get_slots(instance.id)} == {2}
     else:
         epoch = instance_store.take_driver(instance.id, "driver")
         monkeypatch.setattr(docs, "update", lands_then_fails)

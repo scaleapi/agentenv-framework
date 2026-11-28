@@ -60,9 +60,9 @@ def slot_and_attempt_ids_count_from_one(root):
 
 
 def one_process_drives_an_eval_instance_at_a_time(root):
-    """Another process takes the lease only once its holder stops renewing it; every write under the lease it lost is
-    refused, and releasing the lease moves the epoch on too."""
-    instance = created_instance(root)
+    """Another process takes the lease only once its holder stops renewing it, and then writes its epoch into every
+    slot; every write under the lease it lost is refused, and releasing the lease moves the epoch on too."""
+    instance = created_instance(root, k=2)
     slot = f"{root}/tasks/a@2#1"
     assert instance_store.take_driver(instance.id, "first", now=T0) == 1
     assert instance_store.take_driver(instance.id, "first", now=T0) == 1
@@ -72,6 +72,7 @@ def one_process_drives_an_eval_instance_at_a_time(root):
     with pytest.raises(LeaseHeldError):
         instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 1.2)
     assert instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 1.6) == 2
+    assert {s.epoch for s in instance_store.get_slots(instance.id)} == {2}
 
     for stale_write in (
         lambda: instance_store.renew_driver(instance.id, 1, "first"),
@@ -92,6 +93,7 @@ def one_process_drives_an_eval_instance_at_a_time(root):
     with pytest.raises(LeaseLostError):
         instance_store.append_attempt(instance.id, slot, _attempt("late"), n=1, epoch=2)
     assert instance_store.take_driver(instance.id, "third", now=T0 + LEASE * 1.7) == 4
+    assert {s.epoch for s in instance_store.get_slots(instance.id)} == {2}  # a released lease leaves no one to fence
     with pytest.raises(LookupError):
         instance_store.take_driver(f"{root}-missing0", "first")
 

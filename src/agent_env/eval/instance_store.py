@@ -7,9 +7,10 @@ last, so a creation stopped partway leaves only slots that nothing reads, and ru
 After that one process at a time drives it, holding its lease. ``take_driver`` takes the lease when no process holds it
 or its holder hasn't renewed it for ``DRIVER_LEASE_SECONDS``, and returns the instance's new ``driver_epoch``; every
 later write names that epoch and is refused with LeaseLostError once the lease has moved on. A slot write checks the
-instance's epoch, then compare-and-swaps the slot against the slot as read, refusing it as well when a later epoch
-already wrote the slot, so a driver that missed losing its lease can't undo its successor's work. ``release_driver``
-sets the status and the final summary and lets the lease go in one write.
+instance's epoch, then compare-and-swaps the slot against the slot as read, refusing it as well when the slot carries
+a later epoch. Taking over from a holder that stopped renewing writes the new epoch into every slot before the take
+returns, so a driver that missed losing its lease can't change a slot after its successor took over. ``release_driver`` sets the status
+and the final summary and lets the lease go in one write.
 
 Every write can be sent again after its answer was lost: a take or release that already landed is recognised, an
 attempt already on the slot isn't added twice, and the other writes set values. Records go through JSON before they
@@ -161,20 +162,44 @@ def _recorded(eval_instance_id: str) -> dict:
 def take_driver(eval_instance_id: str, holder: str, *, now: Optional[datetime] = None) -> int:
     """Take the eval instance's lease for ``holder``, a name no other process uses, and return the epoch to write
     under. Refused with LeaseHeldError while another holder renews it; a lease ``holder`` holds already, as when a
-    take that landed is sent again, keeps its epoch."""
+    take that landed is sent again, keeps its epoch.
+
+    The take lands only on the lease as read, so a renewal that comes first wins. Taking over from a holder that
+    stopped renewing, rather than one that released the lease, then writes the new epoch into every slot before
+    returning, so that holder, should it wake mid-write, can't change even a slot its successor only reads; a take
+    sent again finishes that."""
     now = now or datetime.now(timezone.utc)
     for _ in range(_TAKE_TRIES):
         doc = _recorded(eval_instance_id)
         epoch, driver = doc.get("driver_epoch", 0), doc.get("driver")
         if driver and driver.get("holder") == holder:
+            _fence_slots(eval_instance_id, epoch)
             return epoch
-        if driver and not _lapsed(driver, now):
-            raise LeaseHeldError(
-                f"eval instance {eval_instance_id} is driven by {driver.get('holder')}, seen at {driver.get('seen_at')}")
+        as_read = {"id": eval_instance_id, "driver_epoch": epoch}
+        if driver:
+            if not _lapsed(driver, now):
+                raise LeaseHeldError(f"eval instance {eval_instance_id} is driven by {driver.get('holder')}, "
+                                     f"seen at {driver.get('seen_at')}")
+            as_read.update({"driver.holder": driver.get("holder"), "driver.seen_at": driver.get("seen_at")})
         taken = UpdateSpec(set={"driver": Driver(holder, now.isoformat()).to_dict(), "driver_epoch": epoch + 1})
-        if _docs().update(EVAL_INSTANCES_COLLECTION, Filter.of(id=eval_instance_id, driver_epoch=epoch), taken):
+        if _docs().update(EVAL_INSTANCES_COLLECTION, Filter.of(**as_read), taken):
+            if driver:
+                _fence_slots(eval_instance_id, epoch + 1)
             return epoch + 1
     raise LeaseHeldError(f"eval instance {eval_instance_id}'s lease changed hands on each of {_TAKE_TRIES} tries")
+
+
+def _fence_slots(eval_instance_id: str, epoch: int) -> None:
+    """Write ``epoch`` into every slot last written under an earlier one."""
+    docs = _docs()
+
+    def fence(doc: dict) -> Optional[UpdateSpec]:
+        return UpdateSpec(set={"epoch": epoch}) if doc.get("epoch", 0) < epoch else None
+
+    for doc in docs.query(EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id)):
+        if doc.get("epoch", 0) < epoch:
+            compare_and_swap(docs, EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id, id=doc["id"]),
+                             fence, counter_field="rev")
 
 
 def _lapsed(driver: dict, now: datetime) -> bool:
