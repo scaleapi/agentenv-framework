@@ -138,3 +138,22 @@ def test_a_resumed_attempt_gets_what_is_left_of_the_turns_time(cli, monkeypatch)
 
     assert result.error is None
     assert timeouts[0] == 600 and 600 - opencode_bridge._DEADLINE_HEADROOM_S - 5 <= timeouts[1] < 600
+
+
+def test_a_turn_cancelled_while_it_waits_to_resume_starts_no_other_run(cli, monkeypatch):
+    queue, started = cli
+    monkeypatch.setattr(opencode_bridge, "_RETRY_BACKOFF_S", (30,))
+    queue += [lambda: FakeCLI(_lines(_START, _error(_MIDSTREAM)), returncode=1), lambda: FakeCLI(_lines(_START, _STOP))]
+
+    async def scenario():
+        task = asyncio.create_task(opencode_bridge.run_opencode(prompt="go", context_id="ctx", web_tools=True))
+        while not started:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+    assert len(started) == 1
