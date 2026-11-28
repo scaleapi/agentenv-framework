@@ -462,6 +462,35 @@ def test_the_turns_thought_its_tool_call_flushes_once_its_call_ended_is_its_besi
         "Check the file.", f"{CONV}:2", 1100)
 
 
+@pytest.mark.parametrize("early", [False, True], ids=["requested-after-its-spawn", "requested-before-its-spawn"])
+def test_a_sub_agents_tool_call_streamed_before_its_trajectory_streamed_anything_else_is_the_sub_agents(early):
+    """The recorded shape on Claude: the sub-agent's first tool call streams while its call is still in flight, its
+    trajectory new, so no ended call names it; it isn't the turn's, so it's the sub-agent's call in flight, which its
+    spawn claims as it streams when the request came before."""
+    feed = Feed().answered(counted=usage(1000, 20))
+    sub = feed.request(other_messages(TASK)) if early else None
+    feed.tool("toolu_1", "invoke_subagent", 1, "started", args={})
+    root, sub = feed.request(), sub or feed.request(other_messages(TASK))
+    feed.hooked("toolu_2", "create_file").chunk(streamed("edit_file", 1, SUB, {"file_path": "/app/notes.txt"}))
+    feed.result("toolu_2", "create_file", "File creation", SUB)
+    feed.end(root, counted=usage(1100, 5)).tool("toolu_3", "run_command", 2, "cat: notes.txt: No such file")
+    root = feed.request()
+    feed.end(sub, counted=usage(400, 10))
+    sub = feed.request(other_messages(TASK))
+    feed.chunk(Text(step_index=2, text="Task complete.")).end(sub, counted=usage(450, 8))
+    feed.end(root, counted=usage(1200, 5)).tool("toolu_4", "run_command", 3, "forty-two")
+    feed.answered(counted=usage(1300, 2)).chunk(Text(step_index=4, text="forty-two")).close()
+    document = run(feed).document
+
+    (trajectory,) = document["subagent_trajectories"]
+    subs = agent_steps(trajectory)
+    assert [(step["metrics"]["prompt_tokens"], [call["tool_call_id"] for call in step.get("tool_calls") or ()])
+            for step in subs] == [(400, [f"{SUB}:1"]), (450, [])]
+    assert (results(subs[0])[f"{SUB}:1"]["content"], subs[1]["message"]) == ("File creation", "Task complete.")
+    assert [[call["function_name"] for call in step.get("tool_calls") or ()] for step in model_steps(document)] == [
+        ["invoke_subagent"], ["run_command"], ["run_command"], []]
+
+
 def test_a_sub_agents_calls_before_its_spawn_streamed_move_into_it():
     feed = Feed().answered()
     feed.hooked("toolu_1", "invoke_subagent")

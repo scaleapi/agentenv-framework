@@ -4,28 +4,28 @@
  "agent": {
   "name": "Antigravity",
   "version": "1.0.0",
-  "model_name": "gemini-2.5-flash"
+  "model_name": "anthropic/claude-sonnet-5-5"
  },
  "steps": [
   {
    "step_id": 1,
-   "timestamp": "2026-11-28T06:59:34.014241Z",
+   "timestamp": "2026-11-28T17:39:50.108687Z",
    "source": "user",
    "message": "Reply with ok.",
    "extra": {
     "agentenv": {
      "context_id": "ctx-antigravity-refused",
-     "task_id": "bedf7ca0-bab0-4e47-ac5c-230e7940869d",
-     "message_id": "255b1f762f604c2982d2b0cdc2a8e0da",
+     "task_id": "b2a0d9a7-1758-46f3-aeee-d30e92814d44",
+     "message_id": "e8eafa028f4b48ee8ae925dc71b0aacd",
      "turn": 0
     }
    }
   },
   {
    "step_id": 2,
-   "timestamp": "2026-11-28T06:59:34.151Z",
+   "timestamp": "2026-11-28T17:39:50.243Z",
    "source": "agent",
-   "model_name": "gemini-2.5-flash",
+   "model_name": "anthropic/claude-sonnet-5-5",
    "message": "",
    "llm_call_count": 0,
    "extra": {
@@ -39,9 +39,9 @@
   },
   {
    "step_id": 3,
-   "timestamp": "2026-11-28T06:59:34.172396Z",
+   "timestamp": "2026-11-28T17:39:50.261242Z",
    "source": "agent",
-   "message": "Antigravity invocation failed",
+   "message": "Agent execution terminated due to error. (\"request failed (code 400): refused by the recording proxy\")",
    "llm_call_count": 0,
    "extra": {
     "agentenv": {

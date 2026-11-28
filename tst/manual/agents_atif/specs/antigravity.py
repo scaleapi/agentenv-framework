@@ -2,12 +2,12 @@
 relay over Chat Completions; its conversations, the env times and images its turns were given are under
 ``$ANTIGRAVITY_HOME``, ``/data/.antigravity`` in the image. Beside the common scenarios, a sub-agent the SDK's
 ``invoke_subagent`` starts, which runs on after the call returns, and a high effort, which the relay sends as
-``reasoning_effort``, for the SDK's Thought chunks; Gemini 2.5 Flash streamed none through the relay. The model is Gemini
-2.5 Flash since the harness asks for 65,535 output tokens, more than Claude Haiku 4.5 takes."""
+``reasoning_effort``, for the SDK's Thought chunks. The model is the agent's default, Claude Sonnet 5.5: the harness asks
+for 65,535 output tokens, more than Claude Haiku 4.5 takes, and the endpoint streams Gemini's answers with no usage."""
 
 SPEC = {
     "image": "agentenv-antigravity",
-    "model": "gemini-2.5-flash",
+    "model": "anthropic/claude-sonnet-5-5",
     "files": "/data/.antigravity",
     "version": ["python3", "-c", "import importlib.metadata as m; print(m.version('google-antigravity'))"],
     "own": {

@@ -6,12 +6,12 @@
    "turn": {
     "index": 0,
     "context_id": "ctx-antigravity-reasoning",
-    "task_id": "67601f81-1e4e-4761-a707-5c1c9f9bdb66",
-    "message_id": "0de89f0a6aef401aa36d7dbeb216b387",
+    "task_id": "8ac55cc1-005e-4cae-92ed-b33b49b8ae06",
+    "message_id": "dc272c787f1d403f9a4b1a5f97b22417",
     "agent_name": "Antigravity",
     "agent_version": "1.0.0",
-    "agent_model": "gemini-2.5-flash",
-    "started_at": "2026-11-28T07:00:15.591734Z",
+    "agent_model": "anthropic/claude-sonnet-5-5",
+    "started_at": "2026-11-28T17:40:31.747551Z",
     "inbound": [
      "Think it through, then reply with only the 20th Fibonacci number, counting F(1) = F(2) = 1."
     ],
@@ -19,7 +19,7 @@
     "final": [
      "6765"
     ],
-    "ended_at": "2026-11-28T07:00:17.889443Z"
+    "ended_at": "2026-11-28T17:40:33.065190Z"
    },
    "native": [
     {
@@ -35,11 +35,11 @@
       "type": "agentenv.model_request",
       "via": "relay",
       "seq": 1,
-      "conversation": "342f57f88ecb7443",
+      "conversation": "1989735e4f77e8f1",
       "turn": true,
-      "model": "gemini-2.5-flash",
+      "model": "anthropic/claude-sonnet-5-5",
       "reasoning_effort": "high",
-      "started": "2026-11-28T07:00:15.727Z"
+      "started": "2026-11-28T17:40:31.885Z"
      },
      "after": 0
     },
@@ -48,11 +48,19 @@
      "record": {
       "type": "agentenv.model_call",
       "via": "relay",
-      "model": "gemini-2.5-flash",
+      "model": "anthropic/claude-sonnet-5-5",
       "status": 200,
-      "outcome": "unreported",
-      "started": "2026-11-28T07:00:15.726Z",
-      "timestamp": "2026-11-28T07:00:17.868Z",
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 19431,
+       "output_tokens": 4,
+       "total_tokens": 19435,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:40:31.884Z",
+      "timestamp": "2026-11-28T17:40:33.041Z",
       "seq": 1
      },
      "after": 0
@@ -60,9 +68,25 @@
    ],
    "usage": {
     "tool_call_count": 0,
+    "input_tokens": 19431,
+    "output_tokens": 4,
+    "total_tokens": 19435,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 0,
+    "input_includes_cache": true,
+    "models": [
+     {
+      "model": "anthropic/claude-sonnet-5-5",
+      "calls": 1,
+      "input_tokens": 19431,
+      "output_tokens": 4,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "input_includes_cache": true
+     }
+    ],
     "provider_details": {
-     "model_calls": 1,
-     "unreported_calls": 1
+     "model_calls": 1
     }
    }
   }

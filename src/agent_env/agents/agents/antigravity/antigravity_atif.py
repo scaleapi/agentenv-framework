@@ -5,11 +5,13 @@ call, a sub-agent's included, the conversation it belongs to and whether it hold
 
 A step is one call, holding what streamed for it: its thoughts as summary reasoning, its text a paragraph per step index
 as the bridge joins the answer, and its tool calls with their results. The SDK streams a call's tool calls once the call
-has ended, so a tool call is its trajectory's last ended call's. A thought or text streams while its call does and the
-bridge holds it until the next chunk, naming no trajectory; each trajectory counts its step indices up, so it is the
-call still writing that step, else a call of the trajectory nearest below it that hasn't streamed it or a later one. A
-sub-agent runs on after its ``invoke_subagent`` call returns: the first call of a new conversation after one streamed is
-that sub-agent's, and so is every later call of that conversation, its steps in a trajectory embedded under the call. A
+has ended, a sub-agent's first at times just before the relay sees it end, so a tool call is its trajectory's last ended
+call's, else its call in flight, and a trajectory new once the turn's is known is a sub-agent's. A thought or text
+streams while its call does and the bridge holds it until the next chunk, naming no trajectory; each trajectory counts
+its step indices up, so it is the call still writing that step, else a call of the trajectory nearest below it that
+hasn't streamed it or a later one. A sub-agent runs on after its ``invoke_subagent`` call returns: the first call of a
+new conversation after one streamed, or in flight as it streams, is that sub-agent's, and so is every later call of that
+conversation, its steps in a trajectory embedded under the call. A
 call that ends while another is its trajectory's open step, as a refused call or one of a conversation no sub-agent
 claims, is a step of its own before its trajectory's next one, written once that opens since the open one may still
 stream, a refused one holding its error with no model call."""
@@ -165,7 +167,8 @@ class AntigravityAtif(Adapter):
             agent = f"subagent-{self._n}"
             turn.subagent(agent, spawned_by=call_id)
             self._unclaimed.append(agent)
-            waiting = next((held for held, _ in self._held if not held.placed and held.conversation is not None), None)
+            waiting = next((call for call in [*(held for held, _ in self._held), *self._calls.values()]
+                            if not call.placed and call.conversation is not None), None)
             if waiting is not None:
                 self._place(waiting, turn)
 
@@ -248,27 +251,33 @@ class AntigravityAtif(Adapter):
         """The call a thought or text of step ``index`` is of. Each trajectory counts its step indices up, so it's the
         call still writing that step in its trajectory: a text after its step's thought, or a step's text the bridge
         wrote as two records, another trajectory's chunk between. Else it's a call of a trajectory that hasn't streamed
-        that step or a later one, the one whose latest step is nearest below it first: of its last ended call that has
-        streamed nothing and its call in flight, the one in flight for a thought, which the bridge holds until its text
-        starts, and the ended one for a text, which it holds until the next chunk; then the latest."""
+        that step or a later one, the one whose latest step is nearest below it first: of its last ended call and its
+        call in flight that have streamed nothing, as a call streams one step, the one in flight for a thought, which
+        the bridge holds until its text starts, and the ended one for a text, which it holds until the next chunk; then
+        the earliest, as the chunk that makes the bridge write a held one is mostly a later call's."""
         calls, ranked = [*self._ended, *flying], []
         for slot in [None, *dict.fromkeys(call.agent for call in calls if call.agent is not None)]:
             if (writing := self._writing.get(slot)) is not None and writing[0] == index:
                 return writing[1]
             if (top := self._tops.get(slot, -1)) >= index:
                 continue
-            ended, live = _latest(self._ended, [slot]), _latest(flying, [slot])
-            ended = None if ended is None or ended.streamed else ended
+            ended, live = (None if call is None or call.streamed else call
+                           for call in (_latest(self._ended, [slot]), _latest(flying, [slot])))
             if (call := (live or ended) if thought else (ended or live)) is not None:
-                ranked.append((top, (call in self._ended) != thought, calls.index(call), call))
+                ranked.append((top, (call in self._ended) != thought, -calls.index(call), call))
         return max(ranked, key=lambda rank: rank[:3])[3] if ranked else None
 
     def _slot(self, trajectory: str) -> Any:
         """The sub-agent an SDK trajectory is, None for the turn's own, as a list of one: that of the call that ended
-        last before its first tool call streamed, of those no trajectory is yet; ``_ANY`` while there's none."""
+        last before its first tool call streamed, of those no trajectory is yet, else, once the turn's is known and so a
+        new one is a sub-agent's, of its call in flight, as a tool call may stream before the relay sees its call end;
+        ``_ANY`` while there's none."""
         if trajectory not in self._slots:
             taken = set(self._slots.values())
             call = next((call for call in reversed(self._ended) if call.agent not in taken), None)
+            if call is None and None in taken:
+                call = next((call for call in reversed(self._calls.values())
+                             if call.agent is not None and call.agent not in taken), None)
             if call is None:
                 return _ANY
             self._slots[trajectory] = call.agent

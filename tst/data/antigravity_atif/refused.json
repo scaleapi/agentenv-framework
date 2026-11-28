@@ -6,24 +6,33 @@
    "turn": {
     "index": 0,
     "context_id": "ctx-antigravity-refused",
-    "task_id": "bedf7ca0-bab0-4e47-ac5c-230e7940869d",
-    "message_id": "255b1f762f604c2982d2b0cdc2a8e0da",
+    "task_id": "b2a0d9a7-1758-46f3-aeee-d30e92814d44",
+    "message_id": "e8eafa028f4b48ee8ae925dc71b0aacd",
     "agent_name": "Antigravity",
     "agent_version": "1.0.0",
-    "agent_model": "gemini-2.5-flash",
-    "started_at": "2026-11-28T06:59:34.014241Z",
+    "agent_model": "anthropic/claude-sonnet-5-5",
+    "started_at": "2026-11-28T17:39:50.108687Z",
     "inbound": [
      "Reply with ok."
     ],
     "state": "failed",
     "final": [
-     "Antigravity invocation failed"
+     "Agent execution terminated due to error. (\"request failed (code 400): refused by the recording proxy\")"
     ],
-    "ended_at": "2026-11-28T06:59:34.172396Z",
+    "ended_at": "2026-11-28T17:39:50.261242Z",
+    "data": [
+     {
+      "data": {
+       "error_type": "antigravity_error",
+       "error_code": "antigravity_error",
+       "error_message": "Agent execution terminated due to error. (\"request failed (code 400): refused by the recording proxy\")"
+      }
+     }
+    ],
     "error": {
      "kind": "infra_error",
-     "message": "Antigravity invocation failed",
-     "code": "antigravity_invocation_error"
+     "message": "Agent execution terminated due to error. (\"request failed (code 400): refused by the recording proxy\")",
+     "code": "antigravity_error"
     }
    },
    "native": [],
@@ -34,10 +43,10 @@
       "type": "agentenv.model_request",
       "via": "relay",
       "seq": 1,
-      "conversation": "d5a5f0642599c28f",
+      "conversation": "a556ae49e6db53a4",
       "turn": true,
-      "model": "gemini-2.5-flash",
-      "started": "2026-11-28T06:59:34.149Z"
+      "model": "anthropic/claude-sonnet-5-5",
+      "started": "2026-11-28T17:39:50.240Z"
      },
      "after": 0
     },
@@ -46,17 +55,19 @@
      "record": {
       "type": "agentenv.model_call",
       "via": "relay",
-      "model": "gemini-2.5-flash",
+      "model": "anthropic/claude-sonnet-5-5",
       "status": 400,
       "outcome": "refused",
-      "started": "2026-11-28T06:59:34.148Z",
-      "timestamp": "2026-11-28T06:59:34.151Z",
+      "started": "2026-11-28T17:39:50.239Z",
+      "timestamp": "2026-11-28T17:39:50.243Z",
       "seq": 1
      },
      "after": 0
     }
    ],
-   "usage": null
+   "usage": {
+    "tool_call_count": 0
+   }
   }
  ]
 }
