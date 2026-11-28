@@ -951,7 +951,8 @@ def test_the_bridge_feeds_an_ended_task_calls_sub_agent_session_from_the_session
                                                     ("prt_4", begun + 36, tool), ("prt_5", begun + 40, finished),
                                                     ("prt_6", begun + 41, {"type": "patch", "files": []})])])
     printed = Feed().start("msg_1").tool("msg_1", "call_t", "task", output=task_output("21"), metadata=task_metadata(),
-                                         start=begun, arguments={"prompt": "Run wc -l", "subagent_type": "general"})
+                                         start=begun, end=begun + 50,
+                                         arguments={"prompt": "Run wc -l", "subagent_type": "general"})
     bridge["events"] = printed.finish("msg_1", "tool-calls").start("msg_2").text("msg_2", "21").finish("msg_2").records
     order = []
     asyncio.run(opencode_bridge.run_opencode(
@@ -967,6 +968,26 @@ def test_the_bridge_feeds_an_ended_task_calls_sub_agent_session_from_the_session
         for kind, at, part_id, part in (("step_start", begun + 21, "prt_3", {"type": "step-start"}),
                                         ("tool_use", begun + 36, "prt_4", tool),
                                         ("step_finish", begun + 40, "prt_5", finished))]}
+
+
+def test_each_task_call_is_fed_its_own_run_of_a_session_a_later_call_resumed_though_the_bridge_reads_behind(bridge):
+    """By the time the bridge reads the first task call's event, the CLI has run the sub-agent's session again for a
+    later call, and the store holds both runs."""
+    begun = Feed.now()
+    session_store("ctx", [
+        ("msg_a", CHILD, begun + 20, "assistant", [("prt_1", begun + 21, {"type": "text", "text": "first run"})]),
+        ("msg_b", CHILD, begun + 520, "assistant", [("prt_2", begun + 521, {"type": "text", "text": "second run"})])])
+    printed = Feed().start("msg_1").tool("msg_1", "call_1", "task", output=task_output("1"), metadata=task_metadata(),
+                                         start=begun, end=begun + 50).finish("msg_1", "tool-calls")
+    printed.start("msg_2").tool("msg_2", "call_2", "task", output=task_output("2"), metadata=task_metadata(),
+                                start=begun + 500, end=begun + 550).finish("msg_2", "tool-calls")
+    bridge["events"] = printed.start("msg_3").text("msg_3", "done").finish("msg_3").records
+    fed = []
+    asyncio.run(opencode_bridge.run_opencode("go", "ctx", model=MODEL, web_tools=True,
+                                             aux_callback=lambda name, record: fed.append((name, record))))
+
+    runs = [[event["part"]["text"] for event in record["events"]] for name, record in fed if name == "subagents"]
+    assert runs == [["first run"], ["second run"]]
 
 
 def test_a_session_store_the_bridge_cant_read_feeds_no_session_and_the_turn_goes_on(bridge, caplog):

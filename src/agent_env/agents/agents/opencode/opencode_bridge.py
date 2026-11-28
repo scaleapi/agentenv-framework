@@ -588,28 +588,30 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
     return result
 
 
-def spawned_session(event: dict) -> tuple[str, int] | None:
-    """The sub-agent session an ended task call's event names, and when the call started."""
+def spawned_session(event: dict) -> tuple[str, int, int] | None:
+    """The sub-agent session an ended task call's event names, and when the call started and ended."""
     part = event.get("part") if isinstance(event.get("part"), dict) else {}
     state = part.get("state") if isinstance(part.get("state"), dict) else {}
     metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
-    session, start = metadata.get("sessionId"), (state.get("time") or {}).get("start")
+    times = state.get("time") or {}
+    session, start, end = metadata.get("sessionId"), times.get("start"), times.get("end")
     ended = state.get("status") in ("completed", "error")
     if event.get("type") == "tool_use" and part.get("tool") == "task" and ended and isinstance(session, str) \
-            and isinstance(start, int):
-        return session, start
+            and isinstance(start, int) and isinstance(end, int):
+        return session, start, end
     return None
 
 
-def subagent_events(store: Path, session: str, since: int) -> list[dict]:
-    """The events the CLI would print for a sub-agent session's model steps since ``since``, as it prints its root
-    session's, which are the only ones it prints: their parts, read from the session store, where the task call that
-    ran them, having ended, left them final."""
+def subagent_events(store: Path, session: str, since: int, until: int) -> list[dict]:
+    """The events the CLI would print for a sub-agent session's steps from ``since`` to ``until``, the run of the task
+    call that ended, as it prints its root session's: their parts, read from the session store, where that run left
+    them final. A later run of the session, which a bridge reading behind the CLI finds there too, isn't the call's."""
     query = ("SELECT message.data, part.id, part.message_id, part.time_updated, part.data FROM part"
-             " JOIN message ON message.id = part.message_id WHERE part.session_id = ? AND message.time_created >= ?"
+             " JOIN message ON message.id = part.message_id"
+             " WHERE part.session_id = ? AND message.time_created BETWEEN ? AND ?"
              " ORDER BY message.time_created, message.id, part.id")
     with contextlib.closing(sqlite3.connect(f"{store.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
-        rows = db.execute(query, (session, since)).fetchall()
+        rows = db.execute(query, (session, since, until)).fetchall()
     events = []
     for message, part_id, message_id, at, data in rows:
         part = json.loads(data)
