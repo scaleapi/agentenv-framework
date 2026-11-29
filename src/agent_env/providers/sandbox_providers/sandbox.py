@@ -294,7 +294,7 @@ class VmSandbox(Sandbox):
         await self.wait_for_vm()
         if exposed_ports:
             logger.info("Configuring firewall for exposed ports...")
-            for port in exposed_ports:
+            for port in [checked_port(port) for port in exposed_ports]:
                 await self.exec_script(f"iptables -I INPUT -p tcp --dport {port} -j ACCEPT || true")
 
     async def wait_for_vm(self) -> None:
@@ -688,7 +688,26 @@ class VmSandbox(Sandbox):
 
 def port_bindings(host_ips: Iterable[str], host_port: int, container_port: int) -> list[str]:
     """Docker publish specs for one port: one per host IP, or a bare one (every interface) when there are none."""
+    host_port, container_port = checked_port(host_port), checked_port(container_port)
     return [f"{ip}:{host_port}:{container_port}" for ip in host_ips] or [f"{host_port}:{container_port}"]
+
+
+def checked_port(port: object) -> int:
+    """``port``, refused unless it's a TCP port: ports go into shell and compose text as they are."""
+    if not is_port(port):
+        raise ValueError(f"a port is an integer from 1 to 65535, not {port!r}")
+    return port
+
+
+def port_problems(field: str, ports: object) -> list[str]:
+    """Why ``ports``, the list of ports a document gives as ``field``, isn't one; empty when it is."""
+    if not isinstance(ports, list):
+        return [f"{field} is a list of ports, not {ports!r}"]
+    return [f"{field} {port!r} isn't a port, an integer from 1 to 65535" for port in ports if not is_port(port)]
+
+
+def is_port(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
 
 
 async def _once_more(sandbox: VmSandbox, script: str, what: str, *, unless: tuple[str, ...] = ()) -> None:

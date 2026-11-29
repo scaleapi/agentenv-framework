@@ -14,7 +14,7 @@ from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
-from agent_env.providers.sandbox_providers.sandbox import SANDBOX_LABEL, port_bindings
+from agent_env.providers.sandbox_providers.sandbox import SANDBOX_LABEL, port_bindings, port_problems
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.utils.paths import validate_relative_filename
 
@@ -151,16 +151,19 @@ class RunDockerContainerTaskStep(TaskStep):
         )
 
     def config_problems(self) -> list[str]:
-        """A step naming no image or build context to run, or build options beside an image it runs as it is."""
+        """A step naming no image or build context to run, build options beside an image it runs as it is, or a
+        ``ports`` entry that isn't a TCP port, which goes into the ``docker run`` it runs."""
+        problems = [f"run_docker_container '{self.id}': {problem}"
+                    for problem in (port_problems("ports", self.ports) if self.ports is not None else [])]
         if self.image_artifact_id is not None:
             build_only = [name for name in ("image_tag", "build_args") if getattr(self, name)]
-            return [f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a build, and "
-                    f"image_artifact_id names an image it runs as it is"] if build_only else []
+            return problems + ([f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a build, "
+                                f"and image_artifact_id names an image it runs as it is"] if build_only else [])
         if self.docker_context_artifact_id is None and self.docker_context_url is None:
-            return [f"run_docker_container '{self.id}': names no image or build context; set image_artifact_id, "
-                    "docker_context_artifact_id or docker_context_url (docker_context_url is user scope, so an import "
-                    "leaves it out)"]
-        return []
+            return problems + [f"run_docker_container '{self.id}': names no image or build context; set "
+                               "image_artifact_id, docker_context_artifact_id or docker_context_url "
+                               "(docker_context_url is user scope, so an import leaves it out)"]
+        return problems
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
         from agent_env.providers.sandbox_providers.sandbox_provider import (

@@ -21,6 +21,7 @@ from agent_env.providers.sandbox_providers.sandbox import (
     NetworkPolicyUnsupportedError,
     Sandbox,
     VmSandbox,
+    checked_port,
     port_bindings,
 )
 
@@ -122,6 +123,7 @@ class SandboxProvider(ABC):
         Default implementation: a container-only backend uses create_sandbox; a VM backend creates
         a VM, pulls the image, and starts it. Backends that bake the image in at creation override.
         """
+        port = checked_port(port)
         if private_network:
             raise ValueError(f"{type(self).__name__} runs each container in a VM of its own, so it can't put "
                              "containers on a private network they share")
@@ -155,6 +157,7 @@ class SandboxProvider(ABC):
         """Reset the container create_container ran on ``sandbox`` to a fresh one of ``image_name`` with ``env`` and
         ``shm_mb``, reached on ``port`` as before: the sandbox, its id and its URLs stay. A backend whose sandbox is the
         container itself can't reset it in place."""
+        port = checked_port(port)
         if not isinstance(sandbox, VmSandbox):
             raise NotImplementedError(f"{type(self).__name__}'s sandbox is the container itself, so it can't be reset "
                                       "in place")

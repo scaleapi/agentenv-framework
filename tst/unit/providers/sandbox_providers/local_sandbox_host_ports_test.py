@@ -16,6 +16,8 @@ import platform
 import random
 import socket
 import threading
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pytest_socket import enable_socket
@@ -30,7 +32,7 @@ from agent_env.providers.sandbox_providers.local_docker.provider import LocalSan
 from agent_env.providers.sandbox_providers.e2b import E2BSandbox
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandbox
 from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandbox
-from agent_env.providers.sandbox_providers.sandbox import port_bindings
+from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, VmSandbox, port_bindings
 from agent_env.providers.sandbox_providers.tenki.sandbox import TenkiSandbox
 from agent_env.providers.sandbox_providers.coreweave.sandbox import CoreWeaveSandbox
 from agent_env.providers.sandbox_providers.tensorlake.sandbox import TensorlakeSandbox
@@ -81,6 +83,54 @@ async def test_create_vm_allocates_a_distinct_host_port_per_reserved_port(fake_p
     mapped = [sandbox.host_port(p) for p in RESERVED]
     assert len(set(mapped)) == len(RESERVED), f"host ports collided: {mapped}"
     assert not set(mapped) & set(RESERVED), "a reserved port was reused as a host port"
+
+
+NOT_PORTS = ["8080; touch /tmp/pwned", "8080 -v /:/host", "8080", 8080.0, True, 0, 65536]
+
+
+@pytest.mark.parametrize("port", NOT_PORTS)
+def test_a_value_that_isnt_a_tcp_port_never_reaches_a_publish_spec(port):
+    with pytest.raises(ValueError, match="a port is an integer from 1 to 65535"):
+        port_bindings(["127.0.0.1"], 20000, port)
+    with pytest.raises(ValueError, match="a port is an integer from 1 to 65535"):
+        port_bindings([], port, 8080)
+
+
+@pytest.fixture
+def nothing_made(monkeypatch):
+    """Fails the test on any host port drawn, sandbox folder made, relay built or docker command run."""
+    def made(*args, **kwargs):
+        raise AssertionError(f"made something: {args!r}")
+    monkeypatch.setattr(local_sandbox_module, "_free_host_port", made)
+    monkeypatch.setattr(LocalSandbox, "__init__", made)
+    monkeypatch.setattr(local_sandbox_module, "relay_image", made)
+    monkeypatch.setattr(local_sandbox_module, "docker", made)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("port", NOT_PORTS)
+async def test_the_local_provider_refuses_a_port_before_it_makes_or_runs_anything(port, nothing_made):
+    provider = LocalSandboxProvider()
+
+    with pytest.raises(ValueError, match="a port is an integer from 1 to 65535"):
+        await provider.create_vm(exposed_ports=[8080, port])
+    for policy in (None, NetworkPolicy(mode="allowlist")):
+        with pytest.raises(ValueError, match="a port is an integer from 1 to 65535"):
+            await provider.create_container(image_name="img", port=port, env={}, network_policy=policy)
+    for closed_network in ("net", None):
+        sandbox = AsyncMock(spec=LocalSandbox, closed_network=closed_network)
+        with pytest.raises(ValueError, match="a port is an integer from 1 to 65535"):
+            await provider.reset_container(sandbox, image_name="img", port=port, env={})
+        sandbox.exec_script.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_vm_opens_no_firewall_port_when_one_isnt_a_tcp_port():
+    vm = SimpleNamespace(wait_for_vm=AsyncMock(), exec_script=AsyncMock())
+
+    with pytest.raises(ValueError, match="a port is an integer from 1 to 65535"):
+        await VmSandbox.setup_vm_for_gateway(vm, [8080, "9000 -j ACCEPT; reboot"])
+    vm.exec_script.assert_not_awaited()
 
 
 @pytest.mark.asyncio

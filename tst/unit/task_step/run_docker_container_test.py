@@ -287,6 +287,14 @@ def test_a_step_naming_two_sources_is_refused(sources):
         Step(id="s", version=None, sandbox_name="h", **sources)
 
 
+def test_a_port_that_isnt_a_tcp_port_is_a_config_problem():
+    step = Step(id="s", version=None, sandbox_name="h", image_artifact_id="img", ports=[8000, "8080 --privileged"])
+
+    assert step.config_problems() == [
+        "run_docker_container 's': ports '8080 --privileged' isn't a port, an integer from 1 to 65535"]
+    assert Step(id="s", version=None, sandbox_name="h", image_artifact_id="img", ports=[8000]).config_problems() == []
+
+
 @pytest.mark.parametrize(("build_only", "named"), [
     ({"image_tag": "task:latest"}, "image_tag"),
     ({"build_args": {"PY": "3.12"}}, "build_args"),

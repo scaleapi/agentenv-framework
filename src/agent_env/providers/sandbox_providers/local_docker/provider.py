@@ -54,6 +54,7 @@ from agent_env.providers.sandbox_providers.sandbox import (
     NetworkPolicyUnsupportedError,
     Sandbox,
     VmSandbox,
+    checked_port,
     port_bindings,
 )
 from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -826,7 +827,8 @@ class LocalSandboxProvider(SandboxProvider):
         # Allocated here rather than in the sandbox constructor: probing for a free port
         # is I/O, and callers that only need a handle must not pay for it. Off the event
         # loop, since a draw waits for any other process's draw to finish.
-        port_map = await asyncio.to_thread(lambda: {port: _free_host_port() for port in exposed_ports or []})
+        ports = [checked_port(port) for port in exposed_ports or []]
+        port_map = await asyncio.to_thread(lambda: {port: _free_host_port() for port in ports})
         sandbox = LocalSandbox(port_map=port_map)
         (sandbox.work_dir / _PORT_MAP_FILE).write_text(json.dumps(sandbox._port_map))
         sandbox.network_policy = self.effective_network_policy(network_policy)
@@ -912,6 +914,7 @@ class LocalSandboxProvider(SandboxProvider):
         network_policy: Optional[NetworkPolicy] = None,
         shm_mb: Optional[int] = None,
     ) -> LocalSandbox:
+        port = checked_port(port)
         refuse_unenforceable_policy(self, network_policy)
         if network_policy is not None and network_policy.closed:
             sandbox = await self._create_closed(image_name=image_name, port=port, env=env, timeout=timeout,
@@ -987,6 +990,7 @@ class LocalSandboxProvider(SandboxProvider):
                               shm_mb: Optional[int] = None) -> None:
         """Reset the sandbox's container to a fresh one, and on a closed network its relay too, since the fresh
         container's address on that network may differ."""
+        port = checked_port(port)
         if not (isinstance(sandbox, LocalSandbox) and sandbox.closed_network):
             await super().reset_container(sandbox, image_name=image_name, port=port, env=env, shm_mb=shm_mb)
             return

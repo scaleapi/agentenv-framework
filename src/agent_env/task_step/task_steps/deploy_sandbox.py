@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, Optional
 
 from agent_env.artifact.artifacts.docker_image import pull_problem
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
-from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
+from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, port_problems
 from agent_env.task_step.context import DeployedSandbox, StepContextError, TaskStepContext
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
@@ -110,6 +110,14 @@ class DeploySandboxTaskStep(TaskStep):
             metadata=dict(data.get("metadata") or {}),
             network_policy=data.get("network_policy"),
         )
+
+    def config_problems(self) -> list[str]:
+        """A ``port`` or ``exposed_ports`` entry that isn't a TCP port: each goes into the sandbox's publish and
+        firewall commands."""
+        problems = port_problems("port", [] if self.port is None else [self.port])
+        if self.exposed_ports is not None:
+            problems += port_problems("exposed_ports", self.exposed_ports)
+        return [f"deploy_sandbox '{self.id}': {problem}" for problem in problems]
 
     def _pull_refusal(self, link: SandboxProvider) -> str | None:
         """Why ``link``'s sandboxes can't pull this step's image by name, as a clause on its name, or None when they can."""
