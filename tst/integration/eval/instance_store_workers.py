@@ -19,6 +19,7 @@ from agent_env.eval.instance import (
     EvalSource,
     RunnerDeclarations,
     SlotState,
+    SourceKind,
     planned_slots,
 )
 from agent_env.eval.instance_store import (
@@ -40,7 +41,7 @@ def use(db: str, root: str) -> None:
 
 def creation(root: str, eval_instance_id: str, tasks: int, k: int):
     """The one record a creation of ``eval_instance_id`` writes, the same in every process."""
-    instance = EvalInstance(id=eval_instance_id, source=EvalSource(kind="eval", eval_id=root),
+    instance = EvalInstance(id=eval_instance_id, source=EvalSource(kind=SourceKind.EVAL, eval_id=root),
                             settings=EvalSettings(k=k), runner=RunnerDeclarations(type="local"),
                             created_at="2026-11-29T12:00:00+00:00")
     return instance, planned_slots(eval_instance_id, [(f"{root}/tasks/t{i:04d}", 1) for i in range(tasks)], k)

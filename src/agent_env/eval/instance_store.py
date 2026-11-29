@@ -53,6 +53,7 @@ EVAL_INSTANCES_COLLECTION = "eval_instances"
 EVAL_SLOTS_COLLECTION = "eval_slots"
 DRIVER_LEASE_SECONDS = 120  # as long as a run's owner lease; a driver renews well within it
 HOLDER_SUFFIX_BYTES = 6  # random bytes in a holder name, so names on one host and pid differ across restarts
+TAKE_ID_BYTES = 8  # random bytes naming one take of a lease
 
 _TAKE_TRIES = 20
 _indexed = None
@@ -199,8 +200,8 @@ class DriverLease:
     slot writes until they end, and ``release`` refuses with WritesInFlightError while any hasn't: one could otherwise
     land after the final summary. Once ``release`` is called the lease takes no further write."""
 
-    def __init__(self, eval_instance_id: str, holder: str, epoch: int):
-        self.eval_instance_id, self.holder, self.epoch = eval_instance_id, holder, epoch
+    def __init__(self, eval_instance_id: str, holder: str, epoch: int, take_id: Optional[str] = None):
+        self.eval_instance_id, self.holder, self.epoch, self.take_id = eval_instance_id, holder, epoch, take_id
         self._lock = threading.Lock()
         self._slot_writes = 0
         self._released = False
@@ -258,7 +259,9 @@ class DriverLease:
     def renew(self, *, now: Optional[datetime] = None) -> None:
         """Mark the lease seen now, so no other process takes it; due well within ``DRIVER_LEASE_SECONDS``."""
         self._refuse_if_released()
-        _renew(self.eval_instance_id, self.epoch, self.holder, now)
+        now = now or datetime.now(timezone.utc)
+        _write_instance(self.eval_instance_id, self.epoch,
+                        {"driver": Driver(self.holder, now.isoformat(), self.take_id).to_dict()})
 
     def release(self, *, status: EvalInstanceStatus, summary: Optional[dict[str, Any]]) -> None:
         """Set the status, which must be one an eval instance ends in, and the final summary, and let the lease go, in
@@ -316,15 +319,17 @@ def take_driver(eval_instance_id: str, holder: str, *, now: Optional[datetime] =
     returning a lease already moved past.
 
     A store may answer a take that landed as one that missed, as when a resend of it finds the condition no longer
-    holds; the next read then shows the lease this call wrote, which it takes as its own rather than taking again."""
+    holds; the next read then shows the lease this call wrote, by its ``take_id``, which it takes as its own rather
+    than taking again. A lease another take by the same holder wrote has another ``take_id``, so it is taken anew."""
     renew_at, now = now, now or datetime.now(timezone.utc)
-    ours = Driver(holder, now.isoformat()).to_dict()
+    take_id = secrets.token_hex(TAKE_ID_BYTES)
+    ours = Driver(holder, now.isoformat(), take_id).to_dict()
     sent: Optional[tuple[int, bool]] = None  # the epoch this call last tried to take, and whether it took over
     for _ in range(_TAKE_TRIES):
         doc = _recorded(eval_instance_id)
         epoch, driver = doc.get("driver_epoch", 0), doc.get("driver")
         if sent is not None and sent[0] == epoch and driver == ours:
-            return _taken(eval_instance_id, holder, epoch, took_over=sent[1], renew_at=renew_at)
+            return _taken(DriverLease(eval_instance_id, holder, epoch, take_id), took_over=sent[1], renew_at=renew_at)
         as_read = {"id": eval_instance_id, "driver_epoch": epoch}
         if driver:
             if driver.get("holder") != holder and not _lapsed(driver, now):
@@ -333,35 +338,36 @@ def take_driver(eval_instance_id: str, holder: str, *, now: Optional[datetime] =
             as_read.update({"driver.holder": driver.get("holder"), "driver.seen_at": driver.get("seen_at")})
         if _docs().update(EVAL_INSTANCES_COLLECTION, Filter.of(**as_read),
                           UpdateSpec(set={"driver": ours, "driver_epoch": epoch + 1})):
-            return _taken(eval_instance_id, holder, epoch + 1, took_over=bool(driver), renew_at=renew_at)
+            return _taken(DriverLease(eval_instance_id, holder, epoch + 1, take_id), took_over=bool(driver),
+                          renew_at=renew_at)
         sent = (epoch + 1, bool(driver))
     raise LeaseHeldError(f"eval instance {eval_instance_id}'s lease changed hands on each of {_TAKE_TRIES} tries")
 
 
-def _taken(eval_instance_id: str, holder: str, epoch: int, *, took_over: bool,
-           renew_at: Optional[datetime]) -> DriverLease:
+def _taken(lease: DriverLease, *, took_over: bool, renew_at: Optional[datetime]) -> DriverLease:
     if took_over:
-        _fence_slots(eval_instance_id, epoch, holder, renew_at)
-    return DriverLease(eval_instance_id, holder, epoch)
+        _fence_slots(lease, renew_at)
+    return lease
 
 
-def _fence_slots(eval_instance_id: str, epoch: int, holder: str, renew_at: Optional[datetime]) -> None:
-    """Write ``epoch`` into every slot last written under an earlier one, renewing the lease taken at ``epoch`` every
-    quarter lease while it goes and once at the end."""
-    docs = _docs()
+def _fence_slots(lease: DriverLease, renew_at: Optional[datetime]) -> None:
+    """Write the lease's epoch into every slot last written under an earlier one, renewing the lease every quarter
+    lease while it goes and once at the end."""
+    docs, epoch = _docs(), lease.epoch
 
     def fence(doc: dict) -> Optional[UpdateSpec]:
         return UpdateSpec(set={"driver_epoch": epoch}) if doc.get("driver_epoch", 0) < epoch else None
 
     renewed = time.monotonic()
-    for doc in docs.query(EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id)):
+    for doc in docs.query(EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=lease.eval_instance_id)):
         if time.monotonic() - renewed > DRIVER_LEASE_SECONDS / 4:
-            _renew(eval_instance_id, epoch, holder, renew_at)
+            lease.renew(now=renew_at)
             renewed = time.monotonic()
         if doc.get("driver_epoch", 0) < epoch:
-            compare_and_swap(docs, EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id, id=doc["id"]),
-                             fence, counter_field="rev")
-    _renew(eval_instance_id, epoch, holder, renew_at)
+            compare_and_swap(docs, EVAL_SLOTS_COLLECTION,
+                             Filter.of(eval_instance_id=lease.eval_instance_id, id=doc["id"]), fence,
+                             counter_field="rev")
+    lease.renew(now=renew_at)
 
 
 def _lapsed(driver: dict, now: datetime) -> bool:
@@ -370,11 +376,6 @@ def _lapsed(driver: dict, now: datetime) -> bool:
     except (KeyError, TypeError, ValueError):
         return True
     return seen.tzinfo is None or now - seen > timedelta(seconds=DRIVER_LEASE_SECONDS)
-
-
-def _renew(eval_instance_id: str, epoch: int, holder: str, now: Optional[datetime]) -> None:
-    now = now or datetime.now(timezone.utc)
-    _write_instance(eval_instance_id, epoch, {"driver": Driver(holder, now.isoformat()).to_dict()})
 
 
 def _instance_changes(status: Optional[EvalInstanceStatus], summary: Optional[dict[str, Any]]) -> dict:

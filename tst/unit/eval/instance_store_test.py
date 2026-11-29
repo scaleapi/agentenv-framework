@@ -176,6 +176,30 @@ def test_a_take_the_store_answers_as_missed_though_it_landed_is_taken_once(takeo
     assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == ({2} if takeover else {0})
 
 
+def test_two_takes_by_one_holder_at_one_instant_never_share_an_epoch(sqlite, monkeypatch):
+    """The second take lands first; the first then misses, and reads a lease with its own holder and time but another
+    take's id, which it takes anew at the next epoch rather than as its own."""
+    instance = _instance(REGISTRY_EVAL)
+    instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=1))
+    docs = get_config().get_document_store()
+    update = docs.update
+    other = []
+
+    def another_take_first(collection, filter, spec, **kwargs):
+        if "driver_epoch" in spec.set and not other:
+            other.append(None)
+            other[0] = instance_store.take_driver(instance.id, "holder", now=T0)
+        return update(collection, filter, spec, **kwargs)
+
+    monkeypatch.setattr(docs, "update", another_take_first)
+    first = instance_store.take_driver(instance.id, "holder", now=T0)
+
+    assert (other[0].epoch, first.epoch) == (1, 2)
+    assert other[0].take_id != first.take_id
+    with pytest.raises(LeaseLostError):
+        other[0].append_attempt("tasks/a@1#1", Attempt("run-1", "task-1"), n=1)
+
+
 def test_a_driver_holder_is_unique_and_names_its_host_and_process():
     holders = {new_driver_holder() for _ in range(100)}
     assert len(holders) == 100
@@ -244,9 +268,10 @@ def test_a_long_takeover_renews_its_lease_while_it_fences_the_slots(sqlite, monk
     instance_store.take_driver(instance.id, "first", now=T0)
     clock = iter(range(0, 10_000, instance_store.DRIVER_LEASE_SECONDS // 3))
     monkeypatch.setattr(instance_store, "time", SimpleNamespace(monotonic=lambda: next(clock)))
-    renew = instance_store._renew
+    renew = instance_store.DriverLease.renew
     renewals = []
-    monkeypatch.setattr(instance_store, "_renew", lambda *a: renewals.append(a) or renew(*a))
+    monkeypatch.setattr(instance_store.DriverLease, "renew",
+                        lambda self, **kw: renewals.append(kw) or renew(self, **kw))
 
     assert instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2).epoch == 2
     assert len(renewals) == 4  # before each of the 3 slots, a third of a lease apart, and once at the end
@@ -356,7 +381,7 @@ def test_every_field_of_every_record_survives_a_round_trip():
     source = EvalSource(kind=SourceKind.BUNDLE, eval_id=LOCAL_EVAL, eval_version=2)
     settings = EvalSettings(k=3)
     runner = RunnerDeclarations(type="hub", runs_outlive_submitter=True, retries_infra=True)
-    driver = Driver(holder="host:1:ab", seen_at=at)
+    driver = Driver(holder="host:1:ab", seen_at=at, take_id="take-1")
     samples = [
         source, settings, runner, driver, attempt,
         Slot(eval_instance_id="evals/a-3", task_id="tasks/a", task_version=4, replica=2, attempts=[attempt],

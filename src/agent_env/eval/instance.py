@@ -166,21 +166,23 @@ class RunnerDeclarations:
 
 @dataclass
 class Driver:
-    """The process holding an eval instance's lease: ``holder`` names it uniquely, and ``seen_at`` is when it last
-    renewed the lease."""
+    """The process holding an eval instance's lease: ``holder`` names it uniquely, ``seen_at`` is when it last
+    renewed the lease, and ``take_id`` names the take that gave it the lease, so a take knows its own write from
+    another take's by the same holder."""
 
     holder: str
     seen_at: str
+    take_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.seen_at = _read_time(self.seen_at)
 
     def to_dict(self) -> dict:
-        return {"holder": self.holder, "seen_at": self.seen_at}
+        return {"holder": self.holder, "seen_at": self.seen_at, "take_id": self.take_id}
 
     @classmethod
     def from_dict(cls, data: dict) -> Driver:
-        return cls(holder=data["holder"], seen_at=data["seen_at"])
+        return cls(holder=data["holder"], seen_at=data["seen_at"], take_id=data.get("take_id"))
 
 
 @dataclass
