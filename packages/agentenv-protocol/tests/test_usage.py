@@ -3,7 +3,9 @@ set, read back by ``from_dict`` from any protocol version, and carried by a fail
 
 import pytest
 
-from agentenv_protocol.a2a_agent import ttl_counts_in_seconds, ttl_label, ttl_seconds, ttl_sum
+from agentenv_protocol.a2a_agent import (
+    MIXED_SERVICE_LEVEL, agreed_service_level, is_standard_service_level, ttl_counts_in_seconds, ttl_label, ttl_seconds, ttl_sum,
+)
 from agentenv_protocol.a2a_agent.tasks.v1 import ModelUsage, TaskResult, Usage
 
 FULL = Usage(tool_call_count=2, input_tokens=120, output_tokens=7, total_tokens=127, cache_read_tokens=100,
@@ -95,7 +97,7 @@ RESPONSES = {
         {"input_tokens": 9, "output_tokens": 5, "cache_creation_input_tokens": 7813, "cache_read_input_tokens": 0,
          "cache_creation": {"ephemeral_1h_input_tokens": 7813, "ephemeral_5m_input_tokens": 0}, "speed": "standard"},
         Usage(input_tokens=7822, output_tokens=5, total_tokens=7827, cache_read_tokens=0, cache_write_tokens=7813,
-              input_includes_cache=True,
+              input_includes_cache=True, speed="standard",
               provider_details={"cache_creation": {"ephemeral_1h_input_tokens": 7813, "ephemeral_5m_input_tokens": 0}})),
     "openai-responses-gpt": (
         {"input_tokens": 7823, "output_tokens": 3, "total_tokens": 7826, "cost": None,
@@ -190,3 +192,52 @@ def test_writes_by_time_as_stored_are_read_by_seconds_leaving_out_what_cant_be_r
     assert ttl_counts_in_seconds(stored) == {3600: 7, 43200: 4}
     assert ttl_counts_in_seconds(["1h"]) == {} == ttl_counts_in_seconds(None)
     assert ttl_sum([{3600: 1}, None, {3600: 2, 300: 1}]) == {3600: 3, 300: 1} and ttl_sum([None]) is None
+
+
+def test_an_anthropic_usage_keeps_its_service_tier_and_speed():
+    usage = Usage.from_model_response({"input_tokens": 9, "output_tokens": 5, "service_tier": "priority",
+                                       "speed": "fast"})
+    assert (usage.service_tier, usage.speed) == ("priority", "fast")
+
+
+def test_a_whole_responses_top_level_tier_is_passed_and_the_usages_own_comes_before_it():
+    openai = {"prompt_tokens": 10, "completion_tokens": 2}
+    assert Usage.from_model_response(openai, service_tier="flex").service_tier == "flex"
+    assert Usage.from_model_response({**openai, "service_tier": "standard"}, service_tier="flex").service_tier == (
+        "standard")
+    assert Usage.from_model_response(openai).service_tier is None
+
+
+@pytest.mark.parametrize("value", [None, "", 2, {"tier": "priority"}])
+def test_a_tier_or_speed_that_isnt_a_name_is_left_out(value):
+    usage = Usage.from_model_response({"input_tokens": 9, "output_tokens": 5, "service_tier": value, "speed": value},
+                                      service_tier=value if isinstance(value, str) else None)
+    assert (usage.service_tier, usage.speed) == (None, None)
+
+
+def test_a_tier_and_speed_round_trip_and_an_older_reader_takes_none():
+    usage = Usage(input_tokens=9, output_tokens=5, service_tier="priority", speed="fast")
+    assert usage.to_dict()["service_tier"] == "priority" and usage.to_dict()["speed"] == "fast"
+    assert Usage.from_dict(usage.to_dict()) == usage
+    assert "service_tier" not in Usage(input_tokens=9).to_dict()
+    assert not Usage(service_tier="priority").is_empty
+
+
+@pytest.mark.parametrize("field", ["service_tier", "speed"])
+def test_a_tier_or_speed_that_isnt_a_string_is_refused(field):
+    with pytest.raises(ValueError, match=field):
+        Usage(**{field: 2})
+
+
+@pytest.mark.parametrize("names, agreed", [
+    ([], None), ([None, None], None), (["priority"], "priority"), ([None, "flex", None], "flex"),
+    (["standard", "default", "ON_DEMAND"], "standard"), (["default", "standard"], "default"),
+    (["standard", "priority"], MIXED_SERVICE_LEVEL), (["priority", "Priority"], "priority"), (["fast", "flex"], MIXED_SERVICE_LEVEL),
+])
+def test_calls_agree_on_a_tier_when_they_give_one_the_standard_names_counting_as_one(names, agreed):
+    assert agreed_service_level(names) == agreed
+
+
+def test_standard_is_unrecorded_or_a_standard_name_in_any_case():
+    assert all(map(is_standard_service_level, [None, "standard", "Default", "on_demand", "ON_DEMAND"]))
+    assert not any(map(is_standard_service_level, ["priority", "flex", "fast", "ultrafast", MIXED_SERVICE_LEVEL]))

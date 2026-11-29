@@ -1,8 +1,8 @@
 """A run's usage for people to read: its ledger (``ledger``) summed by role, then by model. An entry with per-model rows
 (``models``) splits along them; one without counts under its own model. Usage the map couldn't price is unpriced, never
 $0, and makes the cost a lower bound, as a partial or a still running entry does; a cost priced on an assumed rate
-(``cost_assumed``) makes it an upper bound, or a lower one for a guess that ``errs_low`` (``Assumed``). ``to_dict``
-gives a summary as JSON, the one shape every reader takes, with the ``bound`` word the CLI prints."""
+(``cost_assumed``) makes it an upper bound, a lower one, or both, as the guess ``errs`` (``Assumed.errs_of``).
+``to_dict`` gives a summary as JSON, the one shape every reader takes, with the ``bound`` word the CLI prints."""
 
 from __future__ import annotations
 
@@ -13,15 +13,13 @@ from functools import reduce
 from typing import TYPE_CHECKING, Any
 
 from agent_env.config.model import ModelRole
-from agent_env.config.model_pricing import Assumed
+from agent_env.config.model_pricing import Assumed, Errs
 
 if TYPE_CHECKING:
     from agent_env.task_step.usage import ModelEntry, UsageEntry
 
 # The order roles are shown in; any other comes after them.
 _ROLES = tuple(role.value for role in ModelRole)
-# The assumed rates that make a cost a lower bound; any other, an upper one.
-_ERRS_LOW = frozenset(assumed.value for assumed in Assumed if assumed.errs_low)
 
 
 class Bound(StrEnum):
@@ -87,8 +85,9 @@ class Share:
         else:
             self.cost_usd = (self.cost_usd or 0.0) + cost
             values = part.get("cost_assumed") or ()
-            self.assumed = self.assumed or any(value not in _ERRS_LOW for value in values)
-            self.assumed_low = self.assumed_low or any(value in _ERRS_LOW for value in values)
+            ways = [Assumed.errs_of(value) for value in values]
+            self.assumed = self.assumed or any(Errs.HIGH in way for way in ways)
+            self.assumed_low = self.assumed_low or any(Errs.LOW in way for way in ways)
             self.cost_assumed.update(values)
         self.partial = self.partial or partial
 

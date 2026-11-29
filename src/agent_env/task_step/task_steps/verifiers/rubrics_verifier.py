@@ -2113,7 +2113,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
     def _record_direct_call(usage: StepUsage, data: dict, *, model: str) -> None:
         """One direct judge call's usage in the step's ``judge`` entry, as the response carried it, the endpoint's
         bill its cost when it sent one, with or without token counts; in a judge's record, with what it was sent."""
-        read = Usage.from_model_response(data["usage"]) if data.get("usage") else None
+        read = model_call.reply_usage(data.get("usage"), data.get("service_tier"))
         if data.get("reported_cost_usd") is not None:
             read = replace(read or Usage(), cost_usd=data["reported_cost_usd"])
         extra = ({"cost": {key: data[key] for key in Cost.KEYS if key in data}, "sent": data.get("judge_input")}

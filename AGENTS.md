@@ -89,10 +89,17 @@ or one of them only where it is used.
   name as called or without its routing prefix, wherever its calls went. A prompt step prices each role's usage entry as
   it records it: `cost_usd` with its `cost_status` (`priced`, `reported`, `unpriced`) and `cost_source`
   (`litellm@<version>`, `harness` or `provider`), the `uncached_input_tokens` and `unit_prices` it was charged at, the
-  rates it guessed in `cost_assumed`, and the agent's own figure, always, in `reported_cost_usd`. A guessed cache rate
-  or cache count makes the cost an upper bound; `below_context_tier` and `default_cache_ttl` make it a lower one
-  (`Assumed.errs_low`). A call whose prompt, cache included, is over a model's long-context tier is charged the tier's
-  rates only when it's priced alone, as core's own calls are (`complete`); a sum of calls, as an agent's turns are,
+  rates it guessed in `cost_assumed`, and the agent's own figure, always, in `reported_cost_usd`. An unpriced entry
+  says why in `unpriced_reason`: `no_tokens` whenever it has no input or output count, whatever its model, else
+  `no_model` or `no_price`. Each guess says which way it may leave the cost wrong (`Assumed.errs`, one table): a
+  guessed cache rate or cache count high, an upper bound; `below_context_tier` and `default_cache_ttl` low, a lower
+  bound; `standard_service_tier` either, an estimate. An entry keeps the service level its turns ran at
+  (`SERVICE_LEVEL_FIELDS`: `Usage.service_tier` and `speed`, as the provider names them, from Anthropic's usage or an
+  OpenAI response's top-level `service_tier`) when they agree, `mixed` when they don't (`agreed_service_level`), and
+  neither when none reported one; `standard`, `default` and `on_demand`, in any case, or none recorded, are standard
+  (`is_standard_service_level`), and a cost priced from the map off them is charged the standard rates and marked
+  `standard_service_tier`. A call whose prompt, cache included, is over a model's long-context tier is charged the
+  tier's rates only when it's priced alone, as core's own calls are (`complete`); a sum of calls, as an agent's turns are,
   one of which went over, is priced at the base rates and marked `below_context_tier`. Cache writes a usage says how
   long were kept (`Usage.cache_write_ttl_tokens`, `{"1h": n}`, which the protocol reads from a provider's split in
   `provider_details` when an agent doesn't set it) are charged the map's rate for the longest time at most theirs
@@ -413,7 +420,8 @@ orchestrators call it the same way. What callers rely on:
   (`usage.ledger.ahead`), and the step's completion replaces them with its final entries. A re-register keeps it, so
   it holds every attempt and generation. `task/usage/summary.py` sums it by role, then by model, for the run summaries
   (`agent-env run`, `eval run`, `task run`), unpriced usage counted apart, never as $0, and a cost priced on an
-  assumed rate (`cost_assumed`) shown as at most, or at least for a rate that errs low. Its `to_dict` is the summary's one JSON shape, with the `Bound` the
+  assumed rate (`cost_assumed`) shown as at most, at least for a rate that errs low, or estimated for one that errs
+  either way. Its `to_dict` is the summary's one JSON shape, with the `Bound` the
   CLI prints (`exact`, `at_least`, `at_most`, `estimated`, `unpriced`), for any reader that shows a run's cost, and
   each share's cache reads and writes, why any of it went unpriced (`unpriced_reasons`) and the rates it assumed
   (`cost_assumed`). A

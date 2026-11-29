@@ -15,6 +15,7 @@ from agent_env.config.model_pricing import (
     PER_MILLION,
     Assumed,
     ContextTier,
+    Errs,
     CostStatus,
     ModelPrice,
     PriceTable,
@@ -147,11 +148,19 @@ def test_a_judges_cost(given, expected):
     (USAGE, "gpt-4o", Unpriced.NO_PRICE),
     ({**USAGE, "input_tokens": None}, "gpt-4o-mini", Unpriced.NO_TOKENS),
     ({**USAGE, "output_tokens": None}, "gpt-4o-mini", Unpriced.NO_TOKENS),
-])
+    ({**USAGE, "input_tokens": None, "output_tokens": None}, "gpt-4o", Unpriced.NO_TOKENS),
+    ({**USAGE, "input_tokens": None, "output_tokens": None}, None, Unpriced.NO_TOKENS),
+], ids=["no-model", "no-price", "no-input", "no-output", "no-tokens-unlisted-model", "no-tokens-no-model"])
 def test_an_unpriced_cost_says_why(usage, model, why):
     cost = _agent(usage, model)
     assert cost.fields() == {"cost_usd": None, "cost_status": "unpriced", "cost_source": None,
                              "reported_cost_usd": None, "unpriced_reason": why.value}
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "gpt-4o", None])
+def test_no_tokens_with_the_agents_figure_keeps_the_figure(model):
+    cost = _agent({**USAGE, "input_tokens": None, "output_tokens": None, "cost_usd": 0.25}, model)
+    assert (cost.usd, cost.status, cost.unpriced) == (0.25, CostStatus.REPORTED, None)
 
 
 def test_cached_input_is_charged_once_whichever_way_input_counts_it():
@@ -393,3 +402,43 @@ def test_one_calls_price_matches_litellms_own_cost_past_and_under_its_tier(prefi
     theirs, ours = _litellm_cost(model, prompt, read=40_000, write=20_000 if hour else 0, hour=hour, output=2000)
 
     assert ours == pytest.approx(theirs)
+
+
+@pytest.mark.parametrize("tier, speed", [
+    ("priority", None), ("flex", "standard"), (None, "fast"), ("mixed", None), ("standard", "mixed"),
+])
+def test_tokens_off_the_standard_tier_or_speed_are_priced_at_the_standard_rates_and_marked(tier, speed):
+    standard = _agent(USAGE)
+    cost = _agent({**USAGE, "service_tier": tier, "speed": speed})
+
+    assert cost.usd == standard.usd
+    assert cost.assumed == (Assumed.STANDARD_SERVICE_TIER,)
+    assert cost.fields()["cost_assumed"] == ["standard_service_tier"]
+
+
+@pytest.mark.parametrize("tier, speed", [
+    (None, None), ("standard", "standard"), ("default", None), ("ON_DEMAND", None), ("Standard", "STANDARD"),
+])
+def test_tokens_at_a_standard_tier_or_with_none_recorded_carry_no_mark(tier, speed):
+    assert _agent({**USAGE, "service_tier": tier, "speed": speed}).assumed == ()
+
+
+def test_a_sum_with_one_record_off_the_standard_tier_is_marked():
+    total = Tokens.of({**USAGE, "service_tier": "default"}) + Tokens.of({**USAGE, "service_tier": "priority"})
+    cost = price(total, None, model="gpt-4o-mini", prices=TABLE, reported_by=ReportedBy.HARNESS)
+    assert cost.assumed == (Assumed.STANDARD_SERVICE_TIER,)
+
+
+def test_a_figure_that_isnt_priced_from_the_map_carries_no_tier_mark():
+    off = {**USAGE, "service_tier": "priority", "cost_usd": 0.5}
+    assert _judge(off).assumed == () and _agent(off, "gpt-4o").assumed == ()
+
+
+def test_each_guess_says_which_way_it_errs_and_one_this_version_doesnt_know_errs_high():
+    ways = {assumed: assumed.errs for assumed in Assumed}
+    assert {a for a, way in ways.items() if way is Errs.EITHER} == {Assumed.STANDARD_SERVICE_TIER}
+    assert {a for a, way in ways.items() if way is Errs.LOW} == {Assumed.BELOW_CONTEXT_TIER, Assumed.DEFAULT_CACHE_TTL}
+    assert all(way in (Errs.HIGH, Errs.LOW, Errs.EITHER) for way in ways.values())
+    assert [Assumed.errs_of(value) for value in ("below_context_tier", "a_later_guess")] == [Errs.LOW, Errs.HIGH]
+    assert (Assumed.STANDARD_SERVICE_TIER.errs_low, Assumed.STANDARD_SERVICE_TIER.errs_high) == (True, True)
+    assert (Assumed.CACHE_READ_RATE.errs_low, Assumed.BELOW_CONTEXT_TIER.errs_high) == (False, False)

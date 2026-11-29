@@ -381,6 +381,32 @@ def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+#: ``Usage``'s service level fields: the service tier and the speed a provider ran a call at, each as it names them.
+SERVICE_LEVEL_FIELDS = ("service_tier", "speed")
+#: The names providers give their standard service tier and speed, compared in lower case.
+STANDARD_SERVICE_LEVELS = frozenset({"standard", "default", "on_demand"})
+#: The service tier or speed of calls that ran at different ones.
+MIXED_SERVICE_LEVEL = "mixed"
+
+
+def is_standard_service_level(name: str | None) -> bool:
+    """Whether a service tier or speed is the standard one: unrecorded, or one of ``STANDARD_SERVICE_LEVELS`` in any
+    case."""
+    return name is None or name.lower() in STANDARD_SERVICE_LEVELS
+
+
+def agreed_service_level(names: Iterable[str | None]) -> str | None:
+    """The service tier, or speed, calls agree on, the standard names counting as one: the first one given,
+    ``MIXED_SERVICE_LEVEL`` when they disagree, and None when none gives one."""
+    given = [name for name in names if name is not None]
+    kinds = {"standard" if is_standard_service_level(name) else name.lower() for name in given}
+    return given[0] if len(kinds) == 1 else MIXED_SERVICE_LEVEL if given else None
+
+
+def _tier_name(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 #: The seconds in each unit a time a cache write was kept may be written in, however it's spelled.
 TTL_UNITS = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "hr": 3600, "hour": 3600, "d": 86400, "day": 86400}
 #: A pattern for any of ``TTL_UNITS``' spellings, the longest first so a pattern that ends there matches it whole.
@@ -539,7 +565,9 @@ class Usage:
     ``cache_write_ttl_tokens`` is the cache writes by how long they were kept (``ttl_label``'s ``5m``, ``1h``, ``12h``),
     which a price charges at each time's rate; left out, it's what a provider's split in ``provider_details``
     (``CACHE_WRITE_SPLITS``) counts, else the rows' sum when every row gives one. Writes it doesn't count weren't
-    said how long they were kept."""
+    said how long they were kept. ``service_tier`` and ``speed`` are the ones the provider ran the calls at, as it
+    names them (``agreed_service_level`` over several calls), None when nothing reported them, which reads as standard
+    (``is_standard_service_level``)."""
 
     tool_call_count: int | None = None
     input_tokens: int | None = None
@@ -550,11 +578,16 @@ class Usage:
     cache_write_ttl_tokens: Mapping[str, int] | None = None
     input_includes_cache: bool | None = None
     cost_usd: float | None = None
+    service_tier: str | None = None
+    speed: str | None = None
     models: tuple[ModelUsage, ...] = ()
     provider_details: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _check_counts(self, _USAGE_COUNTERS)
+        for name in SERVICE_LEVEL_FIELDS:
+            if getattr(self, name) is not None and not isinstance(getattr(self, name), str):
+                raise ValueError(f"{name} must be a string")
         if isinstance(self.models, (str, bytes, Mapping)) or not isinstance(self.models, Iterable):
             raise TypeError("models must be a list of each model's usage")
         object.__setattr__(self, "models", tuple(
@@ -596,7 +629,7 @@ class Usage:
         return cls(**known, provider_details={} if details is None else details)
 
     @classmethod
-    def from_model_response(cls, usage: Mapping[str, Any]) -> "Usage":
+    def from_model_response(cls, usage: Mapping[str, Any], *, service_tier: str | None = None) -> "Usage":
         """A model call's usage as its response carried it, with ``input_tokens`` counting the cache: OpenAI's Chat
         Completions (``prompt_tokens``) and Responses (``input_tokens``) shapes, and Anthropic's. An OpenAI count,
         or a LiteLLM client's, says what it holds in its ``prompt_tokens_details`` or ``input_tokens_details``, whose
@@ -606,7 +639,9 @@ class Usage:
         provider's split of its cache writes by how long they're kept (Anthropic's ``cache_creation``, which a LiteLLM
         client's ``cache_creation_token_details`` is kept as, and OpenAI's ``cache_write_tokens_details``) is kept in
         ``provider_details``, and read into ``cache_write_ttl_tokens``; so are the keys of a usage in none of these
-        shapes, as ``unrecognized``. A value that isn't a count is left out."""
+        shapes, as ``unrecognized``. A value that isn't a count is left out. The service tier and speed are
+        Anthropic's, which its usage carries; a reader that holds a whole OpenAI response passes its top-level
+        ``service_tier``, which the usage's own comes before."""
         key = "prompt_tokens" if "prompt_tokens" in usage else "input_tokens"
         details = usage.get(f"{key}_details")
         details = details if isinstance(details, Mapping) else {}
@@ -634,7 +669,8 @@ class Usage:
             provider_details["unrecognized"] = sorted(map(str, usage))
         return cls(input_tokens=input_tokens, output_tokens=output, total_tokens=total, cache_read_tokens=read,
                    cache_write_tokens=write, input_includes_cache=True if input_tokens is not None else None,
-                   provider_details=provider_details)
+                   service_tier=_tier_name(usage.get("service_tier")) or _tier_name(service_tier),
+                   speed=_tier_name(usage.get("speed")), provider_details=provider_details)
 
     @property
     def is_empty(self) -> bool:

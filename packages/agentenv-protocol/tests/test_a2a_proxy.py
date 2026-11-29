@@ -623,6 +623,19 @@ def test_a_turns_recorded_calls_are_given_by_the_model_each_named(client):
         {"model": "gpt-4o-mini", "calls": 2, "input_tokens": 300, "output_tokens": 5, "input_includes_cache": True}]
 
 
+@pytest.mark.parametrize("tiers, expected", [
+    ([("standard", "standard"), ("default", None)], {"service_tier": "standard", "speed": "standard"}),
+    ([("priority", None), ("standard", "fast")], {"service_tier": "mixed", "speed": "fast"}),
+    ([(None, None), (None, None)], {}),
+], ids=["agree", "disagree", "none"])
+def test_a_turns_service_tier_and_speed_are_the_ones_its_calls_agree_on(client, tiers, expected):
+    usage = _recorded_turn(client, [(None, {"input_tokens": 10, "output_tokens": 1,
+                                            **({"service_tier": tier} if tier else {}),
+                                            **({"speed": speed} if speed else {})}) for tier, speed in tiers])
+
+    assert {key: usage[key] for key in ("service_tier", "speed") if key in usage} == expected
+
+
 def test_a_turn_with_a_call_that_named_no_model_gives_no_rows(client):
     usage = _recorded_turn(client, [("gpt-4.1-mini", {"prompt_tokens": 1000, "completion_tokens": 10}),
                                     (None, {"prompt_tokens": 200, "completion_tokens": 2})])

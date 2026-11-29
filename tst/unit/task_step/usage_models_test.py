@@ -244,3 +244,14 @@ def test_a_rows_own_times_come_before_its_turns(monkeypatch):
 
     sonnet_row, _ = entry["models"]
     assert sonnet_row["cost_usd"] == pytest.approx(0.011775) and "cache_write_ttl_tokens" not in sonnet_row
+
+
+def test_a_turn_on_several_models_off_the_standard_tier_marks_each_row_and_the_entry_and_rows_keep_no_tier(
+        monkeypatch):
+    entry = _entry(monkeypatch, replace(TURN, service_tier="priority", speed="standard"))
+
+    assert (entry["service_tier"], entry["speed"]) == ("priority", "standard")
+    assert entry["cost_usd"] == pytest.approx(0.015225)
+    assert entry["cost_assumed"] == ["standard_service_tier"]
+    assert all(row["cost_assumed"] == ["standard_service_tier"] for row in entry["models"])
+    assert all("service_tier" not in row and "speed" not in row for row in entry["models"])

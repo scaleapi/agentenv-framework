@@ -36,18 +36,32 @@ class ModelRoute:
 
 @dataclass(frozen=True)
 class ModelReply:
-    """A call's answer, the model it called and the host it reached, its usage as the response carried it, and its
-    cost: what the endpoint billed when it says, else LiteLLM's price map's figure, else unpriced."""
+    """A call's answer, the model it called and the host it reached, its usage as the response carried it, its cost:
+    what the endpoint billed when it says, else LiteLLM's price map's figure, else unpriced; and the service tier it
+    ran at, its usage's or the one its response named beside it, as OpenAI's does (``reply_usage``)."""
 
     content: str
     model: str
     endpoint_host: Optional[str]
     usage: Optional[dict]
     cost: Cost
+    service_tier: Optional[str] = None
 
     def fields(self) -> dict[str, Any]:
-        """The record of the call, beside its answer: ``usage``, ``model``, ``endpoint_host`` and the cost's keys."""
-        return {"usage": self.usage, "model": self.model, "endpoint_host": self.endpoint_host, **self.cost.fields()}
+        """The record of the call, beside its answer: ``usage``, ``model``, ``endpoint_host``, the cost's keys, and
+        ``service_tier`` when it ran at a named one."""
+        return {"usage": self.usage, "model": self.model, "endpoint_host": self.endpoint_host, **self.cost.fields(),
+                **({"service_tier": self.service_tier} if self.service_tier else {})}
+
+    def read_usage(self) -> Optional[Usage]:
+        """The call's usage with the tier it ran at (``reply_usage``)."""
+        return reply_usage(self.usage, self.service_tier)
+
+
+def reply_usage(usage: Optional[dict], service_tier: Optional[str]) -> Optional[Usage]:
+    """A call's usage as its response carried it, read by ``Usage.from_model_response`` with the service tier the
+    response named beside it, which the usage's own comes before; None when the response carried neither."""
+    return Usage.from_model_response(usage or {}, service_tier=service_tier) if usage or service_tier else None
 
 
 def resolve_route(model: str, *, api_key: Optional[str], api_base: Optional[str], who: str,
@@ -103,10 +117,12 @@ async def complete(route: ModelRoute, messages: list[dict], *, timeout: Optional
     usage = getattr(response, "usage", None)
     usage = usage.model_dump() if hasattr(usage, "model_dump") else usage
     usage = usage if isinstance(usage, dict) else None
-    tokens = Tokens.of(Usage.from_model_response(usage).to_dict(), one_call=True) if usage else None
+    read = reply_usage(usage, getattr(response, "service_tier", None))
+    tokens = Tokens.of(read.to_dict(), one_call=True) if usage else None
     cost = price(tokens, _billed(getattr(response, "_hidden_params", None)), model=route.model,
                  prices=litellm_prices(), reported_by=ReportedBy.PROVIDER)
-    return ModelReply(response.choices[0].message.content or "", route.model, route.endpoint_host, usage, cost)
+    return ModelReply(response.choices[0].message.content or "", route.model, route.endpoint_host, usage, cost,
+                      read.service_tier if read else None)
 
 
 def sent_params(route: ModelRoute, settings: Optional[dict[str, Any]] = None) -> dict[str, Any]:
