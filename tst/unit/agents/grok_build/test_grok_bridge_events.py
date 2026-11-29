@@ -130,3 +130,16 @@ def test_a_failure_the_endpoint_didnt_cause_is_never_resumed():
     timed_out, _ = _parse([USAGE], None, stopped="timeout", timeout_s=5)
 
     assert grok_bridge.resumable_failure(timed_out) is None
+
+
+def test_a_foreground_sub_agents_events_are_neither_root_responses_nor_the_answer():
+    spawn = {"type": "tool_call", "toolCallId": "spawn-1", "status": "pending", "toolName": "spawn_subagent",
+             "rawInput": {"prompt": "count lines", "background": False}}
+    done = {"type": "tool_call_update", "toolCallId": "spawn-1", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "21"}}]}
+    events = [*_text("Delegating."), USAGE, spawn, USAGE, *_call("sub-call"), *_text("21 lines"), USAGE, done,
+              *_text("There are 21."), USAGE, END]
+
+    result, _ = _parse(events)
+
+    assert result.response == "There are 21." and result.responses == 2 and result.tool_call_count == 2

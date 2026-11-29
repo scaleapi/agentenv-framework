@@ -26,10 +26,9 @@ from typing import Any, Literal
 
 import tomli_w
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
-from pydantic import BaseModel, ConfigDict, model_validator
 
 from agent_egress import clock_armed, egress_env
-from agentenv_protocol.a2a_agent import Usage
+from agentenv_protocol.a2a_agent import BuiltinTools, Usage
 from grok_date import env_date_rewrite
 from model_relay import Calls, model_relay
 
@@ -78,19 +77,8 @@ GrokTool = Literal["run_terminal_cmd", "read_file", "search_replace", "write", "
 _KEPT_TOOLS = ("search_tool", "use_tool")
 
 
-class GrokTools(BaseModel):
-    """The protocol's ``BuiltinTools[GrokTool]``: the same fields and checks, so the card's schema is the same."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    disable: Literal["*"] | list[GrokTool] | None = None
-    only: list[GrokTool] | None = None
-
-    @model_validator(mode="after")
-    def _one_of(self) -> GrokTools:
-        if (self.disable is None) == (self.only is None):
-            raise ValueError("builtin_tools takes exactly one of disable and only")
-        return self
+# The protocol's selection of an agent's own tools, over the CLI's tool ids.
+GrokTools = BuiltinTools[GrokTool]
 
 
 def tool_flags(builtin_tools: GrokTools | None, *, web_tools: bool, mcp: bool = True) -> list[str]:
@@ -327,7 +315,7 @@ class GrokResult:
     usage: Usage | None = None
     # The CLI runs the turn took: more than one when it was resumed after the endpoint failed it.
     attempts: int = 1
-    # The model responses the turn's runs printed, each closed by its usage event.
+    # The root loop's model responses the turn's runs printed, each closed by its usage event.
     responses: int = 0
     # The error event the run ended on, which tells a failure the endpoint caused from another (``resumable_failure``).
     error_event: str | None = None
@@ -743,7 +731,8 @@ def event_session_id(event: dict) -> str | None:
 class EventParser:
     """Parses the ``streaming-json`` events one line at a time. The answer is the text of the run's last model
     response: a response's text chunks come before its ``usage`` event, and a tool call ends the response that asked
-    for it. Every event is kept, stamped with when it arrived (the CLI's carry no time), as the trajectory, and handed
+    for it. While a spawn_subagent call runs, the events the CLI prints are its sub-agent's, run in the foreground:
+    their tool calls count, but not as the root's responses or answer. Every event is kept, stamped with when it arrived (the CLI's carry no time), as the trajectory, and handed
     to ``event_callback`` as it is parsed."""
 
     def __init__(self, event_callback: Callable[[dict], None] | None = None, session_id: str | None = None) -> None:
@@ -754,6 +743,8 @@ class EventParser:
         self._response_closed = False
         self.tool_calls: set[str] = set()
         self._running: set[str] = set()
+        # The spawn_subagent calls running in the foreground, whose sub-agent's events the CLI prints in the stream.
+        self._subagents: set[str] = set()
         self.responses = 0
         self.ended = False
         self.stop_reason: str | None = None
@@ -783,13 +774,14 @@ class EventParser:
         event.setdefault("timestamp", datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
         self.trajectory.append(event)
         kind = event.get("type")
-        if kind == "text" and isinstance(event.get("data"), str):
+        sub_agent = bool(self._subagents)
+        if kind == "text" and isinstance(event.get("data"), str) and not sub_agent:
             if self._response_closed:
                 self._text, self._response_closed = [], False
             self._text.append(event["data"])
-        elif kind == "thought" and self._response_closed:
+        elif kind == "thought" and self._response_closed and not sub_agent:
             self._text, self._response_closed = [], False
-        elif kind == "usage":
+        elif kind == "usage" and not sub_agent:
             self.responses += 1
             if self._response_closed:
                 # A response that printed nothing since the last one ended.
@@ -798,11 +790,15 @@ class EventParser:
         elif kind in ("tool_call", "tool_call_update"):
             call = str(event.get("toolCallId") or f"tool-{len(self.tool_calls)}")
             self.tool_calls.add(call)
-            self._response_closed = True
+            if not sub_agent:
+                self._response_closed = True
             if event.get("status") in ("completed", "failed"):
                 self._running.discard(call)
+                self._subagents.discard(call)
             elif kind == "tool_call" or event.get("status") in ("pending", "in_progress"):
                 self._running.add(call)
+                if kind == "tool_call" and event.get("toolName") == "spawn_subagent" and not sub_agent:
+                    self._subagents.add(call)
         elif kind == "max_turns_reached":
             self.max_turns_reached = True
         elif kind == "error":

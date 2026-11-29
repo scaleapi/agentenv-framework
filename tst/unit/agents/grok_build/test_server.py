@@ -5,6 +5,7 @@ the session it held."""
 
 from __future__ import annotations
 
+import base64
 import json
 import tarfile
 from pathlib import Path
@@ -176,3 +177,44 @@ def test_turns_wait_for_memory_rather_than_run_out_of_it(monkeypatch, tmp_path):
     monkeypatch.setattr(a2a_server, "memory_mb", lambda: 4096)
     assert a2a_server.max_concurrent_turns({}) == (4096 - 1024) // 600
     assert a2a_server.max_concurrent_turns({"GROK_MAX_CONCURRENT_TURNS": "2"}) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_waited_for_a_slot_gets_what_is_left_of_its_time(grok_build, runs, monkeypatch):
+    calls, _ = runs
+    clock, waits = {"now": 1000.0}, iter([600, 2000])
+    monkeypatch.setattr(a2a_server.time, "monotonic", lambda: clock["now"])
+    original = grok_build.agent._turn_slots
+
+    class SlowSlot:
+        async def __aenter__(self):
+            clock["now"] += next(waits)
+            return await original.__aenter__()
+
+        async def __aexit__(self, *exc):
+            return await original.__aexit__(*exc)
+
+    grok_build.agent._turn_slots = SlowSlot()
+    async with grok_build.client() as client:
+        await grok_build.send(client, "go", "ctx-1")
+        late = await grok_build.send(client, "again", "ctx-1")
+
+    assert calls[0]["timeout_s"] == 1200
+    assert len(calls) == 1 and late["status"]["state"] == "failed"
+
+
+def test_an_unnamed_image_keeps_its_type(folders):
+    part = a2a_server.FilePart(bytes=base64.b64encode(b"\x89PNG").decode(), mime_type="image/png")
+
+    (path,) = a2a_server._materialize_and_render(part, "task-1")
+
+    assert path.endswith(".png") and grok_bridge.prompt_blocks("look", [path])[1]["type"] == "image"
+
+
+def test_a_downloads_url_is_logged_by_its_origin_alone(caplog):
+    logger = a2a_server.logging.getLogger("httpx")
+    with caplog.at_level("INFO", logger="httpx"), a2a_server._redacting_logged_urls():
+        logger.info('HTTP Request: GET %s "HTTP/1.1 200 OK"', "https://bucket.example/obj?X-Amz-Signature=secret")
+    logger.info("after %s", "https://plain.example/a?b=c")
+
+    assert "secret" not in caplog.text and "https://bucket.example/<redacted>" in caplog.text

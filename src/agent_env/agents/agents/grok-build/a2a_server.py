@@ -13,14 +13,17 @@ import base64
 import binascii
 import json
 import logging
+import mimetypes
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
-from collections.abc import Mapping
-from contextlib import asynccontextmanager
+from collections.abc import Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -106,6 +109,9 @@ _FILE_DOWNLOAD_TIMEOUT_S = 60
 _PDF_RENDER_TIMEOUT_S = 60
 _PDF_RENDER_DPI = 150
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]")
+# A FilePart URI may be presigned, so its userinfo and query are credentials: httpx's log of a download names its origin.
+_LOGGED_URL_RE = re.compile(r"(?i)\b(?P<scheme>https?)://(?:[^/?#@\s]*@)?(?P<host>[^/?#\s]+)\S*")
+_REDACT_LOGGED_URLS: ContextVar[bool] = ContextVar("grok_build_filepart_download", default=False)
 # The versioned format of the `grok --output-format streaming-json` events this agent appends to its trajectory.
 TRAJECTORY_FORMAT = "grok-streaming-json/1"
 
@@ -129,6 +135,28 @@ def _changelog_backup_exclusions() -> list[str]:
         f"--exclude={root / option.removeprefix('--exclude=./')}"
         for option in exclusions
     ]
+
+
+class _RedactDownloadUrls(logging.Filter):
+    """httpx logs each request's full URL; while a FilePart downloads, only its origin."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if _REDACT_LOGGED_URLS.get():
+            record.msg = _LOGGED_URL_RE.sub(r"\g<scheme>://\g<host>/<redacted>", record.getMessage())
+            record.args = None
+        return True
+
+
+logging.getLogger("httpx").addFilter(_RedactDownloadUrls())
+
+
+@contextmanager
+def _redacting_logged_urls() -> Iterator[None]:
+    token = _REDACT_LOGGED_URLS.set(True)
+    try:
+        yield
+    finally:
+        _REDACT_LOGGED_URLS.reset(token)
 
 
 class GrokBuildConfig(AgentConfig):
@@ -167,7 +195,7 @@ def _download_uri_to(uri: str, target: Path) -> None:
     parsed = urlparse(uri)
     if parsed.scheme in ("http", "https"):
         try:
-            with httpx.Client(timeout=_FILE_DOWNLOAD_TIMEOUT_S, follow_redirects=True) as client:
+            with _redacting_logged_urls(), httpx.Client(timeout=_FILE_DOWNLOAD_TIMEOUT_S, follow_redirects=True) as client:
                 response = client.get(uri)
                 response.raise_for_status()
                 target.write_bytes(response.content)
@@ -183,7 +211,11 @@ def _materialize_and_render(part: FilePart, task_id: str) -> list[str]:
     prompt names for the model to read."""
     directory = INPUTS_DIR / task_id
     directory.mkdir(parents=True, exist_ok=True)
-    name = _safe_name(part.name)
+    # The declared type names the file's extension where its name gives none, so an image goes as an image.
+    extension = mimetypes.guess_extension((part.mime_type or "").split(";")[0].strip().lower()) or ""
+    name = _safe_name(part.name, extension)
+    if not Path(name).suffix:
+        name += extension
     target = directory / name
     if target.exists():
         target = directory / f"{uuid.uuid4().hex[:8]}-{name}"
@@ -358,6 +390,8 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
         request.trajectory.set_format(TRAJECTORY_FORMAT)
         prompt = "\n".join(part.text for part in request.parts if isinstance(part, TextPart) and part.text)
         context_id = request.context_id
+        # The task's time runs from here, so a turn that waited for its context, a snapshot or a slot gets what's left.
+        deadline = time.monotonic() + request.config.timeout_seconds
         async with self._workspace.shared(), self._turn_lock(context_id):
             # Read under the lock rather than from the request: a snapshot load that held it may have just bound this
             # context to an imported session. A first turn's id is bound before the CLI starts, so a cancel can't
@@ -375,6 +409,11 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
                 return TaskResult.failure("filepart_error", str(exc), error_type="infra_error")
             try:
                 async with self._turn_slots:
+                    remaining = round(deadline - time.monotonic())
+                    if remaining <= 0:
+                        return TaskResult.failure(
+                            "timeout", f"the task's {request.config.timeout_seconds}s ran out before Grok Build "
+                            "could start", error_type="infra_error")
                     result = await run_grok(
                         prompt=prompt,
                         context_id=context_id,
@@ -384,7 +423,7 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
                         mcp_servers=dict(request.mcp_servers),
                         system_prompt=request.config.system_prompt,
                         output_format=request.config.output_format,
-                        timeout_s=request.config.timeout_seconds,
+                        timeout_s=remaining,
                         project_id=request.config.project_id,
                         task_id=request.config.task_id,
                         role=request.config.role,
