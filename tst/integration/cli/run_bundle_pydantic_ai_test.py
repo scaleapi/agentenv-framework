@@ -135,7 +135,7 @@ async def _send(base_url: str, context_id: str, text: str) -> dict:
                 "configuration": {"blocking": True}}})
     task = response.json()["result"]
     parts = task["status"]["message"]["parts"]
-    return {"state": task["status"]["state"],
+    return {"task_id": task["id"], "state": task["status"]["state"],
             "text": "".join(part.get("text", "") for part in parts if part["kind"] == "text"),
             "data": next((part["data"] for part in parts if part["kind"] == "data"), {})}
 
@@ -285,3 +285,41 @@ def test_a_run_past_its_timeout_mid_command_leaves_no_process_behind(state, endp
     assert outcomes["seconds"] < 30, outcomes
     assert outcomes["after"]["state"] == "completed", outcomes
     assert "ps -eo args" in outcomes["after"]["text"] and "sleep 120" not in outcomes["after"]["text"], outcomes
+
+
+def test_a_delegated_runs_tool_result_reaches_the_atif_copy_though_the_call_carrying_it_failed(state, endpoint):
+    """The sub-agent's shell call ran, and its result went out in the sub-agent's next request, which the endpoint
+    refused: the copy holds the result, fed as the request was sent, not a call canceled for want of it."""
+    copies = {}
+
+    def first_user(body):
+        return next(json.dumps(message["content"]) for message in body["messages"] if message["role"] == "user")
+
+    def respond(body):
+        if "SUBTASK" in first_user(body):
+            endpoint.fail_next(Fault("status", status=400))
+            return ToolCall("shell", {"command": "echo from-the-sub-agent"})
+        if tool_result_text(body) is not None:
+            return Text("done")
+        return ToolCall("delegate_task", {"agent_name": "self", "task": "SUBTASK: run `echo from-the-sub-agent`."})
+
+    endpoint.respond = answer("pong")
+
+    async def steps(context):
+        base_url, headers = await _deployed(context)
+        async with httpx.AsyncClient(timeout=60) as client:
+            prescribed = await client.post(f"{base_url}/ext/trajectory/prescribe", json={"formats": ["atif/1"]},
+                                           headers=headers)
+            prescribed.raise_for_status()
+            endpoint.respond = respond
+            outcome = await _send(base_url, "ctx", "Delegate it.")
+            read = await client.post(f"{base_url}/ext/trajectory",
+                                     json={"task_id": outcome["task_id"], "format": "atif/1"}, headers=headers)
+        copies["document"] = read.json()["trajectory"]
+
+    _with_agent(state, steps)
+
+    (sub,) = copies["document"]["subagent_trajectories"]
+    results = [result for step in sub["steps"] for result in (step.get("observation") or {}).get("results") or ()]
+    assert any("from-the-sub-agent" in json.dumps(result.get("content")) for result in results), results
+

@@ -203,3 +203,22 @@ def test_a_turn_stopped_at_its_step_limit_is_not_resumed(cli):
 
     assert result.error == "Reached maximum number of turns (1)"
     assert result.attempts == 1 and len(started) == 1
+
+
+def test_a_resume_is_fed_to_the_atif_copy_between_the_attempts_it_parts(cli):
+    queue, _ = cli
+    queue += [lambda: FakeCLI(_lines(_START, _TOOL, _error(_MIDSTREAM)), returncode=1),
+              lambda: FakeCLI(_lines(_START, _TOOL2, _TEXT, _STOP))]
+    fed: list[tuple[str, dict]] = []
+
+    asyncio.run(opencode_bridge.run_opencode(
+        prompt="go", context_id="ctx", web_tools=True, event_callback=lambda event: fed.append(("native", event)),
+        aux_callback=lambda name, record: fed.append((name, record))))
+
+    names = [name for name, _ in fed]
+    attempt = names.index("attempt")
+    assert fed[attempt][1] == {"type": "agentenv.attempt", "attempt": 2}
+    assert [record["type"] for name, record in fed[:attempt] if name == "native"] == ["step_start", "tool_use", "error"]
+    assert [record["type"] for name, record in fed[attempt:] if name == "native"] == [
+        "step_start", "tool_use", "text", "step_finish"]
+
