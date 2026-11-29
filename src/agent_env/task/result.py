@@ -11,6 +11,7 @@ so a new version changes no stored result: a run's own grading uses ``RESULT_RUL
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -21,6 +22,8 @@ from agent_env.task import store as _store
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY
+
+logger = logging.getLogger(__name__)
 
 # What a grade version keeps of each named grade; its rows, output and judge calls stay in the context's grades.
 GRADE_FIELDS = ("score", "min_passing_score", "passed", "verifier_status", "verifier_type", "verifier_version",
@@ -104,7 +107,10 @@ def record_run_result(instance_id: str, steps: Sequence[TaskStep], context: Task
                       attempt_epoch: Optional[int] = None) -> Optional[dict[str, Any]]:
     """Decide how the run ended, ``error`` being what it raised, and keep that as its instance's ``result``, unless an
     attempt later than ``attempt_epoch`` owns the instance. A run that ends again, as a resumed one does, replaces the
-    result it recorded before. Returns the entry it recorded, or None when it recorded none. Synchronous, like the
-    store's other end writes; an async caller runs it on a thread."""
+    result it recorded before. Returns the entry it recorded, or None, logged, when it recorded none."""
     entry = grade_version(steps, context, error=error, cancelled=cancelled)
-    return entry if _store.record_result(instance_id, [entry], attempt_epoch) else None
+    if _store.record_result(instance_id, [entry], attempt_epoch):
+        return entry
+    logger.warning("The %s result of %s wasn't recorded: the instance wasn't found, or an attempt later than %s owns it",
+                   entry["result"], instance_id, attempt_epoch)
+    return None

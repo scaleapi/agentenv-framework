@@ -3,7 +3,6 @@ same however the run was launched."""
 
 import asyncio
 import itertools
-import threading
 from datetime import datetime, timezone
 from typing import ClassVar
 
@@ -301,31 +300,38 @@ async def test_every_worker_records_the_same_result_for_the_same_run(local_store
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_while_the_result_is_written_lets_it_land_then_records_the_run_cancelled(local_stores,
-                                                                                               monkeypatch):
-    """LocalRunner and a bundle take a Task.run that raises CancelledError as cancelled, so its result says so too."""
-    started, release, calls = threading.Event(), threading.Event(), []
+async def test_a_cancel_asked_for_while_the_result_is_written_lands_after_the_run_has_ended(local_stores, monkeypatch):
+    """The result is written with no await after it, so a cancel can't separate the run's end from it: the run ends
+    finished, as recorded, directly and through LocalRunner, which cancels a run twice."""
+    asked = []
 
-    def slow(instance_id, steps, context, **kwargs):
-        calls.append(kwargs)
-        if len(calls) == 1:
-            started.set()
-            release.wait(10)
-        return record_run_result(instance_id, steps, context, **kwargs)
+    def cancelling(instance_id, steps, context, **kwargs):
+        entry = record_run_result(instance_id, steps, context, **kwargs)
+        asked.append(asked_for())
+        return entry
 
-    monkeypatch.setattr(task_module, "record_run_result", slow)
+    monkeypatch.setattr(task_module, "record_run_result", cancelling)
+
     context = TaskStepContext()
     run = asyncio.ensure_future(Task(id="t", version=1, steps=[_Score("v")]).run(context=context))
-    await asyncio.to_thread(started.wait, 10)
-    run.cancel()
-    await asyncio.sleep(0.05)
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await run
+    asked_for = lambda: asyncio.get_running_loop().call_soon(run.cancel)  # noqa: E731
+    assert await run is context
+    assert [entry["result"] for entry in find_task_instance(context.instance_id).result] == ["passed"]
 
-    assert [kwargs.get("cancelled", False) for kwargs in calls] == [False, True]
-    [entry] = find_task_instance(context.instance_id).result
-    assert (entry["result"], entry["scores"]) == ("cancelled", {"v": 1.0})
+    monkeypatch.setattr(Task, "get", classmethod(lambda cls, task_id, version=None: Task(
+        id="t", version=1, steps=[_Score("v")])))
+    runner = LocalRunner(workers=1)
+    await runner.start()
+    try:
+        handle = await runner.submit("t", 1)
+        asked_for = lambda: asyncio.ensure_future(runner.cancel(handle.run_id))  # noqa: E731
+        while not (record := await runner.status(handle.run_id)) or not record.status.is_terminal:
+            await asyncio.sleep(0.02)
+    finally:
+        await runner.stop()
+    assert len(asked) == 2
+    assert record.status is RunStatus.COMPLETED
+    assert [entry["result"] for entry in find_task_instance(handle.instance_id).result] == ["passed"]
 
 
 def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_result(local_stores):

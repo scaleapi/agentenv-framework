@@ -617,7 +617,9 @@ class Task:
         if first_error is not None:
             await self._handle_failure(first_error_step_id, first_error, steps, context, instance_id, state.epoch)
         elif instance_id and (end_step is None or end_step == total):
-            await self._record_result(instance_id, steps, context, state.epoch)
+            # Synchronously, as the run was registered, so no cancel can land between its end and its result: a
+            # caller sees a cancelled run only if it was recorded cancelled.
+            record_run_result(instance_id, steps, context, attempt_epoch=state.epoch)
         return context
 
     async def _drive_dag(
@@ -851,7 +853,7 @@ class Task:
                 await _store.record_task_failure(
                     instance_id, first_error_step_id, context, error, Task._utc_now_str(), state.epoch,
                 )
-                await self._record_result(instance_id, steps, context, state.epoch, error=error)
+                record_run_result(instance_id, steps, context, error=error, attempt_epoch=state.epoch)
             raise
 
         return first_error, first_error_step_id
@@ -916,23 +918,8 @@ class Task:
             await record_task_failure(
                 instance_id, failing_step_id, context, error, Task._utc_now_str(), attempt_epoch,
             )
-            await Task._record_result(instance_id, steps, context, attempt_epoch, error=error)
+            record_run_result(instance_id, steps, context, error=error, attempt_epoch=attempt_epoch)
         raise error
-
-    @staticmethod
-    async def _record_result(instance_id: str, steps: list[TaskStep], context: TaskStepContext, attempt_epoch: int,
-                             error: BaseException | None = None) -> None:
-        """Record how the run ended. A cancel that lands meanwhile waits for that write, then records the run
-        cancelled, as every caller of a ``Task.run`` that raises ``CancelledError`` takes it, and is raised."""
-        written = asyncio.ensure_future(asyncio.to_thread(
-            record_run_result, instance_id, steps, context, error=error, attempt_epoch=attempt_epoch))
-        try:
-            await asyncio.shield(written)
-        except asyncio.CancelledError:
-            await asyncio.wait((written,))
-            await asyncio.to_thread(record_run_result, instance_id, steps, context, cancelled=True,
-                                    attempt_epoch=attempt_epoch)
-            raise
 
     @staticmethod
     def _utc_now_str() -> str:
