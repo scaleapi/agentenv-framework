@@ -300,23 +300,36 @@ def take_driver(eval_instance_id: str, holder: str, *, now: Optional[datetime] =
     rather than one released, then writes the new epoch into every slot before returning, so the earlier lease's
     holder, should it wake mid-write, can't change even a slot its successor only reads. The lease is renewed while
     the slots are written and once after, so a take that lost its lease meanwhile raises LeaseLostError rather than
-    returning a lease already moved past."""
+    returning a lease already moved past.
+
+    A store may answer a take that landed as one that missed, as when a resend of it finds the condition no longer
+    holds; the next read then shows the lease this call wrote, which it takes as its own rather than taking again."""
     renew_at, now = now, now or datetime.now(timezone.utc)
+    ours = Driver(holder, now.isoformat()).to_dict()
+    sent: Optional[tuple[int, bool]] = None  # the epoch this call last tried to take, and whether it took over
     for _ in range(_TAKE_TRIES):
         doc = _recorded(eval_instance_id)
         epoch, driver = doc.get("driver_epoch", 0), doc.get("driver")
+        if sent is not None and sent[0] == epoch and driver == ours:
+            return _taken(eval_instance_id, holder, epoch, took_over=sent[1], renew_at=renew_at)
         as_read = {"id": eval_instance_id, "driver_epoch": epoch}
         if driver:
             if driver.get("holder") != holder and not _lapsed(driver, now):
                 raise LeaseHeldError(f"eval instance {eval_instance_id} is driven by {driver.get('holder')}, "
                                      f"seen at {driver.get('seen_at')}")
             as_read.update({"driver.holder": driver.get("holder"), "driver.seen_at": driver.get("seen_at")})
-        taken = UpdateSpec(set={"driver": Driver(holder, now.isoformat()).to_dict(), "driver_epoch": epoch + 1})
-        if _docs().update(EVAL_INSTANCES_COLLECTION, Filter.of(**as_read), taken):
-            if driver:
-                _fence_slots(eval_instance_id, epoch + 1, holder, renew_at)
-            return DriverLease(eval_instance_id, holder, epoch + 1)
+        if _docs().update(EVAL_INSTANCES_COLLECTION, Filter.of(**as_read),
+                          UpdateSpec(set={"driver": ours, "driver_epoch": epoch + 1})):
+            return _taken(eval_instance_id, holder, epoch + 1, took_over=bool(driver), renew_at=renew_at)
+        sent = (epoch + 1, bool(driver))
     raise LeaseHeldError(f"eval instance {eval_instance_id}'s lease changed hands on each of {_TAKE_TRIES} tries")
+
+
+def _taken(eval_instance_id: str, holder: str, epoch: int, *, took_over: bool,
+           renew_at: Optional[datetime]) -> DriverLease:
+    if took_over:
+        _fence_slots(eval_instance_id, epoch, holder, renew_at)
+    return DriverLease(eval_instance_id, holder, epoch)
 
 
 def _fence_slots(eval_instance_id: str, epoch: int, holder: str, renew_at: Optional[datetime]) -> None:

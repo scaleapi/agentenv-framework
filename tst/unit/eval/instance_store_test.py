@@ -148,6 +148,33 @@ def test_a_lease_taken_again_by_its_holder_supersedes_the_earlier_one(sqlite, mo
     assert instance_store.get_eval_instance(instance.id).final_summary == {"attempts": 0}
 
 
+@pytest.mark.parametrize("takeover", [False, True], ids=["take", "takeover"])
+def test_a_take_the_store_answers_as_missed_though_it_landed_is_taken_once(takeover, sqlite, monkeypatch):
+    """As DynamoDB does when botocore resends a take whose answer was lost and the resend finds the condition no
+    longer holds: the call takes the lease it wrote as its own, at one epoch, rather than taking it again."""
+    instance = _instance(REGISTRY_EVAL)
+    instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=2))
+    if takeover:
+        instance_store.take_driver(instance.id, "first", now=T0)
+    docs = get_config().get_document_store()
+    update = docs.update
+    answered = []
+
+    def landed_but_missed(collection, filter, spec, **kwargs):
+        matched = update(collection, filter, spec, **kwargs)
+        if "driver_epoch" in spec.set and not answered:
+            answered.append(matched)
+            return 0
+        return matched
+
+    monkeypatch.setattr(docs, "update", landed_but_missed)
+    lease = instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2)
+
+    expected = 2 if takeover else 1
+    assert (answered, lease.epoch, instance_store.get_eval_instance(instance.id).driver_epoch) == ([1], expected, expected)
+    assert {s.epoch for s in instance_store.get_slots(instance.id)} == ({2} if takeover else {0})
+
+
 def test_a_driver_holder_is_unique_and_names_its_host_and_process():
     holders = {new_driver_holder() for _ in range(100)}
     assert len(holders) == 100
