@@ -54,8 +54,10 @@ from agentenv_protocol.a2a_agent import (
     TaskResult,
     TextPart,
     ModelUsage,
+    SERVICE_LEVEL_FIELDS,
     Usage,
     a2a_agent,
+    agreed_service_level,
     enable,
     extension,
 )
@@ -273,7 +275,8 @@ def _turn_usage(calls: _Calls, tool_calls: int, trajectory: list[dict], model: s
     retries, by the model each call named (``models``, a call that named none counted as ``model``'s, the one the turn
     was configured with). A call answered without counts, or still running when the turn ended, is counted in
     ``unreported_calls``. When the proxy saw no call but the CLI's own stats name tokens, the CLI went around the
-    proxy, and those stats, short of the thoughts, are the turn's, marked a lower bound."""
+    proxy, and those stats, short of the thoughts, are the turn's, marked a lower bound. The service tier and speed
+    are the ones the answered calls agree on (``agreed_service_level``)."""
     answered = [record["usage"] for record in calls.records if record["outcome"] == "answered"]
     unreported = sum(record["outcome"] == "unreported" for record in calls.records) + calls.running
     if not answered and not unreported:
@@ -300,6 +303,7 @@ def _turn_usage(calls: _Calls, tool_calls: int, trajectory: list[dict], model: s
     return Usage(tool_call_count=tool_calls, input_tokens=inputs, output_tokens=output,
                  total_tokens=(inputs or 0) + (output or 0), cache_read_tokens=total("cache_read_tokens"),
                  cache_write_tokens=total("cache_write_tokens"), input_includes_cache=True, models=models,
+                 **{name: agreed_service_level(counts.get(name) for counts in answered) for name in SERVICE_LEVEL_FIELDS},
                  provider_details=details)
 
 
@@ -457,19 +461,20 @@ def _upstream_headers(headers: dict[str, str], project_id: str | None, task_id: 
     return {name.lower(): value for layer in (headers, configured, attribution) for name, value in layer.items()}
 
 
-def _chat_call_usage(response: Any) -> dict[str, int] | None:
-    """A chat completion's counts, read as ``Usage.from_model_response`` reads one, with its reasoning; None without
-    any."""
+def _chat_call_usage(response: Any) -> dict[str, Any] | None:
+    """A chat completion's counts, read as ``Usage.from_model_response`` reads one, with its reasoning and the
+    service tier the completion names beside its usage; None without any counts."""
     usage = response.get("usage") if isinstance(response, dict) else None
     if not isinstance(usage, dict) or not usage:
         return None
-    read = Usage.from_model_response(usage)
+    read = Usage.from_model_response(usage, service_tier=response.get("service_tier"))
     if read.input_tokens is None and read.output_tokens is None:
         return None
     reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
     return {"input_tokens": read.input_tokens, "output_tokens": read.output_tokens,
             "cache_read_tokens": read.cache_read_tokens, "cache_write_tokens": read.cache_write_tokens,
-            "reasoning_tokens": reasoning if isinstance(reasoning, int) else None}
+            "reasoning_tokens": reasoning if isinstance(reasoning, int) else None,
+            **{name: value for name in SERVICE_LEVEL_FIELDS if (value := getattr(read, name)) is not None}}
 
 
 def _answer(uploaded: Uploaded) -> dict[str, Any]:
