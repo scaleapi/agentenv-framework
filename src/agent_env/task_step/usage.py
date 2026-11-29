@@ -314,8 +314,7 @@ class StepUsage:
         at once. Its cost is kept as the call was costed (``_combined`` sums them); one with no cost leaves the entry a
         lower bound, as ``cut_off`` does."""
         usage = self._role_for_call(role, reply.model, reply.endpoint_host, ReportedBy.HARNESS)
-        counts = (Usage.from_model_response(reply.usage, service_tier=reply.service_tier) if reply.usage
-                  else Usage())
+        counts = Usage.from_model_response(reply.usage or {}, service_tier=reply.service_tier)
         if reply.cost.usd is None:
             counts = replace(counts, provider_details={**counts.provider_details, "unreported": True})
         usage.call_costs.append(reply.cost)

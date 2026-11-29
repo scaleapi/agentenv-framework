@@ -300,6 +300,21 @@ def test_results_that_disagree_give_mixed_and_results_without_them_give_none():
     assert (plain.service_tier, plain.speed) == (None, None)
 
 
+def test_results_naming_the_standard_tier_differently_agree_on_it():
+    usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_1, ("standard", "Standard"), ("default", "STANDARD")),
+                                      model_usage=TALLY_1, session_base={}))
+
+    assert (usage.service_tier, usage.speed) == ("standard", "Standard")
+
+
+def test_on_a_protocol_from_before_tiers_the_turn_has_neither(monkeypatch):
+    monkeypatch.setattr(a2a_server, "agreed_tier", None)
+    usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_1, ("priority", "fast"), ("priority", "fast")),
+                                      model_usage=TALLY_1, session_base={}))
+
+    assert (usage.service_tier, usage.speed) == (None, None) and usage.input_tokens == _truth(TURN_1)["input_tokens"]
+
+
 def test_a_turn_off_the_standard_speed_records_it_on_its_entry_with_its_cost_marked(monkeypatch):
     usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_2, ("standard", "fast")), model_usage=TALLY_2,
                                       session_base=TALLY_1))

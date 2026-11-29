@@ -332,3 +332,12 @@ def test_a_judge_call_records_the_tier_its_response_named_beside_its_usage_and_t
 
     [entry] = context.metadata["step_usage"]["talk"]
     assert (entry["service_tier"], entry["speed"]) == ("priority", "fast")
+
+
+def test_a_judge_call_with_a_tier_and_a_bill_but_no_counts_keeps_its_tier():
+    context = TaskStepContext()
+    StepUsage(context, "talk").reply(ModelRole.JUDGE, ModelReply(
+        "{}", "judge-m", None, None, Cost(0.002, CostStatus.REPORTED, "provider", 0.002), "priority"))
+
+    [entry] = context.metadata["step_usage"]["talk"]
+    assert (entry["service_tier"], entry["input_tokens"], entry["cost_usd"]) == ("priority", None, 0.002)

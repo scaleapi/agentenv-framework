@@ -162,6 +162,15 @@ def test_a_direct_calls_tier_named_beside_its_usage_and_its_speed_reach_the_judg
     assert (entry["service_tier"], entry["speed"]) == ("flex", "fast")
 
 
+def test_a_billed_direct_call_with_a_tier_but_no_counts_keeps_its_tier():
+    context = TaskStepContext()
+    usage = StepUsage(context, "verify")
+    RubricsVerifierTaskStep._record_direct_call(usage, {"response": "", "service_tier": "priority", "model": "m",
+                                                        "endpoint_host": None, "reported_cost_usd": 0.01}, model="m")
+    [entry] = context.metadata["step_usage"]["verify"]
+    assert (entry["service_tier"], entry["cost_usd"], entry["cost_status"]) == ("priority", 0.01, "reported")
+
+
 @pytest.mark.asyncio
 async def test_an_agent_judges_reported_usage_is_its_calls(monkeypatch):
     answer = json.dumps({"results": [{"id": "c1", "score": 1.0, "justification": "asked first"}]})
