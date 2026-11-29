@@ -47,6 +47,14 @@ _JOURNAL_SEQ = "journal_seq"
 _RERECORDED = "rerecorded_steps"
 # Which run the journal entries belong to; a re-register bumps it, retiring them without a delete.
 _GENERATION = "run_generation"
+# The run's result, outside its context (``agent_env.task.result``): a grade version per grading, oldest first.
+RESULT_KEY = "result"
+# Where a submitter names the eval slot a run fills, in ``context.metadata``: ``{eval_instance_id, slot, attempt}``,
+# which registering the run keeps as the instance's own fields.
+EVAL_SLOT_KEY = "eval_slot"
+_EVAL_SLOT_FIELDS = ("eval_instance_id", "slot", "attempt")
+
+
 class TaskQuery(QueryBuilder["Task"]):
     def __init__(self, store: Optional["TaskStore"] = None) -> None:
         super().__init__()
@@ -189,6 +197,12 @@ class TaskInstance:
     # The run's usage ledger (``usage.ledger``): every attempt's usage entries and their total, outside ``context``.
     usage: list[dict] = field(default_factory=list)
     usage_total: dict | None = None
+    # The eval slot this run fills, from ``EVAL_SLOT_KEY`` at register; None for a run no eval submitted.
+    eval_instance_id: str | None = None
+    slot: str | None = None
+    attempt: int | None = None
+    # A grade version per grading of the run, oldest first; empty until the run ends.
+    result: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> TaskInstance:
@@ -209,6 +223,10 @@ class TaskInstance:
             attempt_epoch=data.get("attempt_epoch", 0),
             usage=data.get(LEDGER_KEY) or [],
             usage_total=data.get(TOTAL_KEY),
+            eval_instance_id=data.get("eval_instance_id"),
+            slot=data.get("slot"),
+            attempt=data.get("attempt"),
+            result=data.get(RESULT_KEY) or [],
         )
 
 
@@ -254,27 +272,44 @@ def _fresh_run_state(start_step: int, completed_step_docs: list[dict]) -> dict:
         # mean "predates the journal", not "no re-records yet".
         _RERECORDED: [],
         "attempt_epoch": 0,
+        # A run running again has no result until it ends again.
+        RESULT_KEY: [],
     }
 
 
 def _new_instance_doc(
     instance_id: str, task_id: str, task_version: int, total_steps: int,
-    created_at_utc: str, run_state: dict,
+    created_at_utc: str, run_state: dict, eval_slot: dict,
 ) -> dict:
-    """A brand-new instance document: identity, the counters a re-register bumps, the usage ledger a re-register
-    keeps, run state."""
+    """A brand-new instance document: identity, the eval slot it fills when an eval submitted it, the counters a
+    re-register bumps, the usage ledger a re-register keeps, run state."""
     return {
         "instance_id": instance_id,
         "task_id": task_id,
         "task_version": task_version,
         "total_steps": total_steps,
         "created_at_utc": created_at_utc,
+        **eval_slot,
         "rev": 0,
         _GENERATION: 0,
         LEDGER_KEY: [],
         TOTAL_KEY: total([]),
         **run_state,
     }
+
+
+def eval_slot_fields(eval_slot: object) -> dict:
+    """The eval slot a submitter named, as the instance's fields: none for None, else exactly ``eval_instance_id`` and
+    ``slot`` as text and ``attempt`` counted from 1, refused otherwise before anything is written."""
+    if eval_slot is None:
+        return {}
+    attempt = eval_slot.get("attempt") if isinstance(eval_slot, dict) else None
+    if not (isinstance(eval_slot, dict) and set(eval_slot) == set(_EVAL_SLOT_FIELDS)
+            and isinstance(eval_slot["eval_instance_id"], str) and isinstance(eval_slot["slot"], str)
+            and type(attempt) is int and attempt >= 1):
+        raise ValueError(f"{EVAL_SLOT_KEY} is {{eval_instance_id, slot, attempt}}, the attempt counted from 1, "
+                         f"not {eval_slot!r}")
+    return {key: eval_slot[key] for key in _EVAL_SLOT_FIELDS}
 
 
 # A run records only the minute it started, so the instance id orders runs of one minute and pages never overlap.
@@ -342,6 +377,7 @@ class TaskInstanceStore:
         total_steps: int,
         start_step: int = 0,
         completed_steps: list[TaskStepResult] | None = None,
+        eval_slot: dict | None = None,
     ) -> TaskInstance:
         completed_step_docs = [
             dataclasses.asdict(e) for e in completed_steps or []
@@ -350,7 +386,7 @@ class TaskInstanceStore:
         created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         doc = _new_instance_doc(
             instance_id, task_id, task_version, total_steps, created_at_utc,
-            _fresh_run_state(start_step, completed_step_docs),
+            _fresh_run_state(start_step, completed_step_docs), eval_slot_fields(eval_slot),
         )
         store = self._doc_store
         store.insert(TASK_INSTANCES_COLLECTION, doc)
@@ -365,8 +401,10 @@ class TaskInstanceStore:
         total_steps: int,
         start_step: int = 0,
         completed_steps: list[TaskStepResult] | None = None,
+        eval_slot: dict | None = None,
     ) -> TaskInstance | None:
-        """Idempotent register on a caller-supplied ``instance_id``."""
+        """Idempotent register on a caller-supplied ``instance_id``. A re-register sets the eval slot when given one and
+        otherwise keeps the one recorded, as a run continued outside its eval still fills its slot."""
         current_time_str = datetime.now(timezone.utc).strftime(
             "%Y-%m-%d %H:%M UTC"
         )
@@ -374,8 +412,9 @@ class TaskInstanceStore:
             dataclasses.asdict(e) for e in completed_steps or []
         ]
         run_state = _fresh_run_state(start_step, completed_step_docs)
+        slot_fields = eval_slot_fields(eval_slot)
         fresh_doc = _new_instance_doc(
-            instance_id, task_id, task_version, total_steps, current_time_str, run_state,
+            instance_id, task_id, task_version, total_steps, current_time_str, run_state, slot_fields,
         )
         store = self._doc_store
         try:
@@ -391,7 +430,7 @@ class TaskInstanceStore:
             updated = compare_and_swap(
                 store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
                 lambda doc: UpdateSpec(
-                    set={**fresh, **ledger_fields(doc, entries_of(_get_path(doc, _STEP_USAGE_PATH)))},
+                    set={**fresh, **slot_fields, **ledger_fields(doc, entries_of(_get_path(doc, _STEP_USAGE_PATH)))},
                     inc={_GENERATION: 1, "attempt_epoch": 1}),
                 counter_field=_REV,
             )
@@ -830,6 +869,17 @@ class TaskInstanceStore:
                         lambda doc: {"status": "cancelled", "error": reason, "completed_at_utc": completed_at_utc},
                         owns=lambda doc: _owns(doc, attempt_epoch))
 
+    def record_result_sync(self, instance_id: str, result: list[dict], attempt_epoch: int | None = None) -> bool:
+        """Set the run's ``result``, unless an attempt later than ``attempt_epoch`` owns the instance; whether it was set.
+        It replaces the result a run that ended before recorded, as a resumed run ends again."""
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            if attempt_epoch is not None and doc.get("attempt_epoch", 0) > attempt_epoch:
+                return None
+            return UpdateSpec(set={RESULT_KEY: result})
+
+        return compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
+                                _mutate, counter_field=_REV) is not None
+
     def record_teardown_sync(self, instance_id: str, context: "TaskStepContext", attempt_epoch: int) -> None:
         """Keep the context a run's teardown ended with: what the run deployed, writes of a step a signal cut short
         included, and what the teardown took down and left up, unless an attempt later than ``attempt_epoch``, the
@@ -929,6 +979,7 @@ def register_task_instance(
     start_step: int = 0,
     instance_id: str | None = None,
     completed_steps: list[TaskStepResult] | None = None,
+    eval_slot: dict | None = None,
 ) -> TaskInstance | None:
     """Register a task_instance row.
 
@@ -937,12 +988,16 @@ def register_task_instance(
 
     Re-registering an existing instance advances its ``attempt_epoch``. A caller that dispatches the run's steps itself
     must record them under the returned instance's ``attempt_epoch``; an older one raises ``SupersededAttemptError``.
+
+    ``eval_slot``, the ``EVAL_SLOT_KEY`` a submitter put in the run's metadata, becomes the instance's
+    ``eval_instance_id``, ``slot`` and ``attempt``; a malformed one raises ``ValueError`` either way.
     """
+    eval_slot_fields(eval_slot)
     try:
         store = get_task_instance_store()
         if instance_id is None:
             return store.create_instance(
-                task_id, task_version, total_steps, start_step, completed_steps,
+                task_id, task_version, total_steps, start_step, completed_steps, eval_slot,
             )
         return store.upsert_instance(
             instance_id,
@@ -951,6 +1006,7 @@ def register_task_instance(
             total_steps,
             start_step,
             completed_steps,
+            eval_slot,
         )
     except Exception:
         if instance_id is not None:
@@ -1108,6 +1164,24 @@ def record_task_cancelled(
         "Failed to record the cancellation of instance_id=%s after %d attempts",
         instance_id, _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc,
     )
+
+def record_result(instance_id: str, result: list[dict], attempt_epoch: int | None = None) -> bool:
+    """``TaskInstanceStore.record_result_sync``, retried like ``record_task_failure``; whether it was set. A write that
+    keeps failing is logged rather than raised: the run's own state is recorded either way, and a result left
+    unrecorded reads as missing, never as another result."""
+    store = get_task_instance_store()
+    last_exc: BaseException | None = None
+    for attempt in range(_FAILURE_WRITE_MAX_ATTEMPTS):
+        try:
+            return store.record_result_sync(instance_id, result, attempt_epoch)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt + 1 < _FAILURE_WRITE_MAX_ATTEMPTS:
+                time.sleep(_FAILURE_WRITE_BACKOFF_SECONDS * (2**attempt))
+    logger.warning("Failed to record the result of instance_id=%s after %d attempts", instance_id,
+                   _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc)
+    return False
+
 
 # Best-effort, diagnostic-only wrapper around ``append_step_attempt_failure_sync``: retries a
 # transient write (like ``record_task_failure``), then logs and swallows — never raises.

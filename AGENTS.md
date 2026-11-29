@@ -429,6 +429,14 @@ orchestrators call it the same way. What callers rely on:
   under, in its own asyncio task, so the usage a prompt step records (`metadata["step_usage"]`,
   `PromptResponse.usage`) says which attempt spent it. A runner that calls `step.execute()` itself, not
   through `Task.run()`, sets it the same way, or its entries carry no attempt.
+- When a call ends the run (its last step, a failure or a cancel; not a call `end_step` stops short), `Task.run()`
+  records the run's result on the instance (`task/result.py`): `result`, a top-level field outside the context, a
+  grade version per grading, each with its `result` and `cause` under `result_rules_version` (`RESULT_RULES`; v0 is
+  the bundle classifier, so `agent-env run`'s outcomes come from it), the scores it was decided on, each named grade
+  without its rows, output or judge calls, and when. A run that ends again replaces it, and an attempt a later one
+  replaced can't. A runner that calls `step.execute()` itself calls `record_run_result` when its run ends, so the run
+  gets the same result. A submitter that fills an eval slot names it in `context.metadata["eval_slot"]`
+  (`{eval_instance_id, slot, attempt}`), which registering the run keeps as the instance's own fields.
 - A runner records every run it accepts in the run index (`agent_env.runner.store`): `insert_run` at
   submit, `set_running` when it starts, `mark_terminal` when it ends. The explorer lists, counts and
   groups runs from that collection and never calls the runner to ask, so a run missing there is

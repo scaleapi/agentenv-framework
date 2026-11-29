@@ -37,7 +37,8 @@ from agent_env.task.store import find_task_instance, record_task_cancelled
 from agent_env.task.interrupts import Interrupts
 from agent_env.task.lint import said
 from agent_env.utils.progress import run_progress
-from agent_env.task.task import Task, recorded_scores
+from agent_env.task.result import RunResult, decide, record_run_result, recorded_scores
+from agent_env.task.task import Task
 from agent_env.task.teardown import TeardownReport, attempt_epoch, record_teardown, teardown_run
 from agent_env.task.usage.summary import UsageSummary, summarize
 from agent_env.task_step.context import TaskStepContext, sandbox_overrides
@@ -64,6 +65,12 @@ class Outcome(Enum):
     UNSCORED = "unscored"
     FAILED = "failed"  # the run raised, or a step failed without stopping it
     CANCELLED = "cancelled"  # Ctrl-C or SIGTERM stopped it, or stopped it starting
+
+
+# A run's result as the bundle summary names it.
+_OUTCOMES = {RunResult.PASSED: Outcome.PASSED, RunResult.BELOW_THRESHOLD: Outcome.BELOW_ONE,
+             RunResult.GRADED: Outcome.UNSCORED, RunResult.UNGRADED: Outcome.FAILED,
+             RunResult.CANCELLED: Outcome.CANCELLED}
 
 
 @dataclass(frozen=True)
@@ -116,13 +123,8 @@ class TaskRun:
 
     @property
     def outcome(self) -> Outcome:
-        if self.cancelled:
-            return Outcome.CANCELLED
-        if self.error is not None or self.failed_steps:
-            return Outcome.FAILED
-        if not self.scores:
-            return Outcome.UNSCORED
-        return Outcome.PASSED if all(score >= 1 for score in self.scores.values()) else Outcome.BELOW_ONE
+        """The run's result, decided as its instance's ``result`` is."""
+        return _OUTCOMES[decide(self.task.steps, self.context, self.error, self.cancelled).result]
 
 
 @dataclass(frozen=True)
@@ -410,6 +412,7 @@ def _mark_cancelled(runs: tuple[TaskRun, ...], reason: str) -> None:
         if run.cancelled and run.instance_id:
             with run_scope(run.task.id):
                 record_task_cancelled(run.instance_id, reason, Task._utc_now_str())
+                record_run_result(run.instance_id, run.task.steps, run.context, cancelled=True)
 
 
 def _with_usage(runs: tuple[TaskRun, ...]) -> tuple[TaskRun, ...]:
