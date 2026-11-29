@@ -415,6 +415,110 @@ def test_a_resumed_turn_writes_its_own_steps_and_a_resumed_sub_agent_is_one_of_i
     assert [step["message"] for step in agent_steps(kit.document)] == ["", "ok", "", "ok"]
 
 
+BASH, TASK = "functions.bash:0", "functions.task:1"
+TASK_ARGUMENTS = {"description": "d", "prompt": "p", "subagent_type": "general"}
+
+
+def call_ids(trajectory):
+    return [[call["tool_call_id"] for call in step.get("tool_calls") or ()] for step in agent_steps(trajectory)]
+
+
+def results_by_call(document):
+    return {result["source_call_id"]: (result["content"], result.get("subagent_trajectory_ref"))
+            for trajectory in (document, *(document.get("subagent_trajectories") or ()))
+            for step in agent_steps(trajectory) for result in (step.get("observation") or {}).get("results") or ()}
+
+
+def test_an_id_the_endpoint_gives_again_in_a_task_is_numbered_in_its_sub_agent_too_each_keeping_its_result():
+    """vLLM's ids, ``functions.<name>:<index>``, start again with each response, the root's and its sub-agent's."""
+    feed = Feed().turn().call().start("msg_1").tool("msg_1", BASH, output="root one\n")
+    begun, child = Feed.now(), Feed(CHILD)
+    feed.call(1100, 30, read=600, write=0)
+    child.start("c1").tool("c1", BASH, output="child one\n").finish("c1", "tool-calls", inputs=500, output=30)
+    feed.call(1200, 4, read=600, write=0)
+    child.start("c2").tool("c2", BASH, output="child two\n").finish("c2", "tool-calls", inputs=600, output=4)
+    feed.call(1250, 6, read=600, write=0)
+    child.start("c3").text("c3", "19").finish("c3", inputs=650, output=6)
+    feed.subagent(child).tool("msg_1", TASK, "task", output=task_output("19"), metadata=task_metadata(), start=begun,
+                              arguments=TASK_ARGUMENTS)
+    feed.finish("msg_1", "tool-calls").call(1300, 8).start("msg_2").tool("msg_2", BASH, output="root two\n")
+    feed.finish("msg_2", "tool-calls", inputs=700, output=8).call(1400, 9).start("msg_3").text("msg_3", "19")
+    kit = run(feed.finish("msg_3", inputs=800, output=9), finals=["19"])
+    (sub,) = kit.document["subagent_trajectories"]
+
+    assert call_ids(kit.document) == [[BASH, TASK], [f"{BASH}#4"], []]
+    assert call_ids(sub) == [[f"{BASH}#2"], [f"{BASH}#3"], []]
+    assert results_by_call(kit.document) == {
+        BASH: ("root one\n", None), TASK: (task_output("19"), [{"trajectory_id": CHILD}]),
+        f"{BASH}#2": ("child one\n", None), f"{BASH}#3": ("child two\n", None), f"{BASH}#4": ("root two\n", None)}
+
+
+def test_a_call_of_one_response_under_the_id_of_one_that_ended_before_it_is_numbered_with_its_own_result():
+    """The CLI keys a response's open calls by id, so a repeat prints apart only once the call before it ended."""
+    feed = Feed().turn().call().start("msg_1").tool("msg_1", BASH, output="one\n").tool("msg_1", BASH, output="two\n")
+    feed.finish("msg_1", "tool-calls").call(1030, 23).start("msg_2").text("msg_2", "ok")
+    kit = run(feed.finish("msg_2", inputs=430, output=23), finals=["ok"])
+
+    assert call_ids(kit.document) == [[BASH, f"{BASH}#2"], []]
+    assert results_by_call(kit.document) == {BASH: ("one\n", None), f"{BASH}#2": ("two\n", None)}
+
+
+def test_an_id_a_later_task_of_the_context_gives_again_is_numbered_and_so_is_the_sub_agent_it_resumes():
+    """Each task's ids are its own, but the session's next task gets the same ones back."""
+    read = "functions.read:0"
+
+    def turn(tag):
+        feed = Feed().turn().call().start(f"a{tag}")
+        begun, child = Feed.now(), Feed(CHILD)
+        feed.call(1100, 30, read=600, write=0)
+        child.start(f"c{tag}").tool(f"c{tag}", BASH, output=f"child {tag}\n")
+        child.finish(f"c{tag}", "tool-calls", inputs=500, output=30)
+        feed.call(1200, 4, read=600, write=0)
+        child.start(f"d{tag}").text(f"d{tag}", "ok").finish(f"d{tag}", inputs=600, output=4)
+        feed.subagent(child).tool(f"a{tag}", TASK, "task", output=task_output("ok"), metadata=task_metadata(),
+                                  start=begun, arguments={**TASK_ARGUMENTS, "task_id": CHILD})
+        feed.finish(f"a{tag}", "tool-calls").call(1300, 8).start(f"b{tag}").tool(f"b{tag}", read, output=f"root {tag}")
+        feed.finish(f"b{tag}", "tool-calls", inputs=700, output=8).call(1400, 9).start(f"e{tag}").text(f"e{tag}", "ok")
+        return feed.finish(f"e{tag}", inputs=800, output=9)
+
+    kit = run(turn(1), turn(2), finals=["ok", "ok"])
+    first, again = kit.document["subagent_trajectories"]
+
+    assert (first["trajectory_id"], again["trajectory_id"]) == (CHILD, f"{CHILD}:{TASK}#2")
+    assert call_ids(kit.document) == [[TASK], [read], [], [f"{TASK}#2"], [f"{read}#2"], []]
+    assert (call_ids(first), call_ids(again)) == ([[BASH], []], [[f"{BASH}#2"], []])
+    assert results_by_call(kit.document) == {
+        TASK: (task_output("ok"), [{"trajectory_id": CHILD}]), BASH: ("child 1\n", None), read: ("root 1", None),
+        f"{TASK}#2": (task_output("ok"), [{"trajectory_id": f"{CHILD}:{TASK}#2"}]), f"{BASH}#2": ("child 2\n", None),
+        f"{read}#2": ("root 2", None)}
+
+
+def test_sub_agents_run_at_once_that_give_one_id_each_get_their_own_with_their_own_result():
+    feed = Feed().turn().call(613, 8, read=0, write=0).call(9358, 188, read=0, write=9355).start("msg_1")
+    one, two = Feed(CHILD), Feed("ses_two")
+    begun = Feed.now(), Feed.now()
+    feed.call(8404, 53, read=0, write=8401).call(8404, 53, read=8068, write=333)
+    one.start("c1").tool("c1", BASH, arguments={"command": "echo one"}, output="one\n")
+    two.start("d1").tool("d1", BASH, arguments={"command": "echo two"}, output="two\n")
+    one.finish("c1", "tool-calls", inputs=8404, output=53, read=0)
+    two.finish("d1", "tool-calls", inputs=336, output=53, read=8068)
+    feed.call(8471, 13, read=8401, write=64).call(8471, 9, read=8401, write=64)
+    one.start("c2").text("c2", "one").finish("c2", inputs=70, output=13, read=8401)
+    two.start("d2").text("d2", "two").finish("d2", inputs=70, output=9, read=8401)
+    end = Feed.now()
+    for child, call_id, start, answer in ((one, "functions.task:0", begun[0], "one"), (two, TASK, begun[1], "two")):
+        feed.subagent(child).tool("msg_1", call_id, "task", output=task_output(answer, child.session), start=start,
+                                  end=end, arguments=TASK_ARGUMENTS, metadata=task_metadata(child.session))
+    feed.finish("msg_1", "tool-calls", inputs=9358, output=188, read=0)
+    kit = run(feed.call(9709, 5, read=9355, write=347).start("msg_2").text("msg_2", "one two").finish(
+        "msg_2", inputs=354, output=5, read=9355), finals=["one two"])
+    subs = {sub["trajectory_id"]: sub for sub in kit.document["subagent_trajectories"]}
+
+    assert (call_ids(subs[CHILD]), call_ids(subs["ses_two"])) == ([[BASH], []], [[f"{BASH}#2"], []])
+    assert {call_id: content for call_id, (content, _) in results_by_call(kit.document).items()
+            if call_id.startswith(BASH)} == {BASH: "one\n", f"{BASH}#2": "two\n"}
+
+
 def test_a_call_record_that_comes_after_its_step_finished_still_makes_that_step():
     started, ended = Feed.now(), Feed.now()
     feed = Feed().turn().start("msg_1").tool("msg_1", "call_1").finish("msg_1", "tool-calls")
