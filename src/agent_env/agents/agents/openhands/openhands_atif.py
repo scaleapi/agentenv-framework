@@ -55,11 +55,13 @@ class OpenHandsAtif(Adapter):
     def __init__(self, turn: Any) -> None:
         self._seq = 0
         self._zone = timezone.utc
+        self._ids: set[str] = set()
         self._new_task()
 
     def _new_task(self) -> None:
         self._steps: dict[str, str] = {}
-        self._pending: dict[str, None] = {}
+        #: The task's open calls in the order they were made, each one's id in the copy to its native id.
+        self._pending: dict[str, str] = {}
         self._said: set[str] = set()
         self._prompted = False
 
@@ -138,16 +140,20 @@ class OpenHandsAtif(Adapter):
         if text:
             self._said.add(key)
             turn.message(step=key, text=text, time=when)
-        turn.tool_call(step=key, tool_call_id=record["tool_call_id"], function_name=name,
+        native_id = record["tool_call_id"]
+        call_id = self._unique(native_id)
+        turn.tool_call(step=key, tool_call_id=call_id, function_name=name,
                        arguments=_arguments(record.get("tool_call")), time=when)
-        self._pending[record["tool_call_id"]] = None
+        self._pending[call_id] = native_id
 
     @native(where={"kind": _RESULTS})
     def result(self, record: dict[str, Any], turn: Any) -> None:
-        """A call's observation, its error or its rejection. One for a call this task didn't make, as for an action
-        the SDK runs again from a conversation persisted before this copy began, stays in the native log."""
-        call_id = record.get("tool_call_id")
-        if call_id not in self._pending:
+        """A call's observation, its error or its rejection, for the task's first open call with its id, as the SDK
+        writes a response's results in its calls' order. One for a call this task didn't make, as for an action the
+        SDK runs again from a conversation persisted before this copy began, stays in the native log."""
+        native_id = record.get("tool_call_id")
+        call_id = next((key for key, value in self._pending.items() if value == native_id), None)
+        if call_id is None:
             self.unmatched(record, turn)
             return
         del self._pending[call_id]
@@ -203,6 +209,16 @@ class OpenHandsAtif(Adapter):
         for call_id in self._pending:
             turn.tool_result(source_call_id=call_id, content=[], status="canceled")
         self._new_task()
+
+    def _unique(self, native_id: str) -> str:
+        """A call's id in the copy: its own, or, for an id the document already holds, as an endpoint may number each
+        response's calls from 0 (vLLM's ``functions.<name>:<index>``), that id numbered."""
+        call_id, count = native_id, 1
+        while call_id in self._ids:
+            count += 1
+            call_id = f"{native_id}#{count}"
+        self._ids.add(call_id)
+        return call_id
 
     def _key(self, record: dict[str, Any]) -> str:
         """The step of the model call whose response the event names: its record's, or one of the event's own."""

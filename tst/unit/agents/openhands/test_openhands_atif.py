@@ -539,6 +539,65 @@ def test_a_result_for_a_call_this_copy_never_saw_stays_in_the_native_log():
     assert [finding.rule for finding in result.findings] == ["kit-unmatched"]
 
 
+def test_an_id_a_later_response_gives_again_is_numbered_and_takes_its_own_result():
+    """vLLM numbers each response's calls from 0 (``functions.<name>:<index>``), so every response repeats the ids;
+    the SDK's error for a call it couldn't parse names no action, only that id."""
+    bad = action("r2", "functions.terminal:0", raw="{not json")
+    bad["action"] = None
+    run = Run().event(user("go")).respond("r1").event(action("r1", "functions.terminal:0"))
+    run.event(observed("functions.terminal:0", "a\n"))
+    run.respond("r2").event(bad).event(agent_error("functions.terminal:0", "terminal", "Error validating args"))
+    run.respond("r3").event(action("r3", "functions.terminal:0")).event(observed("functions.terminal:0", "c\n"))
+    run.respond("r4").event(reply("r4", "ac"))
+    steps = agent_steps(kit((run, "ac")).document)
+
+    assert [[call["tool_call_id"] for call in step.get("tool_calls") or ()] for step in steps] == [
+        ["functions.terminal:0"], ["functions.terminal:0#2"], ["functions.terminal:0#3"], []]
+    assert [[(result["source_call_id"], result["content"]) for result in results(step)] for step in steps[:3]] == [
+        [("functions.terminal:0", "a\n")], [("functions.terminal:0#2", "Error validating args")],
+        [("functions.terminal:0#3", "c\n")]]
+
+
+def test_calls_of_one_response_sharing_an_id_take_its_results_in_their_order():
+    """The SDK writes a response's results in its calls' order once they've all run. A native id shaped like a
+    numbered one is numbered on."""
+    run = Run().event(user("go")).respond("r1")
+    for call_id, command in (("call_0", "echo a"), ("call_0", "echo b"), ("call_0#2", "echo c")):
+        run.event(action("r1", call_id, arguments={"command": command, "security_risk": "LOW"}))
+    run.event(observed("call_0", "a\n")).event(observed("call_0", "b\n")).event(observed("call_0#2", "c\n"))
+    run.respond("r2").event(reply("r2", "abc"))
+    first = agent_steps(kit((run, "abc")).document)[0]
+
+    assert [(call["tool_call_id"], call["arguments"]["command"]) for call in first["tool_calls"]] == [
+        ("call_0", "echo a"), ("call_0#2", "echo b"), ("call_0#2#2", "echo c")]
+    assert [(result["source_call_id"], result["content"]) for result in results(first)] == [
+        ("call_0", "a\n"), ("call_0#2", "b\n"), ("call_0#2#2", "c\n")]
+
+
+def test_an_id_a_later_task_of_the_context_gives_again_is_numbered_and_a_stale_result_for_it_stays_native():
+    """The second task's first event is the result of a call the first task's finish discarded, which the SDK runs
+    as the conversation resumes; that call was answered canceled, so the result is no one's, not the new call's."""
+    first = Run().event(user("go")).respond("r1")
+    first.event(finish("r1", "functions.finish:0", "done")).event(action("r1", "functions.terminal:1"))
+    first.event(finished("functions.finish:0", "done"))
+    second = Run().event(user("again")).event(observed("functions.terminal:1", "late\n")).respond("r2")
+    second.event(action("r2", "functions.terminal:0")).event(action("r2", "functions.terminal:1"))
+    second.event(observed("functions.terminal:0", "a\n")).event(observed("functions.terminal:1", "b\n"))
+    second.respond("r3").event(finish("r3", "functions.finish:0", "ab")).event(finished("functions.finish:0", "ab"))
+    result = check_adapter(OpenHandsAtif, [
+        RecordedTask(context=context(0), records=first.ended(), final=["done"]),
+        RecordedTask(context=context(1), records=second.ended(), final=["ab"])])
+
+    assert not result.errors
+    assert profile_of(result.document)["unmatched"] == {"ObservationEvent": 1}
+    steps = agent_steps(result.document)
+    assert [[(answer["source_call_id"], answer["content"], profile_of(answer).get("status")) for answer in results(step)]
+            for step in steps] == [
+        [("functions.finish:0", "done", None), ("functions.terminal:1", "", "canceled")],
+        [("functions.terminal:0", "a\n", None), ("functions.terminal:1#2", "b\n", None)],
+        [("functions.finish:0#2", "ab", None)]]
+
+
 def test_a_response_with_no_usage_is_a_step_without_counts_and_the_totals_are_unknown():
     run = Run().event(user("go")).respond("r1", usage=False, cost=None).event(reply("r1", "ok"))
     document = kit((run, "ok")).document
