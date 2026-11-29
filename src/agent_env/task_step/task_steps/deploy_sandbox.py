@@ -114,9 +114,8 @@ class DeploySandboxTaskStep(TaskStep):
     def config_problems(self) -> list[str]:
         """A ``port`` or ``exposed_ports`` entry that isn't a TCP port: each goes into the sandbox's publish and
         firewall commands."""
-        problems = port_problems("port", [] if self.port is None else [self.port])
-        if self.exposed_ports is not None:
-            problems += port_problems("exposed_ports", self.exposed_ports)
+        problems = [*port_problems("port", None if self.port is None else [self.port]),
+                    *port_problems("exposed_ports", self.exposed_ports)]
         return [f"deploy_sandbox '{self.id}': {problem}" for problem in problems]
 
     def _pull_refusal(self, link: SandboxProvider) -> str | None:

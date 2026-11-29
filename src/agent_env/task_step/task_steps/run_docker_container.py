@@ -153,16 +153,15 @@ class RunDockerContainerTaskStep(TaskStep):
     def config_problems(self) -> list[str]:
         """A step naming no image or build context to run, build options beside an image it runs as it is, or a
         ``ports`` entry that isn't a TCP port, which goes into the ``docker run`` it runs."""
-        problems = [f"run_docker_container '{self.id}': {problem}"
-                    for problem in (port_problems("ports", self.ports) if self.ports is not None else [])]
+        problems = [f"run_docker_container '{self.id}': {problem}" for problem in port_problems("ports", self.ports)]
         if self.image_artifact_id is not None:
-            build_only = [name for name in ("image_tag", "build_args") if getattr(self, name)]
-            return problems + ([f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a build, "
-                                f"and image_artifact_id names an image it runs as it is"] if build_only else [])
-        if self.docker_context_artifact_id is None and self.docker_context_url is None:
-            return problems + [f"run_docker_container '{self.id}': names no image or build context; set "
-                               "image_artifact_id, docker_context_artifact_id or docker_context_url "
-                               "(docker_context_url is user scope, so an import leaves it out)"]
+            if build_only := [name for name in ("image_tag", "build_args") if getattr(self, name)]:
+                problems.append(f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a build, "
+                                f"and image_artifact_id names an image it runs as it is")
+        elif self.docker_context_artifact_id is None and self.docker_context_url is None:
+            problems.append(f"run_docker_container '{self.id}': names no image or build context; set "
+                            "image_artifact_id, docker_context_artifact_id or docker_context_url (docker_context_url is "
+                            "user scope, so an import leaves it out)")
         return problems
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:

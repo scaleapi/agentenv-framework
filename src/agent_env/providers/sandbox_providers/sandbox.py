@@ -700,7 +700,9 @@ def checked_port(port: object) -> int:
 
 
 def port_problems(field: str, ports: object) -> list[str]:
-    """Why ``ports``, the list of ports a document gives as ``field``, isn't one; empty when it is."""
+    """Why ``ports``, the list of ports a document gives as ``field``, None for none, isn't one; empty when it is."""
+    if ports is None:
+        return []
     if not isinstance(ports, list):
         return [f"{field} is a list of ports, not {ports!r}"]
     return [f"{field} {port!r} isn't a port, an integer from 1 to 65535" for port in ports if not is_port(port)]
