@@ -17,6 +17,9 @@ WORKDIR /opt/agent
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error && npm cache clean --force \
     && ln -s /opt/agent/node_modules/.bin/gemini /usr/local/bin/gemini
+# The CLI truncates an MCP tool's output only when it is one text block: join a result of several first.
+COPY cli_mcp_text_parts.py ./
+RUN python3 cli_mcp_text_parts.py /opt/agent/node_modules/@google/gemini-cli/bundle
 COPY requirements.txt model-requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt -r model-requirements.txt
 # install.sh and run.sh are install/v1's: in the image, so they stay in its build context.
