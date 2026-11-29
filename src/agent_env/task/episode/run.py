@@ -30,7 +30,7 @@ from agent_env.task.episode.proxy import InProcessProxy, ProxyClient, ProxyRefus
 from agent_env.task.store import record_task_cancelled
 from agent_env.task.result import record_run_result, recorded_scores
 from agent_env.task.task import Task, substitute_seed_in_steps
-from agent_env.task.teardown import teardown_run
+from agent_env.task.teardown import attempt_epoch, teardown_run
 from agent_env.task_step.context import DeployedAgent, TaskStepContext
 from agent_env.task_step.task_steps.deploy_agent import _mcp_add_body
 
@@ -273,6 +273,7 @@ class Episode:
                 raise
             finally:
                 self._tearing_down = True
+                epoch = attempt_epoch(self.id)  # the run's, before anything else could take the instance on
                 try:
                     await self._release_proxies()
                     report = await teardown_run(self._context)
@@ -281,7 +282,7 @@ class Episode:
                                        [s.sandbox_id for s in report.still_up])
                     if self._abandoned is not None:
                         await asyncio.to_thread(_record_cancelled, self._task.id, self.id, self._abandoned,
-                                                self._seeded_steps(), self._context)
+                                                self._seeded_steps(), self._context, epoch)
                 finally:
                     try:
                         await asyncio.to_thread(_record_ended, self._task.id, self.id, *self._outcome(failure))
@@ -421,9 +422,10 @@ def _run_id(instance_id: str) -> str:
     return f"episode-{instance_id}"
 
 
-def _record_cancelled(task_id: str, instance_id: str, reason: str, steps: list, context: TaskStepContext) -> None:
+def _record_cancelled(task_id: str, instance_id: str, reason: str, steps: list, context: TaskStepContext,
+                      epoch: int | None) -> None:
     """Marked, with its result, where the run recorded its instance, as ``Task.run`` scopes it: an ``@local`` task's in
-    the local stores."""
+    the local stores. The result is the run's own, at ``epoch``: a later attempt's stands."""
     with run_scope(task_id):
         record_task_cancelled(instance_id, reason, Task._utc_now_str())
-        record_run_result(instance_id, steps, context, cancelled=True)
+        record_run_result(instance_id, steps, context, cancelled=True, attempt_epoch=epoch)

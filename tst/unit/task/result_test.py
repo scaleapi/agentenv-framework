@@ -3,17 +3,19 @@ same however the run was launched."""
 
 import asyncio
 import itertools
+import threading
 from datetime import datetime, timezone
 from typing import ClassVar
 
 import pytest
 
-from agent_env.bundle.run import Outcome, TaskRun
+from agent_env.bundle.run import Outcome, TaskRun, _mark_cancelled
 from agent_env.config.runtime import Config
 from agent_env.runner.local_runner import LocalRunner
 from agent_env.runner.runner import RunStatus
 from agent_env.task import Task
 from agent_env.task import store as task_store
+from agent_env.task import task as task_module
 from agent_env.task.result import (
     GRADE_FIELDS,
     RESULT_RULES,
@@ -296,3 +298,45 @@ async def test_every_worker_records_the_same_result_for_the_same_run(local_store
                for i in (direct.instance_id, handle.instance_id, instance.instance_id)]
     assert results[0] == results[1] == results[2]
     assert results[0][0]["result"] == "ungraded"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_the_result_is_written_lets_it_land_then_records_the_run_cancelled(local_stores,
+                                                                                               monkeypatch):
+    """LocalRunner and a bundle take a Task.run that raises CancelledError as cancelled, so its result says so too."""
+    started, release, calls = threading.Event(), threading.Event(), []
+
+    def slow(instance_id, steps, context, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            started.set()
+            release.wait(10)
+        return record_run_result(instance_id, steps, context, **kwargs)
+
+    monkeypatch.setattr(task_module, "record_run_result", slow)
+    context = TaskStepContext()
+    run = asyncio.ensure_future(Task(id="t", version=1, steps=[_Score("v")]).run(context=context))
+    await asyncio.to_thread(started.wait, 10)
+    run.cancel()
+    await asyncio.sleep(0.05)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    assert [kwargs.get("cancelled", False) for kwargs in calls] == [False, True]
+    [entry] = find_task_instance(context.instance_id).result
+    assert (entry["result"], entry["scores"]) == ("cancelled", {"v": 1.0})
+
+
+def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_result(local_stores):
+    instance = register_task_instance("t", 1, 1)
+    context = TaskStepContext()
+    context.instance_id = instance.instance_id
+    run = TaskRun(entry=None, task=Task(id="t", version=1, steps=[_Score("v")]), context=context, error=None,
+                  duration=0.0, cancelled=True, attempt_epoch=0)
+    retry = register_task_instance("t", 1, 1, instance_id=instance.instance_id)
+    record_run_result(instance.instance_id, [], TaskStepContext(), attempt_epoch=retry.attempt_epoch)
+
+    _mark_cancelled((run,), "Ctrl-C")
+
+    assert [entry["result"] for entry in find_task_instance(instance.instance_id).result] == ["graded"]

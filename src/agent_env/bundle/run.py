@@ -412,7 +412,8 @@ def _mark_cancelled(runs: tuple[TaskRun, ...], reason: str) -> None:
         if run.cancelled and run.instance_id:
             with run_scope(run.task.id):
                 record_task_cancelled(run.instance_id, reason, Task._utc_now_str())
-                record_run_result(run.instance_id, run.task.steps, run.context, cancelled=True)
+                record_run_result(run.instance_id, run.task.steps, run.context, cancelled=True,
+                                  attempt_epoch=run.attempt_epoch)
 
 
 def _with_usage(runs: tuple[TaskRun, ...]) -> tuple[TaskRun, ...]:
