@@ -2,8 +2,9 @@
 
 ``grade_version`` decides it from the run's steps and context under a version of the result rules, and
 ``record_run_result`` keeps it on the task instance as ``result``, a top-level field outside the context, so it never
-travels with the context between a worker's steps. ``Task.run`` records it when a call ends the run; a worker that runs
-the steps itself records it the same way when its run ends, so a run gets the same result however it was launched.
+travels with the context between a worker's steps. ``Task.run`` records it when a call ends the run, through
+``record_run_end``; a worker that runs the steps itself awaits ``record_run_end`` the same way when its run ends, so a
+run gets the same result however it was launched, and ``record_cancelled_run`` when it marks a run cancelled.
 
 Each version of the rules is a function in ``RESULT_RULES``. A stored result keeps the version it was decided under,
 so a new version changes no stored result: a run's own grading uses ``RESULT_RULES_VERSION``.
@@ -11,7 +12,10 @@ so a new version changes no stored result: a run's own grading uses ``RESULT_RUL
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -114,3 +118,44 @@ def record_run_result(instance_id: str, steps: Sequence[TaskStep], context: Task
     logger.warning("The %s result of %s wasn't recorded: the instance wasn't found, or an attempt later than %s owns it",
                    entry["result"], instance_id, attempt_epoch)
     return None
+
+
+async def record_run_end(instance_id: str, steps: Sequence[TaskStep], context: TaskStepContext, attempt_epoch: int,
+                         error: Optional[BaseException] = None) -> None:
+    """Record how the run ended, on a thread, so a slow store holds up no other run. A cancel can't stop that write:
+    the run is then recorded cancelled after it, as every caller of a run that raises ``CancelledError`` takes it, and
+    the cancel is raised. Whichever side sees the other second records the cancel, and a second cancel only cuts the
+    wait short. A worker that awaits the result writes itself would reopen that window, so it calls this."""
+    lock, seen = threading.Lock(), {"cancelled": False, "written": False}
+
+    def write() -> None:
+        record_run_result(instance_id, steps, context, error=error, attempt_epoch=attempt_epoch)
+        with lock:
+            seen["written"] = True
+            cancelled = seen["cancelled"]
+        if cancelled:
+            record_run_result(instance_id, steps, context, cancelled=True, attempt_epoch=attempt_epoch)
+
+    writing = asyncio.ensure_future(asyncio.to_thread(write))
+    try:
+        await asyncio.shield(writing)
+    except asyncio.CancelledError:
+        with lock:
+            seen["cancelled"] = True
+            written = seen["written"]
+        if written:
+            writing = asyncio.ensure_future(asyncio.to_thread(
+                record_run_result, instance_id, steps, context, cancelled=True, attempt_epoch=attempt_epoch))
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(writing)
+        raise
+
+
+def record_cancelled_run(instance_id: str, reason: str, completed_at_utc: str, steps: Sequence[TaskStep],
+                         context: TaskStepContext, *, attempt_epoch: Optional[int] = None,
+                         usage: Optional[list[dict]] = None) -> None:
+    """Mark the run cancelled with ``reason``, its ``usage`` joining the ledger, and record its ``cancelled`` result,
+    unless an attempt later than ``attempt_epoch`` owns the instance. Synchronous: a bundle calls it once its event
+    loop has closed."""
+    _store.record_task_cancelled(instance_id, reason, completed_at_utc, attempt_epoch, usage)
+    record_run_result(instance_id, steps, context, cancelled=True, attempt_epoch=attempt_epoch)

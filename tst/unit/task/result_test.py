@@ -15,7 +15,7 @@ from agent_env.runner.local_runner import LocalRunner
 from agent_env.runner.runner import RunStatus
 from agent_env.task import Task
 from agent_env.task import store as task_store
-from agent_env.task import task as task_module
+from agent_env.task import result as result_module
 from agent_env.task.result import (
     GRADE_FIELDS,
     RESULT_RULES,
@@ -24,6 +24,7 @@ from agent_env.task.result import (
     RunResult,
     decide,
     grade_version,
+    record_run_end,
     record_run_result,
 )
 from agent_env.task.store import (
@@ -38,7 +39,7 @@ from agent_env.task.store import (
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.context_ops import build_context_update_ops
 from agent_env.task_step.task_step import RetryConfig, TaskStep
-from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
+from agent_env.task_step.task_steps.verifiers.verifier import Grade, Verification, VerifierTaskStep
 
 
 class _Score(VerifierTaskStep):
@@ -136,6 +137,10 @@ def test_v0_names_each_outcome_by_its_result_and_says_why_a_run_is_ungraded():
     assert decide([], context, cancelled=True).result is RunResult.CANCELLED
     assert decide([], context, cancelled=True).cause is None
     assert RESULT_RULES_VERSION == 0 and set(RESULT_RULES) == {0}
+
+
+def test_a_grade_version_copies_fields_a_named_grade_has():
+    assert set(GRADE_FIELDS) <= Grade.__required_keys__ | Grade.__optional_keys__
 
 
 @pytest.mark.asyncio
@@ -292,7 +297,7 @@ async def test_every_worker_records_the_same_result_for_the_same_run(local_store
         await record_step_complete(instance.instance_id, step.id, build_context_update_ops(before, context),
                                    len(task.steps), datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
                                    TaskStepStatus.SUCCESS)
-    record_run_result(instance.instance_id, task.steps, context)
+    await record_run_end(instance.instance_id, task.steps, context, instance.attempt_epoch)
 
     results = [_without_time(find_task_instance(i).result)
                for i in (direct.instance_id, handle.instance_id, instance.instance_id)]
@@ -310,7 +315,7 @@ def _blocking_first_write(monkeypatch):
             release.wait(10)
         return record_run_result(instance_id, steps, context, **kwargs)
 
-    monkeypatch.setattr(task_module, "record_run_result", write)
+    monkeypatch.setattr(result_module, "record_run_result", write)
     return release, calls
 
 
@@ -353,7 +358,7 @@ async def test_a_cancel_racing_the_end_of_the_result_write_still_records_the_run
                 loop.call_soon_threadsafe(runs[0].cancel)
             return entry
 
-        monkeypatch.setattr(task_module, "record_run_result", write)
+        monkeypatch.setattr(result_module, "record_run_result", write)
         context = TaskStepContext()
         runs.append(asyncio.ensure_future(Task(id="t", version=1, steps=[_Score("v")]).run(context=context)))
         with pytest.raises(asyncio.CancelledError):
@@ -399,7 +404,7 @@ async def test_a_result_write_that_hangs_holds_up_no_other_run(local_stores, mon
     await stuck
 
 
-def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_result(local_stores):
+def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_status_and_result(local_stores):
     instance = register_task_instance("t", 1, 1)
     context = TaskStepContext()
     context.instance_id = instance.instance_id
@@ -410,4 +415,5 @@ def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_result(local_sto
 
     _mark_cancelled((run,), "Ctrl-C")
 
-    assert [entry["result"] for entry in find_task_instance(instance.instance_id).result] == ["graded"]
+    stored = find_task_instance(instance.instance_id)
+    assert (stored.status, [entry["result"] for entry in stored.result]) == ("running", ["graded"])

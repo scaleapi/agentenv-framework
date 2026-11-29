@@ -434,8 +434,9 @@ orchestrators call it the same way. What callers rely on:
   grade version per grading, each with its `result` and `cause` under `result_rules_version` (`RESULT_RULES`; v0 is
   the bundle classifier, so `agent-env run`'s outcomes come from it), the scores it was decided on, each named grade
   without its rows, output or judge calls, and when. A run that ends again replaces it, and an attempt a later one
-  replaced can't. A runner that calls `step.execute()` itself calls `record_run_result` when its run ends, so the run
-  gets the same result. A submitter that fills an eval slot names it in `context.metadata["eval_slot"]`
+  replaced can't. The write runs on a thread, and a run cancelled during it is recorded `cancelled`, as its caller
+  takes it. A runner that calls `step.execute()` itself awaits `record_run_end` when its run ends, and calls
+  `record_cancelled_run` when it marks a run cancelled, so the run gets the same result. A submitter that fills an eval slot names it in `context.metadata["eval_slot"]`
   (`{eval_instance_id, slot, attempt}`), which registering the run keeps as the instance's own fields.
 - A runner records every run it accepts in the run index (`agent_env.runner.store`): `insert_run` at
   submit, `set_running` when it starts, `mark_terminal` when it ends. The explorer lists, counts and

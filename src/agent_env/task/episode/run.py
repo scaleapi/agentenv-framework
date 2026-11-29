@@ -27,8 +27,7 @@ from agent_env.runner import store as run_store
 from agent_env.runner.runner import RunRecord, RunStatus, run_outcome
 from agent_env.store.routing import namespace_routing, run_scope
 from agent_env.task.episode.proxy import InProcessProxy, ProxyClient, ProxyRefused
-from agent_env.task.store import record_task_cancelled
-from agent_env.task.result import record_run_result, recorded_scores
+from agent_env.task.result import record_cancelled_run, recorded_scores
 from agent_env.task.task import Task, substitute_seed_in_steps
 from agent_env.task.teardown import attempt_epoch, teardown_run
 from agent_env.task_step.context import DeployedAgent, TaskStepContext
@@ -425,7 +424,6 @@ def _run_id(instance_id: str) -> str:
 def _record_cancelled(task_id: str, instance_id: str, reason: str, steps: list, context: TaskStepContext,
                       epoch: int | None) -> None:
     """Marked, with its result, where the run recorded its instance, as ``Task.run`` scopes it: an ``@local`` task's in
-    the local stores. The result is the run's own, at ``epoch``: a later attempt's stands."""
+    the local stores. Both are the run's own, at ``epoch``: a later attempt's stand."""
     with run_scope(task_id):
-        record_task_cancelled(instance_id, reason, Task._utc_now_str())
-        record_run_result(instance_id, steps, context, cancelled=True, attempt_epoch=epoch)
+        record_cancelled_run(instance_id, reason, Task._utc_now_str(), steps, context, attempt_epoch=epoch)

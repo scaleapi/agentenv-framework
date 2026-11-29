@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import TYPE_CHECKING, Callable, Optional, Self
+from typing import TYPE_CHECKING, Callable, Optional, Self, TypeVar
 
 from agent_env.store.base import NotFoundError
 from agent_env.config import get_config
@@ -53,6 +53,7 @@ RESULT_KEY = "result"
 # which registering the run keeps as the instance's own fields.
 EVAL_SLOT_KEY = "eval_slot"
 _EVAL_SLOT_FIELDS = ("eval_instance_id", "slot", "attempt")
+_T = TypeVar("_T")
 
 
 class TaskQuery(QueryBuilder["Task"]):
@@ -377,8 +378,9 @@ class TaskInstanceStore:
         total_steps: int,
         start_step: int = 0,
         completed_steps: list[TaskStepResult] | None = None,
-        eval_slot: dict | None = None,
+        slot_fields: dict | None = None,
     ) -> TaskInstance:
+        """A new instance under a fresh id; ``slot_fields`` are the eval slot's, as ``eval_slot_fields`` gives them."""
         completed_step_docs = [
             dataclasses.asdict(e) for e in completed_steps or []
         ]
@@ -386,7 +388,7 @@ class TaskInstanceStore:
         created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         doc = _new_instance_doc(
             instance_id, task_id, task_version, total_steps, created_at_utc,
-            _fresh_run_state(start_step, completed_step_docs), eval_slot_fields(eval_slot),
+            _fresh_run_state(start_step, completed_step_docs), slot_fields or {},
         )
         store = self._doc_store
         store.insert(TASK_INSTANCES_COLLECTION, doc)
@@ -401,10 +403,11 @@ class TaskInstanceStore:
         total_steps: int,
         start_step: int = 0,
         completed_steps: list[TaskStepResult] | None = None,
-        eval_slot: dict | None = None,
+        slot_fields: dict | None = None,
     ) -> TaskInstance | None:
-        """Idempotent register on a caller-supplied ``instance_id``. A re-register sets the eval slot when given one and
-        otherwise keeps the one recorded, as a run continued outside its eval still fills its slot."""
+        """Idempotent register on a caller-supplied ``instance_id``. A re-register sets the eval slot's fields when
+        given them (as ``eval_slot_fields`` gives them) and otherwise keeps the ones recorded, as a run continued
+        outside its eval still fills its slot."""
         current_time_str = datetime.now(timezone.utc).strftime(
             "%Y-%m-%d %H:%M UTC"
         )
@@ -412,7 +415,7 @@ class TaskInstanceStore:
             dataclasses.asdict(e) for e in completed_steps or []
         ]
         run_state = _fresh_run_state(start_step, completed_step_docs)
-        slot_fields = eval_slot_fields(eval_slot)
+        slot_fields = slot_fields or {}
         fresh_doc = _new_instance_doc(
             instance_id, task_id, task_version, total_steps, current_time_str, run_state, slot_fields,
         )
@@ -992,12 +995,12 @@ def register_task_instance(
     ``eval_slot``, the ``EVAL_SLOT_KEY`` a submitter put in the run's metadata, becomes the instance's
     ``eval_instance_id``, ``slot`` and ``attempt``; a malformed one raises ``ValueError`` either way.
     """
-    eval_slot_fields(eval_slot)
+    slot_fields = eval_slot_fields(eval_slot)
     try:
         store = get_task_instance_store()
         if instance_id is None:
             return store.create_instance(
-                task_id, task_version, total_steps, start_step, completed_steps, eval_slot,
+                task_id, task_version, total_steps, start_step, completed_steps, slot_fields,
             )
         return store.upsert_instance(
             instance_id,
@@ -1006,7 +1009,7 @@ def register_task_instance(
             total_steps,
             start_step,
             completed_steps,
-            eval_slot,
+            slot_fields,
         )
     except Exception:
         if instance_id is not None:
@@ -1151,36 +1154,31 @@ def record_task_cancelled(
     It logs a write that keeps failing rather than raising. Synchronous: ``run_bundle`` calls it once its event loop
     has closed."""
     store = get_task_instance_store()
+    _retried(lambda: store.record_task_cancelled_sync(instance_id, reason, completed_at_utc, attempt_epoch, usage),
+             None, f"record the cancellation of instance_id={instance_id}")
+
+
+def _retried(write: Callable[[], _T], failed: _T, what: str) -> _T:
+    """``write``, tried up to ``_FAILURE_WRITE_MAX_ATTEMPTS`` times with backoff; one that keeps failing is logged as
+    the attempt to ``what`` and returns ``failed``, never raising, as the end writes of a run do."""
     last_exc: BaseException | None = None
     for attempt in range(_FAILURE_WRITE_MAX_ATTEMPTS):
         try:
-            store.record_task_cancelled_sync(instance_id, reason, completed_at_utc, attempt_epoch, usage)
-            return
+            return write()
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             if attempt + 1 < _FAILURE_WRITE_MAX_ATTEMPTS:
                 time.sleep(_FAILURE_WRITE_BACKOFF_SECONDS * (2**attempt))
-    logger.warning(
-        "Failed to record the cancellation of instance_id=%s after %d attempts",
-        instance_id, _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc,
-    )
+    logger.warning("Failed to %s after %d attempts", what, _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc)
+    return failed
 
 def record_result(instance_id: str, result: list[dict], attempt_epoch: int | None = None) -> bool:
     """``TaskInstanceStore.record_result_sync``, retried like ``record_task_failure``; whether it was set. A write that
     keeps failing is logged rather than raised: the run's own state is recorded either way, and a result left
     unrecorded reads as missing, never as another result."""
     store = get_task_instance_store()
-    last_exc: BaseException | None = None
-    for attempt in range(_FAILURE_WRITE_MAX_ATTEMPTS):
-        try:
-            return store.record_result_sync(instance_id, result, attempt_epoch)
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            if attempt + 1 < _FAILURE_WRITE_MAX_ATTEMPTS:
-                time.sleep(_FAILURE_WRITE_BACKOFF_SECONDS * (2**attempt))
-    logger.warning("Failed to record the result of instance_id=%s after %d attempts", instance_id,
-                   _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc)
-    return False
+    return _retried(lambda: store.record_result_sync(instance_id, result, attempt_epoch), False,
+                    f"record the result of instance_id={instance_id}")
 
 
 # Best-effort, diagnostic-only wrapper around ``append_step_attempt_failure_sync``: retries a
