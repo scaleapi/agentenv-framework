@@ -121,6 +121,33 @@ def test_a_release_waits_for_the_leases_slot_writes_to_end(sqlite, monkeypatch):
         lease.append_attempt("tasks/a@1#1", Attempt("run-2", "task-2"), n=2)
 
 
+def test_a_lease_taken_again_by_its_holder_supersedes_the_earlier_one(sqlite, monkeypatch):
+    """A slot write through the first lease checks the epoch and stalls; the holder takes the lease again, as a resent
+    take or a restarted worker reusing its holder name does, and releases it with its final summary. The stalled
+    write is refused, since the new take fenced the slots, so the final summary still matches them."""
+    instance = _instance(REGISTRY_EVAL)
+    instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=1))
+    holder = new_driver_holder()
+    first = instance_store.take_driver(instance.id, holder)
+    write = instance_store.compare_and_swap
+    stalled, again = [], []
+
+    def taken_again_meanwhile(*args, **kwargs):
+        if not stalled:
+            stalled.append(True)
+            again.append(instance_store.take_driver(instance.id, holder))
+            again[0].release(status=EvalInstanceStatus.FINISHED, summary={"attempts": 0})
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(instance_store, "compare_and_swap", taken_again_meanwhile)
+    with pytest.raises(LeaseLostError):
+        first.append_attempt("tasks/a@1#1", Attempt("run-1", "task-1"), n=1)
+
+    assert (first.epoch, again[0].epoch) == (1, 2)
+    assert instance_store.get_slot(instance.id, "tasks/a@1#1").attempts == []
+    assert instance_store.get_eval_instance(instance.id).final_summary == {"attempts": 0}
+
+
 def test_a_driver_holder_is_unique_and_names_its_host_and_process():
     holders = {new_driver_holder() for _ in range(100)}
     assert len(holders) == 100
@@ -224,7 +251,8 @@ def test_a_takeover_that_loses_its_lease_while_fencing_raises_instead_of_returni
 
 @pytest.mark.parametrize("lose", ["take", "takeover", "release"])
 def test_a_take_or_release_that_landed_unanswered_is_recognised_when_sent_again(lose, sqlite, monkeypatch):
-    """A takeover sent again also finishes fencing the slots, which its first send didn't get to."""
+    """A take sent again takes the lease anew at the next epoch and fences the slots, which a takeover's first send
+    didn't get to; a release sent again recognises its own."""
     instance = _instance(REGISTRY_EVAL)
     instance_store.create_eval_instance(instance, planned_slots(instance.id, [("tasks/a", 1)], k=2))
     docs = get_config().get_document_store()
@@ -242,15 +270,16 @@ def test_a_take_or_release_that_landed_unanswered_is_recognised_when_sent_again(
         monkeypatch.setattr(docs, "update", lands_then_fails)
         with pytest.raises(ConnectionError):
             instance_store.take_driver(instance.id, "driver")
-        assert instance_store.take_driver(instance.id, "driver").epoch == 1
+        assert instance_store.take_driver(instance.id, "driver").epoch == 2
+        assert {s.epoch for s in instance_store.get_slots(instance.id)} == {2}
     elif lose == "takeover":
         instance_store.take_driver(instance.id, "first", now=T0)
         monkeypatch.setattr(docs, "update", lands_then_fails)
         with pytest.raises(ConnectionError):
             instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2)
         assert {s.epoch for s in instance_store.get_slots(instance.id)} == {0}
-        assert instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2).epoch == 2
-        assert {s.epoch for s in instance_store.get_slots(instance.id)} == {2}
+        assert instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2).epoch == 3
+        assert {s.epoch for s in instance_store.get_slots(instance.id)} == {3}
     else:
         lease = instance_store.take_driver(instance.id, "driver")
         monkeypatch.setattr(docs, "update", lands_then_fails)

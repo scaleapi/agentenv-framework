@@ -8,16 +8,18 @@ After that one process at a time drives it, through the ``DriverLease`` that ``t
 goes through that lease. The instance's ``driver_epoch`` moves on every take and release, and each write names the
 lease's epoch, so a write under a lease the instance has moved past is refused with LeaseLostError. A slot write
 checks the instance's epoch, then compare-and-swaps the slot against the slot as read, refusing it as well when the
-slot carries a later epoch. Taking over from a holder that stopped renewing writes the new epoch into every slot before
-the take returns, so a driver that missed losing its lease can't change a slot after its successor took over.
+slot carries a later epoch. Every take gets an epoch of its own, and taking over a lease someone held writes the new
+epoch into every slot before the take returns, so a driver that missed losing its lease can't change a slot after
+its successor took over.
 ``DriverLease.release`` sets the status and the final summary and lets the lease go in one write, once the lease's
 slot writes have ended.
 
-Every write can be sent again after its answer was lost: a take or release that already landed is recognised, a run
-already on a slot isn't added twice, an attempt ends once, and the other writes set values. Records go through JSON
-before they are written, without the per-run secrets the run index strips (``task_step.context.strip_redacted_keys``).
-An eval instance's slots must name tasks in its own namespace, so an ``@local`` or ``@hf`` eval's records all stay in
-this machine's local store and a registry eval's in the configured one.
+Every write can be sent again after its answer was lost: a take sent again takes the lease anew, a release that
+already landed is recognised, a run already on a slot isn't added twice, an attempt ends once, and the other writes
+set values. Records go through JSON before they are written, without the per-run secrets the run index strips
+(``task_step.context.strip_redacted_keys``). An eval instance's slots must name tasks in its own namespace, so an
+``@local`` or ``@hf`` eval's records all stay in this machine's local store and a registry eval's in the configured
+one.
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ from agent_env.task_step.context import strip_redacted_keys
 EVAL_INSTANCES_COLLECTION = "eval_instances"
 EVAL_SLOTS_COLLECTION = "eval_slots"
 DRIVER_LEASE_SECONDS = 120  # as long as a run's owner lease; a driver renews well within it
+HOLDER_SUFFIX_BYTES = 6  # random bytes in a holder name, so names on one host and pid differ across restarts
 
 _TAKE_TRIES = 20
 _indexed = None
@@ -176,13 +179,14 @@ def _recorded(eval_instance_id: str) -> dict:
 
 def new_driver_holder() -> str:
     """A name for one process's hold on a lease, unique across hosts, containers and restarts. Make it once and pass
-    the same name when a take is sent again, so a take that landed unanswered is recognised as this one's."""
-    return f"{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(6)}"
+    the same name when a take is sent again, so the take goes through at once rather than waiting for the lease the
+    first send may have taken to lapse."""
+    return f"{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(HOLDER_SUFFIX_BYTES)}"
 
 
 class DriverLease:
     """This process's lease on one eval instance, which ``take_driver`` gives: every write to the instance after its
-    creation goes through it, under its ``epoch``.
+    creation goes through it, under its ``epoch``, which no other lease has.
 
     The instance's own writes are conditional on the epoch in that same document, so none lands once the lease has
     moved on. A slot write checks the epoch in another document before it writes the slot, so the lease counts its
@@ -287,25 +291,23 @@ class DriverLease:
 
 
 def take_driver(eval_instance_id: str, holder: str, *, now: Optional[datetime] = None) -> DriverLease:
-    """Take the eval instance's lease for ``holder``, from ``new_driver_holder``. Refused with LeaseHeldError while
-    another holder renews it; a lease ``holder`` holds already, as when a take that landed is sent again, is given
-    back at its epoch.
+    """Take the eval instance's lease for ``holder``, from ``new_driver_holder``, at an epoch no other take has had.
+    Refused with LeaseHeldError while another holder renews it. ``holder`` may take a lease it holds again, as when a
+    take whose answer was lost is sent again: it gets the lease anew at the next epoch, so no two leases, in one
+    process or two, ever write under one epoch.
 
-    The take lands only on the lease as read, so a renewal that comes first wins. Taking over from a holder that
-    stopped renewing, rather than one that released the lease, then writes the new epoch into every slot before
-    returning, so that holder, should it wake mid-write, can't change even a slot its successor only reads; a take
-    sent again finishes that. The lease is renewed while the slots are written and once after, so a take that lost
-    its lease meanwhile raises LeaseLostError rather than returning a lease already moved past."""
+    The take lands only on the lease as read, so a renewal that comes first wins. Taking over a lease someone held,
+    rather than one released, then writes the new epoch into every slot before returning, so the earlier lease's
+    holder, should it wake mid-write, can't change even a slot its successor only reads. The lease is renewed while
+    the slots are written and once after, so a take that lost its lease meanwhile raises LeaseLostError rather than
+    returning a lease already moved past."""
     renew_at, now = now, now or datetime.now(timezone.utc)
     for _ in range(_TAKE_TRIES):
         doc = _recorded(eval_instance_id)
         epoch, driver = doc.get("driver_epoch", 0), doc.get("driver")
-        if driver and driver.get("holder") == holder:
-            _fence_slots(eval_instance_id, epoch, holder, renew_at)
-            return DriverLease(eval_instance_id, holder, epoch)
         as_read = {"id": eval_instance_id, "driver_epoch": epoch}
         if driver:
-            if not _lapsed(driver, now):
+            if driver.get("holder") != holder and not _lapsed(driver, now):
                 raise LeaseHeldError(f"eval instance {eval_instance_id} is driven by {driver.get('holder')}, "
                                      f"seen at {driver.get('seen_at')}")
             as_read.update({"driver.holder": driver.get("holder"), "driver.seen_at": driver.get("seen_at")})
