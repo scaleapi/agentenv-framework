@@ -1,0 +1,220 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-muse-code-refused",
+ "agent": {
+  "name": "Muse Code",
+  "version": "1.0.0",
+  "model_name": "meta_ai/muse-spark-1.3"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-29T23:33:38.873271Z",
+   "source": "user",
+   "message": "Reply with ok.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-muse-code-refused",
+     "task_id": "c589a9ec-19c1-4935-87a0-5216f3e7f00b",
+     "message_id": "1328c70cd5b647478794c349d1cc83fe",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-29T23:33:50.741Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-29T23:33:51.758Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-29T23:33:53.774Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-29T23:33:57.788Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 6,
+   "timestamp": "2026-11-29T23:34:05.802Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 7,
+   "timestamp": "2026-11-29T23:34:21.814Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 8,
+   "timestamp": "2026-11-29T23:34:53.828Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 9,
+   "timestamp": "2026-11-29T23:35:53.841Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 10,
+   "timestamp": "2026-11-29T23:36:53.851Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 11,
+   "timestamp": "2026-11-29T23:37:53.860Z",
+   "source": "agent",
+   "model_name": "meta_ai/muse-spark-1.3",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "API error 400: {\"error\": {\"message\": \"refused by the recording proxy\", \"code\": 400}} (after 10 provider attempts)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 12,
+   "timestamp": "2026-11-29T23:37:53.896378Z",
+   "source": "agent",
+   "message": "API error 400: {\"error\": {\"message\": \"refused by the recording proxy\", \"code\": 400}} (after 10 provider attempts)",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "state": "failed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_steps": 12
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "muse-exec-json/1",
+   "adapter": {
+    "name": "muse-exec-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

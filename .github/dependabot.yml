@@ -35,8 +35,9 @@ updates:
     groups:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]
-  # The images the release publishes. Each base is pinned by digest, and a release rebuilds an image only when its
-  # sources change, so a bump here is what picks up a base's fixes: the next release builds and publishes the image.
+  # The images the release publishes, and Muse Code's, which a run builds from its folder. Each base is pinned by
+  # digest, and a release rebuilds an image only when its sources change, so a bump here is what picks up a base's
+  # fixes: the next release builds and publishes the image, and the next run builds Muse Code's.
   # Only its fixes: a new digest or patch release of the version it's on. A major or minor version (postgres 16 to 18,
   # python 3.12 to 3.15) is an upgrade, made by hand with whatever the images run on it.
   - package-ecosystem: "docker"
@@ -52,6 +53,7 @@ updates:
       - "/src/agent_env/agents/agents/grok-build"
       - "/src/agent_env/agents/agents/hermes"
       - "/src/agent_env/agents/agents/letta-code"
+      - "/src/agent_env/agents/agents/muse-code"
       - "/src/agent_env/agents/agents/opencode"
       - "/src/agent_env/agents/agents/openhands"
       - "/src/agent_env/agents/agents/pi"

@@ -81,7 +81,7 @@ The A2A server starts with the real-time marker, so it and its records stay on r
   take (`agent_clock = "utils/agent_clock"` in `shared_sources.toml`), so changing it rebuilds no computer base. The
   bridge imports it, and the image and `install.sh` copy it beside the bridge with the clock's `clockpage.py`, whose
   layout and check it reads the page by, so every agent put on the clock, OpenCode's, Letta Code's, Antigravity's,
-  Codex's and Grok Build's too, goes out the same way.
+  Codex's, Grok Build's and Muse Code's too, goes out the same way.
 - **Codex's CLI on real time.** The Codex CLI is a static binary, which the preloaded library never reaches, so it
   keeps real time whatever the clock; the commands it runs read the env's time. While the clock is armed, each CLI
   run's model relay puts the env's date, read from `date`, where the CLI writes its own, and refuses a call it can't date
@@ -89,6 +89,9 @@ The A2A server starts with the real-time marker, so it and its records stay on r
 - **Grok Build's CLI on real time.** The Grok Build CLI is a static binary as well, so it keeps real time whatever the
   clock, while the commands it runs read the env's time. While the clock is armed, each CLI run's model relay puts the
   env's date, read from `date`, where the CLI writes its own, and refuses a call it can't date (`grok_date.py`).
+- **Muse Code's CLI on real time.** The Muse Code CLI is a static binary too, so it keeps real time whatever the clock,
+  while the commands it runs read the env's time. While the clock is armed, each CLI run's model relay puts the env's
+  date, read from `date`, where the CLI writes its own, and refuses a call it can't date (`muse_date.py`).
 
 Started as a user other than root, the image runs the A2A server alone, on real time, as before.
 
@@ -140,6 +143,18 @@ endpoint as an OpenAI-compatible one, `<base>/v1`, through a model relay that ad
 usage, and takes its model from the prompt, else `xai/grok-4.6`, which runs as the CLI's own `grok-4.6` with only its
 routing changed. It declares `install/v1` too, into a container or onto a `vm` sandbox's Linux host, on any libc. Its
 folder's `README.md` covers the extensions it implements.
+
+`agents/muse-code/` runs Meta's [Muse Code](https://dev.meta.ai/docs/muse-code/) CLI behind the protocol's A2A agent
+framework: each turn is one `muse exec --json` run, resumed in the context's Muse session, the task env's MCP servers go
+to the context's own `settings.json`, and its `exec --json` records are the turn's trajectory. Name it as `muse-code`,
+its alias, or by its id, `@local/agentenv-framework/agents/muse-code`. It calls the `[model]` endpoint's
+OpenAI-compatible Responses API, `<base>/v1/responses`, and Meta's model catalog at `<base>/muse-code/models`, through a
+model relay that adds the run's attribution and counts usage, and takes its model from the prompt, else
+`meta_ai/muse-spark-1.3`, which the CLI runs as Meta's own `muse-spark-1.3` with only its routing changed. It declares
+`install/v1` too, into a container or onto a `vm` sandbox's Linux host, on any libc. The CLI is Meta's proprietary
+software, whose terms forbid redistributing it, so no release publishes this agent's image: a run builds it from the
+agent's folder, fetching the pinned CLI from Meta and checking its sha256, as an install does. Its folder's `README.md`
+covers the extensions it implements.
 
 `agents/antigravity/` runs Google's [Antigravity SDK](https://pypi.org/project/google-antigravity/) behind the
 protocol's A2A agent framework, in process rather than a CLI: each turn is one `Agent.chat()` of the SDK, resumed in the
@@ -211,5 +226,5 @@ store credentials. A release publishes its image at `ghcr.io/scaleapi/agentenv-p
 others'. It has no alias and no smoke task: with nobody driving it, a prompt only waits out its deadline.
 
 `agent-env run agents` runs every agent's smoke task, pulling or building each image; `--task claude-code-smoke` runs
-Claude Code's alone, `--task codex-smoke` Codex's, `--task gemini-smoke` Gemini's, `--task grok-build-smoke` Grok Build's, `--task hermes-smoke` Hermes', `--task opencode-smoke` OpenCode's,
+Claude Code's alone, `--task codex-smoke` Codex's, `--task gemini-smoke` Gemini's, `--task grok-build-smoke` Grok Build's, `--task muse-code-smoke` Muse Code's, `--task hermes-smoke` Hermes', `--task opencode-smoke` OpenCode's,
 `--task antigravity-smoke` Antigravity's, `--task pi-smoke` pi's, `--task openhands-smoke` OpenHands', `--task pydantic-ai-smoke` Pydantic AI's.

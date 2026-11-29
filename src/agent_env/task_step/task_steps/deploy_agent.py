@@ -803,9 +803,9 @@ class DeployAgentTaskStep(TaskStep):
 # web_tools instead. Kept until tasks name web_tools themselves.
 _OTHER_AGENTS_WEB_TOOLS = frozenset({
     "WebSearch", "WebFetch",                # Claude Code
-    "web_search",                           # Codex, Grok Build
+    "web_search",                           # Codex, Grok Build, Muse Code
     "websearch", "webfetch",                # OpenCode
-    "google_web_search", "web_fetch",       # Gemini CLI
+    "google_web_search", "web_fetch",       # Gemini CLI; web_fetch Muse Code's too
     "search_web", "read_url_content",       # Antigravity
     "x_search",                             # Grok Build
 })

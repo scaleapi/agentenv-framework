@@ -1,6 +1,7 @@
-"""A fake OpenAI Responses API endpoint, so an agent whose CLI speaks it (Codex, Grok Build) runs with no model key: ``POST
-.../responses`` is answered by a responder as server-sent events, a message or a function call then the response's
-completion with ``USAGE``, and every request is recorded."""
+"""A fake OpenAI Responses API endpoint, so an agent whose CLI speaks it (Codex, Grok Build, Muse Code) runs with no model
+key: ``POST .../responses`` is answered by a responder as server-sent events, a message or a function call then the
+response's completion with ``USAGE``, a ``GET`` of one of its ``pages`` with that page's JSON, and every request is
+recorded."""
 
 import json
 import threading
@@ -57,6 +58,7 @@ def tool_output(body: dict) -> str | None:
 class FakeResponses:
     host: str = "127.0.0.1"
     respond: Responder = field(default_factory=lambda: answer("ok"))
+    pages: dict[str, dict] = field(default_factory=dict)
     seen: list[Seen] = field(default_factory=list)
     _server: ThreadingHTTPServer | None = None
 
@@ -78,7 +80,11 @@ class FakeResponses:
                 pass
 
             def do_GET(self) -> None:
-                self._send(404, {"error": {"message": f"no route {self.path}"}})
+                page = fake.pages.get(self.path.split("?")[0])
+                if page is None:
+                    self._send(404, {"error": {"message": f"no route {self.path}"}})
+                else:
+                    self._send(200, page)
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("content-length") or 0)

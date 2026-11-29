@@ -1,6 +1,8 @@
 """Write an agent's ATIF fixtures (``tst/data/<agent>_atif``, its name's dashes as underscores) from what ``record.py``
 recorded: one file per scenario, a context's turns, each its atif/1 final read's turn context and aux log, its native
-final read's events (none for a turn that failed before it had any) and the usage the turn reported. Then run the agent's recorded test as a script for the expected
+final read's events (none for a turn that failed before it had any) and the usage the turn reported. An aux record its
+spec's ``unshipped`` names (by aux file, the kinds its ``payload.event.kind`` gives) is left out: what the adapter never
+reads and the harness's vendor doesn't let us ship, such as its own prompt. Then run the agent's recorded test as a script for the expected
 documents.
 
     LITELLM_BASE_URL=... python tst/manual/agents_atif/make_fixtures.py OUT AGENT"""
@@ -12,6 +14,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO))
+
+from tst.manual.agents_atif.record import spec_of  # noqa: E402
+
 KEY = re.compile(r"sk-[A-Za-z0-9_-]{18,}")
 #: What a fixture names the model endpoint as, in place of the one recorded through (``LITELLM_BASE_URL``'s origin).
 ENDPOINT = "http://litellm.test"
@@ -34,8 +40,16 @@ def usage_of(task: dict) -> dict | None:
                 None)
 
 
+def shipped(entry: dict, unshipped: dict[str, tuple[str, ...]]) -> bool:
+    record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+    payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+    event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
+    return event.get("kind") not in unshipped.get(entry.get("name"), ())
+
+
 def main() -> None:
     out, agent = Path(sys.argv[1]) / sys.argv[2], sys.argv[2]
+    unshipped = spec_of(agent).get("unshipped", {})
     fixtures = REPO / "tst" / "data" / f"{agent.replace('-', '_')}_atif"
     fixtures.mkdir(parents=True, exist_ok=True)
     version = (out / "cli_version.txt").read_text().split()
@@ -50,7 +64,8 @@ def main() -> None:
                 continue
             native = recorded["native"]
             turns.append({"turn": atif["turn_context"], "native": native.get("trajectory", []) if isinstance(native, dict) else [],
-                          "aux": atif.get("aux") or [], "usage": usage_of(recorded["task"])})
+                          "aux": [entry for entry in atif.get("aux") or [] if shipped(entry, unshipped)],
+                          "usage": usage_of(recorded["task"])})
         if not turns:
             continue
         text = scrubbed(json.dumps({"scenario": folder.name, "cli": cli, "turns": turns}, indent=1,

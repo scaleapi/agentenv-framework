@@ -69,9 +69,13 @@ class PublishedImage:
         return f"{self.repository}:{self.tag()}"
 
 
+# The shipped agents whose CLI's terms forbid redistributing it, so no release publishes their image: a run builds it
+# from the agent's folder, as it does any image not published for the sources installed.
+UNPUBLISHED_AGENTS = frozenset({"muse-code"})
 # The images of the agents agent-env ships that its releases publish: one per agent folder, Claude Code's CLI included.
 AGENT_IMAGES = tuple(PublishedImage(f"agentenv-{folder.name}", folder / "Dockerfile")
-                     for folder in sorted(_AGENTS.iterdir()) if (folder / "Dockerfile").is_file())
+                     for folder in sorted(_AGENTS.iterdir())
+                     if (folder / "Dockerfile").is_file() and folder.name not in UNPUBLISHED_AGENTS)
 # The example env `a2a-agent validate` deploys, so a remote sandbox pulls its image rather than building it.
 EXAMPLE_IMAGES = (PublishedImage("agentenv-mail-mcp", _EXAMPLES / "mail-mcp" / "envs" / "mail" / "Dockerfile"),)
 # The base computers the computers bundle ships, so a run pulls a base rather than building its desktop.
