@@ -8,11 +8,12 @@ agent.py keeps what the messages don't, and the server feeds it as aux records b
 HTTP request to the model and how it was answered, so a refused call is a step with no model call holding its error and
 one that got no response a step with no counts; ``summary``, each summarizer response of a compaction, which the
 conversation never holds, a step where it was written; ``images``, the screenshots browser-use pruned from the messages,
-by the call that returned them. An answer the run delivered through a finish call is that call's step's message."""
+by the return that held them. An answer the run delivered through a finish call is that call's step's message."""
 from __future__ import annotations
 
 import base64
 import json
+from collections import Counter
 from datetime import datetime
 from typing import Any
 
@@ -42,6 +43,12 @@ def _instant(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
+def _returned_at(record: dict[str, Any]) -> datetime | None:
+    """When a tool return was made, which tells two returns of one call id apart; None in an ``images`` record agent.py
+    wrote before it kept the time."""
+    return _instant(record["timestamp"]) if _string(record.get("timestamp")) else None
+
+
 def _usage(usage: Any) -> dict[str, Any]:
     """A response's counts, its input holding the cache, and its cost, Pydantic AI's price of it; none of either when
     the response gave no usage (``unmeasured_requests``), whose counts then mean nothing."""
@@ -66,6 +73,7 @@ class BrowserUseAtif(Adapter):
 
     def __init__(self, turn: Any) -> None:
         self._seq = 0
+        self._ids: Counter[str] = Counter()
         self._new_task()
 
     def _new_task(self) -> None:
@@ -78,9 +86,10 @@ class BrowserUseAtif(Adapter):
         self._effort_set: str | None = None
         self._attempts: list[dict[str, Any]] = []
         self._summaries: list[tuple[datetime, dict[str, Any]]] = []
-        self._images: dict[str, dict[int, dict[str, Any]]] = {}
+        self._images: dict[tuple[str, datetime | None], dict[int, dict[str, Any]]] = {}
         self._prompted = False
-        self._pending: dict[str, None] = {}
+        #: The task's calls still unanswered, in order: each one's id in the document, native id, step and tool.
+        self._pending: dict[str, tuple[str, str, str]] = {}
         #: The task's last step when it's a response's: its key, and whether it holds text of its own.
         self._last: tuple[str, bool] | None = None
 
@@ -105,7 +114,8 @@ class BrowserUseAtif(Adapter):
 
     @aux("images")
     def images(self, record: dict[str, Any], turn: Any) -> None:
-        self._images[record["tool_call_id"]] = {image["index"]: image for image in record["images"]}
+        self._images[(record["tool_call_id"], _returned_at(record))] = {image["index"]: image
+                                                                        for image in record["images"]}
 
     # The messages
 
@@ -151,9 +161,10 @@ class BrowserUseAtif(Adapter):
                         arguments = json.loads(arguments)
                     except ValueError:
                         pass
-                turn.tool_call(step=key, tool_call_id=part["tool_call_id"], function_name=part["tool_name"],
-                               arguments=arguments, time=when)
-                self._pending[part["tool_call_id"]] = None
+                call_id = self._call_id(part["tool_call_id"])
+                turn.tool_call(step=key, tool_call_id=call_id, function_name=part["tool_name"], arguments=arguments,
+                               time=when)
+                self._pending[call_id] = (part["tool_call_id"], key, part["tool_name"])
         self._last = (key, said)
 
     @finish
@@ -176,6 +187,12 @@ class BrowserUseAtif(Adapter):
     def _ours(self, message: dict[str, Any]) -> bool:
         """Whether the message is this task's: one its run stamped, not an earlier turn's the run returned again."""
         return self._run is not None and message.get("run_id") == self._run
+
+    def _call_id(self, native_id: str) -> str:
+        """A call under its own id, or, for an id the document holds already, that id numbered: an OpenAI-compatible
+        endpoint can reuse ids, as vLLM's ``functions.<name>:<index>`` repeat in every response."""
+        self._ids[native_id] += 1
+        return native_id if self._ids[native_id] == 1 else f"{native_id}#{self._ids[native_id]}"
 
     def _key(self, kind: str) -> str:
         """A step key of the context's own, not the provider's response id, which can repeat: Ollama's OpenAI route
@@ -210,21 +227,34 @@ class BrowserUseAtif(Adapter):
             turn.reasoning(step=key, visibility="omitted", signature=signature, time=when)
 
     def _result(self, part: dict[str, Any], turn: Any) -> None:
-        call_id = part.get("tool_call_id")
-        if call_id not in self._pending:
+        call_id = self._answered(part)
+        if call_id is None:
             return
         del self._pending[call_id]
-        turn.tool_result(source_call_id=call_id, content=self._returned(part.get("content"), call_id, turn),
+        turn.tool_result(source_call_id=call_id, content=self._returned(part, turn),
                          status=_OUTCOMES.get(part.get("outcome"), "ok"), time=part.get("timestamp"))
 
-    def _returned(self, content: Any, call_id: str, turn: Any) -> list[Any]:
+    def _answered(self, part: dict[str, Any]) -> str | None:
+        """The open call a return answers, by its native id, which can repeat: one of the latest step's, as a response's
+        calls are answered before the next response; there the first of the return's tool, as Pydantic AI returns in
+        the calls' order and an output call can share a function call's id, else the first."""
+        calls = [(call_id, step, name) for call_id, (native, step, name) in self._pending.items()
+                 if native == part.get("tool_call_id")]
+        if not calls:
+            return None
+        latest = [(call_id, name) for call_id, step, name in calls if step == calls[-1][1]]
+        return next((call_id for call_id, name in latest if name == part.get("tool_name")), latest[0][0])
+
+    def _returned(self, part: dict[str, Any], turn: Any) -> list[Any]:
         """A tool's return as result content: its text, and each image as a media file, its bytes base64 in the URL-safe
-        alphabet as Pydantic AI dumps them, a pruned one from what agent.py kept of it."""
+        alphabet as Pydantic AI dumps them, a pruned one from what agent.py kept of that return."""
+        content = part.get("content")
         if isinstance(content, str):
             return [content]
         if not isinstance(content, list):
             return [json.dumps(content, ensure_ascii=False)]
-        kept = self._images.get(call_id, {})
+        native_id = part.get("tool_call_id")
+        kept = self._images.get((native_id, _returned_at(part))) or self._images.get((native_id, None), {})
         parts: list[Any] = []
         for index, item in enumerate(content):
             if item == PRUNED and index in kept:

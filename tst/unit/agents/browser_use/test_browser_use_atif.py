@@ -21,6 +21,7 @@ CONVERSATION = "01a220cf-c1cc-71e5-a71e-61ce74a0f827"
 PROMPT = "Open https://example.com and reply with its heading."
 JPEG = b"\xff\xd8\xff\xe0" + bytes(range(64))
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x04\x00\x00\x00\x03\x08\x02\x00\x00\x00"
+PRUNED_NOTE = "[older screenshot removed]"
 
 
 def binary(data: bytes, media_type: str = "image/jpeg") -> dict:
@@ -76,7 +77,7 @@ class Feed:
         self.messages: list[dict] = list(earlier or [])
         self.attempts: list[dict] = []
         self.summaries: list[dict] = []
-        self.pruned: dict[str, list[dict]] = {}
+        self.pruned: list[dict] = []
         self.ending = {"status": "completed", "text": "Example Domain", "cost_usd": None}
         self.request({"content": prompt, "timestamp": self.tick(), "part_kind": "user-prompt"})
 
@@ -116,12 +117,16 @@ class Feed:
                                                   or f"msg_{len(self.messages):02d}"))
         return self
 
-    def returned(self, call_id: str, content, name="python", outcome="success") -> Feed:
+    @classmethod
+    def part(cls, call_id: str, content, name="python", outcome="success") -> dict:
         part = {"tool_name": name, "content": content, "tool_call_id": call_id, "tool_kind": None, "metadata": None,
-                "timestamp": self.tick(), "outcome": outcome, "retry": None, "part_kind": "tool-return"}
+                "timestamp": cls.tick(), "outcome": outcome, "retry": None, "part_kind": "tool-return"}
         if isinstance(content, list):
             part["content_file_digests"] = []
-        return self.request(part)
+        return part
+
+    def returned(self, call_id: str, content, name="python", outcome="success") -> Feed:
+        return self.request(self.part(call_id, content, name, outcome))
 
     def summary(self, summary_text: str, counts: dict, compacted=True) -> Feed:
         """A compaction's summarizer call, which the conversation never holds."""
@@ -131,9 +136,17 @@ class Feed:
         return self
 
     def prune(self, call_id: str, index: int, data: bytes, media_type="image/jpeg") -> Feed:
-        """agent.py's copy of a screenshot browser-use pruned from the conversation."""
-        self.pruned.setdefault(call_id, []).append(
-            {"index": index, "media_type": media_type, "data": base64.b64encode(data).decode()})
+        """agent.py's copy of a screenshot browser-use pruned from the conversation, kept by the return that held it,
+        the call's latest so far, at its time as Python writes it."""
+        when = next(part["timestamp"] for message in reversed(self.messages) if message["kind"] == "request"
+                    for part in message["parts"]
+                    if part.get("part_kind") == "tool-return" and part["tool_call_id"] == call_id)
+        when = when.replace("Z", "+00:00")
+        record = next((r for r in self.pruned if (r["tool_call_id"], r["timestamp"]) == (call_id, when)), None)
+        if record is None:
+            record = {"tool_call_id": call_id, "timestamp": when, "images": []}
+            self.pruned.append(record)
+        record["images"].append({"index": index, "media_type": media_type, "data": base64.b64encode(data).decode()})
         return self
 
     def ends(self, **ending) -> Feed:
@@ -146,7 +159,7 @@ class Feed:
                 **self.ending}
         return [Fed(turn, aux="turn"), *(Fed(a, aux="attempt") for a in self.attempts),
                 *(Fed(s, aux="summary") for s in self.summaries),
-                *(Fed({"tool_call_id": c, "images": i}, aux="images") for c, i in self.pruned.items()),
+                *(Fed(record, aux="images") for record in self.pruned),
                 *(Fed(message) for message in self.messages)]
 
     def task(self, index=0) -> RecordedTask:
@@ -252,6 +265,103 @@ def test_the_server_feeds_the_screenshots_only_of_the_runs_own_calls():
                                 "atif": {"attempts": feed.attempts, "summaries": [], "images": feed.pruned}}, None)
 
     assert [record["tool_call_id"] for name, record in log.fed if name == "images"] == ["toolu_02"]
+
+
+def tool_calls(document) -> list[str]:
+    return [c["tool_call_id"] for s in agent_steps(document) for c in s.get("tool_calls") or ()]
+
+
+def results_by_call(document) -> dict[str, list]:
+    """Each call's results, by its id, with the step that holds them."""
+    found: dict[str, list] = {}
+    for step in agent_steps(document):
+        for result in (step.get("observation") or {}).get("results") or ():
+            found.setdefault(result["source_call_id"], []).append((step["step_id"], result["content"]))
+    return found
+
+
+def test_a_call_id_the_endpoint_reuses_in_a_task_is_numbered_and_each_result_goes_to_its_own_call():
+    """vLLM's ids, ``functions.<name>:<index>``, repeat in every response."""
+    feed = Feed().response(call("functions.python:0")).returned("functions.python:0", "page one")
+    feed.response(call("functions.python:0"), call("functions.python:1")).request(
+        Feed.part("functions.python:0", "page two"), Feed.part("functions.python:1", "page three"))
+    document = run(finished(feed, call_id="functions.python:0")).document
+    steps, found = agent_steps(document), results_by_call(document)
+
+    assert tool_calls(document) == ["functions.python:0", "functions.python:0#2", "functions.python:1",
+                                    "functions.python:0#3"]
+    assert found["functions.python:0"] == [(steps[0]["step_id"], "page one")]
+    assert found["functions.python:0#2"] == [(steps[1]["step_id"], "page two")]
+    assert found["functions.python:1"] == [(steps[1]["step_id"], "page three")]
+    assert found["functions.python:0#3"] == [(steps[2]["step_id"], "Final result processed.")]
+    assert steps[2]["message"] == "Example Domain"
+
+
+def test_a_call_id_an_earlier_task_of_the_context_used_is_numbered():
+    first = finished(Feed(run="run-1").response(call("functions.python:0")).returned("functions.python:0", "one"),
+                     call_id="functions.finish:0")
+    second = finished(Feed(run="run-2", earlier=first.messages, prompt="And its first link?").response(
+        call("functions.python:0")).returned("functions.python:0", "two"), call_id="functions.finish:0",
+        answer="More information...")
+    second.ends(text="More information...")
+    document = run(first, second).document
+    found = results_by_call(document)
+
+    assert tool_calls(document) == ["functions.python:0", "functions.finish:0", "functions.python:0#2",
+                                    "functions.finish:0#2"]
+    assert [found[c][0][1] for c in ("functions.python:0", "functions.python:0#2")] == ["one", "two"]
+    assert all(len(results) == 1 for results in found.values())
+
+
+def test_calls_a_response_gives_one_id_keep_their_own_results():
+    """An output call and a function call may share an id, and their returns follow their tools, not their order;
+    function calls an output call parts may share one too, their returns in their order; two function calls under one
+    id end the run before either runs, as Pydantic AI refuses to bind them."""
+    shared = Feed().response(call("call_0", "python"), call("call_0", "finish", {"result": "Example Domain"}))
+    shared.request(Feed.part("call_0", "Final result processed.", name="finish"), Feed.part("call_0", "ok"))
+    parted = Feed().response(call("call_0"), call("call_1", "finish", {"result": "Example Domain"}),
+                             call("call_0", args={"code": "screenshot()"}))
+    parted.request(Feed.part("call_0", "first"), Feed.part("call_1", "Deliver once, in its own response.",
+                                                          name="finish", outcome="retried"), Feed.part("call_0", "second"))
+    refused = Feed().response(call("call_0"), call("call_0", args={"code": "screenshot()"})).ends(
+        status="error", text="", error="UnexpectedModelBehavior: Function tool calls must have unique `tool_call_id`s")
+    found = results_by_call(run(shared).document)
+    in_order = results_by_call(run(finished(parted, call_id="call_1")).document)
+    document = run(refused).document
+
+    assert found == {"call_0": [(2, "ok")], "call_0#2": [(2, "Final result processed.")]}
+    assert [in_order[c] for c in ("call_0", "call_0#2")] == [[(2, "first")], [(2, "second")]]
+    assert tool_calls(document) == ["call_0", "call_0#2"]
+    assert [profile_of(result)["status"] for result in agent_steps(document)[0]["observation"]["results"]] == [
+        "error", "error"]
+
+
+def test_screenshots_pruned_from_two_returns_of_one_call_id_each_come_back_to_their_own():
+    first, second = JPEG + b"one", JPEG + b"two"
+    feed = Feed().response(call("functions.python:0")).returned("functions.python:0", ["one", PRUNED_NOTE])
+    feed.prune("functions.python:0", 1, first)
+    feed.response(call("functions.python:0")).returned("functions.python:0", ["two", PRUNED_NOTE])
+    feed.prune("functions.python:0", 1, second)
+    kit = run(finished(feed, call_id="functions.finish:0"))
+    found = results_by_call(kit.document)
+
+    assert [found[c][0][1][1]["source"]["path"] for c in ("functions.python:0", "functions.python:0#2")] == [
+        media_path(first), media_path(second)]
+
+
+def test_the_server_feeds_the_screenshots_of_the_runs_own_returns_though_an_earlier_turns_had_their_id():
+    earlier = Feed(run="run-1").response(call("functions.python:0")).returned("functions.python:0", ["one", binary(JPEG)])
+    feed = Feed(run="run-2", earlier=earlier.messages).response(call("functions.python:0")).returned(
+        "functions.python:0", ["two", PRUNED_NOTE])
+    feed.pruned.append({"tool_call_id": "functions.python:0", "timestamp": earlier.messages[-1]["parts"][0]["timestamp"],
+                        "images": [{"index": 1, "media_type": "image/jpeg", "data": base64.b64encode(JPEG).decode()}]})
+    feed.prune("functions.python:0", 1, PNG, "image/png")
+    log = AuxLog()
+    a2a_server._feed_atif(log, {"messages": feed.messages, "status": "completed", "text": "Example Domain",
+                                "model": "claude-haiku-4-5", "cost_usd": None,
+                                "atif": {"attempts": feed.attempts, "summaries": [], "images": feed.pruned}}, None)
+
+    assert [record for name, record in log.fed if name == "images"] == [feed.pruned[1]]
 
 
 def test_tool_outcomes_map_to_result_statuses_and_mcp_tools_keep_their_names():

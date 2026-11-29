@@ -45,10 +45,11 @@ _CHECKPOINT = TypeAdapter(ModelRequest | None)
 # before its response, by the run's timeout or a retry, has no usage in the run's own count.
 CALLS = {"sent": 0, "refused": 0}
 # For an atif/1 copy: each model request, when it was sent, and when and how the endpoint answered it, if it did; each
-# compaction's summarizer response; and each screenshot browser-use pruned, by the call that returned it.
+# compaction's summarizer response; and each screenshot browser-use pruned, by the return that held it: its call's id
+# and its time, since an endpoint can give two calls one id.
 ATTEMPTS: list[dict] = []
 SUMMARIES: list[dict] = []
-PRUNED: dict[str, list[dict]] = {}
+PRUNED: list[dict] = []
 
 
 def _now() -> str:
@@ -166,9 +167,10 @@ def keep_for_atif() -> None:
         for before, after in zip(messages, pruned or ()):
             for old, new in zip(before.parts, after.parts):
                 if old is not new:
-                    PRUNED[old.tool_call_id] = [{"index": index, "media_type": item.media_type, "data": item.base64}
-                                                for index, item in enumerate(old.content)
-                                                if isinstance(item, BinaryContent) and item.is_image]
+                    PRUNED.append({"tool_call_id": old.tool_call_id, "timestamp": old.timestamp.isoformat(),
+                                   "images": [{"index": index, "media_type": item.media_type, "data": item.base64}
+                                              for index, item in enumerate(old.content)
+                                              if isinstance(item, BinaryContent) and item.is_image]})
         return pruned
 
     browser_loop._compact, browser_loop._prune_images = compact_keeping, prune_keeping

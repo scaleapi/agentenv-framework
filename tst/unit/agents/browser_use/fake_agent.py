@@ -81,7 +81,8 @@ if turn["atif"]:
                      {"started": at(52), "status": 503, "timestamp": at(53)},
                      {"started": at(54), "status": 200, "timestamp": at(58)}],
         "summaries": [{"compacted": True, "response": summary}],
-        "images": {"toolu_1": [{"index": 1, "media_type": "image/jpeg", "data": JPEG}]}}}
+        "images": [{"tool_call_id": "toolu_1", "timestamp": at(25).replace("Z", "+00:00"),
+                    "images": [{"index": 1, "media_type": "image/jpeg", "data": JPEG}]}]}}
 print(json.dumps({"type": "result", "result": {
     "status": "completed" if scenario in ("ok", "mixed", "refused", "follow_up") else
               "timeout" if scenario == "cut" else scenario,

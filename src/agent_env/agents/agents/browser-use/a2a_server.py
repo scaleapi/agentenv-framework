@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import signal
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -171,8 +172,9 @@ class BrowserUseAgent(AgentEnvAgent):
 def _feed_atif(trajectory: TrajectoryLog, result: dict, effort: str | None) -> None:
     """What the atif/1 adapter reads beside the messages, fed before them: the turn (its run's id, which the run's own
     messages carry, how it ended, its answer and cost), and what agent.py kept that the messages don't hold, the
-    screenshots only of the run's own calls: its first requests prune the earlier turn's last ones, which that turn's
-    copy holds already."""
+    screenshots only of the run's own returns, each known by its call's id and its time, as an earlier turn's call can
+    have had that id: the run's first requests prune the earlier turn's last ones, which that turn's copy holds
+    already."""
     messages, kept = result["messages"], result["atif"]
     run = messages[-1].get("run_id") if messages else None
     trajectory.aux("turn", {"run_id": run, "status": result["status"], "text": result["text"], "model": result["model"],
@@ -181,11 +183,12 @@ def _feed_atif(trajectory: TrajectoryLog, result: dict, effort: str | None) -> N
         trajectory.aux("attempt", attempt)
     for summary in kept["summaries"]:
         trajectory.aux("summary", summary)
-    returned = {part.get("tool_call_id") for message in messages if message.get("run_id") == run
+    returned = {(part["tool_call_id"], datetime.fromisoformat(part["timestamp"])) for message in messages
+                if message.get("run_id") == run
                 for part in message.get("parts") or () if part.get("part_kind") == "tool-return"}
-    for call_id, images in kept["images"].items():
-        if call_id in returned:
-            trajectory.aux("images", {"tool_call_id": call_id, "images": images})
+    for images in kept["images"]:
+        if (images["tool_call_id"], datetime.fromisoformat(images["timestamp"])) in returned:
+            trajectory.aux("images", images)
 
 
 def _usage(result: dict, tool_calls: int) -> Usage:
