@@ -30,7 +30,7 @@ from agent_env.env.gateway.constants import (
     STEP_SOURCE,
     STEP_SOURCE_POST_TURN_HOOK,
 )
-from agent_env.task_step.context import TaskStepContext, _strip_redacted_keys
+from agent_env.task_step.context import TaskStepContext, strip_redacted_keys
 
 _SPEC_KEYS = ("file_artifact_id", "file_artifact_version", "params")
 _RECORD_TAGS = ("hook", "turn")
@@ -230,7 +230,7 @@ class Turn:
     @functools.cached_property
     def metadata(self) -> Mapping[str, Any]:
         """A read-only copy of the run's metadata, its secret keys stripped."""
-        return MappingProxyType(_strip_redacted_keys(self._context.metadata))
+        return MappingProxyType(strip_redacted_keys(self._context.metadata))
 
     async def read_trajectory(self, number: int) -> Optional[str]:
         """Turn ``number``'s trajectory (1 is the first turn) as the agent stored it, as text; None when that turn
