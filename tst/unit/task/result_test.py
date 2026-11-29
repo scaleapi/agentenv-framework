@@ -24,6 +24,7 @@ from agent_env.task.result import (
     RunResult,
     decide,
     grade_version,
+    record_cancelled_run,
     record_run_end,
     record_run_result,
 )
@@ -417,3 +418,32 @@ def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_status_and_resul
 
     stored = find_task_instance(instance.instance_id)
     assert (stored.status, [entry["result"] for entry in stored.result]) == ("running", ["graded"])
+
+
+def test_a_cancel_mark_the_store_didnt_take_isnt_followed_by_a_result_that_would_fail_the_same_way(monkeypatch):
+    tried = []
+    monkeypatch.setattr(result_module, "record_run_result", lambda *args, **kwargs: tried.append(kwargs))
+    for taken in (False, True):
+        monkeypatch.setattr(task_store, "record_task_cancelled", lambda *args, **kwargs: taken)
+        record_cancelled_run("i", "Ctrl-C", "2026-11-29 12:00 UTC", [], TaskStepContext())
+    assert [kwargs["cancelled"] for kwargs in tried] == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_result_that_didnt_land_isnt_followed_by_the_cancel(monkeypatch):
+    """The store is down: the run's result write gives up, and the cancel that came meanwhile isn't tried after it."""
+    release, calls = threading.Event(), []
+
+    def down(*args, **kwargs):
+        calls.append(kwargs)
+        release.wait(10)
+
+    monkeypatch.setattr(result_module, "record_run_result", down)
+    end = asyncio.ensure_future(record_run_end("i", [], TaskStepContext(), 0))
+    await _until(lambda: calls, "result write")
+    end.cancel()
+    await asyncio.sleep(0.05)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await end
+    assert len(calls) == 1

@@ -1149,13 +1149,17 @@ async def record_task_failure(
 def record_task_cancelled(
     instance_id: str, reason: str, completed_at_utc: str, attempt_epoch: int | None = None,
     usage: list[dict] | None = None,
-) -> None:
-    """Write a cancelled run's terminal state, with ``usage`` for its ledger, retried like ``record_task_failure``.
-    It logs a write that keeps failing rather than raising. Synchronous: ``run_bundle`` calls it once its event loop
-    has closed."""
+) -> bool:
+    """Write a cancelled run's terminal state, with ``usage`` for its ledger, retried like ``record_task_failure``;
+    whether the store took the write, a guard refusing it included. It logs a write that keeps failing rather than
+    raising. Synchronous: ``run_bundle`` calls it once its event loop has closed."""
     store = get_task_instance_store()
-    _retried(lambda: store.record_task_cancelled_sync(instance_id, reason, completed_at_utc, attempt_epoch, usage),
-             None, f"record the cancellation of instance_id={instance_id}")
+
+    def mark() -> bool:
+        store.record_task_cancelled_sync(instance_id, reason, completed_at_utc, attempt_epoch, usage)
+        return True
+
+    return _retried(mark, False, f"record the cancellation of instance_id={instance_id}")
 
 
 def _retried(write: Callable[[], _T], failed: _T, what: str) -> _T:
