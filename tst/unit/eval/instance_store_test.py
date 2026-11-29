@@ -171,8 +171,9 @@ def test_a_take_the_store_answers_as_missed_though_it_landed_is_taken_once(takeo
     lease = instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2)
 
     expected = 2 if takeover else 1
-    assert (answered, lease.epoch, instance_store.get_eval_instance(instance.id).driver_epoch) == ([1], expected, expected)
-    assert {s.epoch for s in instance_store.get_slots(instance.id)} == ({2} if takeover else {0})
+    assert (answered, lease.epoch) == ([1], expected)
+    assert instance_store.get_eval_instance(instance.id).driver_epoch == expected
+    assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == ({2} if takeover else {0})
 
 
 def test_a_driver_holder_is_unique_and_names_its_host_and_process():
@@ -249,7 +250,7 @@ def test_a_long_takeover_renews_its_lease_while_it_fences_the_slots(sqlite, monk
 
     assert instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2).epoch == 2
     assert len(renewals) == 4  # before each of the 3 slots, a third of a lease apart, and once at the end
-    assert {s.epoch for s in instance_store.get_slots(instance.id)} == {2}
+    assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == {2}
 
 
 def test_a_takeover_that_loses_its_lease_while_fencing_raises_instead_of_returning(sqlite, monkeypatch):
@@ -273,7 +274,7 @@ def test_a_takeover_that_loses_its_lease_while_fencing_raises_instead_of_returni
 
     held = instance_store.get_eval_instance(instance.id)
     assert (held.driver.holder, held.driver_epoch, overtaken) == ("third", 3, [3])
-    assert {s.epoch for s in instance_store.get_slots(instance.id)} == {3}
+    assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == {3}
 
 
 @pytest.mark.parametrize("lose", ["take", "takeover", "release"])
@@ -298,21 +299,21 @@ def test_a_take_or_release_that_landed_unanswered_is_recognised_when_sent_again(
         with pytest.raises(ConnectionError):
             instance_store.take_driver(instance.id, "driver")
         assert instance_store.take_driver(instance.id, "driver").epoch == 2
-        assert {s.epoch for s in instance_store.get_slots(instance.id)} == {2}
+        assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == {2}
     elif lose == "takeover":
         instance_store.take_driver(instance.id, "first", now=T0)
         monkeypatch.setattr(docs, "update", lands_then_fails)
         with pytest.raises(ConnectionError):
             instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2)
-        assert {s.epoch for s in instance_store.get_slots(instance.id)} == {0}
+        assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == {0}
         assert instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 2).epoch == 3
-        assert {s.epoch for s in instance_store.get_slots(instance.id)} == {3}
+        assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == {3}
     else:
         lease = instance_store.take_driver(instance.id, "driver")
         monkeypatch.setattr(docs, "update", lands_then_fails)
         with pytest.raises(ConnectionError):
-            lease.release(status=EvalInstanceStatus.FINISHED)
-        lease.release(status=EvalInstanceStatus.FINISHED)
+            lease.release(status=EvalInstanceStatus.FINISHED, summary=None)
+        lease.release(status=EvalInstanceStatus.FINISHED, summary=None)
         released = instance_store.get_eval_instance(instance.id)
         assert (released.driver, released.driver_epoch, released.status) == (None, 2, EvalInstanceStatus.FINISHED)
 
@@ -342,7 +343,8 @@ def test_a_record_written_before_later_fields_still_loads():
     assert (instance.status, instance.settings, instance.driver, instance.driver_epoch, instance.summary) == (
         EvalInstanceStatus.PLANNING, EvalSettings(), None, 0, None)
     slot = Slot.from_dict({"eval_instance_id": instance.id, "task_id": "t", "task_version": 1, "replica": 1})
-    assert (slot.id, slot.state, slot.attempts, slot.result, slot.epoch) == ("t@1#1", SlotState.PLANNED, [], None, 0)
+    assert (slot.id, slot.state, slot.attempts, slot.result, slot.driver_epoch) == (
+        "t@1#1", SlotState.PLANNED, [], None, 0)
     assert Attempt.from_dict({"run_id": "run-1", "instance_id": "task-1"}) == Attempt("run-1", "task-1")
 
 
@@ -357,8 +359,8 @@ def test_every_field_of_every_record_survives_a_round_trip():
     driver = Driver(holder="host:1:ab", seen_at=at)
     samples = [
         source, settings, runner, driver, attempt,
-        Slot(eval_instance_id="evals/a-3", task_id="tasks/a", task_version=4, replica=2, attempts=[attempt], epoch=3,
-             rev=3, id="tasks/a@4#2 as stored"),
+        Slot(eval_instance_id="evals/a-3", task_id="tasks/a", task_version=4, replica=2, attempts=[attempt],
+             driver_epoch=3, rev=3, id="tasks/a@4#2 as stored"),
         EvalInstance(id="evals/a-3", source=source, settings=settings, runner=runner, created_at=at,
                      status=EvalInstanceStatus.FINISHED, driver=driver, driver_epoch=3, summary={"graded": 5}),
     ]

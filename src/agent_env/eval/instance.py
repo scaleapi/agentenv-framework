@@ -43,6 +43,8 @@ class SlotState(StrEnum):
 
 
 ENDED_STATES = (SlotState.GRADED, SlotState.UNGRADED, SlotState.CANCELLED, SlotState.INTERRUPTED)
+ENDED_STATUSES = (EvalInstanceStatus.FINISHED, EvalInstanceStatus.STOPPED_BUDGET, EvalInstanceStatus.INTERRUPTED,
+                  EvalInstanceStatus.CANCELLED)
 
 
 class SourceKind(StrEnum):
@@ -107,7 +109,8 @@ def attempt_key(eval_instance_id: str, slot_id: str, n: int) -> str:
 
 @dataclass
 class EvalSource:
-    """What the eval instance runs: a stored eval, a bundle's eval, or tasks named on their own, which its slots list."""
+    """What the eval instance runs: a stored eval, a bundle's eval, or tasks named on their own, which its slots
+    list."""
 
     kind: SourceKind | str
     eval_id: Optional[str] = None
@@ -277,7 +280,8 @@ class Attempt:
 @dataclass
 class Slot:
     """One planned run of an eval instance: a task at its pinned version and a replica. ``attempts`` are the runs that
-    filled it, oldest first; attempt n is ``attempts[n - 1]``. ``epoch`` is the ``driver_epoch`` of its last write.
+    filled it, oldest first; attempt n is ``attempts[n - 1]``. ``driver_epoch`` is the epoch of the lease that wrote
+    it last.
     ``id`` is ``task_id@version#replica`` when planned, and as stored when read."""
 
     eval_instance_id: str
@@ -285,7 +289,7 @@ class Slot:
     task_version: int
     replica: int
     attempts: list[Attempt] = field(default_factory=list)
-    epoch: int = 0
+    driver_epoch: int = 0
     rev: int = 0
     id: Optional[str] = None
 
@@ -312,7 +316,7 @@ class Slot:
             "task_version": self.task_version,
             "replica": self.replica,
             "attempts": [attempt.to_dict() for attempt in self.attempts],
-            "epoch": self.epoch,
+            "driver_epoch": self.driver_epoch,
             "rev": self.rev,
         }
 
@@ -324,7 +328,7 @@ class Slot:
             task_version=data["task_version"],
             replica=data["replica"],
             attempts=[Attempt.from_dict(attempt) for attempt in data.get("attempts") or []],
-            epoch=data.get("epoch", 0),
+            driver_epoch=data.get("driver_epoch", 0),
             rev=data.get("rev", 0),
             id=data.get("id"),
         )

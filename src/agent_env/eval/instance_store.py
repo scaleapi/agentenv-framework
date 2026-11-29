@@ -37,6 +37,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional
 from agent_env.config import get_config
 from agent_env.eval.instance import (
     ENDED_STATES,
+    ENDED_STATUSES,
     Attempt,
     Driver,
     EvalInstance,
@@ -64,6 +65,10 @@ class StaleAttemptError(RuntimeError):
 
 class AttemptEndedError(RuntimeError):
     """An attempt that has ended, ended again another way."""
+
+
+class AttemptRunningError(RuntimeError):
+    """A new attempt for a slot whose last attempt hasn't ended: end it first, so a slot never has two runs live."""
 
 
 class LeaseHeldError(RuntimeError):
@@ -159,7 +164,8 @@ def get_slots(eval_instance_id: str) -> list[Slot]:
     """Every slot of the eval instance, replica 1 of each task first."""
     _recorded(eval_instance_id)
     docs = _docs().query(EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id))
-    return sorted((Slot.from_dict(doc) for doc in docs), key=lambda slot: (slot.replica, slot.task_id, slot.task_version))
+    return sorted((Slot.from_dict(doc) for doc in docs),
+                  key=lambda slot: (slot.replica, slot.task_id, slot.task_version))
 
 
 def get_slot(eval_instance_id: str, slot_id: str) -> Optional[Slot]:
@@ -201,9 +207,9 @@ class DriverLease:
 
     def append_attempt(self, slot_id: str, attempt: Attempt, *, n: int) -> Slot:
         """Add ``attempt`` as the slot's attempt ``n``, after its earlier ones, which it never replaces. A run already
-        on the slot, as when a write that landed is sent again, isn't added twice; otherwise ``n`` must be the slot's
-        next attempt, or the write is refused with StaleAttemptError. An attempt may be added running or as it ended,
-        as a run another eval instance made is."""
+        on the slot, as when a write that landed is sent again, isn't added twice. Otherwise the slot's last attempt
+        must have ended (AttemptRunningError) and ``n`` must be its next (StaleAttemptError). An attempt may be added
+        running or as it ended, as a run another eval instance made is."""
         if attempt.state is not None and attempt.state not in ENDED_STATES:
             raise ValueError(f"an attempt is added running or as it ended, not {attempt.state!r}")
         added = _as_stored(attempt.to_dict())
@@ -212,6 +218,9 @@ class DriverLease:
             attempts = doc.get("attempts") or []
             if any(a.get("run_id") == attempt.run_id for a in attempts):
                 return None
+            if attempts and attempts[-1].get("state") is None:
+                raise AttemptRunningError(f"slot {slot_id}'s attempt {attempts[-1].get('run_id')} hasn't ended, "
+                                          f"so {attempt.run_id} can't follow it")
             if len(attempts) != n - 1:
                 raise StaleAttemptError(
                     f"slot {slot_id} has {len(attempts)} attempts, so {attempt.run_id} isn't attempt {n}")
@@ -251,11 +260,15 @@ class DriverLease:
         self._refuse_if_released()
         _renew(self.eval_instance_id, self.epoch, self.holder, now)
 
-    def release(self, *, status: Optional[EvalInstanceStatus] = None,
-                summary: Optional[dict[str, Any]] = None) -> None:
-        """Set the status and the final summary, and let the lease go, in one write. Sent again after its answer was
-        lost, it recognises its own release."""
-        changes = {**_instance_changes(status, summary), "driver": None, "driver_epoch": self.epoch + 1}
+    def release(self, *, status: EvalInstanceStatus, summary: Optional[dict[str, Any]]) -> None:
+        """Set the status, which must be one an eval instance ends in, and the final summary, and let the lease go, in
+        one write. The summary is always written, None clearing it, so a progress summary never outlives the lease to
+        read as final. Sent again after its answer was lost, it recognises its own release."""
+        status = EvalInstanceStatus(status)
+        if status not in ENDED_STATUSES:
+            raise ValueError(f"a lease is released with the status an eval instance ends in, not {status}")
+        changes = {"status": str(status), "summary": _as_stored(summary), "driver": None,
+                   "driver_epoch": self.epoch + 1}
         with self._lock:
             if self._slot_writes:
                 raise WritesInFlightError(f"{self._slot_writes} slot writes under eval instance "
@@ -338,14 +351,14 @@ def _fence_slots(eval_instance_id: str, epoch: int, holder: str, renew_at: Optio
     docs = _docs()
 
     def fence(doc: dict) -> Optional[UpdateSpec]:
-        return UpdateSpec(set={"epoch": epoch}) if doc.get("epoch", 0) < epoch else None
+        return UpdateSpec(set={"driver_epoch": epoch}) if doc.get("driver_epoch", 0) < epoch else None
 
     renewed = time.monotonic()
     for doc in docs.query(EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id)):
         if time.monotonic() - renewed > DRIVER_LEASE_SECONDS / 4:
             _renew(eval_instance_id, epoch, holder, renew_at)
             renewed = time.monotonic()
-        if doc.get("epoch", 0) < epoch:
+        if doc.get("driver_epoch", 0) < epoch:
             compare_and_swap(docs, EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=eval_instance_id, id=doc["id"]),
                              fence, counter_field="rev")
     _renew(eval_instance_id, epoch, holder, renew_at)
@@ -391,11 +404,11 @@ def _write_slot(eval_instance_id: str, slot_id: str, epoch: int,
         raise LeaseLostError(f"eval instance {eval_instance_id} is at driver epoch {current}, not {epoch}")
 
     def fenced(doc: dict) -> Optional[UpdateSpec]:
-        if doc.get("epoch", 0) > epoch:
-            raise LeaseLostError(f"slot {slot_id} was written under driver epoch {doc['epoch']}, after {epoch}")
+        if doc.get("driver_epoch", 0) > epoch:
+            raise LeaseLostError(f"slot {slot_id} was written under driver epoch {doc['driver_epoch']}, after {epoch}")
         spec = change(doc)
         if spec is not None:
-            spec.set = {**spec.set, "epoch": epoch}
+            spec.set = {**spec.set, "driver_epoch": epoch}
         return spec
 
     key = Filter.of(eval_instance_id=eval_instance_id, id=slot_id)

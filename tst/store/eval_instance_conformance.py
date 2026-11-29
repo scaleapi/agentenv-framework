@@ -29,6 +29,7 @@ from agent_env.eval.instance import (
 )
 from agent_env.eval.instance_store import (
     AttemptEndedError,
+    AttemptRunningError,
     DriverLease,
     LeaseHeldError,
     LeaseLostError,
@@ -76,7 +77,7 @@ def one_process_drives_an_eval_instance_at_a_time(root):
     superseded = instance_store.take_driver(instance.id, "first", now=T0)
     first = instance_store.take_driver(instance.id, "first", now=T0)
     assert (superseded.epoch, first.epoch) == (1, 2)
-    assert {s.epoch for s in instance_store.get_slots(instance.id)} == {2}
+    assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == {2}
     with pytest.raises(LeaseLostError):
         superseded.append_attempt(slot, _attempt("superseded"), n=1)
     with pytest.raises(LeaseHeldError):
@@ -86,13 +87,13 @@ def one_process_drives_an_eval_instance_at_a_time(root):
         instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 1.2)
     second = instance_store.take_driver(instance.id, "second", now=T0 + LEASE * 1.6)
     assert second.epoch == 3
-    assert {s.epoch for s in instance_store.get_slots(instance.id)} == {3}
+    assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == {3}
 
     for stale_write in (
         lambda: first.renew(),
         lambda: first.update(status=EvalInstanceStatus.RUNNING),
         lambda: first.append_attempt(slot, _attempt("late"), n=1),
-        lambda: first.release(status=EvalInstanceStatus.FINISHED),
+        lambda: first.release(status=EvalInstanceStatus.FINISHED, summary=None),
     ):
         with pytest.raises(LeaseLostError):
             stale_write()
@@ -100,13 +101,14 @@ def one_process_drives_an_eval_instance_at_a_time(root):
     assert (held.driver.holder, held.driver_epoch, held.status) == ("second", 3, EvalInstanceStatus.PLANNING)
     assert instance_store.get_slot(instance.id, slot).attempts == []
 
-    second.release(status=EvalInstanceStatus.FINISHED)
-    second.release(status=EvalInstanceStatus.FINISHED)
+    second.release(status=EvalInstanceStatus.FINISHED, summary=None)
+    second.release(status=EvalInstanceStatus.FINISHED, summary=None)
     released = instance_store.get_eval_instance(instance.id)
     assert (released.driver, released.driver_epoch, released.status) == (None, 4, EvalInstanceStatus.FINISHED)
     third = instance_store.take_driver(instance.id, "third", now=T0 + LEASE * 1.7)
     assert third.epoch == 5
-    assert {s.epoch for s in instance_store.get_slots(instance.id)} == {3}  # a released lease leaves no one to fence
+    # a released lease leaves no one to fence
+    assert {s.driver_epoch for s in instance_store.get_slots(instance.id)} == {3}
     with pytest.raises(LookupError):
         instance_store.take_driver(f"{root}-missing0", "first")
 
@@ -130,7 +132,7 @@ def a_slot_written_under_a_later_epoch_refuses_an_earlier_one(root):
     slot = f"{root}/tasks/a@2#1"
     get_config().get_document_store().update(
         instance_store.EVAL_SLOTS_COLLECTION, Filter.of(eval_instance_id=instance.id, id=slot),
-        UpdateSpec(set={"epoch": lease.epoch + 2}))
+        UpdateSpec(set={"driver_epoch": lease.epoch + 2}))
     with pytest.raises(LeaseLostError):
         lease.append_attempt(slot, _attempt("late"), n=1)
     assert instance_store.get_slot(instance.id, slot).attempts == []
@@ -155,10 +157,11 @@ def attempts_are_numbered_and_never_replace_earlier_ones(root):
 
     assert [(a.run_id, a.state, a.result) for a in graded.attempts] == [
         (first.run_id, SlotState.INTERRUPTED, interrupted), (second.run_id, SlotState.GRADED, {"result": "passed"})]
-    assert (graded.state, graded.result, graded.epoch) == (SlotState.GRADED, {"result": "passed"}, lease.epoch)
+    assert (graded.state, graded.result, graded.driver_epoch) == (SlotState.GRADED, {"result": "passed"}, lease.epoch)
     assert instance_store.get_slot(instance.id, slot) == graded
 
-    reused = Attempt(run_id="run-reused", instance_id="task-reused", state=SlotState.GRADED, result={"result": "passed"})
+    reused = Attempt(run_id="run-reused", instance_id="task-reused", state=SlotState.GRADED,
+                     result={"result": "passed"})
     assert lease.append_attempt(other, reused, n=1).state is SlotState.GRADED
     with pytest.raises(ValueError):
         lease.append_attempt(other, Attempt("run-x", "task-x", state=SlotState.RUNNING), n=2)
@@ -186,6 +189,7 @@ def a_result_lands_only_for_the_slots_last_attempt(root):
     slot, untouched = f"{root}/tasks/a@2#1", f"{root}/tasks/a@2#2"
     first, second = _attempt("first"), _attempt("second")
     lease.append_attempt(slot, first, n=1)
+    lease.end_attempt(slot, first.run_id, SlotState.INTERRUPTED, {"cause": "interrupted"})
     lease.append_attempt(slot, second, n=2)
 
     for stale in (first.run_id, "run-never"):
@@ -200,6 +204,36 @@ def a_result_lands_only_for_the_slots_last_attempt(root):
     assert instance_store.get_slot(instance.id, untouched).state is SlotState.PLANNED
     with pytest.raises(LookupError):
         lease.end_attempt(f"{root}/tasks/never@1#1", "run-never", SlotState.GRADED)
+
+
+def a_slot_takes_a_new_attempt_only_once_its_last_has_ended(root):
+    """So a slot never has two runs live: the earlier one's result could never land, and its sandbox would run on."""
+    instance, lease = driven_instance(root)
+    slot = f"{root}/tasks/a@2#1"
+    first, second = _attempt("first"), _attempt("second")
+    lease.append_attempt(slot, first, n=1)
+    with pytest.raises(AttemptRunningError):
+        lease.append_attempt(slot, second, n=2)
+    assert [a.run_id for a in instance_store.get_slot(instance.id, slot).attempts] == [first.run_id]
+    lease.end_attempt(slot, first.run_id, SlotState.CANCELLED)
+    assert [a.run_id for a in lease.append_attempt(slot, second, n=2).attempts] == [first.run_id, second.run_id]
+
+
+def a_lease_is_released_with_an_ending_status_and_its_final_summary(root):
+    """The release writes the summary it is given, None clearing it, so a progress summary never reads as final; and it
+    takes only a status an eval instance ends in, so no released instance reads as running."""
+    instance, lease = driven_instance(root)
+    lease.update(status=EvalInstanceStatus.RUNNING, summary={"graded": 3})
+    for not_an_end in (EvalInstanceStatus.RUNNING, EvalInstanceStatus.PLANNING):
+        with pytest.raises(ValueError):
+            lease.release(status=not_an_end, summary=None)
+    still = instance_store.get_eval_instance(instance.id)
+    assert (still.status, still.driver_epoch, still.summary) == (EvalInstanceStatus.RUNNING, lease.epoch, {"graded": 3})
+
+    lease.release(status=EvalInstanceStatus.INTERRUPTED, summary=None)
+    released = instance_store.get_eval_instance(instance.id)
+    assert (released.status, released.driver, released.summary, released.final_summary) == (
+        EvalInstanceStatus.INTERRUPTED, None, None, None)
 
 
 def a_summary_is_final_once_no_driver_holds_the_eval_instance(root):
@@ -257,7 +291,8 @@ def a_different_record_under_a_recorded_id_is_refused_and_writes_nothing(root):
     instance = created_instance(root)
     planned = planned_slots(instance.id, [(f"{root}/tasks/a", 2)], k=1)
     more = planned_slots(instance.id, [(f"{root}/tasks/a", 2), (f"{root}/tasks/b", 2)], k=2)
-    for differing in ((_instance(root, id=instance.id, settings=EvalSettings(k=9)), more), (instance, more), (instance, [])):
+    for differing in ((_instance(root, id=instance.id, settings=EvalSettings(k=9)), more), (instance, more),
+                      (instance, [])):
         with pytest.raises(DuplicateKeyError):
             instance_store.create_eval_instance(*differing)
     assert instance_store.get_slots(instance.id) == planned
@@ -290,7 +325,7 @@ def results_and_summaries_are_stored_as_json_without_per_run_secrets(root):
         with pytest.raises((TypeError, ValueError)):
             lease.end_attempt(slot, unstored.run_id, SlotState.GRADED, unstorable)
         with pytest.raises((TypeError, ValueError)):
-            lease.release(summary=unstorable)
+            lease.release(status=EvalInstanceStatus.FINISHED, summary=unstorable)
     assert instance_store.get_slot(instance.id, slot).state is SlotState.RUNNING
     assert instance_store.get_eval_instance(instance.id).driver_epoch == lease.epoch
 
@@ -332,7 +367,7 @@ def an_unknown_status_state_kind_or_time_is_refused_when_written(root):
     lease.append_attempt(slot, run, n=1)
     for unknown in (lambda: lease.end_attempt(slot, run.run_id, "passed"),
                     lambda: lease.update(status="done"),
-                    lambda: lease.release(status="done")):
+                    lambda: lease.release(status="done", summary=None)):
         with pytest.raises(ValueError):
             unknown()
     stored = instance_store.get_eval_instance(instance.id)
@@ -381,6 +416,8 @@ CASES = [
     attempts_are_numbered_and_never_replace_earlier_ones,
     an_attempt_ends_once,
     a_result_lands_only_for_the_slots_last_attempt,
+    a_slot_takes_a_new_attempt_only_once_its_last_has_ended,
+    a_lease_is_released_with_an_ending_status_and_its_final_summary,
     a_summary_is_final_once_no_driver_holds_the_eval_instance,
     each_eval_instance_keeps_its_own_slots_and_lease,
     a_creation_stopped_partway_is_not_seen_and_running_it_again_finishes_it,
