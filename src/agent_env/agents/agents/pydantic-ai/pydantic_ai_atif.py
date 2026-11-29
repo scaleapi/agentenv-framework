@@ -86,7 +86,7 @@ class PydanticAIAtif(Adapter):
     def _new_task(self) -> None:
         self._effort: str | None = None
         self._prompted: set[str | None] = set()
-        self._open: dict[tuple[str | None, str], str] = {}
+        self._open: dict[tuple[str | None, str], list[str]] = {}
         self._delegates: dict[str, str | None] = {}
         self._spawned: dict[str, str] = {}
 
@@ -139,8 +139,9 @@ class PydanticAIAtif(Adapter):
 
     @finish
     def end(self, turn: Any) -> None:
-        for call_id in self._open.values():
-            turn.tool_result(source_call_id=call_id, content=[], status="canceled")
+        for call_ids in self._open.values():
+            for call_id in call_ids:
+                turn.tool_result(source_call_id=call_id, content=[], status="canceled")
         self._new_task()
 
     def _key(self) -> str:
@@ -152,7 +153,7 @@ class PydanticAIAtif(Adapter):
         first record; delegated to the running agent itself, it carries the agent's own name."""
         run = record["run"]
         if run not in self._spawned.values():
-            spawned_by = self._open[(record.get("parent"), record["spawned_by"])]
+            spawned_by = self._open[(record.get("parent"), record["spawned_by"])][0]
             name = self._delegates.get(spawned_by)
             turn.subagent(run, spawned_by=spawned_by, name=turn.context.agent_name if name == _SELF else name,
                           version=turn.context.agent_version)
@@ -162,10 +163,19 @@ class PydanticAIAtif(Adapter):
     def _ended(self, run: str, turn: Any) -> None:
         """A delegated run whose call has its result, so has ended: its calls still open never get theirs."""
         for key in [key for key in self._open if key[0] == run]:
-            call_id = self._open.pop(key)
-            if call_id in self._spawned:
-                self._ended(self._spawned[call_id], turn)
-            turn.tool_result(source_call_id=call_id, content=[], status="canceled")
+            for call_id in self._open.pop(key):
+                if call_id in self._spawned:
+                    self._ended(self._spawned[call_id], turn)
+                turn.tool_result(source_call_id=call_id, content=[], status="canceled")
+
+    def _answered(self, run: str | None, native_id: str) -> str:
+        """The call a return answers: the first still open under its id in its run, since Pydantic AI writes a
+        response's returns in its calls' order."""
+        open_calls = self._open[(run, native_id)]
+        call_id = open_calls.pop(0)
+        if not open_calls:
+            del self._open[(run, native_id)]
+        return call_id
 
     def _request(self, message: dict[str, Any], run: str | None, turn: Any) -> None:
         """A request's tool returns as its calls' results; the prompt that starts a run is the task's user step or its
@@ -175,7 +185,7 @@ class PydanticAIAtif(Adapter):
         for part in message.get("parts") or ():
             kind = part.get("part_kind")
             if kind in _RETURNS:
-                call_id = self._open.pop((run, part["tool_call_id"]))
+                call_id = self._answered(run, part["tool_call_id"])
                 if call_id in self._spawned:
                     self._ended(self._spawned[call_id], turn)
                 turn.tool_result(source_call_id=call_id, content=_result(part.get("content"), turn),
@@ -204,11 +214,11 @@ class PydanticAIAtif(Adapter):
 
     def _call(self, part: dict[str, Any], key: str, run: str | None, turn: Any) -> None:
         """A call under its own id, or, for an id the document already holds, as some models reuse ids across turns
-        and runs, that id numbered."""
+        and runs and even within a response, that id numbered; each occurrence stays open until a return answers it."""
         native_id = part["tool_call_id"]
         self._ids[native_id] += 1
         call_id = native_id if self._ids[native_id] == 1 else f"{native_id}#{self._ids[native_id]}"
-        self._open[(run, native_id)] = call_id
+        self._open.setdefault((run, native_id), []).append(call_id)
         arguments = _arguments(part.get("args"))
         if part.get("tool_name") == DELEGATE_TOOL:
             self._delegates[call_id] = _string(arguments.get("agent_name")) if _is_mapping(arguments) else None

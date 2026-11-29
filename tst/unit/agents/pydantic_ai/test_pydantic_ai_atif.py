@@ -487,6 +487,67 @@ def test_a_delegated_run_that_ended_with_calls_open_has_them_answered_canceled_w
     assert profile_of(results(agent_steps(kit.document)[0])[0])["status"] == "error"
 
 
+def unique_ids_refused(call_id: str) -> str:
+    return f"Function tool calls must have unique `tool_call_id` values; duplicate `tool_call_id`s: ['{call_id}']"
+
+
+def canceled(call_id: str) -> dict[str, Any]:
+    return {"source_call_id": call_id, "content": "", "extra": {"agentenv": {"status": "canceled"}}}
+
+
+def test_calls_under_one_id_in_a_response_each_keep_their_id_and_one_result_and_the_next_turn_numbers_it_on():
+    """vLLM's ``functions.<name>:<index>`` can repeat within a response, which Pydantic AI refuses before either call
+    runs, failing the run with the request it never sent; the next turn's model can reuse it again."""
+    dup = "functions.shell:0"
+    reply = f"The model misbehaved: {unique_ids_refused(dup)}"
+    unsent = request()
+    unsent["state"] = "interrupted"
+    first = Feed().native(request(prompt("go")), response(call(dup, command="ls"), call(dup, "read_file", path="a")))
+    first.failed(reply, "pydantic_ai.unexpected_model_behavior", unsent, kind="agent_error")
+    second = Feed().native(request(prompt("again")), response(call(dup, command="ls")), request(returned(dup, "a.py")),
+                           response(text("a.py"))).ending("a.py")
+    kit = run(first, second)
+    refused, error, reused, last = agent_steps(kit.document)
+
+    assert [(c["tool_call_id"], c["function_name"]) for c in refused["tool_calls"]] == [(dup, "shell"),
+                                                                                         (f"{dup}#2", "read_file")]
+    assert [(r["source_call_id"], profile_of(r)["status"]) for r in results(refused)] == [(dup, "canceled"),
+                                                                                          (f"{dup}#2", "canceled")]
+    assert error["message"] == reply
+    assert results(reused) == [{"source_call_id": f"{dup}#3", "content": "a.py"}]
+    assert_sums_to_the_turns(kit.document, first, second)
+
+
+def test_a_delegated_runs_calls_under_one_id_each_keep_one_result_and_its_parent_numbers_the_id_on():
+    """A delegated run whose response repeats an id fails before either call runs, its delegate_task call returning
+    the error; the turn's own run reusing the id after numbers it on."""
+    spawn, dup = "functions.delegate_task:0", "functions.shell:0"
+    feed = Feed().native(request(prompt("go")), response(call(spawn, "delegate_task", agent_name="self", task="ls")))
+    feed.delegated(SUB, spawn, request(prompt("ls"), run=SUB),
+                   response(call(dup, command="ls"), call(dup, command="ls -a"), run=SUB))
+    feed.native(request(returned(spawn, f"Sub-agent 'self' failed: {unique_ids_refused(dup)}", name="delegate_task",
+                                 outcome="retried")),
+                response(call(dup, command="ls")), request(returned(dup, "a.py")), response(text("a.py")))
+    kit = run(feed.ending("a.py"))
+    (sub_step,) = agent_steps(subagents(kit.document)[SUB])
+
+    assert [c["tool_call_id"] for c in sub_step["tool_calls"]] == [dup, f"{dup}#2"]
+    assert results(sub_step) == [canceled(dup), canceled(f"{dup}#2")]
+    assert results(agent_steps(kit.document)[1]) == [{"source_call_id": f"{dup}#3", "content": "a.py"}]
+    assert_sums_to_the_turns(kit.document, feed)
+
+
+def test_returns_under_one_id_answer_its_calls_in_their_order():
+    """Pydantic AI writes a response's returns in its calls' order, so each return under a repeated id answers the
+    first of its calls still open."""
+    feed = Feed().native(request(prompt("go")), response(call("call_0", command="echo a"), call("call_0", command="b")),
+                         request(returned("call_0", "a\n"), returned("call_0", "b\n")), response(text("ab")))
+    step, _ = agent_steps(run(feed.ending("ab")).document)
+
+    assert results(step) == [{"source_call_id": "call_0", "content": "a\n"},
+                             {"source_call_id": "call_0#2", "content": "b\n"}]
+
+
 def test_a_conversations_next_turn_continues_its_document_with_its_own_settings():
     first = coding(Feed(effort="high"))
     second = Feed().native(request(prompt("Now sum to 1000.")), response(call("toolu_2", command="python3 hello.py")),
