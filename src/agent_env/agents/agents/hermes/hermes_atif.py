@@ -12,8 +12,10 @@ An auxiliary call (a title, a compression, a vision analysis) is a step with its
 next step, before a response not yet written, so the turn's last response stays its last step; a summary Hermes
 committed makes its compression call's step a compaction. A ``delegate_task`` child, its events under a session of its
 own and those a compaction rotates it to, is a sub-agent under the call that spawned it; a batch's children past the
-first, which one call spawned, each under a call of its own. Two things only the server knows come as aux records (``turn``): the turn's reasoning effort,
-and Hermes' cost when it priced the turn."""
+first, which one call spawned, each under a call of its own. A call keeps its id, numbered (``<id>#2``) when the
+document already holds it, as a model may reuse ids and Hermes renames a reuse only within one session's history. Two
+things only the server knows come as aux records (``turn``): the turn's reasoning effort, and Hermes' cost when it
+priced the turn."""
 from __future__ import annotations
 
 import base64
@@ -46,6 +48,9 @@ _TOOL_STATUSES = {"error": "error", "blocked": "error", "cancelled": "canceled",
 _DATA_URL = re.compile(r"data:(?P<type>[\w.+-]+/[\w.+-]+);base64,(?P<data>.*)", re.S)
 #: Where a child's events go when no delegate_task call is waiting for it: the native log alone.
 _UNPLACED = object()
+#: The id Hermes runs a call under when the model gave it one its session's history or the same response holds: that
+#: id, numbered (agent/message_sanitization.py). The model call's record keeps the model's.
+_RENAMED = re.compile(r"(?P<id>.+)_d\d+")
 
 
 def _is_mapping(value: Any) -> bool:
@@ -94,7 +99,8 @@ def _arguments(raw: Any) -> Any:
 @dataclass
 class _Response:
     """A model call's response, held until a tool runs for it or its agent's next step: its key, model, start, counts,
-    text, reasoning (``reasoned`` when the call counted reasoning tokens) and the calls it made, by id."""
+    text, reasoning (``reasoned`` when the call counted reasoning tokens) and the calls it made, ``(id, name,
+    arguments)`` in order."""
 
     key: str
     model: str | None
@@ -103,7 +109,7 @@ class _Response:
     text: str | None
     reasoning: str | None
     reasoned: bool
-    calls: dict[str, tuple[str, Any]]
+    calls: list[tuple[str, str, Any]]
 
 
 def _response(key: str, record: dict[str, Any]) -> _Response:
@@ -116,8 +122,8 @@ def _response(key: str, record: dict[str, Any]) -> _Response:
     counts = record.get("usage") if _is_mapping(record.get("usage")) else response.get("usage")
     usage = _usage(counts)
     text = _string(message.get("content"))
-    calls = {call["id"]: (call["name"], _arguments(call.get("arguments"))) for call in message.get("tool_calls") or ()
-             if _is_mapping(call) and _string(call.get("id")) and _string(call.get("name"))}
+    calls = [(call["id"], call["name"], _arguments(call.get("arguments"))) for call in message.get("tool_calls") or ()
+             if _is_mapping(call) and _string(call.get("id")) and _string(call.get("name"))]
     reasoning_tokens = counts.get("reasoning_tokens") if _is_mapping(counts) else None
     return _Response(key=key, model=_string(record.get("model")) or _string(response.get("model")),
                      time=_started(record), usage=usage, text=text.strip() or None if text else None,
@@ -136,13 +142,15 @@ class _Aux:
 @dataclass
 class _Agent:
     """One trajectory's place in its task: its open step's key and the model calls of it no tool event took, the
-    response not yet written, the auxiliary calls not yet written, and its delegate_task calls still waiting."""
+    response not yet written, the auxiliary calls not yet written, its delegate_task calls still waiting, and the ids
+    in the document of the calls Hermes ran still waiting on a result, by the id Hermes ran each under."""
 
     open: str | None = None
-    calls: dict[str, tuple[str, Any]] = field(default_factory=dict)
+    calls: list[tuple[str, str, Any]] = field(default_factory=list)
     held: _Response | None = None
     aux: list[_Aux] = field(default_factory=list)
     delegates: list[str] = field(default_factory=list)
+    waiting: dict[str, list[str]] = field(default_factory=dict)
 
 
 @atif_adapter(native_format=NATIVE_FORMAT, version="0.1.0", input_includes_cache=True, tested_with=TESTED_WITH)
@@ -153,6 +161,7 @@ class HermesAtif(Adapter):
 
     def __init__(self, turn: Any) -> None:
         self._seq = 0
+        self._ids: set[str] = set()
         self._new_task()
 
     def _new_task(self) -> None:
@@ -160,7 +169,6 @@ class HermesAtif(Adapter):
         self._session: str | None = None
         self._effort: str | None = None
         self._agents: dict[str | None, _Agent] = {None: _Agent()}
-        self._calls: set[str] = set()
         self._spawned: set[str] = set()
         self._fanned: dict[str, str] = {}
         self._unplaced: set[str] = set()
@@ -214,47 +222,43 @@ class HermesAtif(Adapter):
         state = self._agents[agent]
         if state.held is not None:
             self._write(agent, turn)
-        state.calls.pop(call_id, None)
+        _take(state.calls, call_id)
         arguments = record.get("args")
-        turn.tool_call(step=state.open, tool_call_id=call_id, function_name=name,
-                       arguments=arguments if arguments is not None else {}, time=_millis(record), agent=agent)
-        self._calls.add(call_id)
+        written = self._call(agent, call_id, name, arguments if arguments is not None else {}, turn, _millis(record))
+        state.waiting.setdefault(call_id, []).append(written)
         if name == _DELEGATE:
-            state.delegates.append(call_id)
+            state.delegates.append(written)
 
     @native(type="post_tool_call")
     def tool_result(self, record: dict[str, Any], turn: Any) -> None:
-        """A result, in its call's step. One with no ``pre_tool_call``, a call Hermes refused before that hook, is its
-        own call in its agent's step running tools; with no such step, or from a child the copy couldn't place, it is
-        left to the native log."""
-        call_id = record.get("tool_call_id")
-        if call_id not in self._calls and not self._refused(record, turn):
+        """A result, in the step of its agent's latest call under its id still waiting on one. One with no such call, a
+        call Hermes refused before its ``pre_tool_call`` hook, is its own call in its agent's step running tools; with
+        no such step, or from a child the copy couldn't place, it is left to the native log."""
+        agent = self._agent(record, turn)
+        call_id = None if agent is _UNPLACED else (self._answered(agent, _string(record.get("tool_call_id")))
+                                                   or self._refused(record, agent, turn))
+        if call_id is None:
             turn.unmatched(record)
             return
-        for state in self._agents.values():
-            if call_id in state.delegates:
-                state.delegates.remove(call_id)
+        if call_id in (delegates := self._agents[agent].delegates):
+            delegates.remove(call_id)
         content = _content(record.get("result"), turn) + [turn.media(*image) for image in _cached(record)]
         turn.tool_result(source_call_id=call_id, content=content, status=_TOOL_STATUSES.get(record.get("status"), "ok"),
                          exit_code=_exit_code(record), time=_millis(record))
 
-    def _refused(self, record: dict[str, Any], turn: Any) -> bool:
+    def _refused(self, record: dict[str, Any], agent: str | None, turn: Any) -> str | None:
         """Write the call of a result Hermes gave without running its tool: the model's own call when the result keeps
-        its id, else one of Hermes' own, whose arguments no event holds."""
+        its id, else one of Hermes' own, whose arguments no event holds. Its id in the document, if written."""
         call_id, name = _string(record.get("tool_call_id")), _string(record.get("tool_name"))
-        agent = self._agent(record, turn)
-        if call_id is None or name is None or agent is _UNPLACED:
-            return False
+        if call_id is None or name is None:
+            return None
         state = self._agents[agent]
         if state.held is not None:
             self._write(agent, turn)
         if state.open is None:
-            return False
-        name, arguments = state.calls.pop(call_id, (name, {}))
-        turn.tool_call(step=state.open, tool_call_id=call_id, function_name=name, arguments=arguments,
-                       time=_millis(record), agent=agent)
-        self._calls.add(call_id)
-        return True
+            return None
+        name, arguments = _take(state.calls, call_id) or (name, {})
+        return self._call(agent, call_id, name, arguments, turn, _millis(record))
 
     @native(type="post_llm_call")
     def answered(self, record: dict[str, Any], turn: Any) -> None:
@@ -359,10 +363,8 @@ class HermesAtif(Adapter):
         holder = self._agents[parent]
         spawner = next((call for call in holder.delegates if call not in self._spawned), None)
         if spawner is None and holder.delegates and holder.open is not None:
-            spawner = f"{holder.delegates[-1]}:{child}"
-            turn.tool_call(step=holder.open, tool_call_id=spawner, function_name=_DELEGATE,
-                           arguments={"goal": goal} if goal else {}, agent=parent)
-            self._calls.add(spawner)
+            spawner = self._call(parent, f"{holder.delegates[-1]}:{child}", _DELEGATE, {"goal": goal} if goal else {},
+                                 turn)
             self._fanned[child] = spawner
         if spawner is None:
             self._unplaced.add(child)
@@ -392,12 +394,31 @@ class HermesAtif(Adapter):
         state = self._agents[agent]
         if state.held is not None:
             self._write(agent, turn)
-        for call_id, (name, arguments) in state.calls.items():
-            turn.tool_call(step=state.open, tool_call_id=call_id, function_name=name, arguments=arguments, agent=agent)
-            self._calls.add(call_id)
-        state.calls = {}
+        for call_id, name, arguments in state.calls:
+            self._call(agent, call_id, name, arguments, turn)
+        state.calls = []
         self._flush(agent, turn)
         state.open = None
+
+    def _call(self, agent: str | None, call_id: str, name: str, arguments: Any, turn: Any,
+              time: str | None = None) -> str:
+        """Write a call in the agent's open step under ``call_id`` or, when the document holds that id, numbered: Hermes
+        renames a reused id only against its session's history, which a child, a compaction's summary and a call it
+        dropped aren't in. Its id in the document."""
+        written, number = call_id, 1
+        while written in self._ids:
+            number += 1
+            written = f"{call_id}#{number}"
+        turn.tool_call(step=self._agents[agent].open, tool_call_id=written, function_name=name, arguments=arguments,
+                       time=time, agent=agent)
+        self._ids.add(written)
+        return written
+
+    def _answered(self, agent: str | None, call_id: str | None) -> str | None:
+        """The call a result under ``call_id`` answers: the agent's latest Hermes ran under that id still waiting on
+        one, never one it didn't run, which a refused call's result may share an id with."""
+        waiting = self._agents[agent].waiting.get(call_id) if call_id is not None else None
+        return waiting.pop() if waiting else None
 
     def _flush(self, agent: str | None, turn: Any) -> None:
         state = self._agents[agent]
@@ -473,6 +494,18 @@ class HermesAtif(Adapter):
         if turn_id is not None:
             end_turn()
         return Native(log=log)
+
+
+def _take(calls: list[tuple[str, str, Any]], call_id: str) -> tuple[str, Any] | None:
+    """Take from a step's model calls the one Hermes runs as ``call_id``, by its id or the model's id Hermes renamed:
+    its name and arguments."""
+    renamed = _RENAMED.fullmatch(call_id)
+    for wanted in (call_id, renamed["id"] if renamed else None):
+        for index, (made, name, arguments) in enumerate(calls):
+            if made == wanted:
+                del calls[index]
+                return name, arguments
+    return None
 
 
 def _content(result: Any, turn: Any) -> list[Any]:

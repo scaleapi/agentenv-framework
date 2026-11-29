@@ -649,6 +649,134 @@ def test_a_killed_turns_steps_are_the_calls_its_events_counted_and_a_call_hermes
     assert_sums_to(kit.document, reported(feed, killed=True))
 
 
+def calls_by_step(trajectory):
+    return [[(call["tool_call_id"], call["arguments"]) for call in step.get("tool_calls") or ()]
+            for step in agent_steps(trajectory)]
+
+
+def outputs(trajectory):
+    return {result["source_call_id"]: result["content"] for step in agent_steps(trajectory)
+            for result in (step.get("observation") or {}).get("results") or ()}
+
+
+def test_a_reused_id_hermes_renamed_is_the_call_it_ran_and_the_models_own_id_is_not_written_again():
+    """As an endpoint that names each response's calls by their place (vLLM's ``functions.<name>:<index>``): Hermes
+    runs the reused id as ``<id>_d<n>`` (agent/message_sanitization.py), while the response keeps the model's."""
+    feed = Feed().start().call("Listing.", calls=[("functions.terminal:0", "terminal", {"command": "ls"})])
+    feed.shell("functions.terminal:0", "ls", "a.py")
+    feed.call("Running.", calls=[("functions.terminal:0", "terminal", {"command": "python3 a.py"})])
+    feed.shell("functions.terminal:0_d2", "python3 a.py", "5050")
+    kit = run(feed.call("5050").answer("5050").end())
+
+    assert calls_by_step(kit.document) == [[("functions.terminal:0", {"command": "ls"})],
+                                           [("functions.terminal:0_d2", {"command": "python3 a.py"})], []]
+    every_call_answered(kit.document)
+
+
+def test_a_response_that_gives_two_calls_one_id_keeps_both_the_one_hermes_never_ran_numbered():
+    feed = Feed().start().call("Both.", calls=[("call_0", "terminal", {"command": "ls"}),
+                                               ("call_0", "terminal", {"command": "pwd"})])
+    feed.shell("call_0", "ls", "a.py")
+    kit = run(feed, finals={0: "hermes timed out after 3s"}, states={0: "failed"})
+    (step,) = [step for step in agent_steps(kit.document) if step.get("tool_calls")]
+
+    assert calls_by_step({"steps": [step]}) == [[("call_0", {"command": "ls"}), ("call_0#2", {"command": "pwd"})]]
+    assert [result["source_call_id"] for result in step["observation"]["results"]] == ["call_0"]
+
+
+def test_a_result_answers_the_latest_call_under_its_id_not_an_earlier_one_hermes_never_ran():
+    """As an endpoint that names each response's calls ``call_<index>``: Hermes drops the first response's duplicate
+    ``call_1`` before it keeps the message, so the second response's ``call_1`` isn't renamed and runs under the id
+    the copy already holds for the dropped one."""
+    feed = Feed().start().call(calls=[("call_0", "terminal", {"command": "ls"}),
+                                      ("call_1", "terminal", {"command": "ls"})])
+    feed.shell("call_0", "ls", "a.py")
+    feed.call(calls=[("call_0", "terminal", {"command": "pwd"}), ("call_1", "read_file", {"path": "a.py"})])
+    feed.pre("call_0_d2", args={"command": "pwd"}).pre("call_1", "read_file", {"path": "a.py"})
+    feed.post("call_1", "read_file", "print(5050)").post("call_0_d2", output="/work")
+    kit = run(feed.call("Done.").answer("Done.").end())
+
+    assert calls_by_step(kit.document) == [
+        [("call_0", {"command": "ls"}), ("call_1", {"command": "ls"})],
+        [("call_0_d2", {"command": "pwd"}), ("call_1#2", {"path": "a.py"})], []]
+    assert outputs(kit.document) == {"call_0": json.dumps({"output": "a.py", "exit_code": 0, "error": None}),
+                                     "call_0_d2": "/work", "call_1#2": "print(5050)"}
+
+
+def test_a_refusal_under_the_id_of_an_earlier_call_hermes_never_ran_is_the_refused_calls_in_its_own_step():
+    """As above, Hermes dropped the first response's ``call_1``, so a guardrail refuses the second response's under the
+    same id, with no pre_tool_call: the refusal answers the call it refused, not the dropped one."""
+    feed = Feed().start().call(calls=[("call_0", "terminal", {"command": "ls"}),
+                                      ("call_1", "terminal", {"command": "ls"})])
+    feed.shell("call_0", "ls", "a.py")
+    feed.call(calls=[("call_0", "terminal", {"command": "pwd"}), ("call_1", "terminal", {"command": "rm -rf /"})])
+    feed.shell("call_0_d2", "pwd", "/work")
+    feed.event("post_tool_call", api_request_id="", tool_call_id="call_1", tool_name="terminal",
+               result='{"error": "Blocked by guardrail policy"}', status="blocked", duration_ms=0,
+               error_type="guardrail_block", error_message="Blocked by guardrail policy")
+    kit = run(feed.call("I won't.").answer("I won't.").end())
+    first, second, _ = agent_steps(kit.document)
+
+    assert calls_by_step(kit.document)[1] == [("call_0_d2", {"command": "pwd"}), ("call_1#2", {"command": "rm -rf /"})]
+    assert [result["source_call_id"] for result in first["observation"]["results"]] == ["call_0"]
+    assert [(result["source_call_id"], profile_of(result).get("status")) for result in second["observation"]["results"]
+            ] == [("call_0_d2", None), ("call_1#2", "error")]
+
+
+def test_an_id_a_compaction_took_out_of_hermes_history_is_numbered_in_a_later_task():
+    """Hermes renames a reused id only against the messages it still holds: a summary that replaced the first task's
+    lets the model's id through as it gave it."""
+    first = Feed().start().call(calls=[("functions.terminal:0", "terminal", {"command": "ls"})])
+    first.shell("functions.terminal:0", "ls", "a.py").call("a.py").answer("a.py").end()
+    second = Feed().auxiliary("compression", counts(40000, 700), content="## Summary\nListed a.py.")
+    second.event("post_compaction", turn=False, old_session_id="", kind="summarize", reason="turn_start_threshold",
+                 before_tokens=40000, after_tokens=3100)
+    second.call(calls=[("functions.terminal:0", "terminal", {"command": "python3 a.py"})])
+    second.shell("functions.terminal:0", "python3 a.py", "5050").call("5050").answer("5050").end()
+    kit = run(first, second)
+
+    assert [call for step in calls_by_step(kit.document) for call in step] == [
+        ("functions.terminal:0", {"command": "ls"}), ("functions.terminal:0#2", {"command": "python3 a.py"})]
+    assert json.loads(outputs(kit.document)["functions.terminal:0#2"])["output"] == "5050"
+    every_call_answered(kit.document)
+
+
+def test_children_that_reuse_their_parents_ids_each_keep_their_calls_and_their_own_results():
+    """A child's history is its own, so Hermes renames nothing between it, its parent and the batch's other child, and
+    the children's events interleave."""
+    first, second = "20261127_101530_c0ffee", "20261127_101531_beef00"
+    tasks = {"tasks": [{"goal": "count the lines"}, {"goal": "list the users"}]}
+    feed = Feed().start().call(calls=[("functions.terminal:0", "terminal", {"command": "ls"})])
+    feed.shell("functions.terminal:0", "ls", "a.py")
+    feed.call("Delegating both.", calls=[("functions.delegate_task:0", "delegate_task", tasks)])
+    feed.pre("functions.delegate_task:0", "delegate_task", tasks)
+    feed.spawn(first).spawn(second, "sa-1-5e6f7a8b", "list the users")
+    subs = {child: Feed.new_turn(child) for child in (first, second)}
+    for child, command in ((first, "wc -l /etc/passwd"), (second, "cut -d: -f1 /etc/passwd")):
+        feed.call(calls=[("functions.terminal:0", "terminal", {"command": command})], session=child,
+                  turn=subs[child])
+    for child, command in ((first, "wc -l /etc/passwd"), (second, "cut -d: -f1 /etc/passwd")):
+        feed.pre("functions.terminal:0", args={"command": command}, session=child, turn=subs[child])
+    for child, output in ((second, "root"), (first, "19")):
+        feed.post("functions.terminal:0", output=output, session=child, turn=subs[child])
+    for child, answer in ((first, "19"), (second, "root")):
+        feed.call(answer, session=child, turn=subs[child]).answer(answer, session=child, turn=subs[child])
+    feed.stop(first).stop(second, "root")
+    feed.post("functions.delegate_task:0", "delegate_task", json.dumps({"results": [{"summary": "19"},
+                                                                                    {"summary": "root"}]}))
+    kit = run(feed.call("19; root").answer("19; root").end())
+
+    children = subagents(kit.document)
+    assert calls_by_step(children[first])[0] == [("functions.terminal:0#2", {"command": "wc -l /etc/passwd"})]
+    assert calls_by_step(children[second])[0] == [("functions.terminal:0#3", {"command": "cut -d: -f1 /etc/passwd"})]
+    assert outputs(children[first]) == {"functions.terminal:0#2": "19"}
+    assert outputs(children[second]) == {"functions.terminal:0#3": "root"}
+    spawns = {r["source_call_id"]: r["subagent_trajectory_ref"][0]["trajectory_id"]
+              for r in agent_steps(kit.document)[1]["observation"]["results"]}
+    assert spawns == {"functions.delegate_task:0": first, f"functions.delegate_task:0:{second}": second}
+    every_call_answered(kit.document)
+
+
 def test_the_turn_records_give_the_root_its_effort_and_the_task_hermes_cost():
     feed = Feed().aux({"type": "start", "effort": "high"})
     coding(feed.start())
