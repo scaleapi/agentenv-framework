@@ -1393,6 +1393,14 @@ the profile's spec, and `fixtures/` holds its canonical examples. The package ne
   marked by `turn.compaction(step=..., written_by="assistant" | "harness", trigger="manual" | "auto")`, its usage
   that call's (profile 1.1), with the conversation's `tokens_before` and `tokens_after` when the harness counts them
   (1.2).
+- **Ids an endpoint gives again.** A call id is unique across a document, but an endpoint may repeat one, as vLLM
+  numbers each response's calls from zero (`functions.<name>:<index>`). `turn.tool_call_id(native_id)` gives the id
+  to write such a call under, reserved for it: the endpoint's own, or, once the document holds it or gave it out, its
+  first number the document hasn't, `<native_id>#2`, `#3` and on. The call's result names that id, so an adapter keeps
+  which of its calls a result answers.
+- **Values as agents' records give them.** `timestamp_ms` writes a time given in epoch milliseconds as `timestamp`
+  writes one; `decode_base64` and `decode_data_url` give back the bytes of strict base64 text and of a
+  `data:<type>;base64,...` URL, with its media type, for `turn.media`. Each returns None for a value it doesn't read.
 - **The runner** (`AdapterRun`, `replay`) feeds one A2A context's records through one adapter instance, a task at a
   time. It writes each task's user step from its `TurnContext`, and the final response once, with the task's
   terminal state on its last step. Its `page()` is the live view, built when it's read: closed steps only, so a
