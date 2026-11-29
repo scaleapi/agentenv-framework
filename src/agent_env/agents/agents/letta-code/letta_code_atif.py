@@ -18,7 +18,10 @@ result names the sub-agent, which is declared under the call. Once the turn's pr
 what each sub-agent wrote to its transcript (``subagents``), a pi-ai message an entry: each response it holds is a step
 of the sub-agent's embedded trajectory, with the relay call it made, and a sub-agent it started with its own Agent call
 (a depth-one one may) is embedded under that call. Until then the calls only the relay saw are held, since any may be a
-sub-agent's, and those that aren't are steps before the task's last response."""
+sub-agent's, and those that aren't are steps before the task's last response.
+
+A tool call keeps the id the endpoint gave it unless the document holds that id already, as an endpoint may reuse ids
+across responses, tasks and sub-agents (vLLM's ``functions.<name>:<index>``): then it's numbered, ``<id>#2``."""
 from __future__ import annotations
 
 import base64
@@ -125,11 +128,24 @@ class _Run:
     final_error: str | None = None
     stopped: bool = False
     calls: list[dict[str, Any]] = field(default_factory=list)
-    results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    results: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def responded(self) -> bool:
         return self.usage is not None or bool(self.text or self.reasoning or self.calls)
+
+    def answered(self) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+        """Each call with its result, the first printed with its id that no earlier call took: an endpoint may give
+        two calls of one response one id, and the CLI returns them in order."""
+        left = list(self.results)
+        pairs = []
+        for record in self.calls:
+            result = next((result for result in left if result["tool_call_id"] == _tool(record).get("tool_call_id")),
+                          None)
+            if result is not None:
+                left.remove(result)
+            pairs.append((record, result))
+        return pairs
 
 
 @atif_adapter(native_format=NATIVE_FORMAT, version="0.1.0", input_includes_cache=True, tested_with=TESTED_WITH)
@@ -140,6 +156,7 @@ class LettaCodeAtif(Adapter):
     def __init__(self, turn: Any) -> None:
         self._seq = 0
         self._declared: set[str] = set()
+        self._ids: set[str] = set()
         self._new_task()
 
     def _new_task(self) -> None:
@@ -199,7 +216,7 @@ class LettaCodeAtif(Adapter):
     @native(type="message", where={"message_type": "tool_return_message"})
     def tool_return(self, record: dict[str, Any], turn: Any) -> None:
         if _string(record.get("tool_call_id")):
-            self._at(record, turn).results[record["tool_call_id"]] = record
+            self._at(record, turn).results.append(record)
 
     @native(type="error")
     def error(self, record: dict[str, Any], turn: Any) -> None:
@@ -286,7 +303,8 @@ class LettaCodeAtif(Adapter):
         messages.reverse()
         claimed: dict[int, tuple[str, int]] = {}
         if last:
-            spawning = [spawn[0] for record in run.calls if (spawn := self._spawn(record, run)) is not None]
+            spawning = [spawn[0] for record, result in run.answered()
+                        if (spawn := self._spawn(record, result)) is not None]
             claimed = self._claim(head, self._family(self._spawned + spawning), set(summaries))
         for position, call in enumerate(head):
             if position in claimed:
@@ -405,13 +423,13 @@ class LettaCodeAtif(Adapter):
                 turn.message(step=key, text=text, time=when)
         if run.broken is not None:
             turn.error(message=run.broken, kind="infra_error", step=key)
-        for record in run.calls:
-            tool = record.get("tool_call") if _is_mapping(record.get("tool_call")) else {}
-            call_id, name = tool.get("tool_call_id"), tool.get("name")
+        for record, result in run.answered():
+            tool = _tool(record)
+            call_id, name = self._call_id(tool.get("tool_call_id")), tool.get("name")
             turn.tool_call(step=key, tool_call_id=call_id, function_name=name, arguments=_arguments(tool),
                            time=_when(record))
-            if (result := run.results.get(call_id)) is not None:
-                if (spawn := self._spawn(record, run)) is not None:
+            if result is not None:
+                if (spawn := self._spawn(record, result)) is not None:
                     turn.subagent(spawn[0], spawned_by=call_id, name=spawn[1])
                     self._declared.add(spawn[0])
                     self._spawned.append(spawn[0])
@@ -419,11 +437,22 @@ class LettaCodeAtif(Adapter):
                 turn.tool_result(source_call_id=call_id, content=content,
                                  status=_STATUSES.get(result.get("status"), "ok"), time=_when(result))
 
-    def _spawn(self, record: dict[str, Any], run: _Run) -> tuple[str, str | None] | None:
+    def _call_id(self, native_id: Any) -> Any:
+        """A call's id in the document: the endpoint's, or, for an id the document holds already, that id numbered."""
+        if not _string(native_id):
+            return native_id
+        call_id, n = native_id, 1
+        while call_id in self._ids:
+            n += 1
+            call_id = f"{native_id}#{n}"
+        self._ids.add(call_id)
+        return call_id
+
+    def _spawn(self, record: dict[str, Any], result: dict[str, Any] | None) -> tuple[str, str | None] | None:
         """The sub-agent an Agent call started, as its result names it, with the type the call asked for; None for
         another call, a failed one or one naming a sub-agent declared already, as a continued one is."""
-        tool = record.get("tool_call") if _is_mapping(record.get("tool_call")) else {}
-        result = run.results.get(tool.get("tool_call_id")) or {}
+        tool = _tool(record)
+        result = result or {}
         text = result.get("tool_return")
         if tool.get("name") not in _SPAWNS or result.get("status") != "success" or not isinstance(text, str):
             return None
@@ -437,16 +466,17 @@ class LettaCodeAtif(Adapter):
         """A sub-agent's steps, from its transcript: a step per response, with the model and usage of the relay call it
         made (``made``, by its place there), else the counts it recorded, and each of its calls' results; then the
         sub-agents it started, each declared under its call before the call's result."""
-        pending: set[str] = set()
-        spawns = {call: (child, name) for child, call, name in self._children(agent)}
+        messages = self._subs.get(agent, [])
+        answers = _answers(messages)
+        spawns = {number: (child, name) for child, number, name in self._children(agent)}
+        ids: dict[tuple[int, int], str] = {}
         started = []
-        for number, message in enumerate(self._subs.get(agent, ())):
+        for number, message in enumerate(messages):
             if message.get("role") == "assistant":
-                pending |= self._sub_response(agent, number, message, made.get((agent, number)), turn)
-            elif message.get("role") == "toolResult" and message.get("toolCallId") in pending:
-                call_id = message["toolCallId"]
-                pending.discard(call_id)
-                if (spawn := spawns.get(call_id)) is not None and spawn[0] not in self._declared:
+                calls = self._sub_response(agent, number, message, made.get((agent, number)), turn)
+                ids |= {(number, index): call_id for index, call_id in enumerate(calls)}
+            elif (call_id := ids.pop(answers.get(number), None)) is not None:
+                if (spawn := spawns.get(number)) is not None and spawn[0] not in self._declared:
                     turn.subagent(spawn[0], spawned_by=call_id, name=spawn[1])
                     self._declared.add(spawn[0])
                     started.append(spawn[0])
@@ -456,25 +486,22 @@ class LettaCodeAtif(Adapter):
         for child in started:
             self._embed(child, made, turn)
 
-    def _children(self, agent: str) -> list[tuple[str, str, str | None]]:
+    def _children(self, agent: str) -> list[tuple[str, int, str | None]]:
         """The sub-agents ``agent`` started, as its transcript holds them: each Agent or Task call whose result names
-        a sub-agent not declared already, with the call and the type it asked for."""
-        calls: dict[str, dict[str, Any]] = {}
+        a sub-agent not declared already, with the result's place and the type the call asked for."""
+        messages = self._subs.get(agent, [])
         found = []
-        for message in self._subs.get(agent, ()):
-            if message.get("role") == "assistant":
-                calls |= {block["id"]: block for block in message.get("content") or () if _is_mapping(block)
-                          and block.get("type") == "toolCall" and block.get("name") in _SPAWNS
-                          and _string(block.get("id"))}
-            elif message.get("role") == "toolResult" and not message.get("isError") and (
-                    block := calls.get(message.get("toolCallId"))) is not None:
-                text = "\n".join(part["text"] for part in message.get("content") or () if _is_mapping(part)
-                                 and part.get("type") == "text" and isinstance(part.get("text"), str))
-                child = _SPAWNED.search(text)
-                if child is not None and child[1] != agent and child[1] not in self._declared:
-                    arguments = block.get("arguments")
-                    found.append((child[1], block["id"],
-                                  _string(arguments.get("subagent_type")) if _is_mapping(arguments) else None))
+        for number, (response, index) in _answers(messages).items():
+            message, block = messages[number], _calls_in(messages[response])[index]
+            if block["name"] not in _SPAWNS or message.get("isError"):
+                continue
+            text = "\n".join(part["text"] for part in message.get("content") or () if _is_mapping(part)
+                             and part.get("type") == "text" and isinstance(part.get("text"), str))
+            child = _SPAWNED.search(text)
+            if child is not None and child[1] != agent and child[1] not in self._declared:
+                arguments = block.get("arguments")
+                found.append((child[1], number,
+                              _string(arguments.get("subagent_type")) if _is_mapping(arguments) else None))
         return found
 
     def _family(self, agents: list[str]) -> list[str]:
@@ -489,9 +516,9 @@ class LettaCodeAtif(Adapter):
         return family
 
     def _sub_response(self, agent: str, number: int, message: dict[str, Any], call: dict[str, Any] | None,
-                      turn: Any) -> set[str]:
-        """One response of a sub-agent as a step of its trajectory: its thinking, its text and its calls, whose ids it
-        gives back."""
+                      turn: Any) -> list[str]:
+        """One response of a sub-agent as a step of its trajectory: its thinking, its text and its calls, whose ids in
+        the document it gives back."""
         key, when = f"{agent}:{_string(message.get('id')) or number}", _iso(message.get("timestamp"))
         counts = _relay_counts(call) if call is not None else _transcript_counts(message.get("usage"))
         model = (_string(call.get("model")) if call is not None else None) or _string(message.get("model"))
@@ -506,12 +533,12 @@ class LettaCodeAtif(Adapter):
         if text := "".join(block["text"] for block in blocks if block.get("type") == "text"
                            and isinstance(block.get("text"), str)):
             turn.message(step=key, text=text, time=when, agent=agent)
-        calls = [block for block in blocks if block.get("type") == "toolCall" and _string(block.get("id"))
-                 and _string(block.get("name"))]
-        for block in calls:
-            turn.tool_call(step=key, tool_call_id=block["id"], function_name=block["name"],
+        ids = []
+        for block in _calls_in(message):
+            ids.append(self._call_id(block["id"]))
+            turn.tool_call(step=key, tool_call_id=ids[-1], function_name=block["name"],
                            arguments=block.get("arguments"), time=when, agent=agent)
-        return {block["id"] for block in calls}
+        return ids
 
     @classmethod
     def from_atif(cls, document: dict[str, Any]) -> Native:
@@ -563,6 +590,33 @@ class LettaCodeAtif(Adapter):
         if log:
             end_task()
         return Native(log=log)
+
+
+def _tool(record: dict[str, Any]) -> dict[str, Any]:
+    return record["tool_call"] if _is_mapping(record.get("tool_call")) else {}
+
+
+def _calls_in(message: dict[str, Any]) -> list[dict[str, Any]]:
+    """A transcript response's calls, each with its id and name."""
+    return [block for block in message.get("content") or () if _is_mapping(block) and block.get("type") == "toolCall"
+            and _string(block.get("id")) and _string(block.get("name"))]
+
+
+def _answers(messages: list[dict[str, Any]]) -> dict[int, tuple[int, int]]:
+    """Which call each tool result of a transcript answers, by place (the result's; the response's and the call's in
+    it): of the calls with its id still open, the first of the latest response, as an endpoint may reuse ids and the
+    CLI's store writes no result for an id it holds one for, leaving that call open."""
+    open_calls: list[tuple[int, int, str]] = []
+    answers = {}
+    for number, message in enumerate(messages):
+        if message.get("role") == "assistant":
+            open_calls += [(number, index, block["id"]) for index, block in enumerate(_calls_in(message))]
+        elif message.get("role") == "toolResult" and (matching := [
+                call for call in open_calls if call[2] == message.get("toolCallId")]):
+            call = max(matching, key=lambda call: call[0])
+            open_calls.remove(call)
+            answers[number] = call[:2]
+    return answers
 
 
 def _arguments(tool: dict[str, Any]) -> Any:

@@ -561,6 +561,144 @@ def test_a_resumed_conversations_next_task_writes_its_own_steps_from_its_own_run
     assert kit.document["final_metrics"]["total_prompt_tokens"] == 45853 + 23300
 
 
+def calls_and_results(step: dict) -> tuple[list[tuple], list[tuple]]:
+    return ([(call["tool_call_id"], *call["arguments"].values()) for call in step.get("tool_calls") or ()],
+            [(result["source_call_id"], result["content"])
+             for result in (step.get("observation") or {}).get("results") or ()])
+
+
+def test_an_id_a_later_response_or_task_gives_again_is_numbered_and_its_result_answers_that_call():
+    """An OpenAI-compatible endpoint may number each response's calls from zero, as vLLM's
+    ``functions.<name>:<index>``, and the CLI prints the ids it was given."""
+    first = Feed().init().respond("Listing.", stop="requires_approval")
+    first.tools(("functions.Bash:0", "Bash", {"command": "ls"}, "hello.py\n"))
+    first.respond(prompt=23000, completion=9, stop="requires_approval")
+    first.tools(("functions.Bash:0", "Bash", {"command": "pwd"}, "/app\n"),
+                ("functions.Bash:1", "Bash", {"command": "id"}, "uid=0\n"))
+    first.respond("done", prompt=23100, completion=2).result()
+    second = Feed().init().respond(prompt=23300, completion=9, stop="requires_approval")
+    second.tools(("functions.Bash:0", "Bash", {"command": "date"}, "today\n"))
+    kit = run(first, second.respond("today", prompt=23400, completion=2).result())
+    listed, located, _, dated, _ = agent_steps(kit.document)
+
+    assert calls_and_results(listed) == ([("functions.Bash:0", "ls")], [("functions.Bash:0", "hello.py\n")])
+    assert calls_and_results(located) == ([("functions.Bash:0#2", "pwd"), ("functions.Bash:1", "id")],
+                                          [("functions.Bash:0#2", "/app\n"), ("functions.Bash:1", "uid=0\n")])
+    assert calls_and_results(dated) == ([("functions.Bash:0#3", "date")], [("functions.Bash:0#3", "today\n")])
+    assert_every_call_has_its_result(kit.document)
+
+
+def test_calls_one_response_gives_one_id_are_numbered_and_answered_in_the_order_the_cli_prints_them():
+    """The CLI prints a batch's calls, then their results, in the order of its decisions. A numbered id an endpoint
+    gives itself is numbered again."""
+    feed = Feed().init().respond(stop="requires_approval")
+    feed.tools(("functions.Read:0", "Read", {"file_path": "/app/a"}, "A"),
+               ("functions.Read:0", "Read", {"file_path": "/app/b"}, "B", "error"),
+               ("functions.Read:0#2", "Read", {"file_path": "/app/c"}, "C"))
+    read, _ = agent_steps(run(feed.respond("A", prompt=23000, completion=2).result()).document)
+
+    assert calls_and_results(read) == (
+        [("functions.Read:0", "/app/a"), ("functions.Read:0#2", "/app/b"), ("functions.Read:0#2#2", "/app/c")],
+        [("functions.Read:0", "A"), ("functions.Read:0#2", "B"), ("functions.Read:0#2#2", "C")])
+    assert [profile_of(result).get("status") for result in read["observation"]["results"]] == [None, "error", None]
+
+
+COUNT = {"subagent_type": "general-purpose", "description": "count", "prompt": "Count them."}
+
+
+def tool(call_id: str, name: str, **arguments) -> dict:
+    return {"type": "toolCall", "id": call_id, "name": name, "arguments": arguments}
+
+
+def asked(text: str) -> dict:
+    return {"id": "ui-msg-0", "role": "user", "content": [{"type": "text", "text": text}]}
+
+
+def responded(*content: dict, counts: tuple[int, int]) -> dict:
+    """A sub-agent's response as its transcript holds it, with the counts of the relay call it made."""
+    return {"id": f"ui-msg-{uuid.uuid4().hex[:6]}", "role": "assistant", "model": MODEL,
+            "stopReason": "toolUse" if any(block["type"] == "toolCall" for block in content) else "stop",
+            "content": list(content), "usage": {"input": counts[0], "output": counts[1], "cacheRead": 0,
+                                                "cacheWrite": 0, "reasoning": 0}}
+
+
+def returned(call_id: str, text: str, name: str = "Bash") -> dict:
+    return {"id": f"ui-msg-{uuid.uuid4().hex[:6]}", "role": "toolResult", "toolCallId": call_id, "toolName": name,
+            "content": [{"type": "text", "text": text}], "isError": False}
+
+
+def test_sub_agents_that_give_the_parents_ids_and_each_others_again_have_them_numbered():
+    other = SPAWNED.replace("task_1", "task_2").replace("agent-local-sub", "agent-local-other")
+    feed = Feed().init().respond("Starting them.", stop="requires_approval")
+    feed.tools(("functions.Agent:0", "Agent", COUNT, SPAWNED), ("functions.Agent:1", "Agent", COUNT, other))
+    feed.relay(10812, 34).relay(5100, 21)
+    feed.respond(prompt=23065, completion=20, stop="requires_approval")
+    feed.tools(("functions.Bash:0", "Bash", {"command": "ls"}, "hello.py\n"))
+    feed.relay(10860, 12).relay(5200, 8)
+    feed.respond("Both done.", prompt=23269, completion=3).result()
+    feed.transcript("agent-local-sub", asked("Count."),
+                    responded(tool("functions.Bash:0", "Bash", command="wc -l /etc/passwd"), counts=(10812, 34)),
+                    returned("functions.Bash:0", "21\n"), responded({"type": "text", "text": "21"}, counts=(10860, 12)))
+    feed.transcript("agent-local-other", asked("List."),
+                    responded(tool("functions.Bash:0", "Bash", command="ls /"), counts=(5100, 21)),
+                    returned("functions.Bash:0", "bin\n"), responded({"type": "text", "text": "bin"}, counts=(5200, 8)))
+    kit = run(feed)
+    spawned, listed, _ = agent_steps(kit.document)
+    sub, other = kit.document["subagent_trajectories"]
+
+    assert [call["tool_call_id"] for call in spawned["tool_calls"]] == ["functions.Agent:0", "functions.Agent:1"]
+    assert [result["subagent_trajectory_ref"] for result in spawned["observation"]["results"]] == [
+        [{"trajectory_id": "agent-local-sub"}], [{"trajectory_id": "agent-local-other"}]]
+    assert calls_and_results(listed) == ([("functions.Bash:0", "ls")], [("functions.Bash:0", "hello.py\n")])
+    assert calls_and_results(agent_steps(sub)[0]) == ([("functions.Bash:0#2", "wc -l /etc/passwd")],
+                                                      [("functions.Bash:0#2", "21\n")])
+    assert calls_and_results(agent_steps(other)[0]) == ([("functions.Bash:0#3", "ls /")],
+                                                        [("functions.Bash:0#3", "bin\n")])
+    assert_steps_sum_to_reported_usage(kit.document, [feed.usage()])
+    assert_every_call_has_its_result(kit.document)
+
+
+def test_a_sub_agents_result_answers_the_latest_call_under_its_id_and_one_its_store_kept_out_stays_open():
+    """The CLI's store writes no result for an id it holds one for, until that result has left its resident messages;
+    a nested sub-agent's Agent call under its parent's id is numbered too."""
+    nested = SPAWNED.replace("task_1", "task_2").replace("agent-local-sub", "agent-local-nested")
+    feed = Feed().init().respond("Starting it.", stop="requires_approval")
+    feed.tools(("functions.Agent:0", "Agent", COUNT, SPAWNED))
+    for prompt, completion in ((10812, 34), (5100, 21), (10860, 12), (10900, 10), (5200, 8), (10950, 9), (11000, 5)):
+        feed.relay(prompt, completion)
+    feed.respond("Waiting on it.", prompt=23065, completion=20).result()
+    feed.transcript(
+        "agent-local-sub", asked("Count."),
+        responded(tool("functions.Agent:0", "Agent", **COUNT), counts=(10812, 34)),
+        returned("functions.Agent:0", nested, name="Agent"),
+        responded(tool("functions.Bash:0", "Bash", command="wc -l /etc/passwd"), counts=(10860, 12)),
+        returned("functions.Bash:0", "21\n"),
+        responded(tool("functions.Bash:0", "Bash", command="wc -l /etc/group"), counts=(10900, 10)),
+        responded(tool("functions.Bash:0", "Bash", command="wc -l /etc/hosts"), counts=(10950, 9)),
+        returned("functions.Bash:0", "7\n"),
+        responded({"type": "text", "text": "21 and 7"}, counts=(11000, 5)))
+    feed.transcript("agent-local-nested", asked("Who?"),
+                    responded(tool("functions.Bash:0", "Bash", command="id"), counts=(5100, 21)),
+                    returned("functions.Bash:0", "uid=0\n"),
+                    responded({"type": "text", "text": "root"}, counts=(5200, 8)))
+    kit = run(feed)
+    sub, nested = kit.document["subagent_trajectories"]
+    spawn, passwd, group, hosts, answer = agent_steps(sub)
+
+    assert agent_steps(kit.document)[0]["tool_calls"][0]["tool_call_id"] == "functions.Agent:0"
+    assert [call["tool_call_id"] for call in spawn["tool_calls"]] == ["functions.Agent:0#2"]
+    assert [(result["source_call_id"], result["subagent_trajectory_ref"])
+            for result in spawn["observation"]["results"]] == [
+        ("functions.Agent:0#2", [{"trajectory_id": "agent-local-nested"}])]
+    assert calls_and_results(passwd) == ([("functions.Bash:0", "wc -l /etc/passwd")], [("functions.Bash:0", "21\n")])
+    assert calls_and_results(group) == ([("functions.Bash:0#2", "wc -l /etc/group")], [])
+    assert calls_and_results(hosts) == ([("functions.Bash:0#3", "wc -l /etc/hosts")], [("functions.Bash:0#3", "7\n")])
+    assert answer["message"] == "21 and 7"
+    assert calls_and_results(agent_steps(nested)[0]) == ([("functions.Bash:0#4", "id")],
+                                                         [("functions.Bash:0#4", "uid=0\n")])
+    assert_steps_sum_to_reported_usage(kit.document, [feed.usage()])
+
+
 def test_the_tested_cli_is_the_one_the_image_pins():
     pinned = json.loads((AGENT_DIR / "package.json").read_text())["dependencies"]["@letta-ai/letta-code"]
     assert letta_code_atif.TESTED_WITH == (pinned,)
