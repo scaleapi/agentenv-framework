@@ -22,6 +22,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from gemini_config import SYSTEM_SETTINGS_ENV, gemini_home
 from gemini_transcript import SESSION_POLL_S, SessionTail
@@ -696,12 +697,13 @@ def call_model(rest: str) -> str | None:
     return after.split(":", 1)[0] or None if found else None
 
 
-def native_call_usage(body: bytes) -> dict[str, int] | None:
+def native_call_usage(body: bytes) -> dict[str, Any] | None:
     """A native Gemini answer's counts, from the last ``usageMetadata`` in it: one JSON object, a JSON array of
     chunks, or a stream's ``data:`` events, whose last usage holds the call's totals. ``promptTokenCount`` counts
     the cached content, and a tool-use prompt (``toolUsePromptTokenCount``) is input too; the output is the
     candidates and the thoughts, unless the total says the candidates hold the thoughts already. Google leaves zero
-    counts out, so a missing one is 0. None when the answer carried no usage."""
+    counts out, so a missing one is 0. Vertex's ``trafficType`` (``ON_DEMAND``, its standard tier) is the call's
+    service tier. None when the answer carried no usage."""
     text = body.decode("utf-8", "replace")
     try:
         parsed = json.loads(text)
@@ -726,8 +728,9 @@ def native_call_usage(body: bytes) -> dict[str, int] | None:
     inputs = count("promptTokenCount") + count("toolUsePromptTokenCount")
     candidates, thoughts = count("candidatesTokenCount"), count("thoughtsTokenCount")
     output = candidates if thoughts and count("totalTokenCount") == inputs + candidates else candidates + thoughts
+    tier = meta.get("trafficType")
     return {"input_tokens": inputs, "output_tokens": output, "cache_read_tokens": count("cachedContentTokenCount"),
-            "reasoning_tokens": thoughts}
+            "reasoning_tokens": thoughts, **({"service_tier": tier} if isinstance(tier, str) and tier else {})}
 
 
 def wants_sse(rest: str, query_alt: str | None = None) -> bool:
