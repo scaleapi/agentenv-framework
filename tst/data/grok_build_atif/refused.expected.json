@@ -1,0 +1,101 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-grok-build-refused",
+ "agent": {
+  "name": "Grok Build",
+  "version": "1.0.0",
+  "model_name": "xai/grok-4.6"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-29T19:12:47.986951Z",
+   "source": "user",
+   "message": "Reply with ok.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-grok-build-refused",
+     "task_id": "91b42fc3-a849-4341-ad65-ca9bad6bb82b",
+     "message_id": "47e98ffdf1a5474683f0e31a28563c15",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-29T19:12:48.157Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-29T19:12:48.161Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 400)",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-29T19:12:48.196Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "Internal error: {\n  \"message\": \"API error (status 400 Bad Request): refused by the recording proxy\",\n  \"http_status\": 400\n}",
+      "code": "400"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-29T19:12:48.237732Z",
+   "source": "agent",
+   "message": "Internal error: {\n  \"message\": \"API error (status 400 Bad Request): refused by the recording proxy\",\n  \"http_status\": 400\n}",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "state": "failed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_steps": 5
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "grok-streaming-json/1",
+   "adapter": {
+    "name": "grok-streaming-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

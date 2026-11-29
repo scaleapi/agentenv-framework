@@ -1,0 +1,791 @@
+{
+ "scenario": "retried",
+ "cli": "(b06756fd6256)",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-grok-build-retried",
+    "task_id": "eb6018bb-c0a5-47bf-920f-43b7fa2121a9",
+    "message_id": "d255921155f547c59f8de881e107af5d",
+    "agent_name": "Grok Build",
+    "agent_version": "1.0.0",
+    "agent_model": "xai/grok-4.6",
+    "started_at": "2026-11-29T19:12:52.363681Z",
+    "inbound": [
+     "Run `echo first` with your shell tool, then run `echo second` with it, then reply with both outputs on one line."
+    ],
+    "state": "completed",
+    "final": [
+     "first second"
+    ],
+    "ended_at": "2026-11-29T19:13:06.164561Z"
+   },
+   "native": [
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:12:52.522+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:12:52.523+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write",
+      "peer_agents__peer_list",
+      "peer_agents__peer_get_card",
+      "peer_agents__peer_send_message",
+      "peer_agents__peer_start_task",
+      "peer_agents__peer_get_task",
+      "peer_agents__peer_cancel_task"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:00.205+00:00"
+    },
+    {
+     "type": "usage",
+     "usage": {
+      "input_tokens": 156,
+      "output_tokens": 51,
+      "cache_read_input_tokens": 12928,
+      "cache_creation_input_tokens": 0,
+      "reasoning_tokens": 30
+     },
+     "signature": "HKKI4VoGrAMNMBIqLHGkivzzHtdFoJsimFZ/Fybj69nRjNo54Viqk6OQaWs/N7jraWf88q++V9SO08njT7Qgm4cDmacXqGzVb+lZ8MjGwyUw+UJhpj2bFfd4oWwhP5YwPP4fch1bTo9+TdXXbURo0CfWuu6/C3YE6VBe1t8aIV/EofvNwOwnyHSRLKLRya7Hom96ez+74cfnrduI10mQYXnu7FP9MRtA7FTgapYVCVeF9FHBqof/LzyelQmo2Hr9mcPZuYI7Zu+yijEWAVsW9wZ/",
+     "timestamp": "2026-11-29T19:13:00.206+00:00"
+    },
+    {
+     "type": "tool_call",
+     "toolCallId": "call-63429d5e-7dca-4169-96ee-2173c32f1d5f-0",
+     "title": "run_terminal_command",
+     "kind": "execute",
+     "status": "pending",
+     "toolName": "run_terminal_command",
+     "rawInput": {
+      "command": "echo first",
+      "description": "Print the word first"
+     },
+     "content": [],
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:00.206+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-63429d5e-7dca-4169-96ee-2173c32f1d5f-0",
+     "status": null,
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "Print the word first"
+       }
+      }
+     ],
+     "rawOutput": null,
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:00.206+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-63429d5e-7dca-4169-96ee-2173c32f1d5f-0",
+     "status": "in_progress",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": ""
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "Bash",
+      "output": [],
+      "output_for_prompt": "",
+      "exit_code": 0,
+      "command": "echo first",
+      "truncated": false,
+      "signal": null,
+      "timed_out": false,
+      "description": null,
+      "current_dir": "/app",
+      "output_file": "",
+      "total_bytes": 0
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:00.209+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-63429d5e-7dca-4169-96ee-2173c32f1d5f-0",
+     "status": "in_progress",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "first\n"
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "Bash",
+      "output": [
+       102,
+       105,
+       114,
+       115,
+       116,
+       10
+      ],
+      "output_for_prompt": "first\n",
+      "exit_code": 0,
+      "command": "echo first",
+      "truncated": false,
+      "signal": null,
+      "timed_out": false,
+      "description": null,
+      "current_dir": "/app",
+      "output_file": "",
+      "total_bytes": 6
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:00.213+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-63429d5e-7dca-4169-96ee-2173c32f1d5f-0",
+     "status": "completed",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "first\n"
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "Bash",
+      "output": [
+       102,
+       105,
+       114,
+       115,
+       116,
+       10
+      ],
+      "output_for_prompt": "exit: 0\nfirst\n",
+      "exit_code": 0,
+      "command": "echo first",
+      "truncated": false,
+      "signal": null,
+      "timed_out": false,
+      "description": "Print the word first",
+      "current_dir": "/app",
+      "output_file": "/home/agent/contexts/ae8fd9a95be2d1e2/grok/sessions/%2Fapp/7bed50e7-4eab-47c0-a74d-db703e2f84b4/terminal/call-63429d5e-7dca-4169-96ee-2173c32f1d5f-0.log",
+      "total_bytes": 6,
+      "was_bare_echo": true
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:00.214+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write",
+      "peer_agents__peer_list",
+      "peer_agents__peer_get_card",
+      "peer_agents__peer_send_message",
+      "peer_agents__peer_start_task",
+      "peer_agents__peer_get_task",
+      "peer_agents__peer_cancel_task"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:01.473+00:00"
+    },
+    {
+     "type": "usage",
+     "usage": {
+      "input_tokens": 94,
+      "output_tokens": 35,
+      "cache_read_input_tokens": 13056,
+      "cache_creation_input_tokens": 0,
+      "reasoning_tokens": 14
+     },
+     "signature": "y24U5cH+Dm0igFY00ZBAk5DTHaR17E8teCqX4O1mMczUO7j/ga23VhoJ2f2QRxxKYpN0rsy9HwYsIZs5pqE5jXa3+NwU4XYAkmVqL83grAIZGxMF+3Z9RHKLrp0LN2HRv6nWL/tvKNaZsEnZej9NWnVvHuN5tajhmX+F/4+JqzdDUaqg9iIgNQ",
+     "timestamp": "2026-11-29T19:13:01.473+00:00"
+    },
+    {
+     "type": "tool_call",
+     "toolCallId": "call-fbff935a-948f-4c3f-bb74-567fa115e2c5-1",
+     "title": "run_terminal_command",
+     "kind": "execute",
+     "status": "pending",
+     "toolName": "run_terminal_command",
+     "rawInput": {
+      "command": "echo second",
+      "description": "Print the word second"
+     },
+     "content": [],
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:01.473+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-fbff935a-948f-4c3f-bb74-567fa115e2c5-1",
+     "status": null,
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "Print the word second"
+       }
+      }
+     ],
+     "rawOutput": null,
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:01.474+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-fbff935a-948f-4c3f-bb74-567fa115e2c5-1",
+     "status": "in_progress",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": ""
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "Bash",
+      "output": [],
+      "output_for_prompt": "",
+      "exit_code": 0,
+      "command": "echo second",
+      "truncated": false,
+      "signal": null,
+      "timed_out": false,
+      "description": null,
+      "current_dir": "/app",
+      "output_file": "",
+      "total_bytes": 0
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:01.476+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-fbff935a-948f-4c3f-bb74-567fa115e2c5-1",
+     "status": "in_progress",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "second\n"
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "Bash",
+      "output": [
+       115,
+       101,
+       99,
+       111,
+       110,
+       100,
+       10
+      ],
+      "output_for_prompt": "second\n",
+      "exit_code": 0,
+      "command": "echo second",
+      "truncated": false,
+      "signal": null,
+      "timed_out": false,
+      "description": null,
+      "current_dir": "/app",
+      "output_file": "",
+      "total_bytes": 7
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:01.480+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-fbff935a-948f-4c3f-bb74-567fa115e2c5-1",
+     "status": "completed",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "second\n"
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "Bash",
+      "output": [
+       115,
+       101,
+       99,
+       111,
+       110,
+       100,
+       10
+      ],
+      "output_for_prompt": "exit: 0\nsecond\n",
+      "exit_code": 0,
+      "command": "echo second",
+      "truncated": false,
+      "signal": null,
+      "timed_out": false,
+      "description": "Print the word second",
+      "current_dir": "/app",
+      "output_file": "/home/agent/contexts/ae8fd9a95be2d1e2/grok/sessions/%2Fapp/7bed50e7-4eab-47c0-a74d-db703e2f84b4/terminal/call-fbff935a-948f-4c3f-bb74-567fa115e2c5-1.log",
+      "total_bytes": 7,
+      "was_bare_echo": true
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:01.481+00:00"
+    },
+    {
+     "type": "text",
+     "data": "first",
+     "timestamp": "2026-11-29T19:13:02.506+00:00"
+    },
+    {
+     "type": "text",
+     "data": " second",
+     "timestamp": "2026-11-29T19:13:02.507+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write",
+      "peer_agents__peer_list",
+      "peer_agents__peer_get_card",
+      "peer_agents__peer_send_message",
+      "peer_agents__peer_start_task",
+      "peer_agents__peer_get_task",
+      "peer_agents__peer_cancel_task"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:02.507+00:00"
+    },
+    {
+     "type": "usage",
+     "usage": {
+      "input_tokens": 144,
+      "output_tokens": 15,
+      "cache_read_input_tokens": 13056,
+      "cache_creation_input_tokens": 0,
+      "reasoning_tokens": 13
+     },
+     "signature": "2py9ADmbjR3/wABgc54dXNCsvPrcWFY59kYFwRdZ7B9zWEMvBjkbtgSYW3m+QptHyhhUSila8Dr3qYn1kYpQ+SIxcGSvNCnHgf5QKKjbJljyA/6rpeSzjCwcpUmKfDiEQr78PUoIae8LNx3S2lIiiQKADb/Hq4Uu+M4yo0CwS7ETYy/bhqWBzyKXYQ",
+     "timestamp": "2026-11-29T19:13:02.507+00:00"
+    },
+    {
+     "type": "end",
+     "stopReason": "end_turn",
+     "sessionId": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+     "requestId": "6d588fc4-9fbe-431f-99b6-bf59a1f79234",
+     "cwd": "/app",
+     "usage": {
+      "input_tokens": 394,
+      "cache_read_input_tokens": 39040,
+      "cache_creation_input_tokens": 0,
+      "output_tokens": 101,
+      "reasoning_tokens": 57,
+      "total_tokens": 39535
+     },
+     "num_turns": 3,
+     "total_cost_usd": 0.020914,
+     "total_cost_usd_ticks": 209140000,
+     "modelUsage": {
+      "grok-4.6": {
+       "inputTokens": 394,
+       "outputTokens": 101,
+       "cacheReadInputTokens": 39040,
+       "cacheCreationInputTokens": 0,
+       "modelCalls": 3,
+       "costUSD": 0.020914
+      }
+     },
+     "timestamp": "2026-11-29T19:13:02.550+00:00"
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "session_id": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+      "model": "xai/grok-4.6",
+      "effort": null
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "conv": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "agent": "0455110f-3353-5a3c-8cd5-b3ea44ff008f"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 503,
+      "outcome": "refused",
+      "started": "2026-11-29T19:12:52.576Z",
+      "timestamp": "2026-11-29T19:12:52.578Z"
+     },
+     "after": 2
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "conv": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "agent": "0455110f-3353-5a3c-8cd5-b3ea44ff008f"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 503,
+      "outcome": "refused",
+      "started": "2026-11-29T19:12:54.356Z",
+      "timestamp": "2026-11-29T19:12:54.358Z"
+     },
+     "after": 2
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": null,
+       "conv": null,
+       "agent": null
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 1504,
+       "output_tokens": 295,
+       "total_tokens": 1799,
+       "cache_read_tokens": 1408,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:12:52.540Z",
+      "timestamp": "2026-11-29T19:12:55.877Z"
+     },
+     "after": 2
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "conv": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "agent": "0455110f-3353-5a3c-8cd5-b3ea44ff008f"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 13084,
+       "output_tokens": 51,
+       "total_tokens": 13135,
+       "cache_read_tokens": 12928,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:12:58.800Z",
+      "timestamp": "2026-11-29T19:13:00.202Z"
+     },
+     "after": 2
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "conv": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "agent": "0455110f-3353-5a3c-8cd5-b3ea44ff008f"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 13150,
+       "output_tokens": 35,
+       "total_tokens": 13185,
+       "cache_read_tokens": 13056,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:00.216Z",
+      "timestamp": "2026-11-29T19:13:01.470Z"
+     },
+     "after": 9
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "conv": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "agent": "0455110f-3353-5a3c-8cd5-b3ea44ff008f"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 13200,
+       "output_tokens": 15,
+       "total_tokens": 13215,
+       "cache_read_tokens": 13056,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:01.483Z",
+      "timestamp": "2026-11-29T19:13:02.504Z"
+     },
+     "after": 16
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "7bed50e7-4eab-47c0-a74d-db703e2f84b4",
+       "conv": "turn-summary-31f7d286-ea1a-4b65-ba9e-a8ce9c43d004",
+       "agent": "0455110f-3353-5a3c-8cd5-b3ea44ff008f"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 1556,
+       "output_tokens": 291,
+       "total_tokens": 1847,
+       "cache_read_tokens": 1408,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:02.549Z",
+      "timestamp": "2026-11-29T19:13:06.163Z"
+     },
+     "after": 21
+    }
+   ],
+   "usage": {
+    "tool_call_count": 2,
+    "input_tokens": 42494,
+    "output_tokens": 687,
+    "total_tokens": 43181,
+    "cache_read_tokens": 41856,
+    "input_includes_cache": true,
+    "models": [
+     {
+      "model": "xai/grok-4.6",
+      "calls": 5,
+      "input_tokens": 42494,
+      "output_tokens": 687,
+      "cache_read_tokens": 41856,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 5
+    }
+   }
+  }
+ ]
+}
