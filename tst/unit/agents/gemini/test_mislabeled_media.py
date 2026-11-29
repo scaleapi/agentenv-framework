@@ -58,5 +58,30 @@ def test_a_mislabeled_file_inside_a_function_response_moves_into_its_response_as
     assert "Quarterly figures, plain text" in response["response"]["attachments_as_text"][0]
 
 
+def test_a_long_mislabeled_file_is_sent_whole(upstream, agent, client):
+    _route(agent)
+    text = "line of figures\n" * 20_000
+    data = base64.b64encode(text.encode()).decode()
+    body = {"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "application/pdf", "data": data}}]}]}
+
+    client.post(GENERATE, content=json.dumps(body).encode())
+
+    (part,) = _parts(upstream.requests[0])
+    assert part["text"].endswith(text)
+
+
+def test_another_riff_file_declared_as_webp_is_sent_as_text_and_a_real_webp_as_it_is(upstream, agent, client):
+    _route(agent)
+    wav = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt ").decode()
+    webp = base64.b64encode(b"RIFF\x24\x00\x00\x00WEBPVP8 ").decode()
+    parts = [{"inlineData": {"mimeType": "image/webp", "data": wav}}, {"inlineData": {"mimeType": "image/webp", "data": webp}}]
+
+    client.post(GENERATE, content=json.dumps({"contents": [{"role": "user", "parts": parts}]}).encode())
+
+    first, second = _parts(upstream.requests[0])
+    assert list(first) == ["text"]
+    assert second == {"inlineData": {"mimeType": "image/webp", "data": webp}}
+
+
 def test_a_body_that_is_not_json_is_left_as_it_came():
     assert a2a_server._textualize_mislabeled_media(b"not json") == (b"not json", 0)

@@ -1059,15 +1059,14 @@ app = build_app(agent_for_this_host())
 AGENT_CARD = app.state.agentenv_a2a.card
 
 
-# The leading bytes of the file types Google parses as such; a file declaring one of these types without them is refused.
+# How the file types Google parses begin; a file declaring one of these types that doesn't begin so is refused.
 _MEDIA_MAGIC = {
-    "application/pdf": (b"%PDF",),
-    "image/png": (b"\x89PNG",),
-    "image/jpeg": (b"\xff\xd8\xff",),
-    "image/gif": (b"GIF87a", b"GIF89a"),
-    "image/webp": (b"RIFF",),
+    "application/pdf": lambda raw: raw.startswith(b"%PDF"),
+    "image/png": lambda raw: raw.startswith(b"\x89PNG"),
+    "image/jpeg": lambda raw: raw.startswith(b"\xff\xd8\xff"),
+    "image/gif": lambda raw: raw.startswith((b"GIF87a", b"GIF89a")),
+    "image/webp": lambda raw: raw.startswith(b"RIFF") and raw[8:12] == b"WEBP",
 }
-_MEDIA_TEXT_LIMIT = 200_000
 
 
 def _textualize_mislabeled_media(body: bytes) -> tuple[bytes, int]:
@@ -1124,7 +1123,7 @@ def _mislabeled_media_text(part: dict) -> str | None:
         raw = base64.b64decode(data.get("data") or "", validate=False)
     except (ValueError, TypeError):
         raw = b""
-    if raw.startswith(magic):
+    if magic(raw):
         return None
-    content = raw.decode("utf-8", errors="replace")[:_MEDIA_TEXT_LIMIT]
-    return f"[The file declared as {mime} is not a valid {mime}; its {len(raw)} bytes, read as text:]\n{content}"
+    return f"[The file declared as {mime} is not a valid {mime}; its {len(raw)} bytes, read as text:]\n" + raw.decode(
+        "utf-8", errors="replace")
