@@ -3,6 +3,7 @@ same however the run was launched."""
 
 import asyncio
 import itertools
+import threading
 from datetime import datetime, timezone
 from typing import ClassVar
 
@@ -299,39 +300,103 @@ async def test_every_worker_records_the_same_result_for_the_same_run(local_store
     assert results[0][0]["result"] == "ungraded"
 
 
+def _blocking_first_write(monkeypatch):
+    """The first result write waits until released; every call is kept."""
+    release, calls = threading.Event(), []
+
+    def write(instance_id, steps, context, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            release.wait(10)
+        return record_run_result(instance_id, steps, context, **kwargs)
+
+    monkeypatch.setattr(task_module, "record_run_result", write)
+    return release, calls
+
+
+async def _until(done, what: str, seconds: float = 10.0):
+    deadline = asyncio.get_running_loop().time() + seconds
+    while not done():
+        assert asyncio.get_running_loop().time() < deadline, f"no {what} within {seconds} s"
+        await asyncio.sleep(0.01)
+
+
 @pytest.mark.asyncio
-async def test_a_cancel_asked_for_while_the_result_is_written_lands_after_the_run_has_ended(local_stores, monkeypatch):
-    """The result is written with no await after it, so a cancel can't separate the run's end from it: the run ends
-    finished, as recorded, directly and through LocalRunner, which cancels a run twice."""
-    asked = []
-
-    def cancelling(instance_id, steps, context, **kwargs):
-        entry = record_run_result(instance_id, steps, context, **kwargs)
-        asked.append(asked_for())
-        return entry
-
-    monkeypatch.setattr(task_module, "record_run_result", cancelling)
-
+async def test_a_cancel_while_the_result_is_written_lets_it_land_then_records_the_run_cancelled(local_stores,
+                                                                                               monkeypatch):
+    """A caller takes a Task.run that raises CancelledError as cancelled, so its result says so too."""
+    release, calls = _blocking_first_write(monkeypatch)
     context = TaskStepContext()
     run = asyncio.ensure_future(Task(id="t", version=1, steps=[_Score("v")]).run(context=context))
-    asked_for = lambda: asyncio.get_running_loop().call_soon(run.cancel)  # noqa: E731
-    assert await run is context
-    assert [entry["result"] for entry in find_task_instance(context.instance_id).result] == ["passed"]
+    await _until(lambda: calls, "result write")
+    run.cancel()
+    await asyncio.sleep(0.05)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await run
 
+    assert [kwargs.get("cancelled", False) for kwargs in calls] == [False, True]
+    [entry] = find_task_instance(context.instance_id).result
+    assert (entry["result"], entry["scores"]) == ("cancelled", {"v": 1.0})
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_racing_the_end_of_the_result_write_still_records_the_run_cancelled(local_stores, monkeypatch):
+    """The cancel lands as the write returns, so either side may see the other first; one of them records it."""
+    loop = asyncio.get_running_loop()
+    for _ in range(20):
+        runs = []
+
+        def write(instance_id, steps, context, **kwargs):
+            entry = record_run_result(instance_id, steps, context, **kwargs)
+            if not kwargs.get("cancelled"):
+                loop.call_soon_threadsafe(runs[0].cancel)
+            return entry
+
+        monkeypatch.setattr(task_module, "record_run_result", write)
+        context = TaskStepContext()
+        runs.append(asyncio.ensure_future(Task(id="t", version=1, steps=[_Score("v")]).run(context=context)))
+        with pytest.raises(asyncio.CancelledError):
+            await runs[0]
+        assert [e["result"] for e in find_task_instance(context.instance_id).result] == ["cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_localrunners_cancel_during_the_result_write_ends_canceled_and_recorded_cancelled(local_stores,
+                                                                                               monkeypatch):
+    """LocalRunner cancels a run (twice, coalesced): the run waits for its write, then is recorded cancelled."""
+    release, calls = _blocking_first_write(monkeypatch)
     monkeypatch.setattr(Task, "get", classmethod(lambda cls, task_id, version=None: Task(
         id="t", version=1, steps=[_Score("v")])))
     runner = LocalRunner(workers=1)
     await runner.start()
     try:
         handle = await runner.submit("t", 1)
-        asked_for = lambda: asyncio.ensure_future(runner.cancel(handle.run_id))  # noqa: E731
+        await _until(lambda: calls, "result write")
+        assert await runner.cancel(handle.run_id)
+        await asyncio.sleep(0.05)
+        release.set()
         while not (record := await runner.status(handle.run_id)) or not record.status.is_terminal:
             await asyncio.sleep(0.02)
+        await _until(lambda: [e["result"] for e in find_task_instance(handle.instance_id).result] == ["cancelled"],
+                     "cancelled result")
     finally:
+        release.set()
         await runner.stop()
-    assert len(asked) == 2
-    assert record.status is RunStatus.COMPLETED
-    assert [entry["result"] for entry in find_task_instance(handle.instance_id).result] == ["passed"]
+    assert record.status is RunStatus.CANCELED
+
+
+@pytest.mark.asyncio
+async def test_a_result_write_that_hangs_holds_up_no_other_run(local_stores, monkeypatch):
+    release, calls = _blocking_first_write(monkeypatch)
+    stuck = asyncio.ensure_future(Task(id="t", version=1, steps=[_Score("v")]).run(context=TaskStepContext()))
+    await _until(lambda: calls, "result write")
+
+    other = await asyncio.wait_for(Task(id="t", version=1, steps=[_Score("v", 0.5)]).run(context=TaskStepContext()), 5)
+
+    assert [e["result"] for e in find_task_instance(other.instance_id).result] == ["below_threshold"]
+    release.set()
+    await stuck
 
 
 def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_result(local_stores):

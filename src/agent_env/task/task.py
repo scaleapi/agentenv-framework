@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import dataclasses
 import inspect
 import itertools
 import logging
 import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -151,6 +153,37 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
             keep(step)
         out.append(seeded)
     return out
+
+
+async def _record_run_end(instance_id: str, steps: list[TaskStep], context: TaskStepContext, attempt_epoch: int,
+                          error: BaseException | None = None) -> None:
+    """Record how the run ended, on a thread, so a slow store holds up no other run. A cancel can't stop that write:
+    the run is then recorded cancelled after it, as every caller of a ``Task.run`` that raises ``CancelledError`` takes
+    it, and the cancel is raised. Whichever side sees the other second records the cancel, and a second cancel only
+    cuts the wait short."""
+    lock, seen = threading.Lock(), {"cancelled": False, "written": False}
+
+    def write() -> None:
+        record_run_result(instance_id, steps, context, error=error, attempt_epoch=attempt_epoch)
+        with lock:
+            seen["written"] = True
+            cancelled = seen["cancelled"]
+        if cancelled:
+            record_run_result(instance_id, steps, context, cancelled=True, attempt_epoch=attempt_epoch)
+
+    writing = asyncio.ensure_future(asyncio.to_thread(write))
+    try:
+        await asyncio.shield(writing)
+    except asyncio.CancelledError:
+        with lock:
+            seen["cancelled"] = True
+            written = seen["written"]
+        if written:
+            writing = asyncio.ensure_future(asyncio.to_thread(
+                record_run_result, instance_id, steps, context, cancelled=True, attempt_epoch=attempt_epoch))
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.shield(writing)
+        raise
 
 
 def _dependency_ids(steps: list["TaskStep"]) -> dict[str, set[str]]:
@@ -617,9 +650,7 @@ class Task:
         if first_error is not None:
             await self._handle_failure(first_error_step_id, first_error, steps, context, instance_id, state.epoch)
         elif instance_id and (end_step is None or end_step == total):
-            # Synchronously, as the run was registered, so no cancel can land between its end and its result: a
-            # caller sees a cancelled run only if it was recorded cancelled.
-            record_run_result(instance_id, steps, context, attempt_epoch=state.epoch)
+            await _record_run_end(instance_id, steps, context, state.epoch)
         return context
 
     async def _drive_dag(
@@ -853,7 +884,7 @@ class Task:
                 await _store.record_task_failure(
                     instance_id, first_error_step_id, context, error, Task._utc_now_str(), state.epoch,
                 )
-                record_run_result(instance_id, steps, context, error=error, attempt_epoch=state.epoch)
+                await _record_run_end(instance_id, steps, context, state.epoch, error=error)
             raise
 
         return first_error, first_error_step_id
@@ -918,7 +949,7 @@ class Task:
             await record_task_failure(
                 instance_id, failing_step_id, context, error, Task._utc_now_str(), attempt_epoch,
             )
-            record_run_result(instance_id, steps, context, error=error, attempt_epoch=attempt_epoch)
+            await _record_run_end(instance_id, steps, context, attempt_epoch, error=error)
         raise error
 
     @staticmethod
