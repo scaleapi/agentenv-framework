@@ -394,6 +394,65 @@ def test_a_resumed_task_writes_its_own_steps_and_a_new_documents_tools_come_from
         {**BASH, "description": "Run a command in bash."}, SCREENSHOT]
 
 
+def calls_and_results(step):
+    return ([(call["tool_call_id"], call["arguments"]["command"]) for call in step.get("tool_calls") or ()],
+            [(result["source_call_id"], result["content"]) for result in step["observation"]["results"]])
+
+
+def test_an_id_a_later_call_gives_again_is_numbered_and_its_result_answers_that_call():
+    """An OpenAI-compatible endpoint may number each response's calls from zero, as vLLM's
+    ``functions.<name>:<index>``, and pi keeps the ids it streams."""
+    feed = Feed().start(BASH)
+    feed.assistant(call("functions.bash:0", command="ls"), stop="toolUse").result("functions.bash:0", text("hello.py"))
+    feed.assistant(call("functions.bash:0", command="pwd"), call("functions.bash:1", command="id"), stop="toolUse")
+    feed.result("functions.bash:0", text("/workspace")).result("functions.bash:1", text("uid=0"))
+    feed.assistant(call("functions.bash:0", command="date"), stop="toolUse").result("functions.bash:0", text("today"))
+    feed.assistant(text("done")).end()
+    first, second, third, _ = agent_steps(run(feed, finals=[["done"]]).document)
+
+    assert calls_and_results(first) == ([("functions.bash:0", "ls")], [("functions.bash:0", "hello.py")])
+    assert calls_and_results(second) == ([("functions.bash:0#2", "pwd"), ("functions.bash:1", "id")],
+                                         [("functions.bash:0#2", "/workspace"), ("functions.bash:1", "uid=0")])
+    assert calls_and_results(third) == ([("functions.bash:0#3", "date")], [("functions.bash:0#3", "today")])
+
+
+def test_an_id_one_response_gives_twice_is_numbered_and_its_results_answer_its_calls_in_order():
+    """pi keys a streamed call by its index, so one response may hold an id twice; pi runs both and reports the
+    results in call order. A numbered id an endpoint gives itself is numbered again."""
+    feed = Feed().start(BASH)
+    feed.assistant(call("call_0", command="ls"), call("call_0", command="pwd"), call("call_0#2", command="id"),
+                   stop="toolUse")
+    feed.result("call_0", text("hello.py")).result("call_0", text("/workspace")).result("call_0#2", text("uid=0"))
+    first, _ = agent_steps(run(feed.assistant(text("done")).end(), finals=[["done"]]).document)
+
+    assert calls_and_results(first) == (
+        [("call_0", "ls"), ("call_0#2", "pwd"), ("call_0#2#2", "id")],
+        [("call_0", "hello.py"), ("call_0#2", "/workspace"), ("call_0#2#2", "uid=0")])
+
+
+def test_an_id_a_later_task_gives_again_is_numbered_and_a_new_document_keeps_it():
+    """A later task resumes the session, and the endpoint numbers its calls from zero again; a call whose result never
+    came, as pi was killed, doesn't take the next task's result. A new document holds none of the earlier ids."""
+    first = Feed().start(BASH).assistant(call("functions.bash:0", command="ls"), stop="toolUse")
+    first.result("functions.bash:0", text("hello.py")).assistant(call("functions.bash:1", command="sleep 9"),
+                                                                 stop="toolUse")
+    second = Feed().start().assistant(call("functions.bash:0", command="pwd"), call("functions.bash:1", command="id"),
+                                      stop="toolUse")
+    second.result("functions.bash:0", text("/workspace")).result("functions.bash:1", text("uid=0"))
+    second.assistant(text("done")).end()
+    kit = check_adapter(PiAtif, [RecordedTask(context=context(0), records=first.records, state="canceled"),
+                                 RecordedTask(context=context(1), records=second.records, final=["done"])])
+    kit.raise_for_errors()
+    answered, killed, resumed, _ = agent_steps(kit.document)
+    alone = agent_steps(run(second, finals=[["done"]]).document)[0]
+
+    assert calls_and_results(answered) == ([("functions.bash:0", "ls")], [("functions.bash:0", "hello.py")])
+    assert killed["tool_calls"][0]["tool_call_id"] == "functions.bash:1" and "observation" not in killed
+    assert calls_and_results(resumed) == ([("functions.bash:0#2", "pwd"), ("functions.bash:1#2", "id")],
+                                          [("functions.bash:0#2", "/workspace"), ("functions.bash:1#2", "uid=0")])
+    assert calls_and_results(alone)[0] == [("functions.bash:0", "pwd"), ("functions.bash:1", "id")]
+
+
 def test_from_atif_gives_pi_events_the_turns_usage_reads_back():
     feed = Feed().start(BASH).assistant(thinking("hm"), call("call_1"), stop="toolUse", counts=usage(1109, 21))
     feed.result("call_1").assistant(text("5050"), counts=usage(1139, 2, read=1024)).end()

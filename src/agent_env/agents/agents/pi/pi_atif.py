@@ -1,12 +1,12 @@
 """pi's ATIF adapter: the JSON-mode events pi prints, which the bridge appends as they come, as ATIF. Each model call is
 one assistant ``message_end`` holding the whole response (thinking, text, tool calls), the model, the request's start
 and its usage, whose input pi counts without the prompt cache, so ``counted`` adds it back as the turn's usage does. A
-call's results are the ``toolResult`` messages after it, by call id, and the model's tools each system message's
-``toolsAdded``. Two things only the bridge knows come as aux records (``bridge``): when each compaction started, since a
-compaction's summary call is reported only in its ``compaction_end``, untimed; and a resumed session's tools when a new
-document starts on it, since pi declares tools only as they change. A call pi ended with an error, no usage and no
-content is one the endpoint refused, a step with no model call holding the error, and each retry pi starts is a harness
-attempt."""
+call's results are the ``toolResult`` messages after it, by call id (``<id>#2`` where the endpoint gave the id before),
+and the model's tools each system message's ``toolsAdded``. Two things only the bridge knows come as aux records
+(``bridge``): when each compaction started, since a compaction's summary call is reported only in its
+``compaction_end``, untimed; and a resumed session's tools when a new document starts on it, since pi declares tools
+only as they change. A call pi ended with an error, no usage and no content is one the endpoint refused, a step with no
+model call holding the error, and each retry pi starts is a harness attempt."""
 from __future__ import annotations
 
 import base64
@@ -76,12 +76,14 @@ class PiAtif(Adapter):
 
     def __init__(self, turn: Any) -> None:
         self._seq = 0
+        self._ids: set[str] = set()
         self._new_task()
 
     def _new_task(self) -> None:
         self._retries = 0
         self._compaction_at: str | None = None
         self._model: str | None = None
+        self._open: dict[str, list[str]] = {}
 
     @native(type="message_end", where={"message.role": "assistant"})
     def assistant(self, record: dict[str, Any], turn: Any) -> None:
@@ -115,13 +117,14 @@ class PiAtif(Adapter):
             return
         for block in blocks:
             if block.get("type") == "toolCall":
-                turn.tool_call(step=key, tool_call_id=block["id"], function_name=block["name"],
+                turn.tool_call(step=key, tool_call_id=self._call_id(block["id"]), function_name=block["name"],
                                arguments=block.get("arguments"))
 
     @native(type="message_end", where={"message.role": "toolResult"})
     def tool_result(self, record: dict[str, Any], turn: Any) -> None:
         message = record["message"]
-        turn.tool_result(source_call_id=message["toolCallId"], content=_content(message.get("content"), turn),
+        turn.tool_result(source_call_id=self._answered(message["toolCallId"]),
+                         content=_content(message.get("content"), turn),
                          status="error" if message.get("isError") else "ok", time=_iso(message.get("timestamp")))
 
     @native(type="message_end", where={"message.role": "system"})
@@ -174,6 +177,24 @@ class PiAtif(Adapter):
     def _key(self, kind: str) -> str:
         self._seq += 1
         return f"{kind}:{self._seq}"
+
+    def _call_id(self, native_id: str) -> str:
+        """A call's id in the document: pi's, or, for an id the document already holds, that id numbered. pi keeps the
+        ids the endpoint streams, and one may give them again, in a later response or in the same one, as vLLM numbers
+        each response's calls from zero (``functions.<name>:<index>``)."""
+        call_id, n = native_id, 1
+        while call_id in self._ids:
+            n += 1
+            call_id = f"{native_id}#{n}"
+        self._ids.add(call_id)
+        self._open.setdefault(native_id, []).append(call_id)
+        return call_id
+
+    def _answered(self, native_id: str) -> str:
+        """The call a result answers: the first of the task's calls under its id still open, as pi reports a
+        response's results in call order, each before its next model call."""
+        open_calls = self._open.get(native_id)
+        return open_calls.pop(0) if open_calls else native_id
 
     @classmethod
     def from_atif(cls, document: dict[str, Any]) -> Native:
