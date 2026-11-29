@@ -132,9 +132,9 @@ class Feed:
             name=name, id=call_id, step_id=f"{trajectory}:99", result=result, error=None, server_name=None))})
         return self
 
-    def failed(self, call_id, name, error):
-        self.recorder.result({"kind": "tool_result", "id": call_id, "name": name, "server_name": None, "result": None,
-                              "error": error})
+    def failed(self, call_id, name, error, trajectory=CONV):
+        self.recorder.result({"kind": "tool_result", "id": call_id, "step_id": f"{trajectory}:99", "name": name,
+                              "server_name": None, "result": None, "error": error})
         return self
 
     def tool(self, call_id, name, index, result, trajectory=CONV, args=None):
@@ -158,9 +158,10 @@ def context(index, started) -> TurnContext:
                        agent_name="Antigravity", agent_version="1.0.0", agent_model=MODEL, started_at=started)
 
 
-def run(*feeds: Feed, state="completed"):
+def run(*feeds: Feed, state: str | tuple[str, ...] = "completed"):
+    states = state if isinstance(state, tuple) else (state,) * len(feeds)
     kit = check_adapter(AntigravityAtif, [
-        RecordedTask(context=context(index, feed.started), records=feed.records, state=state,
+        RecordedTask(context=context(index, feed.started), records=feed.records, state=states[index],
                      final=[feed.recorder.response()], ended_at=Feed.now()) for index, feed in enumerate(feeds)])
     assert not kit.findings, "\n".join(str(finding) for finding in kit.findings)
     return kit
@@ -182,6 +183,12 @@ def model_steps(trajectory):
 
 def results(step) -> dict:
     return {result["source_call_id"]: result for result in (step.get("observation") or {}).get("results") or ()}
+
+
+def calls_and_results(trajectory) -> list[tuple[str, str | None]]:
+    """Each tool call of a trajectory's steps with its result's content, None when it has none."""
+    return [(call["tool_call_id"], (results(step).get(call["tool_call_id"]) or {}).get("content"))
+            for step in agent_steps(trajectory) for call in step.get("tool_calls") or ()]
 
 
 def test_a_call_is_one_step_with_its_thought_text_and_calls_and_the_relays_model_time_and_usage():
@@ -534,6 +541,66 @@ def test_each_task_of_a_resumed_conversation_writes_its_own_steps_its_streams_id
     assert [call["tool_call_id"] for step in steps for call in step.get("tool_calls") or ()] == [
         f"{CONV}:1", f"{CONV}:1#2"]
     assert [step["source"] for step in kit.document["steps"]].count("user") == 2
+
+
+def test_a_model_id_repeated_from_call_to_call_binds_each_result_to_its_own_call_though_it_came_before_its_stream():
+    """An endpoint that numbers each answer's calls from 0 gives each call's first tool call one id: a result the bridge
+    held for its call's stream is that call's, not one an earlier call of that id took."""
+    repeated = "functions.run_command:0"
+    feed = Feed().answered()
+    feed.hooked(repeated, "run_command").result(repeated, "run_command", "first").chunk(streamed("run_command", 1))
+    feed.answered()
+    feed.hooked(repeated, "run_command").result(repeated, "run_command", "second").chunk(streamed("run_command", 2))
+    feed.answered().tool(repeated, "run_command", 3, "third")
+    feed.answered().chunk(Text(step_index=4, text="done")).close()
+    document = run(feed).document
+
+    assert calls_and_results(document) == [(f"{CONV}:1", "first"), (f"{CONV}:2", "second"), (f"{CONV}:3", "third")]
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["results-after-their-streams", "results-before-their-streams"])
+def test_a_sub_agents_call_with_the_model_id_of_the_turns_keeps_its_own_result_and_the_turns_its(held):
+    """A sub-agent's calls are numbered from 0 too, beside its parent's: the trajectory each result's step names tells
+    two of one id apart, a failed one's as well."""
+    repeated = "functions.run_command:0"
+    feed = Feed().answered(counted=usage(1000, 20))
+    feed.tool("functions.invoke_subagent:0", "invoke_subagent", 1, "started", args={})
+    sub, root = feed.request(other_messages(TASK)), feed.request()
+    feed.end(sub, counted=usage(400, 10)).end(root, counted=usage(1100, 5))
+    feed.hooked(repeated, "run_command").hooked(repeated, "run_command")
+    if not held:
+        feed.chunk(streamed("run_command", 2)).chunk(streamed("run_command", 1, SUB))
+    feed.result(repeated, "run_command", "the turn's").failed(repeated, "run_command", "exit status 1", SUB)
+    if held:
+        feed.chunk(streamed("run_command", 2)).chunk(streamed("run_command", 1, SUB))
+    sub = feed.request(other_messages(TASK))
+    feed.chunk(Text(step_index=2, text="It failed.")).end(sub, counted=usage(450, 5))
+    feed.answered(counted=usage(1200, 5)).chunk(Text(step_index=3, text="5050")).close()
+    document = run(feed).document
+
+    (trajectory,) = document["subagent_trajectories"]
+    assert calls_and_results(document) == [(f"{CONV}:1", "started"), (f"{CONV}:2", "the turn's")]
+    assert calls_and_results(trajectory) == [(f"{SUB}:1", "exit status 1")]
+
+
+def test_a_conversation_rolled_back_repeats_its_ids_in_the_next_task_and_each_call_keeps_its_own_result():
+    """A snapshot of the context's own conversation loaded back resumes it from an earlier step: the next task streams
+    step ids, and the model gives ids, that the document holds, each numbered, and a result is its own task's call's,
+    not the one the cut task left open."""
+    repeated, peer = "functions.view_file:0", "functions.peer_agents_send:0"
+    first = Feed().answered().tool("functions.run_command:0", "run_command", 1, "5050")
+    first.result(peer, "peer_agents_send", "the reviewer says yes")
+    first.answered().hooked(repeated, "view_file").chunk(streamed("view_file", 2)).close()
+    prompt = "Now read a.py."
+    second = Feed(prompt=prompt)
+    second.answered(turn_messages(PROMPT) + turn_messages(prompt)[1:])
+    second.tool(repeated, "view_file", 2, "print(1)").result(peer, "peer_agents_send", "the reviewer says no")
+    second.answered(turn_messages(PROMPT) + turn_messages(prompt)[1:]).chunk(Text(step_index=3, text="1")).close()
+    document = run(first, second, state=("failed", "completed")).document
+
+    assert calls_and_results(document) == [
+        (f"{CONV}:1", "5050"), (peer, "the reviewer says yes"), (f"{CONV}:2", None), (f"{CONV}:2#2", "print(1)"),
+        (f"{peer}#2", "the reviewer says no")]
 
 
 def test_a_turn_cut_at_its_time_keeps_the_results_its_hooks_gave_and_the_call_the_relay_ended_after():

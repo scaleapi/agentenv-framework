@@ -381,15 +381,19 @@ class TrajectoryRecorder:
     call of its name, which the SDK streams once the hook allows it; a result waits for its call to stream. The
     harness's own tools, such as its skill lookup, stream and give their result to the hooks undecided: such a result
     is tied to the earliest of those calls not yet tied to one. A file the model creates streams as ``edit_file`` while
-    its hooks name it ``create_file``, so either name binds the other."""
+    its hooks name it ``create_file``, so either name binds the other. The model's ids may repeat, as an endpoint that
+    numbers each answer's calls from 0 gives them, in a trajectory from call to call and in a sub-agent's beside its
+    parent's: a result takes the latest call of its id that streamed in its trajectory, and waits while none has and
+    one of its id has yet to stream."""
 
     def __init__(self, emit: Callable[[dict], None]) -> None:
         self._emit = emit
         self._buffer: dict | None = None
         self._deciding: list[tuple[str, str | None]] = []
-        self._bound: dict[str, str | None] = {}
+        # Each call bound and not yet answered: its hooks' id, its trajectory and the streamed call's id.
+        self._bound: list[tuple[str, str | None, Any]] = []
         self._undecided: list[str | None] = []
-        self._waiting: dict[str, dict] = {}
+        self._waiting: list[dict] = []
         self.segments: list[list[tuple[Any, str]]] = [[]]
         self.tool_calls = 0
 
@@ -419,9 +423,15 @@ class TrajectoryRecorder:
                 self._undecided.append(streamed)
                 return
             call_id, _ = self._deciding.pop(decided)
-            self._bound[call_id] = streamed
-            if (waiting := self._waiting.pop(call_id, None)) is not None:
-                self._emit({**waiting, "call_ref": streamed})
+            trajectory = _trajectory(record)
+            held = [waiting for waiting in self._waiting if str(waiting.get("id")) == call_id]
+            fits = [waiting for waiting in held if _fits(_trajectory(waiting), trajectory)]
+            waiting = fits[0] if fits else held[0] if held and not self._deciding_of(call_id) else None
+            if waiting is None:
+                self._bound.append((call_id, trajectory, streamed))
+                return
+            self._waiting.remove(waiting)
+            self._emit({**waiting, "call_ref": streamed})
 
     def hooked_call(self, call: Any) -> None:
         if (call_id := getattr(call, "id", None)) is not None:
@@ -429,16 +439,23 @@ class TrajectoryRecorder:
             self._deciding.append((str(call_id), None if name is None else str(name)))
 
     def result(self, record: dict) -> None:
-        call_id = str(record.get("id"))
-        if call_id in self._bound:
-            call_ref = self._bound.pop(call_id)
-        elif any(deciding == call_id for deciding, _ in self._deciding):
-            self._waiting[call_id] = record
+        call_id, trajectory = str(record.get("id")), _trajectory(record)
+        bound = [entry for entry in self._bound if entry[0] == call_id]
+        fits = [entry for entry in bound if _fits(entry[1], trajectory)]
+        if fits or (bound and not self._deciding_of(call_id)):
+            entry = (fits or bound)[-1]
+            self._bound.remove(entry)
+            call_ref = entry[2]
+        elif self._deciding_of(call_id):
+            self._waiting.append(record)
             return
         else:
             call_ref = self._undecided.pop(0) if self._undecided else None
         self.flush()
         self._emit({**record, "call_ref": call_ref})
+
+    def _deciding_of(self, call_id: str) -> bool:
+        return any(deciding == call_id for deciding, _ in self._deciding)
 
     def flush(self) -> None:
         if self._buffer is not None:
@@ -447,8 +464,9 @@ class TrajectoryRecorder:
 
     def close(self) -> None:
         self.flush()
-        for call_id in list(self._waiting):
-            self._emit({**self._waiting.pop(call_id), "call_ref": None})
+        for waiting in self._waiting:
+            self._emit({**waiting, "call_ref": None})
+        self._waiting = []
 
     def response(self) -> str:
         """The turn's answer: its last text after a tool call, else the last text it has, a paragraph per step. The
@@ -464,6 +482,16 @@ class TrajectoryRecorder:
 
 def _same_tool(name: Any, other: Any) -> bool:
     return name == other or {name, other} <= _FILE_WRITES
+
+
+def _trajectory(record: dict) -> str | None:
+    """The SDK trajectory a record's step id, ``<trajectory>:<step index>``, names."""
+    step_id = record.get("step_id")
+    return step_id.rpartition(":")[0] or None if isinstance(step_id, str) else None
+
+
+def _fits(trajectory: str | None, other: str | None) -> bool:
+    return trajectory is None or other is None or trajectory == other
 
 
 def _plain(value: Any) -> dict:
@@ -495,7 +523,7 @@ def _hooks(recorder: TrajectoryRecorder) -> list:
     @ag_hooks.on_tool_error
     async def record_error(error: Any) -> None:
         recorder.result({"kind": "tool_result", "id": getattr(error, "call_id", None),
-                         "name": str(getattr(error, "tool_name", None)),
+                         "step_id": getattr(error, "step_id", None), "name": str(getattr(error, "tool_name", None)),
                          "server_name": getattr(error, "server_name", None), "result": None,
                          "error": str(error)[:ERROR_MESSAGE_LIMIT]})
 

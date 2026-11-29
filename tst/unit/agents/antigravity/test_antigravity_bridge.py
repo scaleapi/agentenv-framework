@@ -24,9 +24,10 @@ ALWAYS_OFF = [TOOLS.ASK_QUESTION, TOOLS.GENERATE_IMAGE]
 class ToolError(Exception):
     """What the SDK gives its ``on_tool_error`` hook."""
 
-    def __init__(self, message: str, call_id: str, tool_name: str, server_name: str | None = None) -> None:
+    def __init__(self, message: str, call_id: str, tool_name: str, server_name: str | None = None,
+                 step_id: str | None = None) -> None:
         super().__init__(message)
-        self.call_id, self.tool_name, self.server_name = call_id, tool_name, server_name
+        self.call_id, self.tool_name, self.server_name, self.step_id = call_id, tool_name, server_name, step_id
 
 
 def _run(turn: Turn | None = None, **kwargs: Any) -> tuple[antigravity_bridge.AntigravityResult, list[dict]]:
@@ -316,11 +317,11 @@ def test_a_failed_tool_call_is_its_result_with_the_error():
     _, events = _run(Turn(steps=[
         ("call", ToolCall(id="h1", name="run_command")),
         ("chunk", ToolCall(id="s1", name="run_command", step_index=0)),
-        ("error", ToolError("exit status 1", call_id="h1", tool_name="run_command")),
+        ("error", ToolError("exit status 1", call_id="h1", tool_name="run_command", step_id="c:2")),
     ]))
 
-    assert events[-1] == {"kind": "tool_result", "id": "h1", "name": "run_command", "server_name": None,
-                          "result": None, "error": "exit status 1", "call_ref": "s1"}
+    assert events[-1] == {"kind": "tool_result", "id": "h1", "step_id": "c:2", "name": "run_command",
+                          "server_name": None, "result": None, "error": "exit status 1", "call_ref": "s1"}
 
 
 class _Unwritable(ToolResult):

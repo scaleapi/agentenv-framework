@@ -200,7 +200,8 @@ class AntigravityAtif(Adapter):
         return f"call-{self._n}"
 
     def _unique(self, call_id: str) -> str:
-        """``call_id``, made unique in the document: a stream id may come again in a later task."""
+        """``call_id``, made unique in the document: a step id comes again in a task that resumes the conversation
+        rolled back to an earlier step, and a call that never streamed goes by the model's id, which may repeat."""
         candidate, n = call_id, 1
         while candidate in self._ids:
             n += 1
