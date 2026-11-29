@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict
 
-from agentenv_protocol.a2a_agent import Usage, agreed_tier, ttl_sum
+from agentenv_protocol.a2a_agent import SERVICE_LEVEL_FIELDS, Usage, agreed_service_level, ttl_sum
 
 from agent_env.config.model import ModelRole
 from agent_env.config.model_pricing import (
@@ -27,7 +27,6 @@ _COUNTERS = ("tool_call_count", "input_tokens", "output_tokens", "total_tokens",
              "cache_write_tokens")
 _TOKEN_COUNTS = _COUNTERS[1:]
 _MODEL_COUNTS = ("calls", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
-_TIERS = ("service_tier", "speed")
 # How many turns' unreadable values an entry keeps; ``unparsed_turns`` counts them all.
 _UNPARSED_TURNS_KEPT = 5
 
@@ -67,7 +66,7 @@ class UsageEntry(CostFields):
     ``reported_cost_usd``. When a turn's calls used several models (``Usage.models``), ``models`` holds each model's
     counts and cost at its own rate, ``cost_usd`` is their sum, and the entry has no ``unit_prices`` or
     ``uncached_input_tokens`` of its own. ``service_tier`` and ``speed`` are the ones the turns agree on
-    (``agreed_tier``), left out when none reported one; a cost priced off the standard ones is marked
+    (``agreed_service_level``), left out when none reported one; a cost priced off the standard ones is marked
     ``standard_service_tier``."""
 
     role: str
@@ -145,8 +144,8 @@ class RoleUsage:
                            input_includes_cache=_agreed(counted), **cost.fields(), partial=partial)
         if models is not None:
             entry["models"] = [row for row, _ in models]
-        for name in _TIERS:
-            if (value := agreed_tier(getattr(usage, name) for usage in reported)) is not None:
+        for name in SERVICE_LEVEL_FIELDS:
+            if (value := agreed_service_level(getattr(usage, name) for usage in reported)) is not None:
                 entry[name] = value
         if unreported:
             entry["unreported_calls"] = sum(unreported)
@@ -166,7 +165,7 @@ class RoleUsage:
             if usage.models:
                 for share in usage.models:
                     shares.setdefault(share.model, []).append(share)
-                    record = {**share.to_dict(), **{name: getattr(usage, name) for name in _TIERS}}
+                    record = {**share.to_dict(), **{name: getattr(usage, name) for name in SERVICE_LEVEL_FIELDS}}
                     if share.cache_write_ttl_tokens is None and (ttl := _row_ttl(usage, share)) is not None:
                         record["cache_write_ttl_tokens"] = ttl
                     charged.setdefault(share.model, []).append(record)
@@ -314,7 +313,7 @@ class StepUsage:
         at once. Its cost is kept as the call was costed (``_combined`` sums them); one with no cost leaves the entry a
         lower bound, as ``cut_off`` does."""
         usage = self._role_for_call(role, reply.model, reply.endpoint_host, ReportedBy.HARNESS)
-        counts = Usage.from_model_response(reply.usage or {}, service_tier=reply.service_tier)
+        counts = reply.read_usage() or Usage()
         if reply.cost.usd is None:
             counts = replace(counts, provider_details={**counts.provider_details, "unreported": True})
         usage.call_costs.append(reply.cost)

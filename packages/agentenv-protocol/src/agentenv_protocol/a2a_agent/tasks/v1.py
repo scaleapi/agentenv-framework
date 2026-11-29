@@ -381,23 +381,26 @@ def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+#: ``Usage``'s service level fields: the service tier and the speed a provider ran a call at, each as it names them.
+SERVICE_LEVEL_FIELDS = ("service_tier", "speed")
 #: The names providers give their standard service tier and speed, compared in lower case.
-STANDARD_TIERS = frozenset({"standard", "default", "on_demand"})
+STANDARD_SERVICE_LEVELS = frozenset({"standard", "default", "on_demand"})
 #: The service tier or speed of calls that ran at different ones.
-MIXED_TIER = "mixed"
+MIXED_SERVICE_LEVEL = "mixed"
 
 
-def is_standard_tier(name: str | None) -> bool:
-    """Whether a service tier or speed is the standard one: unrecorded, or one of ``STANDARD_TIERS`` in any case."""
-    return name is None or name.lower() in STANDARD_TIERS
+def is_standard_service_level(name: str | None) -> bool:
+    """Whether a service tier or speed is the standard one: unrecorded, or one of ``STANDARD_SERVICE_LEVELS`` in any
+    case."""
+    return name is None or name.lower() in STANDARD_SERVICE_LEVELS
 
 
-def agreed_tier(names: Iterable[str | None]) -> str | None:
-    """The service tier or speed calls agree on, the standard names counting as one: the first one given,
-    ``MIXED_TIER`` when they disagree, and None when none gives one."""
+def agreed_service_level(names: Iterable[str | None]) -> str | None:
+    """The service tier, or speed, calls agree on, the standard names counting as one: the first one given,
+    ``MIXED_SERVICE_LEVEL`` when they disagree, and None when none gives one."""
     given = [name for name in names if name is not None]
-    kinds = {"standard" if is_standard_tier(name) else name.lower() for name in given}
-    return given[0] if len(kinds) == 1 else MIXED_TIER if given else None
+    kinds = {"standard" if is_standard_service_level(name) else name.lower() for name in given}
+    return given[0] if len(kinds) == 1 else MIXED_SERVICE_LEVEL if given else None
 
 
 def _tier_name(value: Any) -> str | None:
@@ -563,8 +566,8 @@ class Usage:
     which a price charges at each time's rate; left out, it's what a provider's split in ``provider_details``
     (``CACHE_WRITE_SPLITS``) counts, else the rows' sum when every row gives one. Writes it doesn't count weren't
     said how long they were kept. ``service_tier`` and ``speed`` are the ones the provider ran the calls at, as it
-    names them (``agreed_tier`` over several calls), None when nothing reported them, which reads as standard
-    (``is_standard_tier``)."""
+    names them (``agreed_service_level`` over several calls), None when nothing reported them, which reads as standard
+    (``is_standard_service_level``)."""
 
     tool_call_count: int | None = None
     input_tokens: int | None = None
@@ -582,7 +585,7 @@ class Usage:
 
     def __post_init__(self) -> None:
         _check_counts(self, _USAGE_COUNTERS)
-        for name in ("service_tier", "speed"):
+        for name in SERVICE_LEVEL_FIELDS:
             if getattr(self, name) is not None and not isinstance(getattr(self, name), str):
                 raise ValueError(f"{name} must be a string")
         if isinstance(self.models, (str, bytes, Mapping)) or not isinstance(self.models, Iterable):

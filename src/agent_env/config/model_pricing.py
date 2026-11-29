@@ -11,12 +11,13 @@ import logging
 import math
 import re
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import Flag, StrEnum, auto
 from pathlib import Path
 from typing import Any, ClassVar, Mapping, Optional
 
 from agentenv_protocol.a2a_agent import (
-    TTL_UNIT_PATTERN, TTL_UNITS, is_standard_tier, ttl_counts_in_seconds, ttl_label, ttl_sum,
+    SERVICE_LEVEL_FIELDS, TTL_UNIT_PATTERN, TTL_UNITS, is_standard_service_level, ttl_counts_in_seconds, ttl_label,
+    ttl_sum,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,12 +54,17 @@ class ReportedBy(StrEnum):
     PROVIDER = "provider"
 
 
+class Errs(Flag):
+    """Which way a guess may leave a cost wrong: too high, so the cost is an upper bound; too low, a lower bound; or
+    either, an estimate."""
+
+    HIGH = auto()
+    LOW = auto()
+    EITHER = HIGH | LOW
+
+
 class Assumed(StrEnum):
-    """A guess a priced cost made. Most make it an upper bound (``errs_high``); some, a lower bound (``errs_low``): a
-    sum of calls one of which may have passed a long-context tier, priced at the base rates, and cache writes the
-    usage didn't say how long were kept, priced at the base write rate on a model that charges more for writes kept
-    longer. Calls off the standard service tier or speed, priced at the standard rates, err either way, as a priority
-    tier costs more and a flex tier less."""
+    """A guess a priced cost made, and which way it may leave the cost wrong (``errs``, from ``_ERRS``)."""
 
     CACHE_READ_RATE = "cache_read_rate"
     CACHE_WRITE_RATE = "cache_write_rate"
@@ -68,12 +74,38 @@ class Assumed(StrEnum):
     STANDARD_SERVICE_TIER = "standard_service_tier"
 
     @property
+    def errs(self) -> Errs:
+        return _ERRS[self]
+
+    @property
     def errs_low(self) -> bool:
-        return self in (Assumed.BELOW_CONTEXT_TIER, Assumed.DEFAULT_CACHE_TTL, Assumed.STANDARD_SERVICE_TIER)
+        return Errs.LOW in self.errs
 
     @property
     def errs_high(self) -> bool:
-        return self not in (Assumed.BELOW_CONTEXT_TIER, Assumed.DEFAULT_CACHE_TTL)
+        return Errs.HIGH in self.errs
+
+    @staticmethod
+    def errs_of(value: str) -> Errs:
+        """Which way a recorded guess may leave a cost wrong; one this version doesn't know, high, as most do."""
+        try:
+            return Assumed(value).errs
+        except ValueError:
+            return Errs.HIGH
+
+
+# Which way each guess may leave a cost wrong. A cache rate the map lacks, taken as the input rate, and cache tokens
+# taken as outside the input, charge too much. A sum of calls priced at the base rates though one may have passed a
+# long-context tier, and writes priced at the base write rate though they may have been kept longer, too little. Calls
+# off the standard service level priced at the standard rates, either: a priority tier costs more, a flex tier less.
+_ERRS = {
+    Assumed.CACHE_READ_RATE: Errs.HIGH,
+    Assumed.CACHE_WRITE_RATE: Errs.HIGH,
+    Assumed.INPUT_EXCLUDES_CACHE: Errs.HIGH,
+    Assumed.BELOW_CONTEXT_TIER: Errs.LOW,
+    Assumed.DEFAULT_CACHE_TTL: Errs.LOW,
+    Assumed.STANDARD_SERVICE_TIER: Errs.EITHER,
+}
 
 
 class Unpriced(StrEnum):
@@ -204,7 +236,7 @@ class Tokens:
     seconds, and ``unsplit_write`` the writes they didn't. ``prompt`` is the largest record's prompt, cache included,
     which decides whether a call may have passed a long-context tier, and ``one_call`` says the tokens are one model
     call's, so a tier prices them exactly. ``off_standard`` says some record ran off the standard service tier or
-    speed (``is_standard_tier``)."""
+    speed (``is_standard_service_level``)."""
 
     uncached_input: int
     output: int
@@ -238,8 +270,8 @@ class Tokens:
         return cls(uncached_input=inputs - cached if counted else inputs, output=outputs, cache_read=read,
                    cache_write=write, assumed_uncached=not counted and includes is None and 0 < cached <= inputs,
                    cache_write_ttl=kept, unsplit_write=left, prompt=inputs if counted else inputs + cached,
-                   one_call=one_call, off_standard=not (is_standard_tier(usage.get("service_tier"))
-                                                        and is_standard_tier(usage.get("speed"))))
+                   one_call=one_call, off_standard=not all(is_standard_service_level(usage.get(name))
+                                                           for name in SERVICE_LEVEL_FIELDS))
 
     def __add__(self, other: Tokens) -> Tokens:
         return Tokens(uncached_input=self.uncached_input + other.uncached_input, output=self.output + other.output,

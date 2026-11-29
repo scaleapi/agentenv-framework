@@ -59,8 +59,8 @@ from .extensions import (
 )
 from .framework import AgentEnvAgent, AgentIdentity, a2a_agent
 from .tasks.v1 import (
-    TOKEN_COUNTS, AgentConfig, ModelUsage, TaskRequest, TaskResult, TextPart, TrajectoryLog, Usage, agreed_tier,
-    ttl_sum,
+    SERVICE_LEVEL_FIELDS, TOKEN_COUNTS, AgentConfig, ModelUsage, TaskRequest, TaskResult, TextPart, TrajectoryLog,
+    Usage, agreed_service_level, ttl_sum,
 )
 from ..tool_client import ToolResult, ToolSession, ToolSessionError
 from ..transfers import download
@@ -564,7 +564,8 @@ def _turn_usage(turn: _Turn) -> Usage:
     (``cache_unsettled``), which leaves the turn's flag unknown; how many usages were in a shape none of the readers
     know (``unrecognized``); and each provider's split of the cache writes, summed, a reported ``Usage``'s split
     counted only where it holds counts, as its ``provider_details`` may hold anything. Its writes by how long they
-    were kept are the calls' summed, and its service tier and speed the ones the calls agree on (``agreed_tier``)."""
+    were kept are the calls' summed, and its service tier and speed the ones the calls agree on
+    (``agreed_service_level``)."""
     calls = [usage for _, usage in turn.model_calls]
     sums, unreported = {}, {}
     for name in _USAGE_SUMS:
@@ -587,9 +588,8 @@ def _turn_usage(turn: _Turn) -> Usage:
     return Usage(tool_call_count=len(turn.actions), **sums,
                  cache_write_ttl_tokens=ttl_sum(call.cache_write_ttl_tokens for call in calls),
                  input_includes_cache=True if sums["input_tokens"] is not None and not unsettled else None,
-                 service_tier=agreed_tier(call.service_tier for call in calls),
-                 speed=agreed_tier(call.speed for call in calls), models=_by_model(turn),
-                 provider_details=details if calls else {})
+                 **{name: agreed_service_level(getattr(call, name) for call in calls) for name in SERVICE_LEVEL_FIELDS},
+                 models=_by_model(turn), provider_details=details if calls else {})
 
 
 def _by_model(turn: _Turn) -> tuple[ModelUsage, ...]:

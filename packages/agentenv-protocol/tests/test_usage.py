@@ -4,7 +4,7 @@ set, read back by ``from_dict`` from any protocol version, and carried by a fail
 import pytest
 
 from agentenv_protocol.a2a_agent import (
-    MIXED_TIER, agreed_tier, is_standard_tier, ttl_counts_in_seconds, ttl_label, ttl_seconds, ttl_sum,
+    MIXED_SERVICE_LEVEL, agreed_service_level, is_standard_service_level, ttl_counts_in_seconds, ttl_label, ttl_seconds, ttl_sum,
 )
 from agentenv_protocol.a2a_agent.tasks.v1 import ModelUsage, TaskResult, Usage
 
@@ -232,12 +232,12 @@ def test_a_tier_or_speed_that_isnt_a_string_is_refused(field):
 @pytest.mark.parametrize("names, agreed", [
     ([], None), ([None, None], None), (["priority"], "priority"), ([None, "flex", None], "flex"),
     (["standard", "default", "ON_DEMAND"], "standard"), (["default", "standard"], "default"),
-    (["standard", "priority"], MIXED_TIER), (["priority", "Priority"], "priority"), (["fast", "flex"], MIXED_TIER),
+    (["standard", "priority"], MIXED_SERVICE_LEVEL), (["priority", "Priority"], "priority"), (["fast", "flex"], MIXED_SERVICE_LEVEL),
 ])
 def test_calls_agree_on_a_tier_when_they_give_one_the_standard_names_counting_as_one(names, agreed):
-    assert agreed_tier(names) == agreed
+    assert agreed_service_level(names) == agreed
 
 
 def test_standard_is_unrecorded_or_a_standard_name_in_any_case():
-    assert all(map(is_standard_tier, [None, "standard", "Default", "on_demand", "ON_DEMAND"]))
-    assert not any(map(is_standard_tier, ["priority", "flex", "fast", "ultrafast", MIXED_TIER]))
+    assert all(map(is_standard_service_level, [None, "standard", "Default", "on_demand", "ON_DEMAND"]))
+    assert not any(map(is_standard_service_level, ["priority", "flex", "fast", "ultrafast", MIXED_SERVICE_LEVEL]))

@@ -148,6 +148,15 @@ async def test_an_openai_responses_top_level_tier_is_kept_and_reaches_its_entry(
     assert _judge_entry(reply)["service_tier"] == tier
 
 
+def test_a_calls_usage_is_read_with_the_tier_its_response_named_beside_it():
+    openai = {"prompt_tokens": 10, "completion_tokens": 2}
+    assert model_call.reply_usage(None, None) is None
+    assert model_call.reply_usage(None, "flex").service_tier == "flex"
+    assert model_call.reply_usage(openai, "flex").input_tokens == 10
+    assert model_call.reply_usage({**openai, "service_tier": "standard"}, "flex").service_tier == "standard"
+    assert model_call.reply_usage(openai, 7).service_tier is None
+
+
 @pytest.mark.asyncio
 async def test_a_response_naming_no_tier_records_none(monkeypatch, endpoint):
     reply = await _call(monkeypatch, endpoint, "gpt-4.1-mini", billed=None, usage=_OPENAI_USAGE)

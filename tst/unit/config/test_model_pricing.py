@@ -15,6 +15,7 @@ from agent_env.config.model_pricing import (
     PER_MILLION,
     Assumed,
     ContextTier,
+    Errs,
     CostStatus,
     ModelPrice,
     PriceTable,
@@ -433,9 +434,11 @@ def test_a_figure_that_isnt_priced_from_the_map_carries_no_tier_mark():
     assert _judge(off).assumed == () and _agent(off, "gpt-4o").assumed == ()
 
 
-def test_each_guess_says_which_way_it_errs():
-    both = {assumed for assumed in Assumed if assumed.errs_low and assumed.errs_high}
-    only_low = {assumed for assumed in Assumed if assumed.errs_low and not assumed.errs_high}
-    assert both == {Assumed.STANDARD_SERVICE_TIER}
-    assert only_low == {Assumed.BELOW_CONTEXT_TIER, Assumed.DEFAULT_CACHE_TTL}
-    assert all(assumed.errs_low or assumed.errs_high for assumed in Assumed)
+def test_each_guess_says_which_way_it_errs_and_one_this_version_doesnt_know_errs_high():
+    ways = {assumed: assumed.errs for assumed in Assumed}
+    assert {a for a, way in ways.items() if way is Errs.EITHER} == {Assumed.STANDARD_SERVICE_TIER}
+    assert {a for a, way in ways.items() if way is Errs.LOW} == {Assumed.BELOW_CONTEXT_TIER, Assumed.DEFAULT_CACHE_TTL}
+    assert all(way in (Errs.HIGH, Errs.LOW, Errs.EITHER) for way in ways.values())
+    assert [Assumed.errs_of(value) for value in ("below_context_tier", "a_later_guess")] == [Errs.LOW, Errs.HIGH]
+    assert (Assumed.STANDARD_SERVICE_TIER.errs_low, Assumed.STANDARD_SERVICE_TIER.errs_high) == (True, True)
+    assert (Assumed.CACHE_READ_RATE.errs_low, Assumed.BELOW_CONTEXT_TIER.errs_high) == (False, False)

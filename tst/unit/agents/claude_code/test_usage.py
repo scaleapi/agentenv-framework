@@ -308,7 +308,7 @@ def test_results_naming_the_standard_tier_differently_agree_on_it():
 
 
 def test_on_a_protocol_from_before_tiers_the_turn_has_neither(monkeypatch):
-    monkeypatch.setattr(a2a_server, "agreed_tier", None)
+    monkeypatch.setattr(a2a_server, "SERVICE_LEVEL_FIELDS", ())
     usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_1, ("priority", "fast"), ("priority", "fast")),
                                       model_usage=TALLY_1, session_base={}))
 

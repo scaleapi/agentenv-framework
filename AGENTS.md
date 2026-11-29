@@ -91,14 +91,15 @@ or one of them only where it is used.
   (`litellm@<version>`, `harness` or `provider`), the `uncached_input_tokens` and `unit_prices` it was charged at, the
   rates it guessed in `cost_assumed`, and the agent's own figure, always, in `reported_cost_usd`. An unpriced entry
   says why in `unpriced_reason`: `no_tokens` whenever it has no input or output count, whatever its model, else
-  `no_model` or `no_price`. A guessed cache rate or cache count makes the cost an upper bound; `below_context_tier`
-  and `default_cache_ttl` make it a lower one (`Assumed.errs_low`), and `standard_service_tier` both, an estimate. An
-  entry keeps the service tier and speed its turns ran at (`Usage.service_tier`, `speed`, as the provider names them:
-  Anthropic's usage, an OpenAI response's top-level `service_tier`) when they agree, `mixed` when they don't
-  (`agreed_tier`), and neither when none reported one; `standard`, `default` and `on_demand`, in any case, or none
-  recorded, are standard (`is_standard_tier`), and a cost priced from the map off them is charged the standard rates
-  and marked `standard_service_tier`. A call whose prompt, cache included, is over a model's long-context tier is charged the tier's
-  rates only when it's priced alone, as core's own calls are (`complete`); a sum of calls, as an agent's turns are,
+  `no_model` or `no_price`. Each guess says which way it may leave the cost wrong (`Assumed.errs`, one table): a
+  guessed cache rate or cache count high, an upper bound; `below_context_tier` and `default_cache_ttl` low, a lower
+  bound; `standard_service_tier` either, an estimate. An entry keeps the service level its turns ran at
+  (`SERVICE_LEVEL_FIELDS`: `Usage.service_tier` and `speed`, as the provider names them, from Anthropic's usage or an
+  OpenAI response's top-level `service_tier`) when they agree, `mixed` when they don't (`agreed_service_level`), and
+  neither when none reported one; `standard`, `default` and `on_demand`, in any case, or none recorded, are standard
+  (`is_standard_service_level`), and a cost priced from the map off them is charged the standard rates and marked
+  `standard_service_tier`. A call whose prompt, cache included, is over a model's long-context tier is charged the
+  tier's rates only when it's priced alone, as core's own calls are (`complete`); a sum of calls, as an agent's turns are,
   one of which went over, is priced at the base rates and marked `below_context_tier`. Cache writes a usage says how
   long were kept (`Usage.cache_write_ttl_tokens`, `{"1h": n}`, which the protocol reads from a provider's split in
   `provider_details` when an agent doesn't set it) are charged the map's rate for the longest time at most theirs
