@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from agentenv_protocol.a2a_agent import ModelUsage, Usage
+from agentenv_protocol.a2a_agent import SERVICE_LEVEL_FIELDS, ModelUsage, Usage, agreed_service_level
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
 logger = logging.getLogger(__name__)
@@ -91,7 +91,8 @@ class Calls:
     def usage(self, tool_call_count: int, model: str | None = None) -> Usage:
         """The calls' usage summed, with ``input_tokens`` counting the cache, and the calls without usage counted in
         ``unreported_calls``; no counts when no call had any. ``models`` holds them by the model each named, a call
-        that named none counted as ``model``'s, the one the turn was configured with."""
+        that named none counted as ``model``'s, the one the turn was configured with. The service tier and speed are
+        the ones the calls agree on (``agreed_service_level``)."""
         details: dict[str, Any] = {}
         if self.answered or self.unreported:
             details["model_calls"] = len(self.answered) + self.unreported
@@ -108,7 +109,13 @@ class Calls:
         flags = {usage.input_includes_cache for usage in usages}
         return Usage(tool_call_count=tool_call_count, **{name: total(name) for name in _COUNTS},
                      input_includes_cache=flags.pop() if len(flags) == 1 else None, models=self._by_model(model),
-                     provider_details=details)
+                     **self.service_level(), provider_details=details)
+
+    def service_level(self) -> dict[str, str]:
+        """The service tier and speed the answered calls agree on (``agreed_service_level``), each left out when no
+        call named one."""
+        return {name: level for name in SERVICE_LEVEL_FIELDS
+                if (level := agreed_service_level(getattr(usage, name) for _, usage in self.answered)) is not None}
 
     def _by_model(self, configured: str | None) -> tuple[ModelUsage, ...]:
         """The answered calls' counts by model; none when a call named no model and the turn has none configured."""
@@ -123,14 +130,16 @@ class Calls:
 class AnswerReader:
     """Reads an answer's usage as its bytes pass: a stream's events one line at a time, keeping only the usage they
     carry (its last chunk with one in Chat Completions, its ``response.completed`` in Responses, its
-    ``message_start`` and ``message_delta`` in Anthropic's Messages), or a JSON body's ``usage``. ``stream`` says which
-    the answer is, as its content type does; when None, the whole answer is kept and judged by how it begins."""
+    ``message_start`` and ``message_delta`` in Anthropic's Messages), or a JSON body's ``usage``, with the service tier
+    an OpenAI answer names beside its usage, a chunk's or the response's. ``stream`` says which the answer is, as its
+    content type does; when None, the whole answer is kept and judged by how it begins."""
 
     def __init__(self, stream: bool | None = None) -> None:
         self._stream = stream
         self._line = bytearray()
         self._body = bytearray()
         self._usage: dict[str, Any] | None = None
+        self._tier: str | None = None
 
     def feed(self, chunk: bytes) -> None:
         if not self._stream:
@@ -152,6 +161,7 @@ class AnswerReader:
         if not isinstance(event, dict):
             return
         kind = event.get("type")
+        self._tier = _service_tier(event.get("response")) or _service_tier(event) or self._tier
         if kind == "message_start":
             self._usage = dict((event.get("message") or {}).get("usage") or {})
         elif kind == "message_delta" and isinstance(event.get("usage"), dict):
@@ -176,10 +186,17 @@ class AnswerReader:
             except (json.JSONDecodeError, UnicodeDecodeError):
                 body = None
             usage = body.get("usage") if isinstance(body, dict) else None
+            self._tier = _service_tier(body)
         if not isinstance(usage, dict):
             return None
-        read = Usage.from_model_response(usage)
+        read = Usage.from_model_response(usage, service_tier=self._tier)
         return read if any(getattr(read, name) for name in _COUNTS) else None
+
+
+def _service_tier(holder: Any) -> str | None:
+    """The ``service_tier`` an OpenAI answer, a chunk of one or a Responses object names, if it's a name."""
+    tier = holder.get("service_tier") if isinstance(holder, dict) else None
+    return tier if isinstance(tier, str) and tier else None
 
 
 def _request_model(body: bytes) -> str | None:

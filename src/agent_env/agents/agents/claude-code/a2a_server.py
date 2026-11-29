@@ -54,17 +54,14 @@ from agentenv_protocol.a2a_agent import (
     TaskResult,
     TextPart,
     ModelUsage,
+    SERVICE_LEVEL_FIELDS,
     Usage,
     a2a_agent,
+    agreed_service_level,
     enable,
     extension,
 )
 from agentenv_protocol.a2a_agent.peer_agents import PEER_MCP_SERVER_NAME
-
-try:
-    from agentenv_protocol.a2a_agent import SERVICE_LEVEL_FIELDS, agreed_service_level
-except ImportError:
-    SERVICE_LEVEL_FIELDS = ()
 from agentenv_protocol.transfers import Uploaded, download, upload
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
@@ -463,7 +460,7 @@ def _usage(result: ClaudeResult) -> Usage:
     and the subagents' calls are counted in ``unreported_calls``, which makes the turn a lower bound. A run cut off
     before its `result` counts its model calls there too. The cache writes' 5-minute and 1-hour split and the
     thinking tokens are kept in ``provider_details``, and the service tier and speed the `result` events agree on are
-    the turn's (``agreed_service_level``); on a protocol from before them, the turn has neither."""
+    the turn's (``agreed_service_level``)."""
     unreported = result.unreported_calls
     if not result.run_usage and not result.model_usage:
         details = {"unreported_calls": unreported + result.subagent_calls} if unreported + result.subagent_calls else {}

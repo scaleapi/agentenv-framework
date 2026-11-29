@@ -9,6 +9,7 @@ turns use `gemini -r <uuid>` to resume.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -53,8 +54,10 @@ from agentenv_protocol.a2a_agent import (
     TaskResult,
     TextPart,
     ModelUsage,
+    SERVICE_LEVEL_FIELDS,
     Usage,
     a2a_agent,
+    agreed_service_level,
     enable,
     extension,
 )
@@ -272,7 +275,8 @@ def _turn_usage(calls: _Calls, tool_calls: int, trajectory: list[dict], model: s
     retries, by the model each call named (``models``, a call that named none counted as ``model``'s, the one the turn
     was configured with). A call answered without counts, or still running when the turn ended, is counted in
     ``unreported_calls``. When the proxy saw no call but the CLI's own stats name tokens, the CLI went around the
-    proxy, and those stats, short of the thoughts, are the turn's, marked a lower bound."""
+    proxy, and those stats, short of the thoughts, are the turn's, marked a lower bound. The service tier and speed
+    are the ones the answered calls agree on (``agreed_service_level``)."""
     answered = [record["usage"] for record in calls.records if record["outcome"] == "answered"]
     unreported = sum(record["outcome"] == "unreported" for record in calls.records) + calls.running
     if not answered and not unreported:
@@ -299,6 +303,7 @@ def _turn_usage(calls: _Calls, tool_calls: int, trajectory: list[dict], model: s
     return Usage(tool_call_count=tool_calls, input_tokens=inputs, output_tokens=output,
                  total_tokens=(inputs or 0) + (output or 0), cache_read_tokens=total("cache_read_tokens"),
                  cache_write_tokens=total("cache_write_tokens"), input_includes_cache=True, models=models,
+                 **{name: agreed_service_level(counts.get(name) for counts in answered) for name in SERVICE_LEVEL_FIELDS},
                  provider_details=details)
 
 
@@ -456,19 +461,20 @@ def _upstream_headers(headers: dict[str, str], project_id: str | None, task_id: 
     return {name.lower(): value for layer in (headers, configured, attribution) for name, value in layer.items()}
 
 
-def _chat_call_usage(response: Any) -> dict[str, int] | None:
-    """A chat completion's counts, read as ``Usage.from_model_response`` reads one, with its reasoning; None without
-    any."""
+def _chat_call_usage(response: Any) -> dict[str, Any] | None:
+    """A chat completion's counts, read as ``Usage.from_model_response`` reads one, with its reasoning and the
+    service tier the completion names beside its usage; None without any counts."""
     usage = response.get("usage") if isinstance(response, dict) else None
     if not isinstance(usage, dict) or not usage:
         return None
-    read = Usage.from_model_response(usage)
+    read = Usage.from_model_response(usage, service_tier=response.get("service_tier"))
     if read.input_tokens is None and read.output_tokens is None:
         return None
     reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
     return {"input_tokens": read.input_tokens, "output_tokens": read.output_tokens,
             "cache_read_tokens": read.cache_read_tokens, "cache_write_tokens": read.cache_write_tokens,
-            "reasoning_tokens": reasoning if isinstance(reasoning, int) else None}
+            "reasoning_tokens": reasoning if isinstance(reasoning, int) else None,
+            **{name: value for name in SERVICE_LEVEL_FIELDS if (value := getattr(read, name)) is not None}}
 
 
 def _answer(uploaded: Uploaded) -> dict[str, Any]:
@@ -919,7 +925,9 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
             {k: v for k, v in request.headers.items() if k.lower() not in _PROXY_DROP_REQ_HEADERS},
             route.project_id, route.task_id,
         )
-        body = await request.body()
+        body, textualized = _textualize_mislabeled_media(await request.body())
+        if textualized:
+            logger.info("gemini: sent %d tool files whose bytes aren't their declared type as text", textualized)
         status = None
         try:
             async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT_S) as client:
@@ -1049,3 +1057,73 @@ def build_app(agent: GeminiAgent) -> Starlette:
 app = build_app(agent_for_this_host())
 # agent-env's install/v1 deploys find the install parameters by importing this name from the image.
 AGENT_CARD = app.state.agentenv_a2a.card
+
+
+# How the file types Google parses begin; a file declaring one of these types that doesn't begin so is refused.
+_MEDIA_MAGIC = {
+    "application/pdf": lambda raw: raw.startswith(b"%PDF"),
+    "image/png": lambda raw: raw.startswith(b"\x89PNG"),
+    "image/jpeg": lambda raw: raw.startswith(b"\xff\xd8\xff"),
+    "image/gif": lambda raw: raw.startswith((b"GIF87a", b"GIF89a")),
+    "image/webp": lambda raw: raw.startswith(b"RIFF") and raw[8:12] == b"WEBP",
+}
+
+
+def _textualize_mislabeled_media(body: bytes) -> tuple[bytes, int]:
+    """The request body with each inlineData part whose bytes don't start as its declared type does turned into text,
+    and how many were. A top-level part becomes a text part; one inside a functionResponse's parts (which take only
+    data parts) moves into that response as ``attachments_as_text``. A body that isn't a JSON object comes back as it was."""
+    try:
+        request = json.loads(body)
+    except ValueError:
+        return body, 0
+    if not isinstance(request, dict):
+        return body, 0
+    changed = 0
+    for content in request.get("contents") or []:
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        for i, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            text = _mislabeled_media_text(part)
+            if text is not None:
+                parts[i] = {"text": text}
+                changed += 1
+                continue
+            response = part.get("functionResponse")
+            nested = response.get("parts") if isinstance(response, dict) else None
+            if not isinstance(nested, list):
+                continue
+            kept, texts = [], []
+            for inner in nested:
+                inner_text = _mislabeled_media_text(inner) if isinstance(inner, dict) else None
+                (texts if inner_text is not None else kept).append(inner_text if inner_text is not None else inner)
+            if texts:
+                response["parts"] = kept
+                if isinstance(response.get("response"), dict):
+                    response["response"]["attachments_as_text"] = texts
+                else:
+                    response["response"] = {"output": response.get("response"), "attachments_as_text": texts}
+                changed += len(texts)
+    return (json.dumps(request).encode() if changed else body), changed
+
+
+def _mislabeled_media_text(part: dict) -> str | None:
+    """The text to send in place of ``part``'s inlineData when its bytes aren't its declared type, else None."""
+    data = part.get("inlineData") or part.get("inline_data")
+    if not isinstance(data, dict):
+        return None
+    mime = str(data.get("mimeType") or data.get("mime_type") or "").lower()
+    magic = _MEDIA_MAGIC.get(mime)
+    if not magic:
+        return None
+    try:
+        raw = base64.b64decode(data.get("data") or "", validate=False)
+    except (ValueError, TypeError):
+        raw = b""
+    if magic(raw):
+        return None
+    return f"[The file declared as {mime} is not a valid {mime}; its {len(raw)} bytes, read as text:]\n" + raw.decode(
+        "utf-8", errors="replace")

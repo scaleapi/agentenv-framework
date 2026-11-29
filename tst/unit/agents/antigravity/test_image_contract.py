@@ -75,7 +75,7 @@ def test_the_requirements_are_the_protocol_floor_the_pinned_sdk_the_relays_http_
     requirements = [line for line in (AGENT_DIR / "requirements.txt").read_text().splitlines()
                     if line and not line.startswith("#")]
 
-    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.670",
+    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.676",
                             f"google-antigravity=={antigravity_bridge.SDK_VERSION}", "aiohttp>=3.9,<4", "certifi"]
     assert "pip install --no-cache-dir -r requirements.txt" in DOCKERFILE
     assert "-r app/requirements.txt" in INSTALL_SH

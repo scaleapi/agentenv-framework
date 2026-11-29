@@ -12,6 +12,7 @@ from pathlib import Path
 import agent_env
 import httpx
 import pytest
+from agentenv_protocol.a2a_agent import Usage
 from aiohttp import web
 
 _PATH = Path(agent_env.__file__).parent / "utils" / "model_relay" / "model_relay.py"
@@ -138,6 +139,47 @@ def test_each_shape_of_answer_is_read():
 
     assert [(usage.input_tokens, usage.output_tokens, usage.cache_read_tokens) for _, usage in calls.answered] == [
         (900, 7, 512), (803, 12, 800), (50, 5, None)]
+
+
+def test_each_shape_of_answer_names_its_service_level():
+    chat = json.dumps({"service_tier": "priority", "choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 5}})
+    chat_stream = ('data: {"service_tier": "default", "choices": [{"delta": {"content": "4"}}]}\n\n'
+                   'data: {"service_tier": "default", "choices": [], "usage": {"prompt_tokens": 9, '
+                   '"completion_tokens": 1}}\n\n')
+    responses = ('data: {"type": "response.created", "response": {"service_tier": "auto"}}\n\n'
+                 'data: {"type": "response.completed", "response": {"service_tier": "flex", "usage": '
+                 '{"input_tokens": 900, "output_tokens": 7}}}\n\n')
+    messages = ('data: {"type": "message_start", "message": {"usage": {"input_tokens": 3, "output_tokens": 1, '
+                '"service_tier": "standard"}}}\n\n'
+                'data: {"type": "message_delta", "usage": {"output_tokens": 12, "speed": "fast"}}\n\n')
+
+    async def exercise(client, root, endpoint):
+        for path in ("chat/completions", "chat/completions", "responses", "messages"):
+            await client.post(f"{root}/v1/{path}", json={})
+
+    _, calls, _ = _through_relay([(200, chat, "application/json"), (200, chat_stream, "text/event-stream"),
+                                  (200, responses, "text/event-stream"), (200, messages, "text/event-stream")],
+                                 exercise)
+
+    assert [(usage.service_tier, usage.speed) for _, usage in calls.answered] == [
+        ("priority", None), ("default", None), ("flex", None), ("standard", "fast")]
+
+
+@pytest.mark.parametrize("levels, expected", [
+    ([("default", None), ("standard", "standard")], ("default", "standard")),
+    ([("priority", None), ("default", None)], ("mixed", None)),
+    ([(None, None), (None, None)], (None, None)),
+], ids=["agree", "disagree", "none"])
+def test_a_turns_service_level_is_the_one_its_calls_agree_on(levels, expected):
+    calls = model_relay.Calls()
+    for tier, speed in levels:
+        calls.add(200, Usage(input_tokens=10, output_tokens=1, service_tier=tier, speed=speed), "gpt-4.1-mini")
+
+    usage = calls.usage(0)
+
+    assert (usage.service_tier, usage.speed) == expected
+    assert calls.service_level() == {name: level for name, level in zip(("service_tier", "speed"), expected) if level}
+    assert all(row.to_dict().keys().isdisjoint({"service_tier", "speed"}) for row in usage.models)
 
 
 def test_a_refused_call_counts_nothing_and_one_answered_without_usage_is_unknown():

@@ -152,6 +152,8 @@ class CodexResult:
     # flight when the bridge stopped it at its tool-call limit, timeout or stall is in neither count. A stop during a
     # tool call cut none: the response that asked for the tool was counted.
     unreported_calls: int = 0
+    # The service tier and speed the turn's model calls agree on, as its relay read their answers.
+    service_level: dict[str, str] = field(default_factory=dict)
 
 
 # Inactivity watchdog: if the CLI emits no output for this many seconds (e.g. a
@@ -782,6 +784,7 @@ async def _run_codex_once(
     max_turns: int | None = None,
     prior_tool_calls: int = 0,
     mcp_urls: Sequence[str] = (),
+    calls: Calls | None = None,
 ) -> CodexResult:
     # JSON Schema: codex's `--output-schema` flag takes a FILE PATH (unlike
     # claude-code's inline-JSON `--json-schema`). Write the inner schema to a
@@ -845,7 +848,7 @@ async def _run_codex_once(
     proc = None
     try:
         if (upstream := endpoint_root(os.environ)) is not None:
-            relay = await relays.enter_async_context(model_relay(upstream, Calls(), rewrite=env_date_rewrite))
+            relay = await relays.enter_async_context(model_relay(upstream, calls or Calls(), rewrite=env_date_rewrite))
             cmd += [arg for override in relayed_provider(relay) for arg in ("-c", override)]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1016,12 +1019,13 @@ async def _run_codex_attempts(
 
     `max_turns` bounds the turn's tool calls, each of which is one model request when the CLI sends no parallel calls,
     as for a model its catalog has no entry for; `model_requests` counts the requests from the rollout. The turn's
-    counts include its subagents' calls, read from their own rollouts. `mcp_urls` are the env's MCP servers, which
-    the CLI's MCP clients connect to.
+    counts include its subagents' calls, read from their own rollouts, and its service level what every attempt's relay
+    read from the answers (`calls`). `mcp_urls` are the env's MCP servers, which the CLI's MCP clients connect to.
     """
     deadline = time.monotonic() + timeout_s
     before = read_rollout(thread_id) or Rollout()
     subagent_baselines = _subagent_baselines(thread_id)
+    calls = Calls()
     retries_left = _configured_api_error_retries()
     attempt_prompt = prompt
     attempt_thread = thread_id
@@ -1054,6 +1058,7 @@ async def _run_codex_attempts(
             max_turns=max_turns,
             prior_tool_calls=tool_call_count,
             mcp_urls=mcp_urls,
+            calls=calls,
         )
         failure = _resumable_api_failure(result)
         tool_call_count += result.tool_call_count
@@ -1102,6 +1107,7 @@ async def _run_codex_attempts(
                 else:
                     result.threads = [ThreadCalls(after.model, dict(result.token_usage), result.model_requests)]
             _add_subagent_calls(result, subagent_baselines)
+            result.service_level = calls.service_level()
             return result
 
         first_failure = first_failure or result.error_detail

@@ -88,7 +88,7 @@ def test_the_requirements_are_the_protocol_floor_and_the_bridges_relays_and_inst
     requirements = [line for line in (AGENT_DIR / "requirements.txt").read_text().splitlines()
                     if line and not line.startswith("#")]
 
-    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.660", "jsonschema>=4.18,<5", "tomli-w==1.2.0",
+    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.676", "jsonschema>=4.18,<5", "tomli-w==1.2.0",
                             "aiohttp>=3.9,<4", "certifi", "brotli>=1.2,<2"]
 
 
