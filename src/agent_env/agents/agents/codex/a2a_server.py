@@ -593,7 +593,7 @@ def _usage(result: CodexResult, model: str | None = None) -> Usage:
     ``input_tokens`` holds the cached reads and writes, and the reasoning is part of ``output_tokens``. A turn the CLI
     gave no counts for, as one whose counters went back, reports none, its model requests counted in
     ``unreported_calls`` rather than as nothing used; a turn the bridge stopped counts there too the request that was in
-    flight, which the CLI never counted."""
+    flight, which the CLI never counted. The service tier and speed are the ones its relay read (``service_level``)."""
     counts = result.token_usage or {}
     details: dict[str, Any] = {}
     if result.model_requests is not None:
@@ -604,12 +604,12 @@ def _usage(result: CodexResult, model: str | None = None) -> Usage:
     if inputs is None or outputs is None:
         if result.model_requests or result.unreported_calls:
             details["unreported_calls"] = (result.model_requests or 0) + result.unreported_calls
-        return Usage(tool_call_count=result.tool_call_count, provider_details=details)
+        return Usage(tool_call_count=result.tool_call_count, **result.service_level, provider_details=details)
     if result.unreported_calls:
         details["unreported_calls"] = result.unreported_calls
     return Usage(tool_call_count=result.tool_call_count, total_tokens=inputs + outputs, input_includes_cache=True,
                  **{ours: counts.get(theirs) for ours, theirs in _COUNT_NAMES.items()},
-                 models=_by_model(result.threads, model), provider_details=details)
+                 models=_by_model(result.threads, model), **result.service_level, provider_details=details)
 
 
 def _by_model(threads: list[ThreadCalls], model: str | None) -> tuple[ModelUsage, ...]:

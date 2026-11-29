@@ -178,6 +178,7 @@ def test_a_turns_service_level_is_the_one_its_calls_agree_on(levels, expected):
     usage = calls.usage(0)
 
     assert (usage.service_tier, usage.speed) == expected
+    assert calls.service_level() == {name: level for name, level in zip(("service_tier", "speed"), expected) if level}
     assert all(row.to_dict().keys().isdisjoint({"service_tier", "speed"}) for row in usage.models)
 
 

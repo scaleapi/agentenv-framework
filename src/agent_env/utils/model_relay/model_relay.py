@@ -106,9 +106,13 @@ class Calls:
         flags = {usage.input_includes_cache for usage in usages}
         return Usage(tool_call_count=tool_call_count, **{name: total(name) for name in _COUNTS},
                      input_includes_cache=flags.pop() if len(flags) == 1 else None, models=self._by_model(model),
-                     **{name: agreed_service_level(getattr(usage, name) for usage in usages)
-                        for name in SERVICE_LEVEL_FIELDS},
-                     provider_details=details)
+                     **self.service_level(), provider_details=details)
+
+    def service_level(self) -> dict[str, str]:
+        """The service tier and speed the answered calls agree on (``agreed_service_level``), each left out when no
+        call named one."""
+        return {name: level for name in SERVICE_LEVEL_FIELDS
+                if (level := agreed_service_level(getattr(usage, name) for _, usage in self.answered)) is not None}
 
     def _by_model(self, configured: str | None) -> tuple[ModelUsage, ...]:
         """The answered calls' counts by model; none when a call named no model and the turn has none configured."""
