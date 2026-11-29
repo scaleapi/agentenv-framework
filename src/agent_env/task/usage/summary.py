@@ -1,8 +1,9 @@
 """A run's usage for people to read: its ledger (``ledger``) summed by role, then by model. An entry with per-model rows
 (``models``) splits along them; one without counts under its own model. Usage the map couldn't price is unpriced, never
 $0, and makes the cost a lower bound, as a partial or a still running entry does; a cost priced on an assumed rate
-(``cost_assumed``) makes it an upper bound, or a lower one for a guess that ``errs_low`` (``Assumed``). ``to_dict``
-gives a summary as JSON, the one shape every reader takes, with the ``bound`` word the CLI prints."""
+(``cost_assumed``) makes it an upper bound, a lower one for a guess that ``errs_low`` (``Assumed``), and both for one
+that errs either way. ``to_dict`` gives a summary as JSON, the one shape every reader takes, with the ``bound`` word
+the CLI prints."""
 
 from __future__ import annotations
 
@@ -20,8 +21,10 @@ if TYPE_CHECKING:
 
 # The order roles are shown in; any other comes after them.
 _ROLES = tuple(role.value for role in ModelRole)
-# The assumed rates that make a cost a lower bound; any other, an upper one.
+# The assumed rates that make a cost a lower bound, and those that make it only that; any other, one this version
+# doesn't know included, makes it an upper bound.
 _ERRS_LOW = frozenset(assumed.value for assumed in Assumed if assumed.errs_low)
+_ONLY_LOW = frozenset(assumed.value for assumed in Assumed if not assumed.errs_high)
 
 
 class Bound(StrEnum):
@@ -87,7 +90,7 @@ class Share:
         else:
             self.cost_usd = (self.cost_usd or 0.0) + cost
             values = part.get("cost_assumed") or ()
-            self.assumed = self.assumed or any(value not in _ERRS_LOW for value in values)
+            self.assumed = self.assumed or any(value not in _ONLY_LOW for value in values)
             self.assumed_low = self.assumed_low or any(value in _ERRS_LOW for value in values)
             self.cost_assumed.update(values)
         self.partial = self.partial or partial

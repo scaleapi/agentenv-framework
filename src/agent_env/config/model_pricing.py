@@ -15,7 +15,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar, Mapping, Optional
 
-from agentenv_protocol.a2a_agent import TTL_UNIT_PATTERN, TTL_UNITS, ttl_counts_in_seconds, ttl_label, ttl_sum
+from agentenv_protocol.a2a_agent import (
+    TTL_UNIT_PATTERN, TTL_UNITS, is_standard_tier, ttl_counts_in_seconds, ttl_label, ttl_sum,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,24 +54,31 @@ class ReportedBy(StrEnum):
 
 
 class Assumed(StrEnum):
-    """A guess a priced cost made. Most make it an upper bound; those that ``errs_low``, a lower bound: a sum of calls
-    one of which may have passed a long-context tier, priced at the base rates, and cache writes the usage didn't say
-    how long were kept, priced at the base write rate on a model that charges more for writes kept longer."""
+    """A guess a priced cost made. Most make it an upper bound (``errs_high``); some, a lower bound (``errs_low``): a
+    sum of calls one of which may have passed a long-context tier, priced at the base rates, and cache writes the
+    usage didn't say how long were kept, priced at the base write rate on a model that charges more for writes kept
+    longer. Calls off the standard service tier or speed, priced at the standard rates, err either way, as a priority
+    tier costs more and a flex tier less."""
 
     CACHE_READ_RATE = "cache_read_rate"
     CACHE_WRITE_RATE = "cache_write_rate"
     INPUT_EXCLUDES_CACHE = "input_excludes_cache"
     BELOW_CONTEXT_TIER = "below_context_tier"
     DEFAULT_CACHE_TTL = "default_cache_ttl"
+    STANDARD_SERVICE_TIER = "standard_service_tier"
 
     @property
     def errs_low(self) -> bool:
-        return self in (Assumed.BELOW_CONTEXT_TIER, Assumed.DEFAULT_CACHE_TTL)
+        return self in (Assumed.BELOW_CONTEXT_TIER, Assumed.DEFAULT_CACHE_TTL, Assumed.STANDARD_SERVICE_TIER)
+
+    @property
+    def errs_high(self) -> bool:
+        return self not in (Assumed.BELOW_CONTEXT_TIER, Assumed.DEFAULT_CACHE_TTL)
 
 
 class Unpriced(StrEnum):
-    """Why a cost has no figure: no model, no price in the map for the model, or no input and output token counts to
-    price."""
+    """Why a cost has no figure: no input and output token counts to price, whatever the model, or, with them, no model
+    or no price in the map for the model."""
 
     NO_MODEL = "no_model"
     NO_PRICE = "no_price"
@@ -194,7 +203,8 @@ class Tokens:
     outside its input, an upper bound. ``cache_write_ttl`` are the writes records said how long were kept, by those
     seconds, and ``unsplit_write`` the writes they didn't. ``prompt`` is the largest record's prompt, cache included,
     which decides whether a call may have passed a long-context tier, and ``one_call`` says the tokens are one model
-    call's, so a tier prices them exactly."""
+    call's, so a tier prices them exactly. ``off_standard`` says some record ran off the standard service tier or
+    speed (``is_standard_tier``)."""
 
     uncached_input: int
     output: int
@@ -205,6 +215,7 @@ class Tokens:
     unsplit_write: int = 0
     prompt: int = 0
     one_call: bool = False
+    off_standard: bool = False
 
     @classmethod
     def of(cls, usage: Mapping[str, Any], *, one_call: bool = False) -> Optional[Tokens]:
@@ -227,14 +238,16 @@ class Tokens:
         return cls(uncached_input=inputs - cached if counted else inputs, output=outputs, cache_read=read,
                    cache_write=write, assumed_uncached=not counted and includes is None and 0 < cached <= inputs,
                    cache_write_ttl=kept, unsplit_write=left, prompt=inputs if counted else inputs + cached,
-                   one_call=one_call)
+                   one_call=one_call, off_standard=not (is_standard_tier(usage.get("service_tier"))
+                                                        and is_standard_tier(usage.get("speed"))))
 
     def __add__(self, other: Tokens) -> Tokens:
         return Tokens(uncached_input=self.uncached_input + other.uncached_input, output=self.output + other.output,
                       cache_read=self.cache_read + other.cache_read, cache_write=self.cache_write + other.cache_write,
                       assumed_uncached=self.assumed_uncached or other.assumed_uncached,
                       cache_write_ttl=ttl_sum((self.cache_write_ttl, other.cache_write_ttl)) or {},
-                      unsplit_write=self.unsplit_write + other.unsplit_write, prompt=max(self.prompt, other.prompt))
+                      unsplit_write=self.unsplit_write + other.unsplit_write, prompt=max(self.prompt, other.prompt),
+                      off_standard=self.off_standard or other.off_standard)
 
 
 @dataclass(frozen=True)
@@ -286,7 +299,8 @@ def price(
     reported_by: ReportedBy,
 ) -> Cost:
     """The cost of ``tokens`` on ``model``, given the ``reported`` figure. The map's price comes before a harness's
-    figure, which is kept beside it, and after the figure the endpoint billed. Neither gives ``unpriced``."""
+    figure, which is kept beside it, and after the figure the endpoint billed. Neither gives ``unpriced``, saying
+    ``no_tokens`` whenever the tokens are missing, since no price could charge them."""
     listed = prices.lookup(model) if model else None
     as_reported = Cost(reported, CostStatus.REPORTED, reported_by.value, reported) if reported is not None else None
     as_priced = _priced(tokens, listed, prices.source, reported) if listed and tokens else None
@@ -295,7 +309,7 @@ def price(
     chosen = first or second
     if chosen is not None:
         return chosen
-    why = Unpriced.NO_MODEL if not model else Unpriced.NO_PRICE if listed is None else Unpriced.NO_TOKENS
+    why = Unpriced.NO_TOKENS if tokens is None else Unpriced.NO_MODEL if not model else Unpriced.NO_PRICE
     return Cost(None, CostStatus.UNPRICED, None, None, unpriced=why)
 
 
@@ -303,7 +317,7 @@ def _priced(tokens: Tokens, rates: ModelPrice, source: str, reported: Optional[f
     """``tokens`` at ``rates``, past any long-context tier as ``_tier_rates`` says. Writes a record said how long were
     kept are charged that time's rate (``ModelPrice.ttl_write_rate``); writes no record split, the base write rate,
     marked when the model charges more for any longer time. A cache rate the map lacks is taken as the input rate,
-    marked."""
+    marked, and tokens off the standard service tier or speed are charged the standard rates, marked."""
     rates, assumed = _tier_rates(tokens, rates)
     read_rate, write_rate = rates.cache_read, rates.cache_write
     if read_rate is None:
@@ -318,6 +332,8 @@ def _priced(tokens: Tokens, rates: ModelPrice, source: str, reported: Optional[f
         assumed.append(Assumed.INPUT_EXCLUDES_CACHE)
     if tokens.unsplit_write and any(rate > write_rate for rate in rates.cache_write_ttl_rates.values()):
         assumed.append(Assumed.DEFAULT_CACHE_TTL)
+    if tokens.off_standard:
+        assumed.append(Assumed.STANDARD_SERVICE_TIER)
     unit = {"input": rates.input, "output": rates.output, "cache_read": read_rate, "cache_write": write_rate}
     above: dict[str, int] = {}  # writes charged more than the base write rate, by how long they were kept
     writes = tokens.cache_write * write_rate

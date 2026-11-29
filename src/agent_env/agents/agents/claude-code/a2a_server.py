@@ -457,7 +457,8 @@ def _usage(result: ClaudeResult) -> Usage:
     rate. When it can't be (a resumed session this process hasn't run before), the counts are the `result` events',
     and the subagents' calls are counted in ``unreported_calls``, which makes the turn a lower bound. A run cut off
     before its `result` counts its model calls there too. The cache writes' 5-minute and 1-hour split and the
-    thinking tokens are kept in ``provider_details``."""
+    thinking tokens are kept in ``provider_details``, and the service tier and speed the `result` events agree on are
+    the turn's, ``mixed`` when they don't, read by ``Usage.from_model_response`` (a protocol before it ignores them)."""
     unreported = result.unreported_calls
     if not result.run_usage and not result.model_usage:
         details = {"unreported_calls": unreported + result.subagent_calls} if unreported + result.subagent_calls else {}
@@ -481,6 +482,9 @@ def _usage(result: ClaudeResult) -> Usage:
                                      for key in _CACHE_WRITE_SPLIT}
         thinking = total(lambda run: (run.get("output_tokens_details") or {}).get("thinking_tokens"))
         unreported += result.subagent_calls
+    for name in ("service_tier", "speed"):
+        if given := {run[name] for run in result.run_usage if isinstance(run.get(name), str) and run[name]}:
+            counted[name] = given.pop() if len(given) == 1 else "mixed"
     usage = Usage.from_model_response(counted)
     return replace(usage, tool_call_count=result.tool_call_count, cost_usd=cost, models=models, provider_details={
         **usage.provider_details, **({"unreported_calls": unreported} if unreported else {}),

@@ -277,3 +277,40 @@ def test_the_atif_turn_record_counts_the_turn_apart_from_its_cache_and_not_at_al
     lower_bound = replace(counted, provider_details={"unreported_calls": 2})
     assert a2a_server._turn_record(lower_bound) == {"type": "turn", "cost_usd": 0.2}
 
+
+def _tiered(results, *tiers):
+    return [{**result, **({"service_tier": tier} if tier is not None else {}),
+             **({"speed": speed} if speed is not None else {})} for result, (tier, speed) in zip(results, tiers)]
+
+
+@pytest.mark.parametrize("base", [{}, None], ids=["tally", "results"])
+def test_a_turn_keeps_the_service_tier_and_speed_its_results_agree_on(base):
+    usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_1, ("standard", "standard"), ("standard", None)),
+                                      model_usage=TALLY_1, session_base=base, subagent_calls=2))
+
+    assert (usage.service_tier, usage.speed) == ("standard", "standard")
+
+
+def test_results_that_disagree_give_mixed_and_results_without_them_give_none():
+    mixed = a2a_server._usage(_result(run_usage=_tiered(RESULTS_1, ("standard", "fast"), ("priority", "fast")),
+                                      model_usage=TALLY_1, session_base={}))
+    plain = a2a_server._usage(_result(run_usage=RESULTS_1, model_usage=TALLY_1, session_base={}))
+
+    assert (mixed.service_tier, mixed.speed) == ("mixed", "fast")
+    assert (plain.service_tier, plain.speed) == (None, None)
+
+
+def test_a_turn_off_the_standard_speed_records_it_on_its_entry_with_its_cost_marked(monkeypatch):
+    usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_2, ("standard", "fast")), model_usage=TALLY_2,
+                                      session_base=TALLY_1))
+    prices = PriceTable({HAIKU: ModelPrice(input=1.0, output=5.0, cache_read=0.1, cache_write=1.25)}, "litellm@test")
+    monkeypatch.setattr(usage_module, "litellm_prices", lambda: prices)
+    context = TaskStepContext()
+    steps = StepUsage(context, "solve")
+    steps.start(ModelRole.SOLVER, HAIKU, None)
+
+    steps.turn(ModelRole.SOLVER, TerminalResponse(response_text="", usage=usage))
+
+    [entry] = context.metadata["step_usage"]["solve"]
+    assert (entry["service_tier"], entry["speed"]) == ("standard", "fast")
+    assert entry["cost_assumed"] == ["standard_service_tier"]

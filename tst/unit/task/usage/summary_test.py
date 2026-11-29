@@ -103,6 +103,21 @@ def test_a_cost_priced_on_a_rate_that_errs_low_is_at_least_and_with_one_that_err
     assert cost_line(both).startswith("cost: estimated $0.0040 (solver m estimated $0.0040")
 
 
+def test_a_cost_priced_at_the_standard_rates_off_the_standard_tier_is_an_estimate_by_itself():
+    marked = _entry("solver", "m", 1000, 10, 0.004, cost_assumed=["standard_service_tier"])
+    summary = summarize([marked, _entry("judge", "j", 100, 1, 0.0001)])
+
+    assert summary.lower_bound and summary.upper_bound
+    assert _bounds(summary) == (Bound.ESTIMATED, [Bound.ESTIMATED, Bound.EXACT])
+    assert (summary.shares[0].assumed_low, summary.shares[0].assumed) == (True, True)
+    assert cost_line(summary).startswith("cost: estimated $0.0041 (solver m estimated $0.0040")
+
+
+def test_a_rate_this_version_doesnt_know_still_reads_as_an_upper_bound():
+    summary = summarize([_entry("solver", "m", 1000, 10, 0.004, cost_assumed=["a_later_guess"])])
+    assert _bounds(summary) == (Bound.AT_MOST, [Bound.AT_MOST])
+
+
 def test_a_per_model_row_priced_on_an_assumed_rate_bounds_its_own_share():
     rows = [{"model": "a", "input_tokens": 9, "output_tokens": 1, "cost_usd": 0.2,
              "cost_assumed": ["cache_write_rate"]},

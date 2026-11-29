@@ -283,3 +283,52 @@ def test_a_judges_call_cut_off_before_any_answered_starts_its_role_as_a_lower_bo
     assert (entry["turns"], entry["partial"], entry["cost_status"]) == (2, True, "priced")
     assert entry["cost_usd"] == pytest.approx(0.21)
 
+
+
+def _tiered_entry(*tiers: tuple) -> dict:
+    """A solver entry on gpt-4o-mini from one turn per (service tier, speed), each a million input tokens and a
+    hundred thousand output tokens."""
+    role = RoleUsage("solver", "gpt-4o-mini")
+    for tier, speed in tiers:
+        role.add(Usage(input_tokens=1_000_000, output_tokens=100_000, input_includes_cache=True, service_tier=tier,
+                       speed=speed))
+    return role.entry(PRICES)
+
+
+def test_an_entry_keeps_the_tier_and_speed_its_turns_agree_on_the_standard_names_counting_as_one():
+    entry = _tiered_entry(("standard", "standard"), ("default", None), (None, "standard"))
+
+    assert (entry["service_tier"], entry["speed"]) == ("standard", "standard")
+    assert entry["cost_usd"] == pytest.approx(3 * 0.21) and "cost_assumed" not in entry
+
+
+def test_turns_that_disagree_on_their_tier_give_mixed_and_a_cost_marked_as_an_estimate():
+    entry = _tiered_entry(("standard", "standard"), ("priority", "standard"))
+
+    assert (entry["service_tier"], entry["speed"]) == ("mixed", "standard")
+    assert entry["cost_usd"] == pytest.approx(2 * 0.21)
+    assert entry["cost_assumed"] == [Assumed.STANDARD_SERVICE_TIER.value]
+
+
+def test_one_turn_reporting_a_tier_beside_others_that_report_none_gives_its_tier():
+    entry = _tiered_entry((None, None), ("flex", "fast"))
+
+    assert (entry["service_tier"], entry["speed"]) == ("flex", "fast")
+    assert entry["cost_assumed"] == [Assumed.STANDARD_SERVICE_TIER.value]
+
+
+def test_turns_that_report_no_tier_or_speed_leave_both_out():
+    entry = _tiered_entry((None, None), (None, None))
+
+    assert "service_tier" not in entry and "speed" not in entry and "cost_assumed" not in entry
+
+
+def test_a_judge_call_records_the_tier_its_response_named_beside_its_usage_and_the_speed_in_it():
+    context = TaskStepContext()
+    usage = StepUsage(context, "talk")
+    usage.reply(ModelRole.JUDGE, ModelReply(
+        "{}", "judge-m", None, {"input_tokens": 50, "output_tokens": 5, "speed": "fast"},
+        Cost(0.002, CostStatus.REPORTED, "provider", 0.002), "priority"))
+
+    [entry] = context.metadata["step_usage"]["talk"]
+    assert (entry["service_tier"], entry["speed"]) == ("priority", "fast")

@@ -16,7 +16,10 @@ from pytest_socket import enable_socket
 
 from agent_env.config import model_call
 from agent_env.config.errors import ConfigError
+from agent_env.config.model import ModelRole
 from agent_env.config.model_pricing import litellm_prices
+from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.usage import StepUsage
 from tst.util.config import install_model_config
 
 _HOW = "judge_litellm_api_key in the run's overrides"
@@ -24,10 +27,12 @@ _USER = [{"role": "user", "content": "grade it"}]
 
 
 class _Endpoint(BaseHTTPRequestHandler):
-    """Answers OpenAI's chat completions and Anthropic's messages with ``usage``, and the ``billed`` header when set."""
+    """Answers OpenAI's chat completions and Anthropic's messages with ``usage``, and the ``billed`` header when set;
+    an OpenAI answer also carries ``top``'s keys beside its usage."""
 
     billed: str | None = None
     usage: dict = {}
+    top: dict = {}
 
     def log_message(self, *args) -> None:
         pass
@@ -40,7 +45,7 @@ class _Endpoint(BaseHTTPRequestHandler):
         else:
             answer = {"id": "c", "object": "chat.completion", "created": 0, "model": body.get("model"),
                       "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                                   "finish_reason": "stop"}], "usage": self.usage}
+                                   "finish_reason": "stop"}], "usage": self.usage, **self.top}
         data = json.dumps(answer).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -67,7 +72,7 @@ def endpoint():
     finally:
         server.shutdown()
         server.server_close()
-        _Endpoint.billed, _Endpoint.usage = None, {}
+        _Endpoint.billed, _Endpoint.usage, _Endpoint.top = None, {}, {}
 
 
 def _configure(monkeypatch, base_url: str | None) -> None:
@@ -108,6 +113,47 @@ async def test_a_call_no_one_billed_is_priced_from_litellms_map(monkeypatch, end
     assert reply.cost.status == "priced" and reply.cost.source == litellm_prices().source
     assert reply.cost.usd == pytest.approx(usd, rel=1e-9) and reply.cost.reported_usd is None
     assert reply.usage["completion_tokens"] == usage.get("completion_tokens", usage.get("output_tokens"))
+
+
+def _judge_entry(reply: model_call.ModelReply) -> dict:
+    context = TaskStepContext()
+    StepUsage(context, "grade").reply(ModelRole.JUDGE, reply)
+    [entry] = context.metadata["step_usage"]["grade"]
+    return entry
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_calls_tier_and_speed_reach_its_entry_and_mark_its_price(monkeypatch, endpoint):
+    reply = await _call(monkeypatch, endpoint, "claude-sonnet-4-6", billed=None,
+                        usage={**_ANTHROPIC_USAGE, "service_tier": "priority", "speed": "fast"})
+    standard = await _call(monkeypatch, endpoint, "claude-sonnet-4-6", billed=None,
+                           usage={**_ANTHROPIC_USAGE, "service_tier": "standard", "speed": "standard"})
+
+    assert reply.cost.usd == pytest.approx(standard.cost.usd, rel=1e-9)
+    assert reply.cost.fields()["cost_assumed"] == ["standard_service_tier"] and not standard.cost.assumed
+    entry = _judge_entry(reply)
+    assert (entry["service_tier"], entry["speed"], entry["cost_assumed"]) == ("priority", "fast",
+                                                                              ["standard_service_tier"])
+    assert (_judge_entry(standard)["service_tier"], "cost_assumed" in _judge_entry(standard)) == ("standard", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier, marked", [("flex", True), ("default", False)])
+async def test_an_openai_responses_top_level_tier_is_kept_and_reaches_its_entry(monkeypatch, endpoint, tier, marked):
+    _Endpoint.top = {"service_tier": tier}
+    reply = await _call(monkeypatch, endpoint, "gpt-4.1-mini", billed=None, usage=_OPENAI_USAGE)
+
+    assert reply.service_tier == tier and reply.fields()["service_tier"] == tier
+    assert ("cost_assumed" in reply.fields()) is marked
+    assert _judge_entry(reply)["service_tier"] == tier
+
+
+@pytest.mark.asyncio
+async def test_a_response_naming_no_tier_records_none(monkeypatch, endpoint):
+    reply = await _call(monkeypatch, endpoint, "gpt-4.1-mini", billed=None, usage=_OPENAI_USAGE)
+
+    assert reply.service_tier is None and "service_tier" not in reply.fields()
+    assert "service_tier" not in _judge_entry(reply)
 
 
 @pytest.mark.asyncio
