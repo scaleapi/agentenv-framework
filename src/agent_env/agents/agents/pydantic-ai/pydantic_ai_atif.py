@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import base64
 import json
-from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
@@ -80,7 +79,7 @@ class PydanticAIAtif(Adapter):
 
     def __init__(self, turn: Any) -> None:
         self._seq = 0
-        self._ids: Counter[str] = Counter()
+        self._ids: set[str] = set()
         self._new_task()
 
     def _new_task(self) -> None:
@@ -216,8 +215,11 @@ class PydanticAIAtif(Adapter):
         """A call under its own id, or, for an id the document already holds, as some models reuse ids across turns
         and runs and even within a response, that id numbered; each occurrence stays open until a return answers it."""
         native_id = part["tool_call_id"]
-        self._ids[native_id] += 1
-        call_id = native_id if self._ids[native_id] == 1 else f"{native_id}#{self._ids[native_id]}"
+        call_id, n = native_id, 1
+        while call_id in self._ids:
+            n += 1
+            call_id = f"{native_id}#{n}"
+        self._ids.add(call_id)
         self._open.setdefault((run, native_id), []).append(call_id)
         arguments = _arguments(part.get("args"))
         if part.get("tool_name") == DELEGATE_TOOL:

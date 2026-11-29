@@ -24,7 +24,6 @@ from __future__ import annotations
 import base64
 import binascii
 import re
-from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -199,7 +198,7 @@ class OpenCodeAtif(Adapter):
     def __init__(self, turn: Any) -> None:
         self._seq = 0
         self._subagents: set[str] = set()
-        self._ids: Counter[str] = Counter()
+        self._ids: set[str] = set()
         self._new_task()
 
     def _new_task(self) -> None:
@@ -438,8 +437,12 @@ class OpenCodeAtif(Adapter):
         """A call's id in the document: its own, or, for an id the document already holds, as an endpoint may reuse
         ids across calls (vLLM's ``functions.<name>:<index>``), that id numbered. The CLI prints a call with its result
         and keys a response's calls by id, so the number is this occurrence's alone."""
-        self._ids[native_id] += 1
-        return native_id if self._ids[native_id] == 1 else f"{native_id}#{self._ids[native_id]}"
+        call_id, n = native_id, 1
+        while call_id in self._ids:
+            n += 1
+            call_id = f"{native_id}#{n}"
+        self._ids.add(call_id)
+        return call_id
 
     def _spawn(self, call_id: str, state: dict[str, Any], metadata: dict[str, Any], child: _Child, turn: Any) -> None:
         """The sub-agent a task call ran: its session, its steps with the calls made beside them before each, the last

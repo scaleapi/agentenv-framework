@@ -463,6 +463,18 @@ def test_a_call_of_one_response_under_the_id_of_one_that_ended_before_it_is_numb
     assert results_by_call(kit.document) == {BASH: ("one\n", None), f"{BASH}#2": ("two\n", None)}
 
 
+
+def test_a_repeated_call_id_skips_a_number_the_endpoint_already_gave_as_an_id():
+    """An endpoint's own ids may already look numbered: a repeat takes the next number free, never a duplicate."""
+    feed = Feed().turn().call().start("msg_1").tool("msg_1", f"{BASH}#2", output="one\n")
+    feed.tool("msg_1", BASH, output="two\n").tool("msg_1", BASH, output="three\n").finish("msg_1", "tool-calls")
+    feed.call(1030, 23).start("msg_2").text("msg_2", "ok")
+    kit = run(feed.finish("msg_2", inputs=430, output=23), finals=["ok"])
+
+    assert call_ids(kit.document) == [[f"{BASH}#2", BASH, f"{BASH}#3"], []]
+    assert {call_id: content for call_id, (content, _) in results_by_call(kit.document).items()} == {
+        f"{BASH}#2": "one\n", BASH: "two\n", f"{BASH}#3": "three\n"}
+
 def test_an_id_a_later_task_of_the_context_gives_again_is_numbered_and_so_is_the_sub_agent_it_resumes():
     """Each task's ids are its own, but the session's next task gets the same ones back."""
     read = "functions.read:0"

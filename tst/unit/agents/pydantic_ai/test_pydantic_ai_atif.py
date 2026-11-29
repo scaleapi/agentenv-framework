@@ -270,6 +270,19 @@ def test_a_tool_returns_outcome_is_its_results_status(outcome, status):
     assert profile_of(result).get("status") == status
 
 
+
+def test_a_repeated_call_id_skips_a_number_the_endpoint_already_gave_as_an_id():
+    """An endpoint's own ids may already look numbered: a repeat takes the next number free, never a duplicate."""
+    feed = Feed().native(request(prompt("go")), response(call("call_0#2"), call("call_0")),
+                         request(returned("call_0#2", "one"), returned("call_0", "two")), response(call("call_0")),
+                         request(returned("call_0", "three")), response(text("done")))
+    steps = agent_steps(run(feed.ending("done")).document)
+
+    assert [[c["tool_call_id"] for c in step.get("tool_calls") or ()] for step in steps] == [
+        ["call_0#2", "call_0"], ["call_0#3"], []]
+    assert [[(r["source_call_id"], r["content"]) for r in results(step)] for step in steps[:2]] == [
+        [("call_0#2", "one"), ("call_0", "two")], [("call_0#3", "three")]]
+
 def test_a_return_that_isnt_text_is_the_json_the_model_was_sent():
     refused = [{"type": "missing", "loc": ["command"], "msg": "Field required", "input": {"nope": 1}}]
     feed = Feed().native(request(prompt("go")), response(call("call_1", nope=1), call("call_2", "list_files")),

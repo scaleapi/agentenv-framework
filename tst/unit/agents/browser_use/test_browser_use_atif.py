@@ -297,6 +297,18 @@ def test_a_call_id_the_endpoint_reuses_in_a_task_is_numbered_and_each_result_goe
     assert steps[2]["message"] == "Example Domain"
 
 
+
+def test_a_repeated_call_id_skips_a_number_the_endpoint_already_gave_as_an_id():
+    """An endpoint's own ids may already look numbered: a repeat takes the next number free, never a duplicate."""
+    feed = Feed().response(call("call_0#2"), call("call_0")).request(Feed.part("call_0#2", "one"),
+                                                                       Feed.part("call_0", "two"))
+    feed.response(call("call_0")).returned("call_0", "three")
+    document = run(finished(feed, call_id="done_0")).document
+    found = results_by_call(document)
+
+    assert tool_calls(document) == ["call_0#2", "call_0", "call_0#3", "done_0"]
+    assert [found[call_id][0][1] for call_id in ("call_0#2", "call_0", "call_0#3")] == ["one", "two", "three"]
+
 def test_a_call_id_an_earlier_task_of_the_context_used_is_numbered():
     first = finished(Feed(run="run-1").response(call("functions.python:0")).returned("functions.python:0", "one"),
                      call_id="functions.finish:0")

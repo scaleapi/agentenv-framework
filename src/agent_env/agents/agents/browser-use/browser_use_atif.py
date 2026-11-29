@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import base64
 import json
-from collections import Counter
 from datetime import datetime
 from typing import Any
 
@@ -73,7 +72,7 @@ class BrowserUseAtif(Adapter):
 
     def __init__(self, turn: Any) -> None:
         self._seq = 0
-        self._ids: Counter[str] = Counter()
+        self._ids: set[str] = set()
         self._new_task()
 
     def _new_task(self) -> None:
@@ -191,8 +190,12 @@ class BrowserUseAtif(Adapter):
     def _call_id(self, native_id: str) -> str:
         """A call under its own id, or, for an id the document holds already, that id numbered: an OpenAI-compatible
         endpoint can reuse ids, as vLLM's ``functions.<name>:<index>`` repeat in every response."""
-        self._ids[native_id] += 1
-        return native_id if self._ids[native_id] == 1 else f"{native_id}#{self._ids[native_id]}"
+        call_id, n = native_id, 1
+        while call_id in self._ids:
+            n += 1
+            call_id = f"{native_id}#{n}"
+        self._ids.add(call_id)
+        return call_id
 
     def _key(self, kind: str) -> str:
         """A step key of the context's own, not the provider's response id, which can repeat: Ollama's OpenAI route
