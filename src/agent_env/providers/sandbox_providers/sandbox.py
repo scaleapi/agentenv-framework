@@ -52,6 +52,7 @@ CURL_RETRY_FLAGS = "--retry 5 --retry-all-errors --retry-delay 1"
 # Docker label on what a step starts on a sandbox's Docker host (containers, images, networks), valued with the
 # sandbox id, so a sandbox that shares its host (the local one) can remove its own when it terminates.
 SANDBOX_LABEL = "agentenv.sandbox"
+MAX_TCP_PORT = 65535
 
 # At most this many image signs in flight per event loop: each holds a worker thread, for up to a
 # remote signer's whole retry window, and a connection from its session's pool.
@@ -695,7 +696,7 @@ def port_bindings(host_ips: Iterable[str], host_port: int, container_port: int) 
 def checked_port(port: object) -> int:
     """``port``, refused unless it's a TCP port: ports go into shell and compose text as they are."""
     if not is_port(port):
-        raise ValueError(f"a port is an integer from 1 to 65535, not {port!r}")
+        raise ValueError(f"a port is an integer from 1 to {MAX_TCP_PORT}, not {port!r}")
     return port
 
 
@@ -705,11 +706,12 @@ def port_problems(field: str, ports: object) -> list[str]:
         return []
     if not isinstance(ports, list):
         return [f"{field} is a list of ports, not {ports!r}"]
-    return [f"{field} {port!r} isn't a port, an integer from 1 to 65535" for port in ports if not is_port(port)]
+    return [f"{field} {port!r} isn't a port, an integer from 1 to {MAX_TCP_PORT}"
+            for port in ports if not is_port(port)]
 
 
 def is_port(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= MAX_TCP_PORT
 
 
 async def _once_more(sandbox: VmSandbox, script: str, what: str, *, unless: tuple[str, ...] = ()) -> None:
