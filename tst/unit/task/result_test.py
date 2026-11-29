@@ -420,25 +420,44 @@ def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_status_and_resul
     assert (stored.status, [entry["result"] for entry in stored.result]) == ("running", ["graded"])
 
 
-def test_a_cancel_mark_the_store_didnt_take_isnt_followed_by_a_result_that_would_fail_the_same_way(monkeypatch):
-    tried = []
-    monkeypatch.setattr(result_module, "record_run_result", lambda *args, **kwargs: tried.append(kwargs))
-    for taken in (False, True):
-        monkeypatch.setattr(task_store, "record_task_cancelled", lambda *args, **kwargs: taken)
-        record_cancelled_run("i", "Ctrl-C", "2026-11-29 12:00 UTC", [], TaskStepContext())
-    assert [kwargs["cancelled"] for kwargs in tried] == [True]
+def test_a_cancelled_run_is_marked_with_its_result_in_one_write(local_stores, monkeypatch):
+    """Status and result never disagree, and a running run, a completed one and a later attempt's each take what they
+    should: cancelled and cancelled, completed and cancelled, and nothing."""
+    writes = []
+    real = task_store.TaskInstanceStore.record_task_cancelled_sync
+    monkeypatch.setattr(task_store.TaskInstanceStore, "record_task_cancelled_sync",
+                        lambda self, *args, **kwargs: writes.append(args) or real(self, *args, **kwargs))
+    running, completed, newer = (register_task_instance("t", 1, 1) for _ in range(3))
+    get_task_instance_store()._doc_store.update(task_store.TASK_INSTANCES_COLLECTION,
+                                                task_store.Filter.of(instance_id=completed.instance_id),
+                                                task_store.UpdateSpec(set={"status": "completed"}))
+    register_task_instance("t", 1, 1, instance_id=newer.instance_id)  # attempt 1 owns it now
+
+    for instance in (running, completed, newer):
+        record_cancelled_run(instance.instance_id, "Ctrl-C", "2026-11-29 12:00 UTC", [], TaskStepContext(),
+                             attempt_epoch=0)
+
+    stored = [find_task_instance(i.instance_id) for i in (running, completed, newer)]
+    assert [(i.status, _results_of(i)) for i in stored] == [
+        ("cancelled", ["cancelled"]), ("completed", ["cancelled"]), ("running", [])]
+    assert len(writes) == 3
+
+
+def _results_of(instance):
+    return [entry["result"] for entry in instance.result]
 
 
 @pytest.mark.asyncio
-async def test_a_result_that_didnt_land_isnt_followed_by_the_cancel(monkeypatch):
-    """The store is down: the run's result write gives up, and the cancel that came meanwhile isn't tried after it."""
+async def test_the_cancel_follows_a_result_write_answered_as_failed(monkeypatch):
+    """A write answered as failed may have landed, so the cancel is recorded after it whatever its answer."""
     release, calls = threading.Event(), []
 
-    def down(*args, **kwargs):
+    def answered_failed(*args, **kwargs):
         calls.append(kwargs)
-        release.wait(10)
+        if len(calls) == 1:
+            release.wait(10)
 
-    monkeypatch.setattr(result_module, "record_run_result", down)
+    monkeypatch.setattr(result_module, "record_run_result", answered_failed)
     end = asyncio.ensure_future(record_run_end("i", [], TaskStepContext(), 0))
     await _until(lambda: calls, "result write")
     end.cancel()
@@ -446,4 +465,4 @@ async def test_a_result_that_didnt_land_isnt_followed_by_the_cancel(monkeypatch)
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await end
-    assert len(calls) == 1
+    assert [kwargs.get("cancelled", False) for kwargs in calls] == [False, True]

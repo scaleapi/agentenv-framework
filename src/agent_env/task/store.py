@@ -326,7 +326,12 @@ def _task_filter(task_id: str, task_version: int | None) -> Filter:
 def _owns(doc: dict, attempt_epoch: int | None) -> bool:
     """Whether a terminal write may change ``doc``: the run hasn't completed, and no attempt later than
     ``attempt_epoch`` owns it."""
-    return doc.get("status") != "completed" and (attempt_epoch is None or doc.get("attempt_epoch", 0) <= attempt_epoch)
+    return doc.get("status") != "completed" and _owns_attempt(doc, attempt_epoch)
+
+
+def _owns_attempt(doc: dict, attempt_epoch: int | None) -> bool:
+    """Whether no attempt later than ``attempt_epoch`` owns ``doc``."""
+    return attempt_epoch is None or doc.get("attempt_epoch", 0) <= attempt_epoch
 
 
 _STEP_USAGE_PATH = f"context.metadata.{STEP_USAGE_KEY}"
@@ -863,22 +868,23 @@ class TaskInstanceStore:
 
     def record_task_cancelled_sync(
         self, instance_id: str, reason: str, completed_at_utc: str, attempt_epoch: int | None = None,
-        usage: list[dict] | None = None,
+        usage: list[dict] | None = None, result: list[dict] | None = None,
     ) -> None:
         """Mark a run cancelled, over the ``failed`` its unwinding recorded, but never a completed one, nor one a
         later attempt than ``attempt_epoch`` owns. ``usage``, the entries of the steps that ran, joins the ledger
-        either way."""
+        either way. ``result``, the run's cancelled result, is set in the same write unless a later attempt owns the
+        instance, a completed run's included, since a run cancelled as it ended is taken as cancelled."""
         self._end_write(instance_id, usage or [],
                         lambda doc: {"status": "cancelled", "error": reason, "completed_at_utc": completed_at_utc},
-                        owns=lambda doc: _owns(doc, attempt_epoch))
+                        owns=lambda doc: _owns(doc, attempt_epoch),
+                        also=None if result is None else lambda doc: (
+                            {RESULT_KEY: result} if _owns_attempt(doc, attempt_epoch) else {}))
 
     def record_result_sync(self, instance_id: str, result: list[dict], attempt_epoch: int | None = None) -> bool:
         """Set the run's ``result``, unless an attempt later than ``attempt_epoch`` owns the instance; whether it was set.
         It replaces the result a run that ended before recorded, as a resumed run ends again."""
         def _mutate(doc: dict) -> UpdateSpec | None:
-            if attempt_epoch is not None and doc.get("attempt_epoch", 0) > attempt_epoch:
-                return None
-            return UpdateSpec(set={RESULT_KEY: result})
+            return UpdateSpec(set={RESULT_KEY: result}) if _owns_attempt(doc, attempt_epoch) else None
 
         return compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
                                 _mutate, counter_field=_REV) is not None
@@ -907,14 +913,15 @@ class TaskInstanceStore:
                          counter_field=_REV)
 
     def _end_write(self, instance_id: str, usage: list[dict], fields: Callable[[dict], dict], *,
-                   owns: Callable[[dict], bool]) -> None:
-        """A write that ends a run or an attempt, a CAS: ``fields`` of the document when ``owns`` it, and ``usage``, the
-        entries of the attempt the write ends, merged into the ledger either way, since they were spent."""
+                   owns: Callable[[dict], bool], also: Callable[[dict], dict] | None = None) -> None:
+        """A write that ends a run or an attempt, a CAS: ``fields`` of the document when ``owns`` it, ``also``'s whatever
+        ``owns`` says, and ``usage``, the entries of the attempt the write ends, merged into the ledger either way, since
+        they were spent."""
         def _mutate(doc: dict) -> UpdateSpec | None:
-            spent = ledger_fields(doc, usage)
+            kept = {**(also(doc) if also else {}), **ledger_fields(doc, usage)}
             if not owns(doc):
-                return UpdateSpec(set=spent) if spent else None
-            return UpdateSpec(set={**fields(doc), **spent})
+                return UpdateSpec(set=kept) if kept else None
+            return UpdateSpec(set={**fields(doc), **kept})
 
         compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
                          counter_field=_REV)
@@ -1148,15 +1155,16 @@ async def record_task_failure(
 
 def record_task_cancelled(
     instance_id: str, reason: str, completed_at_utc: str, attempt_epoch: int | None = None,
-    usage: list[dict] | None = None,
+    usage: list[dict] | None = None, result: list[dict] | None = None,
 ) -> bool:
-    """Write a cancelled run's terminal state, with ``usage`` for its ledger, retried like ``record_task_failure``;
-    whether the store took the write, a guard refusing it included. It logs a write that keeps failing rather than
-    raising. Synchronous: ``run_bundle`` calls it once its event loop has closed."""
+    """Write a cancelled run's terminal state, with ``usage`` for its ledger and ``result`` in the same write, retried
+    like ``record_task_failure``; whether the store answered that it took the write, a guard refusing it included. It
+    logs a write that keeps failing rather than raising. Synchronous: ``run_bundle`` calls it once its event loop has
+    closed."""
     store = get_task_instance_store()
 
     def mark() -> bool:
-        store.record_task_cancelled_sync(instance_id, reason, completed_at_utc, attempt_epoch, usage)
+        store.record_task_cancelled_sync(instance_id, reason, completed_at_utc, attempt_epoch, usage, result)
         return True
 
     return _retried(mark, False, f"record the cancellation of instance_id={instance_id}")

@@ -124,18 +124,19 @@ async def record_run_end(instance_id: str, steps: Sequence[TaskStep], context: T
                          error: Optional[BaseException] = None) -> None:
     """Record how the run ended, on a thread, so a slow store holds up no other run. A cancel can't stop that write:
     the run is then recorded cancelled after it, as every caller of a run that raises ``CancelledError`` takes it, and
-    the cancel is raised. Whichever side sees the other second records the cancel, and a second cancel only cuts the
-    wait short. A result that didn't land, as when the store is down, isn't followed by another that would fail the
-    same way: the result is left missing, logged. A worker that awaits the result writes itself would reopen that
+    the cancel is raised. Whichever side sees the other second records the cancel, whatever the first write was
+    answered, since a write answered as failed may have landed; a second cancel only cuts the wait short. With the store
+    reachable the result agrees with how the caller takes the run; with it down the result may be missing, or the run's
+    own if that write landed unanswered, both logged. A worker that awaits the result writes itself would reopen that
     window, so it calls this."""
-    lock, seen = threading.Lock(), {"cancelled": False, "done": False, "landed": False}
+    lock, seen = threading.Lock(), {"cancelled": False, "done": False}
 
     def write() -> None:
-        landed = record_run_result(instance_id, steps, context, error=error, attempt_epoch=attempt_epoch) is not None
+        record_run_result(instance_id, steps, context, error=error, attempt_epoch=attempt_epoch)
         with lock:
-            seen.update(done=True, landed=landed)
+            seen["done"] = True
             cancelled = seen["cancelled"]
-        if cancelled and landed:
+        if cancelled:
             record_run_result(instance_id, steps, context, cancelled=True, attempt_epoch=attempt_epoch)
 
     writing = asyncio.ensure_future(asyncio.to_thread(write))
@@ -144,7 +145,7 @@ async def record_run_end(instance_id: str, steps: Sequence[TaskStep], context: T
     except asyncio.CancelledError:
         with lock:
             seen["cancelled"] = True
-            follow = seen["done"] and seen["landed"]
+            follow = seen["done"]
         if follow:
             writing = asyncio.ensure_future(asyncio.to_thread(
                 record_run_result, instance_id, steps, context, cancelled=True, attempt_epoch=attempt_epoch))
@@ -156,11 +157,9 @@ async def record_run_end(instance_id: str, steps: Sequence[TaskStep], context: T
 def record_cancelled_run(instance_id: str, reason: str, completed_at_utc: str, steps: Sequence[TaskStep],
                          context: TaskStepContext, *, attempt_epoch: Optional[int] = None,
                          usage: Optional[list[dict]] = None) -> None:
-    """Mark the run cancelled with ``reason``, its ``usage`` joining the ledger, and record its ``cancelled`` result,
-    unless an attempt later than ``attempt_epoch`` owns the instance. When the store didn't take the mark, as when it
-    is down, the result isn't tried too, which would fail the same way: it is left missing, logged. Synchronous: a
-    bundle calls it once its event loop has closed."""
-    if _store.record_task_cancelled(instance_id, reason, completed_at_utc, attempt_epoch, usage):
-        record_run_result(instance_id, steps, context, cancelled=True, attempt_epoch=attempt_epoch)
-    else:
-        logger.warning("The cancelled result of %s wasn't tried: the store didn't take its cancel mark", instance_id)
+    """Mark the run cancelled with ``reason``, its ``usage`` joining the ledger, and its ``cancelled`` result, in one
+    write, so the two never disagree and a store that is down costs one write's retries, unless an attempt later than
+    ``attempt_epoch`` owns the instance. A completed run's status stays, its result is set: a run cancelled as it ended
+    is taken as cancelled. Synchronous: a bundle calls it once its event loop has closed."""
+    entry = grade_version(steps, context, cancelled=True)
+    _store.record_task_cancelled(instance_id, reason, completed_at_utc, attempt_epoch, usage, [entry])
