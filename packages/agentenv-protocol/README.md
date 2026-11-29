@@ -1399,8 +1399,8 @@ the profile's spec, and `fixtures/` holds its canonical examples. The package ne
   first number the document hasn't, `<native_id>#2`, `#3` and on. The call's result names that id, so an adapter keeps
   which of its calls a result answers.
 - **Values as agents' records give them.** `timestamp_ms` writes a time given in epoch milliseconds as `timestamp`
-  writes one; `decode_base64` and `decode_data_url` give back the bytes of strict base64 text and of a
-  `data:<type>;base64,...` URL, with its media type, for `turn.media`. Each returns None for a value it doesn't read.
+  writes one; `decode_base64` and `decode_data_url` give back the bytes of base64 text and of a
+  `data:<type>;base64,...` URL, read with `b64decode(validate=True)`, with its media type, for `turn.media`. Each returns None for a value it doesn't read.
 - **The runner** (`AdapterRun`, `replay`) feeds one A2A context's records through one adapter instance, a task at a
   time. It writes each task's user step from its `TurnContext`, and the final response once, with the task's
   terminal state on its last step. Its `page()` is the live view, built when it's read: closed steps only, so a

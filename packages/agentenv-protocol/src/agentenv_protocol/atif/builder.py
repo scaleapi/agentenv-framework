@@ -99,8 +99,8 @@ def timestamp_ms(value: Any) -> str | None:
 
 
 def decode_base64(value: Any) -> bytes | None:
-    """The bytes standard base64 text holds, checked strictly: nothing but its alphabet, padded as it should be. None
-    for any other value."""
+    """The bytes standard base64 text holds, read as ``base64.b64decode(value, validate=True)`` reads it: a character
+    outside the alphabet, or padding it refuses, is no bytes. None for any other value too."""
     if not isinstance(value, str):
         return None
     try:
