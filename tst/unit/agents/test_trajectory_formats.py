@@ -13,14 +13,15 @@ import agent_env
 AGENTS_DIR = Path(agent_env.__file__).parent / "agents" / "agents"
 #: Each bundled agent's native format, and where its tests import the module holding its agent class.
 #: The agents with an ATIF adapter, whose cards offer atif/1 beside native.
-SERVES_ATIF = {"antigravity", "browser-use", "claude-code", "codex", "gemini", "hermes", "letta-code", "opencode",
-               "openhands", "pi", "pydantic-ai"}
+SERVES_ATIF = {"antigravity", "browser-use", "claude-code", "codex", "gemini", "grok-build", "hermes", "letta-code",
+               "opencode", "openhands", "pi", "pydantic-ai"}
 AGENTS = {
     "antigravity": ("antigravity-sdk/1", "tst.unit.agents.antigravity.agent", "a2a_server"),
     "browser-use": ("browser-use-messages/1", "tst.unit.agents.browser_use.agent", "a2a_server"),
     "claude-code": ("claude-code-stream-json/1", "tst.unit.agents.claude_code.agent", "a2a_server"),
     "codex": ("codex-exec-json/1", "tst.unit.agents.codex.agent", "a2a_server"),
     "gemini": ("gemini-stream-json/1", "tst.unit.agents.gemini.agent", "a2a_server"),
+    "grok-build": ("grok-streaming-json/1", "tst.unit.agents.grok_build.agent", "a2a_server"),
     "hermes": ("hermes-hook-events/1", "tst.unit.agents.hermes.agent", "a2a_server"),
     "letta-code": ("letta-code-events/1", "tst.unit.agents.letta_code.agent", "a2a_server"),
     "opencode": ("opencode-events/1", "tst.unit.agents.opencode.agent", "a2a_server"),

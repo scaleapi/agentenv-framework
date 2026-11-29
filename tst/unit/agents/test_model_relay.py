@@ -216,6 +216,63 @@ def test_a_sink_that_raises_leaves_the_call_answered_and_counted():
     assert [usage.input_tokens for _, usage in calls.answered] == [20948]
 
 
+def _sunk(answers, exercise, **relay_options):
+    """``_through_relay`` with a sink: returns the records it was handed and the calls."""
+    records = []
+    endpoint, calls = Endpoint(), model_relay.Calls(sink=records.append)
+    endpoint.answers = list(answers)
+
+    async def run():
+        runner, upstream = await _serve(endpoint)
+        try:
+            async with model_relay.model_relay(upstream, calls, **relay_options) as root:
+                async with httpx.AsyncClient(timeout=10) as client:
+                    await exercise(client, root)
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run())
+    return records, calls
+
+
+def test_what_describe_says_of_each_calls_request_joins_its_record_but_never_over_its_own_fields():
+    seen = []
+
+    def describe(headers, body):
+        seen.append((headers.get("X-Grok-Session-Id"), json.loads(body)["model"]))
+        return {"grok": {"session": headers.get("x-grok-session-id")}, "outcome": "forged"}
+
+    async def exercise(client, root):
+        await _chat(client, root, **{"x-grok-session-id": "s1"})
+        await _chat(client, root, **{"x-grok-session-id": "s2"})
+        await client.get(f"{root}/v1/models")
+
+    records, calls = _sunk([(200, CLAUDE_STREAM, "text/event-stream"), (503, "busy", "text/plain"),
+                            (200, "{}", "application/json")], exercise, describe=describe,
+                           headers={"authorization": "Bearer sk-relay"})
+
+    assert seen == [("s1", "m"), ("s2", "m")]
+    assert [(record["grok"], record["outcome"], record["status"]) for record in records] == [
+        ({"session": "s1"}, "answered", 200), ({"session": "s2"}, "refused", 503)]
+    assert records[0]["usage"]["input_tokens"] == 20948 and records[0]["type"] == "agentenv.model_call"
+    assert (len(calls.answered), calls.refused) == (1, 1)
+
+
+def test_a_describe_that_raises_is_logged_and_leaves_the_record_as_it_was(caplog):
+    def describe(headers, body):
+        raise KeyError("x-grok-session-id")
+
+    async def exercise(client, root):
+        assert (await _chat(client, root)).text == CLAUDE_STREAM
+
+    records, calls = _sunk([(200, CLAUDE_STREAM, "text/event-stream")], exercise, describe=describe)
+
+    (record,) = records
+    assert set(record) == {"type", "via", "model", "status", "outcome", "usage", "started", "timestamp"}
+    assert record["outcome"] == "answered" and [usage.input_tokens for _, usage in calls.answered] == [20948]
+    assert "the model relay's describe failed" in caplog.text
+
+
 def test_a_call_whose_cli_hung_up_before_the_answer_began_is_still_counted():
     """Only the wait for the answer times out, so a slow connect under load isn't taken for the hang-up, and the call
     is waited for until the relay has counted it."""

@@ -58,9 +58,10 @@ class Calls:
     clock: Callable[[], datetime] = utc_now
 
     def add(self, status: int | None, usage: Usage | None, model: str | None = None, *,
-            started: datetime | None = None) -> None:
+            started: datetime | None = None, extra: Mapping[str, Any] | None = None) -> None:
         """A call that ended with ``status`` (None when it had none), the usage its answer carried and the model its
-        request named."""
+        request named. ``extra``, what the relay's ``describe`` said of the call's request, joins its record, never
+        over a field the record has of its own."""
         if status is None or status >= 400:
             self.refused += 1
             outcome = "refused"
@@ -80,6 +81,8 @@ class Calls:
         if started is not None:
             record["started"] = stamp(started)
         record["timestamp"] = stamp(self.clock())
+        if extra:
+            record = {**extra, **record}
         try:
             self.sink(record)
         except Exception:
@@ -198,7 +201,9 @@ def answer_usage(answer: bytes) -> Usage | None:
 @asynccontextmanager
 async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str] | None = None,
                       models: list[str] | None = None,
-                      rewrite: Callable[[bytes], Awaitable[bytes]] | None = None) -> AsyncIterator[str]:
+                      rewrite: Callable[[bytes], Awaitable[bytes]] | None = None,
+                      describe: Callable[[Mapping[str, str], bytes], dict[str, Any]] | None = None,
+                      ) -> AsyncIterator[str]:
     """Serve a relay to ``upstream``, the endpoint's API root, on loopback, and yield its root, which takes the
     endpoint's paths after it (``<root>/v1/chat/completions``). Its path names a token of its own, so a process left
     from another turn reaches no other turn's relay. Each model call it forwards is added to ``calls`` once its answer
@@ -206,7 +211,10 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
     endpoint's credentials need never reach the CLI; without them, the CLI's are forwarded. ``models`` is the list a
     ``GET .../models`` is answered with, sparing a CLI that lists them the endpoint's whole catalog. ``rewrite`` takes
     each model call's request body and gives the one to forward; what it raises is the call's answer, a 400 with a
-    ``Refusal``'s reason or the error's name, which no CLI retries as it would a 500, and the call goes no further."""
+    ``Refusal``'s reason or the error's name, which no CLI retries as it would a 500, and the call goes no further.
+    ``describe`` takes each model call's request headers and body as the CLI sent them and gives what joins the call's
+    record for ``calls``' sink, such as the CLI session a header names; one that raises is logged, and the record goes
+    without it."""
     token = secrets.token_hex(16)
     async with ClientSession(timeout=ClientTimeout(total=None)) as client:
         async def forward(request: web.Request) -> web.StreamResponse:
@@ -221,10 +229,16 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
             # Answered as sent, so its usage can be read.
             outgoing["accept-encoding"] = "identity"
             call = request.method == "POST" and path.rstrip("/").endswith(_CALL_ROUTES)
-            status, reader, body = None, AnswerReader(), b""
+            status, reader, body, extra = None, AnswerReader(), b"", None
             started = calls.clock() if call and calls.sink is not None else None
             try:
                 body = await request.read()
+                if started is not None and describe is not None:
+                    try:
+                        extra = describe(request.headers, body)
+                    except Exception:
+                        logger.warning("the model relay's describe failed; this call's record goes without it",
+                                       exc_info=True)
                 if call and rewrite is not None:
                     try:
                         body = await rewrite(body)
@@ -264,7 +278,7 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                 raise
             finally:
                 if call:
-                    calls.add(status, reader.usage(), _request_model(body), started=started)
+                    calls.add(status, reader.usage(), _request_model(body), started=started, extra=extra)
 
         app = web.Application(client_max_size=_MAX_REQUEST_BYTES)
         app.router.add_route("*", "/{token}/{path:.*}", forward)
