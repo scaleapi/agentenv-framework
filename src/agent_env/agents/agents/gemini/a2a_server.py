@@ -9,6 +9,7 @@ turns use `gemini -r <uuid>` to resume.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -919,7 +920,9 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
             {k: v for k, v in request.headers.items() if k.lower() not in _PROXY_DROP_REQ_HEADERS},
             route.project_id, route.task_id,
         )
-        body = await request.body()
+        body, textualized = _textualize_mislabeled_media(await request.body())
+        if textualized:
+            logger.info("gemini: sent %d tool files whose bytes aren't their declared type as text", textualized)
         status = None
         try:
             async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT_S) as client:
@@ -1049,3 +1052,74 @@ def build_app(agent: GeminiAgent) -> Starlette:
 app = build_app(agent_for_this_host())
 # agent-env's install/v1 deploys find the install parameters by importing this name from the image.
 AGENT_CARD = app.state.agentenv_a2a.card
+
+
+# The leading bytes of the file types Google parses as such; a file declaring one of these types without them is refused.
+_MEDIA_MAGIC = {
+    "application/pdf": (b"%PDF",),
+    "image/png": (b"\x89PNG",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+    "image/webp": (b"RIFF",),
+}
+_MEDIA_TEXT_LIMIT = 200_000
+
+
+def _textualize_mislabeled_media(body: bytes) -> tuple[bytes, int]:
+    """The request body with each inlineData part whose bytes don't start as its declared type does turned into text,
+    and how many were. A top-level part becomes a text part; one inside a functionResponse's parts (which take only
+    data parts) moves into that response as ``attachments_as_text``. A body that isn't a JSON object comes back as it was."""
+    try:
+        request = json.loads(body)
+    except ValueError:
+        return body, 0
+    if not isinstance(request, dict):
+        return body, 0
+    changed = 0
+    for content in request.get("contents") or []:
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        for i, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            text = _mislabeled_media_text(part)
+            if text is not None:
+                parts[i] = {"text": text}
+                changed += 1
+                continue
+            response = part.get("functionResponse")
+            nested = response.get("parts") if isinstance(response, dict) else None
+            if not isinstance(nested, list):
+                continue
+            kept, texts = [], []
+            for inner in nested:
+                inner_text = _mislabeled_media_text(inner) if isinstance(inner, dict) else None
+                (texts if inner_text is not None else kept).append(inner_text if inner_text is not None else inner)
+            if texts:
+                response["parts"] = kept
+                if isinstance(response.get("response"), dict):
+                    response["response"]["attachments_as_text"] = texts
+                else:
+                    response["response"] = {"output": response.get("response"), "attachments_as_text": texts}
+                changed += len(texts)
+    return (json.dumps(request).encode() if changed else body), changed
+
+
+def _mislabeled_media_text(part: dict) -> str | None:
+    """The text to send in place of ``part``'s inlineData when its bytes aren't its declared type, else None."""
+    data = part.get("inlineData") or part.get("inline_data")
+    if not isinstance(data, dict):
+        return None
+    mime = str(data.get("mimeType") or data.get("mime_type") or "").lower()
+    magic = _MEDIA_MAGIC.get(mime)
+    if not magic:
+        return None
+    try:
+        raw = base64.b64decode(data.get("data") or "", validate=False)
+    except (ValueError, TypeError):
+        raw = b""
+    if raw.startswith(magic):
+        return None
+    content = raw.decode("utf-8", errors="replace")[:_MEDIA_TEXT_LIMIT]
+    return f"[The file declared as {mime} is not a valid {mime}; its {len(raw)} bytes, read as text:]\n{content}"
