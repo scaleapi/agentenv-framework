@@ -1,5 +1,5 @@
-"""deploy_sandbox's ports go into the sandbox's publish and firewall commands, so a task naming one that isn't a TCP
-port is refused when it loads."""
+"""deploy_sandbox's ports go into the sandbox's publish and firewall commands, so one that isn't a TCP port is a config
+problem: running its bundle, task create and validate, and lint refuse the task before it runs."""
 
 import pytest
 
