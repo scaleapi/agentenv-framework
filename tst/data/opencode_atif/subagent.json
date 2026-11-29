@@ -1,0 +1,433 @@
+{
+ "scenario": "subagent",
+ "cli": "1.17.18",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-opencode-subagent",
+    "task_id": "382a192a-9b43-4f92-a3f6-e531002a12c0",
+    "message_id": "b330af00cf744a34968f5b598395b48e",
+    "agent_name": "OpenCode",
+    "agent_version": "1.0.0",
+    "agent_model": "anthropic/claude-haiku-4-5",
+    "started_at": "2026-11-28T17:28:39.541733Z",
+    "inbound": [
+     "Use your task tool to start a general sub-agent that runs `wc -l /etc/passwd` and reports the count back to you. Then reply with only that number."
+    ],
+    "state": "completed",
+    "final": [
+     "I'll start a general sub-agent to run that command and report back the line count.\n21"
+    ],
+    "ended_at": "2026-11-28T17:28:46.320524Z"
+   },
+   "native": [
+    {
+     "type": "step_start",
+     "timestamp": 1795886922234,
+     "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+     "part": {
+      "id": "prt_22333b9f4001bkj9r493LuOv3M",
+      "messageID": "msg_22333b547001au2IYm9aJtxr9S",
+      "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+      "type": "step-start"
+     }
+    },
+    {
+     "type": "text",
+     "timestamp": 1795886923400,
+     "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+     "part": {
+      "id": "prt_22333b9f8001AdIQekdc6Xb0WH",
+      "messageID": "msg_22333b547001au2IYm9aJtxr9S",
+      "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+      "type": "text",
+      "text": "I'll start a general sub-agent to run that command and report back the line count.",
+      "time": {
+       "start": 1795886922232,
+       "end": 1795886923397
+      }
+     }
+    },
+    {
+     "type": "tool_use",
+     "timestamp": 1795886925093,
+     "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+     "part": {
+      "type": "tool",
+      "tool": "task",
+      "callID": "toolu_vrtx_01UHYRcCE8x7PLsKpYaRo1FC",
+      "state": {
+       "status": "completed",
+       "input": {
+        "subagent_type": "general",
+        "description": "Count lines in /etc/passwd",
+        "prompt": "Run the command `wc -l /etc/passwd` and report back only the numerical count of lines (the number before the filename)."
+       },
+       "output": "<task id=\"ses_ddccc4191ffeva2My27OZNPpCW\" state=\"completed\">\n<task_result>\n21\n</task_result>\n</task>",
+       "metadata": {
+        "parentSessionId": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+        "sessionId": "ses_ddccc4191ffeva2My27OZNPpCW",
+        "model": {
+         "modelID": "anthropic/claude-haiku-4-5",
+         "providerID": "litellm"
+        },
+        "truncated": false
+       },
+       "title": "Count lines in /etc/passwd",
+       "time": {
+        "start": 1795886923378,
+        "end": 1795886925081
+       }
+      },
+      "id": "prt_22333bae30010IL6WnVjZC74Xq",
+      "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+      "messageID": "msg_22333b547001au2IYm9aJtxr9S"
+     }
+    },
+    {
+     "type": "step_finish",
+     "timestamp": 1795886925093,
+     "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+     "part": {
+      "id": "prt_22333c51b0014nMowi0D4o4yMS",
+      "reason": "tool-calls",
+      "messageID": "msg_22333b547001au2IYm9aJtxr9S",
+      "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+      "type": "step-finish",
+      "tokens": {
+       "total": 9492,
+       "input": 9349,
+       "output": 143,
+       "reasoning": 0,
+       "cache": {
+        "write": 0,
+        "read": 0
+       }
+      },
+      "cost": 0
+     }
+    },
+    {
+     "type": "step_start",
+     "timestamp": 1795886925633,
+     "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+     "part": {
+      "id": "prt_22333c73b00109aHpW0QlKrab4",
+      "messageID": "msg_22333c522001axduaoWDKxHtfH",
+      "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+      "type": "step-start"
+     }
+    },
+    {
+     "type": "text",
+     "timestamp": 1795886925785,
+     "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+     "part": {
+      "id": "prt_22333c73e001ltrfjpn5Il9V9S",
+      "messageID": "msg_22333c522001axduaoWDKxHtfH",
+      "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+      "type": "text",
+      "text": "21",
+      "time": {
+       "start": 1795886925630,
+       "end": 1795886925692
+      }
+     }
+    },
+    {
+     "type": "step_finish",
+     "timestamp": 1795886925785,
+     "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+     "part": {
+      "id": "prt_22333c77f001Io4JurWWElbV6k",
+      "reason": "stop",
+      "messageID": "msg_22333c522001axduaoWDKxHtfH",
+      "sessionID": "ses_ddccc4ca5ffecrvP7IMjGK0zbH",
+      "type": "step-finish",
+      "tokens": {
+       "total": 9552,
+       "input": 202,
+       "output": 4,
+       "reasoning": 0,
+       "cache": {
+        "write": 0,
+        "read": 9346
+       }
+      },
+      "cost": 0
+     }
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "model": "anthropic/claude-haiku-4-5",
+      "effort": null
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-haiku-4-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 604,
+       "output_tokens": 14,
+       "total_tokens": 618,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:28:41.089Z",
+      "timestamp": "2026-11-28T17:28:41.716Z"
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-haiku-4-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 9349,
+       "output_tokens": 143,
+       "total_tokens": 9492,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 9346,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:28:41.517Z",
+      "timestamp": "2026-11-28T17:28:43.363Z"
+     },
+     "after": 1
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-haiku-4-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 8420,
+       "output_tokens": 59,
+       "total_tokens": 8479,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 8417,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:28:43.415Z",
+      "timestamp": "2026-11-28T17:28:44.206Z"
+     },
+     "after": 2
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-haiku-4-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 8498,
+       "output_tokens": 4,
+       "total_tokens": 8502,
+       "cache_read_tokens": 8417,
+       "cache_write_tokens": 75,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:28:44.491Z",
+      "timestamp": "2026-11-28T17:28:45.067Z"
+     },
+     "after": 2
+    },
+    {
+     "name": "subagents",
+     "record": {
+      "type": "agentenv.opencode_session",
+      "session": "ses_ddccc4191ffeva2My27OZNPpCW",
+      "events": [
+       {
+        "type": "step_start",
+        "timestamp": 1795886924038,
+        "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW",
+        "part": {
+         "type": "step-start",
+         "id": "prt_22333c105001QnHwtmAOzq6e0l",
+         "messageID": "msg_22333be8a0012Z3covJjqRTk7o",
+         "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW"
+        }
+       },
+       {
+        "type": "tool_use",
+        "timestamp": 1795886924428,
+        "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW",
+        "part": {
+         "type": "tool",
+         "tool": "bash",
+         "callID": "toolu_vrtx_014ckAFx1aDJo2ASbZ6p36s1",
+         "state": {
+          "status": "completed",
+          "input": {
+           "command": "wc -l /etc/passwd"
+          },
+          "output": "21 /etc/passwd\n",
+          "metadata": {
+           "output": "21 /etc/passwd\n",
+           "exit": 0,
+           "truncated": false
+          },
+          "title": "wc -l /etc/passwd",
+          "time": {
+           "start": 1795886924269,
+           "end": 1795886924427
+          }
+         },
+         "id": "prt_22333c111001iQAJ7pHBnkh8mL",
+         "messageID": "msg_22333be8a0012Z3covJjqRTk7o",
+         "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW"
+        }
+       },
+       {
+        "type": "step_finish",
+        "timestamp": 1795886924433,
+        "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW",
+        "part": {
+         "reason": "tool-calls",
+         "type": "step-finish",
+         "tokens": {
+          "total": 8479,
+          "input": 8420,
+          "output": 59,
+          "reasoning": 0,
+          "cache": {
+           "write": 0,
+           "read": 0
+          }
+         },
+         "cost": 0,
+         "id": "prt_22333c28f0017BSUZabNrwSfnx",
+         "messageID": "msg_22333be8a0012Z3covJjqRTk7o",
+         "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW"
+        }
+       },
+       {
+        "type": "step_start",
+        "timestamp": 1795886924994,
+        "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW",
+        "part": {
+         "type": "step-start",
+         "id": "prt_22333c4c0001VYjf2s6WgOi08k",
+         "messageID": "msg_22333c2980011oBCqZVCGk5n6a",
+         "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW"
+        }
+       },
+       {
+        "type": "text",
+        "timestamp": 1795886925070,
+        "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW",
+        "part": {
+         "type": "text",
+         "text": "21",
+         "time": {
+          "start": 1795886924995,
+          "end": 1795886925069
+         },
+         "id": "prt_22333c4c3001PX9yP0naKa4Gm5",
+         "messageID": "msg_22333c2980011oBCqZVCGk5n6a",
+         "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW"
+        }
+       },
+       {
+        "type": "step_finish",
+        "timestamp": 1795886925072,
+        "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW",
+        "part": {
+         "reason": "stop",
+         "type": "step-finish",
+         "tokens": {
+          "total": 8502,
+          "input": 81,
+          "output": 4,
+          "reasoning": 0,
+          "cache": {
+           "write": 0,
+           "read": 8417
+          }
+         },
+         "cost": 0,
+         "id": "prt_22333c50f00102gUMsPkk0t64D",
+         "messageID": "msg_22333c2980011oBCqZVCGk5n6a",
+         "sessionID": "ses_ddccc4191ffeva2My27OZNPpCW"
+        }
+       }
+      ]
+     },
+     "after": 2
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-haiku-4-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 9548,
+       "output_tokens": 4,
+       "total_tokens": 9552,
+       "cache_read_tokens": 9346,
+       "cache_write_tokens": 197,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:28:45.119Z",
+      "timestamp": "2026-11-28T17:28:45.665Z"
+     },
+     "after": 5
+    }
+   ],
+   "usage": {
+    "tool_call_count": 1,
+    "input_tokens": 36419,
+    "output_tokens": 224,
+    "total_tokens": 36643,
+    "cache_read_tokens": 17763,
+    "cache_write_tokens": 18035,
+    "cache_write_ttl_tokens": {
+     "5m": 18035
+    },
+    "input_includes_cache": true,
+    "models": [
+     {
+      "model": "anthropic/claude-haiku-4-5",
+      "calls": 5,
+      "input_tokens": 36419,
+      "output_tokens": 224,
+      "cache_read_tokens": 17763,
+      "cache_write_tokens": 18035,
+      "input_includes_cache": true,
+      "cache_write_ttl_tokens": {
+       "5m": 18035
+      }
+     }
+    ],
+    "provider_details": {
+     "model_calls": 5
+    }
+   }
+  }
+ ]
+}

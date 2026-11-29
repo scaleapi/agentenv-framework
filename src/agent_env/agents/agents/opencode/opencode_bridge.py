@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -57,6 +58,11 @@ OUTPUT_TOKEN_MAX_ENV = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"
 # under $HOME so host-mode instances don't share session state.
 SESSIONS_ROOT = os.environ.get("OPENCODE_SESSIONS_ROOT") or os.path.join(os.environ.get("HOME", "/data"), "sessions")
 _CLI_TIMEOUT_S = 120
+# Where the CLI keeps a context's sessions under its data dir, a sub-agent's with the rest (opencode-ai 1.17.18).
+SESSION_STORE = Path("share") / "opencode" / "opencode.db"
+# The event the CLI prints for each kind of part it prints.
+_PART_EVENTS = {"step-start": "step_start", "reasoning": "reasoning", "text": "text", "tool": "tool_use",
+                "step-finish": "step_finish"}
 
 # The CLI version OpenCodeTool names the tools of; a test holds it to package.json's opencode-ai.
 TOOLS_CLI_VERSION = "1.17.18"
@@ -511,7 +517,8 @@ def _resumable_failure(result: OpencodeResult) -> str | None:
     return result.error if any(marker in result.error.lower() for marker in _RESUMABLE_ERROR_MARKERS) else None
 
 
-async def run_opencode(prompt: str, context_id: str, **kwargs) -> OpencodeResult:
+async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[str, dict], None] | None = None,
+                       event_callback: Callable[[dict], None] | None = None, **kwargs) -> OpencodeResult:
     """Run one turn, ``_run_opencode``'s, with OpenCode's provider pointed at a model relay of the turn's own, which
     counts every model call the CLI makes: its steps', its subagents' sessions', its compaction's, its title's and its
     answered retries'. The turn's usage is theirs, a call answered without usage counted as unreported. The relay
@@ -519,19 +526,29 @@ async def run_opencode(prompt: str, context_id: str, **kwargs) -> OpencodeResult
 
     A turn the endpoint cut short by breaking a stream (``_resumable_failure``) is resumed in its session, up to
     ``OPENCODE_API_ERROR_RETRIES`` times (2 by default) while what is left of ``timeout_s`` and of ``max_turns`` allows;
-    its result holds every attempt's events, tool calls and steps."""
+    its result holds every attempt's events, tool calls and steps.
+
+    ``aux_callback``, given when the task builds an atif/1 copy, gets the ATIF adapter's aux records: the turn's model
+    and effort (``turn``), then each call the relay forwards as it ends (``calls``), on the real time the CLI's events
+    are on, each sub-agent session a task call ran, before that call's event (``subagents``), and each resume, before
+    its attempt starts (``attempt``); and the CLI prints the model's reasoning too."""
     timeout_s = kwargs.pop("timeout_s", 600)
     max_turns = kwargs.pop("max_turns", None)
     deadline = time.monotonic() + timeout_s
     retries_left = _configured_api_error_retries()
-    calls = Calls()
+    calls = Calls() if aux_callback is None else Calls(sink=lambda record: aux_callback("calls", record))
+    if aux_callback is not None:
+        aux_callback("turn", {"type": "agentenv.turn", "model": kwargs.get("model") or DEFAULT_MODEL,
+                              "effort": kwargs.get("effort")})
+        event_callback = _feeding_subagents(context_data_dir(context_id) / SESSION_STORE, aux_callback, event_callback)
+    feeding = {"event_callback": event_callback, "thinking": aux_callback is not None}
     trajectory: list[dict] = []
     tool_calls = steps = 0
     attempts = 1
     first_failure: str | None = None
     async with model_relay(_base_url(os.environ).removesuffix("/v1"), calls, rewrite=env_date_rewrite) as relay:
         result = await _run_opencode(prompt, context_id, base_url=relay, timeout_s=timeout_s, max_turns=max_turns,
-                                     **kwargs)
+                                     **feeding, **kwargs)
         while True:
             trajectory += result.trajectory
             tool_calls += result.tool_call_count
@@ -554,9 +571,11 @@ async def run_opencode(prompt: str, context_id: str, **kwargs) -> OpencodeResult
                            f"{backoff}s with {int(budget_left)}s of the original {timeout_s}s left")
             await asyncio.sleep(backoff)
             attempts += 1
+            if aux_callback is not None:
+                aux_callback("attempt", {"type": "agentenv.attempt", "attempt": attempts})
             # The attachments are in the session already.
             result = await _run_opencode(
-                _RESUME_PROMPT, context_id, base_url=relay,
+                _RESUME_PROMPT, context_id, base_url=relay, **feeding,
                 **{**kwargs, "session_id": result.session_id, "attachment_paths": None, "max_turns": max_turns,
                    "steps_done": steps,
                    "timeout_s": max(int(deadline - time.monotonic()) - _DEADLINE_HEADROOM_S, 1)})
@@ -567,6 +586,59 @@ async def run_opencode(prompt: str, context_id: str, **kwargs) -> OpencodeResult
                      error=error[:ERROR_MESSAGE_LIMIT] if error else None)
     result.usage = calls.usage(tool_calls, kwargs.get("model"))
     return result
+
+
+def spawned_session(event: dict) -> tuple[str, int, int] | None:
+    """The sub-agent session an ended task call's event names, and when the call started and ended."""
+    part = event.get("part") if isinstance(event.get("part"), dict) else {}
+    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+    times = state.get("time") or {}
+    session, start, end = metadata.get("sessionId"), times.get("start"), times.get("end")
+    ended = state.get("status") in ("completed", "error")
+    if event.get("type") == "tool_use" and part.get("tool") == "task" and ended and isinstance(session, str) \
+            and isinstance(start, int) and isinstance(end, int):
+        return session, start, end
+    return None
+
+
+def subagent_events(store: Path, session: str, since: int, until: int) -> list[dict]:
+    """The events the CLI would print for a sub-agent session's steps from ``since`` to ``until``, the run of the task
+    call that ended, as it prints its root session's: their parts, read from the session store, where that run left
+    them final. A later run of the session, which a bridge reading behind the CLI finds there too, isn't the call's."""
+    query = ("SELECT message.data, part.id, part.message_id, part.time_updated, part.data FROM part"
+             " JOIN message ON message.id = part.message_id"
+             " WHERE part.session_id = ? AND message.time_created BETWEEN ? AND ?"
+             " ORDER BY message.time_created, message.id, part.id")
+    with contextlib.closing(sqlite3.connect(f"{store.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+        rows = db.execute(query, (session, since, until)).fetchall()
+    events = []
+    for message, part_id, message_id, at, data in rows:
+        part = json.loads(data)
+        kind = _PART_EVENTS.get(part.get("type"))
+        if kind is not None and json.loads(message).get("role") == "assistant":
+            events.append({"type": kind, "timestamp": at, "sessionID": session,
+                           "part": {**part, "id": part_id, "messageID": message_id, "sessionID": session}})
+    return events
+
+
+def _feeding_subagents(store: Path, aux_callback: Callable[[str, dict], None],
+                       event_callback: Callable[[dict], None] | None) -> Callable[[dict], None]:
+    """``event_callback``, the aux records of the sub-agent session an ended task call ran handed over first. A store
+    that can't be read leaves the copy that session's calls alone, never the turn."""
+    def on_event(event: dict) -> None:
+        if (spawned := spawned_session(event)) is not None:
+            try:
+                events = subagent_events(store, *spawned)
+            except (sqlite3.Error, ValueError):
+                logger.warning("could not read sub-agent session %s from %s; the atif/1 copy has only its calls",
+                               spawned[0], store, exc_info=True)
+            else:
+                aux_callback("subagents", {"type": "agentenv.opencode_session", "session": spawned[0],
+                                           "events": events})
+        if event_callback is not None:
+            event_callback(event)
+    return on_event
 
 
 async def _run_opencode(
@@ -592,6 +664,7 @@ async def _run_opencode(
     steps_done: int = 0,
     base_url: str | None = None,
     max_output_tokens: int | None = None,
+    thinking: bool = False,
 ) -> OpencodeResult:
     """Run one `opencode run` turn in ``workspace``, its provider calling ``base_url``, the endpoint's when None. ``event_callback`` gets each JSON event as the CLI prints it:
     exactly the events of the returned trajectory, in order. ``builtin_tools`` selects the CLI's own tools, and
@@ -604,7 +677,8 @@ async def _run_opencode(
     ``steps_done`` before it against the limit.
 
     ``max_output_tokens`` raises or lowers the output tokens, reasoning included, one model request may produce; None
-    keeps OpenCode's default of 32,000."""
+    keeps OpenCode's default of 32,000. ``thinking`` has the CLI print the model's reasoning too, as ``reasoning``
+    events."""
     model = model or DEFAULT_MODEL
     attribution = _attribution_headers(project_id, task_id)
     if attribution:
@@ -640,6 +714,8 @@ async def _run_opencode(
     # Were a positional message added, it must come before --file: the message is a variadic positional and --file
     # is an array flag, so yargs would swallow a message after --file into the file array ("File not found: <prompt>").
     cmd = ["opencode", "run", "--format", "json", "--model", f"litellm/{model}", "--dir", workspace]
+    if thinking:
+        cmd.append("--thinking")
     if session_id:
         cmd += ["-s", session_id]
     for path in (attachment_paths or []):
