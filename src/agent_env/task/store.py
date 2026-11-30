@@ -28,7 +28,7 @@ from agent_env.task.step_journal import (
     commit_ordered,
     replay_context,
 )
-from agent_env.task.run_records import RunLock, RunRuntime
+from agent_env.task.run_records import RunLock, RunRuntime, Stage
 from agent_env.task.usage.ledger import LEDGER_KEY, TOTAL_KEY, ahead, entries_of, ledger_fields, total
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.context_ops import ContextUpdateOps
@@ -52,10 +52,13 @@ _GENERATION = "run_generation"
 RESULT_KEY = "result"
 # What ran each attempt and what it read (``agent_env.task.run_records``): an entry per attempt a process started, by its
 # ``attempt_epoch``, kept across re-registers so a resume's entries sit beside the first run's. Only the record writes
-# touch them, under a counter of their own, so they never make the instance's other writers retry, nor those them.
-RUNTIME_KEY = "runtime"
-LOCK_KEY = "lock"
+# touch them, under a counter of their own, which the instance's other writers never check, nor these theirs; a store
+# that conditions a write on the whole document, as DynamoDB's does, still has a write that lands between another's
+# read and write retry it, without losing either.
+RUNTIMES_KEY = "runtimes"
+RUN_LOCKS_KEY = "run_locks"
 _RUN_RECORDS_REV = "run_records_rev"
+_R = TypeVar("_R", RunRuntime, RunLock)
 # Where a submitter names the eval slot a run fills, in ``context.metadata``: ``{eval_instance_id, slot, attempt}``,
 # which registering the run keeps as the instance's own fields.
 EVAL_SLOT_KEY = "eval_slot"
@@ -212,8 +215,8 @@ class TaskInstance:
     # A grade version per grading of the run, oldest first; empty until the run ends.
     result: list[dict] = field(default_factory=list)
     # An entry per attempt a process started, by attempt_epoch: the code that ran it and what it was asked and read.
-    runtime: list[RunRuntime] = field(default_factory=list)
-    lock: list[RunLock] = field(default_factory=list)
+    runtimes: list[RunRuntime] = field(default_factory=list)
+    run_locks: list[RunLock] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> TaskInstance:
@@ -238,9 +241,22 @@ class TaskInstance:
             slot=data.get("slot"),
             attempt=data.get("attempt"),
             result=data.get(RESULT_KEY) or [],
-            runtime=[RunRuntime.from_dict(entry) for entry in data.get(RUNTIME_KEY) or []],
-            lock=[RunLock.from_dict(entry) for entry in data.get(LOCK_KEY) or []],
+            runtimes=_readable(data, RUNTIMES_KEY, RunRuntime),
+            run_locks=_readable(data, RUN_LOCKS_KEY, RunLock),
         )
+
+
+def _readable(data: dict, key: str, record: type[_R]) -> list[_R]:
+    """The entries under ``key`` this version can read; one it can't, as a newer version may write, is left out with a
+    warning rather than make its instance unreadable, which would fail a run that resumes it."""
+    readable = []
+    for entry in data.get(key) or []:
+        try:
+            readable.append(record.from_dict(entry))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("instance %s: left out a %s entry this version can't read: %s: %s", data.get("instance_id"),
+                           key, type(exc).__name__, exc)
+    return readable
 
 
 @dataclass
@@ -307,8 +323,8 @@ def _new_instance_doc(
         _GENERATION: 0,
         LEDGER_KEY: [],
         TOTAL_KEY: total([]),
-        RUNTIME_KEY: [],
-        LOCK_KEY: [],
+        RUNTIMES_KEY: [],
+        RUN_LOCKS_KEY: [],
         **run_state,
     }
 
@@ -903,27 +919,28 @@ class TaskInstanceStore:
         return compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
                                 _mutate, counter_field=_REV) is not None
 
-    def record_run_lock_sync(self, instance_id: str, runtime: RunRuntime, lock: RunLock,
-                             docs: Optional[DocumentStore] = None) -> bool:
+    def record_run_records_sync(self, instance_id: str, runtime: RunRuntime, lock: RunLock,
+                                docs: Optional[DocumentStore] = None) -> bool:
         """Keep an attempt's ``runtime`` and ``lock`` records, in place of any the attempt (their ``attempt_epoch``)
         kept before, so the same write sent again, or a run's end replacing its start, keeps one of each; whether they
         were kept. A ``finished`` record never gives way to a ``started`` one, so the start and end writes keep the end
-        in whichever order they land. Records of other attempts stay, a later one's included, since each describes its
-        own. The write is fenced by the records' own counter, as only it touches them. ``docs`` is the document store
+        in whichever order they land; only the stored stage is read to tell, so a record this version can't read is
+        still replaced. Records of other attempts stay as stored, a later one's included, since each describes its own.
+        The write is fenced by the records' own counter, as only it touches them. ``docs`` is the document store
         to write to, resolved when the write was queued, as a write that lands after its run returns must still reach
         the store the run wrote to; this process's own by default."""
         epoch = lock.attempt_epoch
 
         def _mutate(doc: dict) -> UpdateSpec | None:
-            stored = next((e for e in doc.get(LOCK_KEY) or [] if e.get("attempt_epoch") == epoch), None)
-            if stored is not None and RunLock.from_dict(stored).finished and not lock.finished:
+            stored = next((e for e in doc.get(RUN_LOCKS_KEY) or [] if e.get("attempt_epoch") == epoch), None)
+            if stored is not None and stored.get("stage") == Stage.FINISHED and not lock.finished:
                 return None
 
             def replaced(entries: list | None, entry: dict) -> list[dict]:
                 kept = [e for e in entries or [] if e.get("attempt_epoch") != epoch]
                 return sorted([*kept, entry], key=lambda e: e.get("attempt_epoch", 0))
-            return UpdateSpec(set={RUNTIME_KEY: replaced(doc.get(RUNTIME_KEY), runtime.to_dict()),
-                                   LOCK_KEY: replaced(doc.get(LOCK_KEY), lock.to_dict())})
+            return UpdateSpec(set={RUNTIMES_KEY: replaced(doc.get(RUNTIMES_KEY), runtime.to_dict()),
+                                   RUN_LOCKS_KEY: replaced(doc.get(RUN_LOCKS_KEY), lock.to_dict())})
 
         return compare_and_swap(docs or self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
                                 _mutate, counter_field=_RUN_RECORDS_REV) is not None
@@ -1223,11 +1240,13 @@ def _retried(write: Callable[[], _T], failed: _T, what: str) -> _T:
     logger.warning("Failed to %s after %d attempts", what, _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc)
     return failed
 
-def record_run_lock(instance_id: str, runtime: RunRuntime, lock: RunLock, docs: Optional[DocumentStore] = None) -> bool:
-    """``TaskInstanceStore.record_run_lock_sync``, retried like the run's other records; whether it was kept. A write
-    that keeps failing is logged rather than raised: a run isn't failed for its record of what ran."""
+
+def record_run_records(instance_id: str, runtime: RunRuntime, lock: RunLock,
+                       docs: Optional[DocumentStore] = None) -> bool:
+    """``TaskInstanceStore.record_run_records_sync``, retried like the run's other records; whether they were kept. A
+    write that keeps failing is logged rather than raised: a run isn't failed for its record of what ran."""
     store = get_task_instance_store()
-    return _retried(lambda: store.record_run_lock_sync(instance_id, runtime, lock, docs), False,
+    return _retried(lambda: store.record_run_records_sync(instance_id, runtime, lock, docs), False,
                     f"record what attempt {lock.attempt_epoch} of instance_id={instance_id} ran")
 
 

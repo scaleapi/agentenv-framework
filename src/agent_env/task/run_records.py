@@ -3,9 +3,11 @@ the code that ran it, and ``RunLock``, what it was asked to do and what it read.
 comparison of two runs can name each one it reads.
 
 Each record is written twice by the process that runs the attempt, ``started`` and then ``finished`` (``Stage``), and
-names the ``attempt_epoch`` it started under. Reading is lenient: a key this version doesn't know is ignored, one it
-lacks takes its default, and a stage it doesn't know is kept as stored, since a newer version may have written the
-record to a store several versions share.
+names the ``attempt_epoch`` it started under. Reading is lenient, since a newer version may have written the record to a
+store several versions share: a key this version doesn't know is ignored, an optional one it lacks takes its default,
+and a stage it doesn't know is kept as stored. A record that lacks a key every version writes, as its
+``attempt_epoch`` or a lock's ``intent``, can't be read: its instance leaves it out (``TaskInstance``) and the store
+keeps it as stored.
 """
 
 from __future__ import annotations
@@ -51,14 +53,14 @@ class InstalledPlugin:
 
 @dataclass
 class RunRuntime:
-    """The code that ran an attempt: the core, protocol and Python versions, each installed agent-env plugin, how the
-    config file was found (``environment``, ``discovered`` or ``none``), and, by registry (``task_steps``, ``envs``,
-    ``artifacts``, ``sandbox_providers``, ``env_providers``), the distribution that supplied each type the run used:
-    its steps' from the start, the rest once it finished."""
+    """The code that ran an attempt: the core's and protocol's versions by distribution name (``packages``, as an eval
+    plan's ``IntentLock`` holds them), the Python version, each installed agent-env plugin, how the config file was
+    found (``environment``, ``discovered`` or ``none``), and, by registry (``task_steps``, ``envs``, ``artifacts``,
+    ``sandbox_providers``, ``env_providers``), the distribution that supplied each type the run used: its steps' from
+    the start, the rest once it finished."""
 
     attempt_epoch: int
-    agentenv_framework: Optional[str]
-    agentenv_protocol: Optional[str]
+    packages: dict[str, Optional[str]]
     python: str
     plugins: dict[str, InstalledPlugin] = field(default_factory=dict)
     config_selected_by: Optional[str] = None
@@ -71,8 +73,7 @@ class RunRuntime:
             "attempt_epoch": self.attempt_epoch,
             "record_version": self.record_version,
             "stage": str(self.stage),
-            "agentenv_framework": self.agentenv_framework,
-            "agentenv_protocol": self.agentenv_protocol,
+            "packages": dict(self.packages),
             "python": self.python,
             "plugins": {name: plugin.to_dict() for name, plugin in self.plugins.items()},
             "config": {"selected_by": self.config_selected_by},
@@ -83,8 +84,7 @@ class RunRuntime:
     def from_dict(cls, data: dict) -> RunRuntime:
         return cls(
             attempt_epoch=data["attempt_epoch"],
-            agentenv_framework=data.get("agentenv_framework"),
-            agentenv_protocol=data.get("agentenv_protocol"),
+            packages=dict(data.get("packages") or {}),
             python=data.get("python", ""),
             plugins={name: InstalledPlugin.from_dict(plugin) for name, plugin in (data.get("plugins") or {}).items()},
             config_selected_by=(data.get("config") or {}).get("selected_by"),

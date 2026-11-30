@@ -22,21 +22,20 @@ EXIT_WAIT_SECONDS = 10.0
 
 
 class _Writer:
-    """Runs each write it's given on one of ``threads`` daemon threads, started on the first, and counts those
-    pending."""
+    """Runs each write it's given on one of ``threads`` daemon threads, started as writes come, and counts those
+    pending. A thread that can't start raises from ``submit``, which queues nothing, and the next submit starts it."""
 
     def __init__(self, threads: int) -> None:
         self._threads, self._queue = threads, queue.SimpleQueue()
-        self._pending, self._started = 0, False
+        self._pending, self._running = 0, 0
         self._done = threading.Condition()
 
     def submit(self, write: Callable[[], Any]) -> None:
         with self._done:
+            while self._running < self._threads:
+                threading.Thread(target=self._work, name=f"agentenv-run-record-{self._running}", daemon=True).start()
+                self._running += 1
             self._pending += 1
-            if not self._started:
-                self._started = True
-                for n in range(self._threads):
-                    threading.Thread(target=self._work, name=f"agentenv-run-record-{n}", daemon=True).start()
         self._queue.put(write)
 
     def flush(self, timeout: Optional[float] = None) -> bool:

@@ -1,12 +1,13 @@
 """Each attempt of a run records, on its task instance and from the process that runs its steps, the code that ran it
-(``runtime``) and what it was asked to do and read (``lock``): written started, then finished however it ends, a
-record per attempt, never a path, and never in the way of the run or the instance's other writes."""
+(``runtimes``) and what it was asked to do and read (``run_locks``): written started, then finished however it ends, a
+record per attempt, never a path, and never in the way of the run, the instance's other writes or its reads."""
 
 import asyncio
 import dataclasses
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ from agent_env.eval.intent import content_hash
 from agent_env.eval.lock import RoleModel
 from agent_env.plugins import _provenance
 from agent_env.plugins._requirements import installed
+from agent_env.store.document_store import UpdateSpec, compare_and_swap
 from agent_env.store.query import Filter
 from agent_env.store.routing import namespace_routing
 from agent_env.task import Task, record_writer, run_lock
@@ -41,7 +43,8 @@ from agent_env.task.store import (
     get_task_instance_store,
 )
 from agent_env.task_step.context import TaskStepContext
-from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.task_step import RetryConfig, TaskStep
+from agent_env.task_step.task_steps.verifiers.aggregate_verifiers import AggregateVerifiersTaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
 from tst.util import entities
 
@@ -77,6 +80,27 @@ class _Reads(TaskStep):
         return context
 
 
+class _Flaky(TaskStep):
+    """Fails ``fails`` times, then passes; it retries itself, as a step whose ``retry_config`` names it does."""
+
+    type = "run_lock_test_flaky"
+    entity_refs = ()
+
+    def __init__(self, *, fails=0, **kwargs):
+        super().__init__(**kwargs, retry_config=RetryConfig(retry_from_step_id=kwargs["id"]))
+        self.fails = fails
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**{k: v for k, v in cls._base_from_dict(data).items() if k != "retry_config"})
+
+    async def execute(self, context):
+        if self.fails:
+            self.fails -= 1
+            raise RuntimeError("the step fails this time")
+        return context
+
+
 class _Score(VerifierTaskStep):
     type = "run_lock_test_score"
     entity_refs = ()
@@ -98,7 +122,7 @@ class _Score(VerifierTaskStep):
 
 @pytest.fixture(autouse=True)
 def registries(monkeypatch, local_stores):
-    steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score}
+    steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score, _Flaky.type: _Flaky}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
     entities.office(source_digest=SOURCE, agent_id=None)
     entities.agent("solver", image_digest=DIGEST)
@@ -123,8 +147,8 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
                              "step_params": {"score": {"threshold": 0.9}}}, agent_model="solver-model")
     instance = find_task_instance(context.instance_id)
 
-    [runtime], [lock] = instance.runtime, instance.lock
-    assert (runtime.attempt_epoch, runtime.agentenv_framework, runtime.config_selected_by, runtime.stage) == (
+    [runtime], [lock] = instance.runtimes, instance.run_locks
+    assert (runtime.attempt_epoch, runtime.packages["agentenv-framework"], runtime.config_selected_by, runtime.stage) == (
         0, FRAMEWORK, "none", Stage.FINISHED)
     assert runtime.types["task_steps"] == {"run_lock_test_reads": None, "run_lock_test_score": None}
     assert runtime.types["envs"] == {"multi": "agentenv-framework", "mcp_server": "agentenv-framework"}
@@ -149,12 +173,14 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
 
 
 def test_the_grades_verifier_version_and_settings_are_the_locks():
-    _, context = _run(_task())
-    locked = find_task_instance(context.instance_id).lock[0].verifiers["score"]
+    task = _task(_Score(id="score", version=None, verifier_id="score"),
+                 AggregateVerifiersTaskStep(id="total", version=None, sources=["score"]))
+    _, context = _run(task)
+    locked = find_task_instance(context.instance_id).run_locks[0].verifiers["total"]
 
-    grade = context.metadata["grades"]["score"]
+    grade = context.metadata["grades"]["total"]
     assert grade["verifier_settings"] == locked.settings == locked.graded_settings
-    assert grade["verifier_version"] == locked.version
+    assert grade["verifier_version"] == locked.version == FRAMEWORK is not None
 
 
 def test_settings_a_verifier_completes_as_it_grades_are_in_the_lock_beside_those_it_started_with(monkeypatch):
@@ -169,7 +195,7 @@ def test_settings_a_verifier_completes_as_it_grades_are_in_the_lock_beside_those
     monkeypatch.setattr(_Score, "verify", verify)
     _, context = _run(_task())
 
-    locked = find_task_instance(context.instance_id).lock[0].verifiers["score"]
+    locked = find_task_instance(context.instance_id).run_locks[0].verifiers["score"]
     assert "temperature" not in locked.settings and locked.graded_settings["temperature"] == 0.3
 
 
@@ -177,7 +203,7 @@ def test_two_runs_with_different_seeds_ask_different_things_and_say_so():
     task = _task(_Score(id="score", version=None, verifier_id="score", note="grade it as <who> would"))
     contexts = [asyncio.run(task.run(context=TaskStepContext(metadata={"seed": {"who": who}}))) for who in ("a", "b")]
     assert record_writer.flush_run_records(10)
-    intents = [find_task_instance(context.instance_id).lock[0].intent for context in contexts]
+    intents = [find_task_instance(context.instance_id).run_locks[0].intent for context in contexts]
 
     assert intents[0].content_hash == intents[1].content_hash
     assert intents[0].steps_hash != intents[1].steps_hash
@@ -190,18 +216,22 @@ def test_a_resume_in_another_process_adds_its_own_records_and_keeps_the_first():
     _run(task, instance_id=first.instance_id, start_step=1)
     instance = find_task_instance(first.instance_id)
 
-    assert [r.attempt_epoch for r in instance.runtime] == [r.attempt_epoch for r in instance.lock] == [0, 1]
-    assert instance.lock[0].reads and instance.lock[1].reads == []
+    assert [r.attempt_epoch for r in instance.runtimes] == [r.attempt_epoch for r in instance.run_locks] == [0, 1]
+    assert instance.run_locks[0].reads and instance.run_locks[1].reads == []
 
 
-def test_a_resume_names_the_settings_only_of_the_verifiers_it_graded():
-    task = _task(_Score(id="early", version=None, verifier_id="early"), _Reads(id="reads", version=None),
+def test_a_resume_names_the_settings_only_of_the_verifiers_it_graded_though_a_retry_rebuilds_its_context():
+    flaky = _Flaky(id="flaky", version=None)
+    task = _task(_Score(id="early", version=None, verifier_id="early"), flaky,
                  _Score(id="late", version=None, verifier_id="late"))
     _, first = _run(task)
-    asyncio.run(task.run(context=first, instance_id=first.instance_id, start_step=2))
+    flaky.fails = 1  # the resume rolls the step back once, rebuilding its context from the store
+    restored = TaskStepContext.from_dict(find_task_instance(first.instance_id).context)
+    asyncio.run(task.run(context=restored, instance_id=first.instance_id, start_step=1))
     assert record_writer.flush_run_records(10)
 
-    resumed = find_task_instance(first.instance_id).lock[1].verifiers
+    first_run, resumed = (lock.verifiers for lock in find_task_instance(first.instance_id).run_locks)
+    assert first_run["early"].graded_settings is not None and first_run["late"].graded_settings is not None
     assert resumed["early"].graded_settings is None and resumed["late"].graded_settings is not None
 
 
@@ -211,7 +241,7 @@ def test_a_run_that_fails_records_what_it_read():
         asyncio.run(_task(_Reads(id="reads", version=None, fail=True)).run(context=context))
     assert record_writer.flush_run_records(10)
 
-    [lock] = find_task_instance(context.instance_id).lock
+    [lock] = find_task_instance(context.instance_id).run_locks
     assert lock.finished and {r.id for r in lock.reads} >= {"office", "solver", "data"}
 
 
@@ -228,7 +258,7 @@ def test_a_cancelled_run_records_what_it_read_before_the_cancel():
 
     context = asyncio.run(cancelled())
     assert record_writer.flush_run_records(10)  # the record's write runs on past the cancel
-    [lock] = find_task_instance(context.instance_id).lock
+    [lock] = find_task_instance(context.instance_id).run_locks
     assert {r.id for r in lock.reads} >= {"office", "solver", "data"}
 
 
@@ -240,7 +270,7 @@ def test_a_run_whose_records_cant_be_made_runs_unrecorded(monkeypatch):
     _, context = _run(_task())
     instance = find_task_instance(context.instance_id)
 
-    assert (instance.status, instance.runtime, instance.lock) == ("completed", [], [])
+    assert (instance.status, instance.runtimes, instance.run_locks) == ("completed", [], [])
 
 
 def test_no_path_is_recorded_whatever_the_plugin_or_config(monkeypatch, tmp_path):
@@ -253,7 +283,7 @@ def test_no_path_is_recorded_whatever_the_plugin_or_config(monkeypatch, tmp_path
     reset_config()  # the next get_config reads the file AGENT_ENV_CONFIG names
 
     _, context = _run(_task())
-    [runtime] = find_task_instance(context.instance_id).runtime
+    [runtime] = find_task_instance(context.instance_id).runtimes
 
     assert runtime.plugins == {"acme-steps": InstalledPlugin("1.2.0", "editable")}
     assert runtime.config_selected_by == "environment"
@@ -268,7 +298,7 @@ class _Editable:
 
 def _records(epoch, stage=Stage.STARTED, python="3"):
     intent = RunIntent(task_id="t", task_version=1, content_hash="sha256:c", steps_hash="sha256:s")
-    return (RunRuntime(attempt_epoch=epoch, agentenv_framework="1", agentenv_protocol="1", python=python, stage=stage),
+    return (RunRuntime(attempt_epoch=epoch, packages={"agentenv-framework": "1"}, python=python, stage=stage),
             RunLock(attempt_epoch=epoch, intent=intent, stage=stage,
                     reads=[] if stage == Stage.FINISHED else None))
 
@@ -276,21 +306,21 @@ def _records(epoch, stage=Stage.STARTED, python="3"):
 def test_an_attempts_records_written_again_replace_its_own_and_keep_the_others():
     _, context = _run(_task())
     store = get_task_instance_store()
-    store.record_run_lock_sync(context.instance_id, *_records(3, python="first"))
-    store.record_run_lock_sync(context.instance_id, *_records(3, python="second"))
+    store.record_run_records_sync(context.instance_id, *_records(3, python="first"))
+    store.record_run_records_sync(context.instance_id, *_records(3, python="second"))
 
     instance = find_task_instance(context.instance_id)
-    assert [(r.attempt_epoch, r.python) for r in instance.runtime][1:] == [(3, "second")]
-    assert [r.attempt_epoch for r in instance.lock] == [0, 3]
+    assert [(r.attempt_epoch, r.python) for r in instance.runtimes][1:] == [(3, "second")]
+    assert [r.attempt_epoch for r in instance.run_locks] == [0, 3]
 
 
 def test_a_started_record_landing_after_its_attempts_finished_one_keeps_the_finished():
     _, context = _run(_task())
     finished = find_task_instance(context.instance_id)
-    started = dataclasses.replace(finished.lock[0], reads=None, stage=Stage.STARTED)
+    started = dataclasses.replace(finished.run_locks[0], reads=None, stage=Stage.STARTED)
 
-    assert not get_task_instance_store().record_run_lock_sync(context.instance_id, finished.runtime[0], started)
-    assert find_task_instance(context.instance_id).lock == finished.lock
+    assert not get_task_instance_store().record_run_records_sync(context.instance_id, finished.runtimes[0], started)
+    assert find_task_instance(context.instance_id).run_locks == finished.run_locks
 
 
 def test_a_record_write_leaves_the_instances_own_counter_to_its_other_writers():
@@ -298,7 +328,7 @@ def test_a_record_write_leaves_the_instances_own_counter_to_its_other_writers():
     docs, key = get_config().get_document_store(), Filter.of(instance_id=context.instance_id)
     before = docs.find_one(TASK_INSTANCES_COLLECTION, key)
 
-    get_task_instance_store().record_run_lock_sync(context.instance_id, *_records(5, Stage.FINISHED))
+    get_task_instance_store().record_run_records_sync(context.instance_id, *_records(5, Stage.FINISHED))
     after = docs.find_one(TASK_INSTANCES_COLLECTION, key)
 
     assert after["rev"] == before["rev"]  # a writer that read before the record write still lands
@@ -308,14 +338,50 @@ def test_a_record_write_leaves_the_instances_own_counter_to_its_other_writers():
 def test_an_instance_stored_before_the_records_loads_without_them():
     instance = TaskInstance.from_dict({"instance_id": "i", "task_id": "t", "task_version": 1, "status": "running",
                                        "current_step": 0, "total_steps": 1})
-    assert (instance.runtime, instance.lock) == ([], [])
+    assert (instance.runtimes, instance.run_locks) == ([], [])
+
+
+def test_a_record_this_version_cant_read_leaves_its_instance_readable_and_resumable(caplog):
+    task = _task()
+    _, first = _run(task)
+    docs, key = get_config().get_document_store(), Filter.of(instance_id=first.instance_id)
+    newer = {"attempt_epoch": 7, "record_version": 2, "stage": "finished", "plan": {}}
+    compare_and_swap(docs, TASK_INSTANCES_COLLECTION, key, lambda doc: UpdateSpec(set={
+        "run_locks": [*doc["run_locks"], newer], "runtimes": [*doc["runtimes"], {"record_version": 2}]}),
+        counter_field="run_records_rev")
+
+    assert [lock.attempt_epoch for lock in find_task_instance(first.instance_id).run_locks] == [0]
+    assert "run_locks entry this version can't read" in caplog.text
+    _run(task, instance_id=first.instance_id, start_step=1)  # its re-register reads the instance back
+
+    assert [lock.attempt_epoch for lock in find_task_instance(first.instance_id).run_locks] == [0, 1]
+    assert newer in docs.find_one(TASK_INSTANCES_COLLECTION, key)["run_locks"]
+
+
+def test_a_run_whose_record_writers_cant_start_completes_and_later_records_are_written(monkeypatch, caplog):
+    class _Refused:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(record_writer, "_WRITER", record_writer._Writer(1))
+    with monkeypatch.context() as patched:
+        patched.setattr(record_writer, "threading", SimpleNamespace(Thread=_Refused))
+        _, refused = _run(_task())
+    _, later = _run(_task())
+
+    assert refused.metadata["grades"]["score"]["passed"] and "couldn't be queued" in caplog.text
+    assert find_task_instance(refused.instance_id).run_locks == []
+    assert find_task_instance(later.instance_id).run_locks[0].finished
 
 
 def test_every_field_of_the_records_survives_a_round_trip():
     """The records' to_dict and from_dict are written by hand, so each sample sets every field away from its default
     and must come back equal: a field either one leaves out fails here."""
     plugin = InstalledPlugin(version="1.2.0", origin="editable")
-    runtime = RunRuntime(attempt_epoch=2, agentenv_framework="9.9", agentenv_protocol="9.8", python="3.12.4",
+    runtime = RunRuntime(attempt_epoch=2, packages={"agentenv-framework": "9.9"}, python="3.12.4",
                          plugins={"acme-steps": plugin}, config_selected_by="environment",
                          types={"task_steps": {"grade": "acme-steps"}}, stage=Stage.FINISHED, record_version=7)
     intent = RunIntent(task_id="t", task_version=3, content_hash="sha256:c", steps_hash="sha256:s",
@@ -343,7 +409,7 @@ def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):
         written.append(lock.finished)
         return True
 
-    monkeypatch.setattr(run_lock, "record_run_lock", hanging)
+    monkeypatch.setattr(run_lock, "record_run_records", hanging)
 
     async def main():
         ticks = 0
@@ -368,7 +434,7 @@ def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):
 
 def test_a_hanging_record_write_ties_up_none_of_the_threads_a_runs_other_work_shares(monkeypatch):
     release = threading.Event()
-    monkeypatch.setattr(run_lock, "record_run_lock", lambda *args: release.wait(10))
+    monkeypatch.setattr(run_lock, "record_run_records", lambda *args: release.wait(10))
 
     async def main():
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
@@ -420,5 +486,5 @@ def test_a_local_runs_records_reach_the_local_stores_when_they_land_after_routin
 
     assert find_task_instance(context.instance_id) is None  # nothing reached the configured store
     with namespace_routing():
-        [lock] = find_task_instance(context.instance_id).lock
+        [lock] = find_task_instance(context.instance_id).run_locks
     assert lock.finished and lock.intent.task_id == "@local/t"

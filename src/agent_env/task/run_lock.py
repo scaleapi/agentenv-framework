@@ -6,15 +6,16 @@ do (its intent, computed as the eval engine's plan computes its own, ``agent_env
 Each attempt a process starts keeps one of each, by the ``attempt_epoch`` it started under; an attempt a retry starts
 within the run belongs to the records before it, since the same process runs it with the same code. They are written
 ``started`` when the run starts and ``finished``, with what it read, when it ends, however it ends, so a run that dies
-midway keeps what it started with, unless it dies within moments of starting. A write that fails is logged, never
-failing the run. Neither is awaited: both go to the record writers (``agent_env.task.record_writer``), in the run's
-context, so neither holds up the run or the threads its other work shares when the store is slow, nor adds a point
-where a cancel can land outside the run's own handling of one. The finished record may land just after the run returns,
-and the two may land in either order: the store keeps the finished one (``record_run_lock_sync``).
+midway keeps what it started with, unless it dies within moments of starting. A write that fails, or can't be queued,
+is logged, never failing the run. Neither is awaited: both go to the record writers (``agent_env.task.record_writer``),
+in the run's context, so neither holds up the run or the threads its other work shares when the store is slow, nor adds
+a point where a cancel can land outside the run's own handling of one. The finished record may land just after the run
+returns, and the two may land in either order: the store keeps the finished one (``record_run_records_sync``).
 
 ``Task.run`` records them through ``run_recorded``; a worker that runs a task's steps itself enters ``run_recorded``
-around them the same way. Reads made on a thread that doesn't carry the run's context, as the computer composer's
-pool, aren't listed.
+around them the same way, once per attempt, in the process that runs all of the attempt's steps: a second block on the
+same attempt replaces the first's finished records. Reads made on a thread that doesn't carry the run's context, as the
+computer composer's pool, aren't listed.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ import functools
 import hashlib
 import logging
 import platform
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Optional, Sequence
 
 from agent_env.config import get_config
 from agent_env.entity.pins import PINS_KEY, Read, checked_pins, recording
@@ -42,8 +43,7 @@ from agent_env.plugins import (
     install_origin,
     installed_plugins,
 )
-from agent_env.plugins._provenance import FRAMEWORK, PROTOCOL
-from agent_env.plugins._requirements import installed
+from agent_env.plugins._requirements import CORE, installed
 from agent_env.task.record_writer import write_record
 from agent_env.task.result import RESULT_RULES_VERSION
 from agent_env.task.run_records import (
@@ -55,7 +55,7 @@ from agent_env.task.run_records import (
     Stage,
     VerifierRecord,
 )
-from agent_env.task.store import record_run_lock
+from agent_env.task.store import record_run_records
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY, VerifierTaskStep
@@ -80,8 +80,7 @@ def started_runtime(attempt_epoch: int, steps: Sequence[TaskStep]) -> RunRuntime
     the run used."""
     return RunRuntime(
         attempt_epoch=attempt_epoch,
-        agentenv_framework=installed(FRAMEWORK),
-        agentenv_protocol=installed(PROTOCOL),
+        packages={name: installed(name) for name in CORE},
         python=platform.python_version(),
         plugins={name: InstalledPlugin(version, install_origin(name)) for name, version in installed_plugins().items()},
         config_selected_by=get_config().config_found_by(),
@@ -120,13 +119,11 @@ def steps_hash(steps: Sequence[TaskStep]) -> str:
     return "sha256:" + hashlib.sha256(canonical_json([step.to_dict() for step in steps])).hexdigest()
 
 
-def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], context: TaskStepContext,
-                     graded_before: Optional[Mapping[str, Any]] = None) -> tuple[RunRuntime, RunLock]:
+def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read],
+                     context: TaskStepContext) -> tuple[RunRuntime, RunLock]:
     """The attempt's records once its run ends: in its lock, ``reads``, every entity version it read, and each verifier
     it graded with the settings its grade records (``graded_settings``), which a judge completes as it calls; in its
-    runtime, the types of the envs, artifacts and providers it used. ``graded_before`` are the grades the context held
-    as the attempt started, as a resume's restored context does: a grade still the one it held is an earlier
-    attempt's, whose settings this one didn't grade with."""
+    runtime, the types of the envs, artifacts and providers it used."""
     reads = list(reads)
     types = {group: dict(found) for group, found in runtime.types.items()}
     for read in reads:
@@ -136,13 +133,19 @@ def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], 
                         (_group(ENV_PROVIDERS), _env_provider_types(context))):
         for name, impl in used.items():
             types.setdefault(group, {})[name] = distribution_of(impl) if impl is not None else None
-    grades, before = context.metadata.get(GRADES_KEY) or {}, graded_before or {}
+    grades = context.metadata.get(GRADES_KEY) or {}
     verifiers = {step_id: (dataclasses.replace(verifier, graded_settings=grades[step_id].get("verifier_settings"))
-                           if isinstance(grades.get(step_id), dict) and grades[step_id] is not before.get(step_id)
-                           else verifier)
+                           if _graded_in(grades.get(step_id), lock.attempt_epoch) else verifier)
                  for step_id, verifier in lock.verifiers.items()}
     return (dataclasses.replace(runtime, types=types, stage=Stage.FINISHED),
             dataclasses.replace(lock, verifiers=verifiers, reads=read_records(reads), stage=Stage.FINISHED))
+
+
+def _graded_in(grade: Any, attempt_epoch: int) -> bool:
+    """Whether ``grade`` was written by the attempt that started under ``attempt_epoch`` or a retry within it, which
+    runs under a later epoch; not one a resume restored from an earlier attempt, nor one that names no epoch."""
+    epoch = grade.get("attempt_epoch") if isinstance(grade, dict) else None
+    return isinstance(epoch, int) and epoch >= attempt_epoch
 
 
 def read_records(reads: Iterable[Read]) -> list[ReadRecord]:
@@ -165,13 +168,12 @@ async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence
         return
     runtime, lock = started
     _write(instance_id, runtime, lock)
-    graded_before = dict(context.metadata.get(GRADES_KEY) or {})
     with recording() as reads:
         try:
             yield
         finally:
             try:
-                runtime, lock = finished_records(runtime, lock, reads, context, graded_before)
+                runtime, lock = finished_records(runtime, lock, reads, context)
             except Exception:
                 logger.warning("The reads of attempt %s of %s couldn't be recorded", attempt_epoch, instance_id,
                                exc_info=True)
@@ -182,9 +184,15 @@ async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence
 def _write(instance_id: str, runtime: RunRuntime, lock: RunLock) -> None:
     """Write the attempt's records on the record writers, to the document store the run writes to, resolved now, in the
     run's context: a write may land after the run returns and its caller leaves its ``namespace_routing`` block, and an
-    ``@local`` run's records must still go to the local stores. A write that fails is logged by ``record_run_lock``."""
-    docs = get_config().get_document_store()
-    write_record(functools.partial(contextvars.copy_context().run, record_run_lock, instance_id, runtime, lock, docs))
+    ``@local`` run's records must still go to the local stores. A write that fails is logged by
+    ``record_run_records``, and one that can't be queued, as when no writer thread can start, here."""
+    try:
+        docs = get_config().get_document_store()
+        write_record(functools.partial(contextvars.copy_context().run, record_run_records, instance_id, runtime, lock,
+                                       docs))
+    except Exception:
+        logger.warning("The %s records of attempt %s of %s couldn't be queued", lock.stage, lock.attempt_epoch,
+                       instance_id, exc_info=True)
 
 
 def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context: TaskStepContext,

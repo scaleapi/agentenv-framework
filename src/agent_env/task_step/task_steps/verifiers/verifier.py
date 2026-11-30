@@ -16,7 +16,7 @@ from typing import Any, ClassVar, Optional, TypedDict
 
 from agent_env.config import get_config
 from agent_env.plugins import distribution_version
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context import ATTEMPT_EPOCH, TaskStepContext
 from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, aggregate_score
 from agent_env.task_step.thread_work import finish_on_thread
@@ -59,14 +59,16 @@ class _GradeFields(TypedDict):
     verifier_type: str
     verifier_version: Optional[str]
     verifier_settings: dict[str, Any]
+    attempt_epoch: Optional[int]
 
 
 class Grade(_GradeFields, total=False):
     """A verifier step's named grade, as ``context.metadata["grades"][<step id>]`` holds it. ``verifier_status`` is a
     ``VerifierStatus`` value, and ``score`` is None unless it is ``graded``; each ``verifier_criteria`` row has ``id``,
-    ``score``, ``passed``, ``weight`` and ``skipped``, besides any other keys the verifier gave it. The two
-    ``verifier_output`` fields here are written only for a large output; ``judge_calls``, a judge's record of each model
-    call it made, only by a judge (``grade_fields``)."""
+    ``score``, ``passed``, ``weight`` and ``skipped``, besides any other keys the verifier gave it. ``attempt_epoch``
+    is the attempt epoch the step ran under (``ATTEMPT_EPOCH``), None outside ``Task.run``, so a reader can tell a grade
+    an attempt wrote from one its resume restored. The two ``verifier_output`` fields here are written only for a large
+    output; ``judge_calls``, a judge's record of each model call it made, only by a judge (``grade_fields``)."""
 
     verifier_output_ref: dict[str, Any]
     verifier_output_offload_error: str
@@ -219,6 +221,7 @@ class VerifierTaskStep(TaskStep):
             verifier_type=self.type,
             verifier_version=distribution_version(type(self)),
             verifier_settings=self.recorded_settings(context),
+            attempt_epoch=ATTEMPT_EPOCH.get(),
             **self.grade_fields(context),
         )
 
