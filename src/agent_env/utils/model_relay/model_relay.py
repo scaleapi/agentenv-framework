@@ -238,6 +238,7 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                       root_paths: tuple[str, ...] = (),
                       pages: Mapping[str, bytes] | None = None,
                       resend: Callable[[int, bytes, bytes], bytes | None] | None = None,
+                      sent: Callable[[bytes], dict[str, Any]] | None = None,
                       ) -> AsyncIterator[str]:
     """Serve a relay to ``upstream``, the endpoint's API root, on loopback, and yield its root, which takes the
     endpoint's paths after it (``<root>/v1/chat/completions``). Its path names a token of its own, so a process left
@@ -256,7 +257,9 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
     the JSON a GET of it is answered with, the endpoint's own answer read before, so a CLI that reads it each run
     isn't held up by an endpoint slow to serve it again. ``resend`` takes a model call the endpoint refused, its status,
     the body sent and the refusal, and gives a body to send in its place, or None to answer the refusal, up to
-    ``_RESENDS`` times; the CLI sees only the last answer, and the call is recorded once, as that answer."""
+    ``_RESENDS`` times; the CLI sees only the last answer, and the call is recorded once, as that answer. ``sent``
+    takes each model call's body as it went to the endpoint, after the rewrite and any resend, and gives what joins the
+    call's record, as ``describe`` does."""
     token = secrets.token_hex(16)
     async with ClientSession(timeout=ClientTimeout(total=None)) as client:
         async def forward(request: web.Request) -> web.StreamResponse:
@@ -302,8 +305,8 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                 attempts = _GET_ATTEMPTS if request.method == "GET" else 1
                 for attempt in range(1, attempts + 1):
                     try:
-                        async with contextlib.AsyncExitStack() as sent:
-                            answer = await sent.enter_async_context(client.request(
+                        async with contextlib.AsyncExitStack() as answers:
+                            answer = await answers.enter_async_context(client.request(
                                 request.method, f"{upstream}/{path}", params=request.query, data=body,
                                 headers=outgoing))
                             refusal = None
@@ -316,7 +319,7 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                                 logger.warning("model relay: the endpoint refused a call (%s); sending it again "
                                                "as its refusal asks", answer.status)
                                 body, refusal = again, None
-                                answer = await sent.enter_async_context(client.request(
+                                answer = await answers.enter_async_context(client.request(
                                     request.method, f"{upstream}/{path}", params=request.query, data=body,
                                     headers=outgoing))
                             status = answer.status
@@ -353,6 +356,12 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                 raise
             finally:
                 if call:
+                    if started is not None and sent is not None:
+                        try:
+                            extra = {**(extra or {}), **sent(body)}
+                        except Exception:
+                            logger.warning("the model relay's sent failed; this call's record goes without it",
+                                           exc_info=True)
                     calls.add(status, reader.usage(), _request_model(body), started=started, extra=extra)
 
         app = web.Application(client_max_size=_MAX_REQUEST_BYTES)

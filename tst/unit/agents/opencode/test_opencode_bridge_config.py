@@ -72,6 +72,30 @@ def test_a_turn_with_no_effort_sends_no_thinking_or_reasoning_effort(model):
     assert _model_entry(_build_config(model, None, {}, None, web_tools=True), model)["options"] == {}
 
 
+@pytest.mark.parametrize(("model", "betas"), [("claude-fable-5-2", opencode_api.ANTHROPIC_BETAS), ("gpt-6.2-astra", None)])
+def test_a_claude_model_gets_the_betas_opencodes_own_anthropic_provider_sends(model, betas):
+    headers = _build_config(model, None, {"x-route": "eu"}, None, web_tools=True)["provider"]["litellm"]["options"]["headers"]
+
+    assert headers.get("anthropic-beta") == betas and headers["x-route"] == "eu"
+
+
+def test_betas_the_endpoints_model_headers_name_win():
+    config = _build_config("claude-fable-5-2", None, {"anthropic-beta": "mine"}, None, web_tools=True)
+
+    assert config["provider"]["litellm"]["options"]["headers"]["anthropic-beta"] == "mine"
+
+
+def test_a_turns_usage_says_what_its_models_refusals_taught(monkeypatch, spawned):
+    learned = {"claude-haiku-4-5": opencode_api.Learned(budget_thinking=True)}
+    monkeypatch.setattr(opencode_api, "LEARNED", learned)
+    monkeypatch.setattr(opencode_bridge, "LEARNED", learned)
+
+    result = asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model="claude-haiku-4-5",
+                                                      web_tools=True))
+
+    assert result.usage.provider_details["adapted"] == {"budget_thinking": True}
+
+
 def test_tool_choice_always_dropped():
     config = _build_config(MODEL, None, {}, None, web_tools=True)
     options = _model_entry(config)["options"]

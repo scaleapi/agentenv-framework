@@ -45,7 +45,8 @@ from agent_egress import clock_armed, egress_env
 from agentenv_protocol.a2a_agent import Usage
 from agentenv_protocol.a2a_agent.clock import follows
 from model_relay import Calls, model_relay
-from opencode_api import CLAUDE_OUTPUT_TOKENS, LEARNED, PROVIDER_PACKAGES, adapt, model_api, model_options, resend
+from opencode_api import (ANTHROPIC_BETAS, CLAUDE_OUTPUT_TOKENS, LEARNED, PROVIDER_PACKAGES, adapt, adapted, model_api, model_options,
+                          resend, sent)
 from opencode_date import env_date_rewrite
 
 logger = logging.getLogger(__name__)
@@ -332,9 +333,11 @@ def _build_config(
     is no on-disk config to race on. On an armed clock only the endpoint is enabled, whose calls the relay dates, so a
     provider a project's config adds can't send the model the machine's date."""
     options: dict = {"baseURL": _base_url(environ), "apiKey": "{env:LITELLM_API_KEY}"}
+    api = api or model_api(model)
+    if api == "messages":
+        headers = {"anthropic-beta": ANTHROPIC_BETAS, **headers}
     if headers:
         options["headers"] = dict(headers)
-    api = api or model_api(model)
 
     config: dict = {
         "$schema": "https://opencode.ai/config.json",
@@ -579,7 +582,7 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
     first_failure: str | None = None
     async with (model_relay(_base_url(os.environ).removesuffix("/v1"), calls,
                             rewrite=_call_rewrite(api, uncapped=not capped),
-                            resend=resend(api) if api != "chat" else None) as relay,
+                            resend=resend(api) if api != "chat" else None, sent=sent(api)) as relay,
                 _tool_files_relay(kwargs.get("mcp_servers")) as mcp_servers):
         kwargs["mcp_servers"] = mcp_servers
         result = await _run_opencode(prompt, context_id, base_url=relay, timeout_s=timeout_s, max_turns=max_turns,
@@ -620,6 +623,9 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
     result = replace(result, trajectory=trajectory, tool_call_count=tool_calls, attempts=attempts, steps=steps,
                      error=error[:ERROR_MESSAGE_LIMIT] if error else None)
     result.usage = calls.usage(tool_calls, kwargs.get("model"))
+    if taught := adapted(kwargs.get("model") or DEFAULT_MODEL):
+        # What the model's calls were asked instead of what the task asked, which its refusals taught.
+        result.usage.provider_details["adapted"] = taught
     return result
 
 

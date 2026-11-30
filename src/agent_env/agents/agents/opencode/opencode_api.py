@@ -14,6 +14,10 @@ from typing import Literal
 
 # The OpenCode provider package that calls each API, each bundled in opencode-ai 1.17.18.
 PROVIDER_PACKAGES = {"chat": "@ai-sdk/openai-compatible", "responses": "@ai-sdk/openai", "messages": "@ai-sdk/anthropic"}
+# The betas OpenCode's own Anthropic provider sends (opencode-ai 1.17.18, provider.ts), which a provider of our own gets
+# only by naming them: a model that thinks within a budget thinks again after a tool's result, and a tool call's
+# arguments stream as they come.
+ANTHROPIC_BETAS = "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14"
 # The output tokens a Claude model is asked for by default, as Claude Code asks every current Claude model for: the limit
 # of each. The CLI's Anthropic provider holds a model it knows to that model's own limit, and an endpoint's refusal
 # lowers it for one it doesn't, such as a gateway's own name for an older model.
@@ -152,6 +156,36 @@ def resend(api: str):
         return json.dumps(call, separators=(",", ":")).encode()
 
     return again
+
+
+def sent(api: str):
+    """The relay's ``sent`` for ``api``: what a call asked of the model as it went to the endpoint, after anything a
+    refusal taught, for its record (``sent``): its effort, its thinking's kind and budget, and its output cap."""
+    def record(body: bytes) -> dict:
+        try:
+            call = json.loads(body)
+        except ValueError:
+            return {}
+        if not isinstance(call, dict):
+            return {}
+        thinking = call.get("thinking") if isinstance(call.get("thinking"), dict) else {}
+        asked = {"effort": call.get("reasoning_effort") if api == "chat" else _effort(api, call),
+                 "thinking": thinking.get("type"), "thinking_budget": thinking.get("budget_tokens"),
+                 "max_output_tokens": call.get("max_output_tokens" if api == "responses" else "max_tokens")}
+        return {"sent": {name: value for name, value in asked.items() if value is not None}}
+
+    return record
+
+
+def adapted(model: str) -> dict:
+    """What ``model``'s refusals taught, for the turn's usage: what its calls were asked instead of what they were."""
+    learned = LEARNED.get(model)
+    if learned is None:
+        return {}
+    taught = {"output_limit": learned.output_limit, "budget_thinking": learned.budget_thinking or None,
+              "efforts": list(learned.efforts) if learned.efforts else None,
+              "refused_efforts": sorted(learned.refused) or None}
+    return {name: value for name, value in taught.items() if value is not None}
 
 
 def _effort(api: str, call: dict) -> str | None:

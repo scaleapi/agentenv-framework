@@ -614,6 +614,30 @@ def test_a_call_refused_again_is_sent_again_up_to_the_relays_bound():
     assert chained == (200, CLAUDE_STREAM) and len(endpoint.requests) == 3 and len(calls.answered) == 1
 
 
+def test_what_sent_says_of_the_body_that_went_joins_the_calls_record():
+    records = []
+
+    async def exercise(client, root, endpoint):
+        return (await _chat(client, root)).status_code
+
+    endpoint, calls = Endpoint(), model_relay.Calls(sink=records.append)
+    endpoint.answers = [(400, REFUSAL, "application/json"), (200, CLAUDE_STREAM, "text/event-stream")]
+
+    async def run():
+        runner, upstream = await _serve(endpoint)
+        try:
+            async with model_relay.model_relay(upstream, calls, resend=_resend,
+                                               sent=lambda body: {"sent": json.loads(body)["model"]}) as root:
+                async with httpx.AsyncClient(timeout=10) as client:
+                    return await exercise(client, root, endpoint)
+        finally:
+            await runner.cleanup()
+
+    assert asyncio.run(run()) == 200
+    ((record),) = records
+    assert record["sent"] == "again" and record["outcome"] == "answered"
+
+
 def test_an_unreachable_endpoint_is_a_502_and_counts_nothing():
     calls = model_relay.Calls()
 

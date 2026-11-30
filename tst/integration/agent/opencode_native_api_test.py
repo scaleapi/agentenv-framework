@@ -159,3 +159,25 @@ def test_a_model_that_refuses_what_it_was_asked_is_asked_what_it_takes_from_then
     assert not first.error and not second.error, f"OpenCode {VERSION}: {first.error or second.error}"
     asked = [_asked(seen.body) for seen in calls(fake)]
     assert asked[:len(sent)] == sent and set(asked[len(sent) - 1:]) == {sent[-1]}, f"OpenCode {VERSION} asked {asked}"
+
+
+def test_a_claude_call_carries_the_betas_opencodes_own_anthropic_provider_sends(cli):
+    with endpoint("messages", tool=("bash", {"command": "echo betas", "description": "Print a word"})) as fake:
+        result = cli(fake, "Run the command.", model=MODELS["messages"], effort="high")
+
+    assert not result.error, f"OpenCode {VERSION}: {result.error}"
+    betas = [set(seen.headers.get("anthropic-beta", "").split(",")) for seen in calls(fake)]
+    assert betas and all({"interleaved-thinking-2025-05-14", "fine-grained-tool-streaming-2025-05-14"} <= sent
+                         for sent in betas), betas
+
+
+def test_what_a_refusal_changed_is_on_each_calls_record_and_the_turns_usage(cli):
+    """So a run can tell its model was asked less than the task asked."""
+    records: list[dict] = []
+    with endpoint("messages", efforts=("low", "medium", "high", "max")) as fake:
+        result = cli(fake, "Say done.", model="claude-sonnet-4-6", effort="xhigh",
+                     aux_callback=lambda kind, record: records.append(record) if kind == "calls" else None)
+
+    assert not result.error, f"OpenCode {VERSION}: {result.error}"
+    assert {record["sent"].get("effort") for record in records} == {"high"}, records
+    assert result.usage.provider_details["adapted"] == {"efforts": ["high", "low", "max", "medium"]}

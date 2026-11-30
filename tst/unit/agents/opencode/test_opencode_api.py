@@ -124,3 +124,24 @@ def test_levels_litellm_refused_are_stepped_down_from_one_at_a_time():
     """LiteLLM's own refusal names no level the model takes."""
     assert opencode_api.nearest_effort("max", refused=frozenset({"max"})) == "xhigh"
     assert opencode_api.nearest_effort("max", refused=frozenset({"max", "xhigh"})) == "high"
+
+
+@pytest.mark.parametrize(("api", "call", "recorded"), [
+    ("messages", {"model": "m", "max_tokens": 64000, "thinking": {"type": "enabled", "budget_tokens": 4096}},
+     {"thinking": "enabled", "thinking_budget": 4096, "max_output_tokens": 64000}),
+    ("messages", {"model": "m", "max_tokens": 128000, "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}},
+     {"effort": "high", "thinking": "adaptive", "max_output_tokens": 128000}),
+    ("responses", {"model": "m", "reasoning": {"effort": "xhigh", "summary": "auto"}}, {"effort": "xhigh"}),
+    ("chat", {"model": "m", "reasoning_effort": "max", "max_tokens": 32000}, {"effort": "max", "max_output_tokens": 32000}),
+])
+def test_a_calls_record_says_what_it_asked_of_the_model_as_it_went(api, call, recorded):
+    assert opencode_api.sent(api)(json.dumps(call).encode()) == {"sent": recorded}
+
+
+def test_what_a_models_refusals_taught_goes_with_the_turns_usage():
+    assert opencode_api.adapted("m") == {}
+    _again("messages", {"model": "m", "thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}, NO_ADAPTIVE)
+    _again("responses", {"model": "m", "reasoning": {"effort": "minimal"}},
+           b"reasoning.effort=minimal is not supported for m")
+
+    assert opencode_api.adapted("m") == {"budget_thinking": True, "refused_efforts": ["minimal"]}
