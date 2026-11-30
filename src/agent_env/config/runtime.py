@@ -60,6 +60,7 @@ from agent_env.config.provenance import (
 if TYPE_CHECKING:
     from pymongo.database import Database
 
+    from agent_env.config.model_pricing import PriceSource
     from agent_env.store.document_store import DocumentStore, LocalSqliteDocumentStore
     from agent_env.store.image_store import ImageStore
     from agent_env.store.object_store import ObjectStore
@@ -279,7 +280,7 @@ class Config:
     _runner: Optional[Any] = field(default=None, repr=False, compare=False)
     _runner_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
     # Where model usage is priced, once built: the [model_prices] source chained before LiteLLM's map, or the map alone.
-    _model_prices: Optional[Any] = field(default=None, repr=False, compare=False)
+    _model_prices: Optional[PriceSource] = field(default=None, repr=False, compare=False)
     _model_prices_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
     _registries: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _plugin_failures: PluginFailures = field(default_factory=PluginFailures, repr=False, compare=False)
@@ -990,7 +991,7 @@ class Config:
         """Install an explicit runner; get_runner() then returns it verbatim."""
         self._runner = runner
 
-    def get_model_prices(self):
+    def get_model_prices(self) -> PriceSource:
         """Where model usage is priced (cached, so a source that raises warns once): the source ``[model_prices]`` names, then
         LiteLLM's map, as one ``PriceChain``; the map alone without the table, or, with a warning, when the source
         can't be built, so pricing never fails for it."""
@@ -1000,7 +1001,7 @@ class Config:
                     self._model_prices = self._build_model_prices()
         return self._model_prices
 
-    def _build_model_prices(self):
+    def _build_model_prices(self) -> PriceSource:
         from agent_env.config import loader as _loader
         from agent_env.config.model_pricing import PriceChain, PriceSource, litellm_prices
 

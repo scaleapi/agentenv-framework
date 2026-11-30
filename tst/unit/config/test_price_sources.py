@@ -31,17 +31,24 @@ def _configure(monkeypatch, tmp_path, prices: str) -> None:
     reset_config()
 
 
-STUB = f'''
+def _stub(fail: bool = False) -> str:
+    """``[model_prices]`` naming the stub source, which lists ``UNLISTED`` at $2 in and $8 out per million, as
+    ``catalog@7``; with ``fail``, every lookup raises."""
+    return f'''
 [model_prices]
 impl = "tst.util.price_sources:StubPrices"
 
 [model_prices.config]
 source = "catalog@7"
+fail = {str(fail).lower()}
 
 [model_prices.config.models."{UNLISTED}"]
 input = 2.0
 output = 8.0
 '''
+
+
+STUB = _stub()
 
 
 @pytest.fixture(autouse=True)
@@ -96,7 +103,7 @@ def test_a_source_that_raises_leaves_the_map_pricing_with_one_warning(caplog):
 
 
 def test_a_configured_source_that_raises_warns_once_however_often_usage_is_priced(monkeypatch, tmp_path, caplog):
-    _configure(monkeypatch, tmp_path, STUB.replace('source = "catalog@7"', 'source = "catalog@7"\nfail = true'))
+    _configure(monkeypatch, tmp_path, _stub(fail=True))
     listed_by_map = next(iter(litellm_prices().entries))
 
     with caplog.at_level(logging.WARNING, logger="agent_env.config.model_pricing"):

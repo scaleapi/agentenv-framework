@@ -138,16 +138,17 @@ class ContextTier:
 class ModelPrice:
     """A model's prices in USD per million tokens, at its standard service tier; a cache rate None when the source
     gives none. ``cache_write_ttl_rates`` is the rate of cache writes kept at least so many seconds, by those seconds,
-    ``tiers`` the rates past each prompt size, lowest first, and ``service_tiers`` the rates of its other service
-    tiers, by the names providers give them, in any case (one tier may be listed under several, as ``priority`` and
-    the ``fast`` speed are). Each tier's rates are complete in themselves: nothing is taken from the standard ones."""
+    ``context_tiers`` the rates past each prompt size, lowest first, and ``service_tiers`` the rates of its other
+    service tiers, by the names providers give them, in any case (one tier may be listed under several, as
+    ``priority`` and the ``fast`` speed are). Each service tier's rates are complete in themselves: nothing is taken
+    from the standard ones, and its own ``service_tiers`` are never read."""
 
     input: float
     output: float
     cache_read: Optional[float] = None
     cache_write: Optional[float] = None
     cache_write_ttl_rates: Mapping[int, float] = field(default_factory=dict)
-    tiers: tuple[ContextTier, ...] = ()
+    context_tiers: tuple[ContextTier, ...] = ()
     service_tiers: Mapping[str, ModelPrice] = field(default_factory=dict)
 
     def past(self, tier: ContextTier) -> ModelPrice:
@@ -207,7 +208,7 @@ class PriceTable(PriceSource):
             if rates.get("input") is not None and rates.get("output") is not None:
                 kept = {seconds: rate for key, value in info.items()
                         if (seconds := _ttl_seconds(key)) is not None and (rate := _rate(value)) is not None}
-                entries[name] = ModelPrice(**rates, cache_write_ttl_rates=kept, tiers=_tiers(info))
+                entries[name] = ModelPrice(**rates, cache_write_ttl_rates=kept, context_tiers=_context_tiers(info))
         return cls(entries, source)
 
     def lookup(self, model: str) -> Optional[ModelPrice]:
@@ -269,7 +270,7 @@ def litellm_prices() -> PriceTable:
     return PriceTable.from_cost_map(cost_map, f"{LITELLM}@{dist.version}")
 
 
-def _tiers(info: Mapping[str, Any]) -> tuple[ContextTier, ...]:
+def _context_tiers(info: Mapping[str, Any]) -> tuple[ContextTier, ...]:
     """A map entry's long-context tiers, lowest first: each prompt size one of its tier keys names, with that size's
     rates."""
     rate_of = {key: rate for rate, key in _MAP_KEYS.items()}
@@ -417,13 +418,13 @@ def price(
 
 
 def _priced(tokens: Tokens, rates: ModelPrice, source: str, reported: Optional[float]) -> Cost:
-    """``tokens`` at ``rates``, past any long-context tier as ``_tier_rates`` says. Writes a record said how long were
+    """``tokens`` at ``rates``, past any long-context tier as ``_context_tier_rates`` says. Writes a record said how long were
     kept are charged that time's rate (``ModelPrice.ttl_write_rate``); writes no record split, the base write rate,
     marked when the model charges more for any longer time. A cache rate the source lacks is taken as the input rate,
     marked. Tokens off the standard service tier or speed are charged that tier's rates where the source lists them
     (``_service_rates``), else the standard ones, marked."""
     rates, at_their_level = _service_rates(tokens, rates)
-    rates, assumed = _tier_rates(tokens, rates)
+    rates, assumed = _context_tier_rates(tokens, rates)
     read_rate, write_rate = rates.cache_read, rates.cache_write
     if read_rate is None:
         read_rate = rates.input
@@ -467,10 +468,10 @@ def _service_rates(tokens: Tokens, rates: ModelPrice) -> tuple[ModelPrice, bool]
     return rates, False
 
 
-def _tier_rates(tokens: Tokens, rates: ModelPrice) -> tuple[ModelPrice, list[Assumed]]:
+def _context_tier_rates(tokens: Tokens, rates: ModelPrice) -> tuple[ModelPrice, list[Assumed]]:
     """The rates ``tokens`` are charged past a long-context tier: one call's past each tier it passes, in turn; a sum
     of calls one of which may have passed one, the base rates, marked as possibly low."""
-    passed = [tier for tier in rates.tiers if tokens.prompt > tier.threshold]
+    passed = [tier for tier in rates.context_tiers if tokens.prompt > tier.threshold]
     if not passed:
         return rates, []
     if not tokens.one_call:

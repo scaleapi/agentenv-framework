@@ -68,7 +68,7 @@ def test_the_installed_litellms_map_is_read_without_importing_litellm():
 
     version = importlib.metadata.version("litellm")
     assert out == (f"litellm@{version} ModelPrice(input=0.4, output=1.6, cache_read=0.1, cache_write=None, "
-                   "cache_write_ttl_rates={}, tiers=(), service_tiers={}) False")
+                   "cache_write_ttl_rates={}, context_tiers=(), service_tiers={}) False")
     assert len(litellm_prices().entries) > 1000
 
 
@@ -261,9 +261,9 @@ def _priced(tokens, model="long-1"):
 
 
 def test_a_maps_tiers_are_read_in_either_spelling_lowest_first_without_service_tier_or_batch_rates():
-    assert TIERED.lookup("long-1").tiers == (ContextTier(272_000, input=4.0, output=15.0),
+    assert TIERED.lookup("long-1").context_tiers == (ContextTier(272_000, input=4.0, output=15.0),
                                               ContextTier(1_000_000, input=8.0))
-    assert (TIERED.lookup("claude-x").cache_write_ttl_rates, TIERED.lookup("claude-x").tiers) == (
+    assert (TIERED.lookup("claude-x").cache_write_ttl_rates, TIERED.lookup("claude-x").context_tiers) == (
         {3600: 2.0}, (ContextTier(100_000, cache_write_ttl_rates={3600: 4.0}),))
 
 
@@ -388,7 +388,7 @@ def _tiered(prefix: str, *, hour: bool) -> str:
     """The first model of the installed map named ``prefix``... without a provider, with one long-context tier and, or
     without, a rate for writes kept an hour; LiteLLM's maps differ in which models they tier."""
     return next(name for name, rates in sorted(litellm_prices().entries.items())
-                if name.startswith(prefix) and "/" not in name and len(rates.tiers) == 1
+                if name.startswith(prefix) and "/" not in name and len(rates.context_tiers) == 1
                 and bool(rates.cache_write_ttl_rates) == hour)
 
 
@@ -396,7 +396,7 @@ def _tiered(prefix: str, *, hour: bool) -> str:
 @pytest.mark.parametrize("past_tier", [True, False], ids=["past", "under"])
 def test_one_calls_price_matches_litellms_own_cost_past_and_under_its_tier(prefix, hour, past_tier):
     model = _tiered(prefix, hour=bool(hour))
-    [tier] = litellm_prices().lookup(model).tiers
+    [tier] = litellm_prices().lookup(model).context_tiers
     prompt = tier.threshold + 50_000 if past_tier else tier.threshold - 10_000
 
     theirs, ours = _litellm_cost(model, prompt, read=40_000, write=20_000 if hour else 0, hour=hour, output=2000)
