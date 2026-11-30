@@ -69,6 +69,36 @@ def test_a_tools_call_and_result_go_back_to_the_model(api, cli):
     assert "native-api-ok" in result.response
 
 
+# What each API returns of a model's reasoning: Claude's thinking with its signature, a GPT model's encrypted content.
+REASONING = {"messages": {"thinking": ("Checking the command first.", "c2lnbmVkLXRoaW5raW5n")},
+             "responses": {"reasoning": "gAAAAB-encrypted-reasoning"}}
+
+
+def _sent_back(api: str, body: dict) -> list:
+    """The reasoning a request sends back: Messages thinking blocks as (text, signature), Responses reasoning items'
+    encrypted content."""
+    if api == "messages":
+        return [(block.get("thinking"), block.get("signature")) for message in body.get("messages") or []
+                if message.get("role") == "assistant" and isinstance(message.get("content"), list)
+                for block in message["content"] if block.get("type") == "thinking"]
+    return [item.get("encrypted_content") for item in body.get("input") or [] if item.get("type") == "reasoning"]
+
+
+@pytest.mark.parametrize("api", ["messages", "responses"])
+def test_a_models_reasoning_goes_back_to_it_unchanged_in_the_next_request(api, cli):
+    """What chat completions lose: Claude's signed thinking, and a GPT model's reasoning, which a Responses call that
+    stores nothing at the provider carries back encrypted."""
+    with endpoint(api, tool=("bash", {"command": "echo reasoned", "description": "Print a word"}),
+                  **REASONING[api]) as fake:
+        result = cli(fake, "Run the command.", model=MODELS[api], effort="high")
+
+    assert not result.error, f"OpenCode {VERSION}: {result.error}"
+    after_tool = [seen.body for seen in calls(fake) if "reasoned" in json.dumps(seen.body)]
+    expected = list(REASONING[api].values())
+    assert after_tool and _sent_back(api, after_tool[0]) == expected, (
+        f"OpenCode {VERSION} sent back {[_sent_back(api, body) for body in after_tool]}, not {expected}")
+
+
 @pytest.mark.parametrize("api", ["responses", "messages", "chat"])
 def test_each_steps_counts_are_its_calls_as_the_relay_counts_them(api, cli):
     """The counts the atif/1 copy joins a step to its call by: input with the cache, output with the reasoning, and

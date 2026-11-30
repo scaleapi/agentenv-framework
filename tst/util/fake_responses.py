@@ -1,7 +1,8 @@
 """A fake OpenAI Responses API endpoint, so an agent whose CLI speaks it (Codex, Grok Build, Muse Code) runs with no model
 key: ``POST .../responses`` is answered by a responder as server-sent events, a message or a function call then the
 response's completion with its ``usage`` (``USAGE`` by default), a ``GET`` of one of its ``pages`` with that page's
-JSON, and every request is recorded."""
+JSON, and every request is recorded. With ``reasoning``, every answer starts with a reasoning item carrying it as its
+encrypted content."""
 
 import json
 import threading
@@ -60,6 +61,7 @@ class FakeResponses:
     respond: Responder = field(default_factory=lambda: answer("ok"))
     pages: dict[str, dict] = field(default_factory=dict)
     usage: dict = field(default_factory=lambda: USAGE)
+    reasoning: str | None = None
     seen: list[Seen] = field(default_factory=list)
     _server: ThreadingHTTPServer | None = None
 
@@ -98,7 +100,7 @@ class FakeResponses:
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
                 try:
-                    for event in _events(fake.respond(body), fake.usage):
+                    for event in _events(fake.respond(body), fake.usage, fake.reasoning):
                         self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
                 except (BrokenPipeError, ConnectionResetError):
                     pass
@@ -124,18 +126,24 @@ class FakeResponses:
         self._server.server_close()
 
 
-def _events(reply: Text | ToolCall, usage: dict) -> list[dict]:
+def _events(reply: Text | ToolCall, usage: dict, reasoning: str | None = None) -> list[dict]:
     """The stream the Responses API sends for one reply, every event numbered and the response whole at its start and
     completion: a CLI that reads the stream strictly, as Grok Build does, refuses one without those."""
     response_id = f"resp_{uuid.uuid4().hex[:12]}"
     response = {"id": response_id, "object": "response", "created_at": int(time.time()), "model": "fake",
                 "status": "in_progress", "output": [], "usage": None, "error": None, "incomplete_details": None}
+    thought = None if reasoning is None else {"type": "reasoning", "id": f"rs_{uuid.uuid4().hex[:12]}", "summary": [],
+                                              "encrypted_content": reasoning}
+    first = [] if thought is None else [
+        {"type": "response.output_item.added", "output_index": 0, "item": {**thought, "encrypted_content": None}},
+        {"type": "response.output_item.done", "output_index": 0, "item": thought}]
+    at = len(first) and 1
     if isinstance(reply, Text):
         item_id = f"msg_{uuid.uuid4().hex[:12]}"
         part = {"type": "output_text", "text": reply.text, "annotations": [], "logprobs": []}
         item = {"type": "message", "role": "assistant", "id": item_id, "status": "completed", "content": [part]}
-        where = {"item_id": item_id, "output_index": 0, "content_index": 0}
-        middle = [{"type": "response.output_item.added", "output_index": 0,
+        where = {"item_id": item_id, "output_index": at, "content_index": 0}
+        middle = [{"type": "response.output_item.added", "output_index": at,
                    "item": {**item, "status": "in_progress", "content": []}},
                   {"type": "response.content_part.added", **where, "part": {**part, "text": ""}},
                   {"type": "response.output_text.delta", **where, "delta": reply.text},
@@ -146,16 +154,18 @@ def _events(reply: Text | ToolCall, usage: dict) -> list[dict]:
         arguments = json.dumps(reply.arguments)
         item = {"type": "function_call", "id": item_id, "call_id": f"call_{uuid.uuid4().hex[:12]}", "name": reply.name,
                 "arguments": arguments, "status": "completed"}
-        middle = [{"type": "response.output_item.added", "output_index": 0,
+        middle = [{"type": "response.output_item.added", "output_index": at,
                    "item": {**item, "arguments": "", "status": "in_progress"}},
-                  {"type": "response.function_call_arguments.delta", "item_id": item_id, "output_index": 0,
+                  {"type": "response.function_call_arguments.delta", "item_id": item_id, "output_index": at,
                    "delta": arguments},
-                  {"type": "response.function_call_arguments.done", "item_id": item_id, "output_index": 0,
+                  {"type": "response.function_call_arguments.done", "item_id": item_id, "output_index": at,
                    "arguments": arguments}]
     events = [{"type": "response.created", "response": response},
               {"type": "response.in_progress", "response": response},
+              *first,
               *middle,
-              {"type": "response.output_item.done", "output_index": 0, "item": item},
-              {"type": "response.completed", "response": {**response, "status": "completed", "output": [item],
+              {"type": "response.output_item.done", "output_index": at, "item": item},
+              {"type": "response.completed", "response": {**response, "status": "completed",
+                                                          "output": [*([thought] if thought else []), item],
                                                           "usage": usage}}]
     return [{**event, "sequence_number": number} for number, event in enumerate(events)]
