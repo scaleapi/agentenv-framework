@@ -39,9 +39,10 @@ disk:
 - every registered MCP server, the task's `peer_agents` tools included, as a remote server. Its `AgentEnv-Role` header
   is the role its registration names, unless the task has a role of its own. The CLI reaches them through a relay of
   the task's own on loopback, which passes every request and answer on as it is but for a tool result's embedded file
-  whose bytes are text (a `.txt`, a `.csv`, a "PDF" that is text), which goes as a text resource, whose text the CLI
-  puts in the tool result: OpenCode drops an embedded file of any type but an image or a PDF, and gives a PDF only to
-  a model that declares PDF input, so the model never saw such a file;
+  that has text, which goes as a text resource, whose text the CLI puts in the tool result: a text file's bytes (a
+  `.txt`, a `.csv`) and a PDF's text, by `pdftotext` (poppler's, which the image has). OpenCode drops an embedded
+  file of any type but an image or a PDF, and gives a PDF only to a model that declares PDF input, so the model never
+  saw such a file. Images, and files with no text (binary, a scanned PDF), go on as they came;
 - every tool allowed, and the one that asks the user a question denied.
 
 | Extension | Implementation |

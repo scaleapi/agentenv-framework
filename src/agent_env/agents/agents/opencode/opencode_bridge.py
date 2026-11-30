@@ -25,6 +25,7 @@ import re
 import secrets
 import signal
 import sqlite3
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -1046,10 +1047,10 @@ _WEB_TOOLS = ("websearch", "webfetch")
 @contextlib.asynccontextmanager
 async def _tool_files_relay(mcp_servers: dict[str, dict] | None):
     """The turn's MCP servers, reached through a loopback relay that passes every request and answer on as it is but
-    for a tool result's embedded file whose bytes are text, which goes as a text resource (``_text_files``).
-    opencode-ai 1.17.18 drops a file of any type but an image or a PDF ("Binary MCP resource omitted"), and gives a PDF
-    only to a model that declares pdf input, so a tool's text file (a .txt, a .csv, a "PDF" that is text) never reached
-    the model; a text resource's text goes into the tool result. Yields the servers, their urls at the relay."""
+    for a tool result's embedded file that has text, which goes as a text resource (``_text_files``). opencode-ai
+    1.17.18 drops a file of any type but an image or a PDF ("Binary MCP resource omitted"), and gives a PDF only to a
+    model that declares pdf input, so a tool's file (a .txt, a .csv, a PDF) never reached the model; a text resource's
+    text goes into the tool result. Yields the servers, their urls at the relay."""
     if not mcp_servers:
         yield mcp_servers
         return
@@ -1073,11 +1074,11 @@ async def _tool_files_relay(mcp_servers: dict[str, dict] | None):
                         pending += chunk
                         *events, pending = re.split(rb"(?<=\n\n)|(?<=\r\n\r\n)", pending)
                         for event in events:
-                            await response.write(_sse_with_text_files(event))
+                            await response.write(await _off_loop(_sse_with_text_files, event))
                     if pending:
-                        await response.write(_sse_with_text_files(pending))
+                        await response.write(await _off_loop(_sse_with_text_files, pending))
                 elif answer.content_type == "application/json":
-                    await response.write(_json_with_text_files(await answer.read()))
+                    await response.write(await _off_loop(_json_with_text_files, await answer.read()))
                 else:
                     async for chunk in answer.content.iter_any():
                         await response.write(chunk)
@@ -1102,6 +1103,7 @@ _RELAY_ANSWER_DROP = {"content-length", "transfer-encoding", "connection", "cont
 _RELAY_MAX_REQUEST_BYTES = 256 * 1024 * 1024
 # The most of a tool file's text a tool result carries.
 _TOOL_FILE_TEXT_LIMIT = 200_000
+_PDF_TEXT_TIMEOUT_S = 30
 
 
 def _json_with_text_files(body: bytes) -> bytes:
@@ -1129,9 +1131,14 @@ def _sse_with_text_files(event: bytes) -> bytes:
     return end.join([*kept, b"data: " + json.dumps(message).encode()]) + end + end
 
 
+async def _off_loop(rewrite: Callable[[bytes], bytes], data: bytes) -> bytes:
+    """``rewrite(data)``, in a thread when ``data`` holds a file, since a PDF's text comes from a program."""
+    return await asyncio.to_thread(rewrite, data) if b'"blob"' in data else data
+
+
 def _text_files(message) -> bool:
-    """Turn each embedded file of a tool result whose bytes are text (not an image or a real PDF) into a text
-    resource, in place; whether any was."""
+    """Turn each embedded file of a tool result that has text (``_file_text``), but an image, into a text resource,
+    in place; whether any was."""
     result = message.get("result") if isinstance(message, dict) else None
     content = result.get("content") if isinstance(result, dict) else None
     changed = False
@@ -1142,10 +1149,9 @@ def _text_files(message) -> bool:
         if str(resource.get("mimeType") or "").startswith("image/"):
             continue
         try:
-            raw = base64.b64decode(resource["blob"])
-            text = None if raw.startswith(b"%PDF") else raw.decode("utf-8")
-        except ValueError:  # bad base64 (binascii.Error) or bytes that aren't UTF-8 (UnicodeDecodeError)
-            text = None
+            text = _file_text(base64.b64decode(resource["blob"]))
+        except ValueError:  # bad base64 (binascii.Error)
+            continue
         if text is None:
             continue
         shown = text[:_TOOL_FILE_TEXT_LIMIT]
@@ -1154,3 +1160,20 @@ def _text_files(message) -> bool:
         resource["text"] = shown + rest
         changed = True
     return changed
+
+
+def _file_text(raw: bytes) -> str | None:
+    """A file's text: a PDF's, by poppler's pdftotext where it is installed (the image has it), else its bytes as
+    UTF-8; None for a file with neither, such as a scanned PDF or binary."""
+    if not raw.startswith(b"%PDF"):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    try:
+        done = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", "-", "-"], input=raw, capture_output=True,
+                              timeout=_PDF_TEXT_TIMEOUT_S, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = done.stdout.decode("utf-8", "replace")
+    return text if text.strip() else None

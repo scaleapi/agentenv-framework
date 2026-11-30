@@ -1,11 +1,13 @@
 """A tool result's embedded file reaches the model: opencode-ai 1.17.18 drops a file of any type but an image or a PDF
 ("Binary MCP resource omitted"), and gives a PDF only to a model that declares pdf input, so each turn reaches its MCP
-servers through a loopback relay that sends a file whose bytes are text as a text resource, which the CLI puts in the
-tool result."""
+servers through a loopback relay that sends a file that has text (a PDF's by pdftotext) as a text resource, which the
+CLI puts in the tool result."""
 import asyncio
 import base64
 import contextlib
 import json
+import shutil
+import subprocess
 
 import pytest
 from aiohttp import ClientSession, web
@@ -13,6 +15,11 @@ from aiohttp import ClientSession, web
 from tst.unit.agents.opencode.agent import opencode_bridge
 
 TEXT = "Invoice 42: total due 100.00\n"
+# One page that reads "Invoice 42", with no xref table, which pdftotext rebuilds.
+PDF = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+       b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 100]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
+       b"4 0 obj<</Length 41>>stream\nBT /F1 12 Tf 10 50 Td (Invoice 42) Tj ET\nendstream endobj\n"
+       b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n")
 
 
 def _result(*content, id_: int = 1) -> dict:
@@ -36,7 +43,7 @@ def test_a_file_whose_bytes_are_text_becomes_a_text_resource():
         assert _resource(message) == {"uri": "mail:///attachment/a1", "mimeType": mime, "text": TEXT}
 
 
-def test_a_real_pdf_an_image_and_binary_bytes_are_left_as_they_came():
+def test_an_image_binary_bytes_and_a_pdf_without_text_are_left_as_they_came():
     for data, mime in ((b"%PDF-1.7 bytes", "application/pdf"), (TEXT.encode(), "image/png"),
                        (b"\xff\xfe\x00bytes", "application/octet-stream")):
         message = _result(_blob(data, mime))
@@ -44,6 +51,44 @@ def test_a_real_pdf_an_image_and_binary_bytes_are_left_as_they_came():
 
         assert opencode_bridge._text_files(message) is False
         assert json.dumps(message) == before
+
+
+def test_a_pdf_goes_as_its_text_from_pdftotext(monkeypatch):
+    seen = []
+
+    def run(cmd, **kwargs):
+        seen.append((cmd, kwargs["input"]))
+        return subprocess.CompletedProcess(cmd, 0, stdout=TEXT.encode(), stderr=b"")
+
+    monkeypatch.setattr(opencode_bridge.subprocess, "run", run)
+    message = _result(_blob(PDF))
+
+    assert opencode_bridge._text_files(message) is True
+    assert _resource(message)["text"] == TEXT
+    assert seen == [(["pdftotext", "-layout", "-enc", "UTF-8", "-", "-"], PDF)]
+
+
+def test_a_pdf_is_left_as_it_came_when_pdftotext_is_missing_fails_or_finds_no_text(monkeypatch):
+    for outcome in (FileNotFoundError("pdftotext"), subprocess.CalledProcessError(1, "pdftotext"),
+                    subprocess.TimeoutExpired("pdftotext", 30), b" \n\x0c"):
+        def run(cmd, outcome=outcome, **kwargs):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return subprocess.CompletedProcess(cmd, 0, stdout=outcome, stderr=b"")
+
+        monkeypatch.setattr(opencode_bridge.subprocess, "run", run)
+        message = _result(_blob(PDF))
+
+        assert opencode_bridge._text_files(message) is False
+        assert "blob" in _resource(message)
+
+
+@pytest.mark.skipif(shutil.which("pdftotext") is None, reason="poppler's pdftotext isn't installed")
+def test_a_real_pdf_reads_as_its_text():
+    message = _result(_blob(PDF))
+
+    assert opencode_bridge._text_files(message) is True
+    assert _resource(message)["text"].strip() == "Invoice 42"
 
 
 def test_a_long_text_file_is_cut_with_a_note():
