@@ -52,6 +52,7 @@ updates:
       - "/src/agent_env/agents/agents/grok-build"
       - "/src/agent_env/agents/agents/hermes"
       - "/src/agent_env/agents/agents/letta-code"
+      - "/src/agent_env/agents/agents/muse-code"
       - "/src/agent_env/agents/agents/opencode"
       - "/src/agent_env/agents/agents/openhands"
       - "/src/agent_env/agents/agents/pi"

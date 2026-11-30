@@ -4,6 +4,7 @@ images whose ``shared_sources.toml`` takes this folder copy this file beside the
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -28,6 +29,9 @@ _KEPT_BODY_BYTES = 64 * 1024 * 1024
 _MAX_REQUEST_BYTES = 256 * 1024 * 1024
 # How long the relay, once its turn is done, lets the calls it is still forwarding finish.
 _SHUTDOWN_S = 5.0
+# How many times a GET the endpoint gave no answer to is sent, and how long apart.
+_GET_ATTEMPTS = 3
+_GET_RETRY_S = 0.5
 _COUNTS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens")
 
 
@@ -220,6 +224,8 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                       models: list[str] | None = None,
                       rewrite: Callable[[bytes], Awaitable[bytes]] | None = None,
                       describe: Callable[[Mapping[str, str], bytes], dict[str, Any]] | None = None,
+                      root_paths: tuple[str, ...] = (),
+                      pages: Mapping[str, bytes] | None = None,
                       ) -> AsyncIterator[str]:
     """Serve a relay to ``upstream``, the endpoint's API root, on loopback, and yield its root, which takes the
     endpoint's paths after it (``<root>/v1/chat/completions``). Its path names a token of its own, so a process left
@@ -231,14 +237,26 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
     ``Refusal``'s reason or the error's name, which no CLI retries as it would a 500, and the call goes no further.
     ``describe`` takes each model call's request headers and body as the CLI sent them and gives what joins the call's
     record for ``calls``' sink, such as the CLI session a header names; one that raises is logged, and the record goes
-    without it."""
+    without it. ``root_paths`` are path prefixes, without the leading slash (``muse-code/``), served at the relay's own
+    origin too, with no token, for a CLI that calls product paths root-relative rather than under its base URL: each
+    is forwarded to ``upstream`` as the endpoint serves it, never answered from ``models``, and handled otherwise as
+    a path under the root is. ``pages`` maps a path, as a root path or one under the root (``muse-code/models``), to
+    the JSON a GET of it is answered with, the endpoint's own answer read before, so a CLI that reads it each run
+    isn't held up by an endpoint slow to serve it again."""
     token = secrets.token_hex(16)
     async with ClientSession(timeout=ClientTimeout(total=None)) as client:
         async def forward(request: web.Request) -> web.StreamResponse:
-            if request.match_info["token"] != token:
+            whole = f"{request.match_info['token']}/{request.match_info['path']}"
+            if request.match_info["token"] == token:
+                path, rooted = request.match_info["path"], False
+            elif whole.startswith(root_paths):
+                path, rooted = whole, True
+            else:
                 raise web.HTTPNotFound()
-            path = request.match_info["path"]
-            if models is not None and request.method == "GET" and path.rstrip("/").endswith("models"):
+            if request.method == "GET" and pages and (page := pages.get(path.rstrip("/"))) is not None:
+                return web.Response(body=page, content_type="application/json")
+            if (models is not None and not rooted and request.method == "GET"
+                    and path.rstrip("/").endswith("models")):
                 return web.json_response({"object": "list", "data": [{"id": model, "object": "model"} for model in models]})
             outgoing = ({k: v for k, v in request.headers.items() if k.lower() not in _HOP_HEADERS} if headers is None
                         else {**dict(headers), **({"content-type": request.headers["Content-Type"]}
@@ -265,30 +283,41 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                         logger.warning("model relay refused a call: %s", reason)
                         return web.json_response({"error": {"message": reason, "type": "invalid_request_error"}},
                                                  status=status)
-                async with client.request(request.method, f"{upstream}/{path}", params=request.query,
-                                          data=body, headers=outgoing) as answer:
-                    status = answer.status
-                    reader = AnswerReader(stream=answer.content_type == "text/event-stream")
-                    response = web.StreamResponse(status=answer.status, headers={
-                        name: value for name, value in answer.headers.items()
-                        if name.lower() not in _ANSWER_DROP_HEADERS})
-                    listening = True
+                # A GET the endpoint gave no answer to, as when it closed a pooled connection, is asked again: no CLI
+                # retries a catalog read the way it retries a model call, which the relay never sends twice.
+                attempts = _GET_ATTEMPTS if request.method == "GET" else 1
+                for attempt in range(1, attempts + 1):
                     try:
-                        await response.prepare(request)
-                    except (ConnectionResetError, ClientError):
-                        listening = False
-                    async for chunk in answer.content.iter_any():
-                        if call:
-                            reader.feed(chunk)
-                        if listening:
+                        async with client.request(request.method, f"{upstream}/{path}", params=request.query,
+                                                  data=body, headers=outgoing) as answer:
+                            status = answer.status
+                            reader = AnswerReader(stream=answer.content_type == "text/event-stream")
+                            response = web.StreamResponse(status=answer.status, headers={
+                                name: value for name, value in answer.headers.items()
+                                if name.lower() not in _ANSWER_DROP_HEADERS})
+                            listening = True
                             try:
-                                await response.write(chunk)
+                                await response.prepare(request)
                             except (ConnectionResetError, ClientError):
                                 listening = False
-                    if listening:
-                        with contextlib.suppress(ConnectionResetError):
-                            await response.write_eof()
-                    return response
+                            async for chunk in answer.content.iter_any():
+                                if call:
+                                    reader.feed(chunk)
+                                if listening:
+                                    try:
+                                        await response.write(chunk)
+                                    except (ConnectionResetError, ClientError):
+                                        listening = False
+                            if listening:
+                                with contextlib.suppress(ConnectionResetError):
+                                    await response.write_eof()
+                            return response
+                    except ClientError as exc:
+                        if status is not None or attempt == attempts:
+                            raise
+                        logger.warning("model relay: GET %s had no answer (%s); asking again", path,
+                                       type(exc).__name__)
+                        await asyncio.sleep(_GET_RETRY_S)
             except ClientError as exc:
                 if status is None:
                     raise web.HTTPBadGateway(text=f"model relay: {type(exc).__name__}") from exc
