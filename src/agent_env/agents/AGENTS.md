@@ -57,7 +57,15 @@ terminal state, `completed`, `failed` or `canceled`. Your `run()` is one turn.
   (`None` when it can't tell). Set it per call: through a gateway it depends on the model behind it. Where the runtime
   hands back a model response's own usage, `Usage.from_model_response` reads it. A call that came back with no usage,
   as a streamed answer through some gateways does, leaves the counts unset rather than zero and is counted in
-  `provider_details.unreported_calls`. Code that sets these fields needs a
+  `provider_details.unreported_calls`. Report the turn's usage, never the session's: a CLI that resumes a session can
+  report the session's totals, as Claude Code's `modelUsage` and `total_cost_usd` do, so count the turn as the
+  difference from the session's totals before it, and check that it covers every call the turn made, subagents'
+  included (Claude Code's `result` events count only the main agent's). A cost the runtime couldn't price is unset,
+  never 0. When the runtime knows each call's model, give the turn's counts by model in `Usage.models` on every turn
+  (Claude Code from `modelUsage`, Gemini from its proxy's calls, OpenCode and Letta Code from the shared relay, which
+  reads each request's model, Codex from each thread's rollout, Hermes from the model its calls named): one `ModelUsage`
+  per model, covering every call the turn counted, a call it can't name under the configured model, so the host prices
+  a subagent or side call on another model at that model's rate. Code that sets these fields needs a
   `requirements.txt` protocol floor at the first release that has them.
 - **Errors:** `agent_error`, the default, means the agent tried and failed; `infra_error` means the run couldn't
   happen, and agent-env may retry it. An exception that escapes `run()` becomes an opaque `infra_error`, its text
@@ -152,8 +160,20 @@ secrets the SDK holds and is handed (the model key, write-only config, MCP and C
 other with `self.register_secret(value)`, in `run` or later, and the SDK writes it `[redacted:<length>]` there.
 
 Reference: `enable(TRAJECTORY_V1, live=True, ...)`, `ClaudeCodeAgent.run` passing
-`event_callback=request.trajectory.append`, and `get_context_trajectory` / `upload_context_trajectory`. A runtime
-that only has a record at the end returns it with `native_trajectory(...)`: `agents/pi/pi_agent.py` `_result`.
+`event_callback=request.trajectory.append`, and `get_context_trajectory` / `upload_context_trajectory`. Its adapter,
+`claude_code_atif.py`, builds steps from stream-json with each message's time, usage and tools from the CLI's session
+transcript, which `claude_bridge.SessionTail` feeds as aux records only while `request.trajectory.builds_atif`. Codex's,
+`codex_atif.py`, builds them from the CLI's rollout alone, which `codex_rollout.RolloutTail` feeds; Gemini's,
+`gemini_atif.py`, from its session transcript (`gemini_transcript.SessionTail`) and the proxy's call records. Each
+bridge follows its tail with `tail_follow.following` (`utils/tail_follow`, which its image takes in `shared_sources.toml`
+and copies beside the bridge): read while the CLI runs and once more after it exits, a read in flight when the run ends
+fed rather than dropped. Letta Code's, OpenCode's and Antigravity's adapters take each model call from the turn's model
+relay instead, which their bridges build with `Calls(sink=...)` (`utils/model_relay`) and feed as `calls` aux: every
+call the CLI makes, its side calls', sub-agents' and refused ones' included, with its model, counts and times. The
+in-process runtimes feed what their SDK holds: pydantic-ai's its hooks' delegated runs and failed calls, OpenHands' its
+LLMs' per-call metrics, browser-use's the turn's run, pruned screenshots and compaction summaries; pi's and Hermes' build
+from native alone, Hermes' plugin recording what each call returned whole. A runtime that only has a record at the end
+appends it then, with `live=False`: `agents/browser-use/a2a_server.py`.
 
 ### `skill-config/v1`, `/ext/skill-config`
 

@@ -9,13 +9,14 @@ turns use `gemini -r <uuid>` to resume.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -52,18 +53,23 @@ from agentenv_protocol.a2a_agent import (
     TaskRequest,
     TaskResult,
     TextPart,
+    ModelUsage,
+    SERVICE_LEVEL_FIELDS,
     Usage,
     a2a_agent,
+    agreed_service_level,
     enable,
     extension,
 )
 from agentenv_protocol.transfers import Uploaded, upload
+from gemini_atif import GeminiAtif
 from gemini_bridge import (
     GEMINI_HOME,
     GEMINI_PROJECTS_JSON,
     GEMINI_TMP,
     MODEL_HEADERS_ENV,
     build_attribution_headers,
+    call_model,
     chats_dir_for_cwd,
     cli_env,
     cli_model,
@@ -75,6 +81,7 @@ from gemini_bridge import (
     is_generate_path,
     kill_running_clis,
     model_headers,
+    native_call_usage,
     needs_openai_route,
     openai_response_to_gemini,
     record_attribution,
@@ -193,15 +200,111 @@ class GeminiConfig(AgentConfig):
     # x-litellm-customer-id / x-litellm-tags on every forwarded model call.
     project_id: str | None = None
     task_id: str | None = None
+    # False: the CLI's own web tools, google_web_search and web_fetch, are left out of its tool registry.
+    web_tools: bool = True
+
+
+def _builds_atif(request: TaskRequest[GeminiConfig]) -> bool:
+    """Whether the task feeds an atif/1 copy; a protocol from before ``builds_atif`` is taken to, and its copy is built
+    only when the run prescribed it."""
+    return getattr(request.trajectory, "builds_atif", True)
+
+
+@dataclass
+class _Calls:
+    """The generate calls one run's route forwarded, each recorded as it ended (and handed to ``sink``, the turn's
+    trajectory, so a turn cancelled midway keeps them), and how many are still running."""
+
+    records: list[dict[str, Any]] = field(default_factory=list)
+    running: int = 0
+    sink: Callable[[dict[str, Any]], None] | None = None
+
+    def record(self, *, via: str, model: str | None, status: int | None, counts: dict[str, int] | None) -> None:
+        """An answer the endpoint refused (an error status, or no status at all) counts nothing; one it gave without
+        counts we could read counts as a call whose usage is unknown."""
+        outcome = "refused" if status is None or status >= 400 else "answered" if counts is not None else "unreported"
+        record = {"type": "agentenv.model_call", "via": via, "model": model, "status": status, "outcome": outcome,
+                  **({"usage": counts} if outcome == "answered" else {}),
+                  "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}
+        self.records.append(record)
+        if self.sink is not None:
+            self.sink(record)
 
 
 @dataclass(frozen=True)
 class _Route:
-    """What the proxy forwards one run's model calls with."""
+    """What the proxy forwards one run's model calls with, and the calls it forwarded."""
 
     model: str | None
     project_id: str | None
     task_id: str | None
+    calls: _Calls = field(default_factory=_Calls, compare=False)
+
+
+# How long a turn waits, once its CLI is done, for the model calls its proxy is still forwarding, checking this often.
+_IN_FLIGHT_GRACE_S = 5.0
+_IN_FLIGHT_POLL_S = 0.05
+_COUNTS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
+
+
+async def _settled(calls: _Calls) -> None:
+    """Waits a while for the calls the proxy is still forwarding: a CLI that was stopped leaves its call running."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _IN_FLIGHT_GRACE_S
+    while calls.running and loop.time() < deadline:
+        await asyncio.sleep(_IN_FLIGHT_POLL_S)
+
+
+def _by_model(calls: _Calls, model: str | None) -> tuple[ModelUsage, ...]:
+    """The answered calls' counts by the model each named, one that named none counted as ``model``'s; none when a
+    call named none and no model is configured."""
+    by_model: dict[str, list[Usage]] = {}
+    for record in calls.records:
+        if record["outcome"] != "answered":
+            continue
+        if not (name := record["model"] or model):
+            return ()
+        by_model.setdefault(name, []).append(Usage(**{count: record["usage"].get(count) for count in _COUNTS[:4]},
+                                                   input_includes_cache=True))
+    return tuple(ModelUsage.of(name, of) for name, of in by_model.items())
+
+
+def _turn_usage(calls: _Calls, tool_calls: int, trajectory: list[dict], model: str | None = None) -> Usage:
+    """The turn's usage from the model calls its proxy forwarded, which are every call the CLI made through its base
+    URL: the main loop's, its subagents', routing, loop and next-speaker checks, compression, web tools and answered
+    retries, by the model each call named (``models``, a call that named none counted as ``model``'s, the one the turn
+    was configured with). A call answered without counts, or still running when the turn ended, is counted in
+    ``unreported_calls``. When the proxy saw no call but the CLI's own stats name tokens, the CLI went around the
+    proxy, and those stats, short of the thoughts, are the turn's, marked a lower bound. The service tier and speed
+    are the ones the answered calls agree on (``agreed_service_level``)."""
+    answered = [record["usage"] for record in calls.records if record["outcome"] == "answered"]
+    unreported = sum(record["outcome"] == "unreported" for record in calls.records) + calls.running
+    if not answered and not unreported:
+        stats = next((event.get("stats") for event in reversed(trajectory) if event.get("type") == "result"), None)
+        if isinstance(stats, dict) and isinstance(stats.get("input_tokens"), int) and stats["input_tokens"] > 0:
+            inputs, output = stats["input_tokens"], stats.get("output_tokens") or 0
+            return Usage(tool_call_count=tool_calls, input_tokens=inputs, output_tokens=output,
+                         total_tokens=inputs + output, cache_read_tokens=stats.get("cached") or 0,
+                         input_includes_cache=True, provider_details={"source": "cli_stats", "unreported": True})
+    details: dict[str, Any] = {"model_calls": len(answered) + unreported} if answered or unreported else {}
+    if unreported:
+        details["unreported_calls"] = unreported
+    if not answered:
+        return Usage(tool_call_count=tool_calls, provider_details=details)
+
+    def total(name: str) -> int | None:
+        values = [counts[name] for counts in answered if counts.get(name) is not None]
+        return sum(values) if values else None
+
+    if total("reasoning_tokens"):
+        details["reasoning_tokens"] = total("reasoning_tokens")
+    models = _by_model(calls, model)
+    inputs, output = total("input_tokens"), total("output_tokens")
+    return Usage(tool_call_count=tool_calls, input_tokens=inputs, output_tokens=output,
+                 total_tokens=(inputs or 0) + (output or 0), cache_read_tokens=total("cache_read_tokens"),
+                 cache_write_tokens=total("cache_write_tokens"), input_includes_cache=True, models=models,
+                 **{name: agreed_service_level(counts.get(name) for counts in answered) for name in SERVICE_LEVEL_FIELDS},
+                 provider_details=details)
 
 
 # install.sh, from the build context install_agent unpacks, brings Node, the Gemini CLI and a Python of the agent's
@@ -211,7 +314,9 @@ _ENDPOINT = ("LITELLM_API_KEY={litellm_api_key} LITELLM_BASE_URL={litellm_base_u
              "LITELLM_EXTRA_HEADERS={litellm_extra_headers} AGENT_TRUST_ENV={trust_env} ")
 _ENDPOINT_PARAMS = ["litellm_api_key", "litellm_base_url", "litellm_extra_headers", "trust_env"]
 _INSTALL_COMMANDS = [_UNPACK, _ENDPOINT + "bash {work_dir}/agent/install.sh container {container} {a2a_port}"]
-_HOST_WORKDIR = "/workspace"
+# /app, as every shipped agent: a local sandbox maps it to a folder of its own, since its host install runs as this
+# machine's user, who can't make a folder at the root.
+_HOST_WORKDIR = "/app"
 _INSTALL_COMMANDS_HOST = [_UNPACK, _ENDPOINT + f"bash {{work_dir}}/agent/install.sh host {{agent_name}} {{a2a_port}} {_HOST_WORKDIR}"]
 
 
@@ -356,6 +461,22 @@ def _upstream_headers(headers: dict[str, str], project_id: str | None, task_id: 
     return {name.lower(): value for layer in (headers, configured, attribution) for name, value in layer.items()}
 
 
+def _chat_call_usage(response: Any) -> dict[str, Any] | None:
+    """A chat completion's counts, read as ``Usage.from_model_response`` reads one, with its reasoning and the
+    service tier the completion names beside its usage; None without any counts."""
+    usage = response.get("usage") if isinstance(response, dict) else None
+    if not isinstance(usage, dict) or not usage:
+        return None
+    read = Usage.from_model_response(usage, service_tier=response.get("service_tier"))
+    if read.input_tokens is None and read.output_tokens is None:
+        return None
+    reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    return {"input_tokens": read.input_tokens, "output_tokens": read.output_tokens,
+            "cache_read_tokens": read.cache_read_tokens, "cache_write_tokens": read.cache_write_tokens,
+            "reasoning_tokens": reasoning if isinstance(reasoning, int) else None,
+            **{name: value for name in SERVICE_LEVEL_FIELDS if (value := getattr(read, name)) is not None}}
+
+
 def _answer(uploaded: Uploaded) -> dict[str, Any]:
     """An upload, as agent-env reads it back."""
     return uploaded.model_dump(mode="json")
@@ -363,6 +484,7 @@ def _answer(uploaded: Uploaded) -> dict[str, Any]:
 
 async def _vertex_openai_bridge(
     rest: str, request: Request, base: str, route_model: str, project_id: str | None, task_id: str | None,
+    calls: _Calls,
 ) -> Response:
     """Translate the CLI's native-Gemini generate call into an OpenAI
     /v1/chat/completions call whose `model` is the provider-prefixed route
@@ -370,7 +492,8 @@ async def _vertex_openai_bridge(
     that reaches Vertex — then translate the response back to a single native
     Gemini GenerateContentResponse (SSE-framed when the CLI asked for
     streamGenerateContent). Attribution headers are injected identically to the
-    passthrough path so cost tagging is preserved."""
+    passthrough path so cost tagging is preserved. The call is recorded in ``calls``, with the counts its chat
+    completion carried, read before the translation drops the cache and the reasoning."""
     body = await request.body()
     try:
         greq = json.loads(body) if body else {}
@@ -381,15 +504,18 @@ async def _vertex_openai_bridge(
         "Authorization": f"Bearer {os.environ.get('LITELLM_API_KEY', '')}",
         "Content-Type": "application/json",
     }, project_id, task_id)
+    status = None
     try:
         async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT_S) as client:
-            upstream = await client.post(
-                f"{base}/v1/chat/completions",
-                headers=headers, content=json.dumps(oai_req).encode(),
-            )
+            async with client.stream("POST", f"{base}/v1/chat/completions",
+                                     headers=headers, content=json.dumps(oai_req).encode()) as upstream:
+                status = upstream.status_code
+                await upstream.aread()
     except httpx.HTTPError as e:
+        calls.record(via="bridge", model=route_model, status=status, counts=None)
         raise HTTPException(status_code=502, detail=f"vertex bridge upstream failed: {_log_transport_error('vertex bridge', e)}")
     if upstream.status_code >= 400:
+        calls.record(via="bridge", model=route_model, status=status, counts=None)
         _log_upstream_error("vertex bridge", upstream)
         return Response(
             content=upstream.content, status_code=upstream.status_code,
@@ -398,7 +524,9 @@ async def _vertex_openai_bridge(
     try:
         oai_resp = upstream.json()
     except json.JSONDecodeError:
+        calls.record(via="bridge", model=route_model, status=status, counts=None)
         raise HTTPException(status_code=502, detail="vertex bridge: non-JSON upstream response")
+    calls.record(via="bridge", model=route_model, status=status, counts=_chat_call_usage(oai_resp))
     gresp = openai_response_to_gemini(oai_resp)
     if wants_sse(rest, request.query_params.get("alt")):
         payload = f"data: {json.dumps(gresp)}\n\n".encode()
@@ -462,7 +590,10 @@ async def _vertex_openai_bridge(
             TRAJECTORY_V1,
             live=True,
             native=TRAJECTORY_FORMAT,
-            description="Retrieve a task's Gemini stream-json trajectory, also while it runs.",
+            atif=GeminiAtif,
+            description=(
+                "Retrieve a task's Gemini stream-json trajectory, also while it runs; atif/1 when the run prescribes it."
+            ),
         ),
         enable(MCP_CONFIG_V1, description="Register MCP servers the Gemini CLI should connect to."),
         enable(SKILL_CONFIG_V1, description="Register a skill loaded by the Gemini CLI from ~/.gemini/skills/."),
@@ -544,10 +675,12 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
             async with self._context_locks_guard:
                 self._active_contexts.add(context_id)
             token = uuid.uuid4().hex
-            self._routes[token] = _Route(cfg.model, cfg.project_id, cfg.task_id)
+            route = self._routes[token] = _Route(cfg.model, cfg.project_id, cfg.task_id,
+                                                 _Calls(sink=request.trajectory.append))
             own = self.session_ref_for_context(context_id)
             try:
-                with run_settings(request.mcp_servers, cfg.role, cfg.system_prompt) as settings:
+                with run_settings(request.mcp_servers, cfg.role, cfg.system_prompt,
+                                  web_tools=cfg.web_tools) as settings:
                     base_url = None
                     if os.environ.get("LITELLM_BASE_URL"):
                         port = os.environ.get("A2A_PORT") or "8000"
@@ -569,18 +702,22 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
                         env=cli_env(os.environ, system_settings=settings, base_url=base_url),
                         cwd=GEMINI_CWD,
                         other_sessions=lambda: {*self.bound_session_refs(), *self._claimed_sessions} - {own},
+                        aux_callback=request.trajectory.aux if _builds_atif(request) else None,
                     )
             except Exception as e:
                 logger.error(f"gemini CLI invocation raised: {e}", exc_info=True)
-                return (
-                    TaskResult.builder()
-                    .failed("infra_error", str(e)[:_ERROR_MESSAGE_LIMIT], error_type="infra_error")
-                    .add_text(str(e))
-                    .build()
-                )
+                self._routes.pop(token, None)
+                failed = (TaskResult.builder()
+                          .failed("infra_error", str(e)[:_ERROR_MESSAGE_LIMIT], error_type="infra_error")
+                          .add_text(str(e)))
+                if route.calls.records or route.calls.running:
+                    failed.usage(await self._calls_usage(route.calls, 0, [], route.model))
+                return failed.build()
             finally:
                 self._routes.pop(token, None)
                 self._active_contexts.discard(context_id)
+
+        usage = await self._calls_usage(route.calls, result.tool_call_count, result.trajectory, route.model)
 
         if result.session_id:
             self.set_session_ref_for_context(context_id, result.session_id)
@@ -596,9 +733,15 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
             .add_text(result.response or (result.error or ""))
             .add_data({"tool_call_count": result.tool_call_count})
             .session_ref(result.session_id or None)
-            .usage(Usage(tool_call_count=result.tool_call_count))
+            .usage(usage)
             .build()
         )
+
+    @staticmethod
+    async def _calls_usage(calls: _Calls, tool_calls: int, trajectory: list[dict], model: str | None) -> Usage:
+        """The turn's usage, once its calls have settled."""
+        await _settled(calls)
+        return _turn_usage(calls, tool_calls, trajectory, model)
 
     def _on_event(self, event: dict, request: TaskRequest[GeminiConfig]) -> None:
         if event.get("type") == "init" and event.get("session_id"):
@@ -764,23 +907,43 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
         # OpenAI-compat endpoint instead. Everything else (countTokens, the native
         # AI-Studio models) keeps the verbatim passthrough below.
         route_model = (route.model or "").strip()
-        if needs_openai_route(route_model) and is_generate_path(rest):
-            return await _vertex_openai_bridge(rest, request, base, route_model, route.project_id, route.task_id)
+        if not is_generate_path(rest):
+            return await self._passthrough(request, rest, base, route, None)
+        route.calls.running += 1
+        try:
+            if needs_openai_route(route_model):
+                return await _vertex_openai_bridge(rest, request, base, route_model, route.project_id,
+                                                   route.task_id, route.calls)
+            return await self._passthrough(request, rest, base, route, route.calls)
+        finally:
+            route.calls.running -= 1
+
+    @staticmethod
+    async def _passthrough(request: Request, rest: str, base: str, route: _Route, calls: _Calls | None) -> Response:
+        """Forward a call verbatim to LiteLLM's /gemini route; a generate call is recorded in ``calls``."""
         fwd_headers = _upstream_headers(
             {k: v for k, v in request.headers.items() if k.lower() not in _PROXY_DROP_REQ_HEADERS},
             route.project_id, route.task_id,
         )
-        body = await request.body()
+        body, textualized = _textualize_mislabeled_media(await request.body())
+        if textualized:
+            logger.info("gemini: sent %d tool files whose bytes aren't their declared type as text", textualized)
+        status = None
         try:
             async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT_S) as client:
-                upstream = await client.request(
-                    request.method, f"{base}/gemini/{rest}",
-                    params=request.query_params, headers=fwd_headers, content=body,
-                )
+                async with client.stream(request.method, f"{base}/gemini/{rest}", params=request.query_params,
+                                         headers=fwd_headers, content=body) as upstream:
+                    status = upstream.status_code
+                    await upstream.aread()
         except httpx.HTTPError as e:
+            if calls is not None:
+                calls.record(via="passthrough", model=call_model(rest), status=status, counts=None)
             raise HTTPException(status_code=502, detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
         if upstream.status_code >= 400:
             _log_upstream_error("gemini", upstream)
+        if calls is not None:
+            calls.record(via="passthrough", model=call_model(rest), status=status,
+                         counts=native_call_usage(upstream.content) if status < 400 else None)
         resp_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _PROXY_DROP_RESP_HEADERS}
         return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
 
@@ -894,3 +1057,73 @@ def build_app(agent: GeminiAgent) -> Starlette:
 app = build_app(agent_for_this_host())
 # agent-env's install/v1 deploys find the install parameters by importing this name from the image.
 AGENT_CARD = app.state.agentenv_a2a.card
+
+
+# How the file types Google parses begin; a file declaring one of these types that doesn't begin so is refused.
+_MEDIA_MAGIC = {
+    "application/pdf": lambda raw: raw.startswith(b"%PDF"),
+    "image/png": lambda raw: raw.startswith(b"\x89PNG"),
+    "image/jpeg": lambda raw: raw.startswith(b"\xff\xd8\xff"),
+    "image/gif": lambda raw: raw.startswith((b"GIF87a", b"GIF89a")),
+    "image/webp": lambda raw: raw.startswith(b"RIFF") and raw[8:12] == b"WEBP",
+}
+
+
+def _textualize_mislabeled_media(body: bytes) -> tuple[bytes, int]:
+    """The request body with each inlineData part whose bytes don't start as its declared type does turned into text,
+    and how many were. A top-level part becomes a text part; one inside a functionResponse's parts (which take only
+    data parts) moves into that response as ``attachments_as_text``. A body that isn't a JSON object comes back as it was."""
+    try:
+        request = json.loads(body)
+    except ValueError:
+        return body, 0
+    if not isinstance(request, dict):
+        return body, 0
+    changed = 0
+    for content in request.get("contents") or []:
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        for i, part in enumerate(parts):
+            if not isinstance(part, dict):
+                continue
+            text = _mislabeled_media_text(part)
+            if text is not None:
+                parts[i] = {"text": text}
+                changed += 1
+                continue
+            response = part.get("functionResponse")
+            nested = response.get("parts") if isinstance(response, dict) else None
+            if not isinstance(nested, list):
+                continue
+            kept, texts = [], []
+            for inner in nested:
+                inner_text = _mislabeled_media_text(inner) if isinstance(inner, dict) else None
+                (texts if inner_text is not None else kept).append(inner_text if inner_text is not None else inner)
+            if texts:
+                response["parts"] = kept
+                if isinstance(response.get("response"), dict):
+                    response["response"]["attachments_as_text"] = texts
+                else:
+                    response["response"] = {"output": response.get("response"), "attachments_as_text": texts}
+                changed += len(texts)
+    return (json.dumps(request).encode() if changed else body), changed
+
+
+def _mislabeled_media_text(part: dict) -> str | None:
+    """The text to send in place of ``part``'s inlineData when its bytes aren't its declared type, else None."""
+    data = part.get("inlineData") or part.get("inline_data")
+    if not isinstance(data, dict):
+        return None
+    mime = str(data.get("mimeType") or data.get("mime_type") or "").lower()
+    magic = _MEDIA_MAGIC.get(mime)
+    if not magic:
+        return None
+    try:
+        raw = base64.b64decode(data.get("data") or "", validate=False)
+    except (ValueError, TypeError):
+        raw = b""
+    if magic(raw):
+        return None
+    return f"[The file declared as {mime} is not a valid {mime}; its {len(raw)} bytes, read as text:]\n" + raw.decode(
+        "utf-8", errors="replace")

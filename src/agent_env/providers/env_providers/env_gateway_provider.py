@@ -32,13 +32,17 @@ from agentenv_protocol.website import (
 from agent_env.artifact.artifacts.docker_image import pull_problem
 from agent_env.attribution import Attribution
 from agent_env.config import get_config
+from agent_env.config.errors import ConfigError
 from agent_env.env.env import DeployedGatewayEnv, _mcp_url
 from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT, ExternalChild, GatewayMode
+from agent_env.env.gateway.console_session import frame_ancestor_problem
 from agent_env.env.gateway.constants import (
     CLOCK_FOLLOWERS_ENV,
     COMPUTERS_ENV,
+    CONSOLE_FRAME_ANCESTORS_ENV,
     CONSOLE_URLS_ENV,
-    CONTROL_TOKEN_CHILDREN_ENV,
+    CHILD_CONTROL_TOKENS_ENV,
+    CONTROL_TOKEN_ENV,
     DEFAULT_MCP_SERVER_NAME,
     GATEWAY_PROVIDER_HEADERS_ENV,
     STATE_TOOL_NAME_CLASHES_KEY,
@@ -51,13 +55,9 @@ from agent_env.env.gateway.constants import (
 from agent_env.env.envs.service_db import (
     CONSOLE_SERVICE_NAMES,
     DATABASE_SERVICE_NAME,
-    DB_MCP_CONTAINER_PORT,
-    DB_MCP_PORT,
     DB_MCP_SERVICE_NAME,
-    DB_WEB_PORT,
     PGWEB_SERVICE_NAME,
 )
-from agent_env.env.envs.computer.utils.boot import control_environment
 from agent_env.env.envs.computer.utils.boot import control_token as new_control_token
 from agent_env.providers.env_providers.constants import (
     AGENT_ENV_WEBSITE_BACKEND_PORT,
@@ -143,8 +143,6 @@ class DeployedGateway:
 
     gateway_url: str
     mcp_url: str
-    db_web_url: str
-    db_mcp_url: str | None = None
     db_web_gateway_url: str | None = None
     db_mcp_gateway_url: str | None = None
     website_frontend_urls: dict[str, str] | None = None
@@ -571,10 +569,10 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         gateway_env.append(f"      - GATEWAY_MODE={gateway_mode.value}")
         gateway_env.append(f"      - SERVICE_DB_URL={state_provider.base_url(state_instance)}")
         gateway_env.extend(f"      - {key}={value}" for key, value in consoles_environment(state_provider.console_urls()).items())
-        gateway_env.extend(f"      - {key}={value}" for key, value in control_environment(control_token).items())
+        gateway_env.extend(f"      - {key}={value}" for key, value in control_token_environment(control_token).items())
         gateway_env.extend(f"      - {key}={value}" for key, value in clock_followers_environment(external_children).items())
         gateway_env.extend(f"      - {key}={value}"
-                           for key, value in control_token_children_environment(external_children, control_token).items())
+                           for key, value in child_control_tokens_environment(external_children).items())
         gateway_env.extend(f"      - {key}={value}" for key, value in computers_environment(external_children).items())
         if provider_headers := sandbox_request_header_names():
             gateway_env.append(f"      - {GATEWAY_PROVIDER_HEADERS_ENV}={','.join(provider_headers)}")
@@ -687,7 +685,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         attribution: Optional[Attribution] = None,
         artifact_id: str | None = None,
         artifact_version: int | None = None,
-        children: "Callable[[Optional[str], Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
+        children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
     ) -> DeployedGatewayEnv:
         """A gateway in front of the env, with the state store it acquires (local Postgres by default); returns the record.
 
@@ -721,10 +719,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             env_version=env.version,
             env_provider_type=self.type,
             gateway_url=deployed.gateway_url,
-            db_web_url=deployed.db_web_url,
             sandbox_id=self._sandbox.sandbox_id, sandbox_type=self._sandbox.type,
             sandbox_ids=self._sandbox_ids(always_name_gateway=topology.names_gateway_on_vm),
-            db_mcp_url=deployed.db_mcp_url,
             db_web_gateway_url=deployed.db_web_gateway_url,
             db_mcp_gateway_url=deployed.db_mcp_gateway_url,
             environment_card_url=f"{deployed.gateway_url}{WELL_KNOWN_PATH}",
@@ -839,7 +835,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         existing_sandbox: Sandbox | None = None,
         sidecars: list[SidecarConfig] | None = None,
         mcp_server_name: str | None = None,
-        children: "Callable[[Optional[str], Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
+        children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         website_browser: "MCPServerEnv | None | object" = _THE_RUNS,
         control_token: str | None = None,
     ) -> DeployedGateway:
@@ -885,7 +881,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             if memory_mb is not None:
                 vm_kwargs["memory"] = memory_mb
             self._sandbox = await sandbox_provider.create_vm(
-                exposed_ports=[gateway_port, DB_WEB_PORT, DB_MCP_PORT] + [sc.host_port for sc in sidecars],
+                exposed_ports=[gateway_port] + [sc.host_port for sc in sidecars],
                 timeout=ttl_seconds,
                 disk_size_gb=disk_size_gb,
                 attribution=attribution,
@@ -968,7 +964,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             # Everything but the gateway, beside the children; then the gateway, which waits for every child it fronts.
             # Both run to the end before either's failure is raised, so no child is still starting when the deploy closes.
             up, started = await asyncio.gather(self._compose_up(sandbox, f"--scale {GATEWAY_SERVICE_NAME}=0"),
-                                               children(tunnel_url(gateway_port), control_token),
+                                               children(tunnel_url(gateway_port)),
                                                return_exceptions=True)
             for result in (up, started):
                 if isinstance(result, BaseException):
@@ -1017,13 +1013,6 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 logger.warning(f"{name} container not found")
 
         gateway_url = tunnel_url(gateway_port)
-        db_web_base_url = tunnel_url(DB_WEB_PORT) if PGWEB_SERVICE_NAME in sidecar_names else None
-        db_web_url = f"{db_web_base_url}/" if db_web_base_url else None
-        db_mcp_base_url = tunnel_url(DB_MCP_PORT) if DB_MCP_SERVICE_NAME in sidecar_names else None
-        db_mcp_url = f"{db_mcp_base_url}/mcp" if db_mcp_base_url else None
-        logger.info(f"pgweb URL: {db_web_url}")
-        if db_mcp_url:
-            logger.info(f"DB MCP endpoint: {db_mcp_url}")
 
         # Wait for the tunnel to serve the env card, which the deploy records
         card = await self._wait_for_tunnel(gateway_url, timeout=120)
@@ -1044,8 +1033,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
         logger.info(f"Gateway URL: {gateway_url}")
         return DeployedGateway(
-            gateway_url=gateway_url, mcp_url=mcp_url, db_web_url=db_web_url, db_mcp_url=db_mcp_url,
-            db_web_gateway_url=consoles.get(PGWEB_SERVICE_NAME), db_mcp_gateway_url=consoles.get(DB_MCP_SERVICE_NAME),
+            gateway_url=gateway_url, mcp_url=mcp_url, db_web_gateway_url=consoles.get(PGWEB_SERVICE_NAME), db_mcp_gateway_url=consoles.get(DB_MCP_SERVICE_NAME),
             website_frontend_urls=website_frontend_urls, mcp_server_name=mcp_server_name,
             env_state_instance_ids=[state_instance.instance_id],
             environment_card=card, environment_card_read_at_utc=card_read_at_utc, control_token=control_token,
@@ -1065,7 +1053,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         memory_mb: int | None = None,
         attribution: Optional[Attribution] = None,
         mcp_server_name: str | None = None,
-        children: "Callable[[Optional[str], Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
+        children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         control_token: str | None = None,
     ) -> DeployedGateway:
         from agent_env.env.env import Env
@@ -1122,13 +1110,11 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             ]
             aux_coros = [self._provision_sidecar(deploy, spec) for spec in sidecar_specs]
             # The children start beside them; the gateway, created last, has no address to give them.
-            child_coros = [children(None, control_token)] if children is not None else []
+            child_coros = [children(None)] if children is not None else []
             all_results = await asyncio.gather(*mcp_coros, *aux_coros, *child_coros, return_exceptions=True)
             external: list[ExternalChild] = []
 
             mcp_results: list[tuple[str, "Sandbox"]] = []
-            pgweb_sb = None
-            db_mcp_sb = None
             consoles: dict[str, str] = {}
             errors: list[BaseException] = []
             for i, r in enumerate(all_results):
@@ -1147,10 +1133,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                     if r.private_host:
                         consoles[spec.name] = f"http://{r.private_host}:{spec.port}"
                     if spec.name == PGWEB_SERVICE_NAME:
-                        pgweb_sb = r
                         self._pgweb_sandbox = r
                     elif spec.name == DB_MCP_SERVICE_NAME:
-                        db_mcp_sb = r
                         self._db_mcp_sandbox = r
 
             if errors:
@@ -1174,9 +1158,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 "SERVICE_DB_URL": self._state_provider.base_url(state_instance),
                 **consoles_environment(consoles),
                 "MCP_SERVER_NAME": mcp_server_name or DEFAULT_MCP_SERVER_NAME,
-                **control_environment(control_token),
+                **control_token_environment(control_token),
                 **clock_followers_environment(external),
-                **control_token_children_environment(external, control_token),
+                **child_control_tokens_environment(external),
                 **computers_environment(external),
                 **({GATEWAY_PROVIDER_HEADERS_ENV: ",".join(names)} if (names := sandbox_request_header_names()) else {}),
             }
@@ -1200,14 +1184,10 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             card_read_at_utc = datetime.now(timezone.utc).isoformat()
             await self._refuse_tool_name_clashes(gateway_url)
 
-            db_web_url = pgweb_sb.tunnel_urls[DB_WEB_PORT] + "/" if pgweb_sb else None
-            db_mcp_url = db_mcp_sb.tunnel_urls[DB_MCP_CONTAINER_PORT] + "/mcp" if db_mcp_sb else None
             served = await self._served_consoles(gateway_url, consoles, control_token)
             return DeployedGateway(
                 gateway_url=gateway_url,
                 mcp_url=_mcp_url(gateway_url, card),
-                db_web_url=db_web_url,
-                db_mcp_url=db_mcp_url,
                 db_web_gateway_url=served.get(PGWEB_SERVICE_NAME),
                 db_mcp_gateway_url=served.get(DB_MCP_SERVICE_NAME),
                 website_frontend_urls=None,
@@ -1433,6 +1413,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             command=spec.command,
             **_size_kwargs(deploy.cpu, None),
             disk_size_gb=deploy.disk_size_gb, timeout=deploy.ttl_seconds,
+            expose_externally=False,
             attribution=deploy.attribution,
             private_network=True,
         )
@@ -1559,7 +1540,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         mcp_server_name: str | None = None,
         control_token: str | None = None,
         attribution: Optional[Attribution] = None,
-        children: "Callable[[Optional[str], Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
+        children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         website_browser: "MCPServerEnv | None | object" = _THE_RUNS,
         stack_layout: StackLayout = DEFAULT_STACK_LAYOUT,
     ) -> DeployedGateway:
@@ -1885,11 +1866,15 @@ def clock_followers_environment(children: Iterable[ExternalChild]) -> dict[str, 
     return {CLOCK_FOLLOWERS_ENV: followers} if followers else {}
 
 
-def control_token_children_environment(children: Iterable[ExternalChild], control_token: str | None) -> dict[str, str]:
-    """The children the gateway passes its control token on to: every child it fronts on a sandbox of its own, each
-    deployed with that token (``children``)."""
-    names = ",".join(child.name for child in children) if control_token else ""
-    return {CONTROL_TOKEN_CHILDREN_ENV: names} if names else {}
+def control_token_environment(control_token: str | None) -> dict[str, str]:
+    """The gateway's own control token, which its control routes, data plane and consoles take."""
+    return {CONTROL_TOKEN_ENV: control_token} if control_token else {}
+
+
+def child_control_tokens_environment(children: Iterable[ExternalChild]) -> dict[str, str]:
+    """Each child's own control token, by name, which the gateway sends it in place of its own on its /svc routes."""
+    tokens = ",".join(f"{child.name}={child.control_token}" for child in children if child.control_token)
+    return {CHILD_CONTROL_TOKENS_ENV: tokens} if tokens else {}
 
 
 def computers_environment(children: Iterable[ExternalChild]) -> dict[str, str]:
@@ -1900,9 +1885,24 @@ def computers_environment(children: Iterable[ExternalChild]) -> dict[str, str]:
 
 
 def consoles_environment(consoles: Mapping[str, str]) -> dict[str, str]:
-    """The env's SQL consoles the gateway serves behind its control token, each at its address on the env's network."""
+    """The env's SQL consoles the gateway serves behind its control token, each at its address on the env's network,
+    and the origins configured to show pgweb in a frame."""
     value = ",".join(f"{name}={url}" for name, url in consoles.items())
-    return {CONSOLE_URLS_ENV: value} if value else {}
+    if not value:
+        return {}
+    ancestors = " ".join(console_frame_ancestors())
+    return {CONSOLE_URLS_ENV: value, **({CONSOLE_FRAME_ANCESTORS_ENV: ancestors} if ancestors else {})}
+
+
+def console_frame_ancestors() -> tuple[str, ...]:
+    """``[gateway] console_frame_ancestors``: the origins besides a gateway's own that may show pgweb in a frame, such as
+    the apps that embed it; none by default."""
+    origins = get_config().section("gateway").get("console_frame_ancestors", [])
+    if not isinstance(origins, list) or not all(isinstance(origin, str) for origin in origins):
+        raise ConfigError("[gateway] console_frame_ancestors is a list of origins, like [\"https://app.example.com\"]")
+    if problems := [problem for origin in origins if (problem := frame_ancestor_problem(origin))]:
+        raise ConfigError(f"[gateway] console_frame_ancestors: {'; '.join(problems)}")
+    return tuple(origins)
 
 
 def _frontend_urls(gateway_url: str, website_configs: Optional[list[WebsiteConfig]]) -> Optional[dict[str, str]]:

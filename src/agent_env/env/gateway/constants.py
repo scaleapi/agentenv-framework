@@ -72,14 +72,24 @@ CONTROL_TOKEN_ENV = "AGENTENV_CONTROL_TOKEN"
 # The computers that follow the gateway's clock, each as `name=read token`, comma-separated; TOKEN in the name keeps
 # it out of logged compose files.
 CLOCK_FOLLOWERS_ENV = "CLOCK_FOLLOWER_TOKENS"
-# The children the gateway passes its control token on to, comma-separated: a multi env's computers, which boot with it.
+# The children the gateway passes its control token on to, comma-separated: a multi env's computers that an older
+# agent-env booted with it. Delete once no deploy sets it.
 CONTROL_TOKEN_CHILDREN_ENV = "CONTROL_TOKEN_CHILDREN"
+# Each child's own control token, as `name=token`, comma-separated: a multi env's computers, each booted with a token
+# of its own, which the gateway puts in place of its own on that child's /svc routes; TOKEN in the name keeps it out of
+# logged compose files.
+CHILD_CONTROL_TOKENS_ENV = "CHILD_CONTROL_TOKENS"
 # The gateway's computers, comma-separated: a multi env's, each a child on a sandbox of its own, whose input calls set
 # who drives it, the role its browser's requests take.
 COMPUTERS_ENV = "COMPUTERS"
 # The env's SQL consoles (pgweb, db-mcp), each as `key=url` on the env's network, comma-separated. The gateway serves
-# each at /svc/<key>/, every path of it behind its control token, and none of them when it has no token.
+# each at /svc/<key>/, every path of it behind its control token (pgweb also behind a session minted from it), and none
+# of them when it has no token.
 CONSOLE_URLS_ENV = "CONSOLE_URLS"
+# The origins besides the gateway's own that may show pgweb in a frame, space-separated.
+CONSOLE_FRAME_ANCESTORS_ENV = "CONSOLE_FRAME_ANCESTORS"
+# The console a browser may open with a link instead of the control token (`console_session`): pgweb's key.
+PGWEB_CONSOLE = "pgweb"
 # The route a clock follower long-polls, with its read token.
 CLOCK_WATCH_PATH = "/clock/watch"
 CLOCK_FOLLOWERS_PATH = "/clock/followers"
@@ -144,6 +154,17 @@ TRIGGER_STATUSES = ("armed", "firing", "queued", "fired", "failed", "cancelled")
 # A fire is in flight; `queued` also has further provoking calls already waiting to be drained.
 TRIGGER_IN_FLIGHT_STATUSES = ("firing", "queued")
 
+# Deferred-call status vocabulary, part of the GET /triggers/state contract (each of `deferred_calls`).
+DEFERRED_CALL_PENDING = "pending"
+DEFERRED_CALL_DONE = "done"
+DEFERRED_CALL_FAILED = "failed"
+
+
+def due_deferred_calls(state: dict) -> list[dict]:
+    """The deferred calls a GET /triggers/state lists as ``due``: reached by the gateway clock and still to make, so
+    they and the triggers they provoke are under way, and a settle check waits for them."""
+    return [call for call in state.get("deferred_calls", []) if call.get("due")]
+
 # What triggers/v1 takes beyond its first release, declared on the card so a client can refuse an older gateway.
 TRIGGER_NAMED_EXECUTORS = "named_executors"
 TRIGGER_PROVOKING_ROLES = "provoking_roles"
@@ -157,9 +178,12 @@ TRIGGER_NOTIFY = "notify"
 TRIGGER_WEBSITE_OP = "website_op"
 # state reports each fire in flight (running, waits) and each executor call in progress (executor_calls).
 TRIGGER_FIRES_IN_STATE = "fires_in_state"
+# a server's deferred calls (AGENT_ENV_DEFERRED_CALLS_META_KEY) are made, reported to the triggers, listed in state (each
+# `due` once the clock reaches it and until it is made) and counted in its next_event_at.
+TRIGGER_DEFERRED_CALLS = "deferred_calls"
 TRIGGER_FEATURES = (TRIGGER_NAMED_EXECUTORS, TRIGGER_PROVOKING_ROLES, TRIGGER_ACTION_DELAY, TRIGGER_EXECUTOR_HOURS,
                     TRIGGER_UNLESS, TRIGGER_WEBSITE, TRIGGER_EXECUTOR_HOURS_TIME_ZONE, TRIGGER_NEXT_EVENT_AT,
-                    TRIGGER_NOTIFY, TRIGGER_WEBSITE_OP, TRIGGER_FIRES_IN_STATE)
+                    TRIGGER_NOTIFY, TRIGGER_WEBSITE_OP, TRIGGER_FIRES_IN_STATE, TRIGGER_DEFERRED_CALLS)
 
 # The one `source` a /step call may name instead of step_api, with the id of the hook artifact that made it.
 STEP_SOURCE_POST_TURN_HOOK = "post_turn_hook"
@@ -188,20 +212,37 @@ AGENT_ENV_ROLE_META_KEY = "agentenv.io/role"
 AGENT_ENV_SESSION_META_KEY = "agentenv.io/session"
 # MCP tools/list `_meta` key marking a tool hidden from every role until a rule names it; "*"-tool rules skip it.
 AGENT_ENV_HIDDEN_BY_DEFAULT_META_KEY = "agentenv.io/hiddenByDefault"
+# MCP tools/call result `_meta` key by which a server declares calls on itself for the gateway to make later: a list of
+# {key, at (RFC 3339), call {tool, arguments}, report_as {tool, arguments}}, each made once per server and key when
+# the gateway clock reaches `at`, as the declaring call's role, and reported to the triggers as that role's call
+# `report_as` (unless a trigger action's own call declared it). The gateway takes it off the result, so no caller sees
+# it. agentenv_protocol.DEFERRED_CALLS_META_KEY, mirrored here as the gateway container ships without the protocol.
+AGENT_ENV_DEFERRED_CALLS_META_KEY = "agentenv.io/deferredCalls"
 DEFAULT_ROLE = "default"
 WILDCARD = "*"
 TOOL_DISABLE_ACTION = "disable"
 TOOL_ENABLE_ACTION = "enable"
 # The harness's routes that take the deploy's control token: the ones that change tool access, triggers and
-# notifications. The gateway also takes it for the data plane and for an MCP server's own endpoint behind its proxy
-# (Gateway._takes_control_token). Every other route stays open for now, the clock's writes included: callers outside
-# agent-env set the clock over plain HTTP and don't send the token yet.
+# notifications. The gateway also takes it, behind its proxy, for the data plane, for an MCP server's own endpoint and
+# for the LEGACY_STATE_ROUTES (Gateway._takes_control_token). Every other route stays open for now, the clock's writes
+# included: callers outside agent-env set the clock over plain HTTP and don't send the token yet.
 CONTROL_ROUTES = frozenset({
     f"/tools/{TOOL_DISABLE_ACTION}", f"/tools/{TOOL_ENABLE_ACTION}",
     "/triggers/register", "/triggers/remove", "/triggers/clear",
     "/notifications/config", "/notifications/take", "/notifications/clear",
     CLOCK_FOLLOWERS_PATH,
 })
+# The older REST routes a backing server serves beside its data plane, which reset, load or export its state.
+# Behind the proxy, /svc/<key>/ takes the control token for each, and anything under it, on a gateway that has one.
+# A site's /website route serves none of them, since a site with no frontend of its own serves its backend there and
+# an older frontend passes them on.
+LEGACY_STATE_ROUTES = (
+    "/api/reset", "/api/add", "/api/bridge/apply",
+    "/export-state", "/export-snapshot", "/snapshot-dirty",
+    "/reset-memory", "/validate-rows",
+    "/api/_state", "/api/_reset", "/api/debug/seed",
+)
+SITE_LEGACY_STATE_ROUTES = frozenset(LEGACY_STATE_ROUTES)
 
 
 class GatewayMode(str, Enum):

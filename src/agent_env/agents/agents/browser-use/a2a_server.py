@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import signal
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -21,10 +22,13 @@ from agentenv_protocol.a2a_agent import (
     TaskRequest,
     TaskResult,
     TextPart,
+    TrajectoryLog,
     Usage,
     a2a_agent,
     enable,
 )
+
+from browser_use_atif import BrowserUseAtif
 
 HERE = Path(__file__).parent
 HOME = Path(os.environ.get("BROWSER_USE_A2A_HOME", Path.home() / ".browser-use-a2a"))
@@ -67,8 +71,8 @@ class BrowserUseConfig(AgentConfig):
     extensions=(
         MCP_CONFIG_V1,
         CDP_CONFIG_V1,
-        enable(TRAJECTORY_V1, live=False, native=TRAJECTORY_FORMAT,
-               description="browser-use's messages, each turn's when it ends."),
+        enable(TRAJECTORY_V1, live=False, native=TRAJECTORY_FORMAT, atif=BrowserUseAtif,
+               description="browser-use's messages, each turn's when it ends; atif/1 when the run prescribes it."),
     ),
 )
 class BrowserUseAgent(AgentEnvAgent):
@@ -104,6 +108,8 @@ class BrowserUseAgent(AgentEnvAgent):
             "workspace": str(workspace),
             # A history holds the model's signed thinking, which another model refuses, so a model change starts anew.
             "historyFile": str(HOME / "sessions" / f"{session}-{hashlib.sha256(model.encode()).hexdigest()[:8]}.json"),
+            # What only the atif/1 copy reads, which agent.py keeps for a turn that builds one.
+            "atif": request.trajectory.builds_atif,
         }
         (HOME / "sessions").mkdir(parents=True, exist_ok=True)
         request.trajectory.set_format(TRAJECTORY_FORMAT)
@@ -143,11 +149,13 @@ class BrowserUseAgent(AgentEnvAgent):
         if result is None:
             error = (await stderr).decode(errors="replace")[-4000:] or f"agent.py exited {process.returncode}"
             return TaskResult.failure("browser_use.crashed", error, error_type="infra_error")
+        if request.trajectory.builds_atif:
+            _feed_atif(request.trajectory, result, config.effort)
         tool_calls = 0
-        for message in result["messages"]:
+        for index, message in enumerate(result["messages"]):
             request.trajectory.append(message)
-            tool_calls += sum(part.get("part_kind") == "tool-call" for part in message.get("parts") or [])
-        usage = result["usage"]
+            if index >= result.get("prior", 0):  # the context's earlier turns counted theirs
+                tool_calls += sum(part.get("part_kind") == "tool-call" for part in message.get("parts") or [])
         builder = TaskResult.builder()
         if result["status"] == "completed":
             builder.succeeded()
@@ -156,22 +164,48 @@ class BrowserUseAgent(AgentEnvAgent):
         return (
             builder.add_text(result["text"] or result.get("error") or result["status"])
             .session_ref(session)
-            .usage(Usage(
-                tool_call_count=tool_calls,
-                input_tokens=usage["input"],
-                output_tokens=usage["output"],
-                total_tokens=usage["input"] + usage["output"],
-                # browser-use counts the cache in its input on both of its routes: Anthropic's Messages, whose cache
-                # it adds in, and OpenAI's Chat Completions, whose prompt already holds it.
-                cache_read_tokens=usage["cache_read"],
-                cache_write_tokens=usage["cache_write"],
-                input_includes_cache=True,
-                cost_usd=result.get("cost_usd"),
-                provider_details={"steps": result["steps"], "model": result["model"], "requests": usage["requests"],
-                                  "success": result.get("success")},
-            ))
+            .usage(_usage(result, tool_calls))
             .build()
         )
+
+
+def _feed_atif(trajectory: TrajectoryLog, result: dict, effort: str | None) -> None:
+    """What the atif/1 adapter reads beside the messages, fed before them: the turn (its run's id, which the run's own
+    messages carry, how it ended, its answer and cost), and what agent.py kept that the messages don't hold, the
+    screenshots only of the run's own returns, each known by its call's id and its time, as an earlier turn's call can
+    have had that id: the run's first requests prune the earlier turn's last ones, which that turn's copy holds
+    already."""
+    messages, kept = result["messages"], result["atif"]
+    run = messages[-1].get("run_id") if messages else None
+    trajectory.aux("turn", {"run_id": run, "status": result["status"], "text": result["text"], "model": result["model"],
+                            "effort": effort, "cost_usd": result.get("cost_usd")})
+    for attempt in kept["attempts"]:
+        trajectory.aux("attempt", attempt)
+    for summary in kept["summaries"]:
+        trajectory.aux("summary", summary)
+    returned = {(part["tool_call_id"], datetime.fromisoformat(part["timestamp"])) for message in messages
+                if message.get("run_id") == run
+                for part in message.get("parts") or () if part.get("part_kind") == "tool-return"}
+    for images in kept["images"]:
+        if (images["tool_call_id"], datetime.fromisoformat(images["timestamp"])) in returned:
+            trajectory.aux("images", images)
+
+
+def _usage(result: dict, tool_calls: int) -> Usage:
+    """The turn's usage as browser-use counts it, over the responses it got. browser-use counts the cache in its input
+    on both of its routes: Anthropic's Messages, whose cache it adds in, and OpenAI's Chat Completions, whose prompt
+    already holds it. A request sent and not refused that got no response it counts, cut off by the run's timeout or
+    retried, is counted in ``unreported_calls``; when no request got one, the counts are unknown, not zero."""
+    usage, calls = result["usage"], result.get("calls") or {}
+    unreported = max(calls.get("sent", 0) - calls.get("refused", 0) - usage["requests"], 0)
+    details = {"steps": result["steps"], "model": result["model"], "requests": usage["requests"],
+               "success": result.get("success"), **({"unreported_calls": unreported} if unreported else {})}
+    if unreported and not usage["requests"]:
+        return Usage(tool_call_count=tool_calls, provider_details=details)
+    return Usage(tool_call_count=tool_calls, input_tokens=usage["input"], output_tokens=usage["output"],
+                 total_tokens=usage["input"] + usage["output"], cache_read_tokens=usage["cache_read"],
+                 cache_write_tokens=usage["cache_write"], input_includes_cache=True, cost_usd=result.get("cost_usd"),
+                 provider_details=details)
 
 
 agent = BrowserUseAgent()

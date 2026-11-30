@@ -90,6 +90,59 @@ step names it. Steps that name it show and hide it as they do any tool. Steps fo
 that role's earlier named steps, and a full reset (`role: "*", tools: "*"`) clears all of them, so
 grant a hidden tool after such steps. Trigger tool actions call it as usual.
 
+A tool's successful result can ask the gateway to call the same server later, for something the
+server does at a time of its own (a scheduled message posted at its time) that no tool call would
+otherwise mark. Its `_meta` `"agentenv.io/deferredCalls"` (`DEFERRED_CALLS_META_KEY`) is a list of
+`{"key", "at", "call", "report_as"}`: `at` an RFC 3339 instant with an offset, `call` and
+`report_as` each `{"tool", "arguments"}`. The gateway takes the key off the result, so no caller sees
+it, and schedules each entry once per server and `key` (one its server declares again while pending
+or done is ignored). When the gateway clock reaches `at` (its virtual time while armed, wall UTC
+while not) it calls `call.tool` as the role that made the declaring call, as it makes a live call
+(under the consistent mode's lock, its write attributed to it). After a transport failure it calls
+again: five attempts in all, 1, 2, 4 and 8 s apart, each of which first reopens the server's session
+if it must (retrying the connection for about ten seconds), so against a server that stays down the
+call fails about 51 s after its first attempt (as observed). So make that tool idempotent (and
+`hidden_by_default`, as plumbing). Unless the result is an error, the gateway hands its triggers that
+result as that role's call of `report_as.tool` with `report_as.arguments`; a trigger action's own
+call provokes no trigger, and neither does one it declares. `GET /triggers/state` lists each under
+`deferred_calls` (`due` marks one the clock has reached that is still to make, which settle checks
+wait for), and counts the earliest still to make in `next_event_at`. Behind no gateway, or one that
+ignores the key, nothing calls it, so a server still acts by itself once the time has passed (on its
+next read, say).
+
+`@tool(..., defers=Defers(call=..., report_as=..., using=...))` builds that declaration for you, and
+the tool returns its reply as before:
+
+```python
+from agentenv_protocol import DeferredCall, Defers, tool
+
+@tool(hidden_by_default=True)
+def deliver_reminder(self, reminder_id: str) -> str: ...
+
+@tool(defers=Defers(call="deliver_reminder", report_as="send_notification", using="_reminder_delivery"))
+def schedule_reminder(self, event_id: str, remind_at: str) -> str: ...
+
+def _reminder_delivery(self, arguments: dict, result) -> DeferredCall | list[DeferredCall] | None:
+    if not result.get("ok"):
+        return None
+    return DeferredCall(key=result["reminder_id"], at=result["remind_at"],
+                        arguments={"reminder_id": result["reminder_id"]},
+                        report_arguments={"event_id": arguments["event_id"]})
+```
+
+After each successful call of the registered tool, the SDK calls `self.<using>(arguments, result)`
+with the call's arguments and the tool's result: a JSON text reply parsed to its dict or list, a dict
+as is, a `CallToolResult`'s `structuredContent` or else its text so parsed, anything else as it is.
+Each `DeferredCall` it returns becomes one entry, with the named tools as its `call` and `report_as`;
+`at` is an aware datetime, epoch seconds or an RFC 3339 string with an offset, declared in UTC. The
+reply's content and structured content are unchanged, and the entries join any `_meta` it has. An
+error reply declares nothing, and a declaration that fails (`using` raises, or returns a wrong type,
+an empty key or an `at` without an offset) is logged and left out rather than breaking the reply.
+The method called in process still returns its plain value. The mount raises unless `call` is a
+`hidden_by_default` tool and `report_as` a tool the environment serves (by served name,
+`{environment_name}` resolved), and `using` a plain method; the card lists both tools under the
+tool's `defers`.
+
 `@tool(..., annotations={"readOnlyHint": True}, structured_output=True, meta={...})` lists the tool
 with MCP `ToolAnnotations`, an output schema and `_meta`, on mcp's FastMCP and on fastmcp alike.
 `structured_output` follows mcp's FastMCP (None derives an output schema from the return annotation
@@ -211,6 +264,11 @@ server can, so `client.child_at(card, url)` finds one by its url or route; `clie
 name)` raises `AmbiguousChildError` for a shared name, and `client.find_child` returns the first.
 `client.serves(card, method)` says whether a card serves a data-plane method by its declared
 `operations`, None for a card that declares none.
+
+The client enables TCP keepalive on each `data/add`, `data/get`, and `data/reset` connection, a
+proxy's included, so it can stay open while the environment prepares a reply. Where supported, probes
+start after 30 seconds of inactivity. Each socket uses the keepalive settings its kernel accepts.
+These calls use HTTPX's usual proxy and TLS settings.
 
 Extensions are invoked from what the card advertises. `client.find_extension_method(card, uri,
 method)` returns one advertised method, whose `endpoint` is the method's own or else the
@@ -593,7 +651,8 @@ class Store(ForwardingSite):
 
 ## Computer drivers
 
-A computer driver is what runs inside a computer an agent uses through screenshots and input. Write
+A computer driver is what runs inside a computer an agent uses through screenshots and input, or
+beside a device it reaches (see Where it runs below). Write
 one as a `ComputerDriverEnvironment` subclass from `agentenv_protocol.computer`, which needs the
 `computer` extra (`pip install 'agentenv-framework-protocol[computer]'`: mcp, uvicorn, Pillow and PyAV).
 The driver marks the methods that capture the screen and send input; the base class serves the
@@ -612,6 +671,7 @@ from agentenv_protocol.computer import (
 class MyDriver(ComputerDriverEnvironment):
     buttons = ("left", "right")       # features, on the card
     max_click_count = 2
+    screenshot_delay_ms = 300         # how long after an input its screenshot is taken
 
     @display
     async def size(self) -> Display: ...                    # width, height, scale
@@ -645,8 +705,10 @@ pixels), at the display's size times its scale. Input operations may return an `
 | `@pointer_move`, `@pointer_down`, `@pointer_up`, `@pointer_position` | all or none | `computer-pointer/v1` and its five tools; click and scroll at the pointer |
 | `@key_down`, `@key_up` | both or none | `computer-keyboard/v1` and its two tools |
 | `@navigate`, `@history`, `@tabs`, `@dialog`, `@upload`, `@page_state` | all or none, for a screen that is a website browser's page | `computer-page/v1` and its five tools; the `page` of every frame |
-| `@run_in_session` | no; a Linux default | `computer-exec/v1` |
-| `@write_files` | no; a Linux default | `data/add` |
+| `@phone_button`, `@phone_open` | both or none, for a phone's touch screen | `computer-phone/v1`, its `phone_buttons`, and `computer_button` and `computer_open` |
+| `@run_in_session` | no; a default on Linux, macOS, Windows and Android | `computer-exec/v1` |
+| `@write_files` | no; a default on Linux, macOS, Windows and Android | `data/add` |
+| `@read_files` | no; a default on Android | what `data/get` reads in place of the driver's own home |
 | `@record` | no | the stream `computer-recording/v1` records from; without it the base class polls `@capture` |
 
 The class is checked when it is defined: a missing required operation, half a group, two methods
@@ -654,12 +716,22 @@ for one operation that some platform could both match, or features that don't ma
 decorators raise `TypeError`. Predicates (`os`, `distribution`, `version`, `arch`, `display`)
 choose a method per platform, read from `/etc/os-release`, the machine and `XDG_SESSION_TYPE` or
 `DISPLAY`: `@capture(display="x11")` and `@capture(display="wayland")` can sit side by side. A
-driver's own `@run_in_session` or `@write_files` replaces the base class's Linux default, which runs
-as the driver's user inside the desktop session. The base class keeps its state in `self._computer`
+driver's own `@run_in_session`, `@write_files` or `@read_files` replaces the base class's default for
+its OS. On Linux, macOS and Windows that default acts as the driver's user inside the desktop
+session. On Android it goes through adb (`AGENTENV_ADB`, else the `adb` on `PATH`, with adb's own
+`ANDROID_SERIAL` and `ADB_SERVER_SOCKET`) as the device's `shell` user under `/sdcard`, and a written
+file is announced to the media scanner. The base class keeps its state in `self._computer`
 and names its own members `_computer_*` and `computer_*`; a driver that redefines one of them, or
 another private member of the base class, is refused when it is defined, so a helper of the
 driver's can't silently replace one. What the optional operations give is served only when the
 driver has them, through the `served_tools`, `served_extensions` and `served_operations` hooks.
+
+**Where it runs.** A driver runs `inside` its computer, as the session user, unless its class says
+`placement = "beside"`. It then runs next to a device it reaches, such as an Android phone over
+adb, and passes `__init__` the device's `Platform`, since what it would detect is its own host's.
+`computer/v1`'s params carry `placement`. `provider`, a driver the device's provider serves, is
+reserved, and a class that names it is refused. agent-env's `computer_driver` env names the placement in its
+`env.toml` too, and a put where the two differ is refused.
 
 **What the base class serves:**
 
@@ -668,12 +740,19 @@ driver has them, through the `served_tools`, `served_extensions` and `served_ope
   `computer_scroll`, `computer_type`, `computer_key` (W3C key names) and `computer_wait`, plus the
   group tools. Every result is structured, with a one-line summary as its text block; input results
   carry `applied`, `delivery` and `others_since_frame`, and `screenshot: true` returns a fresh frame
-  after acting. Click and scroll leave out `x` and `y` to act at the pointer on a computer with
+  taken `screenshot_delay_ms` after the input, so a smooth scroll or the page a key opens, which renders a couple
+  of hundred milliseconds after the input returns, shows: the driver class's `screenshot_delay_ms` (500 unless it
+  sets its own), or the deploy's setting of that name, 0 capturing at once. A driver's own tools don't wait: they keep
+  their own timing. Click and scroll leave out `x` and `y`
+  to act at the pointer on a computer with
   `computer-pointer/v1`; elsewhere a call without them is refused `invalid_argument`. With the page
   group, `computer_navigate` opens a URL in the active tab, `computer_history` goes `back`, `forward`
   or `reload`s, `computer_tabs` lists, opens, switches and closes tabs by the browser's own ids and
   answers with the tabs after it, `computer_dialog` answers the page's open dialog and
-  `computer_upload` gives its open file chooser files in `~/Uploads`.
+  `computer_upload` gives its open file chooser files in `~/Uploads`. With the phone group,
+  `computer_button` presses one of the device's buttons its card lists (`back`, `home`, `recents`, `power`,
+  `volume_up`, `volume_down`; a driver narrows them with `phone_buttons`), and `computer_open` opens an installed
+  app, by package name or launcher label, or a URL in the app that handles it.
 - **Frames and spaces.** Points are pixels of a named frame (your latest by default), or a
   0..`norm_scale` grid over it with `space: "norm"`. A point outside the frame or the range is
   refused (`out_of_bounds`), never clamped. The last 64 frames are kept, and a frame goes stale
@@ -685,8 +764,11 @@ driver has them, through the `served_tools`, `served_extensions` and `served_ope
   on the page, input it blocks (all but `computer_tabs`, `computer_dialog` and `computer_upload`) is
   refused `dialog_open`, with `applied: "no"`.
 - **The computer skill.** `computer/v1` declares the seven tools, its params the driver's
-  features, among them `screen`: `desktop`, or `page` for a driver whose screen is a website
-  browser's active tab, which a computer env pairs with exactly one website browser. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
+  features, among them `screen`: `desktop`, `page` for a driver whose screen is a website
+  browser's active tab, which a computer env pairs with exactly one website browser, or `touch` for a phone's,
+  whose `keys` are listed and leave out Power and the volume keys, since its buttons are `computer_button`'s, and
+  which has no pointer: its `buttons` are `("left",)`, a tap, and it declares no pointer group. Its skill says
+  input is touch, and on Android names the phone's ways around. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
   class): a SKILL.md written from the computer as it booted (its platform, session user and home,
   the live screen size, what its input takes, its platform's shortcuts, a distribution's where it
   has its own, as Omarchy does) and ending with the driver class's `notes`, markdown for what its
@@ -705,9 +787,13 @@ driver has them, through the `served_tools`, `served_extensions` and `served_ope
   user's home, under the `data-objects/v1` marker (`{"path": ...}`), as inline bytes, an https URL,
   or a `transfers.ReadObject` read grant under the marker's `read`, and writes them atomically.
   `data/get` returns the files under the `paths` it's given, relative to the home, or under the
-  card's `default_data_paths` (`Desktop`, `Documents`, `Downloads`) when it's given none, inline or
-  uploaded under a `write_namespace` grant, leaving out the paths its apps keep their data in. An
-  environment whose `@get_data` hook takes no `paths` refuses them.
+  card's `default_data_paths` when it's given none, inline or uploaded under a `write_namespace`
+  grant, leaving out the paths its apps keep their data in. The default paths are `Desktop`,
+  `Documents` and `Downloads`, unless the driver class declares its own
+  (`default_data_paths = ("Download", "DCIM")`): a tuple of normalized relative paths, checked when
+  the class is defined. With `@read_files`, `data/get` reads the files through it. A beside
+  driver's recordings, under `.agentenv-recordings`, still come from its own home. An environment
+  whose `@get_data` hook takes no `paths` refuses them.
 - **The card** (the name from `ENVIRONMENT_NAME`, then `@computer_driver`'s), and per-role tool
   access (`tool_access` is on).
 
@@ -719,8 +805,9 @@ other exception from an input operation is reported `delivery_failed` with `appl
 
 **Settings** reach the driver as one JSON value in `AGENTENV_COMPUTER_SETTINGS`
 (`ComputerSettings`): `default_space`, `default_norm_scale`, `queue_wait_s`,
-`tap_hold_ms`, `type_delay_ms`, `max_hold_ms`, `layout`, `drag_duration_ms`, `exec_output_bytes`
-and `exec_timeout_s`. A driver reads them as `self.settings`, for example its tap hold in `@press`.
+`tap_hold_ms`, `type_delay_ms`, `max_hold_ms`, `layout`, `drag_duration_ms`, `exec_output_bytes`,
+`exec_timeout_s` and `screenshot_delay_ms`, which replaces the driver's own. A driver reads them as `self.settings`,
+for example its tap hold in `@press`.
 
 Every caller is `default` until agents carry an identity of their own; `caller_identity(context)`
 names the caller whose latest frame and others' input a call uses.
@@ -776,7 +863,11 @@ class MyDriver(ComputerDriverEnvironment):
   of a double or triple), a trail for a drag, an
   arrow for a scroll, a cross for a move, and a chip for a key chord, typed text as it was typed, and
   each of the driver's own or forwarded tools whose annotations don't say it only reads, by name and
-  main argument. Where the frames can't show the pointer themselves, as frames polled from captures that
+  main argument, unless the driver draws what the call did itself: a tool named in its
+  `marks_own_inputs` hands `mark_inputs` the inputs it made, computer/v1 operations with their arguments
+  as `act` takes them at points of the display (`("click", (x, y, button, count, modifiers))`), drawn as
+  a `computer_*` input is, in the colour of the role that called it (cua-driver's input tools, as each
+  reply says it acted; `draws_inputs()` says whether a recording draws any). Where the frames can't show the pointer themselves, as frames polled from captures that
   leave it out do (cua-driver's), a pointer is drawn for each role and pointer that has acted, where its
   last input left it, along a drag's path as it moves, after a fading line from where it jumped: the one
   that moved last at full strength, the others fainter, each named once there are several. Every `computer_*` input is marked
@@ -1301,14 +1392,25 @@ the profile's spec, and `fixtures/` holds its canonical examples. The package ne
 
   The builder closes a step when the next one starts, puts every result in its call's step, writes `prompt_tokens`
   with the cache included, stores media at `media/<sha256>.<ext>`, embeds sub-agents and normalizes timestamps. A
-  record no method takes is counted in the root profile.
+  record no method takes is counted in the root profile. `turn.tool_definitions([...], agent=None)` writes the tools
+  the model was offered, in OpenAI's function form, to a trajectory's `agent.tool_definitions`; a later call adds
+  tools and replaces those of the same name. A message the harness itself put in the conversation, such as a
+  command's output, is `turn.system_message(text=...)`, a `source: system` step of its own. A compaction, a summary
+  that replaced the conversation in what the agent sees, is the message of the step of the call that wrote it,
+  marked by `turn.compaction(step=..., written_by="assistant" | "harness", trigger="manual" | "auto")`, its usage
+  that call's (profile 1.1), with the conversation's `tokens_before` and `tokens_after` when the harness counts them
+  (1.2).
 - **The runner** (`AdapterRun`, `replay`) feeds one A2A context's records through one adapter instance, a task at a
   time. It writes each task's user step from its `TurnContext`, and the final response once, with the task's
   terminal state on its last step. Its `page()` is the live view, built when it's read: closed steps only, so a
   reader's earlier page is always a prefix of a later one. A step is rendered once a page serves it and kept, so a
   read costs one parse of the document, not a render of every step.
-- **Readers** (`load`, `tasks`, `media_paths`, `strip_profile`, `is_prefix`) take any valid ATIF document, with or
-  without the profile, such as a Harbor task's trajectory.json.
+- **Readers** (`load`, `tasks`, `task_document`, `media_paths`, `media_refs`, `strip_profile`, `is_prefix`) take any
+  valid ATIF document, with or without the profile, such as a Harbor task's trajectory.json. `task_document` cuts A2A
+  tasks out of a conversation's document as a document of their own (`tasks_document` for tasks found without ids), as a
+  reader showing one turn shows it. `media_refs` names each place a media
+  file is named, with the profile's details for it; `validate(document, media=StoredMedia(sizes))` checks those
+  details against files stored beside the document without reading their bytes.
 
 ## A2A agent framework
 
@@ -1409,11 +1511,25 @@ cannot drift.
 `cache_read_tokens` and `cache_write_tokens`, and `input_includes_cache`, which
 says whether `input_tokens` counts both cache counts (`True`), neither
 (`False`), or is unknown (`None`, the default). Set the flag whenever you set
-the cache counts: a price can't read them without it. Runtime-specific counts go
-in `provider_details`, but cache counts go in their own fields. `Usage.from_dict`
+the cache counts: a price can't read them without it. `cache_write_ttl_tokens`
+counts the cache writes by how long they were kept, by a time of one unit
+(`{"5m": 200, "1h": 300}`; `s`, `m`, `h` or `d`), which a price charges at each
+time's rate; writes it doesn't count are taken as kept the provider's default
+time. Runtime-specific counts go in `provider_details`, but cache counts go in
+their own fields. `Usage.from_dict`
 reads what `to_dict` wrote under any protocol version, a field it leaves out
 being `None` and a key it doesn't know ignored, and `TaskResult.failure(...,
 usage=...)` carries usage on a failure as `success` does.
+
+An agent that knows each call's model gives a turn's counts by model in
+`Usage.models`, on every turn: one `ModelUsage` per model, with the model's
+name as called, its `calls`, its token and cache counts read as `Usage`'s are,
+its cache writes by time when the agent knows them, and the agent's own
+`cost_usd` for them when it has one. That prices a
+subagent on a smaller model, a side call for a title, or a whole turn a CLI
+ran on another model at that model's own rate. The rows cover every call the
+turn counted; a call the agent can't name goes under the model it was
+configured with. A turn without rows is priced at its role's model.
 
 Whoever makes a model call knows what its counts hold, so an agent builds its own
 `Usage`. `Usage.from_model_response(usage)` is the default reader for a model
@@ -1427,10 +1543,13 @@ and Responses (`input_tokens`) shapes and Anthropic's:
 - Anthropic's `input_tokens` counts neither `cache_read_input_tokens` nor
   `cache_creation_input_tokens`, and neither does the `prompt_tokens` a LiteLLM
   proxy sends with those two beside it, so they're added, to `total_tokens` too.
-- A provider's split of its cache writes by how long they're kept, priced apart
-  (Anthropic's `cache_creation`, OpenAI's `cache_write_tokens_details`), is kept
-  in `provider_details`, and so are the keys of a usage in none of these shapes,
-  as `unrecognized`. A value that isn't a count is left out.
+- A provider's split of its cache writes by how long they're kept (Anthropic's
+  `cache_creation`, OpenAI's `cache_write_tokens_details`) is kept in
+  `provider_details` and read into `cache_write_ttl_tokens`, by the time each
+  count's name holds (`ephemeral_1h_input_tokens`, `ttl_12h_tokens`); so are the
+  keys of a usage in none of these shapes, as `unrecognized`. A value that isn't
+  a count is left out. A `Usage` built or read without `cache_write_ttl_tokens`
+  takes it from such a split in its `provider_details`, else from its rows.
 
 Through a gateway, whether a response's input counts the cache depends on the
 model behind it: a LiteLLM proxy's Claude answers through Chat Completions leave
@@ -1623,13 +1742,33 @@ responses, the format it serves.
 enable(TRAJECTORY_V1, live=True, native="my-cli-events/1", atif=MyCliAtif)
 ```
 
-The card then lists `atif/1` in `formats` too; `default` stays `native`. The
-SDK keeps one ATIF document per A2A context, run through one adapter instance,
-and feeds it every event the agent appends, as it appends it. A native
+The card then lists `atif/1` in `formats` too; `default` stays `native`.
+
+The agent builds `atif/1` only when prescribed: a run that reads its copies
+says so first with the trajectory extension's `prescribe`
+(`POST /ext/trajectory/prescribe`, `{formats: ["atif/1"]}`, each a format the
+card offers; it answers every format the agent now builds, native first).
+
+- A prescription holds for each A2A context started after it. A context keeps the
+  formats it started with, so no copy misses its first turns, and a later call
+  sets them for the contexts after it.
+- It's one setting for the whole agent. An agent that serves several runs builds,
+  for each new context, what the last call prescribed, whichever run made it.
+- With no call the agent builds native only: no ATIF document, no media spool,
+  and no turn count of its own. A snapshot restored into it still records the
+  count the snapshot carries, so a context prescribed `atif/1` later numbers its
+  turns on from there.
+- An `atif/1` read of a context that wasn't prescribed it is refused with `409
+  format_not_prescribed`. A read that names no format always gets native.
+
+For a context prescribed `atif/1`, the SDK keeps one ATIF document, run through
+one adapter instance, and feeds it every event the agent appends, as it appends it. A native
 trajectory returned at task end runs through the adapter then. The agent's own
 code feeds the adapter's aux files, records that aren't in the native log such
 as a hook's notes, with `request.trajectory.aux(name, record)`, where they
-happened among the events. An agent with an adapter that both appends events and
+happened among the events. `request.trajectory.builds_atif` says whether the task
+feeds a copy, so an agent gathers what only its aux files take, such as a log it
+tails, only then. An agent with an adapter that both appends events and
 returns a native trajectory fails the turn with code
 `framework.trajectory_appended_and_returned`, since its ATIF copy would come
 from one of them and its native record from the other.
@@ -1658,6 +1797,23 @@ included:
   served. A sub-agent can gain steps while its task runs, so keep each one's
   latest copy; the page that serves a task's last step, which closes only as the
   task ends, carries them whole.
+- A task's cursor read may also say what the reader holds, and get only what it
+  lacks:
+  - `header_digest` is the digest of the header it holds (`""` for none). The
+    answer names the header's `header_digest` and leaves `header` out while the
+    two match.
+  - `subagent_cursors` maps each sub-agent's `trajectory_id` to
+    `{after, header_digest}`, the last `step_id` the reader holds of it and its
+    header's digest (`{}` at first). The answer then carries each of the task's
+    sub-agents by its closed steps past its cursor, whether or not the step that
+    started it has closed, and its header, the trajectory without `steps`, only
+    when that changed. A sub-agent with neither is left out, and
+    `subagent_header_digests` names each one's header digest.
+
+  The card lists both fields on the task cursor read. Detect them with
+  `card_request_accepts(get_request, {"task_id", "after", "format",
+  "header_digest", "subagent_cursors"})`, and send them only to a card that
+  takes them. A read naming neither gets the page above.
 
 Every `atif/1` answer names `schema_version` and `profile_version` beside
 `format`. An adapter that raises stops its context's copy, never the turn: the
@@ -1799,6 +1955,20 @@ from agentenv_protocol.a2a_agent import AgentConfig, BuiltinTools
 
 class MyAgentConfig(AgentConfig):
     builtin_tools: BuiltinTools[Literal["shell", "read_file", "web_fetch"]] | None = None
+```
+
+An agent whose own tools include web search or fetch also takes `web_tools: bool = True` and maps `false` to turning
+those tools off, whatever they are called; the MCP tools AgentEnv gives it stay. A task sets it on `deploy_agent`
+without knowing which agent runs. `false` for an agent whose config has no `web_tools` is refused before the deploy
+sends it anything. A `network_policy` that restricts egress makes `false` the default for an agent that takes it; an
+agent that doesn't keeps its web tools, with a warning. A `builtin_tools` list to turn off that names another agent's
+web tools, such as Claude Code's `WebSearch` and `WebFetch`, becomes `web_tools: false` on an agent whose schema
+doesn't have them. An agent with no web tools of its own can declare the field and ignore it, so such a task runs
+on it too.
+
+```python
+class MyAgentConfig(AgentConfig):
+    web_tools: bool = True
 ```
 
 `output_format` is author-owned in v1 rather than a field on the base

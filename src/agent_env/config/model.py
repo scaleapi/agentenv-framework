@@ -9,7 +9,7 @@ import os
 import re
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
-from typing import Optional
+from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from agent_env.config.errors import ConfigError
@@ -57,7 +57,40 @@ class ModelRole(StrEnum):
 
 
 ROLE_SYNONYMS: dict[str, ModelRole] = {"agent": ModelRole.SOLVER, "user": ModelRole.USER_SIMULATOR}
-JUDGE_FALLBACK_MODEL = "claude-sonnet-4-6"
+
+# What a run's overrides name for each role, read by the steps that call the role's model and by an eval's intent lock,
+# so the two can't disagree: the key naming its model (the solver's is the run's ``agent_model``), and the keys naming
+# the endpoint and the key its calls use, the first that is set winning.
+RUN_MODEL_KEYS: dict[ModelRole, str] = {
+    ModelRole.SOLVER: "agent_model", ModelRole.USER_SIMULATOR: "user_model", ModelRole.JUDGE: "judge_model"}
+RUN_ENDPOINT_KEYS: dict[ModelRole, tuple[str, ...]] = {
+    ModelRole.SOLVER: ("litellm_base_url",), ModelRole.USER_SIMULATOR: ("litellm_base_url",),
+    ModelRole.JUDGE: ("judge_litellm_base_url", "litellm_base_url")}
+RUN_API_KEY_KEYS: dict[ModelRole, tuple[str, ...]] = {
+    ModelRole.SOLVER: ("litellm_api_key",), ModelRole.USER_SIMULATOR: ("litellm_api_key",),
+    ModelRole.JUDGE: ("judge_litellm_api_key", "litellm_api_key")}
+
+
+def role_model_overrides(user_model: Optional[str] = None, judge_model: Optional[str] = None) -> dict[str, str]:
+    """The overrides naming the user simulator's and the judge's models for a run, for those given."""
+    return {RUN_MODEL_KEYS[role]: model for role, model in ((ModelRole.USER_SIMULATOR, user_model),
+                                                            (ModelRole.JUDGE, judge_model)) if model}
+
+
+def run_model(role: ModelRole, overrides: Mapping[str, Any]) -> Optional[str]:
+    """The model a run's ``overrides`` name for ``role``, None when they name none."""
+    return overrides.get(RUN_MODEL_KEYS[role]) or None
+
+
+def run_endpoint(role: ModelRole, overrides: Mapping[str, Any]) -> Optional[str]:
+    """The endpoint a run's ``overrides`` send ``role``'s calls to, None when they name none."""
+    return next((overrides[key] for key in RUN_ENDPOINT_KEYS[role] if overrides.get(key)), None)
+
+
+def run_api_key(role: ModelRole, overrides: Mapping[str, Any]) -> Optional[str]:
+    """The key, or a reference to it, a run's ``overrides`` give ``role``'s calls, None when they give none."""
+    return next((overrides[key] for key in RUN_API_KEY_KEYS[role] if overrides.get(key)), None)
+JUDGE_FALLBACK_MODEL = "claude-sonnet-5-5"
 
 
 class ModelSource(StrEnum):
@@ -264,7 +297,7 @@ def named_model(
 
 def config_model(role: ModelRole, config: Optional[ModelConfig]) -> ResolvedModel:
     """``role``'s model when no layer names one: ``[model.roles]``, then for the solver and the judge ``[model]
-    default``; a judge always has one, claude-sonnet-4-6 last."""
+    default``; a judge always has one, claude-sonnet-5-5 last."""
     if config is not None:
         if model := config.role_model(role):
             return ResolvedModel(role, model, ModelSource.CONFIG_ROLE)
@@ -322,6 +355,30 @@ def endpoint_host(url: object) -> Optional[str]:
         return urlsplit(url.strip()).netloc.rpartition("@")[2] or None
     except ValueError:
         return None
+
+
+_ENDPOINT_KEYS = frozenset(key for keys in RUN_ENDPOINT_KEYS.values() for key in keys)
+
+
+def without_credentials(value: Any, key: Optional[str] = None) -> Any:
+    """``value`` with no URL's user or password, at any depth, and each endpoint override as its host, for a record
+    of a run's overrides: ``task_step.context.strip_redacted_keys`` drops the keys that hold secrets, this what a URL
+    carries."""
+    if isinstance(value, Mapping):
+        return {k: without_credentials(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [without_credentials(v) for v in value]
+    if not isinstance(value, str):
+        return value
+    if key in _ENDPOINT_KEYS and (host := endpoint_host(value)):
+        return host
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return value
+    if parts.scheme and "@" in parts.netloc:
+        return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+    return value
 
 
 def no_key_for(url: str, how: str) -> str:

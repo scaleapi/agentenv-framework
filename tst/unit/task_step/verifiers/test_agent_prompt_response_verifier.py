@@ -6,7 +6,7 @@ import json
 import pytest
 
 from agent_env.plugins import _requirements
-from agent_env.task.task import recorded_scores
+from agent_env.task.result import recorded_scores
 from agent_env.task_step.context import PromptResponse, StepContextError, TaskStepContext
 from agent_env.task_step.task_steps.verifiers import AgentPromptResponseVerifierTaskStep
 

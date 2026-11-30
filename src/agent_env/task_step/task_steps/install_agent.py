@@ -22,7 +22,7 @@ import json
 import logging
 import shlex
 from datetime import datetime, timezone
-from typing import Callable, ClassVar, NamedTuple, Optional
+from typing import Any, Callable, ClassVar, NamedTuple, Optional
 
 import httpx
 
@@ -226,6 +226,11 @@ class InstallAgentTaskStep(TaskStep):
             return []
         problem = _install_problem(agent)
         return [f"install_agent '{self.id}': {problem}"] if problem else []
+
+    def run_fields(self, context: TaskStepContext) -> dict[str, Any]:
+        fields = super().run_fields(context)
+        fields["a2a_agent_id"], fields["a2a_agent_version"] = self._agent_ref(context)
+        return fields
 
     def _agent_ref(self, context: TaskStepContext) -> tuple[str, Optional[int]]:
         """The agent id and version this run installs: this step's ``step_params`` override names both, else the

@@ -65,6 +65,7 @@ from pydantic import Field, field_validator
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 
+from opencode_atif import OpenCodeAtif
 from opencode_bridge import (
     ERROR_MESSAGE_LIMIT,
     OpenCodeTools,
@@ -134,6 +135,8 @@ def _changelog_backup_exclusions() -> list[str]:
 class OpenCodeConfig(AgentConfig):
     model: str | None = None
     effort: str | None = None
+    # The output tokens, reasoning included, one model request may produce; None keeps OpenCode's 32,000.
+    max_output_tokens: int | None = Field(default=None, gt=0)
     system_prompt: str | None = None
     output_format: dict[str, Any] | None = None
     project_id: str | None = None
@@ -142,6 +145,8 @@ class OpenCodeConfig(AgentConfig):
     max_turns: int | None = None
     # Which of the CLI's own tools it may use. With any selection, the tools of the MCP servers agent-env gives it stay.
     builtin_tools: OpenCodeTools | None = None
+    # False: the CLI's own web tools, websearch and webfetch, are off whatever builtin_tools selects.
+    web_tools: bool = True
 
     @field_validator("output_format")
     @classmethod
@@ -310,7 +315,7 @@ def memory_mb(cgroup_limit: Path = Path("/sys/fs/cgroup/memory.max")) -> int:
     config=OpenCodeConfig,
     extensions=(
         MCP_CONFIG_V1,
-        enable(TRAJECTORY_V1, live=True, native=TRAJECTORY_FORMAT),
+        enable(TRAJECTORY_V1, live=True, native=TRAJECTORY_FORMAT, atif=OpenCodeAtif),
         enable(ATTRIBUTION_PROBE_V1),
         enable(
             INSTALL_V1,
@@ -376,6 +381,7 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
                         session_id=session_id,
                         model=request.config.model,
                         effort=request.config.effort,
+                        max_output_tokens=request.config.max_output_tokens,
                         mcp_servers=dict(request.mcp_servers),
                         system_prompt=request.config.system_prompt,
                         output_format=request.config.output_format,
@@ -385,7 +391,9 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
                         role=request.config.role,
                         attachment_paths=attachments,
                         builtin_tools=request.config.builtin_tools,
+                        web_tools=request.config.web_tools,
                         event_callback=record,
+                        aux_callback=request.trajectory.aux if request.trajectory.builds_atif else None,
                         workspace=str(WORKSPACE_DIR),
                         max_turns=request.config.max_turns,
                     )
@@ -399,7 +407,7 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
             await self._capture_changelog()
 
         parts = [TextPart(text=result.response or result.error or "")]
-        usage = Usage(tool_call_count=result.tool_call_count)
+        usage = result.usage or Usage(tool_call_count=result.tool_call_count)
         if result.error:
             details = {"error_type": "cli_error", "error_message": result.error[:ERROR_MESSAGE_LIMIT]}
             if result.error_code:
@@ -517,7 +525,7 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
                     ["tar", "--ignore-failed-read", f"--listed-incremental={pending_snar}",
                      *_changelog_backup_exclusions(),
                      f"--exclude={_CHANGELOG_DIR}", "-czf", str(archive), *roots, str(record)],
-                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=_real_time_env(),
                 )
                 await config["uploader"].upload(f"{sequence:06d}.tgz", archive)
                 pending_snar.replace(_CHANGELOG_SNAR)
@@ -643,8 +651,15 @@ def _baseline_changelog(roots: list[str]) -> None:
         ["tar", "--ignore-failed-read", f"--listed-incremental={_CHANGELOG_SNAR}",
          *_changelog_backup_exclusions(),
          "-cf", "/dev/null", *present],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=_real_time_env(),
     )
+
+
+def _real_time_env() -> dict[str, str]:
+    """This server's environment for the changelog's tar, which keeps the time it starts at as the next capture's
+    baseline and archives only the files changed since, by their real mtimes, so it runs on real time: the server
+    does, but libfaketime took the marker out of the server's environment, so what it starts doesn't."""
+    return {**os.environ, "AGENTENV_REAL_TIME": "1"}
 
 
 def gnu_tar() -> bool:

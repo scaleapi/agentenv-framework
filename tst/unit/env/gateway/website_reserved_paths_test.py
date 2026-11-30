@@ -14,7 +14,9 @@ from tst.unit.env.gateway.changes_test import _Changelog, _gateway, _http, _Real
 @pytest.mark.parametrize(("path", "reserved"), [
     ("/agentenv", True), ("/agentenv/", True), ("/agentenv/data", True), ("//agentenv", True),
     ("/x/../agentenv", True), ("/./.well-known/agent-env.json", True), ("/.well-known/agent-env.json", True),
+    ("/AgentEnv", True), ("/AGENTENV/data", True), ("/x/../AgentEnv/", True), ("/.Well-Known/Agent-Env.json", True),
     ("/agentenv-help", False), ("/api/agentenv", False), ("/.well-known/other.json", False), ("/", False),
+    ("/AgentEnv-Help", False),
 ])
 def test_the_data_plane_and_card_are_reserved_however_their_path_is_spelled(path, reserved):
     assert reserved_site_path(path) is reserved
@@ -66,9 +68,9 @@ def test_a_sites_reserved_paths_are_the_ones_its_card_advertises_each_a_path_of_
     assert site_reserved_paths({"name": "x", "url": "http://elsewhere/agentenv?v=1"}) == frozenset({"/agentenv"})
     assert site_reserved_paths({"name": "x", "url": "http://elsewhere"}) == frozenset()
     reserved = site_reserved_paths(_CARD)
-    for path in ("/grade", "/grade/", "/x/../grade", "/grading/now", "/hooks/a"):
+    for path in ("/grade", "/grade/", "/x/../grade", "/grading/now", "/hooks/a", "/Grade", "/GRADING/Now", "/Hooks/a"):
         assert reserved_site_path(path, reserved), path
-    for path in ("/gold", "/grading", "/hooksy", "/"):
+    for path in ("/gold", "/grading", "/hooksy", "/", "/Grading", "/HooksY"):
         assert not reserved_site_path(path, reserved), path
 
 
@@ -203,3 +205,27 @@ async def test_a_cors_preflight_on_a_sites_route_reaches_the_site(monkeypatch):
     assert (await _http(gw, "OPTIONS", "/website/api/items", headers=preflight))[0] == 200
     assert (await _http(gw, "OPTIONS", "/website/api", headers=preflight))[0] == 200
     assert ("OPTIONS", "/items") in reached and ("OPTIONS", "/") in reached
+
+
+@pytest.mark.asyncio
+async def test_a_site_behind_a_base_path_refuses_its_reserved_paths_when_a_path_climbs_out_of_the_base_and_back(monkeypatch):
+    reached = []
+    card = {"name": "shop", "url": "/agentenv",
+            "additionalInterfaces": [{"url": "http://shop-website-backend:8000/base/mcp", "transport": "mcp"}]}
+
+    def site(request):
+        reached.append(request.url.path)
+        if request.url.path == f"/base{WELL_KNOWN_PATH}":
+            return httpx.Response(200, json=card)
+        return httpx.Response(200, content=_streamed())
+
+    transport = httpx.MockTransport(site)
+    monkeypatch.setattr(rest_proxy_module.httpx, "AsyncClient", lambda **kw: _RealAsyncClient(transport=transport, **kw))
+    gw = _gateway(_Changelog(), website_urls={"shop": "http://shop-website-backend:8000/base"},
+                  rest_proxy_urls={"shop": "http://shop-website-backend:8000/base"})
+
+    for path in ("../base/agentenv", "../base/mcp", "../base/.well-known/agent-env.json", "x/../../base/agentenv",
+                 "..%2Fbase/agentenv"):
+        assert (await _http(gw, "POST", f"/website/shop/{path}", body=b"{}"))[0] == 404, path
+    assert (await _http(gw, "GET", "/website/shop/../base/orders"))[0] == 200
+    assert reached == [f"/base{WELL_KNOWN_PATH}", "/base/orders"]
