@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import functools
 import json
-from importlib.metadata import Distribution, PackageNotFoundError, distribution, entry_points, packages_distributions
+from collections.abc import Iterator
+from importlib.metadata import Distribution, EntryPoint, PackageNotFoundError, distribution, distributions, packages_distributions
 from typing import Optional, Union
 
 from packaging.utils import canonicalize_name
@@ -41,11 +42,9 @@ def distribution_version(target: Union[type, str]) -> Optional[str]:
 def installed_plugins() -> dict[str, Optional[str]]:
     """Every installed distribution declaring an agent-env entry point, by name, with its version."""
     plugins = {}
-    for point in entry_points():
-        if point.group.startswith(_GROUP_PREFIX) and point.dist is not None:
-            name = canonicalize_name(point.dist.name)
-            if name not in CORE:
-                plugins.setdefault(name, point.dist.version)
+    for name, version, _ in _agent_env_entry_points():
+        if name not in CORE:
+            plugins.setdefault(name, version)
     return dict(sorted(plugins.items()))
 
 
@@ -78,10 +77,21 @@ def _origin(found: Distribution) -> str:
 def _entry_point_classes() -> dict[str, str]:
     """Each class an agent-env entry point names (``module:Class``), by the distribution declaring it."""
     classes: dict[str, str] = {}
-    for point in entry_points():
-        if point.group.startswith(_GROUP_PREFIX) and point.dist is not None:
-            classes.setdefault(point.value.strip(), canonicalize_name(point.dist.name))
+    for name, _, point in _agent_env_entry_points():
+        classes.setdefault(point.value.strip(), name)
     return classes
+
+
+def _agent_env_entry_points() -> Iterator[tuple[str, Optional[str], EntryPoint]]:
+    """Each installed distribution's agent-env entry points, with its name and version: Python 3.11's
+    ``entry_points()`` with no group gives group names, not entry points, so the scan goes through the distributions.
+    A distribution whose metadata names none is skipped."""
+    for found in distributions():
+        if not (name := found.metadata["Name"]):
+            continue
+        for point in found.entry_points:
+            if point.group.startswith(_GROUP_PREFIX):
+                yield canonicalize_name(name), found.version, point
 
 
 @functools.cache

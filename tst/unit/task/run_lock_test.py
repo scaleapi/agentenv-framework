@@ -63,16 +63,16 @@ class _Score(VerifierTaskStep):
     type = "run_lock_test_score"
     entity_refs = ()
 
-    def __init__(self, *, threshold=0.5, **kwargs):
+    def __init__(self, *, threshold=0.5, note="", **kwargs):
         super().__init__(**kwargs)
-        self.threshold = threshold
+        self.threshold, self.note = threshold, note
 
     def to_dict(self):
-        return {**super().to_dict(), "threshold": self.threshold}
+        return {**super().to_dict(), "threshold": self.threshold, "note": self.note}
 
     @classmethod
     def from_dict(cls, data):
-        return cls(**cls._base_from_dict(data), threshold=data.get("threshold", 0.5))
+        return cls(**cls._base_from_dict(data), threshold=data.get("threshold", 0.5), note=data.get("note", ""))
 
     async def verify(self, context):
         return Verification(score=1.0)
@@ -139,6 +139,33 @@ def test_the_grades_verifier_version_and_settings_are_the_locks():
 
     grade, locked = context.metadata["grades"]["score"], instance.lock[0]["resolved"]["verifiers"]["score"]
     assert grade["verifier_settings"] == locked["settings"] and grade["verifier_version"] == locked["version"]
+    assert locked["graded_settings"] == grade["verifier_settings"]
+
+
+def test_settings_a_verifier_completes_as_it_grades_are_in_the_lock_beside_those_it_started_with(monkeypatch):
+    def settings(self, context):
+        return {"threshold": self.threshold, **({"temperature": 0.3} if context.metadata.get("grading") else {})}
+
+    async def verify(self, context):
+        context.metadata["grading"] = True
+        return Verification(score=1.0)
+
+    monkeypatch.setattr(_Score, "verifier_settings", settings)
+    monkeypatch.setattr(_Score, "verify", verify)
+    _, context = _run(_task())
+
+    locked = find_task_instance(context.instance_id).lock[0]["resolved"]["verifiers"]["score"]
+    assert "temperature" not in locked["settings"] and locked["graded_settings"]["temperature"] == 0.3
+
+
+def test_two_runs_with_different_seeds_ask_different_things_and_say_so():
+    task = _task(_Score(id="score", version=None, verifier_id="score", note="grade it as <who> would"))
+    locks = [find_task_instance(context.instance_id).lock[0]["intent"]
+             for context in (asyncio.run(task.run(context=TaskStepContext(metadata={"seed": {"who": who}})))
+                             for who in ("a", "b"))]
+
+    assert locks[0]["content_hash"] == locks[1]["content_hash"]
+    assert locks[0]["steps_hash"] != locks[1]["steps_hash"] and "grade it as a" not in json.dumps(locks)
 
 
 def test_a_resume_in_another_process_adds_its_own_entries_and_keeps_the_first():

@@ -9,10 +9,12 @@ a retry starts within the run belongs to the entry before it, since the same pro
   (``loader.discover_config``); and the distribution supplying each type the run used, its steps' from the start and
   the envs, artifacts and providers it used once it ends. Never a path.
 - ``lock``: ``intent``, what it was asked to do, as the eval engine's plan computes it (``agent_env.eval.intent``): the
-  task's id, version and content hash, its pins, each role's model and the host its calls go to as this process's config
-  resolves them, its overrides without secrets, and the result rules version. And ``resolved``, what this process found:
-  each verifier's settings and version at the run's start, and, once the run ends, every entity version it read
-  (``entity.pins.recording``), each image with its identity, so a rebuild of an unchanged context reads as the same.
+  task's id, version and content hash, a hash of its steps as this run runs them (its seed applied), its pins, each
+  role's model and the host its calls go to as this process's config resolves them, its overrides without secrets, and
+  the result rules version. And ``resolved``, what this process found: each verifier's settings and version at the
+  run's start, and, once the run ends, the settings each grade records (a judge completes them as it calls) and every
+  entity version it read (``entity.pins.recording``), each image with its identity, so a rebuild of an unchanged
+  context reads as the same.
 
 Both are written when the run starts and again, with what it read, when it ends, however it ends, so a run that dies
 midway keeps what it started with. A write that fails is logged, never failing the run, and neither adds a point where
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import platform
 from typing import TYPE_CHECKING, Any, AsyncIterator, Optional, Sequence
@@ -50,7 +53,8 @@ from agent_env.task.result import RESULT_RULES_VERSION
 from agent_env.task.store import record_run_lock
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
-from agent_env.task_step.task_steps.verifiers.verifier import VerifierTaskStep
+from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY, VerifierTaskStep
+from agent_env.utils.canonical import canonical_json
 
 if TYPE_CHECKING:
     from agent_env.task import Task
@@ -96,6 +100,7 @@ def lock_entry(task: "Task", steps: Sequence[TaskStep], context: TaskStepContext
             "task_id": task.id,
             "task_version": task.version,
             "content_hash": content_hash(task),
+            "steps_hash": steps_hash(steps),
             "pins": checked_pins(user_overrides.get(PINS_KEY)),
             "roles": {name: role.to_dict() for name, role in role_models(overrides).items()},
             "overrides": recorded_overrides(overrides),
@@ -111,10 +116,18 @@ def lock_entry(task: "Task", steps: Sequence[TaskStep], context: TaskStepContext
     }
 
 
+def steps_hash(steps: Sequence[TaskStep]) -> str:
+    """A hash of the steps as this run runs them, its seed applied, beside the task's own content hash: two runs of one
+    task with different seeds ask different things of their agents, which this tells apart without recording the
+    seed's values."""
+    return "sha256:" + hashlib.sha256(canonical_json([step.to_dict() for step in steps])).hexdigest()
+
+
 def finished_entries(runtime: dict[str, Any], lock: dict[str, Any], reads: Sequence[Read],
                      context: TaskStepContext) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The attempt's entries once its run ends: ``reads``, every entity version it read, in its lock, and the types of
-    the envs, artifacts and providers it used in its runtime."""
+    """The attempt's entries once its run ends: in its lock, ``reads``, every entity version it read, and each verifier
+    that graded with the settings its grade records (``graded_settings``), which a judge completes as it calls, beside
+    those it started with; in its runtime, the types of the envs, artifacts and providers it used."""
     types = {group: dict(found) for group, found in runtime["types"].items()}
     for read in reads:
         if (group := _READ_KINDS.get(str(read.kind))) and read.type and read.cls is not None:
@@ -123,8 +136,12 @@ def finished_entries(runtime: dict[str, Any], lock: dict[str, Any], reads: Seque
                         (_group(ENV_PROVIDERS), _env_provider_types(context))):
         for name, impl in used.items():
             types.setdefault(group, {})[name] = distribution_of(impl) if impl is not None else None
+    grades = context.metadata.get(GRADES_KEY) or {}
+    verifiers = {step_id: ({**verifier, "graded_settings": grades[step_id].get("verifier_settings")}
+                           if isinstance(grades.get(step_id), dict) else verifier)
+                 for step_id, verifier in lock["resolved"]["verifiers"].items()}
     return ({**runtime, "types": types},
-            {**lock, "resolved": {**lock["resolved"], "reads": read_entries(reads)}})
+            {**lock, "resolved": {**lock["resolved"], "verifiers": verifiers, "reads": read_entries(reads)}})
 
 
 def read_entries(reads: Sequence[Read]) -> list[dict[str, Any]]:

@@ -2,6 +2,7 @@
 installed, read from metadata alone and never naming a path."""
 
 import json
+from importlib.metadata import EntryPoint
 
 import pytest
 
@@ -50,3 +51,30 @@ def test_an_install_is_named_by_its_kind_never_its_path(monkeypatch, direct_url,
 
 def test_a_distribution_that_isnt_installed_has_no_origin():
     assert install_origin("no-such-distribution-anywhere") is None
+
+
+class _Metadata(dict):
+    def __getitem__(self, key):
+        return self.get(key)
+
+
+class _Installed:
+    def __init__(self, name, version, points):
+        self.metadata, self.version = _Metadata(Name=name), version
+        self.entry_points = [EntryPoint(name=n, value=v, group=g) for g, n, v in points]
+
+
+def test_plugins_and_their_classes_are_read_through_each_distribution_on_every_python(monkeypatch):
+    found = [_Installed("Acme_Steps", "1.2.0", [("agent_env.task_steps", "grade", "acme_steps.grade:Grade")]),
+             _Installed("agentenv-framework", "9.9", [("agent_env.bundles", "hello", "agent_env.examples")]),
+             _Installed("unrelated", "1.0", [("console_scripts", "x", "x:main")]),
+             _Installed(None, "0", [("agent_env.envs", "nameless", "nameless:Env")])]
+    monkeypatch.setattr(_provenance, "distributions", lambda: found)
+    _provenance.installed_plugins.cache_clear()
+    _provenance._entry_point_classes.cache_clear()
+    try:
+        assert _provenance.installed_plugins() == {"acme-steps": "1.2.0"}
+        assert distribution_of("acme_steps.grade:Grade") == "acme-steps"
+    finally:
+        _provenance.installed_plugins.cache_clear()
+        _provenance._entry_point_classes.cache_clear()
