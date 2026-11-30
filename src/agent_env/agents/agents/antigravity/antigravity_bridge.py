@@ -384,12 +384,14 @@ class TrajectoryRecorder:
     its hooks name it ``create_file``, so either name binds the other. The model's ids may repeat, as an endpoint that
     numbers each answer's calls from 0 gives them, in a trajectory from call to call and in a sub-agent's beside its
     parent's: a result takes the latest call of its id that streamed in its trajectory, and waits while none has and
-    one of its id has yet to stream."""
+    one of its id has yet to stream. A hooked call names its trajectory by its step id as its result does, so a streamed
+    call binds a hooked call of its own trajectory, and a result waits only for its own trajectory's."""
 
     def __init__(self, emit: Callable[[dict], None]) -> None:
         self._emit = emit
         self._buffer: dict | None = None
-        self._deciding: list[tuple[str, str | None]] = []
+        # Each call the hooks allowed and the SDK hasn't streamed: its hooks' id, its name and its trajectory.
+        self._deciding: list[tuple[str, str | None, str | None]] = []
         # Each call bound and not yet answered: its hooks' id, its trajectory and the streamed call's id.
         self._bound: list[tuple[str, str | None, Any]] = []
         self._undecided: list[str | None] = []
@@ -416,17 +418,18 @@ class TrajectoryRecorder:
         if kind == "ToolCall":
             self.tool_calls += 1
             self.segments.append([])
-            streamed = record.get("id")
-            decided = next((index for index, (_, name) in enumerate(self._deciding)
-                            if _same_tool(name, record.get("name"))), None)
+            streamed, trajectory = record.get("id"), _trajectory(record)
+            fitting = [index for index, (_, name, home) in enumerate(self._deciding)
+                       if _same_tool(name, record.get("name")) and _fits(home, trajectory)]
+            decided = next((index for index in fitting if self._deciding[index][2] == trajectory),
+                           fitting[0] if fitting else None)
             if decided is None:
                 self._undecided.append(streamed)
                 return
-            call_id, _ = self._deciding.pop(decided)
-            trajectory = _trajectory(record)
+            call_id, _, home = self._deciding.pop(decided)
             held = [waiting for waiting in self._waiting if str(waiting.get("id")) == call_id]
             fits = [waiting for waiting in held if _fits(_trajectory(waiting), trajectory)]
-            waiting = fits[0] if fits else held[0] if held and not self._deciding_of(call_id) else None
+            waiting = fits[0] if fits else held[0] if held and home is None and not self._deciding_of(call_id) else None
             if waiting is None:
                 self._bound.append((call_id, trajectory, streamed))
                 return
@@ -436,17 +439,18 @@ class TrajectoryRecorder:
     def hooked_call(self, call: Any) -> None:
         if (call_id := getattr(call, "id", None)) is not None:
             name = getattr(call, "name", None)
-            self._deciding.append((str(call_id), None if name is None else str(name)))
+            self._deciding.append((str(call_id), None if name is None else str(name),
+                                   _trajectory({"step_id": getattr(call, "step_id", None)})))
 
     def result(self, record: dict) -> None:
         call_id, trajectory = str(record.get("id")), _trajectory(record)
         bound = [entry for entry in self._bound if entry[0] == call_id]
         fits = [entry for entry in bound if _fits(entry[1], trajectory)]
-        if fits or (bound and not self._deciding_of(call_id)):
+        if fits or (bound and not self._deciding_of(call_id, trajectory)):
             entry = (fits or bound)[-1]
             self._bound.remove(entry)
             call_ref = entry[2]
-        elif self._deciding_of(call_id):
+        elif self._deciding_of(call_id, trajectory):
             self._waiting.append(record)
             return
         else:
@@ -454,8 +458,9 @@ class TrajectoryRecorder:
         self.flush()
         self._emit({**record, "call_ref": call_ref})
 
-    def _deciding_of(self, call_id: str) -> bool:
-        return any(deciding == call_id for deciding, _ in self._deciding)
+    def _deciding_of(self, call_id: str, trajectory: str | None = None) -> bool:
+        """Whether a hooked call of ``call_id`` that may be of ``trajectory`` has yet to stream."""
+        return any(deciding == call_id and _fits(home, trajectory) for deciding, _, home in self._deciding)
 
     def flush(self) -> None:
         if self._buffer is not None:
