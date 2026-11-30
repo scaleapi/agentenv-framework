@@ -112,7 +112,7 @@ def test_a_json_answer_and_a_batch_are_rewritten_and_others_left_as_they_came():
 
 def test_an_event_keeps_its_other_fields_and_line_ends():
     data = json.dumps(_result(_blob(TEXT.encode())))
-    for end in (b"\n", b"\r\n"):
+    for end in (b"\n", b"\r\n", b"\r"):
         event = b"event: message" + end + b"id: 7" + end + b"data: " + data.encode() + end + end
 
         out = opencode_bridge._sse_with_text_files(event)
@@ -122,6 +122,24 @@ def test_an_event_keeps_its_other_fields_and_line_ends():
         assert _resource(json.loads(lines[2].removeprefix(b"data: ")))["text"] == TEXT
     keepalive = b": ping\n\n"
     assert opencode_bridge._sse_with_text_files(keepalive) is keepalive
+
+
+def test_events_end_at_a_blank_line_of_any_line_ends():
+    stream = b"data: 1\n\ndata: 2\r\n\r\ndata: 3\r\rdata: 4\r\n\ndata: 5\r\r\ndata: 6\r\n"
+
+    events, rest = opencode_bridge._sse_events(stream)
+
+    assert events == [b"data: 1\n\n", b"data: 2\r\n\r\n", b"data: 3\r\r", b"data: 4\r\n\n", b"data: 5\r\r\n"]
+    assert rest == b"data: 6\r\n"
+    # A CRLF split across chunks is one line end, so the event waits for its blank line.
+    assert opencode_bridge._sse_events(b"data: 7\r") == ([], b"data: 7\r")
+    assert opencode_bridge._sse_events(b"data: 7\r\n\r\n") == ([b"data: 7\r\n\r\n"], b"")
+
+
+def test_an_event_cut_off_at_the_end_of_its_stream_is_still_rewritten():
+    out = opencode_bridge._sse_with_text_files(b"data: " + json.dumps(_result(_blob(TEXT.encode()))).encode())
+
+    assert _resource(json.loads(out.split(b"\n")[0].removeprefix(b"data: ")))["text"] == TEXT
 
 
 @pytest.mark.usefixtures("socket_enabled")

@@ -1072,7 +1072,7 @@ async def _tool_files_relay(mcp_servers: dict[str, dict] | None):
                     pending = b""
                     async for chunk in answer.content.iter_any():
                         pending += chunk
-                        *events, pending = re.split(rb"(?<=\n\n)|(?<=\r\n\r\n)", pending)
+                        events, pending = _sse_events(pending)
                         for event in events:
                             await response.write(await _off_loop(_sse_with_text_files, event))
                     if pending:
@@ -1104,6 +1104,10 @@ _RELAY_MAX_REQUEST_BYTES = 256 * 1024 * 1024
 # The most of a tool file's text a tool result carries.
 _TOOL_FILE_TEXT_LIMIT = 200_000
 _PDF_TEXT_TIMEOUT_S = 30
+# An SSE line ends in CRLF, LF or CR, and an event at a blank line: two line ends, in any mix. A CR followed by an LF
+# is one line end, so a lone CR is one only when no LF follows it.
+_SSE_LINE_END = re.compile(rb"\r\n|\r(?!\n)|\n")
+_SSE_EVENT_END = re.compile(rb"(?:\r\n|\r(?!\n)|\n){2}")
 
 
 def _json_with_text_files(body: bytes) -> bytes:
@@ -1126,9 +1130,21 @@ def _sse_with_text_files(event: bytes) -> bytes:
         return event
     if not _text_files(message):
         return event
-    end = b"\r\n" if event.endswith(b"\r\n") else b"\n"
+    first = _SSE_LINE_END.search(event)
+    end = first.group(0) if first else b"\n"
     kept = [line for line in lines if line and not line.startswith(b"data:")]
     return end.join([*kept, b"data: " + json.dumps(message).encode()]) + end + end
+
+
+def _sse_events(pending: bytes) -> tuple[list[bytes], bytes]:
+    """The whole events ``pending`` starts with, each with its blank line, and the rest. A CR that ends the data so
+    far ends a line, as an SSE client reads it; an LF that turns out to follow it is a blank line before the next
+    event, which a client ignores."""
+    events, start = [], 0
+    for end in _SSE_EVENT_END.finditer(pending):
+        events.append(pending[start:end.end()])
+        start = end.end()
+    return events, pending[start:]
 
 
 async def _off_loop(rewrite: Callable[[bytes], bytes], data: bytes) -> bytes:
