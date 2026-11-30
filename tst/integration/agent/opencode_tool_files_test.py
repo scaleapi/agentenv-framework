@@ -9,7 +9,6 @@ import contextlib
 import json
 import logging
 import os
-import socket
 import threading
 import time
 
@@ -40,16 +39,14 @@ def _files_server(transport: str):
             uri="mail:///attachment/a1", mimeType="text/plain", blob=blob))]
 
     app, path = (server.sse_app(), "/sse") if transport == "sse" else (server.streamable_http_app(), "/mcp")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    running = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    running = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
     thread = threading.Thread(target=running.run, daemon=True)
     thread.start()
     deadline = time.monotonic() + 30
     while not running.started:
         assert thread.is_alive() and time.monotonic() < deadline, "the MCP server didn't start"
         time.sleep(0.05)
+    port = running.servers[0].sockets[0].getsockname()[1]
     try:
         yield f"http://127.0.0.1:{port}{path}"
     finally:

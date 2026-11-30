@@ -9,6 +9,7 @@ import gzip
 import json
 import shutil
 import subprocess
+import time
 from urllib.parse import urljoin
 
 import pytest
@@ -298,6 +299,37 @@ def test_an_answer_that_came_compressed_goes_on_decompressed():
 
     assert json_encoding is None and _resource(json.loads(as_json))["text"] == TEXT
     assert plain == (None, b"plain")
+
+
+@pytest.mark.usefixtures("socket_enabled")
+def test_the_relay_closes_at_once_with_a_stream_the_cli_left_open():
+    async def scenario():
+        async def silent(request: web.Request) -> web.StreamResponse:
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await asyncio.sleep(3600)
+            return response
+
+        app = web.Application()
+        app.router.add_get("/mcp", silent)
+        runner = web.AppRunner(app, handler_cancellation=True)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/mcp"
+        try:
+            async with contextlib.AsyncExitStack() as stack, ClientSession() as client:
+                relayed = await stack.enter_async_context(opencode_bridge._tool_files_relay({"env": {"url": url}}))
+                async with client.get(relayed["env"]["url"]) as stream:
+                    assert stream.status == 200
+                    stream.close()
+                started = time.monotonic()
+                await stack.aclose()
+                return time.monotonic() - started
+        finally:
+            await runner.cleanup()
+
+    assert asyncio.run(scenario()) < 5
 
 
 @pytest.mark.usefixtures("socket_enabled")

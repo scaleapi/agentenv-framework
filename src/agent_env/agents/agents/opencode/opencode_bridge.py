@@ -1096,7 +1096,9 @@ async def _tool_files_relay(mcp_servers: dict[str, dict] | None):
         app = web.Application(client_max_size=_RELAY_MAX_REQUEST_BYTES)
         app.router.add_route("*", "/{token}/{index}", forward)
         app.router.add_route("*", "/{token}/{index}/{tail:.*}", forward)
-        runner = web.AppRunner(app, access_log=None)  # one line per tool call would bury the agent's log
+        # A stream the CLI closes, a server's open GET stream at the turn's end, ends then, not at the server's next
+        # event, which the runner's cleanup would wait for. No access log: one line per tool call would bury the agent's.
+        runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
