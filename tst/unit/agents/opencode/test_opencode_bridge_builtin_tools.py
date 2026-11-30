@@ -6,6 +6,7 @@ schema, and its tool names are those of the CLI version package.json pins."""
 
 import asyncio
 import json
+import re
 from typing import Any
 
 import pytest
@@ -63,6 +64,7 @@ def spawned(monkeypatch):
     return calls
 
 
+@pytest.mark.usefixtures("socket_enabled")  # its MCP server is reached through a loopback relay
 def test_no_selection_leaves_the_config_and_argv_as_they_were(monkeypatch, spawned):
     """The whole config and argv of a turn without a selection, as origin/main builds them, except that the prompt
     goes on stdin rather than as the positional message."""
@@ -77,7 +79,10 @@ def test_no_selection_leaves_the_config_and_argv_as_they_were(monkeypatch, spawn
     assert argv == ["opencode", "run", "--format", "json", "--model", "litellm/m", "--dir", "/w", "-s", "ses_0",
                     "--file", "/w/a.png"]
     assert cli.stdin.data == b"go"
-    assert env["OPENCODE_CONFIG_CONTENT"] == json.dumps({
+    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+    # The turn's MCP servers are reached through its tool-files relay (test_opencode_bridge_tool_files).
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/[0-9a-f]{32}/0", config["mcp"]["env"].pop("url"))
+    assert config == json.loads(json.dumps({
         "$schema": "https://opencode.ai/config.json",
         "provider": {"litellm": {
             "npm": "@ai-sdk/openai-compatible", "name": "LiteLLM",
@@ -88,8 +93,8 @@ def test_no_selection_leaves_the_config_and_argv_as_they_were(monkeypatch, spawn
         "model": "litellm/m",
         "permission": {"*": "allow", "question": "deny"},
         "autoupdate": False,
-        "mcp": {"env": {"type": "remote", "url": "https://gw/mcp", "enabled": True}},
-    })
+        "mcp": {"env": {"type": "remote", "enabled": True}},
+    }))
 
 
 @pytest.mark.parametrize("selection, permission", [
