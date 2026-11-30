@@ -24,7 +24,7 @@ START_TIMEOUT_S=120
 STOP_TIMEOUT_S=10
 dockerfile_arg() { sed -n "s/^ARG $1=//p" "$here/Dockerfile"; }
 NODE_VERSION=$(dockerfile_arg NODE_VERSION)
-AGENT_FILES="a2a_server.py gemini_atif.py gemini_bridge.py gemini_changelog.py gemini_config.py gemini_kit.py gemini_transcript.py requirements.txt run.sh tail_follow/tail_follow.py"
+AGENT_FILES="a2a_server.py cli_mcp_text_parts.py gemini_atif.py gemini_bridge.py gemini_changelog.py gemini_config.py gemini_kit.py gemini_transcript.py requirements.txt run.sh tail_follow/tail_follow.py"
 
 # put SRC DEST replaces DEST by a rename, so a binary an earlier install's agent still runs can be replaced; put_dir SRC
 # DEST copies a folder to DEST, which isn't there.
@@ -136,13 +136,14 @@ for file in $AGENT_FILES; do
 done
 on "chmod 0600 $r/agent.env && chmod 0755 $r/bin/uv $r/bin/gemini $r/app/run.sh"
 
-# The CLI as package-lock.json pins it, and a private Python, uv's own build of it and never the target's, with the
-# agent's requirements; no cache is left behind.
+# The CLI as package-lock.json pins it, its MCP text blocks joined as in the image, and a private Python, uv's own
+# build of it and never the target's, with the agent's requirements; no cache is left behind.
 on "cd $r/npm && PATH=$r/node/bin:\$PATH npm_config_cache=$r/cache/npm npm_config_update_notifier=false \
   npm ci --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error > /dev/null \
   && cd $r && export UV_PYTHON_PREFERENCE=only-managed UV_PYTHON_INSTALL_DIR=$r/python \
   UV_CACHE_DIR=$r/cache/uv && bin/uv venv --quiet --clear --python $PYTHON_VERSION venv \
   && bin/uv pip install --quiet --python venv/bin/python -r app/requirements.txt \
+  && venv/bin/python app/cli_mcp_text_parts.py npm/node_modules/@google/gemini-cli/bundle > /dev/null \
   && rm -rf $r/cache"
 
 if [ "$mode" = container ]; then
