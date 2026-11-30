@@ -62,13 +62,14 @@ def test_the_map_is_read_per_million_tokens_keeping_only_entries_with_an_input_a
 
 
 def test_the_installed_litellms_map_is_read_without_importing_litellm():
-    probe = ("import sys; from agent_env.config.model_pricing import litellm_prices; t = litellm_prices(); "
-             "print(t.source, t.lookup('gpt-4.1-mini'), 'litellm' in sys.modules)")
+    probe = ("import sys; from dataclasses import replace; from agent_env.config.model_pricing import litellm_prices; "
+             "t = litellm_prices(); p = t.lookup('gpt-4.1-mini'); "
+             "print(t.source, replace(p, service_tiers={}), sorted(p.service_tiers), 'litellm' in sys.modules)")
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True).stdout.strip()
 
     version = importlib.metadata.version("litellm")
     assert out == (f"litellm@{version} ModelPrice(input=0.4, output=1.6, cache_read=0.1, cache_write=None, "
-                   "cache_write_ttl_rates={}, tiers=()) False")
+                   "cache_write_ttl_rates={}, context_tiers=(), service_tiers={}) ['fast', 'priority'] False")
     assert len(litellm_prices().entries) > 1000
 
 
@@ -95,6 +96,28 @@ def test_a_map_that_cant_be_read_prices_nothing_and_says_why(monkeypatch, caplog
 def test_a_routing_prefix_is_stripped_to_find_a_model():
     assert TABLE.lookup("openai/gpt-4o-mini") is TABLE.lookup("gpt-4o-mini") is not None
     assert TABLE.lookup("meta-llama/Llama-3-70b") is TABLE.lookup("hosted_vllm/meta-llama/Llama-3-70b") is not None
+
+
+ROUTED = PriceTable({"gemini-x": ModelPrice(input=1.0, output=2.0),
+                     "vertex_ai/gemini-x": ModelPrice(input=3.0, output=4.0),
+                     "only-bare": ModelPrice(input=5.0, output=6.0)}, "litellm@test")
+
+
+@pytest.mark.parametrize("model, found", [
+    ("vertex_ai/global/gemini-x", "vertex_ai/gemini-x"),
+    ("openai/vertex_ai/global/gemini-x", "vertex_ai/gemini-x"),
+    ("gemini/gemini-x", "gemini-x"),
+    ("openai/global/only-bare", "only-bare"),
+    ("gemini-x", "gemini-x"),
+], ids=["provider-and-region", "behind-a-proxy-route", "first-prefix", "last-segment", "as-called"])
+def test_a_routed_name_finds_its_providers_entry_before_the_bare_one(model, found):
+    """Each segment with the last comes before the last alone, so the route's provider prices it where listed."""
+    assert ROUTED.lookup(model) is ROUTED.entries[found]
+
+
+def test_the_installed_map_prices_a_gemini_model_called_by_its_vertex_region_route():
+    assert litellm_prices().lookup("vertex_ai/global/gemini-3.1-pro-preview") is litellm_prices().entries[
+        "vertex_ai/gemini-3.1-pro-preview"]
 
 
 @pytest.mark.parametrize("model", ["gpt-4o", "openai/gpt-4o", "Llama-3-70b", "dall-e-3", "broken", "half", ""])
@@ -261,9 +284,9 @@ def _priced(tokens, model="long-1"):
 
 
 def test_a_maps_tiers_are_read_in_either_spelling_lowest_first_without_service_tier_or_batch_rates():
-    assert TIERED.lookup("long-1").tiers == (ContextTier(272_000, input=4.0, output=15.0),
+    assert TIERED.lookup("long-1").context_tiers == (ContextTier(272_000, input=4.0, output=15.0),
                                               ContextTier(1_000_000, input=8.0))
-    assert (TIERED.lookup("claude-x").cache_write_ttl_rates, TIERED.lookup("claude-x").tiers) == (
+    assert (TIERED.lookup("claude-x").cache_write_ttl_rates, TIERED.lookup("claude-x").context_tiers) == (
         {3600: 2.0}, (ContextTier(100_000, cache_write_ttl_rates={3600: 4.0}),))
 
 
@@ -369,17 +392,20 @@ def test_writes_with_no_split_on_a_model_that_charges_more_for_a_longer_time_are
     assert cost.assumed == (Assumed.DEFAULT_CACHE_TTL,)
 
 
-def _litellm_cost(model: str, prompt: int, read: int, write: int, hour: int, output: int) -> tuple[float, float]:
-    """One call's cost by LiteLLM's own cost function, and by ``price`` from the same usage as a response carries it."""
+def _litellm_cost(model: str, prompt: int, read: int, write: int, hour: int, output: int,
+                  service_tier: str | None = None) -> tuple[float, float]:
+    """One call's cost by LiteLLM's own cost function, and by ``price`` from the same usage as a response carries it,
+    at ``service_tier`` when one is given."""
     usage = LiteLLMUsage(
         prompt_tokens=prompt, completion_tokens=output, total_tokens=prompt + output,
         cache_read_input_tokens=read, cache_creation_input_tokens=write,
         prompt_tokens_details=PromptTokensDetailsWrapper(
             cached_tokens=read, cache_creation_tokens=write, cache_creation_token_details=CacheCreationTokenDetails(
                 ephemeral_5m_input_tokens=write - hour, ephemeral_1h_input_tokens=hour)))
-    theirs = sum(litellm.cost_per_token(model=model, usage_object=usage))
-    ours = price(Tokens.of(Usage.from_model_response(usage.model_dump()).to_dict(), one_call=True), None, model=model,
-                 prices=litellm_prices(), reported_by=ReportedBy.HARNESS)
+    theirs = sum(litellm.cost_per_token(model=model, usage_object=usage, service_tier=service_tier))
+    record = {**Usage.from_model_response(usage.model_dump()).to_dict(), "service_tier": service_tier}
+    ours = price(Tokens.of(record, one_call=True), None, model=model, prices=litellm_prices(),
+                 reported_by=ReportedBy.HARNESS)
     assert ours.assumed == ()
     return theirs, ours.usd
 
@@ -388,7 +414,7 @@ def _tiered(prefix: str, *, hour: bool) -> str:
     """The first model of the installed map named ``prefix``... without a provider, with one long-context tier and, or
     without, a rate for writes kept an hour; LiteLLM's maps differ in which models they tier."""
     return next(name for name, rates in sorted(litellm_prices().entries.items())
-                if name.startswith(prefix) and "/" not in name and len(rates.tiers) == 1
+                if name.startswith(prefix) and "/" not in name and len(rates.context_tiers) == 1
                 and bool(rates.cache_write_ttl_rates) == hour)
 
 
@@ -396,12 +422,64 @@ def _tiered(prefix: str, *, hour: bool) -> str:
 @pytest.mark.parametrize("past_tier", [True, False], ids=["past", "under"])
 def test_one_calls_price_matches_litellms_own_cost_past_and_under_its_tier(prefix, hour, past_tier):
     model = _tiered(prefix, hour=bool(hour))
-    [tier] = litellm_prices().lookup(model).tiers
+    [tier] = litellm_prices().lookup(model).context_tiers
     prompt = tier.threshold + 50_000 if past_tier else tier.threshold - 10_000
 
     theirs, ours = _litellm_cost(model, prompt, read=40_000, write=20_000 if hour else 0, hour=hour, output=2000)
 
     assert ours == pytest.approx(theirs)
+
+
+# An entry giving priority rates, some past its long-context tier, and a flex input rate, beside batch and audio rates
+# that name no tier a call reports.
+TIERED_MAP = PriceTable.from_cost_map({
+    "tiered-map": {"input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06, "cache_read_input_token_cost": 1e-07,
+                   "cache_creation_input_token_cost_above_1hr": 2e-06, "input_cost_per_token_above_200k_tokens": 2e-06,
+                   "input_cost_per_token_priority": 2e-06, "output_cost_per_token_priority": 8e-06,
+                   "input_cost_per_token_above_200k_tokens_priority": 4e-06, "input_cost_per_token_flex": 5e-07,
+                   "input_cost_per_token_batches": 5e-07},
+    "audio-tiered": {"input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06,
+                     "input_cost_per_audio_token_priority": 3e-06},
+}, "litellm@test")
+
+
+def test_the_maps_service_tiers_are_read_as_litellm_bills_them():
+    """A rate a tier's keys don't give is the standard one, past a long-context tier too; writes kept a while are
+    charged the standard rates; the ``fast`` speed is charged priority's; batch and audio-only rates name no tier."""
+    rates = TIERED_MAP.lookup("tiered-map")
+    priority, flex = rates.service_tiers["priority"], rates.service_tiers["flex"]
+
+    assert sorted(rates.service_tiers) == ["fast", "flex", "priority"] and rates.service_tiers["fast"] is priority
+    assert (priority.input, priority.output, priority.cache_read, priority.cache_write_ttl_rates) == (2.0, 8.0, 0.1,
+                                                                                                      {3600: 2.0})
+    assert priority.context_tiers == (ContextTier(200_000, input=4.0),)
+    assert (flex.input, flex.output, flex.context_tiers) == (0.5, 4.0, (ContextTier(200_000, input=2.0),))
+    assert TIERED_MAP.lookup("audio-tiered").service_tiers == {}
+
+
+def _with_tier(prefix: str, tier: str, *, long: bool) -> str:
+    """The first model of the installed map named ``prefix``... without a provider that lists ``tier``, past a
+    long-context tier when ``long``; LiteLLM names its ``-latest`` aliases no provider it can price."""
+    return next(name for name, rates in sorted(litellm_prices().entries.items())
+                if name.startswith(prefix) and "/" not in name and not name.endswith("-latest")
+                and tier in rates.service_tiers and bool(rates.service_tiers[tier].context_tiers) == long)
+
+
+@pytest.mark.parametrize(("prefix", "tier", "long"), [
+    ("gpt-", "priority", False), ("gpt-", "flex", True), ("gpt-", "fast", False), ("gemini-", "priority", True),
+    ("gemini-", "flex", True),
+], ids=["gpt-priority", "gpt-flex-tiered", "gpt-fast", "gemini-priority-tiered", "gemini-flex-tiered"])
+@pytest.mark.parametrize("past_tier", [True, False], ids=["past", "under"])
+def test_one_call_at_a_service_tier_is_priced_as_litellm_prices_it(prefix, tier, long, past_tier):
+    model = _with_tier(prefix, tier, long=long)
+    tiers = litellm_prices().lookup(model).service_tiers[tier].context_tiers
+    prompt = (tiers[0].threshold + 50_000 if past_tier else tiers[0].threshold - 10_000) if tiers else 60_000
+
+    theirs, ours = _litellm_cost(model, prompt, read=20_000, write=0, hour=0, output=2000, service_tier=tier)
+
+    assert ours == pytest.approx(theirs)
+    if not past_tier:
+        assert ours != pytest.approx(_litellm_cost(model, prompt, read=20_000, write=0, hour=0, output=2000)[0])
 
 
 @pytest.mark.parametrize("tier, speed", [
@@ -442,3 +520,70 @@ def test_each_guess_says_which_way_it_errs_and_one_this_version_doesnt_know_errs
     assert [Assumed.errs_of(value) for value in ("below_context_tier", "a_later_guess")] == [Errs.LOW, Errs.HIGH]
     assert (Assumed.STANDARD_SERVICE_TIER.errs_low, Assumed.STANDARD_SERVICE_TIER.errs_high) == (True, True)
     assert (Assumed.CACHE_READ_RATE.errs_low, Assumed.BELOW_CONTEXT_TIER.errs_high) == (False, False)
+
+
+# gpt-6-astra-like rates: standard, and a priority tier at twice them that the source names both by its tier and by the
+# speed a provider may report it as.
+PRIORITY_RATES = ModelPrice(input=20.0, output=100.0, cache_read=2.0)
+TIERED_SOURCE = PriceTable({"tiered": ModelPrice(input=10.0, output=50.0, cache_read=1.0,
+                                          service_tiers={"priority": PRIORITY_RATES, "fast": PRIORITY_RATES})}, "catalog@1")
+ONE_CALL = {"input_tokens": 1_000_000, "output_tokens": 100_000, "input_includes_cache": True}
+
+
+def _at_level(**levels):
+    return price(Tokens.of({**ONE_CALL, **levels}), None, model="tiered", prices=TIERED_SOURCE, reported_by=ReportedBy.HARNESS)
+
+
+@pytest.mark.parametrize("levels", [{"service_tier": "priority"}, {"service_tier": "PRIORITY"}, {"speed": "fast"},
+                                    {"service_tier": "priority", "speed": "fast"}],
+                         ids=["tier", "any-case", "speed", "tier-and-speed-naming-one-tier"])
+def test_tokens_off_the_standard_tier_are_priced_at_that_tiers_rates_where_the_source_lists_it(levels):
+    cost = _at_level(**levels)
+
+    assert cost.usd == pytest.approx(20.0 + 10.0)
+    assert cost.unit_prices["input"] == 20.0 and cost.assumed == ()
+
+
+@pytest.mark.parametrize("levels", [{"service_tier": "flex"}, {"service_tier": "mixed"},
+                                    {"service_tier": "priority", "speed": "turbo"}],
+                         ids=["unlisted-tier", "mixed", "two-names-not-one-tier"])
+def test_a_tier_the_source_doesnt_list_is_priced_at_the_standard_rates_and_marked(levels):
+    cost = _at_level(**levels)
+
+    assert cost.usd == pytest.approx(10.0 + 5.0)
+    assert cost.assumed == (Assumed.STANDARD_SERVICE_TIER,)
+
+
+def test_a_source_may_name_its_tiers_in_any_case():
+    source = PriceTable({"tiered": ModelPrice(input=10.0, output=50.0, service_tiers={"Priority": PRIORITY_RATES})}, "c@1")
+
+    cost = price(Tokens.of({**ONE_CALL, "service_tier": "priority"}), None, model="tiered", prices=source,
+                 reported_by=ReportedBy.HARNESS)
+
+    assert cost.usd == pytest.approx(20.0 + 10.0) and cost.assumed == ()
+
+
+def test_tokens_at_the_standard_tier_take_the_standard_rates_whatever_tiers_the_source_lists():
+    assert _at_level(service_tier="default").usd == pytest.approx(10.0 + 5.0) == _at_level().usd
+
+
+def _summed(*levels):
+    tokens = [Tokens.of({**ONE_CALL, **level}) for level in levels]
+    return sum(tokens[1:], tokens[0])
+
+
+@pytest.mark.parametrize("turns, agreed, usd, assumed", [
+    (({"service_tier": "default"}, {"service_tier": "priority"}), "mixed", 2 * 15.0, (Assumed.STANDARD_SERVICE_TIER,)),
+    (({}, {"service_tier": "priority"}), "priority", 2 * 30.0, ()),
+    (({"service_tier": "priority"}, {"service_tier": "PRIORITY"}), "priority", 2 * 30.0, ()),
+    (({"service_tier": "default"}, {"service_tier": "standard"}), "default", 2 * 15.0, ()),
+], ids=["standard-and-priority", "unreported-and-priority", "priority-twice", "two-standard-spellings"])
+def test_turns_are_priced_at_the_tier_they_agree_on_by_the_rule_an_entry_is_labelled_by(turns, agreed, usd, assumed):
+    """A sum of turns at the standard tier and another is ``mixed``, charged the standard rates and marked; a turn that
+    reported no tier doesn't disagree, as an entry's ``service_tier`` (``agreed_service_level``) says."""
+    tokens = _summed(*turns)
+
+    cost = price(tokens, None, model="tiered", prices=TIERED_SOURCE, reported_by=ReportedBy.HARNESS)
+
+    assert tokens.service_tier == agreed
+    assert cost.usd == pytest.approx(usd) and cost.assumed == assumed
