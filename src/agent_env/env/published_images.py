@@ -146,11 +146,12 @@ def _registry_digest(ref: str) -> str | None:
 
 def _lookup(ref: str) -> str:
     try:
-        return pin_digest(ref, None, timeout=_LOOKUP_TIMEOUT_SECONDS).rpartition("@")[2]
+        pinned = pin_digest(ref, None, timeout=_LOOKUP_TIMEOUT_SECONDS)
     except NoSuchImageError:
         raise
     except ValueError:
-        return pin_digest(ref, None, timeout=_LOOKUP_TIMEOUT_SECONDS).rpartition("@")[2]
+        pinned = pin_digest(ref, None, timeout=_LOOKUP_TIMEOUT_SECONDS)
+    return pinned.rpartition("@")[2]
 
 
 def release_digests(path: Path = RELEASE_FILE) -> dict[str, str]:

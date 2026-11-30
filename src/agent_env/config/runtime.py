@@ -278,9 +278,9 @@ class Config:
     _model_cfg: Optional[model_config.ModelConfig] = field(default=None, repr=False, compare=False)
     _runner: Optional[Any] = field(default=None, repr=False, compare=False)
     _runner_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
-    # The [prices] source once built: a list holding it (None for none) so a failed build is tried once.
-    _price_source: Optional[list] = field(default=None, repr=False, compare=False)
-    _price_source_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
+    # Where usage is priced, once built: the [prices] source chained before LiteLLM's map, or the map alone.
+    _prices: Optional[Any] = field(default=None, repr=False, compare=False)
+    _prices_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
     _registries: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _plugin_failures: PluginFailures = field(default_factory=PluginFailures, repr=False, compare=False)
 
@@ -990,28 +990,28 @@ class Config:
         """Install an explicit runner; get_runner() then returns it verbatim."""
         self._runner = runner
 
-    def get_price_source(self):
-        """Where usage is priced when ``[prices]`` names a source (cached, so a source that raises warns once): that
-        source, then LiteLLM's map, as one ``PriceChain``; None without the table, and None, with a warning, when it
+    def get_prices(self):
+        """Where usage is priced (cached, so a source that raises warns once): the source ``[prices]`` names, then
+        LiteLLM's map, as one ``PriceChain``; the map alone without the table, or, with a warning, when the source
         can't be built, so pricing never fails for it."""
-        if self._price_source is None:
-            with self._price_source_lock:
-                if self._price_source is None:
-                    self._price_source = [self._build_price_source()]
-        return self._price_source[0]
+        if self._prices is None:
+            with self._prices_lock:
+                if self._prices is None:
+                    self._prices = self._build_prices()
+        return self._prices
 
-    def _build_price_source(self):
+    def _build_prices(self):
         from agent_env.config import loader as _loader
         from agent_env.config.model_pricing import PriceChain, PriceSource, litellm_prices
 
         section = self.section("prices")
         if not section:
-            return None
+            return litellm_prices()
         try:
             source = _loader.build_store(dict(section), PriceSource, secret_resolver=self._resolve_secret)
         except Exception as error:
             logger.warning("[prices] can't be built, so usage is priced from LiteLLM's map alone: %s", error)
-            return None
+            return litellm_prices()
         return PriceChain((source, litellm_prices()))
 
     def _build_default_runner(self):

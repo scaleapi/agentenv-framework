@@ -105,9 +105,9 @@ or one of them only where it is used.
   (`SERVICE_LEVEL_FIELDS`: `Usage.service_tier` and `speed`, as the provider names them, from Anthropic's usage or an
   OpenAI response's top-level `service_tier`) when they agree, `mixed` when they don't (`agreed_service_level`), and
   neither when none reported one; `standard`, `default` and `on_demand`, in any case, or none recorded, are standard
-  (`is_standard_service_level`). Tokens off them are charged their tier's rates where the source lists the tier
-  (`ModelPrice.service_tiers`, by the lower-case names providers give it, a tier name or a speed); otherwise, as for a
-  sum of turns at the standard level and another, the standard rates, marked `standard_service_tier`. LiteLLM's map lists none. A call whose prompt, cache included, is over a model's long-context tier is charged the
+  (`is_standard_service_level`). An entry is charged at the level it keeps, by the same rule: off the standard one, at
+  that tier's rates where the source lists it (`ModelPrice.service_tiers`, by the lower-case names providers give it,
+  a tier name or a speed); otherwise, `mixed` included, at the standard rates, marked `standard_service_tier`. LiteLLM's map lists none. A call whose prompt, cache included, is over a model's long-context tier is charged the
   tier's rates only when it's priced alone, as core's own calls are (`complete`); a sum of calls, as an agent's turns are,
   one of which went over, is priced at the base rates and marked `below_context_tier`. Cache writes a usage says how
   long were kept (`Usage.cache_write_ttl_tokens`, `{"1h": n}`, which the protocol reads from a provider's split in

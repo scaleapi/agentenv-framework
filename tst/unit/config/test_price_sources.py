@@ -144,7 +144,7 @@ def test_a_step_prices_every_turn_at_the_rates_that_stood_when_it_started(monkey
     usage.start(ModelRole.SOLVER, UNLISTED, None)
     usage.turn(ModelRole.SOLVER, one_turn)
 
-    get_config().get_price_source().sources[0].models[UNLISTED] = ModelPrice(input=4.0, output=16.0)
+    get_config().get_prices().sources[0].models[UNLISTED] = ModelPrice(input=4.0, output=16.0)
     usage.turn(ModelRole.SOLVER, one_turn)
     later = StepUsage(context, "check")
     later.start(ModelRole.SOLVER, UNLISTED, None)

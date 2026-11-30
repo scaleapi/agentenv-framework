@@ -14,7 +14,7 @@ from agentenv_protocol.a2a_agent import SERVICE_LEVEL_FIELDS, Usage, agreed_serv
 
 from agent_env.config.model import ModelRole
 from agent_env.config.model_pricing import (
-    Cost, CostStatus, PriceSource, PriceTable, ReportedBy, Tokens, configured_prices, price,
+    Cost, CostStatus, PriceSource, ReportedBy, Tokens, configured_prices, price,
 )
 from agent_env.task_step.context import ATTEMPT_EPOCH, DeployedAgent, TaskStepContext
 
@@ -63,11 +63,11 @@ class UsageEntry(CostFields):
     a cost is None when nothing reported it, never 0. ``cost_usd`` is the cost ``cost_status`` and ``cost_source``
     describe: priced from a listed price (``configured_prices``), the ``uncached_input_tokens`` and the cache and
     output counts each at its ``unit_prices`` rate, the agent's own figure, or None when unpriced, with the agent's
-    figure always in ``reported_cost_usd``. When a turn's calls used several models (``Usage.models``), ``models`` holds each model's
-    counts and cost at its own rate, ``cost_usd`` is their sum, and the entry has no ``unit_prices`` or
-    ``uncached_input_tokens`` of its own. ``service_tier`` and ``speed`` are the ones the turns agree on
-    (``agreed_service_level``), left out when none reported one; a cost priced off the standard ones is marked
-    ``standard_service_tier``."""
+    figure always in ``reported_cost_usd``. When a turn's calls used several models (``Usage.models``), ``models``
+    holds each model's counts and cost at its own rate, ``cost_usd`` is their sum, and the entry has no
+    ``unit_prices`` or ``uncached_input_tokens`` of its own. ``service_tier`` and ``speed`` are the ones the turns
+    agree on (``agreed_service_level``), left out when none reported one; a cost priced off the standard ones is
+    marked ``standard_service_tier``."""
 
     role: str
     model: Optional[str]
@@ -113,7 +113,7 @@ class RoleUsage:
         if unparsed:
             self.unparsed.append(unparsed)
 
-    def entry(self, prices: PriceSource = PriceTable()) -> UsageEntry:
+    def entry(self, prices: PriceSource) -> UsageEntry:
         """The turns summed and priced: each count the sum of the turns that reported it, None when none did, never
         0, and the sum's cost by ``price`` from ``prices``, the agent's own figure kept beside it; each
         turn's tokens are read by its own ``input_includes_cache`` before they're summed, so turns that disagree on it

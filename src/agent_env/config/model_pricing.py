@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Mapping, Optional
 
 from agentenv_protocol.a2a_agent import (
-    SERVICE_LEVEL_FIELDS, TTL_UNIT_PATTERN, TTL_UNITS, is_standard_service_level, ttl_counts_in_seconds, ttl_label,
+    TTL_UNIT_PATTERN, TTL_UNITS, agreed_service_level, is_standard_service_level, ttl_counts_in_seconds, ttl_label,
     ttl_sum,
 )
 
@@ -264,7 +264,7 @@ def configured_prices() -> PriceSource:
     """Where this process prices usage: the source ``[prices]`` names, then LiteLLM's map (``litellm_prices``), or the
     map alone without one or when it can't be built. Every pricing site reads this, so a run's costs and an embedder's
     agree; a step prices its turns from one ``pinned`` copy."""
-    return get_config().get_price_source() or litellm_prices()
+    return get_config().get_prices()
 
 
 @functools.cache
@@ -317,9 +317,8 @@ class Tokens:
     outside its input, an upper bound. ``cache_write_ttl`` are the writes records said how long were kept, by those
     seconds, and ``unsplit_write`` the writes they didn't. ``prompt`` is the largest record's prompt, cache included,
     which decides whether a call may have passed a long-context tier, and ``one_call`` says the tokens are one model
-    call's, so a tier prices them exactly. ``levels`` are the service tiers and speeds the records ran at that aren't
-    the standard one (``is_standard_service_level``), in lower case, and ``some_standard`` says a record ran at the
-    standard one."""
+    call's, so a tier prices them exactly. ``service_tier`` and ``speed`` are the ones the records agree on, by the rule
+    an entry's are (``agreed_service_level``): ``mixed`` when they disagree, None when none gave one."""
 
     uncached_input: int
     output: int
@@ -330,8 +329,8 @@ class Tokens:
     unsplit_write: int = 0
     prompt: int = 0
     one_call: bool = False
-    levels: frozenset[str] = frozenset()
-    some_standard: bool = False
+    service_tier: Optional[str] = None
+    speed: Optional[str] = None
 
     @classmethod
     def of(cls, usage: Mapping[str, Any], *, one_call: bool = False) -> Optional[Tokens]:
@@ -343,8 +342,6 @@ class Tokens:
         inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
         if inputs is None or outputs is None:
             return None
-        levels = frozenset(level.lower() for name in SERVICE_LEVEL_FIELDS
-                           if not is_standard_service_level(level := usage.get(name)))
         read, write = usage.get("cache_read_tokens") or 0, usage.get("cache_write_tokens") or 0
         cached = read + write
         kept, left = {}, write
@@ -356,7 +353,7 @@ class Tokens:
         return cls(uncached_input=inputs - cached if counted else inputs, output=outputs, cache_read=read,
                    cache_write=write, assumed_uncached=not counted and includes is None and 0 < cached <= inputs,
                    cache_write_ttl=kept, unsplit_write=left, prompt=inputs if counted else inputs + cached,
-                   one_call=one_call, levels=levels, some_standard=not levels)
+                   one_call=one_call, service_tier=usage.get("service_tier"), speed=usage.get("speed"))
 
     def __add__(self, other: Tokens) -> Tokens:
         return Tokens(uncached_input=self.uncached_input + other.uncached_input, output=self.output + other.output,
@@ -364,7 +361,8 @@ class Tokens:
                       assumed_uncached=self.assumed_uncached or other.assumed_uncached,
                       cache_write_ttl=ttl_sum((self.cache_write_ttl, other.cache_write_ttl)) or {},
                       unsplit_write=self.unsplit_write + other.unsplit_write, prompt=max(self.prompt, other.prompt),
-                      levels=self.levels | other.levels, some_standard=self.some_standard or other.some_standard)
+                      service_tier=agreed_service_level((self.service_tier, other.service_tier)),
+                      speed=agreed_service_level((self.speed, other.speed)))
 
 
 @dataclass(frozen=True)
@@ -469,13 +467,12 @@ def _priced(tokens: Tokens, rates: ModelPrice, source: str, reported: Optional[f
 
 def _service_rates(tokens: Tokens, rates: ModelPrice) -> tuple[ModelPrice, bool]:
     """The rates of the service tier ``tokens`` ran at, and whether they are: the standard ones for tokens at the
-    standard level; for tokens whose every non-standard tier and speed names one tier the source lists, that tier's;
-    otherwise, as for a sum of records at the standard level and another, the standard ones, and False."""
-    if not tokens.levels:
+    standard level; for tokens whose non-standard tier and speed name one tier the source lists, that tier's;
+    otherwise, as for ``mixed`` ones, the standard ones, and False."""
+    levels = {level.lower() for level in (tokens.service_tier, tokens.speed) if not is_standard_service_level(level)}
+    if not levels:
         return rates, True
-    if tokens.some_standard:
-        return rates, False
-    named = [rates.service_tiers.get(level) for level in tokens.levels]
+    named = [rates.service_tiers.get(level) for level in levels]
     if named[0] is not None and all(tier == named[0] for tier in named):
         return named[0], True
     return rates, False

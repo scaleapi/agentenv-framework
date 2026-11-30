@@ -195,9 +195,9 @@ def test_records_that_disagree_on_whether_input_counts_the_cache_add_up_to_their
     apart = Tokens.of({"input_tokens": 20, "output_tokens": 1, "cache_read_tokens": 80, "input_includes_cache": False})
     unknown = Tokens.of({"input_tokens": 50, "output_tokens": 1, "cache_read_tokens": 30, "input_includes_cache": None})
 
-    assert counted + apart == Tokens(uncached_input=40, output=2, cache_read=160, prompt=100, some_standard=True)
+    assert counted + apart == Tokens(uncached_input=40, output=2, cache_read=160, prompt=100)
     assert counted + apart + unknown == Tokens(uncached_input=90, output=3, cache_read=190, assumed_uncached=True,
-                                               prompt=100, some_standard=True)
+                                               prompt=100)
     cost = price(counted + apart, None, model="gpt-4o-mini", prices=TABLE, reported_by=ReportedBy.HARNESS)
     assert cost.usd == pytest.approx((40 * 0.15 + 2 * 0.6 + 160 * 0.075) / PER_MILLION) and cost.assumed == ()
     assert cost.fields()["uncached_input_tokens"] == 40
@@ -480,12 +480,23 @@ def test_tokens_at_the_standard_tier_take_the_standard_rates_whatever_tiers_the_
     assert _at_level(service_tier="default").usd == pytest.approx(10.0 + 5.0) == _at_level().usd
 
 
-def test_turns_at_the_standard_tier_and_another_are_priced_together_at_the_standard_rates_and_marked():
-    standard, priority = Tokens.of(ONE_CALL), Tokens.of({**ONE_CALL, "service_tier": "priority"})
+def _summed(*levels):
+    tokens = [Tokens.of({**ONE_CALL, **level}) for level in levels]
+    return sum(tokens[1:], tokens[0])
 
-    mixed = price(standard + priority, None, model="tiered", prices=TIERED_SOURCE, reported_by=ReportedBy.HARNESS)
-    both_priority = price(priority + priority, None, model="tiered", prices=TIERED_SOURCE,
-                          reported_by=ReportedBy.HARNESS)
 
-    assert mixed.usd == pytest.approx(2 * (10.0 + 5.0)) and mixed.assumed == (Assumed.STANDARD_SERVICE_TIER,)
-    assert both_priority.usd == pytest.approx(2 * (20.0 + 10.0)) and both_priority.assumed == ()
+@pytest.mark.parametrize("turns, agreed, usd, assumed", [
+    (({"service_tier": "default"}, {"service_tier": "priority"}), "mixed", 2 * 15.0, (Assumed.STANDARD_SERVICE_TIER,)),
+    (({}, {"service_tier": "priority"}), "priority", 2 * 30.0, ()),
+    (({"service_tier": "priority"}, {"service_tier": "PRIORITY"}), "priority", 2 * 30.0, ()),
+    (({"service_tier": "default"}, {"service_tier": "standard"}), "default", 2 * 15.0, ()),
+], ids=["standard-and-priority", "unreported-and-priority", "priority-twice", "two-standard-spellings"])
+def test_turns_are_priced_at_the_tier_they_agree_on_by_the_rule_an_entry_is_labelled_by(turns, agreed, usd, assumed):
+    """A sum of turns at the standard tier and another is ``mixed``, charged the standard rates and marked; a turn that
+    reported no tier doesn't disagree, as an entry's ``service_tier`` (``agreed_service_level``) says."""
+    tokens = _summed(*turns)
+
+    cost = price(tokens, None, model="tiered", prices=TIERED_SOURCE, reported_by=ReportedBy.HARNESS)
+
+    assert tokens.service_tier == agreed
+    assert cost.usd == pytest.approx(usd) and cost.assumed == assumed
