@@ -11,7 +11,6 @@ import contextlib
 import hashlib
 import json
 import logging
-import mimetypes
 import os
 import re
 import signal
@@ -459,9 +458,10 @@ def get_last_attribution_snapshot() -> dict[str, str | None]:
         return dict(_last_attribution)
 
 
-_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
-# Python before 3.13 knows no type for .webp, so a webp attachment would go by its path and an unnamed one get no name.
-mimetypes.add_type("image/webp", ".webp")
+# The images ``--image`` takes, by suffix: not mimetypes', which has no type for .webp before Python 3.13 and whose table
+# any caller of ``mimetypes.init()`` rebuilds.
+IMAGE_SUFFIXES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+                  ".webp": "image/webp"}
 
 
 def split_attachments(prompt: str, attachment_paths: list[str] | None = None) -> tuple[str, list[str]]:
@@ -469,7 +469,7 @@ def split_attachments(prompt: str, attachment_paths: list[str] | None = None) ->
     each other attachment is named by its path, which the model reads with its own tools."""
     images, others = [], []
     for path in attachment_paths or []:
-        (images if (mimetypes.guess_type(path)[0] or "") in _IMAGE_TYPES else others).append(path)
+        (images if Path(path).suffix.lower() in IMAGE_SUFFIXES else others).append(path)
     if others:
         prompt += "\n\nAttached files:\n" + "\n".join(f"- {path}" for path in others)
     return prompt, images

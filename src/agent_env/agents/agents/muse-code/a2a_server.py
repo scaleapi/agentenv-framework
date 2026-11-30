@@ -70,6 +70,7 @@ from starlette.exceptions import HTTPException
 
 from muse_bridge import (
     ERROR_MESSAGE_LIMIT,
+    IMAGE_SUFFIXES,
     WORKSPACE_DIR as _WORKSPACE,
     MuseTools,
     context_homes,
@@ -114,6 +115,8 @@ _LOGGED_URL_RE = re.compile(r"(?i)\b(?P<scheme>https?)://(?:[^/?#@\s]*@)?(?P<hos
 _REDACT_LOGGED_URLS: ContextVar[bool] = ContextVar("muse_code_filepart_download", default=False)
 # The versioned format of the `muse exec --json` records this agent appends to its trajectory.
 TRAJECTORY_FORMAT = "muse-exec-json/1"
+# An image's suffix by its type, the bridge's, so an unnamed image gets the name it goes to the model as an image by.
+_IMAGE_EXTENSIONS = {media_type: suffix for suffix, media_type in IMAGE_SUFFIXES.items() if suffix != ".jpeg"}
 
 
 def _backup_exclusions() -> list[str]:
@@ -212,7 +215,8 @@ def _materialize_and_render(part: FilePart, task_id: str) -> list[str]:
     directory = INPUTS_DIR / task_id
     directory.mkdir(parents=True, exist_ok=True)
     # The declared type names the file's extension where its name gives none, so an image goes as an image.
-    extension = mimetypes.guess_extension((part.mime_type or "").split(";")[0].strip().lower()) or ""
+    media_type = (part.mime_type or "").split(";")[0].strip().lower()
+    extension = _IMAGE_EXTENSIONS.get(media_type) or mimetypes.guess_extension(media_type) or ""
     name = _safe_name(part.name, extension)
     if not Path(name).suffix:
         name += extension
