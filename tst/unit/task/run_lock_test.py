@@ -22,6 +22,7 @@ from agent_env.eval.lock import RoleModel
 from agent_env.plugins import _provenance
 from agent_env.plugins._requirements import installed
 from agent_env.store.query import Filter
+from agent_env.store.routing import namespace_routing
 from agent_env.task import Task, record_writer, run_lock
 from agent_env.task.result import RESULT_RULES_VERSION
 from agent_env.task.run_records import (
@@ -337,7 +338,7 @@ def test_every_field_of_the_records_survives_a_round_trip():
 def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):
     release, written = threading.Event(), []
 
-    def hanging(instance_id, runtime, lock):
+    def hanging(instance_id, runtime, lock, docs=None):
         release.wait(10)
         written.append(lock.finished)
         return True
@@ -406,3 +407,18 @@ def test_a_run_that_reads_one_env_over_and_over_keeps_one_record_per_entity_vers
     [solver] = [read for read in reads if read.id == "solver"]
     assert solver.asked is None  # read at its latest once, which the record keeps
     assert [(r.id, r.latest) for r in run_lock.read_records(reads) if r.id == "solver"] == [("solver", True)]
+
+
+def test_a_local_runs_records_reach_the_local_stores_when_they_land_after_routing_ends(monkeypatch):
+    held = []
+    monkeypatch.setattr(run_lock, "write_record", held.append)  # the writes land only once the routing block is left
+    task = Task(id="@local/t", version=1, steps=[_Score(id="score", version=None, verifier_id="score")])
+    with namespace_routing():
+        context = asyncio.run(task.run(context=TaskStepContext()))
+    for write in held:
+        write()
+
+    assert find_task_instance(context.instance_id) is None  # nothing reached the configured store
+    with namespace_routing():
+        [lock] = find_task_instance(context.instance_id).lock
+    assert lock.finished and lock.intent.task_id == "@local/t"

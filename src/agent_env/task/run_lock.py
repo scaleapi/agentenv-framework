@@ -180,9 +180,11 @@ async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence
 
 
 def _write(instance_id: str, runtime: RunRuntime, lock: RunLock) -> None:
-    """Write the attempt's records on the record writers, in the run's context, so an ``@local`` run's records go to the
-    local stores as the run's own writes do; a write that fails is logged by ``record_run_lock``."""
-    write_record(functools.partial(contextvars.copy_context().run, record_run_lock, instance_id, runtime, lock))
+    """Write the attempt's records on the record writers, to the document store the run writes to, resolved now, in the
+    run's context: a write may land after the run returns and its caller leaves its ``namespace_routing`` block, and an
+    ``@local`` run's records must still go to the local stores. A write that fails is logged by ``record_run_lock``."""
+    docs = get_config().get_document_store()
+    write_record(functools.partial(contextvars.copy_context().run, record_run_lock, instance_id, runtime, lock, docs))
 
 
 def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context: TaskStepContext,

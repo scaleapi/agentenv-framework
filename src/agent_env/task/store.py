@@ -903,12 +903,15 @@ class TaskInstanceStore:
         return compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
                                 _mutate, counter_field=_REV) is not None
 
-    def record_run_lock_sync(self, instance_id: str, runtime: RunRuntime, lock: RunLock) -> bool:
+    def record_run_lock_sync(self, instance_id: str, runtime: RunRuntime, lock: RunLock,
+                             docs: Optional[DocumentStore] = None) -> bool:
         """Keep an attempt's ``runtime`` and ``lock`` records, in place of any the attempt (their ``attempt_epoch``)
         kept before, so the same write sent again, or a run's end replacing its start, keeps one of each; whether they
         were kept. A ``finished`` record never gives way to a ``started`` one, so the start and end writes keep the end
         in whichever order they land. Records of other attempts stay, a later one's included, since each describes its
-        own. The write is fenced by the records' own counter, as only it touches them."""
+        own. The write is fenced by the records' own counter, as only it touches them. ``docs`` is the document store
+        to write to, resolved when the write was queued, as a write that lands after its run returns must still reach
+        the store the run wrote to; this process's own by default."""
         epoch = lock.attempt_epoch
 
         def _mutate(doc: dict) -> UpdateSpec | None:
@@ -922,7 +925,7 @@ class TaskInstanceStore:
             return UpdateSpec(set={RUNTIME_KEY: replaced(doc.get(RUNTIME_KEY), runtime.to_dict()),
                                    LOCK_KEY: replaced(doc.get(LOCK_KEY), lock.to_dict())})
 
-        return compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
+        return compare_and_swap(docs or self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
                                 _mutate, counter_field=_RUN_RECORDS_REV) is not None
 
     def record_teardown_sync(self, instance_id: str, context: "TaskStepContext", attempt_epoch: int) -> None:
@@ -1220,11 +1223,11 @@ def _retried(write: Callable[[], _T], failed: _T, what: str) -> _T:
     logger.warning("Failed to %s after %d attempts", what, _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc)
     return failed
 
-def record_run_lock(instance_id: str, runtime: RunRuntime, lock: RunLock) -> bool:
+def record_run_lock(instance_id: str, runtime: RunRuntime, lock: RunLock, docs: Optional[DocumentStore] = None) -> bool:
     """``TaskInstanceStore.record_run_lock_sync``, retried like the run's other records; whether it was kept. A write
     that keeps failing is logged rather than raised: a run isn't failed for its record of what ran."""
     store = get_task_instance_store()
-    return _retried(lambda: store.record_run_lock_sync(instance_id, runtime, lock), False,
+    return _retried(lambda: store.record_run_lock_sync(instance_id, runtime, lock, docs), False,
                     f"record what attempt {lock.attempt_epoch} of instance_id={instance_id} ran")
 
 
