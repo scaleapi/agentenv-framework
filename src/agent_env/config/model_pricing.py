@@ -139,8 +139,8 @@ class ModelPrice:
     """A model's prices in USD per million tokens, at its standard service tier; a cache rate None when the source
     gives none. ``cache_write_ttl_rates`` is the rate of cache writes kept at least so many seconds, by those seconds,
     ``tiers`` the rates past each prompt size, lowest first, and ``service_tiers`` the rates of its other service
-    tiers, by the names providers give them in lower case (one tier may be listed under several, as ``priority`` and
-    the ``fast`` speed are)."""
+    tiers, by the names providers give them, in any case (one tier may be listed under several, as ``priority`` and
+    the ``fast`` speed are). Each tier's rates are complete in themselves: nothing is taken from the standard ones."""
 
     input: float
     output: float
@@ -166,7 +166,8 @@ class ModelPrice:
 @dataclass(frozen=True)
 class Listed:
     """A model's prices as a source lists them, and the ``source`` a cost priced from them names: the source and the
-    version it priced from, as ``litellm@1.80.0``."""
+    version it priced from, as ``litellm@1.80.0``, a version that changes whenever its prices do (a digest of them
+    serves), so costs naming one source were priced from the same rates."""
 
     rates: ModelPrice
     source: str
@@ -175,8 +176,9 @@ class Listed:
 class PriceSource(ABC):
     """Where list prices come from. ``[model_prices]`` names one beyond LiteLLM's map (``impl``, ``config``), built with
     ``from_config(**config)``, and ``configured_prices`` tries it before the map. A source reads only what it holds
-    when asked: fetching and refreshing are its own, off the pricing path. One that raises is skipped with a warning,
-    so a source never fails the step whose usage is being priced."""
+    when asked: fetching and refreshing are its own, off the pricing path. A step is priced at the rates it lists when
+    the step's last turn is recorded, so a refresh during a step moves that step's earlier turns, never a finished
+    step's. One that raises is skipped with a warning, so a source never fails the step whose usage is being priced."""
 
     @classmethod
     def from_config(cls, **config: Any) -> PriceSource:
@@ -184,12 +186,8 @@ class PriceSource(ABC):
 
     @abstractmethod
     def listed(self, model: str) -> Optional[Listed]:
-        """``model``'s prices and the source naming them; None, never a zero price, for a model it doesn't list."""
-
-    def pinned(self) -> PriceSource:
-        """The prices as they stand, to price a step's turns alike: a source that refreshes returns a copy that won't
-        change, so a turn already recorded is never priced again at newer rates."""
-        return self
+        """``model``'s prices and the source naming them; None, never a zero price, for a model it doesn't list.
+        ``model`` is the name as called, routing prefix and all; matching it to the source's own ids is the source's."""
 
 
 @dataclass(frozen=True)
@@ -227,8 +225,7 @@ class PriceTable(PriceSource):
 
 @dataclass(frozen=True)
 class PriceChain(PriceSource):
-    """Sources tried in order, the first that lists a model pricing it. One that raises is logged once, across the
-    chain's pinned copies too, and skipped."""
+    """Sources tried in order, the first that lists a model pricing it. One that raises is logged once and skipped."""
 
     sources: tuple[PriceSource, ...]
     _warned: set[str] = field(default_factory=set, compare=False, repr=False)
@@ -244,15 +241,6 @@ class PriceChain(PriceSource):
                 return found
         return None
 
-    def pinned(self) -> PriceChain:
-        kept = []
-        for source in self.sources:
-            try:
-                kept.append(source.pinned())
-            except Exception as error:
-                self._warn(source, error)
-        return PriceChain(tuple(kept), self._warned)
-
     def _warn(self, source: PriceSource, error: Exception) -> None:
         name = type(source).__name__
         if name not in self._warned:
@@ -263,7 +251,7 @@ class PriceChain(PriceSource):
 def configured_prices() -> PriceSource:
     """Where this process prices usage: the source ``[model_prices]`` names, then LiteLLM's map (``litellm_prices``), or the
     map alone without one or when it can't be built. Every pricing site reads this, so a run's costs and an embedder's
-    agree; a step prices its turns from one ``pinned`` copy."""
+    agree."""
     return get_config().get_model_prices()
 
 
@@ -472,7 +460,8 @@ def _service_rates(tokens: Tokens, rates: ModelPrice) -> tuple[ModelPrice, bool]
     levels = {level.lower() for level in (tokens.service_tier, tokens.speed) if not is_standard_service_level(level)}
     if not levels:
         return rates, True
-    named = [rates.service_tiers.get(level) for level in levels]
+    listed = {name.lower(): tier for name, tier in rates.service_tiers.items()}
+    named = [listed.get(level) for level in levels]
     if named[0] is not None and all(tier == named[0] for tier in named):
         return named[0], True
     return rates, False

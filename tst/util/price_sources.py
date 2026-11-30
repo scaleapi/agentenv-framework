@@ -1,6 +1,6 @@
 """A price source for tests, built from ``[model_prices]`` as any is: the models and rates its config lists, each with its
 service tiers' rates under ``service_tiers``, named ``source``; with ``fail``, every lookup raises, as a source whose
-copy can't be read would. Changing ``models`` is the source refreshing, which its ``pinned`` copies don't see."""
+copy can't be read would. Changing ``models`` is the source refreshing."""
 
 from __future__ import annotations
 
@@ -27,8 +27,3 @@ class StubPrices(PriceSource):
             raise RuntimeError("the stub's copy can't be read")
         rates = self.models.get(model)
         return Listed(rates, self.source) if rates is not None else None
-
-    def pinned(self) -> StubPrices:
-        copy = StubPrices({}, self.source, self.fail)
-        copy.models, copy.asked = dict(self.models), self.asked
-        return copy

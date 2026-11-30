@@ -287,7 +287,7 @@ class StepUsage:
         self._context = context
         self._step_id = step_id
         self._roles: dict[ModelRole, RoleUsage] = {}
-        self._prices = configured_prices().pinned()
+        self._prices = configured_prices()
 
     def start(self, role: ModelRole, model: Optional[str], agent: Optional[DeployedAgent]) -> None:
         """Count ``role``'s turns on ``model``, recording the model and the host of the endpoint ``agent`` was given in

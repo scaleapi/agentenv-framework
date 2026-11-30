@@ -88,9 +88,10 @@ or one of them only where it is used.
   names, if any (`impl = "module:Class"`, a `PriceSource` built with `from_config(**config)`, each lookup its model's
   `ModelPrice` and the source's own name for `cost_source`), then the price map the installed LiteLLM bundles, read
   without importing LiteLLM, which would fetch a newer map from the network. Without the table the map prices alone,
-  as before. A source fetches and refreshes off the pricing path, and a step prices all its turns from the prices as
-  they stood when it started (`PriceSource.pinned`, which a source that refreshes overrides to return a copy that won't
-  change). One that can't be built or raises leaves the map pricing, with one warning, never failing a step. An entry
+  as before. A source fetches and refreshes off the pricing path, and matches the name as called to its own ids; a
+  step is priced at the rates it lists when the step's last turn is recorded, so a refresh during a step moves that
+  step's earlier turns, never a finished step's. Its name in `cost_source` carries a version that changes whenever its
+  prices do. One that can't be built or raises leaves the map pricing, with one warning, never failing a step. An entry
   whose models were priced from several sources names none in `cost_source`, each row naming its own. Prompt steps,
   judges and core's own calls (`complete`) all read
   `configured_prices`, and so should an embedder that prices usage. In the map a model is found by its
@@ -106,8 +107,8 @@ or one of them only where it is used.
   OpenAI response's top-level `service_tier`) when they agree, `mixed` when they don't (`agreed_service_level`), and
   neither when none reported one; `standard`, `default` and `on_demand`, in any case, or none recorded, are standard
   (`is_standard_service_level`). An entry is charged at the level it keeps, by the same rule: off the standard one, at
-  that tier's rates where the source lists it (`ModelPrice.service_tiers`, by the lower-case names providers give it,
-  a tier name or a speed); otherwise, `mixed` included, at the standard rates, marked `standard_service_tier`. LiteLLM's map lists none. A call whose prompt, cache included, is over a model's long-context tier is charged the
+  that tier's rates where the source lists it (`ModelPrice.service_tiers`, by the names providers give it, a tier name
+  or a speed, in any case, each tier's rates complete in themselves); otherwise, `mixed` included, at the standard rates, marked `standard_service_tier`. LiteLLM's map lists none. A call whose prompt, cache included, is over a model's long-context tier is charged the
   tier's rates only when it's priced alone, as core's own calls are (`complete`); a sum of calls, as an agent's turns are,
   one of which went over, is priced at the base rates and marked `below_context_tier`. Cache writes a usage says how
   long were kept (`Usage.cache_write_ttl_tokens`, `{"1h": n}`, which the protocol reads from a provider's split in

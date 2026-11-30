@@ -476,6 +476,15 @@ def test_a_tier_the_source_doesnt_list_is_priced_at_the_standard_rates_and_marke
     assert cost.assumed == (Assumed.STANDARD_SERVICE_TIER,)
 
 
+def test_a_source_may_name_its_tiers_in_any_case():
+    source = PriceTable({"tiered": ModelPrice(input=10.0, output=50.0, service_tiers={"Priority": PRIORITY_RATES})}, "c@1")
+
+    cost = price(Tokens.of({**ONE_CALL, "service_tier": "priority"}), None, model="tiered", prices=source,
+                 reported_by=ReportedBy.HARNESS)
+
+    assert cost.usd == pytest.approx(20.0 + 10.0) and cost.assumed == ()
+
+
 def test_tokens_at_the_standard_tier_take_the_standard_rates_whatever_tiers_the_source_lists():
     assert _at_level(service_tier="default").usd == pytest.approx(10.0 + 5.0) == _at_level().usd
 

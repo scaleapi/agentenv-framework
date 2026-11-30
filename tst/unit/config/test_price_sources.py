@@ -101,7 +101,7 @@ def test_a_configured_source_that_raises_warns_once_however_often_usage_is_price
 
     with caplog.at_level(logging.WARNING, logger="agent_env.config.model_pricing"):
         costs = [price(Tokens.of(USAGE), None, model=listed_by_map, prices=prices, reported_by=ReportedBy.HARNESS)
-                 for prices in (configured_prices(), configured_prices(), configured_prices().pinned())]
+                 for prices in (configured_prices(), configured_prices(), configured_prices())]
 
     assert {(cost.status, cost.source) for cost in costs} == {(CostStatus.PRICED, litellm_prices().source)}
     assert sum("Price source StubPrices failed" in r.getMessage() for r in caplog.records) == 1
@@ -135,22 +135,21 @@ def test_a_prompt_steps_and_a_judges_entries_are_priced_from_the_configured_sour
     assert (judge["cost_usd"], judge["cost_source"]) == (pytest.approx(1.0), "catalog@7")
 
 
-def test_a_step_prices_every_turn_at_the_rates_that_stood_when_it_started(monkeypatch, tmp_path):
+def test_a_step_is_priced_at_the_rates_listed_when_its_last_turn_is_recorded(monkeypatch, tmp_path):
+    """A refresh during a step moves that step's earlier turns to the new rates, never a finished step's."""
     _configure(monkeypatch, tmp_path, STUB)
     one_turn = TerminalResponse(response_text="", usage=Usage(
         input_tokens=1_000_000, output_tokens=100_000, input_includes_cache=True))
     context = TaskStepContext()
-    usage = StepUsage(context, "ask")
-    usage.start(ModelRole.SOLVER, UNLISTED, None)
-    usage.turn(ModelRole.SOLVER, one_turn)
+    finished, spanning = StepUsage(context, "finished"), StepUsage(context, "spanning")
+    for usage in (finished, spanning):
+        usage.start(ModelRole.SOLVER, UNLISTED, None)
+        usage.turn(ModelRole.SOLVER, one_turn)
 
     get_config().get_model_prices().sources[0].models[UNLISTED] = ModelPrice(input=4.0, output=16.0)
-    usage.turn(ModelRole.SOLVER, one_turn)
-    later = StepUsage(context, "check")
-    later.start(ModelRole.SOLVER, UNLISTED, None)
-    later.turn(ModelRole.SOLVER, one_turn)
+    spanning.turn(ModelRole.SOLVER, one_turn)
 
-    [ask] = context.metadata["step_usage"]["ask"]
-    [check] = context.metadata["step_usage"]["check"]
-    assert (ask["cost_usd"], ask["cost_source"]) == (pytest.approx(2 * 2.8), "catalog@7")
-    assert check["cost_usd"] == pytest.approx(4.0 + 1.6)
+    [before] = context.metadata["step_usage"]["finished"]
+    [after] = context.metadata["step_usage"]["spanning"]
+    assert (before["cost_usd"], before["cost_source"]) == (pytest.approx(2.0 + 0.8), "catalog@7")
+    assert after["cost_usd"] == pytest.approx(2 * (4.0 + 1.6))
