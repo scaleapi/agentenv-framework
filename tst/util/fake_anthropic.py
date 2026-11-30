@@ -1,5 +1,6 @@
 """A fake Anthropic Messages endpoint, so the real Claude Code CLI runs with no model key: ``POST /v1/messages``
-is answered by a responder, streamed as the Messages API's server-sent events, and every request is recorded.
+is answered by a responder, streamed as the Messages API's server-sent events with its ``usage``, a ``GET`` of one of
+its ``pages`` with that page's JSON, and every request is recorded.
 A fault queued with ``fail_next`` replaces the next answer: an HTTP error, a reset or truncated stream, or one that
 stalls."""
 
@@ -103,6 +104,9 @@ class FakeAnthropic:
     # The latest requests only: a CLI that loops resends its whole history each call.
     seen: deque[Seen] = field(default_factory=lambda: deque(maxlen=200))
     faults: list[Fault] = field(default_factory=list)
+    pages: dict[str, dict] = field(default_factory=dict)
+    # A call's counts as the API gives them: its input apart from the cache it read and wrote.
+    usage: dict = field(default_factory=lambda: {"input_tokens": 10, "output_tokens": 5})
     _server: ThreadingHTTPServer | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _released: threading.Event = field(default_factory=threading.Event)
@@ -146,6 +150,12 @@ def _handler(fake: FakeAnthropic) -> type[BaseHTTPRequestHandler]:
         def log_message(self, *args) -> None:
             pass
 
+        def do_GET(self) -> None:
+            page = fake.pages.get(self.path.split("?", 1)[0])
+            if page is None:
+                return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": self.path}})
+            self._json(200, page)
+
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
             body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
@@ -160,7 +170,7 @@ def _handler(fake: FakeAnthropic) -> type[BaseHTTPRequestHandler]:
                                                                              "message": f"injected {fault.status}"}})
             reply = fake.respond(body)
             if not body.get("stream"):
-                return self._json(200, _message(body, reply))
+                return self._json(200, _message(body, reply, fake.usage))
             self._stream(body, reply, fault)
 
         def _json(self, status: int, payload: dict) -> None:
@@ -177,7 +187,7 @@ def _handler(fake: FakeAnthropic) -> type[BaseHTTPRequestHandler]:
             self.send_header("cache-control", "no-cache")
             self.send_header("connection", "close")
             self.end_headers()
-            events = _events(body, reply)
+            events = _events(body, reply, fake.usage)
             if fault is not None:
                 self._send(events[:2])
                 if fault.kind == "reset":
@@ -203,17 +213,16 @@ def _error_type(status: int) -> str:
             429: "rate_limit_error", 529: "overloaded_error"}.get(status, "api_error")
 
 
-def _message(body: dict, reply: Text | ToolUse) -> dict:
+def _message(body: dict, reply: Text | ToolUse, usage: dict) -> dict:
     content = ([{"type": "text", "text": reply.text}] if isinstance(reply, Text)
                else [{"type": "tool_use", "id": f"toolu_{time.monotonic_ns()}", "name": reply.name, "input": reply.input}])
     return {"id": f"msg_{time.monotonic_ns()}", "type": "message", "role": "assistant", "model": body.get("model"),
             "content": content, "stop_reason": "end_turn" if isinstance(reply, Text) else "tool_use",
-            "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 5}}
+            "stop_sequence": None, "usage": usage}
 
 
-def _events(body: dict, reply: Text | ToolUse) -> list[tuple[str, dict]]:
-    message = {**_message(body, reply), "content": [], "stop_reason": None,
-               "usage": {"input_tokens": 10, "output_tokens": 1}}
+def _events(body: dict, reply: Text | ToolUse, usage: dict) -> list[tuple[str, dict]]:
+    message = {**_message(body, reply, usage), "content": [], "stop_reason": None, "usage": {**usage, "output_tokens": 1}}
     if isinstance(reply, Text):
         block = {"type": "text", "text": ""}
         delta = {"type": "text_delta", "text": reply.text}
@@ -228,6 +237,6 @@ def _events(body: dict, reply: Text | ToolUse) -> list[tuple[str, dict]]:
         ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": delta}),
         ("content_block_stop", {"type": "content_block_stop", "index": 0}),
         ("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
-                           "usage": {"output_tokens": 5}}),
+                           "usage": {"output_tokens": usage["output_tokens"]}}),
         ("message_stop", {"type": "message_stop"}),
     ]

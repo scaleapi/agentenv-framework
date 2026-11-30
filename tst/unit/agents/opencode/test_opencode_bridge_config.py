@@ -1,6 +1,9 @@
 """The per-turn OPENCODE_CONFIG_CONTENT (_build_config) and what reaches the CLI.
 
-* `additional_drop_params: ["tool_choice"]` must be present on EVERY model entry: some LiteLLM adapters
+Each model is called on its vendor's API (``model_api``): a Claude model on the Messages API with adaptive thinking at
+the turn's effort, a GPT model on the Responses API with its reasoning effort, any other on chat completions, where:
+
+* `additional_drop_params: ["tool_choice"]` must be present on every model entry: some LiteLLM adapters
   (fireworks_ai, e.g. kimi-k3) hard-reject `tool_choice` (400 UnsupportedParamsError) instead of dropping it, and
   opencode always sends its tool set. Unknown snake_case option keys pass through @ai-sdk/openai-compatible into the
   request body verbatim, which is what makes this work.
@@ -24,6 +27,34 @@ _STOP = {"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-fin
 
 def _model_entry(config: dict, model: str = MODEL) -> dict:
     return config["provider"]["litellm"]["models"][model]
+
+
+@pytest.mark.parametrize(("model", "api"), [
+    ("claude-fable-5-2", "messages"), ("anthropic/claude-sonnet-5-5", "messages"),
+    ("bedrock/us.anthropic.claude-opus-5-5", "messages"), ("gpt-6.2-astra", "responses"),
+    ("openai/gpt-5.5", "responses"), ("azure/gpt-6-sol", "responses"), ("gpt-oss-120b", "chat"),
+    ("fireworks_ai/accounts/fireworks/models/gpt-oss-120b", "chat"), ("openrouter/openai/gpt-5.5", "chat"),
+    (MODEL, "chat"), ("gemini/gemini-3-pro", "chat"), ("m", "chat"),
+])
+def test_each_model_is_called_on_its_vendors_api(model, api):
+    assert opencode_bridge.model_api(model) == api
+
+
+@pytest.mark.parametrize(("model", "npm", "options"), [
+    ("claude-fable-5-2", "@ai-sdk/anthropic", {"thinking": {"type": "adaptive"}, "effort": "max"}),
+    ("gpt-6.2-astra", "@ai-sdk/openai", {"reasoningEffort": "max"}),
+    (MODEL, "@ai-sdk/openai-compatible", {"additional_drop_params": ["tool_choice"], "reasoningEffort": "max"}),
+])
+def test_each_api_has_its_provider_and_the_effort_as_that_provider_takes_it(model, npm, options):
+    config = _build_config(model, None, {}, None, effort="max", web_tools=True)
+
+    assert config["provider"]["litellm"]["npm"] == npm
+    assert _model_entry(config, model)["options"] == options
+
+
+@pytest.mark.parametrize("model", ["claude-fable-5-2", "gpt-6.2-astra"])
+def test_a_turn_with_no_effort_sends_no_thinking_or_reasoning_effort(model):
+    assert _model_entry(_build_config(model, None, {}, None, web_tools=True), model)["options"] == {}
 
 
 def test_tool_choice_always_dropped():
@@ -249,6 +280,21 @@ def test_a_turn_with_no_max_output_tokens_sets_no_output_cap(monkeypatch, spawne
     ((_argv, env),) = spawned
     assert "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX" not in env
     assert "limit" not in _model_entry(json.loads(env["OPENCODE_CONFIG_CONTENT"]), "m")
+
+
+def test_the_models_own_output_limit_is_the_cap_unless_the_step_sets_one(monkeypatch, spawned):
+    async def output_limit(model, environ=None):
+        return {"claude-fable-5-2": 128000}.get(model)
+
+    monkeypatch.setattr(opencode_bridge, "output_limit", output_limit)
+    monkeypatch.delenv("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX", raising=False)
+    for cap in (None, 1000):
+        asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model="claude-fable-5-2",
+                                                 max_output_tokens=cap, web_tools=True))
+
+    (_, own), (_, set_by_step) = spawned
+    assert own["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "128000"
+    assert set_by_step["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "1000"
 
 
 @pytest.mark.parametrize("value", [0, -1])

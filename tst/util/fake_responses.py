@@ -1,7 +1,7 @@
 """A fake OpenAI Responses API endpoint, so an agent whose CLI speaks it (Codex, Grok Build, Muse Code) runs with no model
 key: ``POST .../responses`` is answered by a responder as server-sent events, a message or a function call then the
-response's completion with ``USAGE``, a ``GET`` of one of its ``pages`` with that page's JSON, and every request is
-recorded."""
+response's completion with its ``usage`` (``USAGE`` by default), a ``GET`` of one of its ``pages`` with that page's
+JSON, and every request is recorded."""
 
 import json
 import threading
@@ -59,6 +59,7 @@ class FakeResponses:
     host: str = "127.0.0.1"
     respond: Responder = field(default_factory=lambda: answer("ok"))
     pages: dict[str, dict] = field(default_factory=dict)
+    usage: dict = field(default_factory=lambda: USAGE)
     seen: list[Seen] = field(default_factory=list)
     _server: ThreadingHTTPServer | None = None
 
@@ -97,7 +98,7 @@ class FakeResponses:
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
                 try:
-                    for event in _events(fake.respond(body)):
+                    for event in _events(fake.respond(body), fake.usage):
                         self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
                 except (BrokenPipeError, ConnectionResetError):
                     pass
@@ -123,7 +124,7 @@ class FakeResponses:
         self._server.server_close()
 
 
-def _events(reply: Text | ToolCall) -> list[dict]:
+def _events(reply: Text | ToolCall, usage: dict) -> list[dict]:
     """The stream the Responses API sends for one reply, every event numbered and the response whole at its start and
     completion: a CLI that reads the stream strictly, as Grok Build does, refuses one without those."""
     response_id = f"resp_{uuid.uuid4().hex[:12]}"
@@ -156,5 +157,5 @@ def _events(reply: Text | ToolCall) -> list[dict]:
               *middle,
               {"type": "response.output_item.done", "output_index": 0, "item": item},
               {"type": "response.completed", "response": {**response, "status": "completed", "output": [item],
-                                                          "usage": USAGE}}]
+                                                          "usage": usage}}]
     return [{**event, "sequence_number": number} for number, event in enumerate(events)]

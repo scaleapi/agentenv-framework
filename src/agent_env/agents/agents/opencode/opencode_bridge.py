@@ -9,8 +9,10 @@ stream, and returns a structured result.
   - Config is passed per-invocation via OPENCODE_CONFIG_CONTENT (inline JSON
     env var), no config file on disk, so concurrent turns never race, and the
     endpoint's headers, LiteLLM attribution and the current MCP server set are
-    baked in per call. OpenCode talks to the LiteLLM endpoint directly through
-    the @ai-sdk/openai-compatible provider it bundles.
+    baked in per call. OpenCode talks to the LiteLLM endpoint through a provider
+    it bundles: a Claude model's Anthropic Messages API and an OpenAI GPT
+    model's Responses API, as Claude Code and Codex call them, and any other
+    model's chat completions (``model_api``).
 """
 from __future__ import annotations
 
@@ -34,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from pydantic import BaseModel, ConfigDict, model_validator
 from yarl import URL
@@ -48,7 +50,7 @@ from opencode_date import env_date_rewrite
 logger = logging.getLogger(__name__)
 
 # The model a run uses when neither the task nor the agent-config names one; the
-# @ai-sdk/openai-compatible provider forwards it verbatim as the chat model.
+# provider forwards it verbatim as the model.
 DEFAULT_MODEL = os.environ.get("OPENCODE_MODEL", "anthropic/claude-sonnet-5-5")
 ERROR_MESSAGE_LIMIT = 4000
 ROLE_HEADER = "AgentEnv-Role"
@@ -58,6 +60,12 @@ MODEL_HEADERS_ENV = "LITELLM_EXTRA_HEADERS"
 # limit.output; the config declares none, since opencode-ai 1.17.18 refuses a limit without a limit.context, which turns
 # on auto-compaction. opencode_output_cap_test.py checks the name against the pinned CLI, which ignores unknown ones.
 OUTPUT_TOKEN_MAX_ENV = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"
+# The OpenCode provider package that calls each API, each bundled in opencode-ai 1.17.18.
+_PROVIDER_PACKAGES = {"chat": "@ai-sdk/openai-compatible", "responses": "@ai-sdk/openai",
+                      "messages": "@ai-sdk/anthropic"}
+_OUTPUT_LIMIT_TIMEOUT_S = 10
+# Each model's output limit as the endpoint gave it, read once per model and process.
+_OUTPUT_LIMITS: dict[str, int] = {}
 
 # Root under which each A2A context_id gets its own OpenCode data dir; lives
 # under $HOME so host-mode instances don't share session state.
@@ -100,6 +108,46 @@ def _base_url(environ: Mapping[str, str]) -> str:
     """The endpoint's chat-completions root: LITELLM_BASE_URL may end in /v1 or not."""
     base = (environ.get("LITELLM_BASE_URL") or "").rstrip("/")
     return base if base.endswith("/v1") else f"{base}/v1"
+
+
+def model_api(model: str) -> Literal["messages", "responses", "chat"]:
+    """The API a model is called on, as its vendor's own harness calls it: a Claude model on Anthropic's Messages API,
+    as Claude Code does, and a GPT model, bare or OpenAI's or Azure's, on OpenAI's Responses API, as Codex does. Their
+    highest effort and their reasoning across a turn's steps are only had there: LiteLLM's chat completions refuse
+    GPT-6.2's "max", and drop Claude's signed thinking from the history. Any other model, an open-weights gpt-oss
+    included, is called on chat completions."""
+    prefix, _, name = model.lower().rpartition("/")
+    if "claude" in name:
+        return "messages"
+    if prefix in ("", "openai", "azure") and name.startswith("gpt-") and not name.startswith("gpt-oss"):
+        return "responses"
+    return "chat"
+
+
+async def output_limit(model: str, environ: Mapping[str, str] = os.environ) -> int | None:
+    """The most output tokens one request of ``model`` may produce, as the endpoint's model group gives it (LiteLLM's
+    ``/model_group/info``), so a request may produce all the model can, as Claude Code's per-model limits and Codex's
+    uncapped requests let it; None when the endpoint doesn't say, which leaves OpenCode's 32,000. A read that fails is
+    tried again on the next turn."""
+    if model in _OUTPUT_LIMITS:
+        return _OUTPUT_LIMITS[model]
+    headers = {**provider_headers(environ, {}), "authorization": f"Bearer {environ.get('LITELLM_API_KEY', '')}"}
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=_OUTPUT_LIMIT_TIMEOUT_S)) as client, \
+                client.get(f"{_base_url(environ).removesuffix('/v1')}/model_group/info", params={"model_group": model},
+                           headers=headers) as answer:
+            answer.raise_for_status()
+            info = await answer.json(content_type=None)
+    except (ClientError, TimeoutError, ValueError) as exc:
+        logger.warning(f"the endpoint's output limit for {model} couldn't be read ({exc!r}); OpenCode's default applies")
+        return None
+    groups = info.get("data") if isinstance(info, dict) else None
+    limits = [group.get("max_output_tokens") for group in groups if isinstance(group, dict)] \
+        if isinstance(groups, list) else []
+    limit = next((n for n in limits if isinstance(n, int) and not isinstance(n, bool) and n > 0), None)
+    if limit:
+        _OUTPUT_LIMITS[model] = limit
+    return limit
 
 
 def context_data_dir(context_id: str) -> Path:
@@ -330,12 +378,13 @@ def _build_config(
     options: dict = {"baseURL": _base_url(environ), "apiKey": "{env:LITELLM_API_KEY}"}
     if headers:
         options["headers"] = dict(headers)
+    api = model_api(model)
 
     config: dict = {
         "$schema": "https://opencode.ai/config.json",
         "provider": {
             "litellm": {
-                "npm": "@ai-sdk/openai-compatible",
+                "npm": _PROVIDER_PACKAGES[api],
                 "name": "LiteLLM",
                 "options": options,
                 # Declaring image input is required for OpenCode to forward
@@ -360,10 +409,7 @@ def _build_config(
                 "models": {model: {
                     "name": model,
                     "modalities": {"input": ["text", "image"], "output": ["text"]},
-                    "options": {
-                        "additional_drop_params": ["tool_choice"],
-                        **({"reasoningEffort": effort} if effort else {}),
-                    },
+                    "options": _model_options(api, effort),
                 }},
             }
         },
@@ -389,6 +435,18 @@ def _build_config(
         config["mcp"] = mcp
 
     return config
+
+
+def _model_options(api: str, effort: str | None) -> dict:
+    """The model's provider options for the API it is called on. On chat completions and the Responses API, the
+    effort is ``reasoningEffort`` (the wire's ``reasoning_effort``, ``reasoning.effort``); on the Messages API, adaptive
+    thinking at that effort (``output_config.effort``), as Claude Code sends it, since the Anthropic provider has no
+    ``reasoningEffort`` and would send no thinking at all."""
+    if api == "messages":
+        return {"thinking": {"type": "adaptive"}, "effort": effort} if effort else {}
+    if api == "responses":
+        return {"reasoningEffort": effort} if effort else {}
+    return {"additional_drop_params": ["tool_choice"], **({"reasoningEffort": effort} if effort else {})}
 
 
 def _system_prompt_file(context_id: str, system_prompt: str) -> Path:
@@ -544,6 +602,8 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
                               "effort": kwargs.get("effort")})
         event_callback = _feeding_subagents(context_data_dir(context_id) / SESSION_STORE, aux_callback, event_callback)
     feeding = {"event_callback": event_callback, "thinking": aux_callback is not None}
+    kwargs["max_output_tokens"] = kwargs.get("max_output_tokens") or await output_limit(kwargs.get("model")
+                                                                                         or DEFAULT_MODEL)
     trajectory: list[dict] = []
     tool_calls = steps = 0
     attempts = 1
@@ -681,7 +741,7 @@ async def _run_opencode(
     ``steps_done`` before it against the limit.
 
     ``max_output_tokens`` raises or lowers the output tokens, reasoning included, one model request may produce; None
-    keeps OpenCode's default of 32,000. ``thinking`` has the CLI print the model's reasoning too, as ``reasoning``
+    keeps OpenCode's default of 32,000 (``run_opencode`` gives the model's own limit, ``output_limit``). ``thinking`` has the CLI print the model's reasoning too, as ``reasoning``
     events."""
     model = model or DEFAULT_MODEL
     attribution = _attribution_headers(project_id, task_id)

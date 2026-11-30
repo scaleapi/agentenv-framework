@@ -26,11 +26,16 @@ disk:
 - the task's `system_prompt`, written to `system-prompt.md` in the context's data directory and named in
   `instructions`, so it reaches the model as system instructions rather than as the user's words;
 
-- the model endpoint, `$LITELLM_BASE_URL/v1`, as an OpenAI-compatible provider with its key from `LITELLM_API_KEY`,
-  `[model.headers]` (`LITELLM_EXTRA_HEADERS`) and the run's `project_id` and `task_id` as `x-litellm-customer-id` and
-  `x-litellm-tags` on every model call. The run's tags join an `x-litellm-tags` that `[model.headers]` names, whose
-  own keys, such as `taskId`, win. Each call asks LiteLLM to drop `tool_choice`, which some providers refuse. The
-  provider reaches it through a model relay of the task's own on loopback (`model_relay.py`, shared with other
+- the model endpoint, `$LITELLM_BASE_URL/v1`, with its key from `LITELLM_API_KEY`, `[model.headers]`
+  (`LITELLM_EXTRA_HEADERS`) and the run's `project_id` and `task_id` as `x-litellm-customer-id` and `x-litellm-tags` on
+  every model call. The run's tags join an `x-litellm-tags` that `[model.headers]` names, whose own keys, such as
+  `taskId`, win. Each model is called on its vendor's API, as its own harness calls it, through the provider the CLI
+  bundles for it (`model_api`): a Claude model on Anthropic's Messages API (`@ai-sdk/anthropic`, `/v1/messages`), as
+  Claude Code does; a GPT model, bare or `openai/` or `azure/`, on OpenAI's Responses API (`@ai-sdk/openai`,
+  `/v1/responses`, nothing stored at the provider and the reasoning carried back encrypted), as Codex does; and any
+  other, an open-weights `gpt-oss` included, on chat completions (`@ai-sdk/openai-compatible`), where each call asks
+  LiteLLM to drop `tool_choice`, which some providers refuse. LiteLLM's chat completions refuse GPT-6.2's `max`
+  effort and drop Claude's signed thinking from the history; on their own APIs both are kept. The provider reaches it through a model relay of the task's own on loopback (`model_relay.py`, shared with other
   agents), which forwards each call as the endpoint answered it and counts it from the answer's usage: every step, a
   subagent's session's, compaction's, the session title's and an answered retry's. The task's `Usage` is their sum,
   `input_tokens` counting the cache; a call answered without usage is counted in `unreported_calls`, and a refused one
@@ -48,7 +53,7 @@ disk:
 
 | Extension | Implementation |
 |---|---|
-| `agent-config/v1` | `OpenCodeConfig`: `model`, `effort` (the provider's `reasoningEffort`), `max_output_tokens` (prompt_agent's field of that name: the output tokens, reasoning included, one model request may produce, 32,000 by default; it sets `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`, the cap of a model with no `limit.output`; the config declares no `limit`, which the CLI takes only with a `limit.context` that would turn on auto-compaction. A task whose last step stops at the cap fails with `output_token_limit`), `system_prompt`, `output_format` (a JSON schema the answer is checked against), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `max_turns` (the steps, model requests, a task may make, as Claude Code's `--max-turns`: once the last one asks for another, the CLI is killed and the task fails with `Reached maximum number of turns (N)`. OpenCode v1's own `steps` limit isn't used, since it doesn't stop a model that keeps calling tools), `builtin_tools`, `web_tools` (below) |
+| `agent-config/v1` | `OpenCodeConfig`: `model`, `effort` (`reasoning_effort` on chat completions, `reasoning.effort` on the Responses API, adaptive thinking at `output_config.effort` on the Messages API, as Claude Code sends it; none of them without an effort), `max_output_tokens` (prompt_agent's field of that name: the output tokens, reasoning included, one model request may produce; by default the model's own limit, as the endpoint's model group gives it (LiteLLM's `/model_group/info`, read once per model), as Claude Code's per-model limits and Codex's uncapped requests let a model produce all it can, else the CLI's 32,000; it sets `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`, the cap of a model with no `limit.output`; the config declares no `limit`, which the CLI takes only with a `limit.context` that would turn on auto-compaction. A task whose last step stops at the cap fails with `output_token_limit`), `system_prompt`, `output_format` (a JSON schema the answer is checked against), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `max_turns` (the steps, model requests, a task may make, as Claude Code's `--max-turns`: once the last one asks for another, the CLI is killed and the task fails with `Reached maximum number of turns (N)`. OpenCode v1's own `steps` limit isn't used, since it doesn't stop a model that keeps calling tools), `builtin_tools`, `web_tools` (below) |
 | `mcp-config/v1` | SDK default; each server passed to the task's CLI |
 | `skill-config/v1` | inline and bundle skills installed as `$XDG_CONFIG_HOME/opencode/skills/<name>/`, where OpenCode finds them |
 | `trajectory/v1` | the task's `opencode run --format json` events, live while it runs (format `opencode-events/1`); `atif/1` too when the run prescribes it, built by `opencode_atif.py` from the events, the relay's record of each call (the `calls` aux file), so the title's, the sub-agents' and the refused calls are steps too, and each sub-agent session a task call ran, which the events leave out (the `subagents` aux file: its steps' parts, read from the CLI's session store, `opencode.db`, once the call ended), embedded with its own calls and results, each step joined to its model call by its counts, so sub-agents run at once are told apart, or, where no counts tell (a step cut short, an endpoint that sends no usage), by its sub-agent's model and when the call began; such a task's CLI also prints the model's reasoning (`--thinking`) |

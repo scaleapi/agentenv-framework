@@ -70,6 +70,36 @@ def test_on_an_armed_clock_the_model_is_told_the_env_date_a_command_reads(env_cl
     assert "AGENTENV_REAL_TIME" not in env_clock.read_text() and "TZ=UTC" in env_clock.read_text()
 
 
+def test_a_responses_call_takes_the_env_date_in_its_instructions_system_input_and_flat_tools(env_clock, monkeypatch):
+    monkeypatch.setenv("FAKE_DATE_OUT", "1801742400 000000000")
+    parts = [{"type": "input_text", "text": SYSTEM}]
+
+    call = _rewrite({"model": "gpt-6.2-astra", "instructions": SYSTEM,
+                     "input": [{"role": "developer", "content": parts}, {"role": "system", "content": SYSTEM},
+                               {"role": "user", "content": parts}],
+                     "tools": [{"type": "function", "name": "websearch", "description": SEARCH}]})
+
+    dated = SYSTEM.replace("Sat Nov 21 2026", "Thu Feb 04 2027")
+    assert call["instructions"] == dated
+    assert [call["input"][0]["content"][0]["text"], call["input"][1]["content"]] == [dated, dated]
+    assert call["input"][2]["content"][0]["text"] == SYSTEM
+    assert call["tools"][0]["description"] == SEARCH.replace("2026", "2027")
+
+
+@pytest.mark.parametrize("parts", [False, True])
+def test_a_messages_call_takes_the_env_date_in_its_system(env_clock, monkeypatch, parts):
+    monkeypatch.setenv("FAKE_DATE_OUT", "1801742400 000000000")
+    system = [{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}] if parts else SYSTEM
+
+    call = _rewrite({"model": "claude-fable-5-2", "system": system, "messages": [{"role": "user", "content": SYSTEM}],
+                     "tools": [{"name": "websearch", "description": SEARCH, "input_schema": {}}]})
+
+    dated = SYSTEM.replace("Sat Nov 21 2026", "Thu Feb 04 2027")
+    assert (call["system"][0]["text"] if parts else call["system"]) == dated
+    assert call["messages"][0]["content"] == SYSTEM
+    assert call["tools"][0]["description"] == SEARCH.replace("2026", "2027")
+
+
 def test_every_env_blocks_date_line_takes_the_env_date_so_the_clis_does_wherever_it_comes(env_clock, monkeypatch):
     """A config's agent prompt, which comes before the CLI's block, or its instructions, after it, may hold an <env>
     block of their own."""
