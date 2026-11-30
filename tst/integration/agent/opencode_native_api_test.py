@@ -12,7 +12,7 @@ import os
 import pytest
 
 from tst.integration.agent.opencode_endpoints import MODELS, USAGE, calls, endpoint
-from tst.unit.agents.opencode.agent import AGENT_DIR, opencode_atif, opencode_bridge
+from tst.unit.agents.opencode.agent import AGENT_DIR, opencode_api, opencode_atif, opencode_bridge
 
 pytestmark = [pytest.mark.integration]
 
@@ -27,7 +27,7 @@ def cli(opencode_bin, tmp_path, monkeypatch):
     monkeypatch.setenv("LITELLM_API_KEY", "sk-fake")
     monkeypatch.delenv(opencode_bridge.OUTPUT_TOKEN_MAX_ENV, raising=False)
     monkeypatch.setattr(opencode_bridge, "SESSIONS_ROOT", str(tmp_path / "sessions"))
-    monkeypatch.setattr(opencode_bridge, "_OUTPUT_LIMITS", {})
+    opencode_api.LEARNED.clear()  # the bridge holds the same dict
     (tmp_path / "work").mkdir()
 
     def run(fake, prompt: str, **kwargs):
@@ -130,3 +130,32 @@ def test_a_claude_model_refused_above_its_limit_is_asked_that_limit_from_then_on
     assert not first.error and not second.error, f"OpenCode {VERSION}: {first.error or second.error}"
     asked = [seen.body["max_tokens"] for seen in calls(fake)]
     assert asked[:2] == [128_000, 64_000] and set(asked[2:]) == {64_000}, f"OpenCode {VERSION} asked {asked}"
+
+
+def _asked(body: dict) -> tuple:
+    """What a call asked of the model's thinking: its kind and budget, and its effort on either API."""
+    thinking = body.get("thinking") or {}
+    return (thinking.get("type"), thinking.get("budget_tokens"), (body.get("output_config") or {}).get("effort"),
+            (body.get("reasoning") or {}).get("effort"))
+
+
+@pytest.mark.parametrize(("api", "model", "effort", "takes", "sent"), [
+    ("messages", "claude-legacy", "high", {"adaptive": False},
+     [("adaptive", None, "high", None), ("enabled", 4096, None, None)]),
+    ("messages", "claude-sonnet-4-6", "xhigh", {"efforts": ("low", "medium", "high", "max")},
+     [("adaptive", None, "xhigh", None), ("adaptive", None, "high", None)]),
+    ("messages", "claude-fable-5-2", "minimal", {}, [("adaptive", None, "low", None)]),
+    ("responses", "gpt-5.5", "max", {"efforts": ("none", "low", "medium", "high", "xhigh")},
+     [(None, None, None, "max"), (None, None, None, "xhigh")]),
+])
+def test_a_model_that_refuses_what_it_was_asked_is_asked_what_it_takes_from_then_on(api, model, effort, takes, sent,
+                                                                                    cli):
+    """What LiteLLM's chat completions translated for each model: a Claude model without adaptive thinking thinks
+    within a budget, and an effort level a model doesn't take is the nearest it takes at or below it."""
+    with endpoint(api, **takes) as fake:
+        first = cli(fake, "Say done.", model=model, effort=effort)
+        second = cli(fake, "Say done again.", model=model, effort=effort)
+
+    assert not first.error and not second.error, f"OpenCode {VERSION}: {first.error or second.error}"
+    asked = [_asked(seen.body) for seen in calls(fake)]
+    assert asked[:len(sent)] == sent and set(asked[len(sent) - 1:]) == {sent[-1]}, f"OpenCode {VERSION} asked {asked}"

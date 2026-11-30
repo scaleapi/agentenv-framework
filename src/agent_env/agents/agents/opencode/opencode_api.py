@@ -1,0 +1,155 @@
+"""The API OpenCode calls each model on, and what a call there may carry. A Claude model is called on Anthropic's Messages
+API and a GPT model on OpenAI's Responses API, as Claude Code and Codex call them; any other on chat completions. Those
+APIs take what the model takes and refuse the rest, where LiteLLM's chat completions translated an effort for each model,
+so a refusal that says what the model takes teaches it, for the process's later calls of that model: its output limit,
+that it takes thinking with a token budget rather than adaptive thinking, and the effort levels it takes. The turn's
+model relay sends a refused call again as it learned (``resend``) and later ones that way from the start (``adapt``)."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Literal
+
+# The OpenCode provider package that calls each API, each bundled in opencode-ai 1.17.18.
+PROVIDER_PACKAGES = {"chat": "@ai-sdk/openai-compatible", "responses": "@ai-sdk/openai", "messages": "@ai-sdk/anthropic"}
+# The output tokens a Claude model is asked for by default, as Claude Code asks every current Claude model for: the limit
+# of each. The CLI's Anthropic provider holds a model it knows to that model's own limit, and an endpoint's refusal
+# lowers it for one it doesn't, such as a gateway's own name for an older model.
+CLAUDE_OUTPUT_TOKENS = 128_000
+# The effort levels, lowest first: a model that refuses one is asked the nearest it takes at or below it.
+EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# A Claude model without adaptive thinking thinks within a budget, the one LiteLLM's chat completions gave each effort
+# (Anthropic's least is 1,024).
+THINKING_BUDGETS = {"minimal": 1024, "low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192, "max": 16384}
+# The refusals that say what a model takes, in Anthropic's and OpenAI's words as LiteLLM relays them.
+_OUTPUT_LIMIT = re.compile(rb"max_tokens: \d+ > (\d+), which is the maximum allowed number of output tokens")
+_NO_ADAPTIVE = re.compile(rb"adaptive thinking is not supported on this model")
+_CLAUDE_EFFORTS = re.compile(rb"does not support effort level[^.]*\. Supported levels: ([a-z, ]+)")
+_GPT_EFFORTS = re.compile(rb"Supported values are: ((?:'[a-z]+'(?:,? and |, )?)+)")
+
+
+@dataclass
+class Learned:
+    """What a model's refusals said it takes."""
+
+    output_limit: int | None = None
+    budget_thinking: bool = False
+    efforts: tuple[str, ...] | None = None
+
+
+LEARNED: dict[str, Learned] = {}
+
+
+def model_api(model: str) -> Literal["messages", "responses", "chat"]:
+    """The API a model is called on, as its vendor's own harness calls it: a Claude model on Anthropic's Messages API,
+    as Claude Code does, and a GPT model, bare or OpenAI's or Azure's, on OpenAI's Responses API, as Codex does. Their
+    highest effort and their reasoning across a turn's steps are only had there: LiteLLM's chat completions refuse
+    GPT-6.2's tools with an effort, and drop Claude's signed thinking from the history. Any other model, an open-weights
+    gpt-oss included, is called on chat completions."""
+    prefix, _, name = model.lower().rpartition("/")
+    if "claude" in name:
+        return "messages"
+    if prefix in ("", "openai", "azure") and name.startswith("gpt-") and not name.startswith("gpt-oss"):
+        return "responses"
+    return "chat"
+
+
+def model_options(api: str, effort: str | None) -> dict:
+    """The model's provider options for the API it is called on. On chat completions and the Responses API, the
+    effort is ``reasoningEffort`` (the wire's ``reasoning_effort``, ``reasoning.effort``); on the Messages API, adaptive
+    thinking at that effort (``output_config.effort``), as Claude Code sends it, since the Anthropic provider has no
+    ``reasoningEffort`` and would send no thinking at all. Its provider takes no ``minimal``, which is ``low`` there, as
+    LiteLLM made it, and ``none`` is no thinking."""
+    if api == "messages":
+        return {} if effort in (None, "none") else {"thinking": {"type": "adaptive"},
+                                                    "effort": "low" if effort == "minimal" else effort}
+    if api == "responses":
+        return {"reasoningEffort": effort} if effort else {}
+    return {"additional_drop_params": ["tool_choice"], **({"reasoningEffort": effort} if effort else {})}
+
+
+def nearest_effort(asked: str, takes: tuple[str, ...]) -> str | None:
+    """The level of ``takes`` nearest ``asked`` at or below it, else the lowest above it; None if neither is known."""
+    if asked not in EFFORT_LEVELS:
+        return None
+    known = [level for level in EFFORT_LEVELS if level in takes]
+    below = [level for level in known if EFFORT_LEVELS.index(level) <= EFFORT_LEVELS.index(asked)]
+    return below[-1] if below else (known[0] if known else None)
+
+
+def learn(api: str, call: dict, refusal: bytes) -> bool:
+    """Whether ``refusal`` of ``call`` said something its model takes that the call didn't ask, kept in ``LEARNED``."""
+    model = call.get("model")
+    if not isinstance(model, str):
+        return False
+    learned = LEARNED.setdefault(model, Learned())
+    if api == "messages":
+        if (found := _OUTPUT_LIMIT.search(refusal)) and isinstance(call.get("max_tokens"), int) \
+                and call["max_tokens"] > int(found.group(1)):
+            learned.output_limit = int(found.group(1))
+            return True
+        if _NO_ADAPTIVE.search(refusal) and (call.get("thinking") or {}).get("type") == "adaptive":
+            learned.budget_thinking = True
+            return True
+        if (found := _CLAUDE_EFFORTS.search(refusal)) and _effort(api, call):
+            learned.efforts = tuple(level.strip() for level in found.group(1).decode().split(",") if level.strip())
+            return _effort(api, call) not in learned.efforts
+    if api == "responses" and (found := _GPT_EFFORTS.search(refusal)) and b"reasoning.effort" in refusal \
+            and _effort(api, call):
+        learned.efforts = tuple(level.decode() for level in re.findall(rb"'([a-z]+)'", found.group(1)))
+        return _effort(api, call) not in learned.efforts
+    return False
+
+
+def adapt(api: str, call: dict) -> bool:
+    """Make ``call`` ask only what its model's refusals said it takes; whether that changed it."""
+    learned = LEARNED.get(call.get("model"))
+    if learned is None:
+        return False
+    before = json.dumps(call, sort_keys=True)
+    effort = _effort(api, call)
+    if learned.efforts and effort and effort not in learned.efforts \
+            and (nearer := nearest_effort(effort, learned.efforts)) is not None:
+        _set_effort(api, call, nearer)
+    if api == "messages":
+        if learned.output_limit and isinstance(call.get("max_tokens"), int) and call["max_tokens"] > learned.output_limit:
+            call["max_tokens"] = learned.output_limit
+        if learned.budget_thinking and (call.get("thinking") or {}).get("type") == "adaptive":
+            budget = THINKING_BUDGETS.get(effort or "high", THINKING_BUDGETS["high"])
+            if isinstance(call.get("max_tokens"), int):
+                budget = min(budget, call["max_tokens"] - 1)
+            call["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            config = call.get("output_config")
+            if isinstance(config, dict):
+                config.pop("effort", None)
+                if not config:
+                    del call["output_config"]
+    return json.dumps(call, sort_keys=True) != before
+
+
+def resend(api: str):
+    """The relay's ``resend`` for ``api``: a refused call again, asking what its refusal said the model takes."""
+    def again(status: int, body: bytes, refusal: bytes) -> bytes | None:
+        if status != 400:
+            return None
+        try:
+            call = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(call, dict) or not learn(api, call, refusal) or not adapt(api, call):
+            return None
+        return json.dumps(call, separators=(",", ":")).encode()
+
+    return again
+
+
+def _effort(api: str, call: dict) -> str | None:
+    holder = call.get("output_config" if api == "messages" else "reasoning")
+    effort = holder.get("effort") if isinstance(holder, dict) else None
+    return effort if isinstance(effort, str) else None
+
+
+def _set_effort(api: str, call: dict, effort: str) -> None:
+    call["output_config" if api == "messages" else "reasoning"]["effort"] = effort

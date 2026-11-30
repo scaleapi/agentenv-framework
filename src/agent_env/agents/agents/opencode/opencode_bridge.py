@@ -45,6 +45,7 @@ from agent_egress import clock_armed, egress_env
 from agentenv_protocol.a2a_agent import Usage
 from agentenv_protocol.a2a_agent.clock import follows
 from model_relay import Calls, model_relay
+from opencode_api import CLAUDE_OUTPUT_TOKENS, LEARNED, PROVIDER_PACKAGES, adapt, model_api, model_options, resend
 from opencode_date import env_date_rewrite
 
 logger = logging.getLogger(__name__)
@@ -60,17 +61,6 @@ MODEL_HEADERS_ENV = "LITELLM_EXTRA_HEADERS"
 # limit.output; the config declares none, since opencode-ai 1.17.18 refuses a limit without a limit.context, which turns
 # on auto-compaction. opencode_output_cap_test.py checks the name against the pinned CLI, which ignores unknown ones.
 OUTPUT_TOKEN_MAX_ENV = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"
-# The OpenCode provider package that calls each API, each bundled in opencode-ai 1.17.18.
-_PROVIDER_PACKAGES = {"chat": "@ai-sdk/openai-compatible", "responses": "@ai-sdk/openai",
-                      "messages": "@ai-sdk/anthropic"}
-# The output tokens a Claude model is asked for by default, as Claude Code asks every current Claude model for: the limit
-# of each. The CLI's Anthropic provider holds a model it knows to that model's own limit, and an endpoint's refusal
-# lowers it for one it doesn't, such as a gateway's own name for an older model (``_within_output_limit``).
-CLAUDE_OUTPUT_TOKENS = 128_000
-# Each Claude model's output limit as a refusal named it, kept for the process's later calls of that model.
-_OUTPUT_LIMITS: dict[str, int] = {}
-# Anthropic's refusal of a call that asks more output tokens than its model's limit, the limit in its group.
-_OUTPUT_LIMIT_REFUSAL = re.compile(rb"max_tokens: \d+ > (\d+), which is the maximum allowed number of output tokens")
 
 # Root under which each A2A context_id gets its own OpenCode data dir; lives
 # under $HOME so host-mode instances don't share session state.
@@ -113,20 +103,6 @@ def _base_url(environ: Mapping[str, str]) -> str:
     """The endpoint's chat-completions root: LITELLM_BASE_URL may end in /v1 or not."""
     base = (environ.get("LITELLM_BASE_URL") or "").rstrip("/")
     return base if base.endswith("/v1") else f"{base}/v1"
-
-
-def model_api(model: str) -> Literal["messages", "responses", "chat"]:
-    """The API a model is called on, as its vendor's own harness calls it: a Claude model on Anthropic's Messages API,
-    as Claude Code does, and a GPT model, bare or OpenAI's or Azure's, on OpenAI's Responses API, as Codex does. Their
-    highest effort and their reasoning across a turn's steps are only had there: LiteLLM's chat completions refuse
-    GPT-6.2's "max", and drop Claude's signed thinking from the history. Any other model, an open-weights gpt-oss
-    included, is called on chat completions."""
-    prefix, _, name = model.lower().rpartition("/")
-    if "claude" in name:
-        return "messages"
-    if prefix in ("", "openai", "azure") and name.startswith("gpt-") and not name.startswith("gpt-oss"):
-        return "responses"
-    return "chat"
 
 
 def context_data_dir(context_id: str) -> Path:
@@ -363,7 +339,7 @@ def _build_config(
         "$schema": "https://opencode.ai/config.json",
         "provider": {
             "litellm": {
-                "npm": _PROVIDER_PACKAGES[api],
+                "npm": PROVIDER_PACKAGES[api],
                 "name": "LiteLLM",
                 "options": options,
                 # Declaring image input is required for OpenCode to forward
@@ -388,7 +364,7 @@ def _build_config(
                 "models": {model: {
                     "name": model,
                     "modalities": {"input": ["text", "image"], "output": ["text"]},
-                    "options": _model_options(api, effort),
+                    "options": model_options(api, effort),
                 }},
             }
         },
@@ -419,11 +395,10 @@ def _build_config(
 def _call_rewrite(api: str, *, uncapped: bool) -> Callable[[bytes], Awaitable[bytes]]:
     """The turn's relay's rewrite of each model call on ``api``: the env's date (``env_date_rewrite``); on the
     Responses API with the turn ``uncapped``, the call without the output cap the CLI always sends, as Codex sends
-    none, so the model may produce all it can; on the Messages API, a call asking a Claude model more than the limit a
-    refusal named, asking that limit."""
+    none, so the model may produce all it can; and asking only what its model's refusals said it takes (``adapt``)."""
     async def rewrite(body: bytes) -> bytes:
         body = await env_date_rewrite(body)
-        if not ((api == "responses" and uncapped) or (api == "messages" and _OUTPUT_LIMITS)):
+        if not ((api == "responses" and uncapped) or (api != "chat" and LEARNED)):
             return body
         try:
             call = json.loads(body)
@@ -431,45 +406,12 @@ def _call_rewrite(api: str, *, uncapped: bool) -> Callable[[bytes], Awaitable[by
             return body
         if not isinstance(call, dict):
             return body
-        if api == "responses" and "max_output_tokens" in call:
-            del call["max_output_tokens"]
-        elif isinstance(limit := _OUTPUT_LIMITS.get(call.get("model")), int) \
-                and isinstance(call.get("max_tokens"), int) and call["max_tokens"] > limit:
-            call["max_tokens"] = limit
-        else:
+        uncap = api == "responses" and uncapped and call.pop("max_output_tokens", None) is not None
+        if not (adapt(api, call) or uncap):
             return body
         return json.dumps(call, separators=(",", ":")).encode()
 
     return rewrite
-
-
-def _within_output_limit(status: int, body: bytes, refusal: bytes) -> bytes | None:
-    """A Messages call the endpoint refused for asking more output tokens than its model's limit, in Anthropic's words,
-    asking that limit instead, as Claude Code does; the limit is kept for the process's later calls of that model.
-    None for any other refusal, or a call that asked no more than that."""
-    found = _OUTPUT_LIMIT_REFUSAL.search(refusal) if status == 400 else None
-    try:
-        call = json.loads(body) if found else None
-    except ValueError:
-        return None
-    if not isinstance(call, dict) or not isinstance(call.get("max_tokens"), int) \
-            or call["max_tokens"] <= (limit := int(found.group(1))):
-        return None
-    if isinstance(call.get("model"), str):
-        _OUTPUT_LIMITS[call["model"]] = limit
-    return json.dumps({**call, "max_tokens": limit}, separators=(",", ":")).encode()
-
-
-def _model_options(api: str, effort: str | None) -> dict:
-    """The model's provider options for the API it is called on. On chat completions and the Responses API, the
-    effort is ``reasoningEffort`` (the wire's ``reasoning_effort``, ``reasoning.effort``); on the Messages API, adaptive
-    thinking at that effort (``output_config.effort``), as Claude Code sends it, since the Anthropic provider has no
-    ``reasoningEffort`` and would send no thinking at all."""
-    if api == "messages":
-        return {"thinking": {"type": "adaptive"}, "effort": effort} if effort else {}
-    if api == "responses":
-        return {"reasoningEffort": effort} if effort else {}
-    return {"additional_drop_params": ["tool_choice"], **({"reasoningEffort": effort} if effort else {})}
 
 
 def _system_prompt_file(context_id: str, system_prompt: str) -> Path:
@@ -628,14 +570,15 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
     api = model_api(kwargs.get("model") or DEFAULT_MODEL)
     capped = bool(kwargs.get("max_output_tokens"))
     if api == "messages" and not capped:
-        kwargs["max_output_tokens"] = _OUTPUT_LIMITS.get(kwargs.get("model") or DEFAULT_MODEL, CLAUDE_OUTPUT_TOKENS)
+        learned = LEARNED.get(kwargs.get("model") or DEFAULT_MODEL)
+        kwargs["max_output_tokens"] = (learned and learned.output_limit) or CLAUDE_OUTPUT_TOKENS
     trajectory: list[dict] = []
     tool_calls = steps = 0
     attempts = 1
     first_failure: str | None = None
     async with (model_relay(_base_url(os.environ).removesuffix("/v1"), calls,
                             rewrite=_call_rewrite(api, uncapped=not capped),
-                            resend=_within_output_limit if api == "messages" else None) as relay,
+                            resend=resend(api) if api != "chat" else None) as relay,
                 _tool_files_relay(kwargs.get("mcp_servers")) as mcp_servers):
         kwargs["mcp_servers"] = mcp_servers
         result = await _run_opencode(prompt, context_id, base_url=relay, timeout_s=timeout_s, max_turns=max_turns,

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tst.unit.agents.opencode.agent import a2a_server, model_relay, opencode_bridge
+from tst.unit.agents.opencode.agent import a2a_server, model_relay, opencode_api, opencode_bridge
 from tst.unit.agents.opencode.fake_cli import FakeCLI
 
 _build_config = opencode_bridge._build_config
@@ -303,7 +303,8 @@ def _rewritten(api: str, call: dict, *, uncapped: bool = True) -> dict:
 
 
 def test_an_uncapped_responses_call_goes_without_the_clis_output_cap(monkeypatch):
-    monkeypatch.setattr(opencode_bridge, "_OUTPUT_LIMITS", {})
+    monkeypatch.setattr(opencode_api, "LEARNED", {})
+    monkeypatch.setattr(opencode_bridge, "LEARNED", opencode_api.LEARNED)
     call = {"model": "gpt-6.2-astra", "max_output_tokens": 32000, "input": []}
 
     assert _rewritten("responses", call) == {"model": "gpt-6.2-astra", "input": []}
@@ -311,38 +312,24 @@ def test_an_uncapped_responses_call_goes_without_the_clis_output_cap(monkeypatch
     assert _rewritten("chat", {**call, "max_tokens": 32000}) == {**call, "max_tokens": 32000}
 
 
-REFUSED = (b'{"error": {"message": "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",'
-           b'\\"message\\":\\"max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens for '
-           b'claude-haiku-4-5-20251001\\"}}", "code": "400"}}')
+def test_a_call_asks_from_the_start_what_its_models_refusals_said_it_takes(monkeypatch):
+    learned = {"claude-haiku-4-5": opencode_api.Learned(budget_thinking=True)}
+    monkeypatch.setattr(opencode_api, "LEARNED", learned)
+    monkeypatch.setattr(opencode_bridge, "LEARNED", learned)
+    call = {"model": "claude-haiku-4-5", "max_tokens": 64000, "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"}}
 
-
-def test_a_claude_call_refused_above_its_models_limit_is_sent_again_at_that_limit_and_later_ones_ask_it(monkeypatch):
-    """Anthropic's refusal as Scale's LiteLLM proxy relayed it, measured on claude-haiku-4-5."""
-    monkeypatch.setattr(opencode_bridge, "_OUTPUT_LIMITS", {})
-    call = {"model": "claude-haiku-4-5", "max_tokens": 128000, "messages": []}
-
-    again = opencode_bridge._within_output_limit(400, json.dumps(call).encode(), REFUSED)
-
-    assert json.loads(again) == {**call, "max_tokens": 64000}
-    assert opencode_bridge._OUTPUT_LIMITS == {"claude-haiku-4-5": 64000}
-    assert _rewritten("messages", call)["max_tokens"] == 64000
-    assert _rewritten("messages", {**call, "max_tokens": 1000})["max_tokens"] == 1000
-
-
-@pytest.mark.parametrize(("status", "max_tokens", "refusal"), [
-    (400, 128000, b'{"error": {"message": "prompt is too long"}}'), (500, 128000, REFUSED), (400, 64000, REFUSED),
-])
-def test_any_other_refusal_reaches_the_cli(monkeypatch, status, max_tokens, refusal):
-    monkeypatch.setattr(opencode_bridge, "_OUTPUT_LIMITS", {})
-    call = json.dumps({"model": "claude-haiku-4-5", "max_tokens": max_tokens}).encode()
-
-    assert opencode_bridge._within_output_limit(status, call, refusal) is None and not opencode_bridge._OUTPUT_LIMITS
+    assert _rewritten("messages", call) == {"model": "claude-haiku-4-5", "max_tokens": 64000,
+                                            "thinking": {"type": "enabled", "budget_tokens": 4096}}
 
 
 def test_a_claude_model_whose_limit_a_refusal_named_asks_it_on_later_turns(monkeypatch, spawned):
-    monkeypatch.setattr(opencode_bridge, "_OUTPUT_LIMITS", {"claude-haiku-4-5": 64000})
+    learned = {"claude-gateway-small": opencode_api.Learned(output_limit=64000)}
+    monkeypatch.setattr(opencode_api, "LEARNED", learned)
+    monkeypatch.setattr(opencode_bridge, "LEARNED", learned)
 
-    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model="claude-haiku-4-5", web_tools=True))
+    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model="claude-gateway-small",
+                                             web_tools=True))
 
     ((_argv, env),) = spawned
     assert env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "64000"

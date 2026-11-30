@@ -596,6 +596,24 @@ def test_a_refusal_resend_leaves_reaches_the_cli_as_the_endpoint_sent_it():
     assert (status, text) == (500, REFUSAL) and len(endpoint.requests) == 1 and calls.refused == 1
 
 
+def test_a_call_refused_again_is_sent_again_up_to_the_relays_bound():
+    """A model can need two changes, such as a lower output cap and then thinking within a budget."""
+    async def exercise(client, root, endpoint):
+        answer = await _chat(client, root)
+        return answer.status_code, answer.text
+
+    def again(status, body, refusal):
+        return body.replace(b"}", b',"n":1}', 1)
+
+    refused = [(400, REFUSAL, "application/json")] * (model_relay._RESENDS + 1)
+    (status, text), calls, endpoint = _through_relay(refused, exercise, resend=again)
+
+    assert (status, text) == (400, REFUSAL) and len(endpoint.requests) == model_relay._RESENDS + 1
+    chained, calls, endpoint = _through_relay([*refused[:2], (200, CLAUDE_STREAM, "text/event-stream")], exercise,
+                                              resend=again)
+    assert chained == (200, CLAUDE_STREAM) and len(endpoint.requests) == 3 and len(calls.answered) == 1
+
+
 def test_an_unreachable_endpoint_is_a_502_and_counts_nothing():
     calls = model_relay.Calls()
 

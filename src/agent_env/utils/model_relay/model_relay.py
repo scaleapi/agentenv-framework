@@ -33,6 +33,8 @@ _SHUTDOWN_S = 5.0
 _GET_ATTEMPTS = 3
 _GET_RETRY_S = 0.5
 _COUNTS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens")
+# How many times one refused model call may be sent again, each time as ``resend`` gives it.
+_RESENDS = 3
 
 
 class Refusal(Exception):
@@ -253,8 +255,8 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
     a path under the root is. ``pages`` maps a path, as a root path or one under the root (``muse-code/models``), to
     the JSON a GET of it is answered with, the endpoint's own answer read before, so a CLI that reads it each run
     isn't held up by an endpoint slow to serve it again. ``resend`` takes a model call the endpoint refused, its status,
-    the body sent and the refusal, and gives a body to send once more in its place, or None to answer the refusal; the
-    CLI sees only the second answer, and the call is recorded once, as that answer."""
+    the body sent and the refusal, and gives a body to send in its place, or None to answer the refusal, up to
+    ``_RESENDS`` times; the CLI sees only the last answer, and the call is recorded once, as that answer."""
     token = secrets.token_hex(16)
     async with ClientSession(timeout=ClientTimeout(total=None)) as client:
         async def forward(request: web.Request) -> web.StreamResponse:
@@ -305,15 +307,18 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                                 request.method, f"{upstream}/{path}", params=request.query, data=body,
                                 headers=outgoing))
                             refusal = None
-                            if call and resend is not None and answer.status >= 400:
+                            for _ in range(_RESENDS if call and resend is not None else 0):
+                                if answer.status < 400:
+                                    break
                                 refusal = await answer.read()
-                                if (again := resend(answer.status, body, refusal)) is not None:
-                                    logger.warning("model relay: the endpoint refused a call (%s); sending it again "
-                                                   "as its refusal asks", answer.status)
-                                    body, refusal = again, None
-                                    answer = await sent.enter_async_context(client.request(
-                                        request.method, f"{upstream}/{path}", params=request.query, data=body,
-                                        headers=outgoing))
+                                if (again := resend(answer.status, body, refusal)) is None:
+                                    break
+                                logger.warning("model relay: the endpoint refused a call (%s); sending it again "
+                                               "as its refusal asks", answer.status)
+                                body, refusal = again, None
+                                answer = await sent.enter_async_context(client.request(
+                                    request.method, f"{upstream}/{path}", params=request.query, data=body,
+                                    headers=outgoing))
                             status = answer.status
                             reader = AnswerReader(stream=answer.content_type == "text/event-stream")
                             response = web.StreamResponse(status=answer.status, headers={

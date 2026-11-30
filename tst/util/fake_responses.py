@@ -2,7 +2,7 @@
 key: ``POST .../responses`` is answered by a responder as server-sent events, a message or a function call then the
 response's completion with its ``usage`` (``USAGE`` by default), a ``GET`` of one of its ``pages`` with that page's
 JSON, and every request is recorded. With ``reasoning``, every answer starts with a reasoning item carrying it as its
-encrypted content."""
+encrypted content; a reasoning effort ``efforts`` doesn't name is refused as the API refuses one."""
 
 import json
 import threading
@@ -62,6 +62,7 @@ class FakeResponses:
     pages: dict[str, dict] = field(default_factory=dict)
     usage: dict = field(default_factory=lambda: USAGE)
     reasoning: str | None = None
+    efforts: tuple[str, ...] | None = None
     seen: list[Seen] = field(default_factory=list)
     _server: ThreadingHTTPServer | None = None
 
@@ -95,6 +96,14 @@ class FakeResponses:
                 fake.seen.append(Seen(self.path, {k.lower(): v for k, v in self.headers.items()}, body))
                 if not self.path.split("?")[0].endswith("/responses"):
                     self._send(404, {"error": {"message": f"no route {self.path}"}})
+                    return
+                effort = (body.get("reasoning") or {}).get("effort")
+                if fake.efforts is not None and effort is not None and effort not in fake.efforts:
+                    takes = ", ".join(f"'{level}'" for level in fake.efforts[:-1]) + f", and '{fake.efforts[-1]}'"
+                    self._send(400, {"error": {"message": f"Unsupported value: '{effort}' is not supported with the "
+                                                          f"'{body.get('model')}' model. Supported values are: {takes}.",
+                                               "type": "invalid_request_error", "param": "reasoning.effort",
+                                               "code": "unsupported_value"}})
                     return
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")

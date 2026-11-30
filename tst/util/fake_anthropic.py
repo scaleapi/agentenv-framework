@@ -1,8 +1,8 @@
 """A fake Anthropic Messages endpoint, so the real Claude Code CLI runs with no model key: ``POST /v1/messages``
 is answered by a responder, streamed as the Messages API's server-sent events with its ``usage``, a ``GET`` of one of
 its ``pages`` with that page's JSON, and every request is recorded. A call asking more than ``output_limit`` output
-tokens is refused as the API refuses one; with ``thinking``, its text and signature, every answer starts with that
-thinking block.
+tokens is refused as the API refuses one, as is adaptive thinking without ``adaptive`` and an effort level ``efforts``
+doesn't name; with ``thinking``, its text and signature, every answer starts with that thinking block.
 A fault queued with ``fail_next`` replaces the next answer: an HTTP error, a reset or truncated stream, or one that
 stalls."""
 
@@ -111,6 +111,8 @@ class FakeAnthropic:
     usage: dict = field(default_factory=lambda: {"input_tokens": 10, "output_tokens": 5})
     output_limit: int | None = None
     thinking: tuple[str, str] | None = None
+    adaptive: bool = True
+    efforts: tuple[str, ...] | None = None
     _server: ThreadingHTTPServer | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _released: threading.Event = field(default_factory=threading.Event)
@@ -168,11 +170,8 @@ def _handler(fake: FakeAnthropic) -> type[BaseHTTPRequestHandler]:
                 return self._json(200, {"input_tokens": 10})
             if path != "/v1/messages":
                 return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": path}})
-            asked = body.get("max_tokens")
-            if fake.output_limit is not None and isinstance(asked, int) and asked > fake.output_limit:
-                return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": (
-                    f"max_tokens: {asked} > {fake.output_limit}, which is the maximum allowed number of output tokens "
-                    f"for {body.get('model')}")}})
+            if (refused := _refusal(fake, body)) is not None:
+                return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": refused}})
             fault = fake._next_fault()
             if fault is not None and fault.kind == "status":
                 return self._json(fault.status, {"type": "error", "error": {"type": _error_type(fault.status),
@@ -215,6 +214,21 @@ def _handler(fake: FakeAnthropic) -> type[BaseHTTPRequestHandler]:
                 self.wfile.flush()
 
     return Handler
+
+
+def _refusal(fake: FakeAnthropic, body: dict) -> str | None:
+    """The API's words refusing what ``body`` asks that ``fake`` doesn't take, else None."""
+    asked = body.get("max_tokens")
+    if fake.output_limit is not None and isinstance(asked, int) and asked > fake.output_limit:
+        return (f"max_tokens: {asked} > {fake.output_limit}, which is the maximum allowed number of output tokens for "
+                f"{body.get('model')}")
+    if not fake.adaptive and (body.get("thinking") or {}).get("type") == "adaptive":
+        return "adaptive thinking is not supported on this model"
+    effort = (body.get("output_config") or {}).get("effort")
+    if fake.efforts is not None and effort is not None and effort not in fake.efforts:
+        return (f"This model does not support effort level '{effort}'. Supported levels: "
+                f"{', '.join(sorted(fake.efforts))}.")
+    return None
 
 
 def _error_type(status: int) -> str:
