@@ -242,6 +242,18 @@ def test_reasoning_the_cli_prints_is_its_steps_raw_reasoning_with_the_turns_effo
     assert step["metrics"]["completion_tokens"] == 22
 
 
+@pytest.mark.parametrize(("sent", "effort"), [
+    ({"effort": "high", "thinking": "adaptive"}, "high"), ({"thinking": "enabled", "thinking_budget": 4096}, None),
+])
+def test_a_steps_effort_is_the_one_its_call_was_sent_which_a_refusal_may_have_changed(sent, effort):
+    """A model that refused the turn's xhigh was sent high, or thinking within a budget and no effort at all."""
+    feed = Feed().turn(effort="xhigh").call(1020, 22)
+    feed.records[-1].record["sent"] = sent
+    (step,) = agent_steps(run(feed.start("msg_1").text("msg_1", "ok").finish("msg_1", output=17, reasoning=5)).document)
+
+    assert step.get("reasoning_effort") == effort
+
+
 def test_a_refused_attempt_is_an_error_step_before_the_step_its_retry_made():
     feed = Feed().turn().call(outcome="refused", status=503).call().start("msg_1").text("msg_1", "ok").finish("msg_1")
     refused, answered = agent_steps(run(feed).document)

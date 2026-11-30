@@ -1,7 +1,7 @@
 """A fake OpenAI Chat Completions endpoint, so an agent that calls the model through LiteLLM runs with no model key:
 ``POST .../chat/completions`` is answered by a responder, as one JSON completion or, to a request that asks for a
-stream, as server-sent chunks, and every request is recorded. Each answer carries the usage ``usage`` gives for its
-request, none when it gives None. A fault queued with ``fail_next`` replaces the next answer: an HTTP error, an
+stream, as server-sent chunks, a ``GET`` of one of its ``pages`` with that page's JSON, and every request is recorded.
+Each answer carries the usage ``usage`` gives for its request, none when it gives None. A fault queued with ``fail_next`` replaces the next answer: an HTTP error, an
 answer that stalls, or a streamed answer broken off partway."""
 
 import json
@@ -90,6 +90,7 @@ class FakeOpenAI:
     host: str = "127.0.0.1"
     respond: Responder = field(default_factory=lambda: answer("ok"))
     usage: Callable[[dict], dict | None] = lambda body: USAGE
+    pages: dict[str, dict] = field(default_factory=dict)
     seen: list[Seen] = field(default_factory=list)
     _faults: deque = field(default_factory=deque)
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -123,6 +124,13 @@ class FakeOpenAI:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args) -> None:
                 pass
+
+            def do_GET(self) -> None:
+                page = fake.pages.get(self.path.split("?")[0])
+                if page is None:
+                    self._send(404, {"error": {"message": f"no route {self.path}"}})
+                else:
+                    self._send(200, page)
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("content-length") or 0)
