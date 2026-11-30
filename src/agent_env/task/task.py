@@ -27,6 +27,7 @@ from agent_env.store.routing import run_scope
 from agent_env.task_step.preflight import pinned
 from agent_env.task.outcome import FailedStep
 from agent_env.task.result import record_cancelled_run, record_run_end
+from agent_env.task.run_lock import run_recorded
 from agent_env.task.teardown import env_record_ids
 from agent_env.task.usage.ledger import entries_of
 from agent_env.task.usage.running import running_usage
@@ -612,15 +613,16 @@ class Task:
         state = self._build_scheduler_state(steps, start_step, end_step)
         if instance:
             state.epoch = instance.attempt_epoch
-        # _drive_dag drains in-flight steps and records the failure itself if it raises.
-        first_error, first_error_step_id = await self._drive_dag(
-            steps, state, total, context, instance_id,
-            on_step_start, on_step_complete, log_prefix,
-        )
-        if first_error is not None:
-            await self._handle_failure(first_error_step_id, first_error, steps, context, instance_id, state.epoch)
-        elif instance_id and (end_step is None or end_step == total):
-            await record_run_end(instance_id, steps, context, state.epoch)
+        async with run_recorded(instance_id, self, steps, context, state.epoch):
+            # _drive_dag drains in-flight steps and records the failure itself if it raises.
+            first_error, first_error_step_id = await self._drive_dag(
+                steps, state, total, context, instance_id,
+                on_step_start, on_step_complete, log_prefix,
+            )
+            if first_error is not None:
+                await self._handle_failure(first_error_step_id, first_error, steps, context, instance_id, state.epoch)
+            elif instance_id and (end_step is None or end_step == total):
+                await record_run_end(instance_id, steps, context, state.epoch)
         return context
 
     async def _drive_dag(

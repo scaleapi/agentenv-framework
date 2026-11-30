@@ -1,0 +1,226 @@
+"""Each attempt of a run records, on its task instance and from the process that runs its steps, the code that ran it
+(``runtime``) and what it was asked to do and read (``lock``): written at its start, completed when it ends however it
+ends, an entry per attempt, never a path."""
+
+import asyncio
+import json
+
+import pytest
+
+from agent_env.a2a_agent import A2AAgent
+from agent_env.artifact import Artifact
+from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+from agent_env.artifact.store import get_artifact_store
+from agent_env.config import reset_config
+from agent_env.config.runtime import Config
+from agent_env.entity.refs import EntityRef
+from agent_env.env.env import Env
+from agent_env.env.envs.mcp_server import MCPServerEnv
+from agent_env.env.envs.multi_env import MultiEnv
+from agent_env.eval.intent import content_hash
+from agent_env.plugins import _provenance
+from agent_env.plugins._requirements import installed
+from agent_env.task import Task
+from agent_env.task import run_lock
+from agent_env.task.result import RESULT_RULES_VERSION
+from agent_env.task.store import TaskInstance, find_task_instance, get_task_instance_store
+from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
+
+FRAMEWORK = installed("agentenv-framework")
+
+
+class _Reads(TaskStep):
+    """Reads its env, agent and artifact at their latest, as a deploy does; fails when ``fail``, or waits when ``hang``."""
+
+    type = "run_lock_test_reads"
+    entity_refs = (EntityRef.env("env_id"), EntityRef.agent("a2a_agent_id"), EntityRef.artifact("artifact_id"))
+    started = None
+
+    def __init__(self, *, env_id="office", a2a_agent_id="solver", artifact_id="data", fail=False, hang=False,
+                 **kwargs):
+        super().__init__(**kwargs)
+        self.env_id, self.a2a_agent_id, self.artifact_id, self.fail, self.hang = (
+            env_id, a2a_agent_id, artifact_id, fail, hang)
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data))
+
+    async def execute(self, context):
+        await asyncio.to_thread(lambda: (Env.get(self.env_id), A2AAgent.get(self.a2a_agent_id),
+                                         Artifact.get(self.artifact_id)))
+        if self.hang:
+            _Reads.started.set()
+            await asyncio.Event().wait()
+        if self.fail:
+            raise RuntimeError("the step fails")
+        return context
+
+
+class _Score(VerifierTaskStep):
+    type = "run_lock_test_score"
+    entity_refs = ()
+
+    def __init__(self, *, threshold=0.5, **kwargs):
+        super().__init__(**kwargs)
+        self.threshold = threshold
+
+    def to_dict(self):
+        return {**super().to_dict(), "threshold": self.threshold}
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data), threshold=data.get("threshold", 0.5))
+
+    async def verify(self, context):
+        return Verification(score=1.0)
+
+
+@pytest.fixture(autouse=True)
+def registries(monkeypatch, local_stores):
+    steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score}
+    monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
+    image = lambda image_id, **fields: get_artifact_store().put_document(DockerImageArtifact(  # noqa: E731
+        id=image_id, description=image_id, image_name=f"registry.example/{image_id}:v1", **fields))
+    servers = [MCPServerEnv.put(id=name, docker_image_artifact=image(f"{name}-image", source_digest="sha256:" + "a" * 64,
+                                                                     tar_gz_s3_url="s3://b/x"), environment_name=name)
+               for name in ("crm", "desk")]
+    MultiEnv.put(id="office", mcp_server_envs=servers)
+    A2AAgent.put(id="solver", docker_image_artifact=image("solver-image", image_digest="sha256:" + "b" * 64))
+    image("data", tar_gz_s3_url="s3://b/data")
+
+
+def _task(*steps):
+    return Task(id="t", version=1, steps=list(steps or [_Reads(id="reads", version=None),
+                                                      _Score(id="score", version=None, verifier_id="score")]))
+
+
+def _run(task, overrides=None, **kwargs):
+    context = TaskStepContext(metadata={"user_overrides": overrides or {}})
+    return asyncio.run(task.run(context=context, **kwargs)), context
+
+
+def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
+    task = _task()
+    _, context = _run(task, {"pins": {"env": {"office": 1}}, "judge_model": "j", "litellm_api_key": "sk-x",
+                             "step_params": {"score": {"threshold": 0.9}}}, agent_model="solver-model")
+    instance = find_task_instance(context.instance_id)
+
+    [runtime], [lock] = instance.runtime, instance.lock
+    assert (runtime["attempt_epoch"], runtime["agentenv_framework"], runtime["config"]) == (
+        0, FRAMEWORK, {"selected_by": "none"})
+    assert runtime["types"]["task_steps"] == {"run_lock_test_reads": None, "run_lock_test_score": None}
+    assert runtime["types"]["envs"] == {"multi": "agentenv-framework", "mcp_server": "agentenv-framework"}
+    assert runtime["types"]["artifacts"] == {"docker_image": "agentenv-framework"}
+    intent = lock["intent"]
+    assert (intent["task_id"], intent["task_version"], intent["content_hash"], intent["result_rules_version"]) == (
+        "t", 1, content_hash(task), RESULT_RULES_VERSION)
+    assert intent["pins"] == {"env": {"office": 1}}
+    assert intent["overrides"] == {"judge_model": "j", "step_params": {"score": {"threshold": 0.9}},
+                                   "agent_model": "solver-model"}
+    assert (intent["roles"]["solver"]["model"], intent["roles"]["judge"]["model"]) == ("solver-model", "j")
+    verifier = lock["resolved"]["verifiers"]["score"]
+    assert (verifier["type"], verifier["distribution"], verifier["settings"]["scoring_rules"]) == (
+        "run_lock_test_score", None, 1)
+    assert {(r["kind"], r["id"], r["version"], r["latest"]) for r in lock["resolved"]["reads"]} == {
+        ("env", "office", 1, True), ("env", "crm", 1, False), ("env", "desk", 1, False),
+        ("artifact", "crm-image", 1, False), ("artifact", "desk-image", 1, False),
+        ("agent", "solver", 1, True), ("artifact", "solver-image", 1, False), ("artifact", "data", 1, True)}
+    identities = {r["id"]: r.get("image_identity") for r in lock["resolved"]["reads"] if r["kind"] == "artifact"}
+    assert identities == {"crm-image": "source:sha256:" + "a" * 64, "desk-image": "source:sha256:" + "a" * 64,
+                          "solver-image": "registry:sha256:" + "b" * 64, "data": None}
+
+
+def test_the_grades_verifier_version_and_settings_are_the_locks():
+    _, context = _run(_task())
+    instance = find_task_instance(context.instance_id)
+
+    grade, locked = context.metadata["grades"]["score"], instance.lock[0]["resolved"]["verifiers"]["score"]
+    assert grade["verifier_settings"] == locked["settings"] and grade["verifier_version"] == locked["version"]
+
+
+def test_a_resume_in_another_process_adds_its_own_entries_and_keeps_the_first():
+    task = _task()
+    _, first = _run(task)
+    _, second = _run(task, instance_id=first.instance_id, start_step=1)
+    instance = find_task_instance(first.instance_id)
+
+    assert [e["attempt_epoch"] for e in instance.runtime] == [e["attempt_epoch"] for e in instance.lock] == [0, 1]
+    assert instance.lock[0]["resolved"]["reads"] and instance.lock[1]["resolved"]["reads"] == []
+
+
+def test_a_run_that_fails_records_what_it_read():
+    context = TaskStepContext()
+    with pytest.raises(RuntimeError, match="the step fails"):
+        asyncio.run(_task(_Reads(id="reads", version=None, fail=True)).run(context=context))
+
+    [lock] = find_task_instance(context.instance_id).lock
+    assert {r["id"] for r in lock["resolved"]["reads"]} >= {"office", "solver", "data"}
+
+
+def test_a_cancelled_run_records_what_it_read_before_the_cancel():
+    async def cancelled():
+        _Reads.started = asyncio.Event()
+        context = TaskStepContext()
+        running = asyncio.ensure_future(_task(_Reads(id="reads", version=None, hang=True)).run(context=context))
+        await _Reads.started.wait()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        await asyncio.sleep(0.2)  # the record's write runs on past the cancel
+        return context
+
+    context = asyncio.run(cancelled())
+    [lock] = find_task_instance(context.instance_id).lock
+    assert {r["id"] for r in lock["resolved"]["reads"]} >= {"office", "solver", "data"}
+
+
+def test_a_run_whose_record_cant_be_made_runs_unrecorded(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("no record")
+
+    monkeypatch.setattr(run_lock, "lock_entry", broken)
+    _, context = _run(_task())
+    instance = find_task_instance(context.instance_id)
+
+    assert (instance.status, instance.runtime, instance.lock) == ("completed", [], [])
+
+
+def test_no_path_is_recorded_whatever_the_plugin_or_config(monkeypatch, tmp_path):
+    config = tmp_path / "private-config-dir" / "config.toml"
+    config.parent.mkdir()
+    config.write_text("")
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(config))
+    monkeypatch.setattr(run_lock, "installed_plugins", lambda: {"acme-steps": "1.2.0"})
+    monkeypatch.setattr(run_lock, "install_origin", lambda name: _provenance._origin(_Editable()))
+    reset_config()  # the next get_config reads the file AGENT_ENV_CONFIG names
+
+    _, context = _run(_task())
+    [runtime] = find_task_instance(context.instance_id).runtime
+
+    assert runtime["plugins"] == {"acme-steps": {"version": "1.2.0", "origin": "editable"}}
+    assert runtime["config"] == {"selected_by": "environment"}
+    assert str(tmp_path) not in json.dumps(runtime) and "/home/someone" not in json.dumps(runtime)
+
+
+class _Editable:
+    def read_text(self, name):
+        return json.dumps({"url": "file:///home/someone/acme-steps", "dir_info": {"editable": True}})
+
+
+def test_an_attempts_record_written_again_replaces_its_own_and_keeps_the_others():
+    _, context = _run(_task())
+    store = get_task_instance_store()
+    store.record_run_lock_sync(context.instance_id, {"attempt_epoch": 3, "n": 1}, {"attempt_epoch": 3})
+    store.record_run_lock_sync(context.instance_id, {"attempt_epoch": 3, "n": 2}, {"attempt_epoch": 3})
+
+    instance = find_task_instance(context.instance_id)
+    assert [(e["attempt_epoch"], e.get("n")) for e in instance.runtime] == [(0, None), (3, 2)]
+
+
+def test_an_instance_stored_before_the_records_loads_without_them():
+    instance = TaskInstance.from_dict({"instance_id": "i", "task_id": "t", "task_version": 1, "status": "running",
+                                       "current_step": 0, "total_steps": 1})
+    assert (instance.runtime, instance.lock) == ([], [])

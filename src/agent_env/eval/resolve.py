@@ -14,29 +14,24 @@ bundle's alias is read but not pinned, its version being the installed bundle's.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version as package_version
 from typing import Any, Mapping, Optional, Sequence
 
 from agent_env.a2a_agent import A2AAgent
 from agent_env.artifact import Artifact
 from agent_env.config import get_config, run_env_ids
-from agent_env.config.errors import ConfigError
-from agent_env.config.model import ModelRole, endpoint_host, run_endpoint, run_model, without_credentials
 from agent_env.config.runtime import infra_env_ids
 from agent_env.entity.pins import PINNED_KINDS, PINS_KEY, Read, recording
 from agent_env.entity.refs import EntityKind, RefRole, default_agent_refs, ref_sites
 from agent_env.env.env import Env
-from agent_env.eval.lock import IntentLock, LockedRead, RoleModel, TaskLock, Unread, UnreadRef
+from agent_env.eval.intent import content_hash, recorded_overrides, role_models, run_overrides
+from agent_env.eval.lock import IntentLock, LockedRead, TaskLock, Unread, UnreadRef
+from agent_env.plugins._requirements import CORE, installed
 from agent_env.store.base import NotFoundError
 from agent_env.store.routing import local_namespace, run_scope
 from agent_env.task import Task
 from agent_env.task.result import RESULT_RULES_VERSION
-from agent_env.task_step.context import TaskStepContext, strip_redacted_keys
-from agent_env.utils.canonical import canonical_json
-
-PACKAGES = ("agentenv-framework", "agentenv-framework-protocol")
+from agent_env.task_step.context import TaskStepContext
 
 _GETTERS = {EntityKind.ENV: Env.get, EntityKind.AGENT: A2AAgent.get, EntityKind.ARTIFACT: Artifact.get}
 
@@ -66,52 +61,13 @@ def resolve(tasks: Sequence[tuple[Task, bool]], user_overrides: Mapping[str, Any
                       locks)
 
 
-def content_hash(task: Task) -> str:
-    """A hash of what the task runs, without its id and version, which its lock records beside it: a version that
-    republishes the same content hashes the same."""
-    content = {key: value for key, value in task.to_dict().items() if key not in ("id", "version")}
-    return "sha256:" + hashlib.sha256(canonical_json(content)).hexdigest()
-
-
 def intent_lock(user_overrides: Mapping[str, Any], *, agent_model: Optional[str] = None,
                 agent_artifact_id: Optional[str] = None) -> IntentLock:
     """The intent every run shares: each role's model and endpoint host, the overrides, the result rules version and
     the package versions."""
-    overrides = {key: value for key, value in user_overrides.items() if key != PINS_KEY}
-    overrides.update({key: value for key, value in (("agent_model", agent_model),
-                                                    ("agent_artifact_id", agent_artifact_id)) if value})
-    return IntentLock(roles=_roles(overrides), overrides=_recorded_overrides(overrides),
-                      result_rules_version=RESULT_RULES_VERSION, packages=_packages())
-
-
-def _roles(overrides: Mapping[str, Any]) -> dict[str, RoleModel]:
-    config = get_config()
-    try:
-        configured = config.get_litellm_base_url()
-    except ConfigError:
-        configured = None
-    roles = {}
-    for role in ModelRole:
-        resolved = config.resolve_model(role, run=run_model(role, overrides))
-        roles[role.value] = RoleModel(resolved.model, None if resolved.source is None else str(resolved.source),
-                                      endpoint_host(run_endpoint(role, overrides) or configured))
-    return roles
-
-
-def _recorded_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
-    """``overrides`` without secrets, at any depth (a step's ``step_params`` included): each endpoint override as its
-    host, and no URL with a user or password in it."""
-    return without_credentials(strip_redacted_keys(dict(overrides)))
-
-
-def _packages() -> dict[str, Optional[str]]:
-    versions = {}
-    for name in PACKAGES:
-        try:
-            versions[name] = package_version(name)
-        except PackageNotFoundError:
-            versions[name] = None
-    return versions
+    overrides = run_overrides(user_overrides, agent_model=agent_model, agent_artifact_id=agent_artifact_id)
+    return IntentLock(roles=role_models(overrides), overrides=recorded_overrides(overrides),
+                      result_rules_version=RESULT_RULES_VERSION, packages={name: installed(name) for name in CORE})
 
 
 class _Resolver:

@@ -19,7 +19,8 @@ from agent_env.env.store import ENVS_COLLECTION, get_env_store
 from agent_env.eval.instance import EvalInstance, EvalSettings, EvalSource, RunnerDeclarations, planned_slots
 from agent_env.eval.instance_store import create_eval_instance, get_eval_instance, get_slots
 from agent_env.eval.lock import IntentLock, LockedRead, TaskLock, Unread, UnreadRef
-from agent_env.eval.resolve import _Resolver, content_hash, intent_lock, pinned_lines, resolve, task_refs
+from agent_env.eval.intent import content_hash
+from agent_env.eval.resolve import _Resolver, intent_lock, pinned_lines, resolve, task_refs
 from agent_env.plugins._bundles import ALIASES_FILE, InstalledBundle, installed_aliases
 from agent_env.store.query import Filter
 from agent_env.task import Task

@@ -12,13 +12,10 @@ import uuid
 from abc import abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from importlib.metadata import packages_distributions
 from typing import Any, ClassVar, Optional, TypedDict
 
-from packaging.utils import canonicalize_name
-
 from agent_env.config import get_config
-from agent_env.plugins import _requirements
+from agent_env.plugins import distribution_version
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, aggregate_score
@@ -41,7 +38,6 @@ REASONING_CHARS = 2000
 # min_passing_score, which the grade holds itself.
 _NOT_SETTINGS = ("id", "type", "version", "depends_on", "fail_task_on_error", "retry_config", "verifier_id",
                  "min_passing_score")
-_FRAMEWORK = "agentenv-framework"
 
 
 class VerifierStatus(str, Enum):
@@ -221,8 +217,8 @@ class VerifierTaskStep(TaskStep):
             verifier_output=None,
             verifier_criteria=rows,
             verifier_type=self.type,
-            verifier_version=_providing_version(type(self).__module__),
-            verifier_settings=self._settings(context),
+            verifier_version=distribution_version(type(self)),
+            verifier_settings=self.recorded_settings(context),
             **self.grade_fields(context),
         )
 
@@ -233,9 +229,10 @@ class VerifierTaskStep(TaskStep):
             return verification.score
         return aggregate_score(verification.criteria or [], self.score_aggregator)
 
-    def _settings(self, context: TaskStepContext) -> dict[str, Any]:
-        """``verifier_settings`` as the grade records it, compacted; a failing one is recorded rather than raised, since a
-        failed grade records settings too and must not lose the verifier's own error."""
+    def recorded_settings(self, context: TaskStepContext) -> dict[str, Any]:
+        """``verifier_settings`` as a record keeps them, compacted: the grade, and a run's lock at its start
+        (``agent_env.task.run_lock``); a failing one is recorded rather than raised, since a failed grade records
+        settings too and must not lose the verifier's own error."""
         try:
             settings = {k: _compact(v) for k, v in self.verifier_settings(context).items()}
         except Exception as exc:
@@ -301,13 +298,3 @@ def _store_output(instance_id: Optional[str], step_id: str, body: bytes) -> str:
     key = (f"{config.get_artifact_key_prefix()}verifier-outputs/instance_id={instance_id}/"
            f"{step_id}-{uuid.uuid4().hex}.json")
     return config.get_object_store().put(key, body, content_type="application/json")
-
-
-@functools.cache
-def _providing_version(module: str) -> Optional[str]:
-    """The version of the installed package that holds ``module``: agentenv-framework's for agent_env's own; None when
-    no one package does, as for a module on the path or an editable plugin."""
-    if module.partition(".")[0] == "agent_env":
-        return _requirements.installed(_FRAMEWORK)
-    name = _requirements.distribution_holding(module, packages_distributions())
-    return _requirements.installed(canonicalize_name(name)) if name else None

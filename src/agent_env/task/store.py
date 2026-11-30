@@ -49,6 +49,10 @@ _RERECORDED = "rerecorded_steps"
 _GENERATION = "run_generation"
 # The run's result, outside its context (``agent_env.task.result``): a grade version per grading, oldest first.
 RESULT_KEY = "result"
+# What ran each attempt and what it read (``agent_env.task.run_lock``): an entry per attempt a process started, by its
+# ``attempt_epoch``, kept across re-registers so a resume's entries sit beside the first run's.
+RUNTIME_KEY = "runtime"
+LOCK_KEY = "lock"
 # Where a submitter names the eval slot a run fills, in ``context.metadata``: ``{eval_instance_id, slot, attempt}``,
 # which registering the run keeps as the instance's own fields.
 EVAL_SLOT_KEY = "eval_slot"
@@ -204,6 +208,9 @@ class TaskInstance:
     attempt: int | None = None
     # A grade version per grading of the run, oldest first; empty until the run ends.
     result: list[dict] = field(default_factory=list)
+    # An entry per attempt a process started, by attempt_epoch: the code that ran it and what it was asked and read.
+    runtime: list[dict] = field(default_factory=list)
+    lock: list[dict] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> TaskInstance:
@@ -228,6 +235,8 @@ class TaskInstance:
             slot=data.get("slot"),
             attempt=data.get("attempt"),
             result=data.get(RESULT_KEY) or [],
+            runtime=data.get(RUNTIME_KEY) or [],
+            lock=data.get(LOCK_KEY) or [],
         )
 
 
@@ -295,6 +304,8 @@ def _new_instance_doc(
         _GENERATION: 0,
         LEDGER_KEY: [],
         TOTAL_KEY: total([]),
+        RUNTIME_KEY: [],
+        LOCK_KEY: [],
         **run_state,
     }
 
@@ -889,6 +900,22 @@ class TaskInstanceStore:
         return compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
                                 _mutate, counter_field=_REV) is not None
 
+    def record_run_lock_sync(self, instance_id: str, runtime: dict, lock: dict) -> bool:
+        """Keep an attempt's ``runtime`` and ``lock`` entries, in place of any the attempt (their ``attempt_epoch``)
+        kept before, so the same write sent again, or a run's end replacing its start, keeps one of each; whether the
+        instance was found. Entries of other attempts stay, a later one's included, since each describes its own."""
+        epoch = runtime["attempt_epoch"]
+
+        def _mutate(doc: dict) -> UpdateSpec:
+            def replaced(entries: list | None, entry: dict) -> list[dict]:
+                kept = [e for e in entries or [] if e.get("attempt_epoch") != epoch]
+                return sorted([*kept, entry], key=lambda e: e.get("attempt_epoch", 0))
+            return UpdateSpec(set={RUNTIME_KEY: replaced(doc.get(RUNTIME_KEY), runtime),
+                                   LOCK_KEY: replaced(doc.get(LOCK_KEY), lock)})
+
+        return compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
+                                _mutate, counter_field=_REV) is not None
+
     def record_teardown_sync(self, instance_id: str, context: "TaskStepContext", attempt_epoch: int) -> None:
         """Keep the context a run's teardown ended with: what the run deployed, writes of a step a signal cut short
         included, and what the teardown took down and left up, unless an attempt later than ``attempt_epoch``, the
@@ -1183,6 +1210,14 @@ def _retried(write: Callable[[], _T], failed: _T, what: str) -> _T:
                 time.sleep(_FAILURE_WRITE_BACKOFF_SECONDS * (2**attempt))
     logger.warning("Failed to %s after %d attempts", what, _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc)
     return failed
+
+def record_run_lock(instance_id: str, runtime: dict, lock: dict) -> bool:
+    """``TaskInstanceStore.record_run_lock_sync``, retried like the run's other records; whether it was kept. A write
+    that keeps failing is logged rather than raised: a run isn't failed for its record of what ran."""
+    store = get_task_instance_store()
+    return _retried(lambda: store.record_run_lock_sync(instance_id, runtime, lock), False,
+                    f"record what attempt {runtime['attempt_epoch']} of instance_id={instance_id} ran")
+
 
 def record_result(instance_id: str, result: list[dict], attempt_epoch: int | None = None) -> bool:
     """``TaskInstanceStore.record_result_sync``, retried like ``record_task_failure``; whether it was set. A write that

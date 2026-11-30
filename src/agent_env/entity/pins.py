@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from agent_env.entity.refs import EntityKind
@@ -34,13 +34,17 @@ _RECORDING: ContextVar[Optional["_Recording"]] = ContextVar("agent_env_entity_re
 class Read:
     """One read of an entity: ``asked`` is the version asked for, None for the latest, and ``version`` the one read.
     ``alias`` marks an id that named an installed bundle's entity rather than one of the store's, which takes no
-    pin: its version is the installed bundle's."""
+    pin: its version is the installed bundle's. ``type`` is the entity's type and ``cls`` its class, which says the
+    distribution that supplied it; ``image_identity`` is an image's (``DockerImageArtifact.image_identity``)."""
 
     kind: EntityKind
     id: str
     asked: Optional[int]
     version: int
     alias: bool = False
+    type: Optional[str] = None
+    cls: Optional[type] = field(default=None, compare=False)
+    image_identity: Optional[str] = None
 
 
 def checked_pins(value: Any) -> dict[str, dict[str, int]]:
@@ -108,10 +112,12 @@ def recording(pins: Optional[dict[str, dict[str, int]]] = None) -> Iterator[list
         _RECORDING.reset(token)
 
 
-def note_read(kind: EntityKind, entity_id: str, asked: Optional[int], version: int, *, alias: bool = False) -> None:
-    """Add a read to the block ``recording`` is listing, if any, pinning it there when it was read at its latest."""
+def note_read(kind: EntityKind, entity_id: str, asked: Optional[int], entity: Any, *, alias: bool = False) -> None:
+    """Add the read of ``entity`` to the block ``recording`` is listing, if any, pinning it there when it was read at
+    its latest."""
     if (record := _RECORDING.get()) is None:
         return
-    record.reads.append(Read(kind, entity_id, asked, version, alias))
+    record.reads.append(Read(kind, entity_id, asked, entity.version, alias, getattr(entity, "type", None),
+                             type(entity), getattr(entity, "image_identity", None)))
     if record.pins is not None and asked is None and not alias:
-        record.pins.setdefault(str(kind), {}).setdefault(entity_id, version)
+        record.pins.setdefault(str(kind), {}).setdefault(entity_id, entity.version)

@@ -701,6 +701,10 @@ class Config:
         """The config table at ``names``: ``{}`` when absent, an error when mis-shaped."""
         return self._document().section(*names)
 
+    def config_found_by(self) -> str:
+        """How the config file this Config reads was found (``loader.discover_config``), never its path."""
+        return self._document().found_by
+
     def config_path(self) -> Optional[Path]:
         """The config.toml this Config resolves against. The process resolves one document,
         so every section and every local-store path agree about which file they came from."""
