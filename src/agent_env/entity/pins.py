@@ -27,7 +27,7 @@ PINNED_KINDS = (EntityKind.ENV, EntityKind.AGENT, EntityKind.ARTIFACT)
 Pins = Mapping[str, Mapping[str, int]]
 
 _PINS: ContextVar[Pins] = ContextVar("agent_env_run_pins", default={})
-_READS: ContextVar[Optional[list["Read"]]] = ContextVar("agent_env_entity_reads", default=None)
+_RECORDING: ContextVar[Optional["_Recording"]] = ContextVar("agent_env_entity_reads", default=None)
 
 
 @dataclass(frozen=True)
@@ -85,18 +85,33 @@ def pinned_version(kind: EntityKind, entity_id: str, version: Optional[int]) -> 
     return _PINS.get().get(str(kind), {}).get(entity_id)
 
 
+@dataclass
+class _Recording:
+    reads: list[Read]
+    pins: Optional[dict[str, dict[str, int]]]
+
+
 @contextmanager
-def recording() -> Iterator[list[Read]]:
-    """The reads the getters make in the block, in order, each loaded child's before its parent's."""
-    reads: list[Read] = []
-    token = _READS.set(reads)
+def recording(pins: Optional[dict[str, dict[str, int]]] = None) -> Iterator[list[Read]]:
+    """The reads the getters make in the block, in order, each loaded child's before its parent's. With ``pins``, the
+    block reads through them, and each read at its latest, not through an alias, adds its version to them as it lands,
+    so every later read of that id, a sibling child's in the same load included, reads the same version."""
+    record = _Recording([], pins)
+    token = _RECORDING.set(record)
     try:
-        yield reads
+        if pins is None:
+            yield record.reads
+        else:
+            with pinning(pins):
+                yield record.reads
     finally:
-        _READS.reset(token)
+        _RECORDING.reset(token)
 
 
 def note_read(kind: EntityKind, entity_id: str, asked: Optional[int], version: int, *, alias: bool = False) -> None:
-    """Add a read to the block ``recording`` is listing, if any."""
-    if (reads := _READS.get()) is not None:
-        reads.append(Read(kind, entity_id, asked, version, alias))
+    """Add a read to the block ``recording`` is listing, if any, pinning it there when it was read at its latest."""
+    if (record := _RECORDING.get()) is None:
+        return
+    record.reads.append(Read(kind, entity_id, asked, version, alias))
+    if record.pins is not None and asked is None and not alias:
+        record.pins.setdefault(str(kind), {}).setdefault(entity_id, version)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping
-from typing import ClassVar, Optional
+from typing import Any, ClassVar, Optional
 
 import httpx
 from agentenv_protocol.a2a_agent import (
@@ -337,6 +337,11 @@ class DeployAgentTaskStep(TaskStep):
             sandbox_name=data.get("sandbox_name"),
             enable_docker=data.get("enable_docker", False),
         )
+
+    def run_fields(self, context: TaskStepContext) -> dict[str, Any]:
+        fields = super().run_fields(context)
+        fields["a2a_agent_id"], fields["a2a_agent_version"] = self._resolve_agent_ref(context)
+        return fields
 
     def _resolve_agent_ref(self, context: TaskStepContext) -> tuple[str, Optional[int]]:
         """Agent id and version for this run: this step's ``step_overrides`` win over the run-wide override and the stored values; an overridden id takes the override's version (latest when unset), never the stored agent's pin."""

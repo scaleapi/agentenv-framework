@@ -3,7 +3,7 @@ tasks' runs read, and the model each role asks for, recorded as its intent lock 
 each run as its pins (``agent_env.entity.pins``). Every run of the instance, every replica and every resume, then reads
 the same versions, even when newer ones are published meanwhile.
 
-A task's refs are those its steps' types declare (``entity_refs``), read with the run's ``step_params`` applied; the
+A task's refs are those its steps' types declare (``entity_refs``), in the fields its runs read (``run_fields``); the
 configured default agent for each agent field a step leaves unset; the agent image a run's ``agent_artifact_id`` names;
 and, for a task that deploys an env, the infra envs a deploy runs on. Reading a ref loads its children, and those
 reads are recorded too, so a composite entity's whole tree is in the lock, and a child stored without a version is
@@ -18,6 +18,7 @@ import hashlib
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version as package_version
 from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 from agent_env.a2a_agent import A2AAgent
 from agent_env.artifact import Artifact
@@ -25,7 +26,7 @@ from agent_env.config import gateway_env_id, get_config, run_env_ids
 from agent_env.config.errors import ConfigError
 from agent_env.config.model import ModelRole, endpoint_host
 from agent_env.config.runtime import service_db_env_id, website_browser_env_id
-from agent_env.entity.pins import PINNED_KINDS, PINS_KEY, Read, pinning, recording
+from agent_env.entity.pins import PINNED_KINDS, PINS_KEY, Read, recording
 from agent_env.entity.refs import EntityKind, RefRole, default_agent_refs, ref_sites
 from agent_env.env.env import Env
 from agent_env.eval.lock import IntentLock, LockedRead, RoleModel, TaskLock, Unread, UnreadRef
@@ -33,7 +34,7 @@ from agent_env.store.base import NotFoundError
 from agent_env.store.routing import local_namespace, run_scope
 from agent_env.task import Task
 from agent_env.task.result import RESULT_RULES_VERSION
-from agent_env.task_step.context import strip_redacted_keys
+from agent_env.task_step.context import TaskStepContext, strip_redacted_keys
 from agent_env.utils.canonical import canonical_json
 
 PACKAGES = ("agentenv-framework", "agentenv-framework-protocol")
@@ -102,12 +103,27 @@ def _roles(overrides: Mapping[str, Any]) -> dict[str, RoleModel]:
 
 
 def _recorded_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
-    """``overrides`` without secrets, and with an endpoint override as its host, which carries no userinfo."""
-    recorded = strip_redacted_keys(dict(overrides))
-    for key in ENDPOINT_OVERRIDES:
-        if recorded.get(key):
-            recorded[key] = endpoint_host(recorded[key])
-    return recorded
+    """``overrides`` without secrets, at any depth (a step's ``step_params`` included): each endpoint override as its
+    host, and no URL with a user or password in it."""
+    return _without_credentials(strip_redacted_keys(dict(overrides)))
+
+
+def _without_credentials(value: Any, key: Optional[str] = None) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _without_credentials(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_without_credentials(v) for v in value]
+    if not isinstance(value, str):
+        return value
+    if key in ENDPOINT_OVERRIDES and (host := endpoint_host(value)):
+        return host
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return value
+    if parts.scheme and "@" in parts.netloc:
+        return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+    return value
 
 
 def _packages() -> dict[str, Optional[str]]:
@@ -122,8 +138,8 @@ def _packages() -> dict[str, Optional[str]]:
 
 class _Resolver:
     """Resolves refs once per instance: the reads each made, by namespace and ref, None for a ref the store lacks.
-    Every id read at its latest is pinned as it is read, in its namespace, so a later read of it, a child's load
-    included, reads the same version."""
+    Every id read at its latest is pinned as its read lands, in its namespace, so every later read of it, a sibling
+    child's in the same load included, reads the same version."""
 
     def __init__(self) -> None:
         self._resolved: dict[tuple[Optional[str], EntityKind, str, Optional[int]], Optional[list[Read]]] = {}
@@ -134,17 +150,20 @@ class _Resolver:
         refs, written, undeclared = task_refs(task, user_overrides, agent_artifact_id)
         reads: dict[tuple[str, str, int], LockedRead] = {}
         unread: dict[tuple[str, str], UnreadRef] = {}
+        namespace = local_namespace(task.id)
+        pins = self._pins.setdefault(namespace, {})
         with run_scope(task.id), run_env_ids(user_overrides):
             for kind, entity_id, asked in refs:
                 if (kind, entity_id) in written:
                     unread[(str(kind), entity_id)] = UnreadRef(str(kind), entity_id, Unread.WRITTEN)
                     continue
-                made = self._read(local_namespace(task.id), kind, entity_id, asked)
+                made = self._read(namespace, kind, entity_id, asked)
                 if made is None:
                     unread.setdefault((str(kind), entity_id), UnreadRef(str(kind), entity_id, Unread.MISSING))
                 for read in made or []:
                     key = (str(read.kind), read.id, read.version)
-                    pinned = read.asked is None and not read.alias and (read.kind, read.id) not in written
+                    pinned = (read.asked is None and not read.alias and (read.kind, read.id) not in written
+                              and pins.get(str(read.kind), {}).get(read.id) == read.version)
                     held = reads.get(key)
                     reads[key] = LockedRead(*key, pinned=pinned or bool(held and held.pinned),
                                             alias=read.alias or bool(held and held.alias))
@@ -156,15 +175,11 @@ class _Resolver:
               asked: Optional[int]) -> Optional[list[Read]]:
         key = (namespace, kind, entity_id, asked)
         if key not in self._resolved:
-            pins = self._pins.setdefault(namespace, {})
-            with pinning(pins), recording() as reads:
+            with recording(self._pins.setdefault(namespace, {})) as reads:
                 try:
                     _GETTERS[kind](entity_id, asked)
                 except NotFoundError:
                     reads = None
-            for read in reads or []:
-                if read.asked is None and not read.alias:
-                    pins.setdefault(str(read.kind), {}).setdefault(read.id, read.version)
             self._resolved[key] = reads
         return self._resolved[key]
 
@@ -173,7 +188,7 @@ def task_refs(task: Task, user_overrides: Mapping[str, Any],
               agent_artifact_id: Optional[str] = None) -> tuple[list[Ref], set[tuple[EntityKind, str]], list[str]]:
     """The env, agent and artifact refs a run of ``task`` with ``user_overrides`` reads, in order and each once; the ids
     it writes; and the ids of its steps whose types declare no refs."""
-    step_params = user_overrides.get("step_params") or {}
+    run = TaskStepContext(metadata={"user_overrides": dict(user_overrides)})
     refs: dict[Ref, None] = {}
     written: set[tuple[EntityKind, str]] = set()
     undeclared: list[str] = []
@@ -183,7 +198,7 @@ def task_refs(task: Task, user_overrides: Mapping[str, Any],
         if declared is None:
             undeclared.append(step.id)
             continue
-        data = {**step.to_dict(), **(step_params.get(step.id) or {})}
+        data = step.run_fields(run)
         for site in ref_sites(declared, data):
             if site.ref.kind in PINNED_KINDS and isinstance(site.value, str):
                 if site.ref.role is RefRole.OUTPUT:

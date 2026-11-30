@@ -7,7 +7,7 @@ from agent_env.a2a_agent import A2AAgent
 from agent_env.a2a_agent import a2a_agent as a2a_agent_module
 from agent_env.artifact import Artifact
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
-from agent_env.artifact.store import get_artifact_store
+from agent_env.artifact.store import ArtifactStore, get_artifact_store
 from agent_env.config import configure, get_config
 from agent_env.config.runtime import Config
 from agent_env.entity.pins import PINS_KEY, checked_pins, pinned_version, run_pins
@@ -15,7 +15,7 @@ from agent_env.entity.refs import EntityKind, EntityRef
 from agent_env.env.env import Env
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
-from agent_env.env.store import ENVS_COLLECTION
+from agent_env.env.store import ENVS_COLLECTION, get_env_store
 from agent_env.eval.instance import EvalInstance, EvalSettings, EvalSource, RunnerDeclarations, planned_slots
 from agent_env.eval.instance_store import create_eval_instance, get_eval_instance, get_slots
 from agent_env.eval.lock import IntentLock, LockedRead, TaskLock, Unread, UnreadRef
@@ -28,6 +28,7 @@ from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.deploy_agent import DeployAgentTaskStep
 from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
+from agent_env.task_step.task_steps.install_agent import InstallAgentTaskStep
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.snapshot_env import SnapshotEnvTaskStep
 
@@ -181,6 +182,73 @@ def test_refs_resolve_as_the_runs_step_params_and_agent_image_override_read_them
     assert lock.pins == {"env": {"office": 1}, "agent": {"other": 1}, "artifact": {"custom-image": 1}}
 
 
+@pytest.mark.parametrize("step_type", [DeployAgentTaskStep, InstallAgentTaskStep])
+def test_an_agent_overridden_without_a_version_is_pinned_as_its_step_reads_it(local_stores, step_type):
+    _office()
+    _agent("other")
+    _agent("other")
+    _agent("run-wide")
+    step = step_type(id="agent", version=None, a2a_agent_id="solver", a2a_agent_version=1,
+                     **({"env_ids": []} if step_type is DeployAgentTaskStep else {"sandbox_name": "box"}))
+    task = _task("t", step)
+
+    assert _pins(task, {"step_params": {"agent": {"a2a_agent_id": "other"}}}).pins == {"agent": {"other": 2}}
+    run_wide = _pins(task, {"a2a_agent_id": "run-wide"})  # the run-wide id keeps the step's version, as the step reads it
+    assert run_wide.pins == {} and run_wide.reads[0] == LockedRead("agent", "run-wide", 1)
+    step.a2a_agent_version = None
+    assert _pins(task, {"a2a_agent_id": "run-wide"}).pins == {"agent": {"run-wide": 1}}
+
+
+def test_a_run_wide_agent_version_is_read_as_given_and_not_pinned(local_stores):
+    _office()
+    _agent("solver")
+
+    lock = _pins(_task(), {"a2a_agent_version": 1})
+
+    assert lock.pins == {"env": {"office": 1}}
+    assert LockedRead("agent", "solver", 1) in lock.reads
+
+
+def test_a_deploys_env_version_override_is_read_as_given(local_stores):
+    _office()
+    MultiEnv.put(id="office", mcp_server_envs=[_server("crm")])
+
+    lock = _pins(_task(), {"step_params": {"env": {"env_version": 1}}})
+
+    assert lock.pins == {"env": {"office": 2}, "agent": {"solver": 1}}
+    assert LockedRead("env", "office", 1) in lock.reads
+
+
+def test_siblings_sharing_a_floating_child_read_one_version_when_one_is_published_between(local_stores, monkeypatch):
+    docs = get_config().get_document_store()
+    _image("shared")
+    for env_id in ("left", "right"):  # two servers stored with their image at its latest
+        _server(env_id)
+        doc = docs.find_one(ENVS_COLLECTION, Filter.of(id=env_id))
+        doc.pop("_id", None)
+        doc.update(id=f"{env_id}-floating", docker_image_artifact={**doc["docker_image_artifact"], "id": "shared",
+                                                                   "version": None})
+        docs.insert(ENVS_COLLECTION, doc)
+    pair = MultiEnv(id="pair", version=None, mcp_server_envs=[Env.get("left-floating"), Env.get("right-floating")])
+    get_env_store().put_document(pair)
+    original, published = ArtifactStore.get, []
+
+    def publishing(self, artifact_id, version=None):
+        got = original(self, artifact_id, version)
+        if artifact_id == "shared" and not published:
+            published.append(_image("shared"))
+        return got
+
+    monkeypatch.setattr(ArtifactStore, "get", publishing)
+    resolver = _Resolver()
+    first = resolver.task_lock(_task("a", DeployEnvTaskStep(id="env", version=None, env_id="pair")), False, {}, None)
+    second = resolver.task_lock(_task("b", DeployEnvTaskStep(id="env", version=None, env_id="pair")), False, {}, None)
+
+    assert published and published[0].version == 2
+    assert first.pins["artifact"] == second.pins["artifact"] == {"shared": 1}
+    assert [read for read in first.reads if read.id == "shared"] == [LockedRead("artifact", "shared", 1, pinned=True)]
+
+
 def test_an_id_the_task_writes_is_not_read_or_pinned(local_stores):
     _office()
     _image("snap")
@@ -250,13 +318,18 @@ def test_the_intent_names_each_roles_model_and_endpoint_host_and_no_secret(local
     monkeypatch.setenv("LITELLM_BASE_URL", "https://user:pw@models.example:8443/v1")
 
     lock = intent_lock({"judge_model": "judge-x", "litellm_api_key": "sk-secret", "pins": {"env": {"x": 1}},
-                        "judge_litellm_base_url": "https://u:p@judges.example/v1"}, agent_model="solver-y")
+                        "judge_litellm_base_url": "https://u:p@judges.example/v1",
+                        "step_params": {"deploy": {"litellm_base_url": "https://u:p@step.example/v1",
+                                                   "env_vars": {"HOOK": "https://bot:tok@hooks.example/x"}}}},
+                       agent_model="solver-y")
 
     assert {name: (role.model, role.source, role.endpoint_host) for name, role in lock.roles.items()} == {
         "solver": ("solver-y", "run", "models.example:8443"),
         "user_simulator": (None, None, "models.example:8443"),
         "judge": ("judge-x", "run", "judges.example")}
     assert lock.overrides == {"judge_model": "judge-x", "judge_litellm_base_url": "judges.example",
+                              "step_params": {"deploy": {"litellm_base_url": "step.example",
+                                                         "env_vars": {"HOOK": "https://hooks.example/x"}}},
                               "agent_model": "solver-y"}
     assert lock.result_rules_version == RESULT_RULES_VERSION
     assert set(lock.packages) == {"agentenv-framework", "agentenv-framework-protocol"}
