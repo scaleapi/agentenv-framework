@@ -1,0 +1,241 @@
+"""Two attempts' run records compare by the lock table: each row's change is one difference of its class, every record
+field is in a row or named as not compared, and an image's identity, not its artifact's version, says whether it
+changed."""
+
+import copy
+import dataclasses
+from dataclasses import dataclass, replace
+from typing import Callable
+
+import pytest
+
+from agent_env.eval.lock import RoleModel
+from agent_env.task.drift import NOT_COMPARED, ROWS, Drift, Records, compare
+from agent_env.task.run_records import (
+    InstalledPlugin,
+    ReadRecord,
+    RunIntent,
+    RunLock,
+    RunRuntime,
+    Stage,
+    VerifierRecord,
+)
+from agent_env.task.store import TaskInstance
+
+RECORD_CLASSES = (RunRuntime, InstalledPlugin, RunLock, RunIntent, RoleModel, VerifierRecord, ReadRecord)
+HARD, SOFT, NEVER = Drift.HARD, Drift.SOFT, Drift.NEVER
+
+
+def _records(instance_id="first", epoch=0) -> Records:
+    """An attempt whose every field is set, the base each case changes one thing of."""
+    runtime = RunRuntime(attempt_epoch=epoch, packages={"agentenv-framework": "1.0", "agentenv-framework-protocol": "1.0"},
+                         python="3.12.4", plugins={"acme-steps": InstalledPlugin("1.2.0", "index")},
+                         config_selected_by="discovered", types={"task_steps": {"grade": "acme-steps"}},
+                         stage=Stage.FINISHED)
+    intent = RunIntent(task_id="t", task_version=1, content_hash="sha256:c", steps_hash="sha256:s",
+                       pins={"env": {"office": 1}},
+                       roles={"solver": RoleModel("m", "run", "models.example"),
+                              "judge": RoleModel("j", "config_role", "models.example")},
+                       overrides={"judge_model": "j", "agent_sandbox": "local",
+                                  "step_params": {"score": {"threshold": 0.5}}},
+                       result_rules_version=1)
+    verifiers = {"score": VerifierRecord("grade", "acme-steps", "1.2.0", {"threshold": 0.5},
+                                         {"threshold": 0.5, "model": "j"})}
+    reads = [ReadRecord("env", "office", 1, "multi", latest=True),
+             ReadRecord("artifact", "office-image", 3, "docker_image", image_identity="source:sha256:x"),
+             ReadRecord("agent", "solver", 2, "a2a_agent", latest=True),
+             ReadRecord("artifact", "solver-image", 1, "docker_image", image_identity="registry:sha256:h1")]
+    return Records(instance_id, runtime, RunLock(epoch, intent, verifiers, reads, stage=Stage.FINISHED))
+
+
+def _changed(change: Callable[[Records], None]) -> Records:
+    records = copy.deepcopy(_records("second"))
+    change(records)
+    return records
+
+
+def _read(records: Records, entity_id: str, **fields) -> None:
+    records.lock.reads[:] = [replace(r, **fields) if r.id == entity_id else r for r in records.lock.reads]
+
+
+def _threshold(records: Records, value: float) -> None:
+    """A starting setting changed as a run changes it: its grade records it too, which is still one difference."""
+    verifier = records.lock.verifiers["score"]
+    verifier.settings["threshold"] = verifier.graded_settings["threshold"] = value
+
+
+@dataclass(frozen=True)
+class Case:
+    row: str
+    change: Callable[[Records], None]
+    key: tuple
+    drift: Drift
+    regrade: bool = False
+
+
+def _set(path: str, value):
+    """A change that sets the attribute at the dotted ``path`` of the records, through any mapping on the way."""
+    *parents, name = path.split(".")
+
+    def change(records):
+        target = records
+        for part in parents:
+            target = target[part] if isinstance(target, dict) else getattr(target, part)
+        if isinstance(target, dict):
+            target[name] = value
+        else:
+            setattr(target, name, value)
+    return change
+
+
+CASES = (
+    Case("task id", _set("lock.intent.task_id", "u"), (), HARD),
+    Case("task version", _set("lock.intent.task_version", 2), (), HARD),
+    Case("task content", _set("lock.intent.content_hash", "sha256:d"), (), HARD),
+    Case("steps as run", _set("lock.intent.steps_hash", "sha256:t"), (), HARD),
+    Case("entity version", lambda r: _read(r, "office", version=2), ("env", "office"), HARD),
+    Case("entity type", lambda r: _read(r, "office", type="mcp_server"), ("env", "office"), HARD),
+    Case("image identity", lambda r: _read(r, "solver-image", image_identity="registry:sha256:h2"),
+         ("artifact", "solver-image"), HARD),
+    Case("read at its latest", lambda r: _read(r, "office", latest=False), ("env", "office"), NEVER),
+    Case("read through an alias", lambda r: _read(r, "solver", alias=True), ("agent", "solver"), NEVER),
+    Case("role model", lambda r: r.lock.intent.roles.update(judge=RoleModel("k", "config_role", "models.example")),
+         ("judge",), HARD),
+    Case("role endpoint host",
+         lambda r: r.lock.intent.roles.update(judge=RoleModel("j", "config_role", "other.example")), ("judge",), SOFT),
+    Case("role model's source", lambda r: r.lock.intent.roles.update(judge=RoleModel("j", "run", "models.example")),
+         ("judge",), NEVER),
+    Case("override", _set("lock.intent.overrides.judge_model", "k"), ("judge_model",), HARD),
+    Case("result rules", _set("lock.intent.result_rules_version", 2), (), HARD, regrade=True),
+    Case("verifier", lambda r: r.lock.verifiers.update(score=replace(r.lock.verifiers["score"], type="rubric")),
+         ("score",), HARD),
+    Case("verifier settings", lambda r: _threshold(r, 0.9), ("score", "threshold"), HARD, regrade=True),
+    Case("verifier settings set while grading",
+         lambda r: r.lock.verifiers["score"].graded_settings.update(model="k"), ("score", "model"), HARD, regrade=True),
+    Case("verifier package", lambda r: r.lock.verifiers.update(score=replace(r.lock.verifiers["score"],
+                                                                             distribution="acme-grades")),
+         ("score",), SOFT),
+    Case("verifier package version",
+         lambda r: r.lock.verifiers.update(score=replace(r.lock.verifiers["score"], version="1.3.0")), ("score",), SOFT),
+    Case("core package", _set("runtime.packages.agentenv-framework", "1.1"), ("agentenv-framework",), SOFT),
+    Case("python", _set("runtime.python", "3.13.1"), (), SOFT),
+    Case("plugin", lambda r: r.runtime.plugins.update({"acme-steps": InstalledPlugin("1.3.0", "index")}),
+         ("acme-steps",), SOFT),
+    Case("plugin install", lambda r: r.runtime.plugins.update({"acme-steps": InstalledPlugin("1.2.0", "editable")}),
+         ("acme-steps",), SOFT),
+    Case("type's package", lambda r: r.runtime.types["task_steps"].update(grade="acme-grades"),
+         ("task_steps", "grade"), SOFT),
+    Case("config found by", _set("runtime.config_selected_by", "environment"), (), NEVER),
+)
+
+
+def test_every_row_has_a_case_and_every_record_field_a_row_or_a_reason():
+    assert {case.row for case in CASES} == {row.name for row in ROWS}
+    fields = {f"{cls.__name__}.{f.name}" for cls in RECORD_CLASSES for f in dataclasses.fields(cls)}
+    in_rows = [name for row in ROWS for name in row.fields]
+    assert len(in_rows) == len(set(in_rows)) and not set(in_rows) & set(NOT_COMPARED)
+    assert set(in_rows) | set(NOT_COMPARED) == fields
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case.row for case in CASES])
+def test_a_change_in_one_row_is_one_difference_of_its_class(case):
+    comparison = compare(_records(), _changed(case.change))
+
+    [difference] = comparison.differences
+    assert (difference.row, difference.key, difference.drift, difference.regrade) == (
+        case.row, case.key, case.drift, case.regrade)
+    assert comparison.like_for_like is (case.drift is not HARD) and comparison.regrade is case.regrade
+
+
+def test_identical_attempts_have_no_differences():
+    comparison = compare(_records(), _records("second", epoch=1))
+    assert (comparison.differences, comparison.not_compared, comparison.like_for_like) == ([], [], True)
+
+
+def test_an_image_put_again_from_an_unchanged_context_is_the_same_image():
+    """Rebuilding an unchanged build context makes a new version of its artifact with the same identity."""
+    comparison = compare(_records(), _changed(lambda r: _read(r, "office-image", version=4)))
+
+    [difference] = comparison.differences
+    assert (difference.row, difference.drift, difference.old, difference.new) == ("entity version", NEVER, 3, 4)
+    assert comparison.like_for_like
+
+
+def test_an_image_at_another_version_with_another_identity_is_hard_drift_in_both_rows():
+    comparison = compare(_records(), _changed(
+        lambda r: _read(r, "office-image", version=4, image_identity="source:sha256:y")))
+
+    assert [(d.row, d.drift) for d in comparison.differences] == [("entity version", HARD), ("image identity", HARD)]
+
+
+def test_an_entity_read_at_two_versions_lists_both_in_order():
+    def change(records):
+        records.lock.reads.append(ReadRecord("agent", "solver", 10, "a2a_agent"))
+
+    differences = compare(_records(), _changed(change)).differences
+    assert [(d.row, d.old, d.new) for d in differences] == [("entity version", 2, (2, 10)),
+                                                            ("read at its latest", True, (False, True))]
+
+
+def test_where_a_run_ran_is_soft_and_each_steps_params_are_their_own_override():
+    def change(records):
+        records.lock.intent.overrides.update(agent_sandbox="modal", step_params={"score": {"threshold": 0.9}})
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.key, d.drift) for d in comparison.differences] == [(("agent_sandbox",), SOFT),
+                                                                  (("step_params", "score"), HARD)]
+
+
+def test_a_verifier_added_is_one_difference_however_many_fields_it_has():
+    def change(records):
+        records.lock.verifiers["late"] = VerifierRecord("grade", "acme-steps", "1.2.0", {"threshold": 0.7}, None)
+
+    [difference] = compare(_records(), _changed(change)).differences
+    assert (difference.row, difference.key, difference.old, difference.new) == ("verifier", ("late",), None, "grade")
+
+
+def test_a_verifier_one_attempt_didnt_grade_is_compared_by_its_starting_settings_alone():
+    """A resume that doesn't rerun a verifier records no graded settings for it, which isn't a difference."""
+    def change(records):
+        records.lock.verifiers["score"] = replace(records.lock.verifiers["score"], graded_settings=None)
+
+    assert compare(_records(), _changed(change)).differences == []
+
+
+def test_an_attempt_that_didnt_finish_is_compared_without_its_reads():
+    def change(records):
+        records.lock.reads = None
+        records.lock.stage = Stage.STARTED
+
+    comparison = compare(_records(), _changed(change))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == ["what each read: attempt 0 of second didn't finish, so its reads aren't "
+                                       "recorded"]
+
+
+@pytest.mark.parametrize("gap, change, row", [
+    ("an unpinned harness version: the agent's image rebuilt with another one",
+     lambda r: _read(r, "solver-image", image_identity="registry:sha256:h2"), "image identity"),
+    ("an unpinned effort: one run pins it",
+     lambda r: r.lock.intent.overrides.update(agent_effort="high"), "override"),
+    ("an unrecorded macOS build: the computer's image differs",
+     lambda r: r.lock.reads.append(ReadRecord("artifact", "macos-15", 1, "computer", image_identity="registry:sha256:m")),
+     "entity version"),
+], ids=["harness version", "effort", "macos build"])
+def test_the_run_manifest_gaps_each_show_up_as_a_hard_difference(gap, change, row):
+    comparison = compare(_records(), _changed(change))
+    assert row in {d.row for d in comparison.differences} and not comparison.like_for_like, gap
+
+
+def test_an_instances_records_by_attempt_and_its_latest_by_default():
+    first, later = _records(epoch=0), _records(epoch=2)
+    instance = TaskInstance(instance_id="i", task_id="t", task_version=1, status="completed", current_step=1,
+                            total_steps=1, runtimes=[first.runtime, later.runtime],
+                            run_locks=[first.lock, later.lock, replace(first.lock, attempt_epoch=5)])
+
+    assert Records.epochs(instance) == [0, 2]
+    assert Records.of(instance).attempt_epoch == 2 and Records.of(instance, 0).attempt_epoch == 0
+    with pytest.raises(LookupError, match="no records of attempt 5"):
+        Records.of(instance, 5)

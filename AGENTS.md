@@ -503,7 +503,12 @@ orchestrators call it the same way. What callers rely on:
   writes don't check, nor these theirs (on DynamoDB, which conditions a write on the whole item, one still retries the
   other); the store keeps the finished record whichever lands last, and a resume adds its own. An instance leaves out,
   with a warning, a record this version can't read. A worker that runs a task's steps itself enters `run_recorded`
-  around them, once per attempt in the process that runs them all, as it sets `run_pins`.
+  around them, once per attempt in the process that runs them all, as it sets `run_pins`. `task/drift.py` classes every
+  difference between two attempts' records by the lock table (`compare`, its rows `ROWS`, every record field in one or
+  in `NOT_COMPARED`): `hard` when they ran different things, `regrade` too for the result rules or a verifier's
+  settings, `soft` for code meant to change under a run, as an upgraded package, and `never`, as how a version was asked
+  for; an image's identity, not its artifact's version, says whether it changed. `agent-env task diff` lists the
+  differences, exiting 1 on hard drift.
 - A runner that must hear from a long step puts a zero-argument callable at
   `context.metadata[HEARTBEAT_KEY]` (`task_step/context.py`); a step that blocks for long calls
   `context.heartbeat()`, a no-op without one. The key is in `_REDACTED_KEYS`, so it is never persisted.

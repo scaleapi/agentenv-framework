@@ -1,0 +1,288 @@
+"""Which differences between two attempts' run records (``agent_env.task.run_records``) matter, by the lock table: a row
+per thing a run records, each with its class (``Drift``). ``hard``: the two ran different things, so a resume or a rerun
+across them isn't like for like; a change of the result rules or of a verifier's settings is also ``regrade``, as their
+grades can't be compared until one is regraded under the other's rules. ``soft``: the code that ran differed in a way
+meant to change under a run, as an upgraded package, which only warns. ``never``: recorded, and never drift, as how a
+version was asked for. Every field of the records is in a row or in ``NOT_COMPARED``.
+
+An image's identity, not its artifact's version, says whether it changed: an image read at another version with the same
+identity is the same image, so its version's change is ``never``. A row that reports a thing added or removed, a
+verifier, a role or a plugin, is the only one that does; the rows of that thing's other fields compare it only where
+both attempts have it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Callable, Iterable, Mapping, Optional
+
+from agent_env.task.run_records import ReadRecord, RunLock, RunRuntime
+from agent_env.task.store import TaskInstance
+
+Key = tuple[str, ...]
+
+# Overrides of where a run's sandboxes run, not of what runs in them, which the image identities record.
+_PLACEMENT_OVERRIDES = frozenset({"agent_sandbox", "env_sandbox"})
+# The override that holds each step's own, by step id (``TaskStep.step_param_overrides``).
+_STEP_PARAMS = "step_params"
+
+
+class Drift(StrEnum):
+    HARD = "hard"
+    SOFT = "soft"
+    NEVER = "never"
+
+
+@dataclass(frozen=True)
+class Records:
+    """One attempt's records: the runtime and the lock it keeps on its instance, by its ``attempt_epoch``."""
+
+    instance_id: str
+    runtime: RunRuntime
+    lock: RunLock
+
+    @property
+    def attempt_epoch(self) -> int:
+        return self.lock.attempt_epoch
+
+    @staticmethod
+    def epochs(instance: TaskInstance) -> list[int]:
+        """The attempts of ``instance`` that recorded both a runtime and a lock, oldest first."""
+        return sorted({r.attempt_epoch for r in instance.runtimes} & {lock.attempt_epoch for lock in instance.run_locks})
+
+    @classmethod
+    def of(cls, instance: TaskInstance, attempt_epoch: Optional[int] = None) -> Records:
+        """The records of ``instance``'s attempt that started under ``attempt_epoch``, its latest by default."""
+        epochs = cls.epochs(instance)
+        if not epochs:
+            raise LookupError(f"instance {instance.instance_id} has no run records")
+        epoch = epochs[-1] if attempt_epoch is None else attempt_epoch
+        if epoch not in epochs:
+            raise LookupError(f"instance {instance.instance_id} has no records of attempt {epoch}; it has {epochs}")
+        runtime = next(r for r in instance.runtimes if r.attempt_epoch == epoch)
+        lock = next(lock for lock in instance.run_locks if lock.attempt_epoch == epoch)
+        return cls(instance.instance_id, runtime, lock)
+
+    def to_dict(self) -> dict:
+        return {"instance_id": self.instance_id, "attempt_epoch": self.attempt_epoch, "stage": str(self.lock.stage)}
+
+
+@dataclass(frozen=True)
+class Difference:
+    """One difference between two attempts' records: the lock-table ``row`` it's in, the ``key`` within the row that
+    differs (empty for a row of one value), the first attempt's value and the second's, None where one has none, its
+    class, and ``regrade`` for a hard difference in the result rules or a verifier's settings."""
+
+    row: str
+    key: Key
+    old: Any
+    new: Any
+    drift: Drift
+    regrade: bool = False
+
+    def to_dict(self) -> dict:
+        return {"row": self.row, "key": list(self.key), "old": self.old, "new": self.new, "drift": str(self.drift),
+                "regrade": self.regrade}
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """Every difference between attempts ``a`` and ``b``, in lock-table order, and what couldn't be compared, as what
+    an attempt that didn't finish read."""
+
+    a: Records
+    b: Records
+    differences: list[Difference]
+    not_compared: list[str]
+
+    def of(self, drift: Drift) -> list[Difference]:
+        return [d for d in self.differences if d.drift is drift]
+
+    @property
+    def like_for_like(self) -> bool:
+        """Whether the two ran the same thing: no hard difference."""
+        return not self.of(Drift.HARD)
+
+    @property
+    def regrade(self) -> bool:
+        """Whether their grades are under different rules, which a regrade would put on one."""
+        return any(d.regrade for d in self.differences)
+
+    def to_dict(self) -> dict:
+        return {"a": self.a.to_dict(), "b": self.b.to_dict(), "like_for_like": self.like_for_like,
+                "regrade": self.regrade, "differences": [d.to_dict() for d in self.differences],
+                "not_compared": list(self.not_compared)}
+
+
+@dataclass(frozen=True)
+class _Row:
+    """A lock-table row: the record ``fields`` it covers, as ``Class.field``; its class; its values in an attempt's
+    records by key, None when the attempt didn't record them; and, for a row whose class or reach depends on the key,
+    ``classify`` and ``compared``."""
+
+    name: str
+    fields: tuple[str, ...]
+    drift: Drift
+    values: Callable[[Records], Optional[Mapping[Key, Any]]]
+    regrade: bool = False
+    classify: Optional[Callable[[Key, Records, Records], Drift]] = None
+    compared: Optional[Callable[[Key, Records, Records], bool]] = None
+
+
+def compare(a: Records, b: Records) -> Comparison:
+    """Every difference between the records of attempts ``a`` and ``b``, each classed by its lock-table row."""
+    differences: list[Difference] = []
+    unread = [records for records in (a, b) if records.lock.reads is None]
+    for row in ROWS:
+        old, new = row.values(a), row.values(b)
+        if old is None or new is None:
+            continue
+        for key in sorted(old.keys() | new.keys()):
+            if row.compared is not None and not row.compared(key, a, b):
+                continue
+            before, after = old.get(key), new.get(key)
+            if before == after:
+                continue
+            drift = row.classify(key, a, b) if row.classify is not None else row.drift
+            differences.append(Difference(row.name, key, before, after, drift, row.regrade and drift is Drift.HARD))
+    not_compared = [f"what each read: attempt {r.attempt_epoch} of {r.instance_id} didn't finish, so its reads aren't "
+                    "recorded" for r in unread]
+    return Comparison(a, b, differences, not_compared)
+
+
+def _one(value: Any) -> dict[Key, Any]:
+    return {(): value}
+
+
+def _by_entity(records: Records, field_name: str, *, known: bool = False) -> Optional[dict[Key, Any]]:
+    """Each entity the attempt read, by kind and id, with the value of ``field_name``, or the values, in order, across
+    the versions of it it read, those that are None left out when ``known``; None when its reads aren't recorded."""
+    reads: Optional[Iterable[ReadRecord]] = records.lock.reads
+    if reads is None:
+        return None
+    found: dict[Key, set] = {}
+    for read in reads:
+        value = getattr(read, field_name)
+        if known and value is None:
+            continue
+        found.setdefault((read.kind, read.id), set()).add(value)
+    return {key: values.pop() if len(values) == 1 else tuple(sorted(values, key=lambda v: (v is None, v)))
+            for key, values in found.items()}
+
+
+def _version_drift(key: Key, a: Records, b: Records) -> Drift:
+    identities = [(_by_entity(records, "image_identity", known=True) or {}).get(key) for records in (a, b)]
+    return Drift.NEVER if identities[0] and identities[0] == identities[1] else Drift.HARD
+
+
+def _overrides(records: Records) -> dict[Key, Any]:
+    """The run's overrides by name, a step's ``step_params`` by the step's id."""
+    values: dict[Key, Any] = {}
+    for name, value in records.lock.intent.overrides.items():
+        if name == _STEP_PARAMS and isinstance(value, Mapping):
+            values.update({(name, str(step)): params for step, params in value.items()})
+        else:
+            values[(name,)] = value
+    return values
+
+
+def _override_drift(key: Key, a: Records, b: Records) -> Drift:
+    return Drift.SOFT if key[0] in _PLACEMENT_OVERRIDES else Drift.HARD
+
+
+def _in_both(of: Callable[[Records], Mapping[str, Any]]) -> Callable[[Key, Records, Records], bool]:
+    """Compare a key only where both attempts have the thing its first part names."""
+    return lambda key, a, b: key[0] in of(a) and key[0] in of(b)
+
+
+def _verifiers(records: Records) -> Mapping[str, Any]:
+    return records.lock.verifiers
+
+
+def _graded(records: Records) -> Mapping[str, Any]:
+    return {step: v for step, v in records.lock.verifiers.items() if v.graded_settings is not None}
+
+
+def _roles(records: Records) -> Mapping[str, Any]:
+    return records.lock.intent.roles
+
+
+def _plugins(records: Records) -> Mapping[str, Any]:
+    return records.runtime.plugins
+
+
+def _settings(records: Records) -> dict[Key, Any]:
+    return {(step, name): value for step, verifier in records.lock.verifiers.items()
+            for name, value in verifier.settings.items()}
+
+
+def _set_while_grading(records: Records) -> dict[Key, Any]:
+    """Each verifier's settings its grading set or changed, as a judge's model it resolves as it calls: those its
+    grade records otherwise than it started with, which the starting settings' row already compares."""
+    return {(step, name): value for step, verifier in records.lock.verifiers.items()
+            for name, value in (verifier.graded_settings or {}).items()
+            if name not in verifier.settings or verifier.settings[name] != value}
+
+
+ROWS: tuple[_Row, ...] = (
+    _Row("task id", ("RunIntent.task_id",), Drift.HARD, lambda r: _one(r.lock.intent.task_id)),
+    _Row("task version", ("RunIntent.task_version",), Drift.HARD, lambda r: _one(r.lock.intent.task_version)),
+    _Row("task content", ("RunIntent.content_hash",), Drift.HARD, lambda r: _one(r.lock.intent.content_hash)),
+    _Row("steps as run", ("RunIntent.steps_hash",), Drift.HARD, lambda r: _one(r.lock.intent.steps_hash)),
+    _Row("entity version", ("ReadRecord.kind", "ReadRecord.id", "ReadRecord.version"), Drift.HARD,
+         lambda r: _by_entity(r, "version"), classify=_version_drift),
+    _Row("entity type", ("ReadRecord.type",), Drift.HARD, lambda r: _by_entity(r, "type")),
+    _Row("image identity", ("ReadRecord.image_identity",), Drift.HARD,
+         lambda r: _by_entity(r, "image_identity", known=True)),
+    _Row("read at its latest", ("ReadRecord.latest",), Drift.NEVER, lambda r: _by_entity(r, "latest")),
+    _Row("read through an alias", ("ReadRecord.alias",), Drift.NEVER, lambda r: _by_entity(r, "alias")),
+    _Row("role model", ("RoleModel.model",), Drift.HARD,
+         lambda r: {(name,): role.model for name, role in r.lock.intent.roles.items()}),
+    _Row("role endpoint host", ("RoleModel.endpoint_host",), Drift.SOFT,
+         lambda r: {(name,): role.endpoint_host for name, role in r.lock.intent.roles.items()},
+         compared=_in_both(_roles)),
+    _Row("role model's source", ("RoleModel.source",), Drift.NEVER,
+         lambda r: {(name,): role.source for name, role in r.lock.intent.roles.items()}, compared=_in_both(_roles)),
+    _Row("override", ("RunIntent.overrides",), Drift.HARD, _overrides, classify=_override_drift),
+    _Row("result rules", ("RunIntent.result_rules_version",), Drift.HARD,
+         lambda r: _one(r.lock.intent.result_rules_version), regrade=True),
+    _Row("verifier", ("VerifierRecord.type",), Drift.HARD,
+         lambda r: {(step,): v.type for step, v in r.lock.verifiers.items()}),
+    _Row("verifier settings", ("VerifierRecord.settings",), Drift.HARD, _settings, regrade=True,
+         compared=_in_both(_verifiers)),
+    _Row("verifier settings set while grading", ("VerifierRecord.graded_settings",), Drift.HARD, _set_while_grading,
+         regrade=True, compared=_in_both(_graded)),
+    _Row("verifier package", ("VerifierRecord.distribution",), Drift.SOFT,
+         lambda r: {(step,): v.distribution for step, v in r.lock.verifiers.items()}, compared=_in_both(_verifiers)),
+    _Row("verifier package version", ("VerifierRecord.version",), Drift.SOFT,
+         lambda r: {(step,): v.version for step, v in r.lock.verifiers.items()}, compared=_in_both(_verifiers)),
+    _Row("core package", ("RunRuntime.packages",), Drift.SOFT,
+         lambda r: {(name,): version for name, version in r.runtime.packages.items()}),
+    _Row("python", ("RunRuntime.python",), Drift.SOFT, lambda r: _one(r.runtime.python)),
+    _Row("plugin", ("InstalledPlugin.version",), Drift.SOFT,
+         lambda r: {(name,): plugin.version for name, plugin in r.runtime.plugins.items()}),
+    _Row("plugin install", ("InstalledPlugin.origin",), Drift.SOFT,
+         lambda r: {(name,): plugin.origin for name, plugin in r.runtime.plugins.items()},
+         compared=_in_both(_plugins)),
+    _Row("type's package", ("RunRuntime.types",), Drift.SOFT,
+         lambda r: {(group, name): found for group, types in r.runtime.types.items() for name, found in types.items()}),
+    _Row("config found by", ("RunRuntime.config_selected_by",), Drift.NEVER,
+         lambda r: _one(r.runtime.config_selected_by)),
+)
+
+# The record fields no row compares, and why.
+NOT_COMPARED: Mapping[str, str] = {
+    "RunRuntime.attempt_epoch": "it names the attempt",
+    "RunLock.attempt_epoch": "it names the attempt",
+    "RunRuntime.stage": "whether the attempt finished says what was recorded, not what ran",
+    "RunLock.stage": "whether the attempt finished says what was recorded, not what ran",
+    "RunRuntime.record_version": "the shape the record was written in",
+    "RunLock.record_version": "the shape the record was written in",
+    "RunIntent.pins": "the versions the run was told to read, which its reads show",
+    "RunRuntime.plugins": "compared by each plugin's fields",
+    "RunLock.intent": "compared by its fields",
+    "RunIntent.roles": "compared by each role's fields",
+    "RunLock.verifiers": "compared by each verifier's fields",
+    "RunLock.reads": "compared by each read's fields",
+}
