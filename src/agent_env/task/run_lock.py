@@ -15,7 +15,9 @@ a retry starts within the run belongs to the entry before it, since the same pro
   (``entity.pins.recording``), each image with its identity, so a rebuild of an unchanged context reads as the same.
 
 Both are written when the run starts and again, with what it read, when it ends, however it ends, so a run that dies
-midway keeps what it started with. A write that fails is logged, never failing the run. ``Task.run`` records them
+midway keeps what it started with. A write that fails is logged, never failing the run, and neither adds a point where
+a cancel can land outside the run's own handling of one: the start is written as the run is registered, in step, and
+the end on a thread the run doesn't wait for, so it may land just after the run returns. ``Task.run`` records them
 through ``run_recorded``; a worker that runs a task's steps itself enters ``run_recorded`` around them the same way.
 Reads made on a thread that doesn't carry the run's context, as the computer composer's pool, aren't listed.
 """
@@ -144,8 +146,9 @@ def read_entries(reads: Sequence[Read]) -> list[dict[str, Any]]:
 async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence[TaskStep],
                        context: TaskStepContext, attempt_epoch: int) -> AsyncIterator[None]:
     """Record the attempt's start on ``instance_id``, list every entity the block reads, and record that when the block
-    ends, however it ends. Without an instance, as when registering the run failed, the block runs unrecorded."""
-    started = await asyncio.to_thread(_started, instance_id, task, steps, context, attempt_epoch) if instance_id else None
+    ends, however it ends. Without an instance, as when registering the run failed, the block runs unrecorded. Neither
+    write is awaited, so the block's cancel and its end are the run's own."""
+    started = _started(instance_id, task, steps, context, attempt_epoch) if instance_id else None
     if started is None:
         yield
         return
@@ -159,8 +162,19 @@ async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence
             except Exception:
                 logger.warning("The reads of attempt %s of %s couldn't be recorded", attempt_epoch, instance_id,
                                exc_info=True)
-            else:  # a cancel can't stop the record: the write runs on, as the run's other end writes do
-                await asyncio.shield(asyncio.to_thread(record_run_lock, instance_id, runtime, lock))
+            else:
+                _write_unawaited(instance_id, runtime, lock)
+
+
+_UNAWAITED: set[asyncio.Future] = set()
+
+
+def _write_unawaited(instance_id: str, runtime: dict[str, Any], lock: dict[str, Any]) -> None:
+    """Write the attempt's entries on a thread the run doesn't wait for, held here until it ends; ``asyncio.run``'s
+    shutdown waits for it, and a write that fails is logged by ``record_run_lock``."""
+    writing = asyncio.get_running_loop().run_in_executor(None, record_run_lock, instance_id, runtime, lock)
+    _UNAWAITED.add(writing)
+    writing.add_done_callback(_UNAWAITED.discard)
 
 
 def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context: TaskStepContext,
