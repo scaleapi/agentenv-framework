@@ -15,12 +15,14 @@ stream, and returns a structured result.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import signal
 import sqlite3
 import threading
@@ -31,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from aiohttp import ClientSession, ClientTimeout, web
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -546,7 +549,9 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
     tool_calls = steps = 0
     attempts = 1
     first_failure: str | None = None
-    async with model_relay(_base_url(os.environ).removesuffix("/v1"), calls, rewrite=env_date_rewrite) as relay:
+    async with (model_relay(_base_url(os.environ).removesuffix("/v1"), calls, rewrite=env_date_rewrite) as relay,
+                _tool_files_relay(kwargs.get("mcp_servers")) as mcp_servers):
+        kwargs["mcp_servers"] = mcp_servers
         result = await _run_opencode(prompt, context_id, base_url=relay, timeout_s=timeout_s, max_turns=max_turns,
                                      **feeding, **kwargs)
         while True:
@@ -1036,3 +1041,116 @@ def _join_tags(configured: str, run: str) -> str:
 
 # The CLI's own web tools: what a deploy_agent web_tools False denies.
 _WEB_TOOLS = ("websearch", "webfetch")
+
+
+@contextlib.asynccontextmanager
+async def _tool_files_relay(mcp_servers: dict[str, dict] | None):
+    """The turn's MCP servers, reached through a loopback relay that passes every request and answer on as it is but
+    for a tool result's embedded file whose bytes are text, which goes as a text resource (``_text_files``).
+    opencode-ai 1.17.18 drops a file of any type but an image or a PDF ("Binary MCP resource omitted"), and gives a PDF
+    only to a model that declares pdf input, so a tool's text file (a .txt, a .csv, a "PDF" that is text) never reached
+    the model; a text resource's text goes into the tool result. Yields the servers, their urls at the relay."""
+    if not mcp_servers:
+        yield mcp_servers
+        return
+    token = secrets.token_hex(16)
+    names = list(mcp_servers)
+    async with ClientSession(timeout=ClientTimeout(total=None), auto_decompress=False) as client:
+        async def forward(request: web.Request) -> web.StreamResponse:
+            index = request.match_info["index"]
+            if request.match_info["token"] != token or not index.isdigit() or int(index) >= len(names):
+                raise web.HTTPNotFound()
+            headers = {k: v for k, v in request.headers.items() if k.lower() not in _RELAY_REQUEST_DROP}
+            headers["Accept-Encoding"] = "identity"
+            async with client.request(request.method, mcp_servers[names[int(index)]]["url"], params=request.query,
+                                      data=await request.read(), headers=headers) as answer:
+                response = web.StreamResponse(status=answer.status, headers={
+                    k: v for k, v in answer.headers.items() if k.lower() not in _RELAY_ANSWER_DROP})
+                await response.prepare(request)
+                if answer.content_type == "text/event-stream":
+                    pending = b""
+                    async for chunk in answer.content.iter_any():
+                        pending += chunk
+                        *events, pending = re.split(rb"(?<=\n\n)|(?<=\r\n\r\n)", pending)
+                        for event in events:
+                            await response.write(_sse_with_text_files(event))
+                    if pending:
+                        await response.write(_sse_with_text_files(pending))
+                elif answer.content_type == "application/json":
+                    await response.write(_json_with_text_files(await answer.read()))
+                else:
+                    async for chunk in answer.content.iter_any():
+                        await response.write(chunk)
+                await response.write_eof()
+                return response
+
+        app = web.Application(client_max_size=_RELAY_MAX_REQUEST_BYTES)
+        app.router.add_route("*", "/{token}/{index}", forward)
+        runner = web.AppRunner(app, access_log=None)  # one line per tool call would bury the agent's log
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            yield {name: {**mcp_servers[name], "url": f"http://127.0.0.1:{port}/{token}/{i}"} for i, name in enumerate(names)}
+        finally:
+            await runner.cleanup()
+
+
+_RELAY_REQUEST_DROP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive", "accept-encoding"}
+_RELAY_ANSWER_DROP = {"content-length", "transfer-encoding", "connection", "content-encoding"}
+_RELAY_MAX_REQUEST_BYTES = 256 * 1024 * 1024
+# The most of a tool file's text a tool result carries.
+_TOOL_FILE_TEXT_LIMIT = 200_000
+
+
+def _json_with_text_files(body: bytes) -> bytes:
+    """A JSON answer (a JSON-RPC message, or a batch of them) with ``_text_files`` applied; as it came if unchanged."""
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return body
+    changed = [_text_files(message) for message in (answer if isinstance(answer, list) else [answer])]
+    return json.dumps(answer).encode() if any(changed) else body
+
+
+def _sse_with_text_files(event: bytes) -> bytes:
+    """One server-sent event with its JSON-RPC data put through ``_text_files``; as it came if unchanged."""
+    lines = event.splitlines()
+    data = [line[5:].removeprefix(b" ") for line in lines if line.startswith(b"data:")]
+    try:
+        message = json.loads(b"\n".join(data)) if data else None
+    except ValueError:
+        return event
+    if not _text_files(message):
+        return event
+    end = b"\r\n" if event.endswith(b"\r\n") else b"\n"
+    kept = [line for line in lines if line and not line.startswith(b"data:")]
+    return end.join([*kept, b"data: " + json.dumps(message).encode()]) + end + end
+
+
+def _text_files(message) -> bool:
+    """Turn each embedded file of a tool result whose bytes are text (not an image or a real PDF) into a text
+    resource, in place; whether any was."""
+    result = message.get("result") if isinstance(message, dict) else None
+    content = result.get("content") if isinstance(result, dict) else None
+    changed = False
+    for item in content if isinstance(content, list) else []:
+        resource = item.get("resource") if isinstance(item, dict) and item.get("type") == "resource" else None
+        if not isinstance(resource, dict) or not isinstance(resource.get("blob"), str):
+            continue
+        if str(resource.get("mimeType") or "").startswith("image/"):
+            continue
+        try:
+            raw = base64.b64decode(resource["blob"])
+            text = None if raw.startswith(b"%PDF") else raw.decode("utf-8")
+        except ValueError:  # bad base64 (binascii.Error) or bytes that aren't UTF-8 (UnicodeDecodeError)
+            text = None
+        if text is None:
+            continue
+        shown = text[:_TOOL_FILE_TEXT_LIMIT]
+        rest = f"\n[{len(text) - len(shown)} more characters not shown]" if len(shown) < len(text) else ""
+        del resource["blob"]
+        resource["text"] = shown + rest
+        changed = True
+    return changed

@@ -1,0 +1,153 @@
+"""A tool result's embedded file reaches the model: opencode-ai 1.17.18 drops a file of any type but an image or a PDF
+("Binary MCP resource omitted"), and gives a PDF only to a model that declares pdf input, so each turn reaches its MCP
+servers through a loopback relay that sends a file whose bytes are text as a text resource, which the CLI puts in the
+tool result."""
+import asyncio
+import base64
+import contextlib
+import json
+
+import pytest
+from aiohttp import ClientSession, web
+
+from tst.unit.agents.opencode.agent import opencode_bridge
+
+TEXT = "Invoice 42: total due 100.00\n"
+
+
+def _result(*content, id_: int = 1) -> dict:
+    return {"jsonrpc": "2.0", "id": id_, "result": {"content": [{"type": "text", "text": '{"filename": "a"}'}, *content]}}
+
+
+def _blob(data: bytes, mime: str = "application/pdf") -> dict:
+    return {"type": "resource", "resource": {"uri": "mail:///attachment/a1", "mimeType": mime,
+                                             "blob": base64.b64encode(data).decode()}}
+
+
+def _resource(message: dict) -> dict:
+    return message["result"]["content"][1]["resource"]
+
+
+def test_a_file_whose_bytes_are_text_becomes_a_text_resource():
+    for mime in ("application/pdf", "text/plain", "text/csv"):
+        message = _result(_blob(TEXT.encode(), mime))
+
+        assert opencode_bridge._text_files(message) is True
+        assert _resource(message) == {"uri": "mail:///attachment/a1", "mimeType": mime, "text": TEXT}
+
+
+def test_a_real_pdf_an_image_and_binary_bytes_are_left_as_they_came():
+    for data, mime in ((b"%PDF-1.7 bytes", "application/pdf"), (TEXT.encode(), "image/png"),
+                       (b"\xff\xfe\x00bytes", "application/octet-stream")):
+        message = _result(_blob(data, mime))
+        before = json.dumps(message)
+
+        assert opencode_bridge._text_files(message) is False
+        assert json.dumps(message) == before
+
+
+def test_a_long_text_file_is_cut_with_a_note():
+    message = _result(_blob(("a" * (opencode_bridge._TOOL_FILE_TEXT_LIMIT + 5)).encode()))
+
+    opencode_bridge._text_files(message)
+
+    assert _resource(message)["text"].endswith("\n[5 more characters not shown]")
+
+
+def test_a_json_answer_and_a_batch_are_rewritten_and_others_left_as_they_came():
+    single = json.dumps(_result(_blob(TEXT.encode()))).encode()
+    batch = json.dumps([_result(_blob(TEXT.encode()), id_=1), {"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}]).encode()
+    other = json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"tools": []}}).encode()
+
+    assert _resource(json.loads(opencode_bridge._json_with_text_files(single)))["text"] == TEXT
+    assert _resource(json.loads(opencode_bridge._json_with_text_files(batch))[0])["text"] == TEXT
+    assert opencode_bridge._json_with_text_files(other) is other
+    assert opencode_bridge._json_with_text_files(b"not json") == b"not json"
+
+
+def test_an_event_keeps_its_other_fields_and_line_ends():
+    data = json.dumps(_result(_blob(TEXT.encode())))
+    for end in (b"\n", b"\r\n"):
+        event = b"event: message" + end + b"id: 7" + end + b"data: " + data.encode() + end + end
+
+        out = opencode_bridge._sse_with_text_files(event)
+
+        lines = out.split(end)
+        assert lines[:2] == [b"event: message", b"id: 7"] and out.endswith(end + end)
+        assert _resource(json.loads(lines[2].removeprefix(b"data: ")))["text"] == TEXT
+    keepalive = b": ping\n\n"
+    assert opencode_bridge._sse_with_text_files(keepalive) is keepalive
+
+
+@pytest.mark.usefixtures("socket_enabled")
+def test_the_relay_rewrites_tool_files_and_passes_the_rest_on():
+    async def scenario():
+        seen = []
+        message = json.dumps(_result(_blob(TEXT.encode())))
+
+        async def upstream(request: web.Request) -> web.StreamResponse:
+            seen.append((request.method, request.headers.get("Mcp-Session-Id"), await request.read()))
+            if request.method == "GET":
+                return web.Response(text="plain", content_type="text/plain", headers={"Mcp-Session-Id": "s1"})
+            if request.query.get("as") == "json":
+                return web.Response(text=message, content_type="application/json", headers={"Mcp-Session-Id": "s1"})
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Mcp-Session-Id": "s1"})
+            await response.prepare(request)
+            event = f"event: message\ndata: {message}\n\n".encode()
+            for piece in (event[:10], event[10:-1], event[-1:] + b": ping\n\n"):  # split across chunks
+                await response.write(piece)
+            await response.write_eof()
+            return response
+
+        app = web.Application()
+        app.router.add_route("*", "/mcp", upstream)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/mcp"
+        try:
+            servers = {"env": {"url": url, "headers": {"X-Role": "r"}}}
+            async with opencode_bridge._tool_files_relay(servers) as relayed, ClientSession() as client:
+                assert relayed["env"]["headers"] == {"X-Role": "r"} and relayed["env"]["url"] != url
+                at = relayed["env"]["url"]
+                async with client.post(at, data=b'{"call": 1}', headers={"Mcp-Session-Id": "s1"}) as answer:
+                    streamed = await answer.read()
+                    assert answer.headers["Mcp-Session-Id"] == "s1"
+                async with client.post(at + "?as=json", data=b"{}") as answer:
+                    as_json = await answer.read()
+                async with client.get(at) as answer:
+                    assert await answer.text() == "plain"
+                async with client.get(at.rsplit("/", 2)[0] + "/wrong/0") as answer:
+                    assert answer.status == 404
+        finally:
+            await runner.cleanup()
+        return seen, streamed, as_json
+
+    seen, streamed, as_json = asyncio.run(scenario())
+
+    assert seen[0] == ("POST", "s1", b'{"call": 1}')
+    event, ping = streamed.split(b"\n\n")[:2]
+    assert ping == b": ping"
+    assert _resource(json.loads(event.split(b"\n")[1].removeprefix(b"data: ")))["text"] == TEXT
+    assert _resource(json.loads(as_json))["text"] == TEXT
+
+
+@pytest.mark.usefixtures("socket_enabled")
+def test_every_turn_gives_the_cli_its_mcp_servers_through_the_relay(monkeypatch):
+    seen = {}
+
+    @contextlib.asynccontextmanager
+    async def relay(upstream, calls, **options):
+        yield "http://relay"
+
+    async def turn(prompt, context_id, **kwargs):
+        seen.update(kwargs)
+        return opencode_bridge.OpencodeResult(response="", tool_call_count=0, session_id=None)
+
+    monkeypatch.setattr(opencode_bridge, "model_relay", relay)
+    monkeypatch.setattr(opencode_bridge, "_run_opencode", turn)
+
+    asyncio.run(opencode_bridge.run_opencode("go", "ctx", web_tools=True, mcp_servers={"env": {"url": "http://gw:1/mcp"}}))
+
+    assert seen["mcp_servers"]["env"]["url"].startswith("http://127.0.0.1:")
