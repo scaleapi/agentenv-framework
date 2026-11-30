@@ -1,4 +1,4 @@
-"""A price source for tests, built from ``[prices]`` as any is: the models and rates its config lists, each with its
+"""A price source for tests, built from ``[model_prices]`` as any is: the models and rates its config lists, each with its
 service tiers' rates under ``service_tiers``, named ``source``; with ``fail``, every lookup raises, as a source whose
 copy can't be read would. Changing ``models`` is the source refreshing, which its ``pinned`` copies don't see."""
 

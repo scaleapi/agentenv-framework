@@ -89,12 +89,12 @@ impl = "agent_env.runner.local_runner:LocalRunner"
 [runner.config]
 workers = 2
 
-# List prices tried before the price map LiteLLM bundles, which prices alone without this table. The class is a
+# Model list prices tried before the price map LiteLLM bundles, which prices alone without this table. The class is a
 # PriceSource (agent_env.config.model_pricing) built with from_config(**config).
-# [prices]
+# [model_prices]
 # impl = "my_package.prices:CatalogPrices"
 #
-# [prices.config]
+# [model_prices.config]
 # refresh_s = 3600
 
 # [gateway]

@@ -169,7 +169,7 @@ async def test_a_response_naming_no_tier_records_none(monkeypatch, endpoint):
 @pytest.mark.asyncio
 async def test_a_call_no_one_billed_is_priced_from_the_configured_source_before_the_map(monkeypatch, endpoint):
     config = install_model_config(monkeypatch, base_url=endpoint + "/v1", api_key="configured-key")
-    monkeypatch.setattr(config, "_prices", StubPrices({"qwen3:8b": {"input": 2.0, "output": 8.0}}, source="catalog@7"))
+    monkeypatch.setattr(config, "_model_prices", StubPrices({"qwen3:8b": {"input": 2.0, "output": 8.0}}, source="catalog@7"))
     _Endpoint.usage = _OPENAI_USAGE
     route = model_call.resolve_route("qwen3:8b", api_key=None, api_base=None, who="judge", key_how=_HOW)
 

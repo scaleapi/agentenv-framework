@@ -84,7 +84,7 @@ or one of them only where it is used.
 - `[model.headers]` go with every call to the configured endpoint and nowhere else: `extra_headers` on
   agent-env's own calls, `LITELLM_EXTRA_HEADERS` (JSON, written by core, never read) for agents and the
   unit-test verifier. On `sail_vm` with `inject_model_key`, Sail sets them at egress like the key.
-- Usage is priced from list prices (`config/model_pricing.py`, `configured_prices`): first the source `[prices]`
+- Usage is priced from list prices (`config/model_pricing.py`, `configured_prices`): first the source `[model_prices]`
   names, if any (`impl = "module:Class"`, a `PriceSource` built with `from_config(**config)`, each lookup its model's
   `ModelPrice` and the source's own name for `cost_source`), then the price map the installed LiteLLM bundles, read
   without importing LiteLLM, which would fetch a newer map from the network. Without the table the map prices alone,
@@ -314,7 +314,7 @@ Per trainer:
 Out-of-tree code plugs in either through `config.toml`, as a `module:Class` pointer constructed with
 `from_config(**config)`, or as an entry point of an installed package:
 
-- `[stores.document|object|image|secret]`, `[runner]`, `[prices]`, `[sandbox.providers.<name>]`,
+- `[stores.document|object|image|secret]`, `[runner]`, `[model_prices]`, `[sandbox.providers.<name>]`,
   `[state.providers.<name>]`, `[explorer.plugins]`: one implementation each.
 - `[envs]`, `[artifacts]`, `[task_steps]` with `impls = ["module:Class", ...]`: extra classes for the
   registries. The identity is the class's `type` (a `ClassVar` on envs and steps, the Pydantic `type`

@@ -1,4 +1,4 @@
-"""Where usage is priced from: the source ``[prices]`` configures, then LiteLLM's map, then an agent's own figure, then
+"""Where usage is priced from: the source ``[model_prices]`` configures, then LiteLLM's map, then an agent's own figure, then
 nothing. A source that can't be built, or that raises, leaves the map pricing, with a warning, and never fails the
 step whose usage is priced. Every pricing site (a prompt step's entries, a judge's calls, core's own calls) reads it
 through ``configured_prices``."""
@@ -32,13 +32,13 @@ def _configure(monkeypatch, tmp_path, prices: str) -> None:
 
 
 STUB = f'''
-[prices]
+[model_prices]
 impl = "tst.util.price_sources:StubPrices"
 
-[prices.config]
+[model_prices.config]
 source = "catalog@7"
 
-[prices.config.models."{UNLISTED}"]
+[model_prices.config.models."{UNLISTED}"]
 input = 2.0
 output = 8.0
 '''
@@ -108,8 +108,8 @@ def test_a_configured_source_that_raises_warns_once_however_often_usage_is_price
 
 
 @pytest.mark.parametrize("prices", [
-    '[prices]\nimpl = "nowhere.at_all:Prices"\n',
-    '[prices]\nimpl = "tst.util.price_sources:StubPrices"\n[prices.config]\nunknown = 1\n',
+    '[model_prices]\nimpl = "nowhere.at_all:Prices"\n',
+    '[model_prices]\nimpl = "tst.util.price_sources:StubPrices"\n[model_prices.config]\nunknown = 1\n',
 ], ids=["no-such-class", "a-config-it-cant-take"])
 def test_a_source_that_cant_be_built_leaves_the_map_alone_with_a_warning(monkeypatch, tmp_path, caplog, prices):
     _configure(monkeypatch, tmp_path, prices)
@@ -117,7 +117,7 @@ def test_a_source_that_cant_be_built_leaves_the_map_alone_with_a_warning(monkeyp
         first, second = configured_prices(), configured_prices()
 
     assert first is litellm_prices() and second is litellm_prices()
-    assert sum("[prices] can't be built" in r.getMessage() for r in caplog.records) == 1
+    assert sum("[model_prices] can't be built" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_a_prompt_steps_and_a_judges_entries_are_priced_from_the_configured_source(monkeypatch, tmp_path):
@@ -144,7 +144,7 @@ def test_a_step_prices_every_turn_at_the_rates_that_stood_when_it_started(monkey
     usage.start(ModelRole.SOLVER, UNLISTED, None)
     usage.turn(ModelRole.SOLVER, one_turn)
 
-    get_config().get_prices().sources[0].models[UNLISTED] = ModelPrice(input=4.0, output=16.0)
+    get_config().get_model_prices().sources[0].models[UNLISTED] = ModelPrice(input=4.0, output=16.0)
     usage.turn(ModelRole.SOLVER, one_turn)
     later = StepUsage(context, "check")
     later.start(ModelRole.SOLVER, UNLISTED, None)

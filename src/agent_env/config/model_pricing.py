@@ -1,5 +1,5 @@
 """Prices for model usage and the one rule that turns usage into a cost (``price``). Prices come from the source
-``[prices]`` configures, if any, then from the price map the installed LiteLLM bundles (``configured_prices``). A cost
+``[model_prices]`` configures, if any, then from the price map the installed LiteLLM bundles (``configured_prices``). A cost
 keeps its status, its source and the unit prices it used, so a new source or LiteLLM release never changes a cost
 already recorded."""
 
@@ -173,7 +173,7 @@ class Listed:
 
 
 class PriceSource(ABC):
-    """Where list prices come from. ``[prices]`` names one beyond LiteLLM's map (``impl``, ``config``), built with
+    """Where list prices come from. ``[model_prices]`` names one beyond LiteLLM's map (``impl``, ``config``), built with
     ``from_config(**config)``, and ``configured_prices`` tries it before the map. A source reads only what it holds
     when asked: fetching and refreshing are its own, off the pricing path. One that raises is skipped with a warning,
     so a source never fails the step whose usage is being priced."""
@@ -261,10 +261,10 @@ class PriceChain(PriceSource):
 
 
 def configured_prices() -> PriceSource:
-    """Where this process prices usage: the source ``[prices]`` names, then LiteLLM's map (``litellm_prices``), or the
+    """Where this process prices usage: the source ``[model_prices]`` names, then LiteLLM's map (``litellm_prices``), or the
     map alone without one or when it can't be built. Every pricing site reads this, so a run's costs and an embedder's
     agree; a step prices its turns from one ``pinned`` copy."""
-    return get_config().get_prices()
+    return get_config().get_model_prices()
 
 
 @functools.cache

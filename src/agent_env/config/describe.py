@@ -284,7 +284,7 @@ _FILE_SECTIONS: tuple[FileSection, ...] = (
     FileSection("envs", ("envs",), "env.registry", {"impls": None, **_resolved_keys("envs")}),
     FileSection("artifacts", ("artifacts",), "artifact.registry", {"impls": None, "type_aliases": None}),
     FileSection("task_steps", ("task_steps",), "task_step.registry", {"impls": None}),
-    FileSection("prices", ("prices",), "config.runtime", _SEAM),
+    FileSection("model_prices", ("model_prices",), "config.runtime", _SEAM),
     FileSection("gateway", ("gateway",), "providers.env_providers.env_gateway_provider",
                 {"console_frame_ancestors": None}),
     FileSection("explorer", ("explorer",), "explorer.app",
