@@ -24,7 +24,7 @@ from agent_env.a2a_agent.staging import transfer_store
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
 from agent_env.config import model_call
-from agent_env.config.model import ModelRole, no_key_for
+from agent_env.config.model import ModelRole, no_key_for, run_api_key, run_endpoint, run_model
 from agent_env.config.model_pricing import Cost, ReportedBy
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
 from agent_env.providers.sandbox_providers.sandbox import into_container
@@ -817,7 +817,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         """The model this judge asks for in this run: the run's ``judge_model``, the step's own, then the config's judge
         role and default, and claude-sonnet-5-5 last."""
         overrides = context.metadata.get("user_overrides") or {}
-        return get_config().resolve_model(ModelRole.JUDGE, run=overrides.get("judge_model"), step=self.default_model).model
+        return get_config().resolve_model(ModelRole.JUDGE, run=run_model(ModelRole.JUDGE, overrides),
+                                          step=self.default_model).model
 
     def criterion_rows(self) -> Optional[int]:
         return len(self.criteria) if isinstance(self.criteria, list) else None
@@ -989,7 +990,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         overridden = [key for key, value in values.items() if value != stored[key]]
         settings.update({key: values[key] for key in overridden})
         overrides = context.metadata.get("user_overrides") or {}
-        if overrides.get("judge_model") and overrides["judge_model"] != self.default_model:
+        if (judge_model := run_model(ModelRole.JUDGE, overrides)) and judge_model != self.default_model:
             overridden.append("judge_model")
         if settings.get("use_agent_judge") and self.agent_name is None and not self.judge_a2a_agent_id:
             settings["judge_a2a_agent_id"] = get_config().get_default_a2a_agent_id()
@@ -1071,12 +1072,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
 
         overrides = context.metadata.get("user_overrides", {})
         config = get_config()
-        api_key = config.resolve_reference(overrides.get("judge_litellm_api_key") or overrides.get("litellm_api_key"))
-        litellm_base_url = (
-            overrides.get("judge_litellm_base_url")
-            or overrides.get("litellm_base_url")
-            or config.get_litellm_base_url()
-        )
+        api_key = config.resolve_reference(run_api_key(ModelRole.JUDGE, overrides))
+        litellm_base_url = run_endpoint(ModelRole.JUDGE, overrides) or config.get_litellm_base_url()
         if not api_key:
             if not config.is_model_endpoint(litellm_base_url):
                 raise ConfigError(f"{self.type} '{self.id}': its judge agent: "
@@ -1788,9 +1785,9 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         subclass opts in by overriding this and calling it with them."""
         overrides = context.metadata.get("user_overrides", {})
         route = model_call.resolve_route(
-            model, api_key=overrides.get("judge_litellm_api_key") or overrides.get("litellm_api_key"),
-            api_base=overrides.get("judge_litellm_base_url") or overrides.get("litellm_base_url")
-            or self.default_model_api_base, who=f"{self.type} '{self.id}'", key_how=_JUDGE_KEY_HOW)
+            model, api_key=run_api_key(ModelRole.JUDGE, overrides),
+            api_base=run_endpoint(ModelRole.JUDGE, overrides) or self.default_model_api_base,
+            who=f"{self.type} '{self.id}'", key_how=_JUDGE_KEY_HOW)
         text_blocks: list[dict] = [{"type": "text", "text": eval_prompt}]
         cached = bool(cached_prefix) and eval_prompt.startswith(cached_prefix or "") and _caches_prompts(model)
         if cached:

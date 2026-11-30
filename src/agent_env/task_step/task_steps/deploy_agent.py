@@ -30,7 +30,7 @@ from agent_env.a2a_agent.object_transfer import (
 )
 from agent_env.a2a_agent.staging import StagedObjectStore, transfer_store
 from agent_env.config import get_config
-from agent_env.config.model import ModelRole, endpoint_host
+from agent_env.config.model import ModelRole, endpoint_host, run_api_key, run_endpoint
 from agent_env.env.env import DeployedEnv, DeployedSandboxEnv, Env
 from agent_env.env.gateway import AGENT_ENV_ROLE_HEADER
 from agent_env.providers.sandbox_providers.local_docker.provider import host_url_for
@@ -187,6 +187,8 @@ class DeployAgentTaskStep(TaskStep):
                     "env_vars": FieldScope.USER, "sandbox_type": FieldScope.USER, "litellm_base_url": FieldScope.USER}
     # Whether a card that can't take the step's system prompt fails the step; off, it is skipped with a warning.
     system_prompt_required: ClassVar[bool] = False
+    # The role the deployed agent's model calls play, whose run overrides name its endpoint and key.
+    model_role: ClassVar[ModelRole] = ModelRole.SOLVER
 
     def __init__(
         self,
@@ -614,9 +616,9 @@ class DeployAgentTaskStep(TaskStep):
         step's."""
         overrides = {**context.metadata.get("user_overrides", {}), **self.step_param_overrides(context)}
         endpoint = {}
-        if overrides.get("litellm_api_key"):
-            endpoint["LITELLM_API_KEY"] = get_config().resolve_reference(overrides["litellm_api_key"])
-        if base_url := overrides.get("litellm_base_url") or self.litellm_base_url:
+        if api_key := run_api_key(self.model_role, overrides):
+            endpoint["LITELLM_API_KEY"] = get_config().resolve_reference(api_key)
+        if base_url := run_endpoint(self.model_role, overrides) or self.litellm_base_url:
             endpoint["LITELLM_BASE_URL"] = base_url
         return endpoint
 

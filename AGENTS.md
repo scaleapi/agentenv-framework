@@ -81,6 +81,7 @@ or one of them only where it is used.
   this machine that local containers call, a model proxy say, has to listen there: bind it to the
   bridge address and use that address in its URL. Binding `0.0.0.0` also works, but exposes the
   service to the network.
+- A run's overrides name each role's model, endpoint and key under the keys `config/model.py` holds (`RUN_MODEL_KEYS`, `RUN_ENDPOINT_KEYS`, `RUN_API_KEY_KEYS`; read with `run_model`, `run_endpoint` and `run_api_key`): a judge's own endpoint and key win for the judge, then the run's. The steps that call a role's model and an eval's intent lock read them alike; `without_credentials` is how a record of them keeps no URL's user or password.
 - `[model.headers]` go with every call to the configured endpoint and nowhere else: `extra_headers` on
   agent-env's own calls, `LITELLM_EXTRA_HEADERS` (JSON, written by core, never read) for agents and the
   unit-test verifier. On `sail_vm` with `inject_model_key`, Sail sets them at egress like the key.

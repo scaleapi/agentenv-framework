@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+from agent_env.config.model import role_model_overrides
 from agent_env.env.bootstrap import InfraSetup, ensure_default_envs
 from agent_env.env.envs.computer.utils.composer import Composing
 from agent_env.providers import build_sandbox_provider
@@ -580,7 +581,7 @@ def _overrides(sandbox: str | None, user_model: str | None, judge_model: str | N
     """The run's ``user_overrides``: where everything deploys, the models the user simulator and judges run on, how
     many samples the judges take and how many of them must agree."""
     overrides = sandbox_overrides(sandbox) if sandbox else {}
-    overrides.update({key: value for key, value in (("user_model", user_model), ("judge_model", judge_model)) if value})
+    overrides.update(role_model_overrides(user_model, judge_model))
     overrides.update(judge_samples_rule.overrides(judge_samples, min_judge_agreement))
     return overrides
 

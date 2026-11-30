@@ -28,7 +28,7 @@ from agent_env.a2a_agent.object_transfer import (
 )
 from agent_env.a2a_agent.staging import draining, staged_changelogs, transfer_store
 from agent_env.a2a_agent.trajectory_follower import live_reads_take_cursors, live_trajectory_endpoint
-from agent_env.config.model import MODEL_PARAMS_RESERVED, ModelRole, resolve_model
+from agent_env.config.model import MODEL_PARAMS_RESERVED, ModelRole, resolve_model, run_model
 from agent_env.env.gateway.constants import (
     DEFAULT_ROLE,
     DEFERRED_CALL_PENDING,
@@ -445,7 +445,8 @@ class PromptAgentTaskStep(TaskStep):
         stored value, and the config's ``user`` role when it names one."""
         return get_config().resolve_model(
             ModelRole.USER_SIMULATOR, step_params=self.step_param_overrides(context).get("user_model"),
-            run=context.metadata.get("user_overrides", {}).get("user_model"), step=self.user_model).model
+            run=run_model(ModelRole.USER_SIMULATOR, context.metadata.get("user_overrides", {})),
+            step=self.user_model).model
 
     def _built_in_user_sim(self, context: TaskStepContext) -> Optional[tuple[dict, str]]:
         """The user deploy_user_sim_agent deployed, when it is this step's user, and their time zone; None for any other

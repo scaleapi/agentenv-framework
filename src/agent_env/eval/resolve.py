@@ -18,14 +18,13 @@ import hashlib
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version as package_version
 from typing import Any, Mapping, Optional, Sequence
-from urllib.parse import urlsplit, urlunsplit
 
 from agent_env.a2a_agent import A2AAgent
 from agent_env.artifact import Artifact
-from agent_env.config import gateway_env_id, get_config, run_env_ids
+from agent_env.config import get_config, run_env_ids
 from agent_env.config.errors import ConfigError
-from agent_env.config.model import ModelRole, endpoint_host
-from agent_env.config.runtime import service_db_env_id, website_browser_env_id
+from agent_env.config.model import ModelRole, endpoint_host, run_endpoint, run_model, without_credentials
+from agent_env.config.runtime import infra_env_ids
 from agent_env.entity.pins import PINNED_KINDS, PINS_KEY, Read, recording
 from agent_env.entity.refs import EntityKind, RefRole, default_agent_refs, ref_sites
 from agent_env.env.env import Env
@@ -38,8 +37,6 @@ from agent_env.task_step.context import TaskStepContext, strip_redacted_keys
 from agent_env.utils.canonical import canonical_json
 
 PACKAGES = ("agentenv-framework", "agentenv-framework-protocol")
-# The overrides naming a model endpoint, which a lock records as a host alone.
-ENDPOINT_OVERRIDES = ("litellm_base_url", "judge_litellm_base_url")
 
 _GETTERS = {EntityKind.ENV: Env.get, EntityKind.AGENT: A2AAgent.get, EntityKind.ARTIFACT: Artifact.get}
 
@@ -93,40 +90,18 @@ def _roles(overrides: Mapping[str, Any]) -> dict[str, RoleModel]:
         configured = config.get_litellm_base_url()
     except ConfigError:
         configured = None
-    solver_base = overrides.get("litellm_base_url") or configured
-    runs = {ModelRole.SOLVER: (overrides.get("agent_model"), solver_base),
-            ModelRole.USER_SIMULATOR: (overrides.get("user_model"), solver_base),
-            ModelRole.JUDGE: (overrides.get("judge_model"), overrides.get("judge_litellm_base_url") or solver_base)}
     roles = {}
-    for role, (run, base) in runs.items():
-        resolved = config.resolve_model(role, run=run)
+    for role in ModelRole:
+        resolved = config.resolve_model(role, run=run_model(role, overrides))
         roles[role.value] = RoleModel(resolved.model, None if resolved.source is None else str(resolved.source),
-                                      endpoint_host(base))
+                                      endpoint_host(run_endpoint(role, overrides) or configured))
     return roles
 
 
 def _recorded_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
     """``overrides`` without secrets, at any depth (a step's ``step_params`` included): each endpoint override as its
     host, and no URL with a user or password in it."""
-    return _without_credentials(strip_redacted_keys(dict(overrides)))
-
-
-def _without_credentials(value: Any, key: Optional[str] = None) -> Any:
-    if isinstance(value, Mapping):
-        return {k: _without_credentials(v, k) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_without_credentials(v) for v in value]
-    if not isinstance(value, str):
-        return value
-    if key in ENDPOINT_OVERRIDES and (host := endpoint_host(value)):
-        return host
-    try:
-        parts = urlsplit(value)
-    except ValueError:
-        return value
-    if parts.scheme and "@" in parts.netloc:
-        return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
-    return value
+    return without_credentials(strip_redacted_keys(dict(overrides)))
 
 
 def _packages() -> dict[str, Optional[str]]:
@@ -214,9 +189,8 @@ def task_refs(task: Task, user_overrides: Mapping[str, Any],
     if agent_artifact_id:
         refs[(EntityKind.ARTIFACT, agent_artifact_id, None)] = None
     if deploys:
-        config = get_config()
         with run_env_ids(user_overrides):
-            for env_id in (gateway_env_id(config), service_db_env_id(config), website_browser_env_id(config)):
+            for env_id in infra_env_ids(get_config()):
                 refs[(EntityKind.ENV, env_id, None)] = None
     return list(refs), written, undeclared
 

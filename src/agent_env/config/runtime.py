@@ -1165,6 +1165,12 @@ def run_env_ids(user_overrides: Mapping[str, Any]) -> Iterator[None]:
         _RUN_ENV_IDS.reset(token)
 
 
+def infra_env_ids(config: Config) -> tuple[str, ...]:
+    """The infra envs a deploy runs on, the run's overrides of them applied: the gateway, the service-db and the
+    website browser."""
+    return gateway_env_id(config), service_db_env_id(config), website_browser_env_id(config)
+
+
 def gateway_env_id(config: Config) -> str:
     """The gateway env a deploy uses: the run's override, else ``config.default_gateway_env_id``."""
     return _RUN_ENV_IDS.get().get(GATEWAY_OVERRIDE) or config.default_gateway_env_id

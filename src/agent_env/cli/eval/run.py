@@ -12,6 +12,7 @@ from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
 from agent_env.task_step.task_steps.verifiers.judge_utils import judge_samples as judge_samples_rule
 from agent_env.cli.banner import print_banner
 from agent_env.cli.identity import get_agent_env_client_id
+from agent_env.config.model import role_model_overrides
 from agent_env.cli.usage_output import cost_line, sources_line
 from agent_env.store.ids import fs_safe
 from agent_env.task.interrupts import Interrupts
@@ -79,7 +80,7 @@ def run(eval_id: str, eval_version: int | None, output_dir: str | None, k: int, 
 
     client_id = get_agent_env_client_id()
     base_metadata = {"agent_env_hub": {"caller": client_id}} if client_id else {}
-    overrides = {key: value for key, value in (("user_model", user_model), ("judge_model", judge_model)) if value}
+    overrides = role_model_overrides(user_model, judge_model)
     overrides.update(judge_samples_rule.overrides(judge_samples, min_judge_agreement))
     resolution = resolve([(task, entry.task_version is None) for task, entry in zip(tasks, eval_obj.tasks)],
                          overrides, agent_model=agent_model, agent_artifact_id=agent_artifact_id)
