@@ -186,6 +186,11 @@ class PriceSource(ABC):
     def listed(self, model: str) -> Optional[Listed]:
         """``model``'s prices and the source naming them; None, never a zero price, for a model it doesn't list."""
 
+    def pinned(self) -> PriceSource:
+        """The prices as they stand, to price a step's turns alike: a source that refreshes returns a copy that won't
+        change, so a turn already recorded is never priced again at newer rates."""
+        return self
+
 
 @dataclass(frozen=True)
 class PriceTable(PriceSource):
@@ -222,31 +227,44 @@ class PriceTable(PriceSource):
 
 @dataclass(frozen=True)
 class PriceChain(PriceSource):
-    """Sources tried in order, the first that lists a model pricing it. One that raises is logged once and skipped."""
+    """Sources tried in order, the first that lists a model pricing it. One that raises is logged once, across the
+    chain's pinned copies too, and skipped."""
 
     sources: tuple[PriceSource, ...]
-    _warned: set[int] = field(default_factory=set, compare=False, repr=False)
+    _warned: set[str] = field(default_factory=set, compare=False, repr=False)
 
     def listed(self, model: str) -> Optional[Listed]:
         for source in self.sources:
             try:
                 found = source.listed(model)
             except Exception as error:
-                if id(source) not in self._warned:
-                    self._warned.add(id(source))
-                    logger.warning("Price source %s failed, so the next prices: %r", type(source).__name__, error)
+                self._warn(source, error)
                 continue
             if found is not None:
                 return found
         return None
 
+    def pinned(self) -> PriceChain:
+        kept = []
+        for source in self.sources:
+            try:
+                kept.append(source.pinned())
+            except Exception as error:
+                self._warn(source, error)
+        return PriceChain(tuple(kept), self._warned)
+
+    def _warn(self, source: PriceSource, error: Exception) -> None:
+        name = type(source).__name__
+        if name not in self._warned:
+            self._warned.add(name)
+            logger.warning("Price source %s failed, so the next prices: %r", name, error)
+
 
 def configured_prices() -> PriceSource:
     """Where this process prices usage: the source ``[prices]`` names, then LiteLLM's map (``litellm_prices``), or the
     map alone without one or when it can't be built. Every pricing site reads this, so a run's costs and an embedder's
-    agree."""
-    source = get_config().get_price_source()
-    return PriceChain((source, litellm_prices())) if source is not None else litellm_prices()
+    agree; a step prices its turns from one ``pinned`` copy."""
+    return get_config().get_price_source() or litellm_prices()
 
 
 @functools.cache
@@ -300,7 +318,8 @@ class Tokens:
     seconds, and ``unsplit_write`` the writes they didn't. ``prompt`` is the largest record's prompt, cache included,
     which decides whether a call may have passed a long-context tier, and ``one_call`` says the tokens are one model
     call's, so a tier prices them exactly. ``levels`` are the service tiers and speeds the records ran at that aren't
-    the standard one (``is_standard_service_level``), in lower case."""
+    the standard one (``is_standard_service_level``), in lower case, and ``some_standard`` says a record ran at the
+    standard one."""
 
     uncached_input: int
     output: int
@@ -312,6 +331,7 @@ class Tokens:
     prompt: int = 0
     one_call: bool = False
     levels: frozenset[str] = frozenset()
+    some_standard: bool = False
 
     @classmethod
     def of(cls, usage: Mapping[str, Any], *, one_call: bool = False) -> Optional[Tokens]:
@@ -323,6 +343,8 @@ class Tokens:
         inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
         if inputs is None or outputs is None:
             return None
+        levels = frozenset(level.lower() for name in SERVICE_LEVEL_FIELDS
+                           if not is_standard_service_level(level := usage.get(name)))
         read, write = usage.get("cache_read_tokens") or 0, usage.get("cache_write_tokens") or 0
         cached = read + write
         kept, left = {}, write
@@ -334,8 +356,7 @@ class Tokens:
         return cls(uncached_input=inputs - cached if counted else inputs, output=outputs, cache_read=read,
                    cache_write=write, assumed_uncached=not counted and includes is None and 0 < cached <= inputs,
                    cache_write_ttl=kept, unsplit_write=left, prompt=inputs if counted else inputs + cached,
-                   one_call=one_call, levels=frozenset(level.lower() for name in SERVICE_LEVEL_FIELDS
-                                                       if not is_standard_service_level(level := usage.get(name))))
+                   one_call=one_call, levels=levels, some_standard=not levels)
 
     def __add__(self, other: Tokens) -> Tokens:
         return Tokens(uncached_input=self.uncached_input + other.uncached_input, output=self.output + other.output,
@@ -343,7 +364,7 @@ class Tokens:
                       assumed_uncached=self.assumed_uncached or other.assumed_uncached,
                       cache_write_ttl=ttl_sum((self.cache_write_ttl, other.cache_write_ttl)) or {},
                       unsplit_write=self.unsplit_write + other.unsplit_write, prompt=max(self.prompt, other.prompt),
-                      levels=self.levels | other.levels)
+                      levels=self.levels | other.levels, some_standard=self.some_standard or other.some_standard)
 
 
 @dataclass(frozen=True)
@@ -449,9 +470,11 @@ def _priced(tokens: Tokens, rates: ModelPrice, source: str, reported: Optional[f
 def _service_rates(tokens: Tokens, rates: ModelPrice) -> tuple[ModelPrice, bool]:
     """The rates of the service tier ``tokens`` ran at, and whether they are: the standard ones for tokens at the
     standard level; for tokens whose every non-standard tier and speed names one tier the source lists, that tier's;
-    otherwise the standard ones, and False."""
+    otherwise, as for a sum of records at the standard level and another, the standard ones, and False."""
     if not tokens.levels:
         return rates, True
+    if tokens.some_standard:
+        return rates, False
     named = [rates.service_tiers.get(level) for level in tokens.levels]
     if named[0] is not None and all(tier == named[0] for tier in named):
         return named[0], True

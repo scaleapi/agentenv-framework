@@ -233,13 +233,16 @@ def _cost_of(tokens: Optional[Tokens], figures: list[Optional[float]], *, model:
 
 def _summed(costs: list[Cost], reported_usd: Optional[float]) -> Cost:
     """An entry's cost from its models' costs: their sum, as sure as the least sure of them. Unpriced when one is, so
-    a sum short of a model is never shown; reported, with its source, when one is the agent's figure; else priced."""
+    a sum short of a model is never shown; reported, with its source, when one is the agent's figure; else priced. Its
+    source is the one its costs of that status share, None when they came from several (each row keeps its own)."""
     unpriced = next((cost for cost in costs if cost.status is CostStatus.UNPRICED), None)
     if unpriced is not None:
         return Cost(None, CostStatus.UNPRICED, None, reported_usd, unpriced=unpriced.unpriced)
     least = next((cost for cost in costs if cost.status is not CostStatus.PRICED), costs[0])
+    sources = {cost.source for cost in costs if cost.status is least.status}
     assumed = tuple(dict.fromkeys(assumed for cost in costs for assumed in cost.assumed))
-    return Cost(sum(cost.usd for cost in costs), least.status, least.source, reported_usd, assumed=assumed,
+    return Cost(sum(cost.usd for cost in costs), least.status, sources.pop() if len(sources) == 1 else None,
+                reported_usd, assumed=assumed,
                 cache_write_ttl_tokens=ttl_sum(cost.cache_write_ttl_tokens for cost in costs))
 
 
@@ -284,7 +287,7 @@ class StepUsage:
         self._context = context
         self._step_id = step_id
         self._roles: dict[ModelRole, RoleUsage] = {}
-        self._prices = configured_prices()
+        self._prices = configured_prices().pinned()
 
     def start(self, role: ModelRole, model: Optional[str], agent: Optional[DeployedAgent]) -> None:
         """Count ``role``'s turns on ``model``, recording the model and the host of the endpoint ``agent`` was given in

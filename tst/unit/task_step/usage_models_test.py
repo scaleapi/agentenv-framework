@@ -8,7 +8,7 @@ from agentenv_protocol.a2a_agent import ModelUsage, Usage
 
 from agent_env.a2a_agent.protocol import TerminalResponse, read_usage
 from agent_env.config.model import ModelRole
-from agent_env.config.model_pricing import ModelPrice, PriceTable
+from agent_env.config.model_pricing import ModelPrice, PriceChain, PriceSource, PriceTable
 from agent_env.task_step import usage as usage_module
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.usage import StepUsage
@@ -25,7 +25,7 @@ TURN = Usage(input_tokens=12000, output_tokens=490, total_tokens=12490, cache_re
              input_includes_cache=True, models=(SONNET_SHARE, HAIKU_SHARE))
 
 
-def _entry(monkeypatch, *turns: Usage, prices: PriceTable = PRICES) -> dict:
+def _entry(monkeypatch, *turns: Usage, prices: PriceSource = PRICES) -> dict:
     monkeypatch.setattr(usage_module, "configured_prices", lambda: prices)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
@@ -47,6 +47,17 @@ def test_a_turns_models_are_each_priced_at_their_own_rate(monkeypatch):
     assert entry["cost_usd"] == pytest.approx(0.015225)
     assert "unit_prices" not in entry and "uncached_input_tokens" not in entry
     assert (entry["model"], entry["input_tokens"], entry["output_tokens"]) == (SONNET, 12000, 490)
+
+
+def test_an_entry_whose_models_were_priced_from_two_sources_names_neither_and_each_row_names_its_own(monkeypatch):
+    catalog = PriceTable({SONNET: PRICES.entries[SONNET]}, "catalog@7")
+
+    entry = _entry(monkeypatch, TURN, prices=PriceChain((catalog, PRICES)))
+
+    sonnet, haiku = entry["models"]
+    assert (sonnet["cost_source"], haiku["cost_source"]) == ("catalog@7", "litellm@test")
+    assert (entry["cost_status"], entry["cost_usd"]) == ("priced", pytest.approx(0.015225))
+    assert entry.get("cost_source") is None
 
 
 def test_a_turn_without_models_beside_one_with_them_counts_as_the_roles_model(monkeypatch):

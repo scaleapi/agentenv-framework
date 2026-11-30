@@ -9,10 +9,11 @@ import pytest
 from agentenv_protocol.a2a_agent import Usage
 
 from agent_env.a2a_agent.protocol import TerminalResponse
-from agent_env.config import reset_config
+from agent_env.config import get_config, reset_config
 from agent_env.config.model import ModelRole
 from agent_env.config.model_pricing import (
-    CostStatus, PriceChain, PriceTable, ReportedBy, Tokens, Unpriced, configured_prices, litellm_prices, price,
+    CostStatus, ModelPrice, PriceChain, PriceTable, ReportedBy, Tokens, Unpriced, configured_prices, litellm_prices,
+    price,
 )
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.usage import StepUsage
@@ -94,6 +95,18 @@ def test_a_source_that_raises_leaves_the_map_pricing_with_one_warning(caplog):
         "Price source StubPrices failed, so the next prices: RuntimeError(\"the stub's copy can't be read\")") == 1
 
 
+def test_a_configured_source_that_raises_warns_once_however_often_usage_is_priced(monkeypatch, tmp_path, caplog):
+    _configure(monkeypatch, tmp_path, STUB.replace('source = "catalog@7"', 'source = "catalog@7"\nfail = true'))
+    listed_by_map = next(iter(litellm_prices().entries))
+
+    with caplog.at_level(logging.WARNING, logger="agent_env.config.model_pricing"):
+        costs = [price(Tokens.of(USAGE), None, model=listed_by_map, prices=prices, reported_by=ReportedBy.HARNESS)
+                 for prices in (configured_prices(), configured_prices(), configured_prices().pinned())]
+
+    assert {(cost.status, cost.source) for cost in costs} == {(CostStatus.PRICED, litellm_prices().source)}
+    assert sum("Price source StubPrices failed" in r.getMessage() for r in caplog.records) == 1
+
+
 @pytest.mark.parametrize("prices", [
     '[prices]\nimpl = "nowhere.at_all:Prices"\n',
     '[prices]\nimpl = "tst.util.price_sources:StubPrices"\n[prices.config]\nunknown = 1\n',
@@ -120,3 +133,24 @@ def test_a_prompt_steps_and_a_judges_entries_are_priced_from_the_configured_sour
     solver, judge = context.metadata["step_usage"]["ask"]
     assert (solver["cost_usd"], solver["cost_source"]) == (pytest.approx(2.8), "catalog@7")
     assert (judge["cost_usd"], judge["cost_source"]) == (pytest.approx(1.0), "catalog@7")
+
+
+def test_a_step_prices_every_turn_at_the_rates_that_stood_when_it_started(monkeypatch, tmp_path):
+    _configure(monkeypatch, tmp_path, STUB)
+    one_turn = TerminalResponse(response_text="", usage=Usage(
+        input_tokens=1_000_000, output_tokens=100_000, input_includes_cache=True))
+    context = TaskStepContext()
+    usage = StepUsage(context, "ask")
+    usage.start(ModelRole.SOLVER, UNLISTED, None)
+    usage.turn(ModelRole.SOLVER, one_turn)
+
+    get_config().get_price_source().sources[0].models[UNLISTED] = ModelPrice(input=4.0, output=16.0)
+    usage.turn(ModelRole.SOLVER, one_turn)
+    later = StepUsage(context, "check")
+    later.start(ModelRole.SOLVER, UNLISTED, None)
+    later.turn(ModelRole.SOLVER, one_turn)
+
+    [ask] = context.metadata["step_usage"]["ask"]
+    [check] = context.metadata["step_usage"]["check"]
+    assert (ask["cost_usd"], ask["cost_source"]) == (pytest.approx(2 * 2.8), "catalog@7")
+    assert check["cost_usd"] == pytest.approx(4.0 + 1.6)
