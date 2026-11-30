@@ -21,6 +21,7 @@ from agent_env.config.model_pricing import litellm_prices
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.usage import StepUsage
 from tst.util.config import install_model_config
+from tst.util.price_sources import StubPrices
 
 _HOW = "judge_litellm_api_key in the run's overrides"
 _USER = [{"role": "user", "content": "grade it"}]
@@ -163,6 +164,19 @@ async def test_a_response_naming_no_tier_records_none(monkeypatch, endpoint):
 
     assert reply.service_tier is None and "service_tier" not in reply.fields()
     assert "service_tier" not in _judge_entry(reply)
+
+
+@pytest.mark.asyncio
+async def test_a_call_no_one_billed_is_priced_from_the_configured_source_before_the_map(monkeypatch, endpoint):
+    config = install_model_config(monkeypatch, base_url=endpoint + "/v1", api_key="configured-key")
+    monkeypatch.setattr(config, "_model_prices", StubPrices({"qwen3:8b": {"input": 2.0, "output": 8.0}}, source="catalog@7"))
+    _Endpoint.usage = _OPENAI_USAGE
+    route = model_call.resolve_route("qwen3:8b", api_key=None, api_base=None, who="judge", key_how=_HOW)
+
+    reply = await model_call.complete(route, _USER, timeout=30)
+
+    assert (reply.cost.usd, reply.cost.status, reply.cost.source) == (
+        pytest.approx((1000 * 2.0 + 100 * 8.0) / 1e6), "priced", "catalog@7")
 
 
 @pytest.mark.asyncio

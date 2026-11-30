@@ -140,6 +140,25 @@ def test_an_image_its_release_didnt_record_is_looked_up_and_only_what_was_served
     assert asked == [(served.ref(), None, 10), (missing.ref(), None, 10), (missing.ref(), None, 10)]
 
 
+def test_a_lookup_that_cant_reach_the_registry_is_tried_once_more(monkeypatch):
+    """Without the digest a compose builds the image itself, under another key, so one timeout mustn't decide it."""
+    monkeypatch.setattr(published_images, "_registry_digest", _registry_digest)
+    monkeypatch.setattr(published_images, "_SERVED", {})
+    slow, down = bootstrap.PUBLISHED_IMAGES[:2]
+    asked = []
+
+    def pin(ref, auth, *, timeout):
+        asked.append(ref)
+        if ref == down.ref() or asked.count(ref) == 1:
+            raise ValueError(f"{ref}: couldn't read its manifest from ghcr.io: ReadTimeout: The read operation timed out")
+        return f"{ref}@{_DIGEST}"
+
+    monkeypatch.setattr(published_images, "pin_digest", pin)
+
+    assert [published_digest(image) for image in (slow, down, slow)] == [_DIGEST, None, _DIGEST]
+    assert asked == [slow.ref(), slow.ref(), down.ref(), down.ref()]
+
+
 def test_a_shipped_agents_sources_find_its_published_image_and_other_sources_none(monkeypatch):
     claude_code = next(image for image in AGENT_IMAGES if image.name == "agentenv-claude-code")
     sources = BuildContext.of(claude_code.dockerfile.parent, claude_code.dockerfile).source_digest(None)
