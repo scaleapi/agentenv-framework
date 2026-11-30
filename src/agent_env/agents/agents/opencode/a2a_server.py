@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 
@@ -134,8 +134,11 @@ def _changelog_backup_exclusions() -> list[str]:
 
 class OpenCodeConfig(AgentConfig):
     model: str | None = None
+    # The API the model is called on; None picks it from the model's name (opencode_api.model_api).
+    api: Literal["messages", "responses", "chat"] | None = None
     effort: str | None = None
-    # The output tokens, reasoning included, one model request may produce; None keeps OpenCode's 32,000.
+    # The output tokens, reasoning included, one model request may produce; None asks what the model's own harness
+    # would (opencode_api).
     max_output_tokens: int | None = Field(default=None, gt=0)
     system_prompt: str | None = None
     output_format: dict[str, Any] | None = None
@@ -380,6 +383,7 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
                         context_id=context_id,
                         session_id=session_id,
                         model=request.config.model,
+                        api=request.config.api,
                         effort=request.config.effort,
                         max_output_tokens=request.config.max_output_tokens,
                         mcp_servers=dict(request.mcp_servers),

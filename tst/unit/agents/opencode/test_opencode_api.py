@@ -35,13 +35,21 @@ def _again(api: str, call: dict, refusal: bytes, status: int = 400) -> dict | No
     return None if sent is None else json.loads(sent)
 
 
+SHOWN = {"type": "adaptive", "display": "summarized"}
+
+
 @pytest.mark.parametrize(("effort", "options"), [
-    (None, {}), ("none", {}), ("minimal", {"thinking": {"type": "adaptive"}, "effort": "low"}),
-    ("max", {"thinking": {"type": "adaptive"}, "effort": "max"}),
+    (None, {}), ("none", {}), ("minimal", {"thinking": SHOWN, "effort": "low"}), ("max", {"thinking": SHOWN, "effort": "max"}),
 ])
-def test_a_claude_effort_is_adaptive_thinking_at_a_level_its_provider_takes(effort, options):
-    """The CLI's Anthropic provider refuses "minimal" before sending anything; LiteLLM made it "low"."""
+def test_a_claude_effort_is_adaptive_thinking_shown_at_a_level_its_provider_takes(effort, options):
+    """The CLI's Anthropic provider refuses "minimal" before sending anything, which LiteLLM made "low"; and current
+    models leave their thinking out unless asked to summarize it, as LiteLLM's chat completions asked."""
     assert opencode_api.model_options("messages", effort) == options
+
+
+def test_a_gpt_effort_comes_with_the_reasonings_summary_as_codex_asks_it():
+    assert opencode_api.model_options("responses", "max") == {"reasoningEffort": "max", "reasoningSummary": "auto"}
+    assert opencode_api.model_options("responses", None) == {}
 
 
 def test_a_model_without_adaptive_thinking_thinks_within_litellms_budget_for_the_effort():
@@ -65,14 +73,20 @@ def test_a_budget_stays_below_the_calls_output_cap():
 @pytest.mark.parametrize(("api", "call", "refusal", "effort"), [
     ("messages", {"model": "claude-sonnet-4-6", "output_config": {"effort": "xhigh"}}, CLAUDE_EFFORTS, "high"),
     ("responses", {"model": "gpt-5.5", "reasoning": {"effort": "max"}}, GPT_EFFORTS, "xhigh"),
-    ("responses", {"model": "gpt-5.5", "reasoning": {"effort": "minimal"}}, GPT_EFFORTS, "none"),
+    ("responses", {"model": "gpt-5.5", "reasoning": {"effort": "minimal"}}, GPT_EFFORTS, "low"),
+    ("responses", {"model": "gpt-5.5", "reasoning": {"effort": "minimal"}},
+     b"litellm.UnsupportedParamsError: reasoning.effort=minimal is not supported for gpt-5.5. To drop unsupported "
+     b"params set `litellm.drop_params = True`", "low"),
+    ("messages", {"model": "claude-sonnet-4-6", "output_config": {"effort": "xhigh"}},
+     _relayed("effort='xhigh' is not supported by this model. Got model: claude-sonnet-4-6"), "high"),
 ])
 def test_a_refused_effort_is_asked_at_the_nearest_level_the_model_takes_at_or_below_it(api, call, refusal, effort):
     again = _again(api, call, refusal)
 
     holder = "output_config" if api == "messages" else "reasoning"
     assert again[holder]["effort"] == effort
-    assert opencode_api.LEARNED[call["model"]].efforts
+    learned = opencode_api.LEARNED[call["model"]]
+    assert learned.efforts or learned.refused
 
 
 def test_a_claude_call_refused_above_its_models_limit_asks_that_limit_and_later_ones_do_too():
@@ -98,7 +112,15 @@ def test_any_other_refusal_reaches_the_cli(api, call, refusal, status):
 
 @pytest.mark.parametrize(("asked", "takes", "nearest"), [
     ("xhigh", ("low", "medium", "high", "max"), "high"), ("max", ("none", "low", "high", "xhigh"), "xhigh"),
-    ("minimal", ("none", "low"), "none"), ("minimal", ("low", "high"), "low"), ("odd", ("low",), None),
+    ("minimal", ("none", "low"), "low"), ("none", ("none", "low"), "none"), ("minimal", ("low", "high"), "low"),
+    ("odd", ("low",), None),
 ])
 def test_the_nearest_effort_is_at_or_below_the_one_asked_else_the_lowest_above(asked, takes, nearest):
+    """Never "none", which turns the reasoning off, unless asked."""
     assert opencode_api.nearest_effort(asked, takes) == nearest
+
+
+def test_levels_litellm_refused_are_stepped_down_from_one_at_a_time():
+    """LiteLLM's own refusal names no level the model takes."""
+    assert opencode_api.nearest_effort("max", refused=frozenset({"max"})) == "xhigh"
+    assert opencode_api.nearest_effort("max", refused=frozenset({"max", "xhigh"})) == "high"

@@ -324,6 +324,7 @@ def _build_config(
     armed: bool = False,
     *,
     web_tools: bool,
+    api: str | None = None,
 ) -> dict:
     """Assemble the inline OpenCode config passed via OPENCODE_CONFIG_CONTENT.
 
@@ -333,7 +334,7 @@ def _build_config(
     options: dict = {"baseURL": _base_url(environ), "apiKey": "{env:LITELLM_API_KEY}"}
     if headers:
         options["headers"] = dict(headers)
-    api = model_api(model)
+    api = api or model_api(model)
 
     config: dict = {
         "$schema": "https://opencode.ai/config.json",
@@ -567,7 +568,7 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
                               "effort": kwargs.get("effort")})
         event_callback = _feeding_subagents(context_data_dir(context_id) / SESSION_STORE, aux_callback, event_callback)
     feeding = {"event_callback": event_callback, "thinking": aux_callback is not None}
-    api = model_api(kwargs.get("model") or DEFAULT_MODEL)
+    api = kwargs["api"] = kwargs.get("api") or model_api(kwargs.get("model") or DEFAULT_MODEL)
     capped = bool(kwargs.get("max_output_tokens"))
     if api == "messages" and not capped:
         learned = LEARNED.get(kwargs.get("model") or DEFAULT_MODEL)
@@ -699,6 +700,7 @@ async def _run_opencode(
     base_url: str | None = None,
     max_output_tokens: int | None = None,
     thinking: bool = False,
+    api: str | None = None,
 ) -> OpencodeResult:
     """Run one `opencode run` turn in ``workspace``, its provider calling ``base_url``, the endpoint's when None. ``event_callback`` gets each JSON event as the CLI prints it:
     exactly the events of the returned trajectory, in order. ``builtin_tools`` selects the CLI's own tools, and
@@ -733,7 +735,7 @@ async def _run_opencode(
     config = _build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, effort,
                            environ={**os.environ, "LITELLM_BASE_URL": base_url} if base_url else os.environ,
                            instructions=instructions, builtin_tools=builtin_tools, armed=armed,
-                           web_tools=web_tools)
+                           web_tools=web_tools, api=api)
 
     # Resume a specific session by id (multi-turn continuity). `--continue`
     # does NOT replay history to the model; `-s <session_id>` does. First turn

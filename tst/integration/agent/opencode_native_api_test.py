@@ -39,10 +39,10 @@ def cli(opencode_bin, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("api", "path", "expected"), [
-    ("responses", "/v1/responses", {"reasoning": {"effort": "max"}, "max_output_tokens": None, "store": False,
-                                    "include": ["reasoning.encrypted_content"]}),
-    ("messages", "/v1/messages", {"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"},
-                                  "max_tokens": 128_000}),
+    ("responses", "/v1/responses", {"reasoning": {"effort": "max", "summary": "auto"}, "max_output_tokens": None,
+                                    "store": False, "include": ["reasoning.encrypted_content"]}),
+    ("messages", "/v1/messages", {"thinking": {"type": "adaptive", "display": "summarized"},
+                                  "output_config": {"effort": "max"}, "max_tokens": 128_000}),
     ("chat", "/v1/chat/completions", {"reasoning_effort": "max", "max_tokens": 32_000}),
 ])
 def test_each_model_is_called_on_its_api_at_the_turns_effort_and_output(api, path, expected, cli):

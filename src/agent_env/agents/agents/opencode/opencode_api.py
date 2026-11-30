@@ -23,11 +23,13 @@ EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 # A Claude model without adaptive thinking thinks within a budget, the one LiteLLM's chat completions gave each effort
 # (Anthropic's least is 1,024).
 THINKING_BUDGETS = {"minimal": 1024, "low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192, "max": 16384}
-# The refusals that say what a model takes, in Anthropic's and OpenAI's words as LiteLLM relays them.
+# The refusals that say what a model takes, in Anthropic's and OpenAI's words as LiteLLM relays them, and LiteLLM's own
+# refusal of an effort level, which names no level the model takes.
 _OUTPUT_LIMIT = re.compile(rb"max_tokens: \d+ > (\d+), which is the maximum allowed number of output tokens")
 _NO_ADAPTIVE = re.compile(rb"adaptive thinking is not supported on this model")
 _CLAUDE_EFFORTS = re.compile(rb"does not support effort level[^.]*\. Supported levels: ([a-z, ]+)")
 _GPT_EFFORTS = re.compile(rb"Supported values are: ((?:'[a-z]+'(?:,? and |, )?)+)")
+_LITELLM_EFFORT = re.compile(rb"(?:reasoning[._]effort=|effort=\\?')([a-z]+)\\?'? is not supported")
 
 
 @dataclass
@@ -37,6 +39,7 @@ class Learned:
     output_limit: int | None = None
     budget_thinking: bool = False
     efforts: tuple[str, ...] | None = None
+    refused: frozenset[str] = frozenset()
 
 
 LEARNED: dict[str, Learned] = {}
@@ -57,24 +60,27 @@ def model_api(model: str) -> Literal["messages", "responses", "chat"]:
 
 
 def model_options(api: str, effort: str | None) -> dict:
-    """The model's provider options for the API it is called on. On chat completions and the Responses API, the
-    effort is ``reasoningEffort`` (the wire's ``reasoning_effort``, ``reasoning.effort``); on the Messages API, adaptive
-    thinking at that effort (``output_config.effort``), as Claude Code sends it, since the Anthropic provider has no
-    ``reasoningEffort`` and would send no thinking at all. Its provider takes no ``minimal``, which is ``low`` there, as
-    LiteLLM made it, and ``none`` is no thinking."""
+    """The model's provider options for the API it is called on, its thinking shown as LiteLLM's chat completions showed
+    it. On chat completions and the Responses API, the effort is ``reasoningEffort`` (the wire's ``reasoning_effort``,
+    ``reasoning.effort``), with the reasoning's summary on the Responses API, as Codex asks it; on the Messages API,
+    adaptive thinking at that effort (``output_config.effort``), its thinking summarized rather than left out, as
+    current models do by default, since the Anthropic provider has no ``reasoningEffort`` and would send no thinking at
+    all. That provider takes no ``minimal``, which is ``low`` there, as LiteLLM made it, and ``none`` is no thinking."""
     if api == "messages":
-        return {} if effort in (None, "none") else {"thinking": {"type": "adaptive"},
+        return {} if effort in (None, "none") else {"thinking": {"type": "adaptive", "display": "summarized"},
                                                     "effort": "low" if effort == "minimal" else effort}
     if api == "responses":
-        return {"reasoningEffort": effort} if effort else {}
+        return {"reasoningEffort": effort, "reasoningSummary": "auto"} if effort else {}
     return {"additional_drop_params": ["tool_choice"], **({"reasoningEffort": effort} if effort else {})}
 
 
-def nearest_effort(asked: str, takes: tuple[str, ...]) -> str | None:
-    """The level of ``takes`` nearest ``asked`` at or below it, else the lowest above it; None if neither is known."""
+def nearest_effort(asked: str, takes: tuple[str, ...] | None = None, refused: frozenset[str] = frozenset()) -> str | None:
+    """The level nearest ``asked`` at or below it, else the lowest above it, of those ``takes`` names (any, when None)
+    but ``refused``; None if there is none. ``none`` turns reasoning off, so it is only had when asked."""
     if asked not in EFFORT_LEVELS:
         return None
-    known = [level for level in EFFORT_LEVELS if level in takes]
+    known = [level for level in EFFORT_LEVELS if (takes is None or level in takes) and level not in refused
+             and (level != "none" or asked == "none")]
     below = [level for level in known if EFFORT_LEVELS.index(level) <= EFFORT_LEVELS.index(asked)]
     return below[-1] if below else (known[0] if known else None)
 
@@ -100,6 +106,9 @@ def learn(api: str, call: dict, refusal: bytes) -> bool:
             and _effort(api, call):
         learned.efforts = tuple(level.decode() for level in re.findall(rb"'([a-z]+)'", found.group(1)))
         return _effort(api, call) not in learned.efforts
+    if (found := _LITELLM_EFFORT.search(refusal)) and found.group(1).decode() == _effort(api, call):
+        learned.refused = learned.refused | {found.group(1).decode()}
+        return True
     return False
 
 
@@ -110,8 +119,8 @@ def adapt(api: str, call: dict) -> bool:
         return False
     before = json.dumps(call, sort_keys=True)
     effort = _effort(api, call)
-    if learned.efforts and effort and effort not in learned.efforts \
-            and (nearer := nearest_effort(effort, learned.efforts)) is not None:
+    if effort and ((learned.efforts and effort not in learned.efforts) or effort in learned.refused) \
+            and (nearer := nearest_effort(effort, learned.efforts, learned.refused)) is not None:
         _set_effort(api, call, nearer)
     if api == "messages":
         if learned.output_limit and isinstance(call.get("max_tokens"), int) and call["max_tokens"] > learned.output_limit:

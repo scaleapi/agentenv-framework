@@ -41,8 +41,9 @@ def test_each_model_is_called_on_its_vendors_api(model, api):
 
 
 @pytest.mark.parametrize(("model", "npm", "options"), [
-    ("claude-fable-5-2", "@ai-sdk/anthropic", {"thinking": {"type": "adaptive"}, "effort": "max"}),
-    ("gpt-6.2-astra", "@ai-sdk/openai", {"reasoningEffort": "max"}),
+    ("claude-fable-5-2", "@ai-sdk/anthropic", {"thinking": {"type": "adaptive", "display": "summarized"},
+                                                "effort": "max"}),
+    ("gpt-6.2-astra", "@ai-sdk/openai", {"reasoningEffort": "max", "reasoningSummary": "auto"}),
     (MODEL, "@ai-sdk/openai-compatible", {"additional_drop_params": ["tool_choice"], "reasoningEffort": "max"}),
 ])
 def test_each_api_has_its_provider_and_the_effort_as_that_provider_takes_it(model, npm, options):
@@ -50,6 +51,20 @@ def test_each_api_has_its_provider_and_the_effort_as_that_provider_takes_it(mode
 
     assert config["provider"]["litellm"]["npm"] == npm
     assert _model_entry(config, model)["options"] == options
+
+
+@pytest.mark.parametrize(("model", "api", "npm"), [
+    ("my-gateway-alias", "messages", "@ai-sdk/anthropic"), ("o4-mini", "responses", "@ai-sdk/openai"),
+    ("claude-fable-5-2", "chat", "@ai-sdk/openai-compatible"),
+])
+def test_a_configured_api_overrides_the_one_the_models_name_picks(monkeypatch, spawned, model, api, npm):
+    """For a model whose name doesn't say its family, such as a gateway's own alias."""
+    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model=model, api=api, web_tools=True))
+
+    ((_argv, env),) = spawned
+    assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["litellm"]["npm"] == npm
+    assert ("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX" in env) == (api == "messages")
+    assert a2a_server.OpenCodeConfig(api=api).api == api
 
 
 @pytest.mark.parametrize("model", ["claude-fable-5-2", "gpt-6.2-astra"])
