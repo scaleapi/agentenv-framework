@@ -546,7 +546,7 @@ def test_the_cli_names_the_criteria_a_sampled_judges_samples_split_on_in_a_grade
 @pytest.fixture
 def prices(monkeypatch):
     """gpt-4.1-mini at $0.40 and $1.60 per million input and output tokens, judge-1 at $3 and $15."""
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PriceTable({
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PriceTable({
         "gpt-4.1-mini": ModelPrice(input=0.4, output=1.6), "judge-1": ModelPrice(input=3.0, output=15.0)},
         "litellm@test"))
 

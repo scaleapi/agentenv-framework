@@ -123,8 +123,10 @@ class Feed:
         self.recorder.chunk(chunk)
         return self
 
-    def hooked(self, call_id, name):
-        self.recorder.hooked_call(ToolCall(id=call_id, name=name))
+    def hooked(self, call_id, name, trajectory=None):
+        """A call the hooks decide, named by its step as the SDK names it when the harness gives the step, else by
+        its id alone."""
+        self.recorder.hooked_call(ToolCall(id=call_id, name=name, step_id=f"{trajectory}:0" if trajectory else None))
         return self
 
     def result(self, call_id, name, result, trajectory=CONV):
@@ -139,7 +141,7 @@ class Feed:
 
     def tool(self, call_id, name, index, result, trajectory=CONV, args=None):
         """A call the hooks decide, streamed, then its result."""
-        self.hooked(call_id, name).chunk(streamed(name, index, trajectory,
+        self.hooked(call_id, name, trajectory).chunk(streamed(name, index, trajectory,
                                                   {"command_line": "python3 hello.py"} if args is None else args))
         return self.result(call_id, name, result, trajectory)
 
@@ -403,6 +405,31 @@ def test_a_sub_agent_that_runs_on_after_its_spawn_returned_is_embedded_with_its_
     assert document["final_metrics"]["total_prompt_tokens"] == feed.calls.usage(1).input_tokens == 7350
 
 
+@pytest.mark.parametrize("trajectory", [CONV, "0123456789abcdef0123456789abcdef"], ids=["rolled-back", "new"])
+def test_a_turn_whose_steps_start_over_has_its_text_on_its_call_beside_a_sub_agents(trajectory):
+    """A turn's steps start over within the context's copy when a snapshot loaded without the SDK's state rolls its
+    conversation back, or its store is gone and it starts a new conversation: where its steps count up from is its
+    first step of the task, not where an earlier task left them, so its text is its own call's."""
+    first = Feed()
+    root = first.request()
+    first.chunk(Text(step_index=9, text="The first answer.")).end(root, counted=usage(1000, 20)).close()
+    second = Feed()
+    root = second.request()
+    second.end(root, counted=usage(1100, 10)).tool("toolu_2", "invoke_subagent", 4, "started", trajectory, args={})
+    root = second.request()
+    sub = second.request(other_messages(TASK))
+    # The bridge writes the turn's text once the sub-agent's comes, both calls in flight, and the sub-agent's at the end.
+    second.chunk(Text(step_index=5, text="The second answer.")).chunk(Text(step_index=1, text="Writing notes.txt."))
+    second.end(sub, counted=usage(400, 10)).end(root, counted=usage(1200, 10)).close()
+    document = run(first, second).document
+
+    (trajectory,) = document["subagent_trajectories"]
+    assert [(step["message"], step["metrics"]["prompt_tokens"]) for step in model_steps(trajectory)] == [
+        ("Writing notes.txt.", 400)]
+    assert [(step["message"], step["metrics"]["prompt_tokens"]) for step in model_steps(document)] == [
+        ("The first answer.", 1000), ("", 1100), ("The second answer.", 1200)]
+
+
 def test_a_sub_agent_given_the_users_words_is_a_sub_agent_and_the_turns_conversation_compacted_stays_the_turns():
     quoted = other_messages(f"The user asked: {PROMPT} Write hello.py for them.")
     compacted = [{"role": "user", "content": f"Summary of the work so far.\n\n{PROMPT}"}]
@@ -581,6 +608,27 @@ def test_a_sub_agents_call_with_the_model_id_of_the_turns_keeps_its_own_result_a
     (trajectory,) = document["subagent_trajectories"]
     assert calls_and_results(document) == [(f"{CONV}:1", "started"), (f"{CONV}:2", "the turn's")]
     assert calls_and_results(trajectory) == [(f"{SUB}:1", "exit status 1")]
+
+
+def test_a_sub_agents_call_streamed_first_binds_its_own_hooked_call_not_the_turns_of_the_same_tool():
+    """A hooked call names its trajectory by its step: a sub-agent's call of a tool the turn has a hooked call of too,
+    streamed first, binds the sub-agent's, so the turn's result, held for its own call's stream, stays the turn's."""
+    feed = Feed().answered(counted=usage(1000, 20))
+    feed.tool("functions.invoke_subagent:0", "invoke_subagent", 1, "started", args={})
+    sub, root = feed.request(other_messages(TASK)), feed.request()
+    feed.end(sub, counted=usage(400, 10)).end(root, counted=usage(1100, 5))
+    feed.hooked("functions.search_web:3", "search_web", CONV).hooked("functions.search_web:1", "search_web", SUB)
+    feed.result("functions.search_web:3", "search_web", "the turn's")
+    feed.chunk(streamed("search_web", 1, SUB)).result("functions.search_web:1", "search_web", "the sub-agent's", SUB)
+    feed.chunk(streamed("search_web", 2))
+    sub = feed.request(other_messages(TASK))
+    feed.chunk(Text(step_index=2, text="Found it.")).end(sub, counted=usage(450, 5))
+    feed.answered(counted=usage(1200, 5)).chunk(Text(step_index=3, text="5050")).close()
+    document = run(feed).document
+
+    (trajectory,) = document["subagent_trajectories"]
+    assert calls_and_results(document) == [(f"{CONV}:1", "started"), (f"{CONV}:2", "the turn's")]
+    assert calls_and_results(trajectory) == [(f"{SUB}:1", "the sub-agent's")]
 
 
 def test_a_conversation_rolled_back_repeats_its_ids_in_the_next_task_and_each_call_keeps_its_own_result():

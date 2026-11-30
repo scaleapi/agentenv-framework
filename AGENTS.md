@@ -85,9 +85,19 @@ or one of them only where it is used.
 - `[model.headers]` go with every call to the configured endpoint and nowhere else: `extra_headers` on
   agent-env's own calls, `LITELLM_EXTRA_HEADERS` (JSON, written by core, never read) for agents and the
   unit-test verifier. On `sail_vm` with `inject_model_key`, Sail sets them at egress like the key.
-- Usage is priced from the price map the installed LiteLLM bundles (`config/model_pricing.py`), read without
-  importing LiteLLM, which would fetch a newer map from the network; there is no price config. A model is found by its
-  name as called or without its routing prefix, wherever its calls went. A prompt step prices each role's usage entry as
+- Usage is priced from list prices (`config/model_pricing.py`, `configured_prices`): first the source `[model_prices]`
+  names, if any (`impl = "module:Class"`, a `PriceSource` built with `from_config(**config)`, each lookup its model's
+  `ModelPrice` and the source's own name for `cost_source`), then the price map the installed LiteLLM bundles, read
+  without importing LiteLLM, which would fetch a newer map from the network. Without the table the map prices alone,
+  as before. A source fetches and refreshes off the pricing path, and matches the name as called to its own ids; a
+  step is priced at the rates it lists when the step's last turn is recorded, so a refresh during a step moves that
+  step's earlier turns, never a finished step's. Its name in `cost_source` carries a version that changes whenever its
+  prices do. One that can't be built or raises leaves the map pricing, with one warning, never failing a step. An entry
+  whose models were priced from several sources names none in `cost_source`, each row naming its own. Prompt steps,
+  judges and core's own calls (`complete`) all read
+  `configured_prices`, and so should an embedder that prices usage. In the map a model is found by its
+  name as called, without its routing prefix, by each of its segments with its last (`vertex_ai/global/gemini-x` finds
+  `vertex_ai/gemini-x`), or by its last alone, wherever its calls went. A prompt step prices each role's usage entry as
   it records it: `cost_usd` with its `cost_status` (`priced`, `reported`, `unpriced`) and `cost_source`
   (`litellm@<version>`, `harness` or `provider`), the `uncached_input_tokens` and `unit_prices` it was charged at, the
   rates it guessed in `cost_assumed`, and the agent's own figure, always, in `reported_cost_usd`. An unpriced entry
@@ -98,8 +108,9 @@ or one of them only where it is used.
   (`SERVICE_LEVEL_FIELDS`: `Usage.service_tier` and `speed`, as the provider names them, from Anthropic's usage or an
   OpenAI response's top-level `service_tier`) when they agree, `mixed` when they don't (`agreed_service_level`), and
   neither when none reported one; `standard`, `default` and `on_demand`, in any case, or none recorded, are standard
-  (`is_standard_service_level`), and a cost priced from the map off them is charged the standard rates and marked
-  `standard_service_tier`. A call whose prompt, cache included, is over a model's long-context tier is charged the
+  (`is_standard_service_level`). An entry is charged at the level it keeps, by the same rule: off the standard one, at
+  that tier's rates where the source lists it (`ModelPrice.service_tiers`, by the names providers give it, a tier name
+  or a speed, in any case, each tier's rates complete in themselves); otherwise, `mixed` included, at the standard rates, marked `standard_service_tier`. LiteLLM's map lists priority, flex, balanced and ultrafast rates for many models (`input_cost_per_token_priority` and the like), read as LiteLLM bills them: a rate a tier's keys don't give is the standard one, past a long-context tier too, writes kept a while are charged the standard rates, and the `fast` speed is charged priority's. A call whose prompt, cache included, is over a model's long-context tier is charged the
   tier's rates only when it's priced alone, as core's own calls are (`complete`); a sum of calls, as an agent's turns are,
   one of which went over, is priced at the base rates and marked `below_context_tier`. Cache writes a usage says how
   long were kept (`Usage.cache_write_ttl_tokens`, `{"1h": n}`, which the protocol reads from a provider's split in
@@ -306,7 +317,7 @@ Per trainer:
 Out-of-tree code plugs in either through `config.toml`, as a `module:Class` pointer constructed with
 `from_config(**config)`, or as an entry point of an installed package:
 
-- `[stores.document|object|image|secret]`, `[runner]`, `[sandbox.providers.<name>]`,
+- `[stores.document|object|image|secret]`, `[runner]`, `[model_prices]`, `[sandbox.providers.<name>]`,
   `[state.providers.<name>]`, `[explorer.plugins]`: one implementation each.
 - `[envs]`, `[artifacts]`, `[task_steps]` with `impls = ["module:Class", ...]`: extra classes for the
   registries. The identity is the class's `type` (a `ClassVar` on envs and steps, the Pydantic `type`

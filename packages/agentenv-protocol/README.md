@@ -90,6 +90,16 @@ step names it. Steps that name it show and hide it as they do any tool. Steps fo
 that role's earlier named steps, and a full reset (`role: "*", tools: "*"`) clears all of them, so
 grant a hidden tool after such steps. Trigger tool actions call it as usual.
 
+A config extension can reveal hidden tools the config it applies makes usable: its reply carries
+`"reveal_tools": [names]`, the tools as the server lists them, and `apply_server_config` then names
+them for every role (`role: "*"`), as a tool-access step would, so the agent under test sees them too.
+A missing, `null` or empty list reveals nothing; any other value that is not a list of tool names (or
+names `"*"`) fails the step. A later full reset (every tool, every role) hides them again. Because the
+reveal names every role, it also re-enables a revealed tool for a role an earlier step denied it to. Only
+a step that names the tool hides it from one role: a step for every tool skips tools listed hidden by
+default, in either order. To keep a revealed tool from a role, deny that tool by name after
+`apply_server_config`.
+
 A tool's successful result can ask the gateway to call the same server later, for something the
 server does at a time of its own (a scheduled message posted at its time) that no tool call would
 otherwise mark. Its `_meta` `"agentenv.io/deferredCalls"` (`DEFERRED_CALLS_META_KEY`) is a list of
@@ -705,6 +715,7 @@ pixels), at the display's size times its scale. Input operations may return an `
 | `@pointer_move`, `@pointer_down`, `@pointer_up`, `@pointer_position` | all or none | `computer-pointer/v1` and its five tools; click and scroll at the pointer |
 | `@key_down`, `@key_up` | both or none | `computer-keyboard/v1` and its two tools |
 | `@navigate`, `@history`, `@tabs`, `@dialog`, `@upload`, `@page_state` | all or none, for a screen that is a website browser's page | `computer-page/v1` and its five tools; the `page` of every frame |
+| `@phone_button`, `@phone_open` | both or none, for a phone's touch screen | `computer-phone/v1`, its `phone_buttons`, and `computer_button` and `computer_open` |
 | `@run_in_session` | no; a default on Linux, macOS, Windows and Android | `computer-exec/v1` |
 | `@write_files` | no; a default on Linux, macOS, Windows and Android | `data/add` |
 | `@read_files` | no; a default on Android | what `data/get` reads in place of the driver's own home |
@@ -748,7 +759,10 @@ reserved, and a class that names it is refused. agent-env's `computer_driver` en
   group, `computer_navigate` opens a URL in the active tab, `computer_history` goes `back`, `forward`
   or `reload`s, `computer_tabs` lists, opens, switches and closes tabs by the browser's own ids and
   answers with the tabs after it, `computer_dialog` answers the page's open dialog and
-  `computer_upload` gives its open file chooser files in `~/Uploads`.
+  `computer_upload` gives its open file chooser files in `~/Uploads`. With the phone group,
+  `computer_button` presses one of the device's buttons its card lists (`back`, `home`, `recents`, `power`,
+  `volume_up`, `volume_down`; a driver narrows them with `phone_buttons`), and `computer_open` opens an installed
+  app, by package name or launcher label, or a URL in the app that handles it.
 - **Frames and spaces.** Points are pixels of a named frame (your latest by default), or a
   0..`norm_scale` grid over it with `space: "norm"`. A point outside the frame or the range is
   refused (`out_of_bounds`), never clamped. The last 64 frames are kept, and a frame goes stale
@@ -760,8 +774,11 @@ reserved, and a class that names it is refused. agent-env's `computer_driver` en
   on the page, input it blocks (all but `computer_tabs`, `computer_dialog` and `computer_upload`) is
   refused `dialog_open`, with `applied: "no"`.
 - **The computer skill.** `computer/v1` declares the seven tools, its params the driver's
-  features, among them `screen`: `desktop`, or `page` for a driver whose screen is a website
-  browser's active tab, which a computer env pairs with exactly one website browser. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
+  features, among them `screen`: `desktop`, `page` for a driver whose screen is a website
+  browser's active tab, which a computer env pairs with exactly one website browser, or `touch` for a phone's,
+  whose `keys` are listed and leave out Power and the volume keys, since its buttons are `computer_button`'s, and
+  which has no pointer: its `buttons` are `("left",)`, a tap, and it declares no pointer group. Its skill says
+  input is touch, and on Android names the phone's ways around. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
   class): a SKILL.md written from the computer as it booted (its platform, session user and home,
   the live screen size, what its input takes, its platform's shortcuts, a distribution's where it
   has its own, as Omarchy does) and ending with the driver class's `notes`, markdown for what its

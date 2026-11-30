@@ -26,7 +26,7 @@ from .checks import DEFAULT_PLACEMENT, check_features, check_names
 from .dataplane import DEFAULT_DATA_PATHS, DataPlane
 from .errors import TargetUnavailable
 from .extensions import Extensions
-from .operations import ReadyCheck, check_class, default_for
+from .operations import PHONE_BUTTONS, ReadyCheck, check_class, default_for
 from .platform import Platform, detect
 from .recording import Recording
 from .runtime import ComputerRuntime
@@ -105,9 +105,11 @@ class ComputerDriverEnvironment(Tools, Extensions, DataPlane, AgentEnvEnvironmen
     recording: ClassVar[Recording | None] = Recording()
     #: What an agent should know about this driver's computer beyond what its card says, as markdown: the end of its skill.
     notes: ClassVar[str] = ""
-    #: What the computer's screen shows, its card's ``screen``: a ``desktop``, or a website browser's ``page``, its
-    #: active tab.
-    screen_kind: ClassVar[Literal["desktop", "page"]] = "desktop"
+    #: What the computer's screen shows, its card's ``screen``: a ``desktop``, a website browser's ``page``, its
+    #: active tab, or a phone's ``touch`` screen, whose ``keys`` leave out the buttons ``computer_button`` presses.
+    screen_kind: ClassVar[Literal["desktop", "page", "touch"]] = "desktop"
+    #: The device's buttons ``computer_button`` presses, from ``PHONE_BUTTONS``; with the phone group only.
+    phone_buttons: ClassVar[tuple[str, ...]] = PHONE_BUTTONS
     #: Where the driver runs, on its card: ``inside`` its computer as the session user, or ``beside`` a device it
     #: reaches, such as a phone over adb, whose platform it passes to ``__init__``.
     placement: ClassVar[Literal["inside", "beside"]] = DEFAULT_PLACEMENT

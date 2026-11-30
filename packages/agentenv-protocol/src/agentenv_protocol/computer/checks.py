@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from ..errors import AgentEnvError
 from .dataplane import RELATIVE_PATHS
 from .keys import canonical
-from .operations import declared
+from .operations import BUTTON_KEYS, GROUPS, PHONE_BUTTONS, declared
 from .recording import check_recording
 from .settings import MAX_SCREENSHOT_DELAY_MS, ComputerSettings
 
@@ -15,6 +15,7 @@ BUTTONS = ("left", "right", "middle", "back", "forward")
 #: Where a driver runs, its card's ``placement``: inside its computer, the default, or beside a device it reaches.
 PLACEMENTS = ("inside", "beside")
 DEFAULT_PLACEMENT = "inside"
+SCREEN_KINDS = ("desktop", "page", "touch")
 
 
 def placement_problem(placement: object) -> str | None:
@@ -22,6 +23,21 @@ def placement_problem(placement: object) -> str | None:
     if placement == "provider":
         return "placement provider, a driver its device's provider serves, isn't supported yet: use inside or beside"
     return None if placement in PLACEMENTS else f"placement is inside or beside, got {placement!r}"
+
+
+def _touch_problems(cls: type) -> list[str]:
+    """What a touch screen's driver gets wrong: a key one of the phone's buttons stands in for, or a mouse, as more
+    buttons than a tap or the pointer group, which a finger doesn't have and its skill says it hasn't."""
+    problems = []
+    button_keys = [key for keys in BUTTON_KEYS.values() for key in keys]
+    if cls.keys == "all" or set(cls.keys) & set(button_keys):
+        problems.append(f"a touch screen's keys are listed and leave out {', '.join(button_keys)}: "
+                        "computer_button presses the device's buttons")
+    if tuple(cls.buttons) != ("left",):
+        problems.append(f"a touch screen's buttons are ('left',), a tap, got {tuple(cls.buttons)!r}")
+    if any(operation in declared(cls) for operation in GROUPS["pointer"]):
+        problems.append("a touch screen has no pointer: leave out the pointer group")
+    return problems
 
 
 def check_names(cls: type, base: type) -> None:
@@ -56,8 +72,14 @@ def check_features(cls: type) -> None:
             problems.append(f"keys: {e.message}")
     if not (isinstance(cls.Settings, type) and issubclass(cls.Settings, ComputerSettings)):
         problems.append(f"Settings is ComputerSettings or a subclass of it, got {cls.Settings!r}")
-    if cls.screen_kind not in ("desktop", "page"):
-        problems.append(f"screen_kind is desktop or page, got {cls.screen_kind!r}")
+    if cls.screen_kind not in SCREEN_KINDS:
+        problems.append(f"screen_kind is desktop, page or touch, got {cls.screen_kind!r}")
+    elif cls.screen_kind == "touch":
+        problems += _touch_problems(cls)
+    buttons = cls.phone_buttons
+    if not (isinstance(buttons, tuple) and buttons and set(buttons) <= set(PHONE_BUTTONS)
+            and len(set(buttons)) == len(buttons)):
+        problems.append(f"phone_buttons is a tuple of distinct buttons from {list(PHONE_BUTTONS)}, got {buttons!r}")
     if problem := placement_problem(cls.placement):
         problems.append(problem)
     try:

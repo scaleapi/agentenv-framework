@@ -21,6 +21,11 @@ The page group, for a driver whose screen is a website browser's active tab:
     dialog(accept, text)                                  upload(paths), relative to the session user's ~/Uploads
     page_state() -> PageState
 
+The phone group, for a driver whose screen is a phone's touch screen:
+
+    phone_button(button)                                  one of PHONE_BUTTONS, as the device's own button does
+    phone_open(target)                                    an installed app, by package or launcher label, or a URL
+
 A page driver's ``capture`` may return its ``Image`` with the ``page`` it shows, read with it, which every frame then
 carries rather than one ``page_state`` reads after.
 """
@@ -37,10 +42,18 @@ GROUPS = {
     "pointer": ("pointer_move", "pointer_down", "pointer_up", "pointer_position"),
     "keyboard": ("key_down", "key_up"),
     "page": ("navigate", "history", "tabs", "dialog", "upload", "page_state"),
+    "phone": ("phone_button", "phone_open"),
 }
+#: The phone's own buttons, which are not keys: ``computer_button`` presses them.
+PHONE_BUTTONS = ("back", "home", "recents", "power", "volume_up", "volume_down")
+#: The W3C keys a touch screen's ``keys`` leave out, by the phone button that does their work, so each thing has one
+#: way; mute goes with ``volume_down``, which turns the sound down to nothing.
+BUTTON_KEYS = {"power": ("Power", "PowerOff"), "volume_up": ("AudioVolumeUp",),
+               "volume_down": ("AudioVolumeDown", "AudioVolumeMute")}
 OPTIONAL = ("set_display", "run_in_session", "write_files", "read_files", "record")
 INPUT = frozenset({"click", "drag", "scroll", "type_text", "press", "pointer_move", "pointer_down", "pointer_up",
-                   "key_down", "key_up", "navigate", "history", "tabs", "dialog", "upload"})
+                   "key_down", "key_up", "navigate", "history", "tabs", "dialog", "upload", "phone_button",
+                   "phone_open"})
 #: The input a page's open dialog blocks, which is refused while one is open there.
 DIALOG_BLOCKS = INPUT - {"tabs", "dialog", "upload"}
 
@@ -172,6 +185,8 @@ tabs = _marker("tabs")
 dialog = _marker("dialog")
 upload = _marker("upload")
 page_state = _marker("page_state")
+phone_button = _marker("phone_button")
+phone_open = _marker("phone_open")
 run_in_session = _marker("run_in_session")
 write_files = _marker("write_files")
 read_files = _marker("read_files")
