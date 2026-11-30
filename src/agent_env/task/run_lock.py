@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import functools
 import hashlib
 import logging
 import platform
@@ -187,9 +189,11 @@ _UNAWAITED: set[asyncio.Future] = set()
 
 
 def _write_unawaited(instance_id: str, runtime: dict[str, Any], lock: dict[str, Any]) -> None:
-    """Write the attempt's entries on a thread the run doesn't wait for, held here until it ends; ``asyncio.run``'s
-    shutdown waits for it, and a write that fails is logged by ``record_run_lock``."""
-    writing = asyncio.get_running_loop().run_in_executor(None, record_run_lock, instance_id, runtime, lock)
+    """Write the attempt's entries on a thread the run doesn't wait for, held here until it ends, in the run's context,
+    so an ``@local`` run's record goes to the local stores as the run's own writes do; ``asyncio.run``'s shutdown waits
+    for it, and a write that fails is logged by ``record_run_lock``."""
+    write = functools.partial(contextvars.copy_context().run, record_run_lock, instance_id, runtime, lock)
+    writing = asyncio.get_running_loop().run_in_executor(None, write)
     _UNAWAITED.add(writing)
     writing.add_done_callback(_UNAWAITED.discard)
 
