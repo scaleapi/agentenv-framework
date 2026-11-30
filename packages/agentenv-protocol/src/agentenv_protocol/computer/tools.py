@@ -1,4 +1,4 @@
-"""The seven computer_* tools and the pointer and keyboard groups' tools: fixed names, parameters and results, built
+"""The seven computer_* tools and the pointer, keyboard, page and phone groups' tools: fixed names, parameters and results, built
 from the driver's operations. Every result is structured, with a one-line summary repeated as its text block."""
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from ..tool_context import ToolContext
 from .errors import InvalidArgument, Unsupported
 from .frames import Frame
 from .keys import chord
+from .operations import PHONE_BUTTONS
 from .results import (
     InputResult,
     Point,
@@ -63,6 +64,7 @@ class Tools:
     max_duration_ms: int
     max_key_repeat: int
     max_scroll_amount: int
+    phone_buttons: tuple[str, ...]
     has: Callable[[str], bool]
     caller_identity: Callable[[ToolContext], str]
 
@@ -372,7 +374,7 @@ class Tools:
         screenshot: Screenshot = False,
     ) -> Annotated[CallToolResult, InputResult]:
         """Open a URL in the active tab. The screen is the page alone, with no address bar to type it into."""
-        return await _page_action(self, ctx, "navigate", (url,), screenshot, f"Opened {url}")
+        return await _at_latest_frame(self, ctx, "navigate", (url,), screenshot, f"Opened {url}")
 
     @tool(annotations=_INPUT)
     async def computer_history(
@@ -384,7 +386,7 @@ class Tools:
     ) -> Annotated[CallToolResult, InputResult]:
         """Go back, go forward or reload in the active tab, as the browser's buttons do."""
         verb = {"back": "Went back", "forward": "Went forward", "reload": "Reloaded the page"}[direction]
-        return await _page_action(self, ctx, "history", (direction,), screenshot, verb)
+        return await _at_latest_frame(self, ctx, "history", (direction,), screenshot, verb)
 
     @tool(annotations=_INPUT)
     async def computer_tabs(
@@ -412,7 +414,7 @@ class Tools:
             return TabsResult(**{**result.model_dump(), "summary": f"{verb}; {len(rows)} open{shown}"
                                  if rows else f"{verb}; none open"}, tabs=rows)
 
-        return await _page_action(self, ctx, "tabs", (action, tab, url), screenshot, verb, wrap=listed)
+        return await _at_latest_frame(self, ctx, "tabs", (action, tab, url), screenshot, verb, wrap=listed)
 
     @tool(annotations=_INPUT)
     async def computer_dialog(
@@ -424,8 +426,8 @@ class Tools:
     ) -> Annotated[CallToolResult, InputResult]:
         """Answer the JavaScript dialog open on the page, which a screenshot names; nothing else reaches the page
         until it's answered."""
-        return await _page_action(self, ctx, "dialog", (accept, text), screenshot,
-                                  "Accepted the dialog" if accept else "Dismissed the dialog")
+        return await _at_latest_frame(self, ctx, "dialog", (accept, text), screenshot,
+                                      "Accepted the dialog" if accept else "Dismissed the dialog")
 
     @tool(annotations=_INPUT)
     async def computer_upload(
@@ -438,12 +440,42 @@ class Tools:
         does."""
         if not paths:
             raise InvalidArgument("give at least one path")
-        return await _page_action(self, ctx, "upload", (list(paths),), screenshot,
-                                  f"Chose {', '.join(paths)} in the file chooser")
+        return await _at_latest_frame(self, ctx, "upload", (list(paths),), screenshot,
+                                      f"Chose {', '.join(paths)} in the file chooser")
+
+    @tool(annotations=_INPUT)
+    async def computer_button(
+        self,
+        ctx: ToolContext,
+        button: Annotated[Literal[PHONE_BUTTONS], Field(
+            description=f"The device's button, one of {', '.join(PHONE_BUTTONS)} (recents shows the open apps); only "
+                        "those its card lists")],
+        screenshot: Screenshot = False,
+    ) -> Annotated[CallToolResult, InputResult]:
+        """Press one of the phone's own buttons, as a person's thumb does."""
+        if button not in self.phone_buttons:
+            raise Unsupported(f"this phone has no {button} button; it has {', '.join(self.phone_buttons)}")
+        return await _at_latest_frame(self, ctx, "phone_button", (button,), screenshot, f"Pressed {button}")
+
+    @tool(annotations=_INPUT)
+    async def computer_open(
+        self,
+        ctx: ToolContext,
+        target: Annotated[str, Field(
+            description="An installed app, by its package name (com.android.settings) or the label its launcher icon "
+                        "shows (Settings), or a URL, which opens in the app that handles it")],
+        screenshot: Screenshot = False,
+    ) -> Annotated[CallToolResult, InputResult]:
+        """Open an app, as tapping its launcher icon does, or a link, in the app that handles it."""
+        target = target.strip()
+        if not target:
+            raise InvalidArgument("give an app's package name or label, or a URL")
+        return await _at_latest_frame(self, ctx, "phone_open", (target,), screenshot, f"Opened {target}")
 
 
-async def _page_action(driver: Tools, ctx: ToolContext, op: str, args: tuple, screenshot: bool, summary: str,
-                       wrap: Callable | None = None) -> CallToolResult:
+async def _at_latest_frame(driver: Tools, ctx: ToolContext, op: str, args: tuple, screenshot: bool, summary: str,
+                           wrap: Callable | None = None) -> CallToolResult:
+    """An input that names no point, made against the caller's latest frame, as the page and phone tools make."""
     computer = driver._computer
     await computer.ensure_ready()
     return await computer.act(ctx, op, args, frame=computer.frames.latest(driver.caller_identity(ctx)),
