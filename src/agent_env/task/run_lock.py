@@ -17,9 +17,10 @@ a retry starts within the run belongs to the entry before it, since the same pro
   context reads as the same.
 
 Both are written when the run starts and again, with what it read, when it ends, however it ends, so a run that dies
-midway keeps what it started with. A write that fails is logged, never failing the run, and neither adds a point where
-a cancel can land outside the run's own handling of one: the start is written as the run is registered, in step, and
-the end on a thread the run doesn't wait for, so it may land just after the run returns. ``Task.run`` records them
+midway keeps what it started with, unless it dies within moments of starting. A write that fails is logged, never failing
+the run. Neither write is awaited: both go on threads the run doesn't wait for, so neither holds up the event loop when
+the store is slow, nor adds a point where a cancel can land outside the run's own handling of one, and the end may land
+just after the run returns. They may land in either order, and the store keeps the end (``record_run_lock_sync``). ``Task.run`` records them
 through ``run_recorded``; a worker that runs a task's steps itself enters ``run_recorded`` around them the same way.
 Reads made on a thread that doesn't carry the run's context, as the computer composer's pool, aren't listed.
 """
@@ -33,7 +34,7 @@ import functools
 import hashlib
 import logging
 import platform
-from typing import TYPE_CHECKING, Any, AsyncIterator, Optional, Sequence
+from typing import TYPE_CHECKING, Any, AsyncIterator, Mapping, Optional, Sequence
 
 from agent_env.config import get_config
 from agent_env.entity.pins import PINS_KEY, Read, checked_pins, recording
@@ -125,11 +126,13 @@ def steps_hash(steps: Sequence[TaskStep]) -> str:
     return "sha256:" + hashlib.sha256(canonical_json([step.to_dict() for step in steps])).hexdigest()
 
 
-def finished_entries(runtime: dict[str, Any], lock: dict[str, Any], reads: Sequence[Read],
-                     context: TaskStepContext) -> tuple[dict[str, Any], dict[str, Any]]:
+def finished_entries(runtime: dict[str, Any], lock: dict[str, Any], reads: Sequence[Read], context: TaskStepContext,
+                     graded_before: Optional[Mapping[str, Any]] = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """The attempt's entries once its run ends: in its lock, ``reads``, every entity version it read, and each verifier
-    that graded with the settings its grade records (``graded_settings``), which a judge completes as it calls, beside
-    those it started with; in its runtime, the types of the envs, artifacts and providers it used."""
+    it graded with the settings its grade records (``graded_settings``), which a judge completes as it calls, beside
+    those it started with; in its runtime, the types of the envs, artifacts and providers it used. ``graded_before`` are
+    the grades the context held as the attempt started, as a resume's restored context does: a grade still the one it
+    held is an earlier attempt's, whose settings this one didn't grade with."""
     types = {group: dict(found) for group, found in runtime["types"].items()}
     for read in reads:
         if (group := _READ_KINDS.get(str(read.kind))) and read.type and read.cls is not None:
@@ -138,9 +141,10 @@ def finished_entries(runtime: dict[str, Any], lock: dict[str, Any], reads: Seque
                         (_group(ENV_PROVIDERS), _env_provider_types(context))):
         for name, impl in used.items():
             types.setdefault(group, {})[name] = distribution_of(impl) if impl is not None else None
-    grades = context.metadata.get(GRADES_KEY) or {}
+    grades, before = context.metadata.get(GRADES_KEY) or {}, graded_before or {}
     verifiers = {step_id: ({**verifier, "graded_settings": grades[step_id].get("verifier_settings")}
-                           if isinstance(grades.get(step_id), dict) else verifier)
+                           if isinstance(grades.get(step_id), dict) and grades[step_id] is not before.get(step_id)
+                           else verifier)
                  for step_id, verifier in lock["resolved"]["verifiers"].items()}
     return ({**runtime, "types": types},
             {**lock, "resolved": {**lock["resolved"], "verifiers": verifiers, "reads": read_entries(reads)}})
@@ -172,12 +176,14 @@ async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence
         yield
         return
     runtime, lock = started
+    _write_unawaited(instance_id, runtime, lock)
+    graded_before = dict(context.metadata.get(GRADES_KEY) or {})
     with recording() as reads:
         try:
             yield
         finally:
             try:
-                runtime, lock = finished_entries(runtime, lock, list(reads), context)
+                runtime, lock = finished_entries(runtime, lock, list(reads), context, graded_before)
             except Exception:
                 logger.warning("The reads of attempt %s of %s couldn't be recorded", attempt_epoch, instance_id,
                                exc_info=True)
@@ -200,14 +206,13 @@ def _write_unawaited(instance_id: str, runtime: dict[str, Any], lock: dict[str, 
 
 def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context: TaskStepContext,
              attempt_epoch: int) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
-    """The attempt's entries, recorded; None, logged, when they can't be made, so the run goes on unrecorded."""
+    """The attempt's entries, made on the event loop, which reads installed metadata and the context but no store; None,
+    logged, when they can't be made, so the run goes on unrecorded."""
     try:
-        runtime, lock = runtime_entry(attempt_epoch, steps), lock_entry(task, steps, context, attempt_epoch)
+        return runtime_entry(attempt_epoch, steps), lock_entry(task, steps, context, attempt_epoch)
     except Exception:
         logger.warning("What attempt %s of %s runs couldn't be recorded", attempt_epoch, instance_id, exc_info=True)
         return None
-    record_run_lock(instance_id, runtime, lock)
-    return runtime, lock
 
 
 def _sandbox_types(context: TaskStepContext) -> dict[str, Any]:

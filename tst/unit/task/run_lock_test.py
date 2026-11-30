@@ -3,6 +3,7 @@
 ends, an entry per attempt, never a path."""
 
 import asyncio
+import threading
 import json
 
 import pytest
@@ -251,3 +252,53 @@ def test_an_instance_stored_before_the_records_loads_without_them():
     instance = TaskInstance.from_dict({"instance_id": "i", "task_id": "t", "task_version": 1, "status": "running",
                                        "current_step": 0, "total_steps": 1})
     assert (instance.runtime, instance.lock) == ([], [])
+
+
+def test_a_start_landing_after_its_attempts_end_keeps_the_end():
+    _, context = _run(_task())
+    store = get_task_instance_store()
+    finished = find_task_instance(context.instance_id)
+    started = {**finished.lock[0], "resolved": {**finished.lock[0]["resolved"], "reads": None}}
+
+    assert not store.record_run_lock_sync(context.instance_id, finished.runtime[0], started)
+    assert find_task_instance(context.instance_id).lock == finished.lock
+
+
+def test_a_resume_names_the_settings_only_of_the_verifiers_it_graded():
+    task = _task(_Score(id="early", version=None, verifier_id="early"), _Reads(id="reads", version=None),
+                 _Score(id="late", version=None, verifier_id="late"))
+    _, first = _run(task)
+    asyncio.run(task.run(context=first, instance_id=first.instance_id, start_step=2))
+
+    resumed = find_task_instance(first.instance_id).lock[1]["resolved"]["verifiers"]
+    assert "graded_settings" not in resumed["early"] and "graded_settings" in resumed["late"]
+
+
+def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):
+    release, written = threading.Event(), []
+
+    def hanging(instance_id, runtime, lock):
+        release.wait(10)
+        written.append(lock["resolved"]["reads"] is not None)
+        return True
+
+    monkeypatch.setattr(run_lock, "record_run_lock", hanging)
+
+    async def main():
+        ticks = 0
+
+        async def tick():
+            nonlocal ticks
+            while True:
+                ticks += 1
+                await asyncio.sleep(0.001)
+
+        ticker = asyncio.ensure_future(tick())
+        await _task().run(context=TaskStepContext())
+        ticker.cancel()
+        done = (written[:], ticks)
+        release.set()
+        return done
+
+    (before_release, ticks) = asyncio.run(main())
+    assert before_release == [] and ticks > 0 and sorted(written) == [False, True]

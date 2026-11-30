@@ -902,11 +902,17 @@ class TaskInstanceStore:
 
     def record_run_lock_sync(self, instance_id: str, runtime: dict, lock: dict) -> bool:
         """Keep an attempt's ``runtime`` and ``lock`` entries, in place of any the attempt (their ``attempt_epoch``)
-        kept before, so the same write sent again, or a run's end replacing its start, keeps one of each; whether the
-        instance was found. Entries of other attempts stay, a later one's included, since each describes its own."""
+        kept before, so the same write sent again, or a run's end replacing its start, keeps one of each; whether they
+        were kept. A finished entry, one listing what its run read, never gives way to a started one, so the start and
+        end writes keep the end in whichever order they land. Entries of other attempts stay, a later one's included,
+        since each describes its own."""
         epoch = runtime["attempt_epoch"]
 
-        def _mutate(doc: dict) -> UpdateSpec:
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            stored = next((e for e in doc.get(LOCK_KEY) or [] if e.get("attempt_epoch") == epoch), None)
+            if stored is not None and _finished(stored) and not _finished(lock):
+                return None
+
             def replaced(entries: list | None, entry: dict) -> list[dict]:
                 kept = [e for e in entries or [] if e.get("attempt_epoch") != epoch]
                 return sorted([*kept, entry], key=lambda e: e.get("attempt_epoch", 0))
@@ -1210,6 +1216,11 @@ def _retried(write: Callable[[], _T], failed: _T, what: str) -> _T:
                 time.sleep(_FAILURE_WRITE_BACKOFF_SECONDS * (2**attempt))
     logger.warning("Failed to %s after %d attempts", what, _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc)
     return failed
+
+def _finished(lock: dict) -> bool:
+    """Whether a run lock entry is its run's end one: it lists what the run read."""
+    return isinstance((lock.get("resolved") or {}).get("reads"), list)
+
 
 def record_run_lock(instance_id: str, runtime: dict, lock: dict) -> bool:
     """``TaskInstanceStore.record_run_lock_sync``, retried like the run's other records; whether it was kept. A write
