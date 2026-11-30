@@ -389,6 +389,24 @@ def test_an_image_a_result_handed_the_model_is_in_that_result():
     assert_every_call_has_its_result(kit.document)
 
 
+def test_a_response_the_log_finishes_after_the_runs_end_is_one_step():
+    """The log is read apart from the exec records, so the run's end can arrive while a response is half logged: the
+    rest of it is that response's, never a second one that counts its call again."""
+    feed = Feed().turn().start(RECALL).thinking()
+    feed.respond(RESPONSES[2], 33958, 144, 0, 123, sealed=SEALED[2], answer=RECALLED).root(33958, 144).done()
+    records = feed.end(RECALLED).records
+    completed = next(index for index, fed in enumerate(records)
+                     if fed.aux == "session" and (fed.record.get("payload") or {}).get("event", {}).get("kind") == "model_completed")
+    ending = [fed for fed in records
+              if fed.aux is None and fed.record["payload_type"].startswith(("run.terminal", "run.usage"))]
+    early = [fed for fed in records[:completed] if fed not in ending] + ending + [
+        fed for fed in records[completed:] if fed not in ending]
+    (step,) = agent_steps(run(early, finals=[RECALLED], prompts=[RECALL]).document)
+
+    assert (step["message"], step["metrics"]["prompt_tokens"], step["metrics"]["completion_tokens"]) == (
+        RECALLED, 33958, 144)
+
+
 def test_the_two_turn_session_goes_on_in_the_same_document():
     first, second = coding(), recalled()
     kit = run(first, second, finals=[ANSWER, RECALLED])

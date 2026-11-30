@@ -143,6 +143,9 @@ def relay_rewrite(configured: str) -> Callable[[bytes], Awaitable[bytes]]:
 _CATALOG_TIMEOUT_S = 15
 _CATALOG_ATTEMPTS = 3
 _CATALOG_RETRY_S = 1.0
+# The most of a turn's time, and the share of it, that reading the catalog may take before the CLI starts.
+_CATALOG_BUDGET_S = 30
+_CATALOG_SHARE = 0.1
 _PER_MILLION = 1_000_000
 # The catalog the endpoint served, once read; never a failed read, so a later turn tries again.
 _catalog: bytes | None = None
@@ -173,6 +176,17 @@ async def read_catalog(environ: Mapping[str, str] = os.environ) -> bytes | None:
                 return None
             await asyncio.sleep(_CATALOG_RETRY_S)
     return None
+
+
+async def _catalog_within(deadline: float) -> bytes | None:
+    """The catalog (``read_catalog``), within a share of the turn's time, which the CLI's run gets the rest of; None
+    when the read takes longer, as when the CLI reads it itself."""
+    budget = min(_CATALOG_BUDGET_S, (deadline - time.monotonic()) * _CATALOG_SHARE)
+    try:
+        return await asyncio.wait_for(read_catalog(), max(budget, 0.001))
+    except asyncio.TimeoutError:
+        logger.warning(f"Muse's model catalog took longer than {budget:.0f}s to read; the CLI reads it itself")
+        return None
 
 
 def catalog_prices(catalog: bytes | None) -> dict[str, dict[str, float]]:
@@ -642,7 +656,7 @@ async def run_muse(prompt: str, context_id: str, *, aux_callback: Callable[[str,
     session_id = kwargs.pop("session_id", None) or str(uuid.uuid4())
     deadline = time.monotonic() + timeout_s
     retries_left = _configured_api_error_retries()
-    catalog = await read_catalog()
+    catalog = await _catalog_within(deadline)
     prices = catalog_prices(catalog)
     calls = Calls() if aux_callback is None else Calls(sink=priced_calls(aux_callback, prices))
     if aux_callback is not None:
@@ -660,7 +674,7 @@ async def run_muse(prompt: str, context_id: str, *, aux_callback: Callable[[str,
             tail = SessionTail(context_id, session_id)
             await stack.enter_async_context(following(tail.read, aux_callback, _SESSION_POLL_S, "session log"))
         result = await _run_muse(prompt, context_id, model=model, relay=relay, session_id=session_id,
-                                 timeout_s=timeout_s, max_turns=max_turns, **kwargs)
+                                 timeout_s=max(int(deadline - time.monotonic()), 1), max_turns=max_turns, **kwargs)
         while True:
             trajectory += result.trajectory
             tool_calls += result.tool_call_count

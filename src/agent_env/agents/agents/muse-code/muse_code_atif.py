@@ -310,12 +310,11 @@ class MuseCodeAtif(Adapter):
 
     def _end(self, terminal: str | None, reason: Any) -> None:
         """The run's end, from its exec record or its log, whichever comes first: what's held is written at the
-        attempt's end, and a run that didn't complete carries its reason, as the bridge's error does."""
+        attempt's end, and a run that didn't complete carries its reason, as the bridge's error does. The response
+        being logged stays open, as the log, read apart from the exec records, may still hold the rest of it."""
         if self._ended:
             return
         self._ended, self._terminal = True, terminal
-        for response in self._responses:
-            response.closed = True
         if terminal != "completed":
             self._error = _string(reason) or f"the run {terminal or 'ended'}"
 

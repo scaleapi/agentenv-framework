@@ -293,3 +293,30 @@ def test_a_session_tail_feeds_only_whole_lines_until_the_end(monkeypatch, tmp_pa
         file.write("2}")
     assert tail.read() == []
     assert tail.read(final=True) == [("session", {"b": 2})]
+
+
+def test_reading_the_catalog_comes_out_of_the_turns_time_and_is_cut_short(cli, monkeypatch):
+    queue, _ = cli
+    queue += [lambda s: FakeCLI(r.lines(r.terminal())), lambda s: FakeCLI(r.lines(r.terminal()))]
+    monkeypatch.setattr(muse_bridge, "_catalog", None)
+    waits = iter([1.1, 30])
+
+    async def slow_catalog(environ=None):
+        await asyncio.sleep(next(waits))
+        return b"{}"
+
+    monkeypatch.setattr(muse_bridge, "read_catalog", slow_catalog)
+    monkeypatch.setattr(muse_bridge, "_CATALOG_BUDGET_S", 2)
+    given: list[int] = []
+    original = muse_bridge._run_muse
+
+    async def spy(*args, **kwargs):
+        given.append(kwargs["timeout_s"])
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(muse_bridge, "_run_muse", spy)
+    _run(timeout_s=600)
+    cut, _ = _run(timeout_s=600)
+
+    assert given[0] <= 598
+    assert cut.error is None and 595 <= given[1] <= 598

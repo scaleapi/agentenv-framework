@@ -44,8 +44,8 @@ the endpoint's `/muse-code/models`: LiteLLM's price map names Meta's models `met
 otherwise (`meta_ai/<id>`) isn't found under, so agent-env keeps this figure as the agent's own (`reported`, from the
 `harness`). A model the catalog doesn't price, or a call answered without usage, leaves the task's cost to agent-env.
 
-A video the model reads with `read_file` goes to the model through Meta's Files API, which the CLI calls on the
-endpoint; an endpoint that doesn't serve it fails the task, as the CLI fails the run.
+A video or audio file the model reads goes to the model through Meta's Files API, which the CLI calls on the endpoint;
+an endpoint that doesn't serve it fails the task, as the CLI fails the run.
 
 | Extension | Implementation |
 |---|---|
