@@ -2,9 +2,10 @@
 
 `~/.gemini/settings.json` holds what every run shares, the changelog's hook. Each run
 gets settings of its own as the CLI's system settings, which override the user's: the
-task's MCP servers with the turn's role header, and the turn's system prompt as a
-context file named by its content. So turns running at once never share a role, and a
-system prompt keeps one path from turn to turn.
+task's MCP servers with the turn's role header, the task directories that exist as
+included directories, and the turn's system prompt as a context file named by its content.
+So turns running at once never share a role, and a system prompt keeps one path from turn
+to turn.
 """
 from __future__ import annotations
 
@@ -28,6 +29,10 @@ SYSTEM_SETTINGS_ENV = "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
 _DEFAULT_SYSTEM_SETTINGS = Path("/etc/gemini-cli/settings.json")
 # The CLI's context file in a workspace, which a run with a system prompt still loads beside its own.
 _WORKSPACE_CONTEXT_FILE = "GEMINI.md"
+# Where tasks put files for the agent outside its workspace: /tmp/file_artifacts is load_artifact's default for an
+# agent. The CLI's file tools refuse paths outside the workspace and its included directories, and it fails to start
+# when an included directory is missing.
+TASK_DIRS = ("/app", "/tmp/data", "/tmp/file_artifacts")
 _prompt_files: Counter[Path] = Counter()
 _prompt_files_lock = threading.Lock()
 
@@ -69,11 +74,11 @@ def _default_system_settings() -> dict[str, Any]:
 
 @contextmanager
 def run_settings(servers: Mapping[str, Mapping[str, Any]], role: str | None,
-                 system_prompt: str | None) -> Iterator[Path]:
+                 system_prompt: str | None, *, web_tools: bool) -> Iterator[Path]:
     """One run's system settings, in an owner-only file of its own that names `servers` with `role`; with a
     `system_prompt`, also a context file the CLI layers on its own system prompt (the CLI has no flag for one, and
-    replacing its system prompt would lose its tool protocol). The settings go when the run ends, the context file
-    when the last run naming it does."""
+    replacing its system prompt would lose its tool protocol). `web_tools` False leaves the CLI's own web tools out
+    of its tool registry. The settings go when the run ends, the context file when the last run naming it does."""
     home = gemini_home()
     runs = home / "agentenv-runs"
     runs.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -83,13 +88,19 @@ def run_settings(servers: Mapping[str, Mapping[str, Any]], role: str | None,
         **(settings.get("mcpServers") if isinstance(settings.get("mcpServers"), dict) else {}),
         **{settings_name(name): _server_entry(info["url"], info.get("headers"), role) for name, info in servers.items()},
     }
+    if not web_tools:
+        # A tool `tools.exclude` names is left out of the CLI's registry, so the model is never offered it.
+        tools = dict(settings["tools"]) if isinstance(settings.get("tools"), dict) else {}
+        tools["exclude"] = list(dict.fromkeys([*(tools.get("exclude") or []), *_WEB_TOOLS]))
+        settings["tools"] = tools
+    context = dict(settings["context"]) if isinstance(settings.get("context"), dict) else {}
+    if task_dirs := [d for d in TASK_DIRS if os.path.isdir(d)]:
+        context["includeDirectories"] = list(dict.fromkeys([*(context.get("includeDirectories") or []), *task_dirs]))
     with ExitStack() as stack:
         if system_prompt:
-            context = stack.enter_context(_prompt_file(home, system_prompt))
-            settings["context"] = {
-                **(settings.get("context") if isinstance(settings.get("context"), dict) else {}),
-                "fileName": [_WORKSPACE_CONTEXT_FILE, context.name],
-            }
+            context["fileName"] = [_WORKSPACE_CONTEXT_FILE, stack.enter_context(_prompt_file(home, system_prompt)).name]
+        if context:
+            settings["context"] = context
         path = runs / f"{token}.json"
         # It carries the MCP servers' headers.
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
@@ -115,3 +126,11 @@ def _prompt_file(home: Path, system_prompt: str) -> Iterator[Path]:
             if not _prompt_files[path]:
                 del _prompt_files[path]
                 path.unlink(missing_ok=True)
+
+
+# The CLI's own web tools: what a deploy_agent web_tools False leaves out.
+_WEB_TOOLS = ("google_web_search", "web_fetch")
+
+
+# The CLI version on which `tools.exclude` was checked to leave _WEB_TOOLS out of the CLI's tool registry.
+WEB_TOOLS_CLI_VERSION = "0.38.2"

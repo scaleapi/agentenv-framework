@@ -6,7 +6,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from . import clock
-from .dataplane import DEFAULT_DATA_PATHS
 from .recording import recording_params
 from ..types import METHOD_ADD, EnvironmentExtension, EnvironmentTool, IntakeDeclaration, IntakeFormat, intake_extension
 
@@ -20,9 +19,12 @@ COMPUTER_SPACES = "urn:agentenv:computer-spaces/v1"
 COMPUTER_POINTER = "urn:agentenv:computer-pointer/v1"
 COMPUTER_KEYBOARD = "urn:agentenv:computer-keyboard/v1"
 COMPUTER_PAGE = "urn:agentenv:computer-page/v1"
+COMPUTER_PHONE = "urn:agentenv:computer-phone/v1"
 COMPUTER_EXEC = "urn:agentenv:computer-exec/v1"
 COMPUTER_RECORDING = "urn:agentenv:computer-recording/v1"
 
+#: What computer/v1's ``control_token`` says of a driver that takes its control token's sha256.
+CONTROL_TOKEN_SHA256 = "sha256"
 MAX_EXEC_TIMEOUT_S = 3600
 KEYBOARD_RANGES = {"tap_hold_ms": (0, 1000), "type_delay_ms": (0, 1000), "max_hold_ms": (0, 600_000)}
 
@@ -32,6 +34,7 @@ GROUP_TOOLS = {
                 "computer_pointer_list"),
     "keyboard": ("computer_keyboard_down", "computer_keyboard_up"),
     "page": ("computer_navigate", "computer_history", "computer_tabs", "computer_dialog", "computer_upload"),
+    "phone": ("computer_button", "computer_open"),
 }
 #: The tools whose description names the default coordinate space.
 POINT_TOOLS = ("computer_screenshot", "computer_click", "computer_drag", "computer_scroll", "computer_pointer_move",
@@ -86,15 +89,17 @@ def extension_params(driver: ComputerDriverEnvironment, uri: str) -> dict:
 
 
 def computer_features(driver: ComputerDriverEnvironment) -> dict:
-    """computer/v1's params: what the seven tools take, how input is delivered, the platform and the default data
-    paths."""
+    """computer/v1's params: what the seven tools take, how input is delivered, the platform, the default data paths,
+    where the driver runs, and that the driver takes its control token's sha256 (``CONTROL_TOKEN_SHA256_ENV``), so
+    agent-env boots it with that and not the token."""
     return {
         "buttons": list(driver.buttons), "max_click_count": driver.max_click_count,
         "keys": driver.keys if driver.keys == "all" else list(driver.keys), "max_text_length": driver.max_text_length,
         "max_wait_ms": driver.max_wait_ms, "max_drag_points": driver.max_drag_points,
         "max_duration_ms": driver.max_duration_ms, "max_key_repeat": driver.max_key_repeat,
         "max_scroll_amount": driver.max_scroll_amount, "delivery": "foreground", "platform": driver.platform.as_dict(),
-        "supports": list(driver.supports), "default_data_paths": list(DEFAULT_DATA_PATHS), "screen": driver.screen_kind,
+        "supports": list(driver.supports), "default_data_paths": list(driver.default_data_paths),
+        "screen": driver.screen_kind, "placement": driver.placement, "control_token": CONTROL_TOKEN_SHA256,
     }
 
 
@@ -112,6 +117,11 @@ def declared_extensions(driver: ComputerDriverEnvironment) -> list[EnvironmentEx
                                            "computer_navigate, computer_history, computer_tabs, computer_dialog and "
                                            "computer_upload; each frame names the page it shows.",
             params={"uploads": "~/Uploads"}))
+    if driver.has("phone"):
+        declared.append(EnvironmentExtension(
+            uri=COMPUTER_PHONE, description="The phone tools, for a touch screen with buttons of its own: "
+                                            "computer_button presses one, computer_open opens an app or a link.",
+            params={"phone_buttons": list(driver.phone_buttons)}))
     intake = IntakeDeclaration(get=[IntakeFormat(part="file", format="file-tree")])
     if driver.has("write_files"):
         intake.add = [IntakeFormat(part="file", format="file-tree", load="additive")]

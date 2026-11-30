@@ -1,0 +1,214 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-codex-browser",
+ "agent": {
+  "name": "Codex",
+  "version": "1.0.0",
+  "model_name": "gpt-5.5"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-28T05:58:05.486280Z",
+   "source": "user",
+   "message": "Use the browser tools to open https://example.com, then call the screenshot tool with no filename so the image comes back to you, and reply with the main heading you see in it.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-codex-browser",
+     "task_id": "0bfd777c-7301-4fd8-915d-8a71be9341d8",
+     "message_id": "18785cfdda9f47d8a0c66862727798bf",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-28T05:58:07.115Z",
+   "source": "agent",
+   "model_name": "gpt-5.5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_Q7im1vwcXJc28bPDwDeiJnnV",
+     "function_name": "tool_search",
+     "arguments": {
+      "query": "browser open screenshot page navigate",
+      "limit": 5
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_Q7im1vwcXJc28bPDwDeiJnnV",
+      "content": "[{\"type\": \"namespace\", \"name\": \"mcp__browser\", \"description\": \"Tools in the mcp__browser namespace.\", \"tools\": [{\"type\": \"function\", \"name\": \"browser_navigate\", \"description\": \"Navigate to a URL\", \"strict\": false, \"defer_loading\": true, \"parameters\": {\"type\": \"object\", \"properties\": {\"url\": {\"type\": \"string\", \"description\": \"The URL to navigate to\"}}, \"required\": [\"url\"], \"additionalProperties\": false}}, {\"type\": \"function\", \"name\": \"browser_close\", \"description\": \"Close the browser and all open tabs.\", \"strict\": false, \"defer_loading\": true, \"parameters\": {\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}}, {\"type\": \"function\", \"name\": \"browser_snapshot\", \"description\": \"Capture accessibility snapshot of the current page, this is better than screenshot\", \"strict\": false, \"defer_loading\": true, \"parameters\": {\"type\": \"object\", \"properties\": {\"boxes\": {\"type\": \"boolean\", \"description\": \"Include each element's bounding box as [box=x,y,width,height] in the snapshot. Coordinates are viewport-relative, in CSS pixels (Element.getBoundingClientRect)\"}, \"depth\": {\"type\": \"number\", \"description\": \"Limit the depth of the snapshot tree\"}, \"filename\": {\"type\": \"string\", \"description\": \"Save snapshot to a file instead of returning it in the response. Relative file names are resolved against the workspace root.\"}, \"target\": {\"type\": \"string\", \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"}}, \"additionalProperties\": false}}, {\"type\": \"function\", \"name\": \"browser_take_screenshot\", \"description\": \"Take a screenshot of the current page. Use browser_snapshot for actions by default. With the vision capability enabled, use screenshot coordinates with the coordinate-based mouse tools for elements not exposed in the accessibility snapshot.\", \"strict\": false, \"defer_loading\": true, \"parameters\": {\"type\": \"object\", \"properties\": {\"element\": {\"type\": \"string\", \"description\": \"Human-readable element description used to obtain permission to interact with the element\"}, \"filename\": {\"type\": \"string\", \"description\": \"File name to save the screenshot to. Relative file names are resolved against the workspace root. If not specified, the screenshot is saved into the output directory as `page-{timestamp}.{png|jpeg|webp}`.\"}, \"fullPage\": {\"type\": \"boolean\", \"description\": \"When true, takes a screenshot of the full scrollable page, instead of the currently visible viewport. Cannot be used with element screenshots.\"}, \"scale\": {\"type\": \"string\", \"description\": \"Image resolution scale. \\\"css\\\" produces a screenshot sized in CSS pixels (smaller, consistent across devices). \\\"device\\\" produces a high-resolution screenshot using device pixels (larger, accounts for the device pixel ratio). Default is css.\", \"enum\": [\"css\", \"device\"]}, \"target\": {\"type\": \"string\", \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"}, \"type\": {\"type\": \"string\", \"description\": \"Image format for the screenshot. If unset, inferred from the filename extension, otherwise png.\", \"enum\": [\"png\", \"jpeg\", \"webp\"]}}, \"required\": [\"scale\"], \"additionalProperties\": false}}, {\"type\": \"function\", \"name\": \"browser_hover\", \"description\": \"Hover over element on page\", \"strict\": false, \"defer_loading\": true, \"parameters\": {\"type\": \"object\", \"properties\": {\"element\": {\"type\": \"string\", \"description\": \"Human-readable element description used to obtain permission to interact with the element\"}, \"target\": {\"type\": \"string\", \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"}}, \"required\": [\"target\"], \"additionalProperties\": false}}]}]"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 13603,
+    "cached_tokens": 11648,
+    "completion_tokens": 55,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "reasoning": [
+      {
+       "chars": 0,
+       "visibility": "redacted",
+       "data": "UlQCpmd2ZXJzaW9uYzEuMGpjaXBoZXJ0ZXh0eQZ8MSt4RUlOdlMveW1KdlZCMVA4SG1wODF4NWsvOU51cWxxQjFxdmJSMUVFV1FKc3RaaExUOUtadDlIL1A4TzNDOWoyWWtSN0JYYkdxd3pmUmFuM2NiUHRLRVJuT3ZDS3FWRGF2ZFZhSHFaam9SNnZEbjZqSUZLZERFNnp5dU83eVlrbUpMZFNUZHB5L281bWlKUWpIZ3NSeGlhbURVTzVxTWx1blBhR2JHb0puN3J3NWdwaTAzbmE4RGVZNHpjZlhyWlR6QVlQeUkrdjRoNjdpTVVCYnNLUjVPNW1uYlVHd0NGSHRzVXJtYUVwcDM0R2Ywb3EwODR3aWMrR245b3ZBVE1sYlFPN3NqYlZkUis1VFBQV0w4aVp0Q3UxYmVZUzJhSDRqN1ZSR0YrY1VrR01Mek9yU2pSOGx0MmRJajlNSERLQUc2ZDMrdGFIdjV0LzBLSDRVQ2lhcG9XUThsOGduemFKV3J5ZjVLOWUrcVorNU5IT2NGaFEwYXczWHJSdWphenpiMEF5NkMyaDNwbHcvcGFUVXYveE9NVGRzQlhDSkV0czBxT2p1Ukw5ME5FTGR1dHZmbWUzQ2d2YTJhNG5NTG53YzlYcFJDaXN6SkFhVmoveHlXVDBxdnNNTlorbkFta3hhbGhMalpwRDBPbDZGak43OVJDZld0dy8rSHh0NjBldmdVM3k1MkI4WnhBQ0d0NUk1UU1seW9WZ1EzdXhFdnBYUGpZQjUzdDBmakFsTjcvaytXcU8yRGwvMnNPekVPbEtqTDBWaVV3S2VNeGI5Q1dJQWcvVEkyTWM0ZkFER0J3bFdMS2lmajNOL3NBRGNlcDJpSkE1dC8wbDdPT0EyaW1VU2FXVU5WSmxzc1BFRCtFN3kzZXJva1ppb3VqUTJ5TEpmOU1KOG1PRkJ1ZXZlMmdpY0lOdm5KVVdrdSszUzdsTG9jelk3VXBQV1lBSERILzM4Rk8yMXVYVVh0bHhCa1lwU3MraUF4TmFDRDYrci81bEpzcS9keTJDVHlDdWJUM2Fwdm9CZzZXdDlSRGZlWFFVbHRSeFlYZUNJVnBVMGFrMnZnWWkvSmJRbThlVDZUcGNGaE94ZVJSMDNreHVzUFlnbVRsb2dYd3JubzBad2ZIM1VOQS9aSkVXUnFzVWtoaXNBU1lZQ2JNSVI3c1dLNGUzdS9uTm9BMGRsejdmV1Q4TlQ4V0lMaUNmV1NNNHVuNzlYVXZka1k5UHZKR0JoeXlPa0Mzdlo2YkJsNE5NenVrSnBhQXVQTXFKUXMra0ViTnJHNCtmWHdiL1lubjlseDVyTWpzbzhkNGhWVUcwdkVFTFUvbU5nMlhnaHRzSlF4NmZyM2ZjRFUrMGxmd3duaWgrM0tiM3VtaklCTHRLajk5VkdkTVE0ajAycnUrSjZOVG9QcXozZDV4U0wyeHY2TjlXTiszNitDSEpMZTVIdUtkM1BWbytCZ05wQ1ZFS2JUeVhHUmtKN2RZMjgrb1pBczgwNHFZWjRiSlRXa2dPSVU4STY3OXBtQzJYeTNmL1hndmVMb2pkRG1nbFE5OG95Z2cwaVduNGMyeUNqYktvNmZFNmNIWllJV1pBZ01uODNjMWNMbGVIbmZsR1RFVHYvY2MwbzBMWENBZ0IyNGxBTThPUGQvcEdHMjFOYVc3OGRtR0hMejVhRXNTL3RKL3N3YmYyYzNzTXpGNVFkTy9vSDliUHlkaW9VUVNvaERySnloUmR5eTFCRStqcC95QXdydm5yYk9tNW14SGVITnBNQkV5dE9rTFUzb2hFQW83azNVV0x4MUhrZFI1NEs5eWpsSy8rdzZNRzlIdHhuWnh0dEwzYm1VcUgxMFJraDgwNDZ1Y3NWYVNmQUswb29QOThwTWt6aklNZEpJRkpDbmNGdkZ2U1Vnc0NYZkhHdWpUVWtTaTFUZlgxY3AyUDdOQi95cE16T2pJNDhkcVRRT0I1V1g0dGxqKytxSExGZlVNVzZDbVU2UnVKK2Jtei9DQ1puNjV6RWFnQnNmYlkvYUZwKzVCQVJSTGFBaThuckFjRU91SG1qNk5Ed2NKM1FZZHAzaldnM0hmK0FmSGwrR1dHdUFBSWZDWFdSaU0wKzlOV2ZzN3ZuSnpQTEU2OThXMVF3RWVKd2Z6YXVwZjJPcVMzMnZVZ1B3ZmNGVTl1RjRQVzJLd1dlNnE1ZnJSMTF2NTFtTDdOMEgzMkxJeG5BRnBwcm90ZWN0ZWRLZXlzT0FJgaJja2lkeCs5SXNONnJSWGwwd3JES3dXTW02T3h0M2l6eV9BTVR3M0xickJMWG8zOWtVandyYXBwZWRERUt5AVhGUm5TTko3ZEVwQm1KeEtiQ3ZhaU9VaFJBcXM4OStjQ3B5RXVMODZyOWdIVW9kRnkybTUyaElzd01sM0ZMNGQ3T1M0TG1tTG5EczJ5bGM2ZisyWVNtOGVwWTZiLzRnS3pIdDJjd01rVDJQUGRVOXEzaG5zd0FXRW9KNy8wcm5kM0oxeTh4OTdvVXI1SXU2OHh3SVNVQ1Y1M29jMWRtVEdyZ09INVB0SzAzd3owV051N1AvRVVlTEpHTDBhdVBpRGptamNMZGs5bzJ4Wnl5TTRGeWluMFppbzZ1NVFsR0FncjRQay9xclQvbzNuWHVWNnNmS3I5Qk5OTStmNUhXUThPV1JqNGdJa29KdU1IN0RSNHlqZTNOL2dCb2taSitsbnYyQTdiSlJ2VFkxWTNobFRFVXpFN2xkN0FNdEFKOTZNY2xhNUNheTJrV3ZJRGtLU09LODEzbFE9PXFwcm90ZWN0ZWRLZXlzTVNGVIWiY2tpZHgrQjdXaklGTmFZOGRXLWZ4YVUwMDBJWXdWN200aFBNM3BMNDJGVTltR3hka2p3cmFwcGVkREVLeQFYSFdlTDE1M3RnYjZtd2NOSlI3bnB1SXZtb1RheWNNdG5nQWpFWHlKSG9GTnphVS8vVWJKVVRIZUFobkZUaGZUMDNuVEkycGV4enhyU3BFeHFaL1lhTkx6WGNvbU5nbGdObTVyT3hWek1vYXh2SUYzNFhuK05rTVZVbFRzaUpEMjhheWordE1NZnc3SEdybTJnNW4xZGNKSEQyb2dBVmxNQncxSDZ1ek5zNHh4ZUxoMVhIWVpEb3EreEdzL3BHYXp3U2xIajhIZitNanY3L29YajJkSEZTL1hzaFduVVdzSHRRdGRiamJwVHZYWTNKNUx6NnZXcjl2QVAxd29VS1BpYTM3OXBZVzQ5WFVzSGpvNlg2YjE3dGJWWk44VWl4NHZ3VFVBYTlpd1Y5WDlCUnEyK1hlK0lKdi9iWkpWMzZjQzNKZmFCb0hBNVpwNE1yK2U1WTN0bllBPT2iY2tpZHgrVmlacm9aLU51YlRPZ1VRcC1uMUtuQlUxMGlNd3Jod1BqeUdaaUhrdXhVRWp3cmFwcGVkREVLeQFYQjA3RFRGNEJaRlBSbUZ6aWZFMzNYZVlnL2ZNa2x4Qzk0TW5PTHZaUG9uaHBxL09Hem01amZsTGozZ2wvYUY3S1RoSFYycVZiaytSYnBlU2l3OHJIZzNraGxMcmg3ZmVENlI0Umo4OGp4MTFJSGdKYkVxUVRDUEcxK1lDRE9NU29YWmVkWFpHaDE3N1NtVG9BSlBERHR2Tlp2T1FBMkNicHg2NXdhb2E3VGJzRk9vajNVLzdaamFHamR0dlRvNklFUTZuaEloalJFejA1d09Ed2RjY2tyMEx1alk3eWZFQndRbEFyUXYvN2UydkdJaEJBbEJVT09VVWszdzJENE1yVVhrLytWTm9Ya2kwY3ljM1hxTnlyL3RlVWZTL25YdC9mODZubExRd2VWWVlHOG1PV25zOC9pdEx5cnMvcDJZK0oyVXUrcURkZkVwZVp1T1dxRmt2bi9RPT2iY2tpZHgrQTRUdk1XMmozOXFqYkVRV0RIYmpFTkV0cWRWYTJNdFJ3MUpIeVNnZW0zUWp3cmFwcGVkREVLeQFYUHN1S2tINFNGd09hYWRCOFQvYkFvMXJsMnQweDlwQm56cFVtazIrVktUM1E4QytZTUFDVEEwWlZBaTNhdEhSd29sUDloTlAzVEVpaFNManFBK3hERUlncWE2ZGJpR055bVQ0TXdNWnUrdUpBZi9rbDNadngwbFRlZFQ3bGl6amdUMHVYL3JIeUIrYTNlR1hObkFIZVpoZTZUY1MydVpiTEQ1eFVxVGF2NzR3YXNnc0J1Ui9DbUQyRHNEdEtFZVVRVlZRbk9YQ21IUk13Qi9SdStGSjhMbjBqWXNSUFc5OTEzbTdHRzVEcUR1NWZPbEpidDJuUXl0andzclFQaFBPcmpnRDVvaGNhYkdIMkNQaUVtTGhnLzVYcjhBeVFMWHZ6aWFkUktadmhPM1V2dkYzQ3lhLzNJcE1GUkkwcTZWNVl2bzVZMEJqYnJvLzVzay9OT0wxbE9BPT2iY2tpZHgrLTNWNXNlcHFDSG11T0VfX29TNzhzaU1mN2hNQW5XR3dkVGVkR0dfbGxqc2p3cmFwcGVkREVLeQFYWTJJY0FraitKeWErR1lyOXhmV09QQlZiZFl2TDdjMWUzTmxiK3k1T0YrVEFHVEMyT2o1eDZHaXhHZmMrUUVORUJoMDh5b2MwQ2lJd0VVU0ROelVsWWU1NWg1TG1Hc2VKblc3QUlSRGh0UnUrV2w4L0hXQk4xallJclNLRU52VWZEeS80VUJtRzZnVEZPOGpZWU5YcTJ0MTVRWEg1L2ExSWlZaFdQSllFM253NG81dkxkRHhFSWE2cDBtTHBhZ3FQOXNGV0h6b2hJSXdIZERtY2huemprZXllVVVuQk5pYW5MSlhaLzRjcDF1cnh1VFpqaisxWVp5dXczVmJzN3VNQW9KUFYrTDFFNmhqWHc4MjNJRWFtcGcvck9FRnVMRHEzSUw4a1VtdTlOaWEwTmVQQ01tQm56NzhiL0tZdW1SRVlRazNMd2RaS3cyWWN1SFV1Mk94YWpnPT2iY2tpZHgrS3V5RDdDZjZzTzY2NlA1NlJtaXFRci12RWx2QlU3alY4OGV3Z1FKVWE0Y2p3cmFwcGVkREVLeQFYQjNXbHZ0bU42bGY1emVQVUFOZzcwNjdvOGpXWXlXSnQzUFcxMTBkRmpFWFpuSlJ6OVdwQ3N1NGY0WXNoSmUzK0ZMbU5SbmlkUnduMmJ2cnFINndZeXNGTStLVVNwcTUyS3V1M1JYMWdLbHRqSjkzWGRuNUU1UmwrUzhIeThqcktDZ3lta0ZOZWtCK2liUWlwc1pITTdFejN6aVpudUdjUEFIV0N3ZW15WUI1QUYralNtbkJLeHE5bFVmeUU0MmljTWgyc0tKY2F5Z1p4ekRSeVRBVVl0VS9KT0xRK1p3aUU3MFFEZGZFK1gvaURDblI0RnlyMHdRS1hYTzNMZHVsNXlHSktEWVpQdTJ5VldoM1NRTXBjZ2ZjQzFnRENEY0dEYi9ZYTZZSDVobXk2QXpKNjVQUFR0RlpicFAvamMxTVEwdXlxblk4Ly9qVngxb1FONmRMcmtnPT1pY3JlYXRlZEF0GmsKbW9qdHRsU2Vjb25kcxoB4TOA"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-28T05:58:09.097Z",
+   "source": "agent",
+   "model_name": "gpt-5.5",
+   "message": "I’ll use the browser tool directly and grab the screenshot without specifying a filename, as requested.",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_qSxBpVVZgn4fqeLpLR9jLIpG",
+     "function_name": "mcp__browser__browser_navigate",
+     "arguments": {
+      "url": "https://example.com"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_qSxBpVVZgn4fqeLpLR9jLIpG",
+      "content": "Wall time: 0.3396 seconds\nOutput:\n\n### Ran Playwright code\n```js\nawait page.goto('https://example.com');\n```\n### Page\n- Page URL: https://example.com/\n- Page Title: Example Domain\n### Snapshot\n- [Snapshot](.playwright-mcp/page-2026-11-28T05-58-09-551Z.yml)"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 14272,
+    "cached_tokens": 13184,
+    "completion_tokens": 50,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-28T05:58:10.589Z",
+   "source": "agent",
+   "model_name": "gpt-5.5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_JWyohpXOCjn3NFFc17voxw98",
+     "function_name": "mcp__browser__browser_take_screenshot",
+     "arguments": {
+      "scale": "css"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_JWyohpXOCjn3NFFc17voxw98",
+      "content": [
+       {
+        "type": "text",
+        "text": "Wall time: 0.0438 seconds\nOutput:"
+       },
+       {
+        "type": "text",
+        "text": "### Result\n- [Screenshot of viewport](.playwright-mcp/page-2026-11-28T05-58-10-628Z.png)\n### Ran Playwright code\n```js\n// Screenshot viewport and save it as .playwright-mcp/page-2026-11-28T05-58-10-628Z.png\nawait page.screenshot({\n  path: '.playwright-mcp/page-2026-11-28T05-58-10-628Z.png',\n  scale: 'css',\n  type: 'png'\n});\n```"
+       },
+       {
+        "type": "image",
+        "source": {
+         "media_type": "image/png",
+         "path": "media/8757b6f760d44b0bb96f10cac556a38aec68c21fb7f8a715ece0cb6e02148c6d.png"
+        }
+       }
+      ],
+      "extra": {
+       "agentenv": {
+        "media": {
+         "media/8757b6f760d44b0bb96f10cac556a38aec68c21fb7f8a715ece0cb6e02148c6d.png": {
+          "sha256": "8757b6f760d44b0bb96f10cac556a38aec68c21fb7f8a715ece0cb6e02148c6d",
+          "bytes": 73860,
+          "width": 1280,
+          "height": 720
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 14419,
+    "cached_tokens": 14208,
+    "completion_tokens": 22,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-28T05:58:13.278Z",
+   "source": "agent",
+   "model_name": "gpt-5.5",
+   "message": "The main heading shown is:\n\n**Example Domain**",
+   "metrics": {
+    "prompt_tokens": 15701,
+    "cached_tokens": 3456,
+    "completion_tokens": 14,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 57995,
+  "total_completion_tokens": 141,
+  "total_cached_tokens": 42496,
+  "total_steps": 5,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "codex-exec-json/1",
+   "adapter": {
+    "name": "codex-exec-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

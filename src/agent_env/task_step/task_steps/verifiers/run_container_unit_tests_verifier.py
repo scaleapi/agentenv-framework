@@ -10,8 +10,9 @@ driver's computer-exec/v1 ``run``, with ``env_vars`` in their environment; ``res
 
 stdout and stderr are each persisted as their own FileArtifact in S3 (so the
 verification entry stays small and the full output is addressable via the
-artifact API). Result files declared via `result_paths` are docker-cp'd out of
-the container and stored inline in `extracted_files` (parsed JSON when valid).
+artifact API). Result files declared via `result_paths` are read in the
+container, a link or anything but a regular file refused, and stored inline in
+`extracted_files` (parsed JSON when valid).
 
 The command and env are resolved per run from ``step_overrides`` and
 ``metadata["seed"]`` (see ``_resolve_command``), so one stored task can be pointed
@@ -84,6 +85,8 @@ _RESERVED_ENV_KEYS = frozenset({
     "PATH", "HOME",
 })
 _MODEL_URL_KEYS = frozenset({"LITELLM_BASE_URL", "ANTHROPIC_BASE_URL"})
+# Prints the file its argument names, which must be a regular file and not a link; `-w /` resolves a relative path.
+READ_REGULAR_FILE = 'if [ -L "$1" ] || [ ! -f "$1" ]; then echo "not a regular file" >&2; exit 3; fi; exec cat -- "$1"'
 
 
 class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
@@ -144,6 +147,32 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         if env_id is not None and (absolute := [path for path in self.result_paths if posixpath.isabs(path)]):
             raise ValueError(f"run_container_unit_tests_verifier '{id}': result paths in env '{env_id}' are relative "
                              f"to its session user's home, not {absolute}")
+
+    def criterion_rows(self) -> Optional[int]:
+        """One: the test command's pass or fail, or its reward."""
+        return 1
+
+    def config_problems(self) -> list[str]:
+        """A ``command`` or ``timeout_sec`` a run can't use, and a negative ``timeout_sec``, which ``timeout``
+        refuses, so the tests never run."""
+        problems = super().config_problems()
+        if not isinstance(self.command, str):
+            problems.append(f"command must be a string, not {type(self.command).__name__}")
+        if not isinstance(self.timeout_sec, (int, float)) or isinstance(self.timeout_sec, bool):
+            problems.append(f"timeout_sec must be a number of seconds, not {self.timeout_sec!r}")
+        elif self.timeout_sec < 0:
+            problems.append(f"timeout_sec {self.timeout_sec} is negative; give the tests at least 1 s")
+        return problems
+
+    def config_warnings(self) -> list[str]:
+        """What runs without testing anything: an empty ``command``, which exits 0 and so passes without a
+        ``reward_path``, and a ``timeout_sec`` of 0, which ``timeout`` reads as no limit."""
+        warnings = super().config_warnings()
+        if isinstance(self.command, str) and not self.command.strip() and self.reward_path is None:
+            warnings.append("command is empty, so it exits 0 and the tests pass without running anything")
+        if self.timeout_sec == 0:
+            warnings.append("timeout_sec 0 means no time limit, so a hung test runs until the sandbox's own TTL")
+        return warnings
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -251,13 +280,14 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
 
         config = get_config()
         command, extra_env = self._resolve_command(context)
+        user_overrides = context.metadata.get("user_overrides") or {}
         if self.env_id is not None:
             target = self._computer(context)
-            target.env = self._merged_env(config, target.deployed.sandbox_type, extra_env)
+            target.env = self._merged_env(config, target.deployed.sandbox_type, extra_env, user_overrides)
             exit_code, stdout, stderr, extracted_files = await self._run_in_computer(target, command)
         else:
             sandbox = await self._container_sandbox(context)
-            merged_env = self._merged_env(config, sandbox.type, extra_env)
+            merged_env = self._merged_env(config, sandbox.type, extra_env, user_overrides)
             exit_code, stdout, stderr, extracted_files = await self._run_in_container(sandbox, merged_env, command)
         timed_out = exit_code in (124, 137)
         logger.info(
@@ -360,21 +390,43 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
                 return f"{url_name}: {no_key_for(url, f'{key_name} in the env_vars of the step or its step_params')}"
         return None
 
-    def _merged_env(self, config, sandbox_type: Optional[str], extra_env: dict[str, str]) -> dict[str, str]:
-        """The commands' environment: the model endpoint's key and URL from agent-env's config, every sandbox
-        provider's container env, ``env_vars`` and this run's ``extra_env``, then the endpoint's headers, its URL as
-        ``sandbox_type``'s containers reach it. A URL other than the configured endpoint needs its key beside it."""
+    def _merged_env(
+        self, config, sandbox_type: Optional[str], extra_env: dict[str, str],
+        user_overrides: Optional[dict[str, Any]] = None,
+    ) -> dict[str, str]:
+        """The commands' environment: the model endpoint's key and URL, every sandbox provider's container env,
+        ``env_vars`` and this run's ``extra_env``, then the endpoint's headers, its URL as ``sandbox_type``'s
+        containers reach it. The key and URL are the run's own (``user_overrides`` ``litellm_api_key`` /
+        ``litellm_base_url``, as ``deploy_agent`` takes them; ``judge_litellm_api_key`` / ``judge_litellm_base_url``
+        first, as ``rubrics_verifier``)
+        when it names them, else agent-env's config: a run
+        launched on a caller's key grades on that key and bills it, not the platform's. The run's URL is taken only
+        with the run's own key, so agent-env's key never goes to an endpoint a run chose. A URL among ``env_vars``
+        and ``extra_env`` other than the configured endpoint needs its key beside it."""
         if problem := self.model_key_problem(extra_env):
             raise ConfigError(f"{self.type} '{self.id}': {problem}")
+        overrides = user_overrides or {}
         merged_env: dict[str, str] = {}
+        # as rubrics_verifier: a judge key and its URL, when the run names one, then the run's own key and URL
+        judge_key = overrides.get("judge_litellm_api_key")
+        run_key = judge_key or overrides.get("litellm_api_key")
+        run_url = (
+            (overrides.get("judge_litellm_base_url") or overrides.get("litellm_base_url"))
+            if judge_key
+            else overrides.get("litellm_base_url")
+        )
         try:
-            litellm_key = config.get_litellm_api_key()
+            litellm_key = config.resolve_reference(run_key) if run_key else config.get_litellm_api_key()
             merged_env["LITELLM_API_KEY"] = litellm_key
             merged_env["ANTHROPIC_API_KEY"] = litellm_key
         except (KeyError, ConfigError):
-            logger.warning("LITELLM_API_KEY unavailable; verifier won't have LLM creds")
+            if run_key:
+                # never agent-env's key instead: the run named its own, and would be billed for none of it
+                logger.warning("this run's LiteLLM key could not be resolved; verifier won't have LLM creds")
+            else:
+                logger.warning("LITELLM_API_KEY unavailable; verifier won't have LLM creds")
         try:
-            litellm_url = config.get_litellm_base_url()
+            litellm_url = (run_url if run_key else None) or config.get_litellm_base_url()
             merged_env["LITELLM_BASE_URL"] = litellm_url
             merged_env["ANTHROPIC_BASE_URL"] = api_root(litellm_url)
         except (KeyError, ConfigError):
@@ -542,13 +594,12 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
                 pass
 
     async def _extract_file(self, sandbox, path_in_container: str) -> str:
-        """`docker cp` a file out of the container, read it from the VM, return text."""
-        vm_temp = f"/tmp/_verifier_out_{uuid.uuid4().hex[:8]}"
-        await sandbox.docker_cp(f"{sandbox.scoped_name(self.container_name)}:{path_in_container}", vm_temp)
-        try:
-            exit_code, stdout, stderr = await sandbox.exec_with_output("sudo", "cat", vm_temp)
-            if exit_code != 0:
-                raise RuntimeError(f"cat {vm_temp} failed (exit {exit_code}): {stderr}")
-            return stdout
-        finally:
-            await sandbox.exec_script(f"rm -f {shlex.quote(vm_temp)}")
+        """A result file's text, read in the container as root: a link, or anything but a regular file, is refused, so
+        one the agent left there can't point the read at a file outside the container."""
+        exit_code, stdout, stderr = await sandbox.exec_with_output(
+            "sudo", "docker", "exec", "-u", "0", "-w", "/", sandbox.scoped_name(self.container_name),
+            "sh", "-c", READ_REGULAR_FILE, "read", path_in_container)
+        if exit_code != 0:
+            raise RuntimeError(f"couldn't read {path_in_container!r} (exit {exit_code}): "
+                               f"{stderr.strip()[-_ERROR_TAIL_CHARS:]}")
+        return stdout

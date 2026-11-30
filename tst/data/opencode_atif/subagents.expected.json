@@ -1,0 +1,284 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-opencode-subagents",
+ "agent": {
+  "name": "OpenCode",
+  "version": "1.0.0",
+  "model_name": "anthropic/claude-haiku-4-5"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-28T17:29:02.991661Z",
+   "source": "user",
+   "message": "In one response, call your task tool twice, so two general sub-agents run at once: one runs `echo one`, the other `echo two`, each reporting its output back. Then reply with both outputs on one line.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-opencode-subagents",
+     "task_id": "11828f9d-ae18-4937-ac91-f8092516aff9",
+     "message_id": "e88975b55bb4416198a500af57ff4498",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-28T17:29:05.324Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 613,
+    "cached_tokens": 0,
+    "completion_tokens": 10,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-28T17:29:05.477Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "I'll launch two general sub-agents in parallel to run those commands.",
+   "tool_calls": [
+    {
+     "tool_call_id": "toolu_vrtx_01S9s9aYZ81navSY48GqiRde",
+     "function_name": "task",
+     "arguments": {
+      "subagent_type": "general",
+      "description": "Run echo one",
+      "prompt": "Run the command `echo one` and report the output back to me."
+     }
+    },
+    {
+     "tool_call_id": "toolu_vrtx_011YcfkW5kdwuM3qMxUD4QBt",
+     "function_name": "task",
+     "arguments": {
+      "subagent_type": "general",
+      "description": "Run echo two",
+      "prompt": "Run the command `echo two` and report the output back to me."
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "toolu_vrtx_01S9s9aYZ81navSY48GqiRde",
+      "content": "<task id=\"ses_ddccbe77cffe2fOjBuwmDoQhh0\" state=\"completed\">\n<task_result>\nThe output of `echo one` is:\n\n```\none\n```\n</task_result>\n</task>",
+      "subagent_trajectory_ref": [
+       {
+        "trajectory_id": "ses_ddccbe77cffe2fOjBuwmDoQhh0"
+       }
+      ]
+     },
+     {
+      "source_call_id": "toolu_vrtx_011YcfkW5kdwuM3qMxUD4QBt",
+      "content": "<task id=\"ses_ddccbe62effe2aDFxa10UM7To1\" state=\"completed\">\n<task_result>\nThe output of the command is: `two`\n</task_result>\n</task>",
+      "subagent_trajectory_ref": [
+       {
+        "trajectory_id": "ses_ddccbe62effe2aDFxa10UM7To1"
+       }
+      ]
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 9358,
+    "cached_tokens": 8988,
+    "completion_tokens": 207,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 367
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-28T17:29:10.468Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "The outputs are: **one** and **two**",
+   "metrics": {
+    "prompt_tokens": 9736,
+    "cached_tokens": 9355,
+    "completion_tokens": 14,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 374
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-28T17:29:10.725507Z",
+   "source": "agent",
+   "message": "I'll launch two general sub-agents in parallel to run those commands.\nThe outputs are: **one** and **two**",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "subagent_trajectories": [
+  {
+   "schema_version": "ATIF-v1.8",
+   "trajectory_id": "ses_ddccbe77cffe2fOjBuwmDoQhh0",
+   "agent": {
+    "name": "general",
+    "version": "unknown",
+    "model_name": "anthropic/claude-haiku-4-5"
+   },
+   "steps": [
+    {
+     "step_id": 1,
+     "timestamp": "2026-11-28T17:29:07.089Z",
+     "source": "agent",
+     "model_name": "anthropic/claude-haiku-4-5",
+     "message": "I'll run that command for you.",
+     "tool_calls": [
+      {
+       "tool_call_id": "toolu_vrtx_019oKvC3C343jKL77ihzW3q1",
+       "function_name": "bash",
+       "arguments": {
+        "command": "echo one"
+       }
+      }
+     ],
+     "observation": {
+      "results": [
+       {
+        "source_call_id": "toolu_vrtx_019oKvC3C343jKL77ihzW3q1",
+        "content": "one\n"
+       }
+      ]
+     },
+     "metrics": {
+      "prompt_tokens": 8406,
+      "cached_tokens": 0,
+      "completion_tokens": 61,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 8403
+       }
+      }
+     },
+     "llm_call_count": 1
+    },
+    {
+     "step_id": 2,
+     "timestamp": "2026-11-28T17:29:08.390Z",
+     "source": "agent",
+     "model_name": "anthropic/claude-haiku-4-5",
+     "message": "The output of `echo one` is:\n\n```\none\n```",
+     "metrics": {
+      "prompt_tokens": 8481,
+      "cached_tokens": 8403,
+      "completion_tokens": 18,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 72
+       }
+      }
+     },
+     "llm_call_count": 1
+    }
+   ]
+  },
+  {
+   "schema_version": "ATIF-v1.8",
+   "trajectory_id": "ses_ddccbe62effe2aDFxa10UM7To1",
+   "agent": {
+    "name": "general",
+    "version": "unknown",
+    "model_name": "anthropic/claude-haiku-4-5"
+   },
+   "steps": [
+    {
+     "step_id": 1,
+     "timestamp": "2026-11-28T17:29:07.350Z",
+     "source": "agent",
+     "model_name": "anthropic/claude-haiku-4-5",
+     "message": "I'll run that command for you.",
+     "tool_calls": [
+      {
+       "tool_call_id": "toolu_vrtx_012wnAGUiJfqVUtmuBfhRaV1",
+       "function_name": "bash",
+       "arguments": {
+        "command": "echo two"
+       }
+      }
+     ],
+     "observation": {
+      "results": [
+       {
+        "source_call_id": "toolu_vrtx_012wnAGUiJfqVUtmuBfhRaV1",
+        "content": "two\n"
+       }
+      ]
+     },
+     "metrics": {
+      "prompt_tokens": 8406,
+      "cached_tokens": 8068,
+      "completion_tokens": 61,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 335
+       }
+      }
+     },
+     "llm_call_count": 1
+    },
+    {
+     "step_id": 2,
+     "timestamp": "2026-11-28T17:29:09.766Z",
+     "source": "agent",
+     "model_name": "anthropic/claude-haiku-4-5",
+     "message": "The output of the command is: `two`",
+     "metrics": {
+      "prompt_tokens": 8481,
+      "cached_tokens": 8403,
+      "completion_tokens": 13,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 72
+       }
+      }
+     },
+     "llm_call_count": 1
+    }
+   ]
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 53481,
+  "total_completion_tokens": 384,
+  "total_cached_tokens": 43217,
+  "total_steps": 5,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 9623
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "opencode-events/1",
+   "adapter": {
+    "name": "opencode-events-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

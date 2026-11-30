@@ -6,7 +6,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, Callable, ClassVar, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict
@@ -16,15 +18,15 @@ from starlette.websockets import WebSocket
 
 from ..agent_env_environment import (_CARD_CONFIG_ATTR, _TOOL_ATTR, AgentEnvEnvironment, AgentEnvFastMCPApplication,
                                      AgentEnvError, _error_response, _marked_members, add_websocket_route,
-                                     control_check, environment_card)
+                                     control_check, environment_card, read_only_tools)
 from ..tool_context import ToolContext
 from ..types import EnvironmentCard, EnvironmentExtension, EnvironmentTool
-from . import _linux, apps, card, svc
-from .checks import check_features, check_names
-from .dataplane import DataPlane
+from . import _adb, _linux, annotate, apps, card, svc
+from .checks import DEFAULT_PLACEMENT, check_features, check_names
+from .dataplane import DEFAULT_DATA_PATHS, DataPlane
 from .errors import TargetUnavailable
 from .extensions import Extensions
-from .operations import ReadyCheck, check_class, default_for
+from .operations import PHONE_BUTTONS, ReadyCheck, check_class, default_for
 from .platform import Platform, detect
 from .recording import Recording
 from .runtime import ComputerRuntime
@@ -32,6 +34,7 @@ from .prefix import ToolPrefix
 from .settings import TOOL_PREFIX_ENV, ComputerSettings, load_settings, tool_prefix_problem
 from .tools import COMPUTER_TOOLS, Tools
 
+_log = logging.getLogger(__name__)
 #: The caller every call comes from until agents carry an identity of their own.
 DEFAULT_IDENTITY = "default"
 
@@ -60,10 +63,16 @@ class DriverDeclaration(BaseModel):
     platforms: list[DriverPlatform]
     settings: Optional[dict[str, Any]] = None
 
+    @property
+    def placement(self) -> str:
+        return next((p.features["placement"] for p in self.platforms if "placement" in p.features), DEFAULT_PLACEMENT)
+
 
 class ComputerDriverEnvironment(Tools, Extensions, DataPlane, AgentEnvEnvironment):
     """Subclass it and mark the methods that capture and send input (see ``operations``); the class is checked when
-    it is defined. Features are class attributes, on the card. A subclass's ``__init__`` calls ``super().__init__()``.
+    it is defined. Features are class attributes, on the card; ``screenshot_delay_ms``, how long an input's screenshot
+    waits, and ``marks_own_inputs`` are class attributes that aren't. A subclass's ``__init__`` calls
+    ``super().__init__()``.
     """
 
     buttons: ClassVar[tuple[str, ...]] = ("left",)
@@ -76,6 +85,14 @@ class ComputerDriverEnvironment(Tools, Extensions, DataPlane, AgentEnvEnvironmen
     max_duration_ms: ClassVar[int] = 10_000
     max_key_repeat: ClassVar[int] = 100
     max_scroll_amount: ClassVar[int] = 100
+    #: How long after an input ``screenshot: true`` captures, in ms: about the longest this driver's screens take to
+    #: show what an input did, as a smooth scroll or the page a key opens; a deploy's ``screenshot_delay_ms`` setting
+    #: replaces it.
+    screenshot_delay_ms: ClassVar[int] = 500
+    #: The driver's own or forwarded tools, by the names it serves them under, that draw their inputs on the
+    #: recordings that draw inputs themselves, through ``mark_inputs``; any other that may act is drawn as a chip
+    #: naming it.
+    marks_own_inputs: ClassVar[frozenset[str]] = frozenset()
     #: The (width, height) modes computer-display/v1 set takes; with ``@set_display`` only.
     display_modes: ClassVar[tuple] = ()
     layouts: ClassVar[tuple[str, ...]] = ("us",)
@@ -88,9 +105,16 @@ class ComputerDriverEnvironment(Tools, Extensions, DataPlane, AgentEnvEnvironmen
     recording: ClassVar[Recording | None] = Recording()
     #: What an agent should know about this driver's computer beyond what its card says, as markdown: the end of its skill.
     notes: ClassVar[str] = ""
-    #: What the computer's screen shows, its card's ``screen``: a ``desktop``, or a website browser's ``page``, its
-    #: active tab.
-    screen_kind: ClassVar[Literal["desktop", "page"]] = "desktop"
+    #: What the computer's screen shows, its card's ``screen``: a ``desktop``, a website browser's ``page``, its
+    #: active tab, or a phone's ``touch`` screen, whose ``keys`` leave out the buttons ``computer_button`` presses.
+    screen_kind: ClassVar[Literal["desktop", "page", "touch"]] = "desktop"
+    #: The device's buttons ``computer_button`` presses, from ``PHONE_BUTTONS``; with the phone group only.
+    phone_buttons: ClassVar[tuple[str, ...]] = PHONE_BUTTONS
+    #: Where the driver runs, on its card: ``inside`` its computer as the session user, or ``beside`` a device it
+    #: reaches, such as a phone over adb, whose platform it passes to ``__init__``.
+    placement: ClassVar[Literal["inside", "beside"]] = DEFAULT_PLACEMENT
+    #: The folders under the session user's home that data/get returns when its caller names none, on the card.
+    default_data_paths: ClassVar[tuple[str, ...]] = DEFAULT_DATA_PATHS
     tool_access = True
     #: What the base class keeps for the driver, built by ``__init__``.
     _computer: ComputerRuntime | None = None
@@ -127,10 +151,55 @@ class ComputerDriverEnvironment(Tools, Extensions, DataPlane, AgentEnvEnvironmen
         return AgentEnvFastMCPApplication(card, driver).environment_card
 
     def on_tool_call(self, context: ToolContext) -> Any:
-        """Note that an agent has acted, for the apps whose loads change what's on screen only before one has: a
-        subclass that has its own calls this one too."""
+        """Note that an agent has acted, for the apps whose loads change what's on screen only before one has, and
+        draw a call to one of the driver's own or forwarded tools that may act on the recordings that draw inputs,
+        since it acts without ``act``, which marks the SDK's: a subclass that has its own calls this one too."""
         apps.note_agent_acted(self._computer.apps)
+        if self._computer.recordings.annotating():
+            try:
+                name = self._computer_prefix.own(context.tool)
+                if (name not in COMPUTER_TOOLS and name not in self.marks_own_inputs
+                        and self._computer_tool_acts(name)):
+                    self._computer.recordings.note([annotate.tool_mark(name, context.arguments, role=context.role,
+                                                                       at=datetime.now(timezone.utc))])
+            except Exception as e:  # a mark is best effort: the call goes ahead without one
+                _log.warning("couldn't mark %s on an annotated recording: %s: %s", context.tool, type(e).__name__, e)
         return None
+
+    def draws_inputs(self) -> bool:
+        """Whether a recording now draws inputs: until one does, a tool in ``marks_own_inputs`` has nothing to mark."""
+        return self._computer.recordings.annotating()
+
+    async def mark_inputs(self, inputs: Sequence[tuple[str, tuple]]) -> None:
+        """Draw what a call to a tool in ``marks_own_inputs`` did on the recordings that draw inputs, in the colour of
+        the role that made the call: each input a computer/v1 operation and its arguments as ``act`` takes them, at
+        points of the display in its units (``("click", (x, y, button, count, modifiers))``, ``("type_text",
+        (text,))``), or ``("tool", (name, arguments))``, a chip naming a tool and its main argument. Best effort, as an
+        SDK input's marks are: a mark that can't be made is logged."""
+        if not inputs or not self.draws_inputs():
+            return
+        try:
+            role, at = ToolContext.current().role, datetime.now(timezone.utc)
+            size = (1, 1)
+            if any(operation in annotate.POINTED for operation, _args in inputs):
+                display = await self._computer.display_now()
+                size = (display.width, display.height)
+            marks = []
+            for operation, args in inputs:
+                marks += ([annotate.tool_mark(*args, role=role, at=at)] if operation == "tool" else
+                          annotate.input_marks(operation, args, role=role, at=at, size=size))
+            self._computer.recordings.note(marks)
+        except Exception as e:
+            _log.warning("couldn't mark %s on an annotated recording: %s: %s", [operation for operation, _args in inputs],
+                         type(e).__name__, e)
+
+    def _computer_tool_acts(self, name: str) -> bool:
+        """Whether the driver's own or forwarded tool ``name``, by the name it is mounted under, may act: its
+        annotations don't say it only reads."""
+        reading = self.__dict__.get("_computer_reading")
+        if reading is None:
+            reading = self._computer_reading = read_only_tools(self, self.mounted_card().name)
+        return name not in reading
 
     def has(self, capability: str) -> bool:
         """Whether an operation, or a whole group (``pointer``, ``keyboard``), works on this platform."""
@@ -151,17 +220,20 @@ class ComputerDriverEnvironment(Tools, Extensions, DataPlane, AgentEnvEnvironmen
 
     def create_app(self) -> Any:
         self._computer_require_init()
-        return self._computer_front_apps(super().create_app())
+        return self._computer_finish_app(super().create_app())
 
     def mount(self, app: Any) -> Any:
         self._computer_require_init()
-        return self._computer_front_apps(super().mount(app))
+        return self._computer_finish_app(super().mount(app))
 
     async def children_environments(self) -> list[EnvironmentCard] | None:
         """The computer's apps, from the folders it composed them into."""
         return await apps.children(self._computer.apps) if self._computer.apps else None
 
-    def _computer_front_apps(self, app: Any) -> Any:
+    def _computer_finish_app(self, app: Any) -> Any:
+        """The app with the computer's apps' routes in front of them; it also logs the screenshot delay, once FastMCP has
+        set logging up."""
+        _log.info("an input's screenshot is taken %d ms after it", self._computer.effective_screenshot_delay_ms())
         app.custom_route("/svc/{name}/{path:path}", methods=svc.METHODS)(self._computer_forward)
         add_websocket_route(app, "/svc/{name}/{path:path}", self._computer_relay)
         for logger in svc.SERVER_LOGGERS:
@@ -239,7 +311,7 @@ class ComputerDriverEnvironment(Tools, Extensions, DataPlane, AgentEnvEnvironmen
         if self._computer is None:
             raise TypeError(f"{type(self).__qualname__}.__init__ must call super().__init__()")
 
-    # The defaults for the OS operations on Linux, macOS and Windows.
+    # The defaults for the OS operations on Linux, macOS and Windows, and from beside an Android device.
 
     @default_for("run_in_session", os=["linux", "macos", "windows"])
     async def _computer_linux_run_in_session(self, argv: list, cwd: str | None, env: dict | None, timeout_s: float):
@@ -248,6 +320,18 @@ class ComputerDriverEnvironment(Tools, Extensions, DataPlane, AgentEnvEnvironmen
     @default_for("write_files", os=["linux", "macos", "windows"])
     async def _computer_linux_write_files(self, files: dict) -> None:
         await asyncio.to_thread(_linux.write_files, files)
+
+    @default_for("run_in_session", os="android")
+    async def _computer_android_run_in_session(self, argv: list, cwd: str | None, env: dict | None, timeout_s: float):
+        return await _adb.run_in_session(argv, cwd, env, timeout_s, output_bytes=self.settings.exec_output_bytes)
+
+    @default_for("write_files", os="android")
+    async def _computer_android_write_files(self, files: dict) -> None:
+        await _adb.write_files(files)
+
+    @default_for("read_files", os="android")
+    async def _computer_android_read_files(self, paths: list, into: Path) -> None:
+        await _adb.read_files(paths, into)
 
 
 def computer_driver(name: str | None = None, *, supports: list | None = None) -> Callable:

@@ -6,6 +6,7 @@ schema, and its tool names are those of the CLI version package.json pins."""
 
 import asyncio
 import json
+import re
 from typing import Any
 
 import pytest
@@ -27,9 +28,25 @@ _SERVERS = {"env4821": {"url": "https://gw/mcp", "headers": None},
             "fake-env.x": {"url": "https://gw2/mcp", "headers": None}}
 
 
-def _permission(selection: dict | None, servers: dict | None = None) -> dict:
-    tools = a2a_server.OpenCodeConfig(builtin_tools=selection).builtin_tools
-    return opencode_bridge._build_config(MODEL, servers, {}, None, builtin_tools=tools)["permission"]
+def _permission(selection: dict | None, servers: dict | None = None, web_tools: bool = True) -> dict:
+    config = a2a_server.OpenCodeConfig(builtin_tools=selection, web_tools=web_tools)
+    return opencode_bridge._build_config(MODEL, servers, {}, None, builtin_tools=config.builtin_tools,
+                                         web_tools=config.web_tools)["permission"]
+
+
+@pytest.mark.parametrize("selection", [None, {"disable": ["bash"]}, {"only": ["read", "webfetch"]}, {"disable": "*"}],
+                         ids=["no-selection", "disable-list", "only-with-webfetch", "disable-all"])
+def test_web_tools_off_denies_the_clis_web_tools_after_any_selection_with_question_last(selection):
+    rules = _permission(selection, _SERVERS, web_tools=False)
+
+    assert rules["websearch"] == rules["webfetch"] == "deny"
+    assert list(rules)[-3:] == ["websearch", "webfetch", "question"] and rules["question"] == "deny"
+
+
+def test_web_tools_on_leaves_the_clis_web_tools_on():
+    rules = _permission({"disable": ["bash"]}, _SERVERS, web_tools=True)
+
+    assert rules == {"*": "allow", "bash": "deny", "question": "deny"}
 
 
 @pytest.fixture
@@ -47,6 +64,7 @@ def spawned(monkeypatch):
     return calls
 
 
+@pytest.mark.usefixtures("socket_enabled")  # its MCP server is reached through a loopback relay
 def test_no_selection_leaves_the_config_and_argv_as_they_were(monkeypatch, spawned):
     """The whole config and argv of a turn without a selection, as origin/main builds them, except that the prompt
     goes on stdin rather than as the positional message."""
@@ -55,13 +73,16 @@ def test_no_selection_leaves_the_config_and_argv_as_they_were(monkeypatch, spawn
 
     asyncio.run(opencode_bridge.run_opencode(
         prompt="go", context_id="ctx", session_id="ses_0", model="m", mcp_servers={"env": {"url": "https://gw/mcp"}},
-        effort="high", attachment_paths=["/w/a.png"], workspace="/w"))
+        effort="high", attachment_paths=["/w/a.png"], workspace="/w", web_tools=True))
 
     ((argv, env, cli),) = spawned
     assert argv == ["opencode", "run", "--format", "json", "--model", "litellm/m", "--dir", "/w", "-s", "ses_0",
                     "--file", "/w/a.png"]
     assert cli.stdin.data == b"go"
-    assert env["OPENCODE_CONFIG_CONTENT"] == json.dumps({
+    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+    # The turn's MCP servers are reached through its tool-files relay (test_opencode_bridge_tool_files).
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/[0-9a-f]{32}/0", config["mcp"]["env"].pop("url"))
+    assert config == json.loads(json.dumps({
         "$schema": "https://opencode.ai/config.json",
         "provider": {"litellm": {
             "npm": "@ai-sdk/openai-compatible", "name": "LiteLLM",
@@ -72,8 +93,8 @@ def test_no_selection_leaves_the_config_and_argv_as_they_were(monkeypatch, spawn
         "model": "litellm/m",
         "permission": {"*": "allow", "question": "deny"},
         "autoupdate": False,
-        "mcp": {"env": {"type": "remote", "url": "https://gw/mcp", "enabled": True}},
-    })
+        "mcp": {"env": {"type": "remote", "enabled": True}},
+    }))
 
 
 @pytest.mark.parametrize("selection, permission", [
@@ -99,7 +120,7 @@ def test_without_mcp_servers_disable_all_denies_every_tool():
 def test_the_selection_reaches_the_cli(spawned):
     tools = a2a_server.OpenCodeConfig(builtin_tools={"disable": "*"}).builtin_tools
 
-    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", builtin_tools=tools))
+    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", builtin_tools=tools, web_tools=True))
 
     ((argv, env, cli),) = spawned
     assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["permission"] == {"*": "deny", **_CHECKS, "question": "deny"}
@@ -115,7 +136,7 @@ def test_turns_get_the_selection_the_agent_config_set(monkeypatch, oc):
 
     async def fake_run_opencode(**kwargs):
         config = opencode_bridge._build_config(MODEL, kwargs["mcp_servers"], {}, None,
-                                               builtin_tools=kwargs.get("builtin_tools"))
+                                               builtin_tools=kwargs.get("builtin_tools"), web_tools=True)
         permissions.append(config["permission"])
         return result()
 
@@ -172,4 +193,5 @@ def test_the_tool_names_are_those_of_the_cli_version_package_json_pins():
     pinned = json.loads((AGENT_DIR / "package.json").read_text())["dependencies"]["opencode-ai"]
 
     assert opencode_bridge.TOOLS_CLI_VERSION == pinned, (
-        "the CLI version changed: record the tools the new CLI offers in OpenCodeTool, then TOOLS_CLI_VERSION")
+        "the CLI version changed: record the tools the new CLI offers in OpenCodeTool, then TOOLS_CLI_VERSION; "
+        "tst/integration/agent/opencode_env_date_test.py checks that opencode_date still finds where it writes its date")
