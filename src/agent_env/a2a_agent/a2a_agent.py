@@ -498,14 +498,14 @@ class A2AAgent:
                 raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with "
                                     f"{named.declared_by}, so it has no fixed version; drop the pin") from None
         else:
-            note_read(EntityKind.AGENT, id, asked, agent.version)
+            note_read(EntityKind.AGENT, id, asked, agent)
             return agent
         try:
             agent = store.get(named.target_id)
         except NotFoundError:
             raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with {named.declared_by} and "
                                 "isn't in the store yet: an `agent-env run` of a bundle that uses it writes it") from None
-        note_read(EntityKind.AGENT, id, asked, agent.version, alias=True)
+        note_read(EntityKind.AGENT, id, asked, agent, alias=True)
         return agent
 
     @classmethod

@@ -41,6 +41,10 @@ SECRET_REF_PREFIX = "secret:"
 SEAM_KEYS = ("impl", "config")
 
 
+# How the config file in effect was found, as a run records it: never its path.
+FOUND_BY_ENVIRONMENT, FOUND_BY_DISCOVERY, FOUND_BY_NONE = "environment", "discovered", "none"
+
+
 def discover_config_path(start: Optional[Path] = None) -> Optional[Path]:
     """Locate the config.toml: ``AGENT_ENV_CONFIG`` wins, else the nearest
     ``.agentenv/config.toml`` walking up from ``start`` (CWD by default).
@@ -48,16 +52,22 @@ def discover_config_path(start: Optional[Path] = None) -> Optional[Path]:
     An explicit ``AGENT_ENV_CONFIG`` override must point to an existing file —
     fail loud rather than silently drop the whole config (and derive local-store
     paths from a non-existent directory) on a typo'd override path."""
+    return discover_config(start)[0]
+
+
+def discover_config(start: Optional[Path] = None) -> tuple[Optional[Path], str]:
+    """``discover_config_path``'s answer, and how it was found: ``environment`` (``AGENT_ENV_CONFIG``, which a plugin
+    may set), ``discovered`` (walking up) or ``none``."""
     override = os.getenv(ENV_CONFIG_PATH)
     if override:
         path = Path(override)
         if not path.is_file():
             raise ConfigError(f"{ENV_CONFIG_PATH}={override!r} does not point to an existing file")
-        return path
+        return path, FOUND_BY_ENVIRONMENT
     for candidate in _walk_up_candidates(start):
         if candidate.is_file():
-            return candidate
-    return None
+            return candidate, FOUND_BY_DISCOVERY
+    return None, FOUND_BY_NONE
 
 
 def _walk_up_candidates(start: Optional[Path] = None) -> list[Path]:

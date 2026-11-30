@@ -25,6 +25,7 @@ from agent_env.store.object_store.local.store import LocalFilesystemObjectStore
 from agent_env.store.document_store.sqlite_document_store import LocalSqliteDocumentStore
 from agent_env.store.routing import LocalNamespaceDocumentStore, RoutingDocumentStore
 from agent_env.task import Task
+from agent_env.task.run_records import ReadRecord, RunIntent, RunLock, RunRuntime, Stage
 from agent_env.explorer.routers import objects as objects_router
 from agent_env.explorer.routers import triggers as triggers_router
 from tst.unit.store.fakes import FakeObjectStore
@@ -354,6 +355,24 @@ def test_a_bundle_runs_namespaced_instance_id_is_one_encoded_segment(client):
     assert client.get(f"/api/v1/tasks/{task}/instances/{instance}").json()["instance_id"] == instance_id
     assert client.get(f"/api/v1/tasks/{task}/instances/{instance}/progress").json()["instance_id"] == instance_id
     assert len(client.get(f"/api/v1/task-instances/{instance}/conversations").json()["conversations"]) == 1
+
+
+def test_an_instance_gives_its_run_records_as_stored_and_a_listing_leaves_them_out(client):
+    task_id, instance_id = "@local/~/triage/recorded", "@local/~/triage/recorded-1"
+    runtime = RunRuntime(attempt_epoch=0, packages={"agentenv-framework": "1.0"}, python="3.12",
+                         config_selected_by="none", stage=Stage.FINISHED)
+    intent = RunIntent(task_id=task_id, task_version=1, content_hash="sha256:c", steps_hash="sha256:s")
+    lock = RunLock(attempt_epoch=0, intent=intent, reads=[ReadRecord("env", "office", 1)], stage=Stage.FINISHED)
+    get_config().get_document_store().insert("task_instances", {
+        "instance_id": instance_id, "task_id": task_id, "task_version": 1, "status": "completed", "total_steps": 1,
+        "current_step": 1, "completed_steps": [], "runtimes": [runtime.to_dict()], "run_locks": [lock.to_dict()]})
+    base = f"/api/v1/tasks/{quote(task_id, safe='')}/instances"
+
+    single = client.get(f"{base}/{quote(instance_id, safe='')}").json()
+    [listed] = client.get(base).json()["items"]
+
+    assert (single["runtimes"], single["run_locks"]) == ([runtime.to_dict()], [lock.to_dict()])
+    assert listed["instance_id"] == instance_id and not {"runtimes", "run_locks"} & listed.keys()
 
 
 def test_the_instance_routes_page_newest_first_and_answer_404_for_an_unknown_run(client):

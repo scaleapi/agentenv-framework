@@ -349,7 +349,8 @@ def test_the_public_module_is_only_the_contract():
     assert sorted(plugins.__all__) == [
         "ARTIFACTS", "Claimant", "Contribution", "Diagnostic", "Distribution", "ENVS", "ENV_PROVIDERS", "EXPLORER_PLUGINS",
         "Inventory", "Replacement", "SANDBOX_PROVIDERS", "STATE_PROVIDERS", "Status",
-        "TASK_STEPS", "inventory", "load_failures", "settings",
+        "TASK_STEPS", "distribution_of", "distribution_version", "install_origin", "installed_plugins", "inventory",
+        "load_failures", "settings",
     ]
     assert sorted(n for n in vars(plugins) if not n.startswith("_")) == sorted(plugins.__all__)
 
