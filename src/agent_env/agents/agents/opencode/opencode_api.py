@@ -24,9 +24,11 @@ ANTHROPIC_BETAS = "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2
 CLAUDE_OUTPUT_TOKENS = 128_000
 # The effort levels, lowest first: a model that refuses one is asked the nearest it takes at or below it.
 EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-# A Claude model without adaptive thinking thinks within a budget, the one LiteLLM's chat completions gave each effort
-# (Anthropic's least is 1,024).
+# A Claude model without adaptive thinking thinks within a budget, the one LiteLLM's chat completions gave each effort,
+# below the call's output cap and no less than Anthropic's least, 1,024; a cap with no room for that leaves the call
+# without thinking, as LiteLLM left it.
 THINKING_BUDGETS = {"minimal": 1024, "low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192, "max": 16384}
+LEAST_THINKING_BUDGET = 1024
 # The refusals that say what a model takes, in Anthropic's and OpenAI's words as LiteLLM relays them, and LiteLLM's own
 # refusal of an effort level, which names no level the model takes.
 _OUTPUT_LIMIT = re.compile(rb"max_tokens: \d+ > (\d+), which is the maximum allowed number of output tokens")
@@ -133,7 +135,10 @@ def adapt(api: str, call: dict) -> bool:
             budget = THINKING_BUDGETS.get(effort or "high", THINKING_BUDGETS["high"])
             if isinstance(call.get("max_tokens"), int):
                 budget = min(budget, call["max_tokens"] - 1)
-            call["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            if budget >= LEAST_THINKING_BUDGET:
+                call["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            else:
+                del call["thinking"]
             config = call.get("output_config")
             if isinstance(config, dict):
                 config.pop("effort", None)

@@ -70,6 +70,14 @@ def test_a_budget_stays_below_the_calls_output_cap():
     assert _again("messages", call, NO_ADAPTIVE)["thinking"] == {"type": "enabled", "budget_tokens": 3999}
 
 
+@pytest.mark.parametrize("cap", [1024, 1000])
+def test_a_cap_with_no_room_for_the_least_budget_leaves_the_call_without_thinking(cap):
+    """Anthropic's least budget is 1,024, below the cap; LiteLLM left such a call without thinking."""
+    call = {"model": "m", "max_tokens": cap, "thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}
+
+    assert _again("messages", call, NO_ADAPTIVE) == {"model": "m", "max_tokens": cap}
+
+
 @pytest.mark.parametrize(("api", "call", "refusal", "effort"), [
     ("messages", {"model": "claude-sonnet-4-6", "output_config": {"effort": "xhigh"}}, CLAUDE_EFFORTS, "high"),
     ("responses", {"model": "gpt-5.5", "reasoning": {"effort": "max"}}, GPT_EFFORTS, "xhigh"),
