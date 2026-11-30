@@ -114,7 +114,7 @@ class _Resolver:
                     _GETTERS[kind](entity_id, asked)
                 except NotFoundError:
                     reads = None
-            self._resolved[key] = reads
+            self._resolved[key] = None if reads is None else list(reads)
         return self._resolved[key]
 
 

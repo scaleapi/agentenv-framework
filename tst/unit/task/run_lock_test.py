@@ -4,6 +4,7 @@ ends, an entry per attempt, never a path."""
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import json
 
 import pytest
@@ -14,6 +15,7 @@ from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.artifact.store import get_artifact_store
 from agent_env.config import reset_config
 from agent_env.config.runtime import Config
+from agent_env.entity.pins import recording
 from agent_env.entity.refs import EntityRef
 from agent_env.env.env import Env
 from agent_env.env.envs.mcp_server import MCPServerEnv
@@ -100,7 +102,9 @@ def _task(*steps):
 
 def _run(task, overrides=None, **kwargs):
     context = TaskStepContext(metadata={"user_overrides": overrides or {}})
-    return asyncio.run(task.run(context=context, **kwargs)), context
+    result = asyncio.run(task.run(context=context, **kwargs))
+    assert run_lock.flush_run_records(10)
+    return result, context
 
 
 def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
@@ -161,9 +165,9 @@ def test_settings_a_verifier_completes_as_it_grades_are_in_the_lock_beside_those
 
 def test_two_runs_with_different_seeds_ask_different_things_and_say_so():
     task = _task(_Score(id="score", version=None, verifier_id="score", note="grade it as <who> would"))
-    locks = [find_task_instance(context.instance_id).lock[0]["intent"]
-             for context in (asyncio.run(task.run(context=TaskStepContext(metadata={"seed": {"who": who}})))
-                             for who in ("a", "b"))]
+    contexts = [asyncio.run(task.run(context=TaskStepContext(metadata={"seed": {"who": who}}))) for who in ("a", "b")]
+    assert run_lock.flush_run_records(10)
+    locks = [find_task_instance(context.instance_id).lock[0]["intent"] for context in contexts]
 
     assert locks[0]["content_hash"] == locks[1]["content_hash"]
     assert locks[0]["steps_hash"] != locks[1]["steps_hash"] and "grade it as a" not in json.dumps(locks)
@@ -183,6 +187,7 @@ def test_a_run_that_fails_records_what_it_read():
     context = TaskStepContext()
     with pytest.raises(RuntimeError, match="the step fails"):
         asyncio.run(_task(_Reads(id="reads", version=None, fail=True)).run(context=context))
+    assert run_lock.flush_run_records(10)
 
     [lock] = find_task_instance(context.instance_id).lock
     assert {r["id"] for r in lock["resolved"]["reads"]} >= {"office", "solver", "data"}
@@ -197,10 +202,10 @@ def test_a_cancelled_run_records_what_it_read_before_the_cancel():
         running.cancel()
         with pytest.raises(asyncio.CancelledError):
             await running
-        await asyncio.sleep(0.2)  # the record's write runs on past the cancel
         return context
 
     context = asyncio.run(cancelled())
+    assert run_lock.flush_run_records(10)  # the record's write runs on past the cancel
     [lock] = find_task_instance(context.instance_id).lock
     assert {r["id"] for r in lock["resolved"]["reads"]} >= {"office", "solver", "data"}
 
@@ -269,6 +274,7 @@ def test_a_resume_names_the_settings_only_of_the_verifiers_it_graded():
                  _Score(id="late", version=None, verifier_id="late"))
     _, first = _run(task)
     asyncio.run(task.run(context=first, instance_id=first.instance_id, start_step=2))
+    assert run_lock.flush_run_records(10)
 
     resumed = find_task_instance(first.instance_id).lock[1]["resolved"]["verifiers"]
     assert "graded_settings" not in resumed["early"] and "graded_settings" in resumed["late"]
@@ -301,4 +307,47 @@ def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):
         return done
 
     (before_release, ticks) = asyncio.run(main())
+    assert run_lock.flush_run_records(10)
     assert before_release == [] and ticks > 0 and sorted(written) == [False, True]
+
+
+def test_a_hanging_record_write_ties_up_none_of_the_threads_a_runs_other_work_shares(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(run_lock, "record_run_lock", lambda *args: release.wait(10))
+
+    async def main():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        try:  # _Reads reads on asyncio.to_thread, the run's one default worker
+            return await asyncio.wait_for(_task().run(context=TaskStepContext()), 20)
+        finally:
+            release.set()
+
+    context = asyncio.run(main())
+    assert run_lock.flush_run_records(10)
+    assert context.metadata["grades"]["score"]["passed"]
+
+
+def test_exiting_waits_for_pending_records_only_so_long_and_says_how_many_it_dropped(monkeypatch, caplog):
+    release, writer = threading.Event(), run_lock._Writer(1)
+    monkeypatch.setattr(run_lock, "_WRITER", writer)
+    monkeypatch.setattr(run_lock, "EXIT_WAIT_SECONDS", 0.2)
+    writer.submit(lambda: release.wait(10))
+    writer.submit(lambda: None)
+    try:
+        run_lock._flush_at_exit()
+        assert "2 run record(s) not written before exit" in caplog.text
+    finally:
+        release.set()
+    assert writer.flush(5)
+
+
+def test_a_run_that_reads_one_env_over_and_over_keeps_one_entry_per_entity_version():
+    with recording() as reads:
+        for _ in range(500):
+            Env.get("office")
+        A2AAgent.get("solver", 1)
+        A2AAgent.get("solver")
+
+    assert len(reads) == 7  # office, crm, desk, their two images, solver and its image
+    [solver] = [read for read in reads if read.id == "solver"]
+    assert solver.asked is None  # read at its latest once, which the entry keeps

@@ -16,7 +16,8 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 from agent_env.entity.refs import EntityKind
@@ -89,18 +90,45 @@ def pinned_version(kind: EntityKind, entity_id: str, version: Optional[int]) -> 
     return _PINS.get().get(str(kind), {}).get(entity_id)
 
 
+class Reads:
+    """The distinct reads a ``recording`` block made, each entity version once, in the order first read: a read of one
+    already listed adds only what it says, that it was read at its latest or through an alias, so a long run that reads
+    one env over and over keeps one entry. Reads made on several threads at once are kept whole."""
+
+    def __init__(self) -> None:
+        self._by_version: dict[tuple[str, str, int], Read] = {}
+        self._lock = threading.Lock()
+
+    def add(self, read: Read) -> None:
+        key = (str(read.kind), read.id, read.version)
+        with self._lock:
+            held = self._by_version.get(key)
+            if held is None:
+                self._by_version[key] = read
+            elif (read.asked is None and held.asked is not None) or (read.alias and not held.alias):
+                self._by_version[key] = replace(held, asked=None if read.asked is None else held.asked,
+                                                alias=held.alias or read.alias)
+
+    def __iter__(self) -> Iterator[Read]:
+        with self._lock:
+            return iter(list(self._by_version.values()))
+
+    def __len__(self) -> int:
+        return len(self._by_version)
+
+
 @dataclass
 class _Recording:
-    reads: list[Read]
+    reads: Reads
     pins: Optional[dict[str, dict[str, int]]]
 
 
 @contextmanager
-def recording(pins: Optional[dict[str, dict[str, int]]] = None) -> Iterator[list[Read]]:
-    """The reads the getters make in the block, in order, each loaded child's before its parent's. With ``pins``, the
-    block reads through them, and each read at its latest, not through an alias, adds its version to them as it lands,
-    so every later read of that id, a sibling child's in the same load included, reads the same version."""
-    record = _Recording([], pins)
+def recording(pins: Optional[dict[str, dict[str, int]]] = None) -> Iterator[Reads]:
+    """The distinct reads the getters make in the block (``Reads``), each loaded child's before its parent's. With
+    ``pins``, the block reads through them, and each read at its latest, not through an alias, adds its version to them
+    as it lands, so every later read of that id, a sibling child's in the same load included, reads the same version."""
+    record = _Recording(Reads(), pins)
     token = _RECORDING.set(record)
     try:
         if pins is None:
@@ -117,7 +145,7 @@ def note_read(kind: EntityKind, entity_id: str, asked: Optional[int], entity: An
     its latest."""
     if (record := _RECORDING.get()) is None:
         return
-    record.reads.append(Read(kind, entity_id, asked, entity.version, alias, getattr(entity, "type", None),
-                             type(entity), getattr(entity, "image_identity", None)))
+    record.reads.add(Read(kind, entity_id, asked, entity.version, alias, getattr(entity, "type", None),
+                          type(entity), getattr(entity, "image_identity", None)))
     if record.pins is not None and asked is None and not alias:
         record.pins.setdefault(str(kind), {}).setdefault(entity_id, entity.version)

@@ -18,23 +18,27 @@ a retry starts within the run belongs to the entry before it, since the same pro
 
 Both are written when the run starts and again, with what it read, when it ends, however it ends, so a run that dies
 midway keeps what it started with, unless it dies within moments of starting. A write that fails is logged, never failing
-the run. Neither write is awaited: both go on threads the run doesn't wait for, so neither holds up the event loop when
-the store is slow, nor adds a point where a cancel can land outside the run's own handling of one, and the end may land
-just after the run returns. They may land in either order, and the store keeps the end (``record_run_lock_sync``). ``Task.run`` records them
+the run. Neither write is awaited: both go to a few writer threads of their own, in the run's context, so neither holds
+up the event loop or the threads its other work shares when the store is slow, nor adds a point where a cancel can land
+outside the run's own handling of one. The end may land just after the run returns (``flush_run_records`` waits for
+it), and a process exiting waits ``EXIT_WAIT_SECONDS`` at most for records still pending, then logs those it drops.
+The writes may land in either order, and the store keeps the end (``record_run_lock_sync``). ``Task.run`` records them
 through ``run_recorded``; a worker that runs a task's steps itself enters ``run_recorded`` around them the same way.
 Reads made on a thread that doesn't carry the run's context, as the computer composer's pool, aren't listed.
 """
 
 from __future__ import annotations
 
-import asyncio
+import atexit
 import contextlib
 import contextvars
 import functools
 import hashlib
 import logging
 import platform
-from typing import TYPE_CHECKING, Any, AsyncIterator, Mapping, Optional, Sequence
+import queue
+import threading
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 
 from agent_env.config import get_config
 from agent_env.entity.pins import PINS_KEY, Read, checked_pins, recording
@@ -191,17 +195,67 @@ async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence
                 _write_unawaited(instance_id, runtime, lock)
 
 
-_UNAWAITED: set[asyncio.Future] = set()
+WRITER_THREADS = 4
+EXIT_WAIT_SECONDS = 10.0
+
+
+class _Writer:
+    """Daemon threads that write run records, apart from the event loop's default pool, which the run's result write
+    and its steps' blocking work share, so a store that hangs ties up only these; ``flush`` waits for what's pending."""
+
+    def __init__(self, threads: int) -> None:
+        self._threads, self._queue = threads, queue.SimpleQueue()
+        self._pending, self._started = 0, False
+        self._done = threading.Condition()
+
+    def submit(self, write: Callable[[], Any]) -> None:
+        with self._done:
+            self._pending += 1
+            if not self._started:
+                self._started = True
+                for n in range(self._threads):
+                    threading.Thread(target=self._work, name=f"agentenv-run-record-{n}", daemon=True).start()
+        self._queue.put(write)
+
+    def flush(self, timeout: Optional[float] = None) -> bool:
+        with self._done:
+            return self._done.wait_for(lambda: self._pending == 0, timeout)
+
+    def pending(self) -> int:
+        return self._pending
+
+    def _work(self) -> None:
+        while True:
+            write = self._queue.get()
+            try:
+                write()
+            except Exception:
+                logger.warning("A run record couldn't be written", exc_info=True)
+            finally:
+                with self._done:
+                    self._pending -= 1
+                    self._done.notify_all()
+
+
+_WRITER = _Writer(WRITER_THREADS)
+
+
+def flush_run_records(timeout: Optional[float] = None) -> bool:
+    """Wait for the run records still being written, ``timeout`` seconds at most; whether none is left."""
+    return _WRITER.flush(timeout)
+
+
+@atexit.register
+def _flush_at_exit() -> None:
+    if not _WRITER.flush(EXIT_WAIT_SECONDS):
+        logger.warning("%s run record(s) not written before exit, %ss after it began", _WRITER.pending(),
+                       EXIT_WAIT_SECONDS)
 
 
 def _write_unawaited(instance_id: str, runtime: dict[str, Any], lock: dict[str, Any]) -> None:
-    """Write the attempt's entries on a thread the run doesn't wait for, held here until it ends, in the run's context,
-    so an ``@local`` run's record goes to the local stores as the run's own writes do; ``asyncio.run``'s shutdown waits
-    for it, and a write that fails is logged by ``record_run_lock``."""
-    write = functools.partial(contextvars.copy_context().run, record_run_lock, instance_id, runtime, lock)
-    writing = asyncio.get_running_loop().run_in_executor(None, write)
-    _UNAWAITED.add(writing)
-    writing.add_done_callback(_UNAWAITED.discard)
+    """Write the attempt's entries on the record writers, in the run's context, so an ``@local`` run's record goes to
+    the local stores as the run's own writes do; a write that fails is logged by ``record_run_lock``."""
+    _WRITER.submit(functools.partial(contextvars.copy_context().run, record_run_lock, instance_id, runtime, lock))
 
 
 def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context: TaskStepContext,
