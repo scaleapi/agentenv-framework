@@ -98,6 +98,28 @@ def test_a_routing_prefix_is_stripped_to_find_a_model():
     assert TABLE.lookup("meta-llama/Llama-3-70b") is TABLE.lookup("hosted_vllm/meta-llama/Llama-3-70b") is not None
 
 
+ROUTED = PriceTable({"gemini-x": ModelPrice(input=1.0, output=2.0),
+                     "vertex_ai/gemini-x": ModelPrice(input=3.0, output=4.0),
+                     "only-bare": ModelPrice(input=5.0, output=6.0)}, "litellm@test")
+
+
+@pytest.mark.parametrize("model, found", [
+    ("vertex_ai/global/gemini-x", "vertex_ai/gemini-x"),
+    ("openai/vertex_ai/global/gemini-x", "vertex_ai/gemini-x"),
+    ("gemini/gemini-x", "gemini-x"),
+    ("openai/global/only-bare", "only-bare"),
+    ("gemini-x", "gemini-x"),
+], ids=["provider-and-region", "behind-a-proxy-route", "first-prefix", "last-segment", "as-called"])
+def test_a_routed_name_finds_its_providers_entry_before_the_bare_one(model, found):
+    """Each segment with the last comes before the last alone, so the route's provider prices it where listed."""
+    assert ROUTED.lookup(model) is ROUTED.entries[found]
+
+
+def test_the_installed_map_prices_a_gemini_model_called_by_its_vertex_region_route():
+    assert litellm_prices().lookup("vertex_ai/global/gemini-3.1-pro-preview") is litellm_prices().entries[
+        "vertex_ai/gemini-3.1-pro-preview"]
+
+
 @pytest.mark.parametrize("model", ["gpt-4o", "openai/gpt-4o", "Llama-3-70b", "dall-e-3", "broken", "half", ""])
 def test_a_model_the_map_cant_price_has_no_price_never_a_zero_one(model):
     assert TABLE.lookup(model) is None

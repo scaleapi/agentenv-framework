@@ -218,12 +218,13 @@ class PriceTable(PriceSource):
         return cls(entries, source)
 
     def lookup(self, model: str) -> Optional[ModelPrice]:
-        """``model``'s prices: the entry named as called, else the one named without its first ``/`` segment, so
-        ``openai/gpt-4o-mini`` finds ``gpt-4o-mini``; None, never a zero price, when there's neither."""
-        if model in self.entries:
-            return self.entries[model]
-        _, slash, name = model.partition("/")
-        return self.entries.get(name) if slash else None
+        """``model``'s prices: the entry named as called, else without its first ``/`` segment (``openai/gpt-4o-mini``
+        finds ``gpt-4o-mini``), else each of its segments with its last, in order (``vertex_ai/global/gemini-x`` finds
+        ``vertex_ai/gemini-x``), else its last alone; None, never a zero price, when there's none."""
+        segments = model.split("/")
+        names = [model, "/".join(segments[1:]), *(f"{segment}/{segments[-1]}" for segment in segments[:-1]),
+                 segments[-1]] if len(segments) > 1 else [model]
+        return next((self.entries[name] for name in names if name in self.entries), None)
 
     def listed(self, model: str) -> Optional[Listed]:
         rates = self.lookup(model)

@@ -95,7 +95,8 @@ or one of them only where it is used.
   whose models were priced from several sources names none in `cost_source`, each row naming its own. Prompt steps,
   judges and core's own calls (`complete`) all read
   `configured_prices`, and so should an embedder that prices usage. In the map a model is found by its
-  name as called or without its routing prefix, wherever its calls went. A prompt step prices each role's usage entry as
+  name as called, without its routing prefix, by each of its segments with its last (`vertex_ai/global/gemini-x` finds
+  `vertex_ai/gemini-x`), or by its last alone, wherever its calls went. A prompt step prices each role's usage entry as
   it records it: `cost_usd` with its `cost_status` (`priced`, `reported`, `unpriced`) and `cost_source`
   (`litellm@<version>`, `harness` or `provider`), the `uncached_input_tokens` and `unit_prices` it was charged at, the
   rates it guessed in `cost_assumed`, and the agent's own figure, always, in `reported_cost_usd`. An unpriced entry
