@@ -1,37 +1,51 @@
 """Each attempt of a run records, on its task instance and from the process that runs its steps, the code that ran it
-(``runtime``) and what it was asked to do and read (``lock``): written at its start, completed when it ends however it
-ends, an entry per attempt, never a path."""
+(``runtime``) and what it was asked to do and read (``lock``): written started, then finished however it ends, a
+record per attempt, never a path, and never in the way of the run or the instance's other writes."""
 
 import asyncio
+import dataclasses
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
-import json
 
 import pytest
 
 from agent_env.a2a_agent import A2AAgent
 from agent_env.artifact import Artifact
-from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
-from agent_env.artifact.store import get_artifact_store
-from agent_env.config import reset_config
+from agent_env.config import get_config, reset_config
 from agent_env.config.runtime import Config
 from agent_env.entity.pins import recording
 from agent_env.entity.refs import EntityRef
 from agent_env.env.env import Env
-from agent_env.env.envs.mcp_server import MCPServerEnv
-from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.eval.intent import content_hash
+from agent_env.eval.lock import RoleModel
 from agent_env.plugins import _provenance
 from agent_env.plugins._requirements import installed
-from agent_env.task import Task
-from agent_env.task import run_lock
+from agent_env.store.query import Filter
+from agent_env.task import Task, record_writer, run_lock
 from agent_env.task.result import RESULT_RULES_VERSION
-from agent_env.task.store import TaskInstance, find_task_instance, get_task_instance_store
+from agent_env.task.run_records import (
+    InstalledPlugin,
+    ReadRecord,
+    RunIntent,
+    RunLock,
+    RunRuntime,
+    Stage,
+    VerifierRecord,
+)
+from agent_env.task.store import (
+    TASK_INSTANCES_COLLECTION,
+    TaskInstance,
+    find_task_instance,
+    get_task_instance_store,
+)
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
+from tst.util import entities
 
 FRAMEWORK = installed("agentenv-framework")
+SOURCE, DIGEST = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 
 
 class _Reads(TaskStep):
@@ -85,14 +99,9 @@ class _Score(VerifierTaskStep):
 def registries(monkeypatch, local_stores):
     steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
-    image = lambda image_id, **fields: get_artifact_store().put_document(DockerImageArtifact(  # noqa: E731
-        id=image_id, description=image_id, image_name=f"registry.example/{image_id}:v1", **fields))
-    servers = [MCPServerEnv.put(id=name, docker_image_artifact=image(f"{name}-image", source_digest="sha256:" + "a" * 64,
-                                                                     tar_gz_s3_url="s3://b/x"), environment_name=name)
-               for name in ("crm", "desk")]
-    MultiEnv.put(id="office", mcp_server_envs=servers)
-    A2AAgent.put(id="solver", docker_image_artifact=image("solver-image", image_digest="sha256:" + "b" * 64))
-    image("data", tar_gz_s3_url="s3://b/data")
+    entities.office(source_digest=SOURCE, agent_id=None)
+    entities.agent("solver", image_digest=DIGEST)
+    entities.image("data")
 
 
 def _task(*steps):
@@ -103,7 +112,7 @@ def _task(*steps):
 def _run(task, overrides=None, **kwargs):
     context = TaskStepContext(metadata={"user_overrides": overrides or {}})
     result = asyncio.run(task.run(context=context, **kwargs))
-    assert run_lock.flush_run_records(10)
+    assert record_writer.flush_run_records(10)
     return result, context
 
 
@@ -114,37 +123,37 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
     instance = find_task_instance(context.instance_id)
 
     [runtime], [lock] = instance.runtime, instance.lock
-    assert (runtime["attempt_epoch"], runtime["agentenv_framework"], runtime["config"]) == (
-        0, FRAMEWORK, {"selected_by": "none"})
-    assert runtime["types"]["task_steps"] == {"run_lock_test_reads": None, "run_lock_test_score": None}
-    assert runtime["types"]["envs"] == {"multi": "agentenv-framework", "mcp_server": "agentenv-framework"}
-    assert runtime["types"]["artifacts"] == {"docker_image": "agentenv-framework"}
-    intent = lock["intent"]
-    assert (intent["task_id"], intent["task_version"], intent["content_hash"], intent["result_rules_version"]) == (
+    assert (runtime.attempt_epoch, runtime.agentenv_framework, runtime.config_selected_by, runtime.stage) == (
+        0, FRAMEWORK, "none", Stage.FINISHED)
+    assert runtime.types["task_steps"] == {"run_lock_test_reads": None, "run_lock_test_score": None}
+    assert runtime.types["envs"] == {"multi": "agentenv-framework", "mcp_server": "agentenv-framework"}
+    assert runtime.types["artifacts"] == {"docker_image": "agentenv-framework"}
+    assert lock.finished
+    intent = lock.intent
+    assert (intent.task_id, intent.task_version, intent.content_hash, intent.result_rules_version) == (
         "t", 1, content_hash(task), RESULT_RULES_VERSION)
-    assert intent["pins"] == {"env": {"office": 1}}
-    assert intent["overrides"] == {"judge_model": "j", "step_params": {"score": {"threshold": 0.9}},
-                                   "agent_model": "solver-model"}
-    assert (intent["roles"]["solver"]["model"], intent["roles"]["judge"]["model"]) == ("solver-model", "j")
-    verifier = lock["resolved"]["verifiers"]["score"]
-    assert (verifier["type"], verifier["distribution"], verifier["settings"]["scoring_rules"]) == (
-        "run_lock_test_score", None, 1)
-    assert {(r["kind"], r["id"], r["version"], r["latest"]) for r in lock["resolved"]["reads"]} == {
+    assert intent.pins == {"env": {"office": 1}}
+    assert intent.overrides == {"judge_model": "j", "step_params": {"score": {"threshold": 0.9}},
+                                "agent_model": "solver-model"}
+    assert (intent.roles["solver"].model, intent.roles["judge"].model) == ("solver-model", "j")
+    verifier = lock.verifiers["score"]
+    assert (verifier.type, verifier.distribution, verifier.settings["scoring_rules"]) == ("run_lock_test_score", None, 1)
+    assert {(r.kind, r.id, r.version, r.latest) for r in lock.reads} == {
         ("env", "office", 1, True), ("env", "crm", 1, False), ("env", "desk", 1, False),
         ("artifact", "crm-image", 1, False), ("artifact", "desk-image", 1, False),
         ("agent", "solver", 1, True), ("artifact", "solver-image", 1, False), ("artifact", "data", 1, True)}
-    identities = {r["id"]: r.get("image_identity") for r in lock["resolved"]["reads"] if r["kind"] == "artifact"}
-    assert identities == {"crm-image": "source:sha256:" + "a" * 64, "desk-image": "source:sha256:" + "a" * 64,
-                          "solver-image": "registry:sha256:" + "b" * 64, "data": None}
+    assert {r.id: r.image_identity for r in lock.reads if r.kind == "artifact"} == {
+        "crm-image": f"source:{SOURCE}", "desk-image": f"source:{SOURCE}", "solver-image": f"registry:{DIGEST}",
+        "data": None}
 
 
 def test_the_grades_verifier_version_and_settings_are_the_locks():
     _, context = _run(_task())
-    instance = find_task_instance(context.instance_id)
+    locked = find_task_instance(context.instance_id).lock[0].verifiers["score"]
 
-    grade, locked = context.metadata["grades"]["score"], instance.lock[0]["resolved"]["verifiers"]["score"]
-    assert grade["verifier_settings"] == locked["settings"] and grade["verifier_version"] == locked["version"]
-    assert locked["graded_settings"] == grade["verifier_settings"]
+    grade = context.metadata["grades"]["score"]
+    assert grade["verifier_settings"] == locked.settings == locked.graded_settings
+    assert grade["verifier_version"] == locked.version
 
 
 def test_settings_a_verifier_completes_as_it_grades_are_in_the_lock_beside_those_it_started_with(monkeypatch):
@@ -159,38 +168,50 @@ def test_settings_a_verifier_completes_as_it_grades_are_in_the_lock_beside_those
     monkeypatch.setattr(_Score, "verify", verify)
     _, context = _run(_task())
 
-    locked = find_task_instance(context.instance_id).lock[0]["resolved"]["verifiers"]["score"]
-    assert "temperature" not in locked["settings"] and locked["graded_settings"]["temperature"] == 0.3
+    locked = find_task_instance(context.instance_id).lock[0].verifiers["score"]
+    assert "temperature" not in locked.settings and locked.graded_settings["temperature"] == 0.3
 
 
 def test_two_runs_with_different_seeds_ask_different_things_and_say_so():
     task = _task(_Score(id="score", version=None, verifier_id="score", note="grade it as <who> would"))
     contexts = [asyncio.run(task.run(context=TaskStepContext(metadata={"seed": {"who": who}}))) for who in ("a", "b")]
-    assert run_lock.flush_run_records(10)
-    locks = [find_task_instance(context.instance_id).lock[0]["intent"] for context in contexts]
+    assert record_writer.flush_run_records(10)
+    intents = [find_task_instance(context.instance_id).lock[0].intent for context in contexts]
 
-    assert locks[0]["content_hash"] == locks[1]["content_hash"]
-    assert locks[0]["steps_hash"] != locks[1]["steps_hash"] and "grade it as a" not in json.dumps(locks)
+    assert intents[0].content_hash == intents[1].content_hash
+    assert intents[0].steps_hash != intents[1].steps_hash
+    assert "grade it as a" not in json.dumps([intent.to_dict() for intent in intents])
 
 
-def test_a_resume_in_another_process_adds_its_own_entries_and_keeps_the_first():
+def test_a_resume_in_another_process_adds_its_own_records_and_keeps_the_first():
     task = _task()
     _, first = _run(task)
-    _, second = _run(task, instance_id=first.instance_id, start_step=1)
+    _run(task, instance_id=first.instance_id, start_step=1)
     instance = find_task_instance(first.instance_id)
 
-    assert [e["attempt_epoch"] for e in instance.runtime] == [e["attempt_epoch"] for e in instance.lock] == [0, 1]
-    assert instance.lock[0]["resolved"]["reads"] and instance.lock[1]["resolved"]["reads"] == []
+    assert [r.attempt_epoch for r in instance.runtime] == [r.attempt_epoch for r in instance.lock] == [0, 1]
+    assert instance.lock[0].reads and instance.lock[1].reads == []
+
+
+def test_a_resume_names_the_settings_only_of_the_verifiers_it_graded():
+    task = _task(_Score(id="early", version=None, verifier_id="early"), _Reads(id="reads", version=None),
+                 _Score(id="late", version=None, verifier_id="late"))
+    _, first = _run(task)
+    asyncio.run(task.run(context=first, instance_id=first.instance_id, start_step=2))
+    assert record_writer.flush_run_records(10)
+
+    resumed = find_task_instance(first.instance_id).lock[1].verifiers
+    assert resumed["early"].graded_settings is None and resumed["late"].graded_settings is not None
 
 
 def test_a_run_that_fails_records_what_it_read():
     context = TaskStepContext()
     with pytest.raises(RuntimeError, match="the step fails"):
         asyncio.run(_task(_Reads(id="reads", version=None, fail=True)).run(context=context))
-    assert run_lock.flush_run_records(10)
+    assert record_writer.flush_run_records(10)
 
     [lock] = find_task_instance(context.instance_id).lock
-    assert {r["id"] for r in lock["resolved"]["reads"]} >= {"office", "solver", "data"}
+    assert lock.finished and {r.id for r in lock.reads} >= {"office", "solver", "data"}
 
 
 def test_a_cancelled_run_records_what_it_read_before_the_cancel():
@@ -205,16 +226,16 @@ def test_a_cancelled_run_records_what_it_read_before_the_cancel():
         return context
 
     context = asyncio.run(cancelled())
-    assert run_lock.flush_run_records(10)  # the record's write runs on past the cancel
+    assert record_writer.flush_run_records(10)  # the record's write runs on past the cancel
     [lock] = find_task_instance(context.instance_id).lock
-    assert {r["id"] for r in lock["resolved"]["reads"]} >= {"office", "solver", "data"}
+    assert {r.id for r in lock.reads} >= {"office", "solver", "data"}
 
 
-def test_a_run_whose_record_cant_be_made_runs_unrecorded(monkeypatch):
+def test_a_run_whose_records_cant_be_made_runs_unrecorded(monkeypatch):
     def broken(*args, **kwargs):
         raise RuntimeError("no record")
 
-    monkeypatch.setattr(run_lock, "lock_entry", broken)
+    monkeypatch.setattr(run_lock, "started_lock", broken)
     _, context = _run(_task())
     instance = find_task_instance(context.instance_id)
 
@@ -233,9 +254,10 @@ def test_no_path_is_recorded_whatever_the_plugin_or_config(monkeypatch, tmp_path
     _, context = _run(_task())
     [runtime] = find_task_instance(context.instance_id).runtime
 
-    assert runtime["plugins"] == {"acme-steps": {"version": "1.2.0", "origin": "editable"}}
-    assert runtime["config"] == {"selected_by": "environment"}
-    assert str(tmp_path) not in json.dumps(runtime) and "/home/someone" not in json.dumps(runtime)
+    assert runtime.plugins == {"acme-steps": InstalledPlugin("1.2.0", "editable")}
+    assert runtime.config_selected_by == "environment"
+    stored = json.dumps(runtime.to_dict())
+    assert str(tmp_path) not in stored and "/home/someone" not in stored
 
 
 class _Editable:
@@ -243,14 +265,43 @@ class _Editable:
         return json.dumps({"url": "file:///home/someone/acme-steps", "dir_info": {"editable": True}})
 
 
-def test_an_attempts_record_written_again_replaces_its_own_and_keeps_the_others():
+def _records(epoch, stage=Stage.STARTED, python="3"):
+    intent = RunIntent(task_id="t", task_version=1, content_hash="sha256:c", steps_hash="sha256:s")
+    return (RunRuntime(attempt_epoch=epoch, agentenv_framework="1", agentenv_protocol="1", python=python, stage=stage),
+            RunLock(attempt_epoch=epoch, intent=intent, stage=stage,
+                    reads=[] if stage == Stage.FINISHED else None))
+
+
+def test_an_attempts_records_written_again_replace_its_own_and_keep_the_others():
     _, context = _run(_task())
     store = get_task_instance_store()
-    store.record_run_lock_sync(context.instance_id, {"attempt_epoch": 3, "n": 1}, {"attempt_epoch": 3})
-    store.record_run_lock_sync(context.instance_id, {"attempt_epoch": 3, "n": 2}, {"attempt_epoch": 3})
+    store.record_run_lock_sync(context.instance_id, *_records(3, python="first"))
+    store.record_run_lock_sync(context.instance_id, *_records(3, python="second"))
 
     instance = find_task_instance(context.instance_id)
-    assert [(e["attempt_epoch"], e.get("n")) for e in instance.runtime] == [(0, None), (3, 2)]
+    assert [(r.attempt_epoch, r.python) for r in instance.runtime][1:] == [(3, "second")]
+    assert [r.attempt_epoch for r in instance.lock] == [0, 3]
+
+
+def test_a_started_record_landing_after_its_attempts_finished_one_keeps_the_finished():
+    _, context = _run(_task())
+    finished = find_task_instance(context.instance_id)
+    started = dataclasses.replace(finished.lock[0], reads=None, stage=Stage.STARTED)
+
+    assert not get_task_instance_store().record_run_lock_sync(context.instance_id, finished.runtime[0], started)
+    assert find_task_instance(context.instance_id).lock == finished.lock
+
+
+def test_a_record_write_leaves_the_instances_own_counter_to_its_other_writers():
+    _, context = _run(_task())
+    docs, key = get_config().get_document_store(), Filter.of(instance_id=context.instance_id)
+    before = docs.find_one(TASK_INSTANCES_COLLECTION, key)
+
+    get_task_instance_store().record_run_lock_sync(context.instance_id, *_records(5, Stage.FINISHED))
+    after = docs.find_one(TASK_INSTANCES_COLLECTION, key)
+
+    assert after["rev"] == before["rev"]  # a writer that read before the record write still lands
+    assert after.get("run_records_rev", 0) > before.get("run_records_rev", 0)
 
 
 def test_an_instance_stored_before_the_records_loads_without_them():
@@ -259,25 +310,28 @@ def test_an_instance_stored_before_the_records_loads_without_them():
     assert (instance.runtime, instance.lock) == ([], [])
 
 
-def test_a_start_landing_after_its_attempts_end_keeps_the_end():
-    _, context = _run(_task())
-    store = get_task_instance_store()
-    finished = find_task_instance(context.instance_id)
-    started = {**finished.lock[0], "resolved": {**finished.lock[0]["resolved"], "reads": None}}
-
-    assert not store.record_run_lock_sync(context.instance_id, finished.runtime[0], started)
-    assert find_task_instance(context.instance_id).lock == finished.lock
-
-
-def test_a_resume_names_the_settings_only_of_the_verifiers_it_graded():
-    task = _task(_Score(id="early", version=None, verifier_id="early"), _Reads(id="reads", version=None),
-                 _Score(id="late", version=None, verifier_id="late"))
-    _, first = _run(task)
-    asyncio.run(task.run(context=first, instance_id=first.instance_id, start_step=2))
-    assert run_lock.flush_run_records(10)
-
-    resumed = find_task_instance(first.instance_id).lock[1]["resolved"]["verifiers"]
-    assert "graded_settings" not in resumed["early"] and "graded_settings" in resumed["late"]
+def test_every_field_of_the_records_survives_a_round_trip():
+    """The records' to_dict and from_dict are written by hand, so each sample sets every field away from its default
+    and must come back equal: a field either one leaves out fails here."""
+    plugin = InstalledPlugin(version="1.2.0", origin="editable")
+    runtime = RunRuntime(attempt_epoch=2, agentenv_framework="9.9", agentenv_protocol="9.8", python="3.12.4",
+                         plugins={"acme-steps": plugin}, config_selected_by="environment",
+                         types={"task_steps": {"grade": "acme-steps"}}, stage=Stage.FINISHED, record_version=7)
+    intent = RunIntent(task_id="t", task_version=3, content_hash="sha256:c", steps_hash="sha256:s",
+                       pins={"env": {"office": 2}}, roles={"judge": RoleModel("j", "run", "models.example")},
+                       overrides={"judge_model": "j"}, result_rules_version=4)
+    verifier = VerifierRecord(type="score", distribution="acme-steps", version="1.2.0", settings={"a": 1},
+                              graded_settings={"a": 2})
+    read = ReadRecord(kind="env", id="office", version=2, type="multi", latest=True, alias=True,
+                      image_identity="source:sha256:x")
+    lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read], stage=Stage.FINISHED,
+                   record_version=7)
+    for sample in (plugin, runtime, intent, verifier, read, lock):
+        for f in dataclasses.fields(sample):
+            default = f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
+            assert default is dataclasses.MISSING or getattr(sample, f.name) != default, (type(sample), f.name)
+        assert type(sample).from_dict(json.loads(json.dumps(sample.to_dict()))) == sample
+    assert RunLock.from_dict({**lock.to_dict(), "stage": "from-a-newer-version"}).stage == "from-a-newer-version"
 
 
 def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):
@@ -285,7 +339,7 @@ def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):
 
     def hanging(instance_id, runtime, lock):
         release.wait(10)
-        written.append(lock["resolved"]["reads"] is not None)
+        written.append(lock.finished)
         return True
 
     monkeypatch.setattr(run_lock, "record_run_lock", hanging)
@@ -306,8 +360,8 @@ def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):
         release.set()
         return done
 
-    (before_release, ticks) = asyncio.run(main())
-    assert run_lock.flush_run_records(10)
+    before_release, ticks = asyncio.run(main())
+    assert record_writer.flush_run_records(10)
     assert before_release == [] and ticks > 0 and sorted(written) == [False, True]
 
 
@@ -323,25 +377,25 @@ def test_a_hanging_record_write_ties_up_none_of_the_threads_a_runs_other_work_sh
             release.set()
 
     context = asyncio.run(main())
-    assert run_lock.flush_run_records(10)
+    assert record_writer.flush_run_records(10)
     assert context.metadata["grades"]["score"]["passed"]
 
 
 def test_exiting_waits_for_pending_records_only_so_long_and_says_how_many_it_dropped(monkeypatch, caplog):
-    release, writer = threading.Event(), run_lock._Writer(1)
-    monkeypatch.setattr(run_lock, "_WRITER", writer)
-    monkeypatch.setattr(run_lock, "EXIT_WAIT_SECONDS", 0.2)
+    release, writer = threading.Event(), record_writer._Writer(1)
+    monkeypatch.setattr(record_writer, "_WRITER", writer)
+    monkeypatch.setattr(record_writer, "EXIT_WAIT_SECONDS", 0.2)
     writer.submit(lambda: release.wait(10))
     writer.submit(lambda: None)
     try:
-        run_lock._flush_at_exit()
+        record_writer._flush_at_exit()
         assert "2 run record(s) not written before exit" in caplog.text
     finally:
         release.set()
     assert writer.flush(5)
 
 
-def test_a_run_that_reads_one_env_over_and_over_keeps_one_entry_per_entity_version():
+def test_a_run_that_reads_one_env_over_and_over_keeps_one_record_per_entity_version():
     with recording() as reads:
         for _ in range(500):
             Env.get("office")
@@ -350,4 +404,5 @@ def test_a_run_that_reads_one_env_over_and_over_keeps_one_entry_per_entity_versi
 
     assert len(reads) == 7  # office, crm, desk, their two images, solver and its image
     [solver] = [read for read in reads if read.id == "solver"]
-    assert solver.asked is None  # read at its latest once, which the entry keeps
+    assert solver.asked is None  # read at its latest once, which the record keeps
+    assert [(r.id, r.latest) for r in run_lock.read_records(reads) if r.id == "solver"] == [("solver", True)]

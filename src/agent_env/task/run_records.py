@@ -1,0 +1,225 @@
+"""The records each attempt of a run keeps on its task instance (``agent_env.task.run_lock`` makes them): ``RunRuntime``,
+the code that ran it, and ``RunLock``, what it was asked to do and what it read. Every field is declared here, so a
+comparison of two runs can name each one it reads.
+
+Each record is written twice by the process that runs the attempt, ``started`` and then ``finished`` (``Stage``), and
+names the ``attempt_epoch`` it started under. Reading is lenient: a key this version doesn't know is ignored, one it
+lacks takes its default, and a stage it doesn't know is kept as stored, since a newer version may have written the
+record to a store several versions share.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, Optional
+
+from agent_env.eval.lock import RoleModel
+
+RUN_RECORD_VERSION = 1
+
+
+class Stage(StrEnum):
+    """``started`` when the attempt began; ``finished`` once it ended, however it ended, with what it read."""
+
+    STARTED = "started"
+    FINISHED = "finished"
+
+
+def _stage(value: Any) -> Stage | str:
+    try:
+        return Stage(value)
+    except ValueError:
+        return value
+
+
+@dataclass
+class InstalledPlugin:
+    """An installed agent-env plugin's version, and how it was installed: ``index``, ``vcs@<commit>``, ``editable`` or
+    ``local``; never a path."""
+
+    version: Optional[str]
+    origin: Optional[str]
+
+    def to_dict(self) -> dict:
+        return {"version": self.version, "origin": self.origin}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> InstalledPlugin:
+        return cls(version=data.get("version"), origin=data.get("origin"))
+
+
+@dataclass
+class RunRuntime:
+    """The code that ran an attempt: the core, protocol and Python versions, each installed agent-env plugin, how the
+    config file was found (``environment``, ``discovered`` or ``none``), and, by registry (``task_steps``, ``envs``,
+    ``artifacts``, ``sandbox_providers``, ``env_providers``), the distribution that supplied each type the run used:
+    its steps' from the start, the rest once it finished."""
+
+    attempt_epoch: int
+    agentenv_framework: Optional[str]
+    agentenv_protocol: Optional[str]
+    python: str
+    plugins: dict[str, InstalledPlugin] = field(default_factory=dict)
+    config_selected_by: Optional[str] = None
+    types: dict[str, dict[str, Optional[str]]] = field(default_factory=dict)
+    stage: Stage | str = Stage.STARTED
+    record_version: int = RUN_RECORD_VERSION
+
+    def to_dict(self) -> dict:
+        return {
+            "attempt_epoch": self.attempt_epoch,
+            "record_version": self.record_version,
+            "stage": str(self.stage),
+            "agentenv_framework": self.agentenv_framework,
+            "agentenv_protocol": self.agentenv_protocol,
+            "python": self.python,
+            "plugins": {name: plugin.to_dict() for name, plugin in self.plugins.items()},
+            "config": {"selected_by": self.config_selected_by},
+            "types": {group: dict(found) for group, found in self.types.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> RunRuntime:
+        return cls(
+            attempt_epoch=data["attempt_epoch"],
+            agentenv_framework=data.get("agentenv_framework"),
+            agentenv_protocol=data.get("agentenv_protocol"),
+            python=data.get("python", ""),
+            plugins={name: InstalledPlugin.from_dict(plugin) for name, plugin in (data.get("plugins") or {}).items()},
+            config_selected_by=(data.get("config") or {}).get("selected_by"),
+            types={group: dict(found) for group, found in (data.get("types") or {}).items()},
+            stage=_stage(data.get("stage", Stage.STARTED)),
+            record_version=data.get("record_version", RUN_RECORD_VERSION),
+        )
+
+
+@dataclass
+class RunIntent:
+    """What an attempt was asked to do, computed as an eval plan computes its own (``agent_env.eval.intent``): the task's
+    id, version and content hash; ``steps_hash``, of its steps as this run runs them, its seed applied; its pins; each
+    role's model and endpoint host as this process's config resolves them; its overrides without secrets; and the
+    result rules version."""
+
+    task_id: str
+    task_version: int
+    content_hash: str
+    steps_hash: str
+    pins: dict[str, dict[str, int]] = field(default_factory=dict)
+    roles: dict[str, RoleModel] = field(default_factory=dict)
+    overrides: dict[str, Any] = field(default_factory=dict)
+    result_rules_version: int = 0
+
+    def to_dict(self) -> dict:
+        return {
+            "task_id": self.task_id,
+            "task_version": self.task_version,
+            "content_hash": self.content_hash,
+            "steps_hash": self.steps_hash,
+            "pins": self.pins,
+            "roles": {name: role.to_dict() for name, role in self.roles.items()},
+            "overrides": self.overrides,
+            "result_rules_version": self.result_rules_version,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> RunIntent:
+        return cls(
+            task_id=data["task_id"],
+            task_version=data["task_version"],
+            content_hash=data["content_hash"],
+            steps_hash=data.get("steps_hash", ""),
+            pins=data.get("pins") or {},
+            roles={name: RoleModel.from_dict(role) for name, role in (data.get("roles") or {}).items()},
+            overrides=data.get("overrides") or {},
+            result_rules_version=data.get("result_rules_version", 0),
+        )
+
+
+@dataclass
+class VerifierRecord:
+    """A verifier step's type, the distribution and version that supplied it, its settings at the attempt's start, and
+    ``graded_settings``, those its grade records, which a judge completes as it calls; None until this attempt grades."""
+
+    type: str
+    distribution: Optional[str]
+    version: Optional[str]
+    settings: dict[str, Any] = field(default_factory=dict)
+    graded_settings: Optional[dict[str, Any]] = None
+
+    def to_dict(self) -> dict:
+        return {"type": self.type, "distribution": self.distribution, "version": self.version,
+                "settings": self.settings, "graded_settings": self.graded_settings}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> VerifierRecord:
+        return cls(type=data["type"], distribution=data.get("distribution"), version=data.get("version"),
+                   settings=data.get("settings") or {}, graded_settings=data.get("graded_settings"))
+
+
+@dataclass(frozen=True)
+class ReadRecord:
+    """One entity version an attempt read: its kind, id, version and type; ``latest`` when the run asked for its
+    latest, which its pins answer when they name it; ``alias`` when it came through an installed bundle's alias; and an
+    image's identity (``DockerImageArtifact.image_identity``)."""
+
+    kind: str
+    id: str
+    version: int
+    type: Optional[str] = None
+    latest: bool = False
+    alias: bool = False
+    image_identity: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {"kind": self.kind, "id": self.id, "version": self.version, "type": self.type, "latest": self.latest,
+                "alias": self.alias, "image_identity": self.image_identity}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> ReadRecord:
+        return cls(kind=data["kind"], id=data["id"], version=data["version"], type=data.get("type"),
+                   latest=bool(data.get("latest")), alias=bool(data.get("alias")),
+                   image_identity=data.get("image_identity"))
+
+
+@dataclass
+class RunLock:
+    """What an attempt was asked to do (``intent``) and what it resolved: each verifier's record by step id, and, once
+    ``finished``, every entity version it read (``reads``), children included; None while ``started``."""
+
+    attempt_epoch: int
+    intent: RunIntent
+    verifiers: dict[str, VerifierRecord] = field(default_factory=dict)
+    reads: Optional[list[ReadRecord]] = None
+    stage: Stage | str = Stage.STARTED
+    record_version: int = RUN_RECORD_VERSION
+
+    @property
+    def finished(self) -> bool:
+        return self.stage == Stage.FINISHED
+
+    def to_dict(self) -> dict:
+        return {
+            "attempt_epoch": self.attempt_epoch,
+            "record_version": self.record_version,
+            "stage": str(self.stage),
+            "intent": self.intent.to_dict(),
+            "resolved": {
+                "verifiers": {step_id: verifier.to_dict() for step_id, verifier in self.verifiers.items()},
+                "reads": None if self.reads is None else [read.to_dict() for read in self.reads],
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> RunLock:
+        resolved = data.get("resolved") or {}
+        reads = resolved.get("reads")
+        return cls(
+            attempt_epoch=data["attempt_epoch"],
+            intent=RunIntent.from_dict(data["intent"]),
+            verifiers={step_id: VerifierRecord.from_dict(verifier)
+                       for step_id, verifier in (resolved.get("verifiers") or {}).items()},
+            reads=None if reads is None else [ReadRecord.from_dict(read) for read in reads],
+            stage=_stage(data.get("stage", Stage.STARTED)),
+            record_version=data.get("record_version", RUN_RECORD_VERSION),
+        )
