@@ -508,6 +508,11 @@ class PromptAgentTaskStep(TaskStep):
         # Minted here, not in `_execute_conversation`, so the series can address the
         # same session before the first turn.
         a2a_context_id = self.context_id or uuid.uuid4().hex
+        if not self.context_id and context.instance_id:
+            # Before anything reaches the agent, so a re-run that fails early still closes what a dead run left active.
+            leftovers = conversation_store.close_active_for_step(context.instance_id, self.id)
+            if leftovers:
+                logger.info(f"prompt_agent '{self.id}': closed conversations an earlier run left active: {leftovers}")
         if not self.snapshot_config:
             return await self._execute_conversation(context, a2a_context_id=a2a_context_id)
         series = SnapshotSeries(
@@ -712,6 +717,7 @@ class PromptAgentTaskStep(TaskStep):
                     task_instance_id=context.instance_id or "",
                     source_agent_name=self.user_agent_name,
                     target_agent_name=self.agent_name,
+                    step_id=None if self.context_id else self.id,
                 )
             except DuplicateKeyError:  # another run created it after our reopen found none
                 conversation_store.reopen(conversation_id)
