@@ -115,6 +115,7 @@ def test_from_config_takes_every_documented_key(sandbox_cls, monkeypatch):
         wandb_api_key="wb", wandb_entity="team", wandb_project="evals", base_url="https://api.test",
         image="registry.test/host:1", docker_storage="memory", runtime_class="kata-clh", placement_mode="cks",
         placement_spillover="cks_then_serverless", runner_ids=["runner-a"], create_retry_budget_seconds=120,
+        agent_gpu={"count": 2}, container_gpu={"count": 1, "type": "H100_NVLINK_80GB"},
     )
     assert provider._client.base_url == "https://api.test"
     assert (provider._image, provider._docker_storage, provider._runtime_class) == (
@@ -122,6 +123,16 @@ def test_from_config_takes_every_documented_key(sandbox_cls, monkeypatch):
     assert (provider._placement_mode, provider._placement_spillover, provider._runner_ids) == (
         "cks", "cks_then_serverless", ["runner-a"])
     assert provider._create_retry_budget_seconds == 120
+    assert (provider._agent_gpu, provider._container_gpu) == ({"count": 2}, {"count": 1, "type": "H100_NVLINK_80GB"})
+
+
+@pytest.mark.parametrize("key", ["agent_gpu", "container_gpu"])
+@pytest.mark.parametrize("gpu", [1, "H100", {}, {"type": "H100_NVLINK_80GB"}, {"count": 0}, {"count": True},
+                                 {"count": 1.0}, {"count": "1"}, {"count": 1, "type": ""}, {"count": 1, "type": 5},
+                                 {"count": 1, "memory_gb": 80}])
+def test_from_config_refuses_a_gpu_that_is_not_a_count_and_an_optional_type(key, gpu):
+    with pytest.raises(ConfigError, match=f"'{key}' must be a table of an integer 'count' of at least 1"):
+        CoreWeaveSandboxProvider.from_config(api_key="a", **{key: gpu})
 
 
 def test_auth_headers_for_a_coreweave_key():
@@ -324,6 +335,85 @@ async def test_each_create_names_its_sandbox_anew(sandbox_cls):
         await provider.create_container(image_name="registry.example/a:1", port=8000, env={}, attribution=attribution)
     names = [raw.kwargs["display_name"] for raw in sandbox_cls.server.created]
     assert len(set(names)) == 2 and all(name.startswith("agentenv-container-t_deploy_env-") for name in names)
+
+
+AGENT_GPU, CONTAINER_GPU = {"count": 1, "type": "rtxp6000-8x"}, {"count": 2, "type": "H100_NVLINK_80GB"}
+
+
+@pytest.mark.asyncio
+async def test_an_agent_gets_agent_gpu_another_container_container_gpu_and_a_vm_neither(sandbox_cls):
+    provider = _provider(sandbox_cls, agent_gpu=AGENT_GPU, container_gpu=CONTAINER_GPU)
+    await provider.create_sandbox(image_name="registry.example/agent:1", port=8000, env={}, cpu=2, memory=4096)
+    await provider.create_container(image_name="registry.example/env:1", port=8000, env={})
+    await provider.create_vm(setup_for_gateway=False)
+    agent, container, vm = (raw.kwargs for raw in sandbox_cls.server.created)
+    assert agent["containers"][0].resources.gpu == AGENT_GPU
+    assert agent["containers"][0].resources.limits == {"cpu": "2000m", "memory": "4096Mi"}
+    assert container["containers"][0].resources.gpu == CONTAINER_GPU
+    assert vm["resources"].gpu is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("settings", "agent", "container"), [
+    ({"container_gpu": CONTAINER_GPU}, None, CONTAINER_GPU),
+    ({"agent_gpu": AGENT_GPU}, AGENT_GPU, None),
+    ({}, None, None),
+])
+async def test_neither_native_path_takes_the_others_gpu(sandbox_cls, settings, agent, container):
+    provider = _provider(sandbox_cls, **settings)
+    await provider.create_sandbox(image_name="registry.example/agent:1", port=8000, env={})
+    await provider.create_container(image_name="registry.example/env:1", port=8000, env={})
+    assert [raw.kwargs["containers"][0].resources.gpu for raw in sandbox_cls.server.created] == [agent, container]
+
+
+@pytest.mark.asyncio
+async def test_the_sdk_sends_the_gpu_as_the_containers_request_and_limit(sandbox_cls):
+    await _provider(sandbox_cls, agent_gpu=AGENT_GPU).create_sandbox(image_name="registry.example/agent:1", port=8000,
+                                                                      env={})
+    real = cwsandbox.Sandbox(**sandbox_cls.server.created[0].kwargs)
+    request = real._build_create_request(request_id="r", start_kwargs=dict(real._start_kwargs))
+    [container] = request.sandbox.spec.containers
+    for shape in (container.resource_requirements.requests, container.resource_requirements.limits):
+        assert (shape.gpu.count, shape.gpu.type) == (1, "rtxp6000-8x")
+
+
+_NO_RUNNER_ERRORS = [
+    cwsandbox.SandboxResourceExhaustedError("Create sandbox resource exhausted: runner capacity exhausted",
+                                            reason="CWSANDBOX_RUNNER_CAPACITY_EXHAUSTED"),
+    # How the Sandbox API answers a container spec asking for a GPU type no runner has.
+    cwsandbox.SandboxUnavailableError("Service unavailable: no eligible runner is available on this replica right now; "
+                                      "retry shortly", reason="CWSANDBOX_RUNNER_UNAVAILABLE",
+                                      metadata={"result": "no_local_pool_runner"}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _NO_RUNNER_ERRORS)
+async def test_a_gpu_create_no_runner_takes_names_the_gpu_and_that_an_unknown_type_reads_the_same(sandbox_cls, error):
+    sandbox_cls.server.start_error = error
+    with pytest.raises(type(error)) as raised:
+        await _provider(sandbox_cls, container_gpu={"count": 1, "type": "A100"}).create_container(
+            image_name="registry.example/env:1", port=8000, env={})
+    assert str(raised.value) == (f"{error}; it asked for GPU {{'count': 1, 'type': 'A100'}}, and the Sandbox API "
+                                 "refuses a GPU type no runner has the same way")
+    assert (raised.value.reason, raised.value.metadata, raised.value.__cause__) == (error.reason, error.metadata, error)
+    assert sandbox_cls.server.sandboxes == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("settings", "error"), [
+    ({"agent_gpu": AGENT_GPU}, _NO_RUNNER_ERRORS[0]),
+    ({"agent_gpu": AGENT_GPU}, _NO_RUNNER_ERRORS[1]),
+    ({"container_gpu": CONTAINER_GPU},
+     cwsandbox.SandboxUnavailableError("Service unavailable", reason="CWSANDBOX_BACKEND_UNAVAILABLE")),
+])
+async def test_a_refused_create_that_is_not_a_gpus_raises_what_the_sdk_raised(sandbox_cls, settings, error):
+    """A container asking for no GPU, and a GPU create refused for another reason, keep the SDK's error."""
+    sandbox_cls.server.start_error = error
+    with pytest.raises(type(error)) as raised:
+        await _provider(sandbox_cls, **settings).create_container(image_name="registry.example/env:1", port=8000,
+                                                                  env={})
+    assert raised.value is error
 
 
 @pytest.mark.asyncio

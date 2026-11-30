@@ -63,7 +63,11 @@ SANDBOX_TAG = "agentenv"
 _SECTION = "[sandbox.providers.coreweave.config]"
 _STRING_KEYS = ("api_key", "wandb_api_key", "wandb_entity", "wandb_project", "base_url", "image", "runtime_class",
                 "placement_mode", "placement_spillover")
-_CONFIG_KEYS = frozenset({*_STRING_KEYS, "docker_storage", "runner_ids", "create_retry_budget_seconds"})
+_CONFIG_KEYS = frozenset({*_STRING_KEYS, "docker_storage", "runner_ids", "create_retry_budget_seconds", "agent_gpu",
+                          "container_gpu"})
+_GPU_KEYS = frozenset({"count", "type"})
+# The reason the Sandbox API gives a create of a container no runner can take, a GPU type none has among them.
+_NO_RUNNER = "CWSANDBOX_RUNNER_UNAVAILABLE"
 
 # Docker keeps both the compressed and the extracted layers, so 10 GB runs out once a gateway and a few MCP server
 # images are on the sandbox. A loop-mounted disk is a sparse file, so only what Docker writes is used.
@@ -82,14 +86,25 @@ _START_SETTLE_SEC = 30
 _MAX_ENDPOINT_PARENTS = 16
 
 
-def resources(cpu: float, memory_mb: int) -> ResourceOptions:
-    """Requests and equal limits, so the sandbox gets exactly ``cpu`` (in millicores, rounded up) and ``memory_mb``."""
+def resources(cpu: float, memory_mb: int, gpu: dict[str, Any] | None = None) -> ResourceOptions:
+    """Requests and equal limits, so the sandbox gets exactly ``cpu`` (in millicores, rounded up) and ``memory_mb``, and
+    ``gpu``, an SDK GPU request, when given."""
     if isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or not math.isfinite(cpu) or cpu <= 0:
         raise ValueError("cpu must be a finite number greater than zero")
     if isinstance(memory_mb, bool) or not isinstance(memory_mb, int) or memory_mb <= 0:
         raise ValueError("memory must be a positive integer number of MB")
     shape = {"cpu": f"{math.ceil(cpu * 1000)}m", "memory": f"{memory_mb}Mi"}
-    return ResourceOptions(requests=shape, limits=dict(shape))
+    return ResourceOptions(requests=shape, limits=dict(shape), gpu=gpu)
+
+
+def _is_gpu(value: Any) -> bool:
+    """Whether ``value`` is a GPU request: an integer ``count`` of at least 1 and, optionally, a ``type``."""
+    if not isinstance(value, dict) or not set(value) <= _GPU_KEYS:
+        return False
+    count = value.get("count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        return False
+    return "type" not in value or (isinstance(value["type"], str) and bool(value["type"].strip()))
 
 
 def docker_disk_gb(disk_size_gb: float) -> int:
@@ -218,7 +233,8 @@ class CoreWeaveSandboxProvider(SandboxProvider):
     Credentials come from resolved provider config, never from the process environment: ``api_key`` (a CoreWeave
     Sandbox API key) or ``wandb_api_key``, each an ``env:`` or ``secret:`` reference in
     ``[sandbox.providers.coreweave.config]``. Workloads never see them. ``image``, ``docker_storage`` and
-    ``runtime_class`` configure the VM's Docker host only.
+    ``runtime_class`` configure the VM's Docker host only. ``agent_gpu`` is the GPU every agent sandbox gets and
+    ``container_gpu`` the one every other container gets; a VM gets none, since its Docker has no GPU runtime.
     """
 
     # The platform pulls a container's image by its name; only a VM loads a tarball or builds a context.
@@ -245,6 +261,8 @@ class CoreWeaveSandboxProvider(SandboxProvider):
         placement_spillover: str | None = None,
         runner_ids: list[str] | None = None,
         create_retry_budget_seconds: float | None = None,
+        agent_gpu: dict[str, Any] | None = None,
+        container_gpu: dict[str, Any] | None = None,
         sandbox_cls: Any = cwsandbox.Sandbox,
     ):
         if bool(api_key) == bool(wandb_api_key):
@@ -256,6 +274,8 @@ class CoreWeaveSandboxProvider(SandboxProvider):
         self._placement_spillover = placement_spillover
         self._runner_ids = runner_ids
         self._create_retry_budget_seconds = create_retry_budget_seconds
+        self._agent_gpu = agent_gpu
+        self._container_gpu = container_gpu
         self._pinned_images: dict[str, str] = {}
         # sandbox_cls is injectable so unit tests never reach the Sandbox API.
         self._client = Client(
@@ -310,6 +330,11 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             if spillover is PlacementSpillover.SERVERLESS_THEN_CKS and runner_ids:
                 raise ConfigError(f"{_SECTION} 'placement_spillover' = 'serverless_then_cks' can't be combined with "
                                   "'runner_ids': serverless placement takes no runner pins")
+        for key in ("agent_gpu", "container_gpu"):
+            if (gpu := config.get(key)) is not None and not _is_gpu(gpu):
+                raise ConfigError(f"{_SECTION} '{key}' must be a table of an integer 'count' of at least 1 and an "
+                                  "optional non-empty string 'type', such as "
+                                  '{ count = 1, type = "H100_NVLINK_80GB" }')
         return cls(**config)
 
     async def prepare_image(self, image: DockerImageArtifact, *, attribution: Attribution | None = None) -> None:
@@ -384,12 +409,51 @@ class CoreWeaveSandboxProvider(SandboxProvider):
         network_policy: NetworkPolicy | None = None,
         private_network: bool = False,
     ) -> CoreWeaveContainerSandbox:
-        """Create a CoreWeave Sandbox that runs ``image_name`` itself, unprivileged, with its own entrypoint and
-        command and ``env``, and expose ``port`` as a public HTTPS endpoint. ``timeout`` is its hard maximum lifetime;
-        ``disk_size_gb`` has no CoreWeave equivalent and is logged as ignored. The platform pulls the image without the
-        image store's credentials, so an image in a registry they are for is refused."""
+        """A native container (``_create_native``) with ``container_gpu``."""
         if private_network:
             raise ValueError("CoreWeave sandboxes share no private network, so containers can't be put on one")
+        return await self._create_native(
+            image_name=image_name, port=port, env=env, cpu=cpu, memory=memory, disk_size_gb=disk_size_gb,
+            timeout=timeout, attribution=attribution, network_policy=network_policy, gpu=self._container_gpu,
+        )
+
+    async def create_sandbox(
+        self,
+        *,
+        image_name: str,
+        port: int,
+        env: dict[str, str],
+        cpu: float = 1.0,
+        memory: int = 8192,
+        disk_size_gb: float = 10,
+        timeout: int = 3600 * 2,
+        attribution: Attribution | None = None,
+        network_policy: NetworkPolicy | None = None,
+    ) -> CoreWeaveContainerSandbox:
+        """An agent's native container (``_create_native``) with ``agent_gpu``."""
+        return await self._create_native(
+            image_name=image_name, port=port, env=env, cpu=cpu, memory=memory, disk_size_gb=disk_size_gb,
+            timeout=timeout, attribution=attribution, network_policy=network_policy, gpu=self._agent_gpu,
+        )
+
+    async def _create_native(
+        self,
+        *,
+        image_name: str,
+        port: int,
+        env: dict[str, str],
+        cpu: float,
+        memory: int,
+        disk_size_gb: float,
+        timeout: int,
+        attribution: Attribution | None,
+        network_policy: NetworkPolicy | None,
+        gpu: dict[str, Any] | None,
+    ) -> CoreWeaveContainerSandbox:
+        """Create a CoreWeave Sandbox that runs ``image_name`` itself, unprivileged, with its own entrypoint and
+        command, ``env`` and ``gpu``, and expose ``port`` as a public HTTPS endpoint. ``timeout`` is its hard maximum
+        lifetime; ``disk_size_gb`` has no CoreWeave equivalent and is logged as ignored. The platform pulls the image
+        without the image store's credentials, so an image in a registry they are for is refused."""
         # Every caller passes a size, so this is info rather than a warning on each deploy.
         logger.info("Ignoring disk_size_gb=%s: a CoreWeave container sandbox has no disk size to set", disk_size_gb)
         # Chosen before any await, so another deploy preparing this tag at another digest meanwhile can't swap it.
@@ -407,27 +471,10 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             attribution=attribution,
             network_policy=network_policy,
             image=image,
+            gpu=gpu,
             # A single container's spec, not the SDK's single-container arguments, which would replace an unset command
             # with its own default: the image's entrypoint and command must run.
-            containers=[Container(image=image, environment_variables=dict(env), resources=resources(cpu, memory))],
-        )
-
-    async def create_sandbox(
-        self,
-        *,
-        image_name: str,
-        port: int,
-        env: dict[str, str],
-        cpu: float = 1.0,
-        memory: int = 8192,
-        disk_size_gb: float = 10,
-        timeout: int = 3600 * 2,
-        attribution: Attribution | None = None,
-        network_policy: NetworkPolicy | None = None,
-    ) -> CoreWeaveContainerSandbox:
-        return await self.create_container(
-            image_name=image_name, port=port, env=env, cpu=cpu, memory=memory, disk_size_gb=disk_size_gb,
-            timeout=timeout, attribution=attribution, network_policy=network_policy,
+            containers=[Container(image=image, environment_variables=dict(env), resources=resources(cpu, memory, gpu))],
         )
 
     async def _launch(
@@ -440,10 +487,12 @@ class CoreWeaveSandboxProvider(SandboxProvider):
         network_policy: NetworkPolicy | None,
         ready: Callable[[Any], Awaitable[None]] | None = None,
         image: str | None = None,
+        gpu: dict[str, Any] | None = None,
         **spec: Any,
     ) -> Any:
         """Create a sandbox from ``spec``, wait for it to run and for ``ready``, and wrap it in ``adapter``; one whose
-        create fails or is cancelled is deleted before this ends. ``image``, the one a container runs, names it."""
+        create fails or is cancelled is deleted before this ends. ``image``, the one a container runs, names it, and
+        ``gpu``, the GPU its spec asks for, is named when the create is refused for want of a runner to take it."""
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
             raise ValueError("timeout must be a positive integer number of seconds")
         effective_policy = self.effective_network_policy(network_policy)
@@ -473,7 +522,15 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             services=services(ports),
             **spec,
         )
-        await self._start(raw, create_tag)
+        try:
+            await self._start(raw, create_tag)
+        except (cwsandbox.SandboxResourceExhaustedError, cwsandbox.SandboxUnavailableError) as exc:
+            if gpu is None or (isinstance(exc, cwsandbox.SandboxUnavailableError) and exc.reason != _NO_RUNNER):
+                raise
+            raise type(exc)(
+                f"{exc}; it asked for GPU {gpu}, and the Sandbox API refuses a GPU type no runner has the same way",
+                reason=exc.reason, metadata=exc.metadata, retry_delay=exc.retry_delay,
+            ) from exc
         applied = policy_from_egress(raw.effective_egress, raw.effective_dns_egress)
         if applied is None:
             logger.warning("CoreWeave sandbox %s reports egress rules agent-env can't represent; its network policy "
