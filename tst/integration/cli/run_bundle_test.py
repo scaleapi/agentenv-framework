@@ -104,6 +104,11 @@ def test_the_shipped_hello_runs_by_name_and_a_rerun_reuses_every_write(bundle, q
             instance = Task.get_instance(instance_id)
         assert instance.status == "completed"
         assert instance.context["metadata"]["verifications"]["hello"]["score"] == 1.0
+        (result,) = instance.result
+        assert (result["result_rules_version"], result["result"], result["cause"]) == (0, "passed", None)
+        assert result["scores"] == {"hello": 1.0}
+        assert (result["grades"]["hello"]["score"], result["grades"]["hello"]["passed"]) == (1.0, True)
+        assert "verifier_criteria" not in result["grades"]["hello"] and "result" not in instance.context["metadata"]
 
 
 def test_the_shipped_hello_stays_local_when_config_defaults_to_another_provider(bundle, monkeypatch, tmp_path,
@@ -311,7 +316,9 @@ def test_a_signal_mid_run_marks_the_run_cancelled_tears_it_down_and_stops_its_co
     assert output.endswith("\nTore down 1 sandbox.\n")
     (instance_id,) = re.findall(r"instance (\S+)", output)
     with namespace_routing():
-        assert Task.get_instance(instance_id).status == "cancelled"
+        instance = Task.get_instance(instance_id)
+    assert instance.status == "cancelled"
+    assert [entry["result"] for entry in instance.result] == ["cancelled"]
     assert not _alive(int(nap.read_text()))
 
 
