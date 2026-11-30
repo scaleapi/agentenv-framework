@@ -101,7 +101,7 @@ from typing import Any, ClassVar, Optional
 
 from agent_env.a2a_agent import protocol
 from agent_env.config import get_config
-from agent_env.config.model import ModelRole, ModelSource, resolve_model
+from agent_env.config.model import ModelRole, ModelSource, resolve_model, run_model
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps.agent import user_sim_versions
@@ -245,6 +245,7 @@ class DeployUserSimAgentTaskStep(DeployAgentTaskStep):
 
     type: ClassVar[str] = "deploy_user_sim_agent"
     system_prompt_required: ClassVar[bool] = True
+    model_role: ClassVar[ModelRole] = ModelRole.USER_SIMULATOR
     entity_refs = DeployAgentTaskStep.entity_refs
     # Which agent plays the user is part of the task, not the user's setup: written out for elsewhere, the task keeps it.
     field_scopes = {**DeployAgentTaskStep.field_scopes, "a2a_agent_id": FieldScope.TASK,
@@ -344,7 +345,8 @@ class DeployUserSimAgentTaskStep(DeployAgentTaskStep):
     def _user_model(self, context: TaskStepContext) -> tuple[str, str]:
         """The model for this run, and where it came from."""
         return user_sim_model(own=self.step_param_overrides(context).get("model"),
-                              run=(context.metadata.get("user_overrides") or {}).get("user_model"), step=self.model)
+                              run=run_model(ModelRole.USER_SIMULATOR, context.metadata.get("user_overrides") or {}),
+                              step=self.model)
 
     async def _execute(self, context: TaskStepContext, deployed_agents: list) -> TaskStepContext:
         # Inside deploy_agent's execute, so an agent whose model can't be set is closed like any failed deploy.

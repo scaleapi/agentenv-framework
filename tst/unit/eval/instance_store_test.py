@@ -26,6 +26,7 @@ from agent_env.eval.instance import (
     planned_slots,
 )
 from agent_env.eval.instance_store import LeaseHeldError, LeaseLostError, WritesInFlightError, new_driver_holder
+from agent_env.eval.lock import IntentLock, LockedRead, RoleModel, TaskLock, UnreadRef
 from agent_env.runner.local_runner import LocalRunner
 from agent_env.store import Filter, LocalSqliteDocumentStore
 from agent_env.store.routing import RoutingDocumentStore
@@ -382,12 +383,19 @@ def test_every_field_of_every_record_survives_a_round_trip():
     settings = EvalSettings(k=3)
     runner = RunnerDeclarations(type="hub", runs_outlive_submitter=True, retries_infra=True)
     driver = Driver(holder="host:1:ab", seen_at=at, take_id="take-1")
+    read, unread = LockedRead("env", "office", 2, pinned=True, alias=True), UnreadRef("artifact", "snap", "written")
+    lock = TaskLock(task_id="tasks/a", task_version=4, content_hash="sha256:ab", floating=True, reads=[read],
+                    unread=[unread], undeclared_steps=["custom"])
+    role = RoleModel(model="m", source="run", endpoint_host="models.example")
+    intent = IntentLock(roles={"solver": role}, overrides={"judge_model": "j"}, result_rules_version=1,
+                        packages={"agentenv-framework": "1.0"}, lock_version=2)
     samples = [
-        source, settings, runner, driver, attempt,
+        source, settings, runner, driver, attempt, read, unread, lock, role, intent,
         Slot(eval_instance_id="evals/a-3", task_id="tasks/a", task_version=4, replica=2, attempts=[attempt],
-             driver_epoch=3, rev=3, id="tasks/a@4#2 as stored"),
+             driver_epoch=3, rev=3, id="tasks/a@4#2 as stored", lock=lock),
         EvalInstance(id="evals/a-3", source=source, settings=settings, runner=runner, created_at=at,
-                     status=EvalInstanceStatus.FINISHED, driver=driver, driver_epoch=3, summary={"graded": 5}),
+                     status=EvalInstanceStatus.FINISHED, driver=driver, driver_epoch=3, summary={"graded": 5},
+                     intent_lock=intent),
     ]
     for sample in samples:
         for f in dataclasses.fields(sample):

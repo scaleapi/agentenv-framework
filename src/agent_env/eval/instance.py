@@ -17,7 +17,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
+
+from agent_env.eval.lock import IntentLock, TaskLock
 
 
 class EvalInstanceStatus(StrEnum):
@@ -192,7 +194,8 @@ class EvalInstance:
     ``driver`` is the process holding its lease, None when no process does, and ``driver_epoch`` moves on every take and
     release of the lease, so a write made under an earlier one is refused. ``summary`` is the driver's rollup of the
     slots; it is final once no driver holds the instance, since a driver writes it last as it releases the lease.
-    ``status`` keeps a value this version doesn't know as the string stored, as ``Attempt.state`` and
+    ``intent_lock`` is what every run of it was planned with, written with it before its first run
+    (``agent_env.eval.resolve``); each slot carries its own task's part. ``status`` keeps a value this version doesn't know as the string stored, as ``Attempt.state`` and
     ``EvalSource.kind`` do."""
 
     id: str
@@ -204,6 +207,7 @@ class EvalInstance:
     driver: Optional[Driver] = None
     driver_epoch: int = 0
     summary: Optional[dict[str, Any]] = None
+    intent_lock: Optional[IntentLock] = None
 
     def __post_init__(self) -> None:
         self.status = _known(EvalInstanceStatus, self.status)
@@ -238,6 +242,7 @@ class EvalInstance:
             "driver": self.driver.to_dict() if self.driver else None,
             "driver_epoch": self.driver_epoch,
             "summary": self.summary,
+            "intent_lock": self.intent_lock.to_dict() if self.intent_lock else None,
         }
 
     @classmethod
@@ -252,6 +257,7 @@ class EvalInstance:
             driver=Driver.from_dict(data["driver"]) if data.get("driver") else None,
             driver_epoch=data.get("driver_epoch", 0),
             summary=data.get("summary"),
+            intent_lock=IntentLock.from_dict(data["intent_lock"]) if data.get("intent_lock") else None,
         )
 
 
@@ -283,7 +289,7 @@ class Attempt:
 class Slot:
     """One planned run of an eval instance: a task at its pinned version and a replica. ``attempts`` are the runs that
     filled it, oldest first; attempt n is ``attempts[n - 1]``. ``driver_epoch`` is the epoch of the lease that wrote
-    it last.
+    it last. ``lock`` is its task's part of the instance's intent, which every attempt runs with.
     ``id`` is ``task_id@version#replica`` when planned, and as stored when read."""
 
     eval_instance_id: str
@@ -294,6 +300,7 @@ class Slot:
     driver_epoch: int = 0
     rev: int = 0
     id: Optional[str] = None
+    lock: Optional[TaskLock] = None
 
     def __post_init__(self) -> None:
         if self.id is None:
@@ -320,6 +327,7 @@ class Slot:
             "attempts": [attempt.to_dict() for attempt in self.attempts],
             "driver_epoch": self.driver_epoch,
             "rev": self.rev,
+            "lock": self.lock.to_dict() if self.lock else None,
         }
 
     @classmethod
@@ -333,14 +341,21 @@ class Slot:
             driver_epoch=data.get("driver_epoch", 0),
             rev=data.get("rev", 0),
             id=data.get("id"),
+            lock=TaskLock.from_dict(data["lock"]) if data.get("lock") else None,
         )
 
 
-def planned_slots(eval_instance_id: str, tasks: list[tuple[str, int]], k: int) -> list[Slot]:
-    """The slots of running each ``(task_id, task_version)`` ``k`` times: replicas 1 to ``k`` of every task."""
+def planned_slots(eval_instance_id: str, tasks: list[tuple[str, int]], k: int,
+                  locks: Optional[Mapping[tuple[str, int], TaskLock]] = None) -> list[Slot]:
+    """The slots of running each ``(task_id, task_version)`` ``k`` times: replicas 1 to ``k`` of every task, each
+    carrying its task's lock from ``locks`` when given."""
     if k < 1:
         raise ValueError(f"k counts the runs of each task and must be at least 1, got {k}")
     if twice := sorted(f"{task_id}@{version}" for (task_id, version), n in Counter(tasks).items() if n > 1):
         raise ValueError(f"each task is planned once at a version, so its slots don't collide: {', '.join(twice)}")
-    return [Slot(eval_instance_id, task_id, task_version, replica)
+    if locks is not None and (unlocked := [f"{task_id}@{version}" for task_id, version in tasks
+                                           if (task_id, version) not in locks]):
+        raise ValueError(f"no lock was resolved for {', '.join(unlocked)}")
+    return [Slot(eval_instance_id, task_id, task_version, replica,
+                 lock=locks[(task_id, task_version)] if locks is not None else None)
             for replica in range(1, k + 1) for task_id, task_version in tasks]

@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self
 from agentenv_protocol import client as protocol_v1
 from agentenv_protocol.website import READY_TIMEOUT_S, WEBSITE_EXTENSION_URI, WEBSITE_READY_OP, WebsiteReadiness, env_readiness
 
-from agent_env.entity.refs import EntityRef
+from agent_env.entity.pins import note_read, pinned_version
+from agent_env.entity.refs import EntityKind, EntityRef
 from agent_env.plugins._bundles import ENV_ALIASES, installed_aliases
 from agent_env.store.base import NotFoundError
 from agent_env.store.routing import namespace_routing_enabled
@@ -340,10 +341,12 @@ class Env(ABC):
         """The env ``id`` names: the store's env of that id, else the env an installed bundle gives the alias ``id``,
         which the store holds once a run of a bundle has used it. The alias's env answers to the alias's id, as the
         store's env of that id would, so a run's records name the env its task names; ``version`` is its env's. An alias
-        names its env only where namespace routing is on, as in the CLI. Raises NotFoundError."""
-        store = get_env_store()
+        names its env only where namespace routing is on, as in the CLI. With no ``version``, the run's pin for ``id``
+        stands for it (``agent_env.entity.pins``). Raises NotFoundError."""
+        store, asked = get_env_store(), version
+        version = pinned_version(EntityKind.ENV, id, version)
         try:
-            return store.get(id, version)
+            env = store.get(id, version)
         except NotFoundError:
             if not isinstance(id, str) or id.startswith("@") or "/" in id:  # neither an alias nor close to one
                 raise
@@ -357,6 +360,9 @@ class Env(ABC):
                 raise
             if named is None:
                 raise NotFoundError(refusal) from None
+        else:
+            note_read(EntityKind.ENV, id, asked, env.version)
+            return env
         if not namespace_routing_enabled():
             raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with {named.declared_by}, and "
                                 "an alias names its env only with namespace routing on, as the CLI and "
@@ -368,6 +374,7 @@ class Env(ABC):
                                 "isn't in the store yet: an `agent-env run` of a bundle that uses it writes it") from None
         env = copy.copy(env)
         env._stored_id, env.id = env.id, id
+        note_read(EntityKind.ENV, id, asked, env.version, alias=True)
         return env
 
     @property

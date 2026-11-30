@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Callable, ClassVar, Optional
 from agentenv_protocol import client as protocol_v1
 
 from agent_env.config import run_env_ids
+from agent_env.entity.pins import run_pins
 from agent_env.plugins import _registration
 from agent_env.plugins._requirements import unmet_problems
 from agent_env.store.document_store import UnknownDocumentTypeError
@@ -513,9 +514,11 @@ class Task:
         """Run steps per their depends_on DAG. Per-step `fail_task_on_error`
         (default True) controls halt-on-failure; failures land in
         context.metadata['failed_steps']. The run is scoped to this task's id, so under namespace
-        routing an ``@local`` task's records stay in the local stores.
+        routing an ``@local`` task's records stay in the local stores, and an env, agent or artifact
+        it reads at its latest is read at the version its ``user_overrides["pins"]`` name, if any.
         """
-        with run_scope(self.id), run_env_ids((context.metadata.get("user_overrides") or {}) if context else {}):
+        overrides = (context.metadata.get("user_overrides") or {}) if context else {}
+        with run_scope(self.id), run_env_ids(overrides), run_pins(overrides):
             return await self._run(
                 on_step_start, on_step_complete, agent_model, agent_artifact_id,
                 start_step, end_step, context, instance_id,

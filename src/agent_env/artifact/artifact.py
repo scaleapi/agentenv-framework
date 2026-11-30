@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self
 
 from pydantic import BaseModel, Field, field_validator
 
-from agent_env.entity.refs import EntityRef
+from agent_env.entity.pins import note_read, pinned_version
+from agent_env.entity.refs import EntityKind, EntityRef
 
 if TYPE_CHECKING:
     from agent_env.bundle.authoring import AuthoringContext
@@ -64,12 +65,14 @@ class Artifact(BaseModel):
     @classmethod
     def get(cls, id: str, version: Optional[int] = None) -> Self:
         """The artifact stored under ``id``, which must be a ``cls``: the store builds the class
-        its stored type names, so ``FileArtifact.get`` refuses an id that holds another type."""
+        its stored type names, so ``FileArtifact.get`` refuses an id that holds another type. With no
+        ``version``, the run's pin for ``id`` stands for it (``agent_env.entity.pins``)."""
         from agent_env.artifact.store import get_artifact_store
 
-        artifact = get_artifact_store().get(id, version)
+        artifact = get_artifact_store().get(id, pinned_version(EntityKind.ARTIFACT, id, version))
         if not isinstance(artifact, cls):
             raise TypeError(f"artifact {id!r} is a {artifact.type!r} artifact, not a {cls.__name__}")
+        note_read(EntityKind.ARTIFACT, id, version, artifact.version)
         return artifact
 
     @classmethod

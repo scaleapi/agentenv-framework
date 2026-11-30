@@ -15,6 +15,7 @@ from agent_env.bundle.requires import UnmetRequirements
 from agent_env.cli._install_prompt import offer_to_install
 from agent_env.cli.banner import print_banner
 from agent_env.cli.task._checks import runnable_task
+from agent_env.config.model import role_model_overrides
 from agent_env.config.runtime import GATEWAY_OVERRIDE, SERVICE_DB_OVERRIDE, WEBSITE_BROWSER_OVERRIDE
 from agent_env.cli import submitted_runs
 from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
@@ -426,10 +427,8 @@ def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, 
         initial_context.metadata.setdefault("user_overrides", {})["apply_trajectory_filter"] = apply_trajectory_filter
     if a2a_agent_id:
         initial_context.metadata.setdefault("user_overrides", {})["a2a_agent_id"] = a2a_agent_id
-    if user_model:
-        initial_context.metadata.setdefault("user_overrides", {})["user_model"] = user_model
-    if judge_model:
-        initial_context.metadata.setdefault("user_overrides", {})["judge_model"] = judge_model
+    if models := role_model_overrides(user_model, judge_model):
+        initial_context.metadata.setdefault("user_overrides", {}).update(models)
     if sampled := judge_samples_rule.overrides(judge_samples, min_judge_agreement):
         initial_context.metadata.setdefault("user_overrides", {}).update(sampled)
     if agent_sandbox:

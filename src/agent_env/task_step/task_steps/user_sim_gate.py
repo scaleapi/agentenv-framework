@@ -35,6 +35,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Awaitable, Callable, ClassVar, Optional
 
+from agent_env.config.model import ModelRole, run_api_key, run_endpoint
+
 if TYPE_CHECKING:
     from agent_env.config.model_call import ModelReply
 
@@ -426,8 +428,8 @@ def judge_call_config(gate: UserSimGate, user_overrides: dict):
     try:
         return model_call.resolve_route(
             gate.judge_model,
-            api_key=user_overrides.get("judge_litellm_api_key") or user_overrides.get("litellm_api_key"),
-            api_base=user_overrides.get("judge_litellm_base_url") or user_overrides.get("litellm_base_url"),
+            api_key=run_api_key(ModelRole.JUDGE, user_overrides),
+            api_base=run_endpoint(ModelRole.JUDGE, user_overrides),
             who="user_sim_gate", key_how=JUDGE_KEY_HOW)
     except Exception as e:
         raise RuntimeError(f"user_sim_gate: judge setup: {type(e).__name__}: {e}; only the judge holds a message "

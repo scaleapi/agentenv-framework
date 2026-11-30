@@ -17,7 +17,8 @@ from agentenv_protocol.types import CONTROL_TOKEN_ENV
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
 from agent_env.config.model import MODEL_HEADERS_ENV, no_key_for
-from agent_env.entity.refs import EntityRef
+from agent_env.entity.pins import note_read, pinned_version
+from agent_env.entity.refs import EntityKind, EntityRef
 from agent_env.plugins._bundles import installed_aliases
 from agent_env.store.base import NotFoundError
 from agent_env.providers.sandbox_providers.sandbox import (
@@ -473,11 +474,13 @@ class A2AAgent:
     def get(cls, id: str, version: Optional[int] = None) -> A2AAgent:
         """The agent ``id`` names: the store's agent of that id, else the agent an installed bundle gives the alias
         ``id``, which the store holds once a run of a bundle has used it. An alias takes no version, and a version the
-        store's agent of that id lacks is missing. Raises NotFoundError."""
+        store's agent of that id lacks is missing. With no ``version``, the run's pin for ``id`` stands for it
+        (``agent_env.entity.pins``). Raises NotFoundError."""
         from .store import get_a2a_agent_store
-        store = get_a2a_agent_store()
+        store, asked = get_a2a_agent_store(), version
+        version = pinned_version(EntityKind.AGENT, id, version)
         try:
-            return store.get(id, version)
+            agent = store.get(id, version)
         except NotFoundError:
             if not isinstance(id, str) or id.startswith("@") or "/" in id:  # neither an alias nor close to one
                 raise
@@ -494,11 +497,16 @@ class A2AAgent:
             if version is not None:
                 raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with "
                                     f"{named.declared_by}, so it has no fixed version; drop the pin") from None
+        else:
+            note_read(EntityKind.AGENT, id, asked, agent.version)
+            return agent
         try:
-            return store.get(named.target_id)
+            agent = store.get(named.target_id)
         except NotFoundError:
             raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with {named.declared_by} and "
                                 "isn't in the store yet: an `agent-env run` of a bundle that uses it writes it") from None
+        note_read(EntityKind.AGENT, id, asked, agent.version, alias=True)
+        return agent
 
     @classmethod
     def put(cls, **kwargs) -> A2AAgent:
