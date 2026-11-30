@@ -231,24 +231,14 @@ def test_a_turns_provider_calls_its_own_model_relay_and_its_usage_is_the_relays_
         "provider_details": {"model_calls": 3}}
 
 
-def test_max_output_tokens_sets_the_models_output_limit_alone():
-    entry = _model_entry(_build_config(MODEL, None, {}, None, max_output_tokens=64000, web_tools=True))
-    # No context limit, which would turn on OpenCode's auto-compaction.
-    assert entry["limit"] == {"output": 64000}
-
-
-def test_no_max_output_tokens_omits_the_limit():
-    assert "limit" not in _model_entry(_build_config(MODEL, None, {}, None, web_tools=True))
-
-
-def test_max_output_tokens_also_reaches_the_cli_as_its_output_cap(spawned):
-    """OpenCode caps a step at min(limit.output, the variable), so the limit alone can't raise it past 32,000."""
+def test_max_output_tokens_reaches_the_cli_as_its_output_cap_alone(spawned):
+    """The CLI refuses a limit without a limit.context, which would turn on its auto-compaction."""
     asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model="m", max_output_tokens=64000,
                                              web_tools=True))
 
     ((_argv, env),) = spawned
     assert env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "64000"
-    assert _model_entry(json.loads(env["OPENCODE_CONFIG_CONTENT"]), "m")["limit"] == {"output": 64000}
+    assert "limit" not in _model_entry(json.loads(env["OPENCODE_CONFIG_CONTENT"]), "m")
 
 
 def test_a_turn_with_no_max_output_tokens_sets_no_output_cap(monkeypatch, spawned):

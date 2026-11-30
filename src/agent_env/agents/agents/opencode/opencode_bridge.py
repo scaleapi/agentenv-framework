@@ -49,9 +49,9 @@ ERROR_MESSAGE_LIMIT = 4000
 ROLE_HEADER = "AgentEnv-Role"
 # What agent-env gives an agent for [model.headers]: a JSON object of header names to values.
 MODEL_HEADERS_ENV = "LITELLM_EXTRA_HEADERS"
-# OpenCode's experimental flag for its output-token cap (32,000 by default), checked against opencode-ai 1.17.18. The
-# CLI caps a step at min(the model's limit.output, this value), so limit.output alone can't raise the cap. A name the
-# CLI doesn't know is ignored without an error, so recheck it on every opencode-ai upgrade.
+# OpenCode's experimental flag for its output-token cap (32,000 by default), which alone caps a model with no
+# limit.output; the config declares none, since opencode-ai 1.17.18 refuses a limit without a limit.context, which turns
+# on auto-compaction. opencode_output_cap_test.py checks the name against the pinned CLI, which ignores unknown ones.
 OUTPUT_TOKEN_MAX_ENV = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"
 
 # Root under which each A2A context_id gets its own OpenCode data dir; lives
@@ -313,7 +313,6 @@ def _build_config(
     environ: Mapping[str, str] = os.environ,
     instructions: list[str] | None = None,
     builtin_tools: OpenCodeTools | None = None,
-    max_output_tokens: int | None = None,
     armed: bool = False,
     *,
     web_tools: bool,
@@ -360,8 +359,6 @@ def _build_config(
                         "additional_drop_params": ["tool_choice"],
                         **({"reasoningEffort": effort} if effort else {}),
                     },
-                    # Output only: a limit.context would turn on OpenCode's auto-compaction.
-                    **({"limit": {"output": max_output_tokens}} if max_output_tokens else {}),
                 }},
             }
         },
@@ -698,8 +695,8 @@ async def _run_opencode(
     armed = clock_armed()
     config = _build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, effort,
                            environ={**os.environ, "LITELLM_BASE_URL": base_url} if base_url else os.environ,
-                           instructions=instructions, builtin_tools=builtin_tools,
-                           max_output_tokens=max_output_tokens, armed=armed, web_tools=web_tools)
+                           instructions=instructions, builtin_tools=builtin_tools, armed=armed,
+                           web_tools=web_tools)
 
     # Resume a specific session by id (multi-turn continuity). `--continue`
     # does NOT replay history to the model; `-s <session_id>` does. First turn
