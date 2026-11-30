@@ -15,7 +15,8 @@ returns, and the two may land in either order: the store keeps the finished one 
 ``Task.run`` records them through ``run_recorded``; a worker that runs a task's steps itself enters ``run_recorded``
 around them the same way, once per attempt, in the process that runs all of the attempt's steps: a second block on the
 same attempt replaces the first's finished records. Reads made on a thread that doesn't carry the run's context, as the
-computer composer's pool, aren't listed.
+computer composer's pool, aren't listed, nor is the sandbox provider of a sandbox a step makes and keeps to itself, out
+of the context's deployments, as an agent judge's or a sandbox verifier's.
 """
 
 from __future__ import annotations
@@ -207,8 +208,9 @@ def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context:
 
 
 def _sandbox_types(context: TaskStepContext) -> dict[str, Any]:
-    """The sandbox types the run deployed on, each with its provider's ``module:Class`` or class as its registry holds
-    it; None for one this process doesn't register."""
+    """The sandbox types of the deployments the run's context records, each with its provider's ``module:Class`` or
+    class as its registry holds it; None for one this process doesn't register. A sandbox a step keeps to itself, as an
+    agent judge's, isn't among them."""
     names = {d.sandbox_type for d in [*context.deployed_sandboxes, *context.deployed_agents] if d.sandbox_type}
     names |= {d.sandbox_type for d in context.deployed_envs if getattr(d, "sandbox_type", None)}
     registry = get_config().sandbox_registry()

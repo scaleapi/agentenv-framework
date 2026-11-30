@@ -489,18 +489,18 @@ orchestrators call it the same way. What callers rely on:
   code that ran it and what it was asked to do and read (`task/run_lock.py`, `run_recorded`), as the typed records
   `task/run_records.py` declares: `RunRuntime` (the core's and protocol's versions as `packages`, the Python version,
   each installed plugin's version and install kind, how the config file was found, and the distribution of each type the
-  run used, from `agent_env.plugins`' `distribution_of`; never a path) and `RunLock` (its `intent`, the task's content
-  hash, a hash of its steps as run, its pins, each role's model and endpoint host as this process resolves them, the
-  overrides without secrets and the result rules version, computed as the eval plan computes its own, `eval/intent.py`;
-  each verifier's settings and version at the start and as graded, by the grades whose `attempt_epoch` is this attempt's
-  or a retry's within it; and every entity version the run read, each image with its `image_identity`). Each is written
-  `started` and then `finished`, however the run ends, by writer threads of their own (`task/record_writer.py`, never
-  awaited; `flush_run_records` waits for them, and an exit waits 10 s at most), under a counter of their own
-  (`run_records_rev`) that the instance's other writes don't check, nor these theirs (on DynamoDB, which conditions a
-  write on the whole item, one still retries the other); the store keeps the finished record whichever lands last, and a
-  resume adds its own. An instance leaves out, with a warning, a record this version can't read. A worker that runs a
-  task's steps itself enters `run_recorded` around them, once per attempt in the process that runs them all, as it sets
-  `run_pins`.
+  run used, from `agent_env.plugins`' `distribution_of`, its sandbox providers those of the deployments its context
+  records; never a path) and `RunLock` (its `intent`, the task's content hash, a hash of its steps as run, its pins,
+  each role's model and endpoint host as this process resolves them, the overrides without secrets and the result rules
+  version, computed as the eval plan computes its own, `eval/intent.py`; each verifier's settings and version at the
+  start and as graded, by the grades whose `attempt_epoch` is this attempt's or a retry's within it; and every entity
+  version the run read, each image with its `image_identity`). Each is written `started` and then `finished`, however
+  the run ends, by writer threads of their own (`task/record_writer.py`, never awaited; `flush_run_records` waits for
+  them, and an exit waits 10 s at most), under a counter of their own (`run_records_rev`) that the instance's other
+  writes don't check, nor these theirs (on DynamoDB, which conditions a write on the whole item, one still retries the
+  other); the store keeps the finished record whichever lands last, and a resume adds its own. An instance leaves out,
+  with a warning, a record this version can't read. A worker that runs a task's steps itself enters `run_recorded`
+  around them, once per attempt in the process that runs them all, as it sets `run_pins`.
 - A runner that must hear from a long step puts a zero-argument callable at
   `context.metadata[HEARTBEAT_KEY]` (`task_step/context.py`); a step that blocks for long calls
   `context.heartbeat()`, a no-op without one. The key is in `_REDACTED_KEYS`, so it is never persisted.
