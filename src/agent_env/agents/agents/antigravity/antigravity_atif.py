@@ -69,6 +69,8 @@ class _Call:
     agent: str | None = None
     opened: bool = False
     streamed: bool = False
+    # Whether what streamed into it shows in its step: a thought, a tool call, or text past whitespace.
+    shown: bool = False
     texts: dict[Any, str] = field(default_factory=dict)
 
     @property
@@ -76,7 +78,7 @@ class _Call:
         return self.root or self.agent is not None
 
 
-@atif_adapter(native_format=NATIVE_FORMAT, version="0.2.1", input_includes_cache=True, tested_with=TESTED_WITH)
+@atif_adapter(native_format=NATIVE_FORMAT, version="0.2.2", input_includes_cache=True, tested_with=TESTED_WITH)
 class AntigravityAtif(Adapter):
     """One A2A context's Antigravity conversation as ATIF, from the SDK's chunks and hook results and the relay's
     ``calls`` records of the model calls the harness made."""
@@ -142,12 +144,14 @@ class AntigravityAtif(Adapter):
     def thought(self, record: dict[str, Any], turn: Any) -> None:
         if (text := _string(record.get("text"))) is not None:
             call = self._streaming(turn, index=record.get("step_index"), thought=True)
+            call.shown = True
             turn.reasoning(step=call.key, text=text, visibility="summary", agent=call.agent)
 
     @native(type="Text")
     def text(self, record: dict[str, Any], turn: Any) -> None:
         if (text := _string(record.get("text"))) is not None:
             call = self._streaming(turn, index=record.get("step_index"))
+            call.shown = call.shown or bool(text.strip())
             call.texts[record.get("step_index")] = call.texts.get(record.get("step_index"), "") + text
 
     @native(type="ToolCall")
@@ -155,6 +159,7 @@ class AntigravityAtif(Adapter):
         name, streamed = str(record["name"]), str(record["id"])
         trajectory, index = _step(record.get("step_id") or streamed)
         call = self._streaming(turn, trajectory=trajectory)
+        call.shown = True
         if index is not None:
             self._reach(call.agent, index)
             if (writing := self._writing.get(call.agent)) is not None and index >= writing[0]:
@@ -182,6 +187,7 @@ class AntigravityAtif(Adapter):
             name = str(record.get("name"))
             call_id = self._unique(str(record.get("id") or name))
             holder = self._open.get(None) or self._streaming(turn)
+            holder.shown = True
             turn.tool_call(step=holder.key, tool_call_id=call_id, function_name=name, arguments=None,
                            agent=holder.agent)
         error = _string(record.get("error"))
@@ -297,7 +303,7 @@ class AntigravityAtif(Adapter):
 
     def _place(self, call: _Call, turn: Any) -> None:
         """A call of another conversation goes in that conversation's sub-agent, the oldest declared one no conversation
-        has claimed when the conversation has none, its calls held so far moved into it."""
+        has claimed when the conversation has none, its calls held so far and those in flight moved into it."""
         if call.placed or call.conversation is None:
             return
         agent = self._agents.get(call.conversation)
@@ -308,6 +314,9 @@ class AntigravityAtif(Adapter):
                     held.agent = agent
                     if record.get("outcome") != "refused":
                         self._ended.append(held)
+            for flying in self._calls.values():
+                if flying.conversation == call.conversation and not flying.placed:
+                    flying.agent = agent
         call.agent = agent
 
     def _open_step(self, call: _Call, turn: Any) -> None:
@@ -343,13 +352,13 @@ class AntigravityAtif(Adapter):
 
     def _write(self, call: _Call, record: dict[str, Any], turn: Any) -> None:
         """An ended call's step: its model, effort, time and counts, or, refused, its error on a step with no model
-        call, unless content streamed into it."""
+        call, unless something that streamed into it shows there (whitespace alone doesn't)."""
         common = {"key": call.key, "model_name": call.model or _string(record.get("model")),
                   "reasoning_effort": call.effort, "time": record.get("timestamp"), "agent": call.agent}
         if record.get("outcome") != "refused":
             turn.step(**common, **_usage(record.get("usage")))
             return
-        turn.step(**common, llm_call_count=1 if call.streamed else 0)
+        turn.step(**common, llm_call_count=1 if call.shown else 0)
         turn.error(message=_refusal(record), kind="infra_error", step=call.key, agent=call.agent)
 
     @classmethod
