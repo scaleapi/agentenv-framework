@@ -309,6 +309,25 @@ def test_a_refused_call_whitespace_was_taken_for_is_still_a_step_with_no_model_c
     assert (one["message"], retried["message"]) == ("Running it.", "5050")
 
 
+@pytest.mark.parametrize("late", ["Thought", "Text"])
+def test_a_refused_call_whose_content_comes_after_its_refusal_is_a_model_call_with_it(late):
+    """A refused call written as no model call may still take a thought or text of its step that comes after: the
+    step then counts the call, so it holds what came."""
+    feed = Feed()
+    first = feed.request()
+    feed.native({"type": "Text", "step_index": 1, "text": "Running it."}).end(first, counted=usage())
+    refused = feed.request()
+    feed.native({"type": "Text", "step_index": 2, "text": "\n\n"}).end(refused, status=503)
+    feed.native({"type": late, "step_index": 2, "text": "Retrying."})
+    last = feed.request()
+    feed.native({"type": "Text", "step_index": 3, "text": "5050"}).end(last, counted=usage())
+    one, refused, retried = model_steps(run(feed.close()).document)
+
+    shown = refused.get("reasoning_content") if late == "Thought" else refused.get("message")
+    assert (refused["llm_call_count"], shown, profile_of(refused)["error"]["kind"]) == (1, "Retrying.", "infra_error")
+    assert (one["message"], retried["message"]) == ("Running it.", "5050")
+
+
 def test_a_sub_agents_call_in_flight_when_its_spawn_claims_its_conversation_takes_what_it_streams():
     """A sub-agent may call the model before its spawn streams: its calls held then go into it once the spawn claims
     their conversation, and so does its call still in flight, whose thought is then its own."""
