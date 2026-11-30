@@ -460,6 +460,8 @@ def get_last_attribution_snapshot() -> dict[str, str | None]:
 
 
 _IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+# Python before 3.13 knows no type for .webp, so a webp attachment would go by its path and an unnamed one get no name.
+mimetypes.add_type("image/webp", ".webp")
 
 
 def split_attachments(prompt: str, attachment_paths: list[str] | None = None) -> tuple[str, list[str]]:

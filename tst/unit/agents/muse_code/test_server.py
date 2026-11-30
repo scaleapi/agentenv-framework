@@ -208,6 +208,14 @@ def test_an_unnamed_image_keeps_its_type(folders):
     assert path.endswith(".png") and muse_bridge.split_attachments("look", [path]) == ("look", [path])
 
 
+def test_an_unnamed_webp_keeps_its_type_and_goes_as_an_image(folders):
+    part = a2a_server.FilePart(bytes=base64.b64encode(b"RIFF....WEBP").decode(), mime_type="image/webp")
+
+    (path,) = a2a_server._materialize_and_render(part, "task-1")
+
+    assert path.endswith(".webp") and muse_bridge.split_attachments("look", [path]) == ("look", [path])
+
+
 def test_a_downloads_url_is_logged_by_its_origin_alone(caplog):
     logger = a2a_server.logging.getLogger("httpx")
     with caplog.at_level("INFO", logger="httpx"), a2a_server._redacting_logged_urls():
