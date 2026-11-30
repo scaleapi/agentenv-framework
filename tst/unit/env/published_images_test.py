@@ -18,7 +18,6 @@ from agent_env.env.published_images import (
     DISK_TOOLS_IMAGE,
     EXAMPLE_IMAGES,
     REGISTRY,
-    UNPUBLISHED_AGENTS,
     PublishedImage,
     _registry_digest,
     published_bundle_image,
@@ -38,12 +37,10 @@ _DIGEST = "sha256:" + "b" * 64
 
 
 def test_every_shipped_dockerfile_is_published_once_under_a_name_of_its_own():
-    """The infra envs', every shipped agent's but those whose CLI no release may redistribute, the env
-    `a2a-agent validate` deploys, every shipped base computer's, and the Linux disk form's recipe: its disk tools, its
-    QEMU launcher, and each base's disk, from the boot recipe."""
+    """The infra envs', every shipped agent's, the env `a2a-agent validate` deploys, every shipped base computer's, and
+    the Linux disk form's recipe: its disk tools, its QEMU launcher, and each base's disk, from the boot recipe."""
     shipped = [dockerfile for dockerfiles in bootstrap._DOCKERFILES.values() for dockerfile in dockerfiles]
-    shipped += [dockerfile for dockerfile in published_images._AGENTS.glob("*/Dockerfile")
-                if dockerfile.parent.name not in UNPUBLISHED_AGENTS]
+    shipped += published_images._AGENTS.glob("*/Dockerfile")
     shipped.append(published_images._EXAMPLES / "mail-mcp" / "envs" / "mail" / "Dockerfile")
     shipped += published_images._COMPUTERS.glob("*/Dockerfile")
     shipped += DISK.glob("*/Dockerfile")
@@ -177,24 +174,6 @@ def test_a_recorded_image_the_registry_doesnt_serve_anonymously_isnt_published_y
 def test_a_shipped_agents_sources_whose_image_isnt_published_find_none(monkeypatch):
     claude_code = next(image for image in AGENT_IMAGES if image.name == "agentenv-claude-code")
     sources = BuildContext.of(claude_code.dockerfile.parent, claude_code.dockerfile).source_digest(None)
-
-    assert published_bundle_image(sources) is None
-
-
-def test_muse_codes_image_alone_of_the_shipped_agents_is_never_published():
-    """Meta's terms forbid redistributing the Muse Code CLI its image holds, so no release builds or pushes it."""
-    folders = sorted(path.parent.name for path in published_images._AGENTS.glob("*/Dockerfile"))
-
-    assert UNPUBLISHED_AGENTS == {"muse-code"} and "muse-code" in folders
-    assert [image.name for image in AGENT_IMAGES] == [f"agentenv-{name}" for name in folders if name != "muse-code"]
-    assert not [image.name for image in bootstrap.PUBLISHED_IMAGES if "muse" in image.name]
-
-
-def test_muse_codes_sources_find_no_published_image_so_a_run_builds_it_from_its_folder(monkeypatch):
-    """Whatever the registry serves under its name, a bundle run plans no published image for it."""
-    folder = published_images._AGENTS / "muse-code"
-    sources = BuildContext.of(folder, folder / "Dockerfile").source_digest(None)
-    monkeypatch.setattr(published_images, "_registry_digest", lambda ref: _DIGEST)
 
     assert published_bundle_image(sources) is None
 

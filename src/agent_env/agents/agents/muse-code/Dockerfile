@@ -17,8 +17,7 @@ RUN sh /clock/build.sh /out
 
 # The Muse Code CLI for this machine's platform: Meta's static musl build, fetched from Meta at build time by version
 # and checked against its published sha256, in a stage of its own. Never the installer or the launcher, which update
-# the CLI in the background. Meta's terms forbid redistributing it, so agent-env's release never publishes this image.
-# install.sh brings the same build.
+# the CLI in the background. install.sh brings the same build.
 FROM public.ecr.aws/docker/library/python:3.11-slim@sha256:c20888b6acdd1e63e1c433a185bf3ad162c0288fe484616ce062e0d28add2900 AS muse
 ARG MUSE_VERSION=1.4.25-R9361.1
 ARG MUSE_SHA256_X64=c1b728fb9732503c5e1869e3ad2f2c9bdb5b2638fb4cf398d6e2c46aa6d8f94a

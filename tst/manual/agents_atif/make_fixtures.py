@@ -2,7 +2,7 @@
 recorded: one file per scenario, a context's turns, each its atif/1 final read's turn context and aux log, its native
 final read's events (none for a turn that failed before it had any) and the usage the turn reported. An aux record its
 spec's ``unshipped`` names (by aux file, the kinds its ``payload.event.kind`` gives) is left out: what the adapter never
-reads and the harness's vendor doesn't let us ship, such as its own prompt. Then run the agent's recorded test as a script for the expected
+reads, such as the harness's own prompt, which a fixture needn't carry. Then run the agent's recorded test as a script for the expected
 documents.
 
     LITELLM_BASE_URL=... python tst/manual/agents_atif/make_fixtures.py OUT AGENT"""

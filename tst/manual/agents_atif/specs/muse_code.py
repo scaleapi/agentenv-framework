@@ -1,4 +1,4 @@
-"""Muse Code's atif/1 recording: its image, built from its folder since no release publishes it, Muse Spark 1.3 through
+"""Muse Code's atif/1 recording: its image, Muse Spark 1.3 through
 the turn's model relay (which also serves the CLI Meta's catalog), each context's config and data homes under
 /home/agent/contexts (its sessions, each with the CLI's session log), the pinned CLI's version, and beside the common
 scenarios a sub-agent run through the CLI's subagent_spawn tool and its highest reasoning effort."""

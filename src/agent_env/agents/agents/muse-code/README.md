@@ -6,11 +6,10 @@ build context: the protocol package comes from PyPI (`requirements.txt`), and th
 build for the machine's CPU, pinned in the `Dockerfile` by version (`MUSE_VERSION`) and by its published sha256
 (`MUSE_SHA256_X64`, `MUSE_SHA256_ARM64`). Never the installer or the launcher, which update the CLI in the background.
 
-The CLI is Meta's proprietary software, under the
-[Meta Model API Terms of Service](https://dev.meta.ai/legal/terms-of-service), which forbid redistributing it. So
-agent-env's release never publishes this agent's image, as it does the other agents': a run builds it from this folder,
-its build fetching the pinned CLI from Meta and checking its sha256, and an install fetches and checks it the same way
-(`install.sh`). Building or installing it is using Meta's software under Meta's terms.
+The CLI is Meta's software, under the [Meta Model API Terms of Service](https://dev.meta.ai/legal/terms-of-service).
+A release publishes this agent's image as it does the other agents', at `ghcr.io/scaleapi/agentenv-muse-code:src-<hex>`,
+and a run pulls the one published for the sources installed, building it from this folder only when it can't; the
+build fetches the pinned CLI from Meta and checks its sha256, as an install does (`install.sh`).
 
 Each task runs the CLI once in `/app`, headless: `muse exec --json --yolo --disable-request-user-input --session-id
 <uuid> --workspace /app --model <id> --prompt-file <file>`, the prompt's images as `--image` files. The same session id

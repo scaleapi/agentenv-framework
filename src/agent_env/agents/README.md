@@ -151,10 +151,8 @@ its alias, or by its id, `@local/agentenv-framework/agents/muse-code`. It calls 
 OpenAI-compatible Responses API, `<base>/v1/responses`, and Meta's model catalog at `<base>/muse-code/models`, through a
 model relay that adds the run's attribution and counts usage, and takes its model from the prompt, else
 `meta_ai/muse-spark-1.3`, which the CLI runs as Meta's own `muse-spark-1.3` with only its routing changed. It declares
-`install/v1` too, into a container or onto a `vm` sandbox's Linux host, on any libc. The CLI is Meta's proprietary
-software, whose terms forbid redistributing it, so no release publishes this agent's image: a run builds it from the
-agent's folder, fetching the pinned CLI from Meta and checking its sha256, as an install does. Its folder's `README.md`
-covers the extensions it implements.
+`install/v1` too, into a container or onto a `vm` sandbox's Linux host, on any libc. Its image and an install fetch
+the pinned CLI from Meta and check its sha256. Its folder's `README.md` covers the extensions it implements.
 
 `agents/antigravity/` runs Google's [Antigravity SDK](https://pypi.org/project/google-antigravity/) behind the
 protocol's A2A agent framework, in process rather than a CLI: each turn is one `Agent.chat()` of the SDK, resumed in the
@@ -207,9 +205,10 @@ it as `hermes`, its alias, or by its id, `@local/agentenv-framework/agents/herme
 an OpenAI-compatible one, `<base>/v1/chat/completions`, and takes its model from the prompt, else
 `anthropic/claude-sonnet-4-6`. Its folder's `README.md` covers the extensions it implements.
 
-A release publishes Antigravity's, Codex's, Gemini's, Grok Build's, Hermes', OpenCode's, pi's, OpenHands' and Pydantic
-AI's images too, at `ghcr.io/scaleapi/agentenv-antigravity:src-<hex>`, `ghcr.io/scaleapi/agentenv-codex:src-<hex>`,
-`ghcr.io/scaleapi/agentenv-gemini:src-<hex>`, `ghcr.io/scaleapi/agentenv-grok-build:src-<hex>`,
+A release publishes Antigravity's, Codex's, Gemini's, Grok Build's, Muse Code's, Hermes', OpenCode's, pi's, OpenHands'
+and Pydantic AI's images too, at `ghcr.io/scaleapi/agentenv-antigravity:src-<hex>`,
+`ghcr.io/scaleapi/agentenv-codex:src-<hex>`, `ghcr.io/scaleapi/agentenv-gemini:src-<hex>`,
+`ghcr.io/scaleapi/agentenv-grok-build:src-<hex>`, `ghcr.io/scaleapi/agentenv-muse-code:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-hermes:src-<hex>`, `ghcr.io/scaleapi/agentenv-opencode:src-<hex>`, `ghcr.io/scaleapi/agentenv-pi:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-openhands:src-<hex>` and `ghcr.io/scaleapi/agentenv-pydantic-ai:src-<hex>`, each built again only when its folder changes, and a run deploys
 them as it does Claude Code's: it pulls the image
