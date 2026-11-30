@@ -165,7 +165,7 @@ PRICES = PriceTable({"gpt-4o-mini": ModelPrice(input=0.15, output=0.6, cache_rea
 def _step_entry(monkeypatch) -> dict:
     """The entry a step records for one solver turn on openai/gpt-4o-mini that reported a million input tokens, a
     hundred thousand output tokens and its own cost of $0.50."""
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, "openai/gpt-4o-mini",
@@ -188,7 +188,7 @@ def test_usage_on_the_configured_endpoint_is_priced_with_the_agents_own_cost_kep
 
 def test_turns_that_disagree_on_whether_input_counts_the_cache_are_each_charged_for_their_cached_input_once(
         monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, "gpt-4o-mini", DeployedAgent(agent_name="a", api_url="u"))
@@ -209,7 +209,7 @@ def test_turns_that_disagree_on_whether_input_counts_the_cache_are_each_charged_
 ], ids=["output-only", "input-only", "total-only"])
 def test_a_turn_without_input_or_output_leaves_the_entry_unpriced_rather_than_priced_short(
         monkeypatch, second, why):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, "gpt-4o-mini", DeployedAgent(agent_name="a", api_url="u"))
@@ -221,7 +221,7 @@ def test_a_turn_without_input_or_output_leaves_the_entry_unpriced_rather_than_pr
 
 
 def test_a_turn_that_reported_no_tokens_beside_priced_ones_leaves_a_partial_lower_bound(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, "gpt-4o-mini", DeployedAgent(agent_name="a", api_url="u"))
@@ -234,7 +234,7 @@ def test_a_turn_that_reported_no_tokens_beside_priced_ones_leaves_a_partial_lowe
 
 
 def test_a_judges_calls_start_its_role_at_the_first_and_an_endpoints_bill_wins_over_the_map(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "grade")
     billed = Usage(input_tokens=1_000_000, output_tokens=100_000, input_includes_cache=True, cost_usd=0.5)
@@ -249,7 +249,7 @@ def test_a_judges_calls_start_its_role_at_the_first_and_an_endpoints_bill_wins_o
 
 
 def test_an_agents_own_cost_still_gives_way_to_the_map(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     StepUsage(context, "grade").call(ModelRole.JUDGE, Usage(input_tokens=1_000_000, output_tokens=100_000,
                                                             input_includes_cache=True, cost_usd=0.5),
@@ -259,7 +259,7 @@ def test_an_agents_own_cost_still_gives_way_to_the_map(monkeypatch):
 
 
 def test_an_endpoint_that_billed_only_some_calls_has_the_map_price_them_all(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "grade")
     counts = {"input_tokens": 1_000_000, "output_tokens": 100_000, "input_includes_cache": True}
@@ -271,7 +271,7 @@ def test_an_endpoint_that_billed_only_some_calls_has_the_map_price_them_all(monk
 
 
 def test_a_judges_call_cut_off_before_any_answered_starts_its_role_as_a_lower_bound(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "grade")
     usage.cut_off_call(ModelRole.JUDGE, model="gpt-4o-mini", endpoint_host="proxy:4000", reported_by=ReportedBy.PROVIDER)

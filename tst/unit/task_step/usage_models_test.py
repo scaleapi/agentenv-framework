@@ -26,7 +26,7 @@ TURN = Usage(input_tokens=12000, output_tokens=490, total_tokens=12490, cache_re
 
 
 def _entry(monkeypatch, *turns: Usage, prices: PriceTable = PRICES) -> dict:
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: prices)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: prices)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, SONNET, None)
@@ -121,7 +121,7 @@ def test_an_agents_figure_for_a_model_the_map_lacks_stands_in_only_when_every_tu
 
 
 def test_a_role_on_one_model_the_map_lacks_takes_the_agents_figure_only_when_every_turn_gave_one(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, "mystery-1", None)
@@ -133,7 +133,7 @@ def test_a_role_on_one_model_the_map_lacks_takes_the_agents_figure_only_when_eve
 
 
 def test_a_cut_off_turn_beside_a_reported_one_keeps_the_agents_figure_beside_the_maps_price(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, SONNET, None)

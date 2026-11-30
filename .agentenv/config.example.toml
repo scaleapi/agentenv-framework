@@ -89,6 +89,14 @@ impl = "agent_env.runner.local_runner:LocalRunner"
 [runner.config]
 workers = 2
 
+# List prices tried before the price map LiteLLM bundles, which prices alone without this table. The class is a
+# PriceSource (agent_env.config.model_pricing) built with from_config(**config).
+# [prices]
+# impl = "my_package.prices:CatalogPrices"
+#
+# [prices.config]
+# refresh_s = 3600
+
 # [gateway]
 # The origins besides a gateway's own that may show its pgweb console in a frame, such as an app that embeds it. A
 # browser opens pgweb with a link from DeployedGatewayEnv.pgweb_link(); with no origin here, only a tab of its own can.

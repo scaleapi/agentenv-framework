@@ -16,7 +16,7 @@ from agentenv_protocol.a2a_agent import Usage
 from agent_env.config.describe import is_secret_key, mask_value
 from agent_env.config.errors import ConfigError
 from agent_env.config.model import ModelCallConfig, ModelParam, api_root, endpoint_host, no_key_for
-from agent_env.config.model_pricing import Cost, ReportedBy, Tokens, litellm_prices, price
+from agent_env.config.model_pricing import Cost, ReportedBy, Tokens, configured_prices, price
 from agent_env.config.runtime import get_config
 
 
@@ -37,8 +37,8 @@ class ModelRoute:
 @dataclass(frozen=True)
 class ModelReply:
     """A call's answer, the model it called and the host it reached, its usage as the response carried it, its cost:
-    what the endpoint billed when it says, else LiteLLM's price map's figure, else unpriced; and the service tier it
-    ran at, its usage's or the one its response named beside it, as OpenAI's does (``reply_usage``)."""
+    what the endpoint billed when it says, else a listed price (``configured_prices``), else unpriced; and the service
+    tier it ran at, its usage's or the one its response named beside it, as OpenAI's does (``reply_usage``)."""
 
     content: str
     model: str
@@ -120,7 +120,7 @@ async def complete(route: ModelRoute, messages: list[dict], *, timeout: Optional
     read = reply_usage(usage, getattr(response, "service_tier", None))
     tokens = Tokens.of(read.to_dict(), one_call=True) if usage else None
     cost = price(tokens, _billed(getattr(response, "_hidden_params", None)), model=route.model,
-                 prices=litellm_prices(), reported_by=ReportedBy.PROVIDER)
+                 prices=configured_prices(), reported_by=ReportedBy.PROVIDER)
     return ModelReply(response.choices[0].message.content or "", route.model, route.endpoint_host, usage, cost,
                       read.service_tier if read else None)
 

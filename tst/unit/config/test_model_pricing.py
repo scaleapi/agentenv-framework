@@ -68,7 +68,7 @@ def test_the_installed_litellms_map_is_read_without_importing_litellm():
 
     version = importlib.metadata.version("litellm")
     assert out == (f"litellm@{version} ModelPrice(input=0.4, output=1.6, cache_read=0.1, cache_write=None, "
-                   "cache_write_ttl_rates={}, tiers=()) False")
+                   "cache_write_ttl_rates={}, tiers=(), service_tiers={}) False")
     assert len(litellm_prices().entries) > 1000
 
 
@@ -442,3 +442,39 @@ def test_each_guess_says_which_way_it_errs_and_one_this_version_doesnt_know_errs
     assert [Assumed.errs_of(value) for value in ("below_context_tier", "a_later_guess")] == [Errs.LOW, Errs.HIGH]
     assert (Assumed.STANDARD_SERVICE_TIER.errs_low, Assumed.STANDARD_SERVICE_TIER.errs_high) == (True, True)
     assert (Assumed.CACHE_READ_RATE.errs_low, Assumed.BELOW_CONTEXT_TIER.errs_high) == (False, False)
+
+
+# gpt-6-astra-like rates: standard, and a priority tier at twice them that the source names both by its tier and by the
+# speed a provider may report it as.
+PRIORITY_RATES = ModelPrice(input=20.0, output=100.0, cache_read=2.0)
+TIERED_SOURCE = PriceTable({"tiered": ModelPrice(input=10.0, output=50.0, cache_read=1.0,
+                                          service_tiers={"priority": PRIORITY_RATES, "fast": PRIORITY_RATES})}, "catalog@1")
+ONE_CALL = {"input_tokens": 1_000_000, "output_tokens": 100_000, "input_includes_cache": True}
+
+
+def _at_level(**levels):
+    return price(Tokens.of({**ONE_CALL, **levels}), None, model="tiered", prices=TIERED_SOURCE, reported_by=ReportedBy.HARNESS)
+
+
+@pytest.mark.parametrize("levels", [{"service_tier": "priority"}, {"service_tier": "PRIORITY"}, {"speed": "fast"},
+                                    {"service_tier": "priority", "speed": "fast"}],
+                         ids=["tier", "any-case", "speed", "tier-and-speed-naming-one-tier"])
+def test_tokens_off_the_standard_tier_are_priced_at_that_tiers_rates_where_the_source_lists_it(levels):
+    cost = _at_level(**levels)
+
+    assert cost.usd == pytest.approx(20.0 + 10.0)
+    assert cost.unit_prices["input"] == 20.0 and cost.assumed == ()
+
+
+@pytest.mark.parametrize("levels", [{"service_tier": "flex"}, {"service_tier": "mixed"},
+                                    {"service_tier": "priority", "speed": "turbo"}],
+                         ids=["unlisted-tier", "mixed", "two-names-not-one-tier"])
+def test_a_tier_the_source_doesnt_list_is_priced_at_the_standard_rates_and_marked(levels):
+    cost = _at_level(**levels)
+
+    assert cost.usd == pytest.approx(10.0 + 5.0)
+    assert cost.assumed == (Assumed.STANDARD_SERVICE_TIER,)
+
+
+def test_tokens_at_the_standard_tier_take_the_standard_rates_whatever_tiers_the_source_lists():
+    assert _at_level(service_tier="default").usd == pytest.approx(10.0 + 5.0) == _at_level().usd

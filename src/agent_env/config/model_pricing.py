@@ -1,6 +1,7 @@
-"""Prices for model usage, from the price map the installed LiteLLM bundles, and the one rule that turns usage into a
-cost (``price``). A cost keeps its status, its source and the unit prices it used, so a LiteLLM upgrade never changes a
-cost already recorded."""
+"""Prices for model usage and the one rule that turns usage into a cost (``price``). Prices come from the source
+``[prices]`` configures, if any, then from the price map the installed LiteLLM bundles (``configured_prices``). A cost
+keeps its status, its source and the unit prices it used, so a new source or LiteLLM release never changes a cost
+already recorded."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import json
 import logging
 import math
 import re
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Flag, StrEnum, auto
 from pathlib import Path
@@ -19,6 +21,8 @@ from agentenv_protocol.a2a_agent import (
     SERVICE_LEVEL_FIELDS, TTL_UNIT_PATTERN, TTL_UNITS, is_standard_service_level, ttl_counts_in_seconds, ttl_label,
     ttl_sum,
 )
+
+from agent_env.config.runtime import get_config
 
 logger = logging.getLogger(__name__)
 
@@ -132,9 +136,11 @@ class ContextTier:
 
 @dataclass(frozen=True)
 class ModelPrice:
-    """A model's prices in USD per million tokens; a cache rate None when the map gives none.
-    ``cache_write_ttl_rates`` is the rate of cache writes kept at least so many seconds, by those seconds, and
-    ``tiers`` the rates past each prompt size, lowest first."""
+    """A model's prices in USD per million tokens, at its standard service tier; a cache rate None when the source
+    gives none. ``cache_write_ttl_rates`` is the rate of cache writes kept at least so many seconds, by those seconds,
+    ``tiers`` the rates past each prompt size, lowest first, and ``service_tiers`` the rates of its other service
+    tiers, by the names providers give them in lower case (one tier may be listed under several, as ``priority`` and
+    the ``fast`` speed are)."""
 
     input: float
     output: float
@@ -142,6 +148,7 @@ class ModelPrice:
     cache_write: Optional[float] = None
     cache_write_ttl_rates: Mapping[int, float] = field(default_factory=dict)
     tiers: tuple[ContextTier, ...] = ()
+    service_tiers: Mapping[str, ModelPrice] = field(default_factory=dict)
 
     def past(self, tier: ContextTier) -> ModelPrice:
         """The rates a call past ``tier`` is charged: the tier's own, else these. A call past several tiers takes each
@@ -157,7 +164,31 @@ class ModelPrice:
 
 
 @dataclass(frozen=True)
-class PriceTable:
+class Listed:
+    """A model's prices as a source lists them, and the ``source`` a cost priced from them names: the source and the
+    version it priced from, as ``litellm@1.80.0``."""
+
+    rates: ModelPrice
+    source: str
+
+
+class PriceSource(ABC):
+    """Where list prices come from. ``[prices]`` names one beyond LiteLLM's map (``impl``, ``config``), built with
+    ``from_config(**config)``, and ``configured_prices`` tries it before the map. A source reads only what it holds
+    when asked: fetching and refreshing are its own, off the pricing path. One that raises is skipped with a warning,
+    so a source never fails the step whose usage is being priced."""
+
+    @classmethod
+    def from_config(cls, **config: Any) -> PriceSource:
+        return cls(**config)
+
+    @abstractmethod
+    def listed(self, model: str) -> Optional[Listed]:
+        """``model``'s prices and the source naming them; None, never a zero price, for a model it doesn't list."""
+
+
+@dataclass(frozen=True)
+class PriceTable(PriceSource):
     """Each model's prices, keyed by its name, and the ``source`` a cost priced from them names."""
 
     entries: Mapping[str, ModelPrice] = field(default_factory=dict)
@@ -183,6 +214,39 @@ class PriceTable:
             return self.entries[model]
         _, slash, name = model.partition("/")
         return self.entries.get(name) if slash else None
+
+    def listed(self, model: str) -> Optional[Listed]:
+        rates = self.lookup(model)
+        return Listed(rates, self.source) if rates is not None else None
+
+
+@dataclass(frozen=True)
+class PriceChain(PriceSource):
+    """Sources tried in order, the first that lists a model pricing it. One that raises is logged once and skipped."""
+
+    sources: tuple[PriceSource, ...]
+    _warned: set[int] = field(default_factory=set, compare=False, repr=False)
+
+    def listed(self, model: str) -> Optional[Listed]:
+        for source in self.sources:
+            try:
+                found = source.listed(model)
+            except Exception as error:
+                if id(source) not in self._warned:
+                    self._warned.add(id(source))
+                    logger.warning("Price source %s failed, so the next prices: %r", type(source).__name__, error)
+                continue
+            if found is not None:
+                return found
+        return None
+
+
+def configured_prices() -> PriceSource:
+    """Where this process prices usage: the source ``[prices]`` names, then LiteLLM's map (``litellm_prices``), or the
+    map alone without one or when it can't be built. Every pricing site reads this, so a run's costs and an embedder's
+    agree."""
+    source = get_config().get_price_source()
+    return PriceChain((source, litellm_prices())) if source is not None else litellm_prices()
 
 
 @functools.cache
@@ -235,8 +299,8 @@ class Tokens:
     outside its input, an upper bound. ``cache_write_ttl`` are the writes records said how long were kept, by those
     seconds, and ``unsplit_write`` the writes they didn't. ``prompt`` is the largest record's prompt, cache included,
     which decides whether a call may have passed a long-context tier, and ``one_call`` says the tokens are one model
-    call's, so a tier prices them exactly. ``off_standard`` says some record ran off the standard service tier or
-    speed (``is_standard_service_level``)."""
+    call's, so a tier prices them exactly. ``levels`` are the service tiers and speeds the records ran at that aren't
+    the standard one (``is_standard_service_level``), in lower case."""
 
     uncached_input: int
     output: int
@@ -247,7 +311,7 @@ class Tokens:
     unsplit_write: int = 0
     prompt: int = 0
     one_call: bool = False
-    off_standard: bool = False
+    levels: frozenset[str] = frozenset()
 
     @classmethod
     def of(cls, usage: Mapping[str, Any], *, one_call: bool = False) -> Optional[Tokens]:
@@ -270,8 +334,8 @@ class Tokens:
         return cls(uncached_input=inputs - cached if counted else inputs, output=outputs, cache_read=read,
                    cache_write=write, assumed_uncached=not counted and includes is None and 0 < cached <= inputs,
                    cache_write_ttl=kept, unsplit_write=left, prompt=inputs if counted else inputs + cached,
-                   one_call=one_call, off_standard=not all(is_standard_service_level(usage.get(name))
-                                                           for name in SERVICE_LEVEL_FIELDS))
+                   one_call=one_call, levels=frozenset(level.lower() for name in SERVICE_LEVEL_FIELDS
+                                                       if not is_standard_service_level(level := usage.get(name))))
 
     def __add__(self, other: Tokens) -> Tokens:
         return Tokens(uncached_input=self.uncached_input + other.uncached_input, output=self.output + other.output,
@@ -279,7 +343,7 @@ class Tokens:
                       assumed_uncached=self.assumed_uncached or other.assumed_uncached,
                       cache_write_ttl=ttl_sum((self.cache_write_ttl, other.cache_write_ttl)) or {},
                       unsplit_write=self.unsplit_write + other.unsplit_write, prompt=max(self.prompt, other.prompt),
-                      off_standard=self.off_standard or other.off_standard)
+                      levels=self.levels | other.levels)
 
 
 @dataclass(frozen=True)
@@ -327,15 +391,15 @@ def price(
     reported: Optional[float],
     *,
     model: Optional[str],
-    prices: PriceTable,
+    prices: PriceSource,
     reported_by: ReportedBy,
 ) -> Cost:
-    """The cost of ``tokens`` on ``model``, given the ``reported`` figure. The map's price comes before a harness's
-    figure, which is kept beside it, and after the figure the endpoint billed. Neither gives ``unpriced``, saying
-    ``no_tokens`` whenever the tokens are missing, since no price could charge them."""
-    listed = prices.lookup(model) if model else None
+    """The cost of ``tokens`` on ``model``, given the ``reported`` figure. A listed price (``prices``) comes before a
+    harness's figure, which is kept beside it, and after the figure the endpoint billed. Neither gives ``unpriced``,
+    saying ``no_tokens`` whenever the tokens are missing, since no price could charge them."""
+    found = prices.listed(model) if model else None
     as_reported = Cost(reported, CostStatus.REPORTED, reported_by.value, reported) if reported is not None else None
-    as_priced = _priced(tokens, listed, prices.source, reported) if listed and tokens else None
+    as_priced = _priced(tokens, found.rates, found.source, reported) if found and tokens else None
     first, second = ((as_reported, as_priced) if reported_by is ReportedBy.PROVIDER
                      else (as_priced, as_reported))
     chosen = first or second
@@ -348,8 +412,10 @@ def price(
 def _priced(tokens: Tokens, rates: ModelPrice, source: str, reported: Optional[float]) -> Cost:
     """``tokens`` at ``rates``, past any long-context tier as ``_tier_rates`` says. Writes a record said how long were
     kept are charged that time's rate (``ModelPrice.ttl_write_rate``); writes no record split, the base write rate,
-    marked when the model charges more for any longer time. A cache rate the map lacks is taken as the input rate,
-    marked, and tokens off the standard service tier or speed are charged the standard rates, marked."""
+    marked when the model charges more for any longer time. A cache rate the source lacks is taken as the input rate,
+    marked. Tokens off the standard service tier or speed are charged that tier's rates where the source lists them
+    (``_service_rates``), else the standard ones, marked."""
+    rates, at_their_level = _service_rates(tokens, rates)
     rates, assumed = _tier_rates(tokens, rates)
     read_rate, write_rate = rates.cache_read, rates.cache_write
     if read_rate is None:
@@ -364,7 +430,7 @@ def _priced(tokens: Tokens, rates: ModelPrice, source: str, reported: Optional[f
         assumed.append(Assumed.INPUT_EXCLUDES_CACHE)
     if tokens.unsplit_write and any(rate > write_rate for rate in rates.cache_write_ttl_rates.values()):
         assumed.append(Assumed.DEFAULT_CACHE_TTL)
-    if tokens.off_standard:
+    if not at_their_level:
         assumed.append(Assumed.STANDARD_SERVICE_TIER)
     unit = {"input": rates.input, "output": rates.output, "cache_read": read_rate, "cache_write": write_rate}
     above: dict[str, int] = {}  # writes charged more than the base write rate, by how long they were kept
@@ -378,6 +444,18 @@ def _priced(tokens: Tokens, rates: ModelPrice, source: str, reported: Optional[f
            + writes) / PER_MILLION
     return Cost(usd, CostStatus.PRICED, source, reported, tokens.uncached_input, unit, tuple(assumed),
                 cache_write_ttl_tokens=above or None)
+
+
+def _service_rates(tokens: Tokens, rates: ModelPrice) -> tuple[ModelPrice, bool]:
+    """The rates of the service tier ``tokens`` ran at, and whether they are: the standard ones for tokens at the
+    standard level; for tokens whose every non-standard tier and speed names one tier the source lists, that tier's;
+    otherwise the standard ones, and False."""
+    if not tokens.levels:
+        return rates, True
+    named = [rates.service_tiers.get(level) for level in tokens.levels]
+    if named[0] is not None and all(tier == named[0] for tier in named):
+        return named[0], True
+    return rates, False
 
 
 def _tier_rates(tokens: Tokens, rates: ModelPrice) -> tuple[ModelPrice, list[Assumed]]:

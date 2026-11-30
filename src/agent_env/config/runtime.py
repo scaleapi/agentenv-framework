@@ -278,6 +278,9 @@ class Config:
     _model_cfg: Optional[model_config.ModelConfig] = field(default=None, repr=False, compare=False)
     _runner: Optional[Any] = field(default=None, repr=False, compare=False)
     _runner_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
+    # The [prices] source once built: a list holding it (None for none) so a failed build is tried once.
+    _price_source: Optional[list] = field(default=None, repr=False, compare=False)
+    _price_source_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
     _registries: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _plugin_failures: PluginFailures = field(default_factory=PluginFailures, repr=False, compare=False)
 
@@ -986,6 +989,28 @@ class Config:
     def set_runner(self, runner) -> None:
         """Install an explicit runner; get_runner() then returns it verbatim."""
         self._runner = runner
+
+    def get_price_source(self):
+        """The price source ``[prices]`` names (cached), which ``configured_prices`` tries before LiteLLM's map; None
+        without the table, and None, with a warning, when it can't be built, so pricing never fails for it."""
+        if self._price_source is None:
+            with self._price_source_lock:
+                if self._price_source is None:
+                    self._price_source = [self._build_price_source()]
+        return self._price_source[0]
+
+    def _build_price_source(self):
+        from agent_env.config import loader as _loader
+        from agent_env.config.model_pricing import PriceSource
+
+        section = self.section("prices")
+        if not section:
+            return None
+        try:
+            return _loader.build_store(dict(section), PriceSource, secret_resolver=self._resolve_secret)
+        except Exception as error:
+            logger.warning("[prices] can't be built, so usage is priced from LiteLLM's map alone: %s", error)
+            return None
 
     def _build_default_runner(self):
         from agent_env.config import loader as _loader
