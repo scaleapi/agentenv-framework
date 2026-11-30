@@ -12,7 +12,7 @@ import logging
 import math
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Flag, StrEnum, auto
 from pathlib import Path
 from typing import Any, ClassVar, Mapping, Optional
@@ -39,6 +39,11 @@ _TTL_KEY = re.compile(rf"^{_TTL_PREFIX}(\d+)({TTL_UNIT_PATTERN})$")
 # ``_above_272k_tokens`` or ``_above_272000_tokens``. Service-tier and batch rates end otherwise, so they never match.
 _TIER_KEY = re.compile(rf"^({'|'.join(map(re.escape, _MAP_KEYS.values()))}|{_TTL_PREFIX}\d+(?:{TTL_UNIT_PATTERN}))"
                        r"_above_(\d+)(k?)_tokens$")
+# The service tiers the map gives rates for, by their keys' suffix (``input_cost_per_token_priority``), and the names
+# usage gives each, as LiteLLM reads them: the ``fast`` speed is charged priority's rates. Batch rates are left out,
+# since no call reports running as a batch.
+_MAP_SERVICE_TIERS = {"priority": ("priority", "fast"), "flex": ("flex",), "balanced": ("balanced",),
+                      "ultrafast": ("ultrafast",)}
 
 
 class CostStatus(StrEnum):
@@ -201,14 +206,15 @@ class PriceTable(PriceSource):
     @classmethod
     def from_cost_map(cls, cost_map: Mapping[str, Any], source: str) -> PriceTable:
         """LiteLLM's model cost map, in USD per token, as prices per million tokens: each entry with an input and an
-        output price, and its cache prices when it has them."""
+        output price, its cache prices when it has them, and the service tiers it gives rates for."""
         entries = {}
         for name, info in cost_map.items():
             rates = {rate: _rate(info.get(key)) for rate, key in _MAP_KEYS.items()} if isinstance(info, dict) else {}
             if rates.get("input") is not None and rates.get("output") is not None:
                 kept = {seconds: rate for key, value in info.items()
                         if (seconds := _ttl_seconds(key)) is not None and (rate := _rate(value)) is not None}
-                entries[name] = ModelPrice(**rates, cache_write_ttl_rates=kept, context_tiers=_context_tiers(info))
+                standard = ModelPrice(**rates, cache_write_ttl_rates=kept, context_tiers=_context_tiers(info))
+                entries[name] = replace(standard, service_tiers=_service_tiers(info, standard))
         return cls(entries, source)
 
     def lookup(self, model: str) -> Optional[ModelPrice]:
@@ -283,6 +289,22 @@ def _context_tiers(info: Mapping[str, Any]) -> tuple[ContextTier, ...]:
             else:
                 tier[rate_of[match[1]]] = rate
     return tuple(ContextTier(threshold, **rates) for threshold, rates in sorted(by_threshold.items()))
+
+
+def _service_tiers(info: Mapping[str, Any], standard: ModelPrice) -> dict[str, ModelPrice]:
+    """A map entry's service tiers, each complete as LiteLLM bills it: a rate the tier's own keys don't give is the
+    standard one, past a long-context tier too, and writes kept a while are charged the standard rates."""
+    tiers: dict[str, ModelPrice] = {}
+    for suffix, names in _MAP_SERVICE_TIERS.items():
+        own = {key.removesuffix(f"_{suffix}"): value for key, value in info.items() if key.endswith(f"_{suffix}")}
+        rates = {rate: _rate(own.get(key)) for rate, key in _MAP_KEYS.items()}
+        if all(rate is None for rate in rates.values()) and not any(_TIER_KEY.match(key) for key in own):
+            continue
+        tier = ModelPrice(**{rate: getattr(standard, rate) if value is None else value for rate, value in rates.items()},
+                          cache_write_ttl_rates=standard.cache_write_ttl_rates,
+                          context_tiers=_context_tiers({**info, **own}))
+        tiers.update(dict.fromkeys(names, tier))
+    return tiers
 
 
 def _ttl_seconds(key: str) -> Optional[int]:

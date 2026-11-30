@@ -108,7 +108,7 @@ or one of them only where it is used.
   neither when none reported one; `standard`, `default` and `on_demand`, in any case, or none recorded, are standard
   (`is_standard_service_level`). An entry is charged at the level it keeps, by the same rule: off the standard one, at
   that tier's rates where the source lists it (`ModelPrice.service_tiers`, by the names providers give it, a tier name
-  or a speed, in any case, each tier's rates complete in themselves); otherwise, `mixed` included, at the standard rates, marked `standard_service_tier`. LiteLLM's map lists none. A call whose prompt, cache included, is over a model's long-context tier is charged the
+  or a speed, in any case, each tier's rates complete in themselves); otherwise, `mixed` included, at the standard rates, marked `standard_service_tier`. LiteLLM's map lists priority, flex, balanced and ultrafast rates for many models (`input_cost_per_token_priority` and the like), read as LiteLLM bills them: a rate a tier's keys don't give is the standard one, past a long-context tier too, writes kept a while are charged the standard rates, and the `fast` speed is charged priority's. A call whose prompt, cache included, is over a model's long-context tier is charged the
   tier's rates only when it's priced alone, as core's own calls are (`complete`); a sum of calls, as an agent's turns are,
   one of which went over, is priced at the base rates and marked `below_context_tier`. Cache writes a usage says how
   long were kept (`Usage.cache_write_ttl_tokens`, `{"1h": n}`, which the protocol reads from a provider's split in

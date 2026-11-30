@@ -62,13 +62,14 @@ def test_the_map_is_read_per_million_tokens_keeping_only_entries_with_an_input_a
 
 
 def test_the_installed_litellms_map_is_read_without_importing_litellm():
-    probe = ("import sys; from agent_env.config.model_pricing import litellm_prices; t = litellm_prices(); "
-             "print(t.source, t.lookup('gpt-4.1-mini'), 'litellm' in sys.modules)")
+    probe = ("import sys; from dataclasses import replace; from agent_env.config.model_pricing import litellm_prices; "
+             "t = litellm_prices(); p = t.lookup('gpt-4.1-mini'); "
+             "print(t.source, replace(p, service_tiers={}), sorted(p.service_tiers), 'litellm' in sys.modules)")
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True).stdout.strip()
 
     version = importlib.metadata.version("litellm")
     assert out == (f"litellm@{version} ModelPrice(input=0.4, output=1.6, cache_read=0.1, cache_write=None, "
-                   "cache_write_ttl_rates={}, context_tiers=(), service_tiers={}) False")
+                   "cache_write_ttl_rates={}, context_tiers=(), service_tiers={}) ['fast', 'priority'] False")
     assert len(litellm_prices().entries) > 1000
 
 
@@ -369,17 +370,20 @@ def test_writes_with_no_split_on_a_model_that_charges_more_for_a_longer_time_are
     assert cost.assumed == (Assumed.DEFAULT_CACHE_TTL,)
 
 
-def _litellm_cost(model: str, prompt: int, read: int, write: int, hour: int, output: int) -> tuple[float, float]:
-    """One call's cost by LiteLLM's own cost function, and by ``price`` from the same usage as a response carries it."""
+def _litellm_cost(model: str, prompt: int, read: int, write: int, hour: int, output: int,
+                  service_tier: str | None = None) -> tuple[float, float]:
+    """One call's cost by LiteLLM's own cost function, and by ``price`` from the same usage as a response carries it,
+    at ``service_tier`` when one is given."""
     usage = LiteLLMUsage(
         prompt_tokens=prompt, completion_tokens=output, total_tokens=prompt + output,
         cache_read_input_tokens=read, cache_creation_input_tokens=write,
         prompt_tokens_details=PromptTokensDetailsWrapper(
             cached_tokens=read, cache_creation_tokens=write, cache_creation_token_details=CacheCreationTokenDetails(
                 ephemeral_5m_input_tokens=write - hour, ephemeral_1h_input_tokens=hour)))
-    theirs = sum(litellm.cost_per_token(model=model, usage_object=usage))
-    ours = price(Tokens.of(Usage.from_model_response(usage.model_dump()).to_dict(), one_call=True), None, model=model,
-                 prices=litellm_prices(), reported_by=ReportedBy.HARNESS)
+    theirs = sum(litellm.cost_per_token(model=model, usage_object=usage, service_tier=service_tier))
+    record = {**Usage.from_model_response(usage.model_dump()).to_dict(), "service_tier": service_tier}
+    ours = price(Tokens.of(record, one_call=True), None, model=model, prices=litellm_prices(),
+                 reported_by=ReportedBy.HARNESS)
     assert ours.assumed == ()
     return theirs, ours.usd
 
@@ -402,6 +406,58 @@ def test_one_calls_price_matches_litellms_own_cost_past_and_under_its_tier(prefi
     theirs, ours = _litellm_cost(model, prompt, read=40_000, write=20_000 if hour else 0, hour=hour, output=2000)
 
     assert ours == pytest.approx(theirs)
+
+
+# An entry giving priority rates, some past its long-context tier, and a flex input rate, beside batch and audio rates
+# that name no tier a call reports.
+TIERED_MAP = PriceTable.from_cost_map({
+    "tiered-map": {"input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06, "cache_read_input_token_cost": 1e-07,
+                   "cache_creation_input_token_cost_above_1hr": 2e-06, "input_cost_per_token_above_200k_tokens": 2e-06,
+                   "input_cost_per_token_priority": 2e-06, "output_cost_per_token_priority": 8e-06,
+                   "input_cost_per_token_above_200k_tokens_priority": 4e-06, "input_cost_per_token_flex": 5e-07,
+                   "input_cost_per_token_batches": 5e-07},
+    "audio-tiered": {"input_cost_per_token": 1e-06, "output_cost_per_token": 1e-06,
+                     "input_cost_per_audio_token_priority": 3e-06},
+}, "litellm@test")
+
+
+def test_the_maps_service_tiers_are_read_as_litellm_bills_them():
+    """A rate a tier's keys don't give is the standard one, past a long-context tier too; writes kept a while are
+    charged the standard rates; the ``fast`` speed is charged priority's; batch and audio-only rates name no tier."""
+    rates = TIERED_MAP.lookup("tiered-map")
+    priority, flex = rates.service_tiers["priority"], rates.service_tiers["flex"]
+
+    assert sorted(rates.service_tiers) == ["fast", "flex", "priority"] and rates.service_tiers["fast"] is priority
+    assert (priority.input, priority.output, priority.cache_read, priority.cache_write_ttl_rates) == (2.0, 8.0, 0.1,
+                                                                                                      {3600: 2.0})
+    assert priority.context_tiers == (ContextTier(200_000, input=4.0),)
+    assert (flex.input, flex.output, flex.context_tiers) == (0.5, 4.0, (ContextTier(200_000, input=2.0),))
+    assert TIERED_MAP.lookup("audio-tiered").service_tiers == {}
+
+
+def _with_tier(prefix: str, tier: str, *, long: bool) -> str:
+    """The first model of the installed map named ``prefix``... without a provider that lists ``tier``, past a
+    long-context tier when ``long``; LiteLLM names its ``-latest`` aliases no provider it can price."""
+    return next(name for name, rates in sorted(litellm_prices().entries.items())
+                if name.startswith(prefix) and "/" not in name and not name.endswith("-latest")
+                and tier in rates.service_tiers and bool(rates.service_tiers[tier].context_tiers) == long)
+
+
+@pytest.mark.parametrize(("prefix", "tier", "long"), [
+    ("gpt-", "priority", False), ("gpt-", "flex", True), ("gpt-", "fast", False), ("gemini-", "priority", True),
+    ("gemini-", "flex", True),
+], ids=["gpt-priority", "gpt-flex-tiered", "gpt-fast", "gemini-priority-tiered", "gemini-flex-tiered"])
+@pytest.mark.parametrize("past_tier", [True, False], ids=["past", "under"])
+def test_one_call_at_a_service_tier_is_priced_as_litellm_prices_it(prefix, tier, long, past_tier):
+    model = _with_tier(prefix, tier, long=long)
+    tiers = litellm_prices().lookup(model).service_tiers[tier].context_tiers
+    prompt = (tiers[0].threshold + 50_000 if past_tier else tiers[0].threshold - 10_000) if tiers else 60_000
+
+    theirs, ours = _litellm_cost(model, prompt, read=20_000, write=0, hour=0, output=2000, service_tier=tier)
+
+    assert ours == pytest.approx(theirs)
+    if not past_tier:
+        assert ours != pytest.approx(_litellm_cost(model, prompt, read=20_000, write=0, hour=0, output=2000)[0])
 
 
 @pytest.mark.parametrize("tier, speed", [
