@@ -5,12 +5,15 @@ CLI puts in the tool result."""
 import asyncio
 import base64
 import contextlib
+import gzip
 import json
 import shutil
 import subprocess
+from urllib.parse import urljoin
 
 import pytest
 from aiohttp import ClientSession, web
+from yarl import URL
 
 from tst.unit.agents.opencode.agent import opencode_bridge
 
@@ -142,6 +145,25 @@ def test_an_event_cut_off_at_the_end_of_its_stream_is_still_rewritten():
     assert _resource(json.loads(out.split(b"\n")[0].removeprefix(b"data: ")))["text"] == TEXT
 
 
+@pytest.mark.parametrize(("data", "named"), [
+    ("/messages/?session_id=abc", "/T/0/messages/?session_id=abc"),
+    ("messages?session_id=abc", "/T/0/svc/mail/messages?session_id=abc"),
+    ("http://gw:8080/svc/mail/messages?session_id=abc", "/T/0/svc/mail/messages?session_id=abc"),
+])
+def test_an_endpoint_event_names_its_url_at_the_relay(data, named):
+    event = f"event: endpoint\r\ndata: {data}\r\n\r\n".encode()
+
+    out = opencode_bridge._sse_endpoint(event, URL("http://gw:8080/svc/mail/sse"), "/T/0")
+
+    assert out == f"event: endpoint\r\ndata: {named}\r\n\r\n".encode()
+
+
+def test_an_event_other_than_an_endpoint_is_left_as_it_came():
+    event = b'event: message\ndata: {"endpoint": "/x"}\n\n'
+
+    assert opencode_bridge._sse_endpoint(event, URL("http://gw/sse"), "/T/0") is event
+
+
 @pytest.mark.usefixtures("socket_enabled")
 def test_the_relay_rewrites_tool_files_and_passes_the_rest_on():
     async def scenario():
@@ -194,6 +216,88 @@ def test_the_relay_rewrites_tool_files_and_passes_the_rest_on():
     assert ping == b": ping"
     assert _resource(json.loads(event.split(b"\n")[1].removeprefix(b"data: ")))["text"] == TEXT
     assert _resource(json.loads(as_json))["text"] == TEXT
+
+
+@pytest.mark.usefixtures("socket_enabled")
+def test_a_legacy_sse_server_takes_its_messages_through_the_relay():
+    async def scenario():
+        posted = []
+        replies: asyncio.Queue = asyncio.Queue()
+
+        async def stream(request: web.Request) -> web.StreamResponse:
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await response.write(b"event: endpoint\ndata: /svc/messages/?session_id=abc\n\n")
+            reply = await asyncio.wait_for(replies.get(), 5)
+            await response.write(f"event: message\ndata: {json.dumps(reply)}\n\n".encode())
+            await response.write_eof()
+            return response
+
+        async def messages(request: web.Request) -> web.Response:
+            posted.append((request.query.get("session_id"), await request.read()))
+            await replies.put(_result(_blob(TEXT.encode())))
+            return web.Response(status=202, text="Accepted")
+
+        app = web.Application()
+        app.router.add_get("/svc/sse", stream)
+        app.router.add_post("/svc/messages/", messages)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/svc/sse"
+        try:
+            async with opencode_bridge._tool_files_relay({"env": {"url": url}}) as relayed, ClientSession() as client:
+                at = relayed["env"]["url"]
+                async with client.get(at) as events:
+                    assert (await events.content.readline()).strip() == b"event: endpoint"
+                    endpoint = (await events.content.readline()).strip().removeprefix(b"data: ").decode()
+                    await events.content.readline()
+                    async with client.post(urljoin(at, endpoint), data=b'{"call": 1}') as answer:
+                        assert answer.status == 202
+                    lines = [await events.content.readline() for _ in range(2)]
+        finally:
+            await runner.cleanup()
+        return at, endpoint, posted, lines
+
+    at, endpoint, posted, lines = asyncio.run(scenario())
+
+    assert endpoint == URL(at).path + "/svc/messages/?session_id=abc"
+    assert posted == [("abc", b'{"call": 1}')]
+    assert _resource(json.loads(lines[1].removeprefix(b"data: ")))["text"] == TEXT
+
+
+@pytest.mark.usefixtures("socket_enabled")
+def test_an_answer_that_came_compressed_goes_on_decompressed():
+    async def scenario():
+        message = json.dumps(_result(_blob(TEXT.encode()))).encode()
+
+        async def upstream(request: web.Request) -> web.Response:
+            body, kind = (message, "application/json") if request.method == "POST" else (b"plain", "text/plain")
+            return web.Response(body=gzip.compress(body), content_type=kind, headers={"Content-Encoding": "gzip"})
+
+        app = web.Application()
+        app.router.add_route("*", "/mcp", upstream)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/mcp"
+        try:
+            async with opencode_bridge._tool_files_relay({"env": {"url": url}}) as relayed, \
+                    ClientSession(auto_decompress=False) as client:
+                async with client.post(relayed["env"]["url"], data=b"{}") as answer:
+                    as_json = (answer.headers.get("Content-Encoding"), await answer.read())
+                async with client.get(relayed["env"]["url"]) as answer:
+                    plain = (answer.headers.get("Content-Encoding"), await answer.read())
+        finally:
+            await runner.cleanup()
+        return as_json, plain
+
+    (json_encoding, as_json), plain = asyncio.run(scenario())
+
+    assert json_encoding is None and _resource(json.loads(as_json))["text"] == TEXT
+    assert plain == (None, b"plain")
 
 
 @pytest.mark.usefixtures("socket_enabled")

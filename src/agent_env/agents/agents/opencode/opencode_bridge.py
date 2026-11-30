@@ -37,6 +37,7 @@ from typing import Literal
 from aiohttp import ClientSession, ClientTimeout, web
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from pydantic import BaseModel, ConfigDict, model_validator
+from yarl import URL
 
 from agent_egress import clock_armed, egress_env
 from agentenv_protocol.a2a_agent import Usage
@@ -1047,43 +1048,54 @@ async def _tool_files_relay(mcp_servers: dict[str, dict] | None):
     for a tool result's embedded file that has text, which goes as a text resource (``_text_files``). opencode-ai
     1.17.18 drops a file of any type but an image or a PDF ("Binary MCP resource omitted"), and gives a PDF only to a
     model that declares pdf input, so a tool's file (a .txt, a .csv, a PDF) never reached the model; a text resource's
-    text goes into the tool result. Yields the servers, their urls at the relay."""
+    text goes into the tool result. A legacy HTTP+SSE server's messages go to the endpoint its stream names, which
+    the relay names at itself (``_sse_endpoint``). Yields the servers, their urls at the relay."""
     if not mcp_servers:
         yield mcp_servers
         return
     token = secrets.token_hex(16)
     names = list(mcp_servers)
-    async with ClientSession(timeout=ClientTimeout(total=None), auto_decompress=False) as client:
+    async with ClientSession(timeout=ClientTimeout(total=None)) as client:
         async def forward(request: web.Request) -> web.StreamResponse:
             index = request.match_info["index"]
             if request.match_info["token"] != token or not index.isdigit() or int(index) >= len(names):
                 raise web.HTTPNotFound()
+            server = URL(mcp_servers[names[int(index)]]["url"])
+            tail = request.match_info.get("tail")
+            target = server if tail is None else server.with_path("/" + tail)
+            prefix = f"/{token}/{index}"
             headers = {k: v for k, v in request.headers.items() if k.lower() not in _RELAY_REQUEST_DROP}
             headers["Accept-Encoding"] = "identity"
-            async with client.request(request.method, mcp_servers[names[int(index)]]["url"], params=request.query,
-                                      data=await request.read(), headers=headers) as answer:
+            async with client.request(request.method, target, params=request.query, data=await request.read(),
+                                      headers=headers) as answer:
                 response = web.StreamResponse(status=answer.status, headers={
                     k: v for k, v in answer.headers.items() if k.lower() not in _RELAY_ANSWER_DROP})
                 await response.prepare(request)
-                if answer.content_type == "text/event-stream":
-                    pending = b""
-                    async for chunk in answer.content.iter_any():
-                        pending += chunk
-                        events, pending = _sse_events(pending)
-                        for event in events:
-                            await response.write(await _off_loop(_sse_with_text_files, event))
-                    if pending:
-                        await response.write(await _off_loop(_sse_with_text_files, pending))
-                elif answer.content_type == "application/json":
-                    await response.write(await _off_loop(_json_with_text_files, await answer.read()))
-                else:
-                    async for chunk in answer.content.iter_any():
-                        await response.write(chunk)
-                await response.write_eof()
+                try:
+                    if answer.content_type == "text/event-stream":
+                        pending = b""
+                        async for chunk in answer.content.iter_any():
+                            pending += chunk
+                            events, pending = _sse_events(pending)
+                            for event in events:
+                                await response.write(
+                                    await _off_loop(_sse_with_text_files, _sse_endpoint(event, target, prefix)))
+                        if pending:
+                            await response.write(
+                                await _off_loop(_sse_with_text_files, _sse_endpoint(pending, target, prefix)))
+                    elif answer.content_type == "application/json":
+                        await response.write(await _off_loop(_json_with_text_files, await answer.read()))
+                    else:
+                        async for chunk in answer.content.iter_any():
+                            await response.write(chunk)
+                    await response.write_eof()
+                except ConnectionResetError:  # the CLI closed the stream, as it closes its servers' at its end
+                    pass
                 return response
 
         app = web.Application(client_max_size=_RELAY_MAX_REQUEST_BYTES)
         app.router.add_route("*", "/{token}/{index}", forward)
+        app.router.add_route("*", "/{token}/{index}/{tail:.*}", forward)
         runner = web.AppRunner(app, access_log=None)  # one line per tool call would bury the agent's log
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -1096,6 +1108,8 @@ async def _tool_files_relay(mcp_servers: dict[str, dict] | None):
 
 
 _RELAY_REQUEST_DROP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive", "accept-encoding"}
+# The client session decompresses an answer that came compressed despite the identity asked for, so it goes on
+# without its encoding.
 _RELAY_ANSWER_DROP = {"content-length", "transfer-encoding", "connection", "content-encoding"}
 _RELAY_MAX_REQUEST_BYTES = 256 * 1024 * 1024
 # The most of a tool file's text a tool result carries.
@@ -1131,6 +1145,22 @@ def _sse_with_text_files(event: bytes) -> bytes:
     end = first.group(0) if first else b"\n"
     kept = [line for line in lines if line and not line.startswith(b"data:")]
     return end.join([*kept, b"data: " + json.dumps(message).encode()]) + end + end
+
+
+def _sse_endpoint(event: bytes, stream: URL, prefix: str) -> bytes:
+    """A legacy HTTP+SSE server's ``endpoint`` event with its URL, relative to the stream's, named at the relay:
+    ``prefix`` and the URL's path and query, which the relay sends on to the server's origin. The client posts its
+    messages there, and refuses an endpoint on an origin other than its stream's. Any other event as it came."""
+    lines = event.splitlines()
+    fields = [line.partition(b":") for line in lines]
+    if not any(name == b"event" and value.removeprefix(b" ") == b"endpoint" for name, _, value in fields):
+        return event
+    data = b"\n".join(value.removeprefix(b" ") for name, _, value in fields if name == b"data")
+    endpoint = stream.join(URL(data.decode()))
+    first = _SSE_LINE_END.search(event)
+    end = first.group(0) if first else b"\n"
+    kept = [line for line in lines if line and not line.startswith(b"data:")]
+    return end.join([*kept, b"data: " + (prefix + endpoint.raw_path_qs).encode()]) + end + end
 
 
 def _sse_events(pending: bytes) -> tuple[list[bytes], bytes]:

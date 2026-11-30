@@ -42,7 +42,8 @@ disk:
   that has text, which goes as a text resource, whose text the CLI puts in the tool result: a text file's bytes (a
   `.txt`, a `.csv`) and a PDF's text, by `pdftotext` (poppler's, which the image has). OpenCode drops an embedded
   file of any type but an image or a PDF, and gives a PDF only to a model that declares PDF input, so the model never
-  saw such a file. Images, and files with no text (binary, a scanned PDF), go on as they came;
+  saw such a file. Images, and files with no text (binary, a scanned PDF), go on as they came. A legacy HTTP+SSE
+  server's stream names its messages' endpoint at the relay, which sends them on to the server;
 - every tool allowed, and the one that asks the user a question denied.
 
 | Extension | Implementation |
