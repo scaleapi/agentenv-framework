@@ -51,6 +51,7 @@ def run(eval_id: str, eval_version: int | None, output_dir: str | None, k: int, 
         raise click.BadParameter("must be at least 1", param_hint="'--max-concurrency'")
 
     from agent_env.eval import Eval
+    from agent_env.eval.resolve import pinned_lines, resolve
     from agent_env.task import Task
     from agent_env.task.lint import UNPINNED, lint, refuses, said, unpinned_summary
 
@@ -76,6 +77,15 @@ def run(eval_id: str, eval_version: int | None, output_dir: str | None, k: int, 
         if line is not None:
             click.echo(f"  {line}")
 
+    client_id = get_agent_env_client_id()
+    base_metadata = {"agent_env_hub": {"caller": client_id}} if client_id else {}
+    overrides = {key: value for key, value in (("user_model", user_model), ("judge_model", judge_model)) if value}
+    overrides.update(judge_samples_rule.overrides(judge_samples, min_judge_agreement))
+    resolution = resolve([(task, entry.task_version is None) for task, entry in zip(tasks, eval_obj.tasks)],
+                         overrides, agent_model=agent_model, agent_artifact_id=agent_artifact_id)
+    for line in pinned_lines(resolution):
+        click.echo(f"  {line}")
+
     print_banner()
 
     total_runs = len(tasks) * k
@@ -86,14 +96,8 @@ def run(eval_id: str, eval_version: int | None, output_dir: str | None, k: int, 
     ))
     click.echo()
 
-    client_id = get_agent_env_client_id()
-    base_metadata = {"agent_env_hub": {"caller": client_id}} if client_id else {}
-    overrides = {key: value for key, value in (("user_model", user_model), ("judge_model", judge_model)) if value}
-    overrides.update(judge_samples_rule.overrides(judge_samples, min_judge_agreement))
-    if overrides:
-        base_metadata["user_overrides"] = overrides
-
-    submissions = [(f"[{task.id} run {i}]" if k > 1 else f"[{task.id}]", task, copy.deepcopy(base_metadata), None)
+    submissions = [(f"[{task.id} run {i}]" if k > 1 else f"[{task.id}]", task,
+                    {**copy.deepcopy(base_metadata), "user_overrides": resolution.run_overrides(task, overrides)}, None)
                    for task in tasks for i in range(1, k + 1)]
     runs: list[submitted_runs.SubmittedRun] = []
     with Interrupts() as interrupts:
