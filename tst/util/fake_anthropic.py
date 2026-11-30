@@ -1,6 +1,7 @@
 """A fake Anthropic Messages endpoint, so the real Claude Code CLI runs with no model key: ``POST /v1/messages``
 is answered by a responder, streamed as the Messages API's server-sent events with its ``usage``, a ``GET`` of one of
-its ``pages`` with that page's JSON, and every request is recorded.
+its ``pages`` with that page's JSON, and every request is recorded. A call asking more than ``output_limit`` output
+tokens is refused as the API refuses one.
 A fault queued with ``fail_next`` replaces the next answer: an HTTP error, a reset or truncated stream, or one that
 stalls."""
 
@@ -107,6 +108,7 @@ class FakeAnthropic:
     pages: dict[str, dict] = field(default_factory=dict)
     # A call's counts as the API gives them: its input apart from the cache it read and wrote.
     usage: dict = field(default_factory=lambda: {"input_tokens": 10, "output_tokens": 5})
+    output_limit: int | None = None
     _server: ThreadingHTTPServer | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _released: threading.Event = field(default_factory=threading.Event)
@@ -164,6 +166,11 @@ def _handler(fake: FakeAnthropic) -> type[BaseHTTPRequestHandler]:
                 return self._json(200, {"input_tokens": 10})
             if path != "/v1/messages":
                 return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": path}})
+            asked = body.get("max_tokens")
+            if fake.output_limit is not None and isinstance(asked, int) and asked > fake.output_limit:
+                return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": (
+                    f"max_tokens: {asked} > {fake.output_limit}, which is the maximum allowed number of output tokens "
+                    f"for {body.get('model')}")}})
             fault = fake._next_fault()
             if fault is not None and fault.kind == "status":
                 return self._json(fault.status, {"type": "error", "error": {"type": _error_type(fault.status),

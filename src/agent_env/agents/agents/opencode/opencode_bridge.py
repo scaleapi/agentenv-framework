@@ -30,13 +30,13 @@ import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, web
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from pydantic import BaseModel, ConfigDict, model_validator
 from yarl import URL
@@ -63,9 +63,14 @@ OUTPUT_TOKEN_MAX_ENV = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"
 # The OpenCode provider package that calls each API, each bundled in opencode-ai 1.17.18.
 _PROVIDER_PACKAGES = {"chat": "@ai-sdk/openai-compatible", "responses": "@ai-sdk/openai",
                       "messages": "@ai-sdk/anthropic"}
-_OUTPUT_LIMIT_TIMEOUT_S = 10
-# Each model's output limit as the endpoint gave it, read once per model and process.
+# The output tokens a Claude model is asked for by default, as Claude Code asks every current Claude model for: the limit
+# of each. The CLI's Anthropic provider holds a model it knows to that model's own limit, and an endpoint's refusal
+# lowers it for one it doesn't, such as a gateway's own name for an older model (``_within_output_limit``).
+CLAUDE_OUTPUT_TOKENS = 128_000
+# Each Claude model's output limit as a refusal named it, kept for the process's later calls of that model.
 _OUTPUT_LIMITS: dict[str, int] = {}
+# Anthropic's refusal of a call that asks more output tokens than its model's limit, the limit in its group.
+_OUTPUT_LIMIT_REFUSAL = re.compile(rb"max_tokens: \d+ > (\d+), which is the maximum allowed number of output tokens")
 
 # Root under which each A2A context_id gets its own OpenCode data dir; lives
 # under $HOME so host-mode instances don't share session state.
@@ -122,32 +127,6 @@ def model_api(model: str) -> Literal["messages", "responses", "chat"]:
     if prefix in ("", "openai", "azure") and name.startswith("gpt-") and not name.startswith("gpt-oss"):
         return "responses"
     return "chat"
-
-
-async def output_limit(model: str, environ: Mapping[str, str] = os.environ) -> int | None:
-    """The most output tokens one request of ``model`` may produce, as the endpoint's model group gives it (LiteLLM's
-    ``/model_group/info``), so a request may produce all the model can, as Claude Code's per-model limits and Codex's
-    uncapped requests let it; None when the endpoint doesn't say, which leaves OpenCode's 32,000. A read that fails is
-    tried again on the next turn."""
-    if model in _OUTPUT_LIMITS:
-        return _OUTPUT_LIMITS[model]
-    headers = {**provider_headers(environ, {}), "authorization": f"Bearer {environ.get('LITELLM_API_KEY', '')}"}
-    try:
-        async with ClientSession(timeout=ClientTimeout(total=_OUTPUT_LIMIT_TIMEOUT_S)) as client, \
-                client.get(f"{_base_url(environ).removesuffix('/v1')}/model_group/info", params={"model_group": model},
-                           headers=headers) as answer:
-            answer.raise_for_status()
-            info = await answer.json(content_type=None)
-    except (ClientError, TimeoutError, ValueError) as exc:
-        logger.warning(f"the endpoint's output limit for {model} couldn't be read ({exc!r}); OpenCode's default applies")
-        return None
-    groups = info.get("data") if isinstance(info, dict) else None
-    limits = [group.get("max_output_tokens") for group in groups if isinstance(group, dict)] \
-        if isinstance(groups, list) else []
-    limit = next((n for n in limits if isinstance(n, int) and not isinstance(n, bool) and n > 0), None)
-    if limit:
-        _OUTPUT_LIMITS[model] = limit
-    return limit
 
 
 def context_data_dir(context_id: str) -> Path:
@@ -437,6 +416,50 @@ def _build_config(
     return config
 
 
+def _call_rewrite(api: str, *, uncapped: bool) -> Callable[[bytes], Awaitable[bytes]]:
+    """The turn's relay's rewrite of each model call on ``api``: the env's date (``env_date_rewrite``); on the
+    Responses API with the turn ``uncapped``, the call without the output cap the CLI always sends, as Codex sends
+    none, so the model may produce all it can; on the Messages API, a call asking a Claude model more than the limit a
+    refusal named, asking that limit."""
+    async def rewrite(body: bytes) -> bytes:
+        body = await env_date_rewrite(body)
+        if not ((api == "responses" and uncapped) or (api == "messages" and _OUTPUT_LIMITS)):
+            return body
+        try:
+            call = json.loads(body)
+        except ValueError:
+            return body
+        if not isinstance(call, dict):
+            return body
+        if api == "responses" and "max_output_tokens" in call:
+            del call["max_output_tokens"]
+        elif isinstance(limit := _OUTPUT_LIMITS.get(call.get("model")), int) \
+                and isinstance(call.get("max_tokens"), int) and call["max_tokens"] > limit:
+            call["max_tokens"] = limit
+        else:
+            return body
+        return json.dumps(call, separators=(",", ":")).encode()
+
+    return rewrite
+
+
+def _within_output_limit(status: int, body: bytes, refusal: bytes) -> bytes | None:
+    """A Messages call the endpoint refused for asking more output tokens than its model's limit, in Anthropic's words,
+    asking that limit instead, as Claude Code does; the limit is kept for the process's later calls of that model.
+    None for any other refusal, or a call that asked no more than that."""
+    found = _OUTPUT_LIMIT_REFUSAL.search(refusal) if status == 400 else None
+    try:
+        call = json.loads(body) if found else None
+    except ValueError:
+        return None
+    if not isinstance(call, dict) or not isinstance(call.get("max_tokens"), int) \
+            or call["max_tokens"] <= (limit := int(found.group(1))):
+        return None
+    if isinstance(call.get("model"), str):
+        _OUTPUT_LIMITS[call["model"]] = limit
+    return json.dumps({**call, "max_tokens": limit}, separators=(",", ":")).encode()
+
+
 def _model_options(api: str, effort: str | None) -> dict:
     """The model's provider options for the API it is called on. On chat completions and the Responses API, the
     effort is ``reasoningEffort`` (the wire's ``reasoning_effort``, ``reasoning.effort``); on the Messages API, adaptive
@@ -602,13 +625,17 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
                               "effort": kwargs.get("effort")})
         event_callback = _feeding_subagents(context_data_dir(context_id) / SESSION_STORE, aux_callback, event_callback)
     feeding = {"event_callback": event_callback, "thinking": aux_callback is not None}
-    kwargs["max_output_tokens"] = kwargs.get("max_output_tokens") or await output_limit(kwargs.get("model")
-                                                                                         or DEFAULT_MODEL)
+    api = model_api(kwargs.get("model") or DEFAULT_MODEL)
+    capped = bool(kwargs.get("max_output_tokens"))
+    if api == "messages" and not capped:
+        kwargs["max_output_tokens"] = _OUTPUT_LIMITS.get(kwargs.get("model") or DEFAULT_MODEL, CLAUDE_OUTPUT_TOKENS)
     trajectory: list[dict] = []
     tool_calls = steps = 0
     attempts = 1
     first_failure: str | None = None
-    async with (model_relay(_base_url(os.environ).removesuffix("/v1"), calls, rewrite=env_date_rewrite) as relay,
+    async with (model_relay(_base_url(os.environ).removesuffix("/v1"), calls,
+                            rewrite=_call_rewrite(api, uncapped=not capped),
+                            resend=_within_output_limit if api == "messages" else None) as relay,
                 _tool_files_relay(kwargs.get("mcp_servers")) as mcp_servers):
         kwargs["mcp_servers"] = mcp_servers
         result = await _run_opencode(prompt, context_id, base_url=relay, timeout_s=timeout_s, max_turns=max_turns,
@@ -741,7 +768,7 @@ async def _run_opencode(
     ``steps_done`` before it against the limit.
 
     ``max_output_tokens`` raises or lowers the output tokens, reasoning included, one model request may produce; None
-    keeps OpenCode's default of 32,000 (``run_opencode`` gives the model's own limit, ``output_limit``). ``thinking`` has the CLI print the model's reasoning too, as ``reasoning``
+    keeps OpenCode's default of 32,000 (``run_opencode`` gives a Claude model its limit and a GPT model none). ``thinking`` has the CLI print the model's reasoning too, as ``reasoning``
     events."""
     model = model or DEFAULT_MODEL
     attribution = _attribution_headers(project_id, task_id)

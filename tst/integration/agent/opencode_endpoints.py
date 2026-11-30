@@ -16,19 +16,18 @@ USAGE = {
 }
 
 
-def endpoint(api: str, *, tool: tuple[str, dict] | None = None, usage: dict | None = None, limit: int | None = None):
+def endpoint(api: str, *, tool: tuple[str, dict] | None = None, usage: dict | None = None, **options):
     """A fake endpoint of ``api`` answering "done", or calling ``tool`` and then answering its result, with ``usage``
-    for each call, and ``limit`` as every model's output limit."""
-    pages = {"/model_group/info": {"data": [{"max_output_tokens": limit}]}} if limit else {}
+    for each call; ``options`` go to the fake as they are."""
     if api == "messages":
         respond = fake_anthropic.tool_then_answer(*tool) if tool else fake_anthropic.answer("done")
-        return fake_anthropic.FakeAnthropic("127.0.0.1", respond=respond, pages=pages,
-                                            **({"usage": usage} if usage else {}))
+        return fake_anthropic.FakeAnthropic("127.0.0.1", respond=respond, **({"usage": usage} if usage else {}),
+                                            **options)
     if api == "responses":
         respond = fake_responses.tool_then_answer(*tool) if tool else fake_responses.answer("done")
-        return fake_responses.FakeResponses(respond=respond, pages=pages, **({"usage": usage} if usage else {}))
+        return fake_responses.FakeResponses(respond=respond, **({"usage": usage} if usage else {}), **options)
     respond = fake_openai.tool_then_answer(*tool) if tool else fake_openai.answer("done")
-    return fake_openai.FakeOpenAI(respond=respond, pages=pages, **({"usage": lambda body: usage} if usage else {}))
+    return fake_openai.FakeOpenAI(respond=respond, **({"usage": lambda body: usage} if usage else {}), **options)
 
 
 def calls(fake) -> list:

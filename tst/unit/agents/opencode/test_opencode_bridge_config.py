@@ -282,19 +282,70 @@ def test_a_turn_with_no_max_output_tokens_sets_no_output_cap(monkeypatch, spawne
     assert "limit" not in _model_entry(json.loads(env["OPENCODE_CONFIG_CONTENT"]), "m")
 
 
-def test_the_models_own_output_limit_is_the_cap_unless_the_step_sets_one(monkeypatch, spawned):
-    async def output_limit(model, environ=None):
-        return {"claude-fable-5-2": 128000}.get(model)
-
-    monkeypatch.setattr(opencode_bridge, "output_limit", output_limit)
+@pytest.mark.parametrize(("model", "step", "cap"), [
+    ("claude-fable-5-2", None, "128000"), ("claude-fable-5-2", 1000, "1000"), ("gpt-6.2-astra", None, None),
+    ("gpt-6.2-astra", 1000, "1000"), ("m", None, None),
+])
+def test_a_claude_model_may_produce_its_limit_unless_the_step_sets_a_cap(monkeypatch, spawned, model, step, cap):
+    """As Claude Code asks every current Claude model; a GPT model's cap the relay drops, as Codex sends none, and any
+    other model keeps the CLI's 32,000."""
     monkeypatch.delenv("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX", raising=False)
-    for cap in (None, 1000):
-        asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model="claude-fable-5-2",
-                                                 max_output_tokens=cap, web_tools=True))
 
-    (_, own), (_, set_by_step) = spawned
-    assert own["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "128000"
-    assert set_by_step["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "1000"
+    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model=model, max_output_tokens=step,
+                                             web_tools=True))
+
+    ((_argv, env),) = spawned
+    assert env.get("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX") == cap
+
+
+def _rewritten(api: str, call: dict, *, uncapped: bool = True) -> dict:
+    return json.loads(asyncio.run(opencode_bridge._call_rewrite(api, uncapped=uncapped)(json.dumps(call).encode())))
+
+
+def test_an_uncapped_responses_call_goes_without_the_clis_output_cap(monkeypatch):
+    monkeypatch.setattr(opencode_bridge, "_OUTPUT_LIMITS", {})
+    call = {"model": "gpt-6.2-astra", "max_output_tokens": 32000, "input": []}
+
+    assert _rewritten("responses", call) == {"model": "gpt-6.2-astra", "input": []}
+    assert _rewritten("responses", call, uncapped=False) == call
+    assert _rewritten("chat", {**call, "max_tokens": 32000}) == {**call, "max_tokens": 32000}
+
+
+REFUSED = (b'{"error": {"message": "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",'
+           b'\\"message\\":\\"max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens for '
+           b'claude-haiku-4-5-20251001\\"}}", "code": "400"}}')
+
+
+def test_a_claude_call_refused_above_its_models_limit_is_sent_again_at_that_limit_and_later_ones_ask_it(monkeypatch):
+    """Anthropic's refusal as Scale's LiteLLM proxy relayed it, measured on claude-haiku-4-5."""
+    monkeypatch.setattr(opencode_bridge, "_OUTPUT_LIMITS", {})
+    call = {"model": "claude-haiku-4-5", "max_tokens": 128000, "messages": []}
+
+    again = opencode_bridge._within_output_limit(400, json.dumps(call).encode(), REFUSED)
+
+    assert json.loads(again) == {**call, "max_tokens": 64000}
+    assert opencode_bridge._OUTPUT_LIMITS == {"claude-haiku-4-5": 64000}
+    assert _rewritten("messages", call)["max_tokens"] == 64000
+    assert _rewritten("messages", {**call, "max_tokens": 1000})["max_tokens"] == 1000
+
+
+@pytest.mark.parametrize(("status", "max_tokens", "refusal"), [
+    (400, 128000, b'{"error": {"message": "prompt is too long"}}'), (500, 128000, REFUSED), (400, 64000, REFUSED),
+])
+def test_any_other_refusal_reaches_the_cli(monkeypatch, status, max_tokens, refusal):
+    monkeypatch.setattr(opencode_bridge, "_OUTPUT_LIMITS", {})
+    call = json.dumps({"model": "claude-haiku-4-5", "max_tokens": max_tokens}).encode()
+
+    assert opencode_bridge._within_output_limit(status, call, refusal) is None and not opencode_bridge._OUTPUT_LIMITS
+
+
+def test_a_claude_model_whose_limit_a_refusal_named_asks_it_on_later_turns(monkeypatch, spawned):
+    monkeypatch.setattr(opencode_bridge, "_OUTPUT_LIMITS", {"claude-haiku-4-5": 64000})
+
+    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model="claude-haiku-4-5", web_tools=True))
+
+    ((_argv, env),) = spawned
+    assert env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "64000"
 
 
 @pytest.mark.parametrize("value", [0, -1])

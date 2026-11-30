@@ -567,6 +567,35 @@ def test_a_rewrite_that_fails_is_answered_by_the_relay_with_the_error_rather_tha
     assert endpoint.requests == [] and (calls.answered, calls.unreported, calls.refused) == ([], 0, 1)
 
 
+REFUSAL = '{"error": {"message": "too many"}}'
+
+
+def _resend(status, body, refusal):
+    return body.replace(b'"m"', b'"again"') if status == 400 and b"too many" in refusal else None
+
+
+def test_a_refused_call_resend_names_is_sent_again_and_only_its_answer_reaches_the_cli_and_counts():
+    async def exercise(client, root, endpoint):
+        return (await _chat(client, root)).text
+
+    text, calls, endpoint = _through_relay([(400, REFUSAL, "application/json"), (200, CLAUDE_STREAM, "text/event-stream")],
+                                           exercise, resend=_resend)
+
+    assert text == CLAUDE_STREAM
+    assert [json.loads(sent["body"])["model"] for sent in endpoint.requests] == ["m", "again"]
+    assert (len(calls.answered), calls.refused) == (1, 0)
+
+
+def test_a_refusal_resend_leaves_reaches_the_cli_as_the_endpoint_sent_it():
+    async def exercise(client, root, endpoint):
+        answer = await _chat(client, root)
+        return answer.status_code, answer.text
+
+    (status, text), calls, endpoint = _through_relay([(500, REFUSAL, "application/json")], exercise, resend=_resend)
+
+    assert (status, text) == (500, REFUSAL) and len(endpoint.requests) == 1 and calls.refused == 1
+
+
 def test_an_unreachable_endpoint_is_a_502_and_counts_nothing():
     calls = model_relay.Calls()
 

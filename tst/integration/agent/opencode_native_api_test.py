@@ -1,9 +1,9 @@
 """The OpenCode CLI the agent's package-lock.json pins, against the API its bridge calls each model on: a Claude model on
 Anthropic's Messages API with adaptive thinking at the turn's effort, a GPT model on OpenAI's Responses API with the
-turn's reasoning effort, any other on chat completions as before, each request allowed the model's output limit as the
-endpoint gives it; a tool's call and result go back to the model on each; and each step's counts, its cache and
-reasoning included, are those of the relay's record of its call, by which the atif/1 copy joins them. Bumping the CLI
-runs this against the new version."""
+turn's reasoning effort, any other on chat completions as before; a Claude model asked for 128,000 output tokens, or the
+limit the endpoint's refusal names, as Claude Code asks, a GPT model for no cap, as Codex; a tool's call and result go
+back to the model on each; and each step's counts, its cache and reasoning included, are those of the relay's record of
+its call, by which the atif/1 copy joins them. Bumping the CLI runs this against the new version."""
 
 import asyncio
 import json
@@ -17,7 +17,6 @@ from tst.unit.agents.opencode.agent import AGENT_DIR, opencode_atif, opencode_br
 pytestmark = [pytest.mark.integration]
 
 VERSION = json.loads((AGENT_DIR / "package.json").read_text())["dependencies"]["opencode-ai"]
-LIMIT = 128_000
 
 
 @pytest.fixture
@@ -40,16 +39,16 @@ def cli(opencode_bin, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("api", "path", "expected"), [
-    ("responses", "/v1/responses", {"reasoning": {"effort": "max"}, "max_output_tokens": LIMIT, "store": False,
+    ("responses", "/v1/responses", {"reasoning": {"effort": "max"}, "max_output_tokens": None, "store": False,
                                     "include": ["reasoning.encrypted_content"]}),
     ("messages", "/v1/messages", {"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"},
-                                  "max_tokens": LIMIT}),
-    ("chat", "/v1/chat/completions", {"reasoning_effort": "max", "max_tokens": LIMIT}),
+                                  "max_tokens": 128_000}),
+    ("chat", "/v1/chat/completions", {"reasoning_effort": "max", "max_tokens": 32_000}),
 ])
-def test_each_model_is_called_on_its_api_at_the_turns_effort_and_its_output_limit(api, path, expected, cli):
+def test_each_model_is_called_on_its_api_at_the_turns_effort_and_output(api, path, expected, cli):
     """A Responses call keeps no state at the provider and carries its reasoning back encrypted, as Codex's do."""
     model = MODELS[api] if api != "chat" else "fireworks_ai/accounts/fireworks/models/kimi-k2"
-    with endpoint(api, limit=LIMIT) as fake:
+    with endpoint(api) as fake:
         result = cli(fake, "Say done.", model=model, effort="max")
 
     assert not result.error, f"OpenCode {VERSION}: {result.error}"
@@ -88,3 +87,16 @@ def test_each_steps_counts_are_its_calls_as_the_relay_counts_them(api, cli):
     assert len(steps) == 2 and all(step in relayed for step in steps), (
         f"OpenCode {VERSION} counted its steps {steps}, the relay their calls {relayed}")
     assert steps[0] == {"input_tokens": 1000, "output_tokens": 300, "cache_read_tokens": 400}
+
+
+def test_a_claude_model_refused_above_its_limit_is_asked_that_limit_from_then_on(cli):
+    """As Claude Code does when an endpoint refuses its max_tokens; the CLI never sees the refusal. The CLI's Anthropic
+    provider holds the models it knows, such as claude-haiku-4-5, to their limits itself; this is one it doesn't, as a
+    gateway's own name for a model."""
+    with endpoint("messages", output_limit=64_000) as fake:
+        first = cli(fake, "Say done.", model="claude-gateway-small")
+        second = cli(fake, "Say done again.", model="claude-gateway-small")
+
+    assert not first.error and not second.error, f"OpenCode {VERSION}: {first.error or second.error}"
+    asked = [seen.body["max_tokens"] for seen in calls(fake)]
+    assert asked[:2] == [128_000, 64_000] and set(asked[2:]) == {64_000}, f"OpenCode {VERSION} asked {asked}"

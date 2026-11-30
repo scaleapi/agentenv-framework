@@ -212,6 +212,15 @@ def _request_model(body: bytes) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
+async def _chunks(answer, read: bytes | None) -> AsyncIterator[bytes]:
+    """The answer's body as it arrives, or as ``read`` when it was read already."""
+    if read is not None:
+        yield read
+        return
+    async for chunk in answer.content.iter_any():
+        yield chunk
+
+
 def answer_usage(answer: bytes) -> Usage | None:
     """The usage a whole answer carried, as ``AnswerReader`` reads it."""
     reader = AnswerReader()
@@ -226,6 +235,7 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                       describe: Callable[[Mapping[str, str], bytes], dict[str, Any]] | None = None,
                       root_paths: tuple[str, ...] = (),
                       pages: Mapping[str, bytes] | None = None,
+                      resend: Callable[[int, bytes, bytes], bytes | None] | None = None,
                       ) -> AsyncIterator[str]:
     """Serve a relay to ``upstream``, the endpoint's API root, on loopback, and yield its root, which takes the
     endpoint's paths after it (``<root>/v1/chat/completions``). Its path names a token of its own, so a process left
@@ -242,7 +252,9 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
     is forwarded to ``upstream`` as the endpoint serves it, never answered from ``models``, and handled otherwise as
     a path under the root is. ``pages`` maps a path, as a root path or one under the root (``muse-code/models``), to
     the JSON a GET of it is answered with, the endpoint's own answer read before, so a CLI that reads it each run
-    isn't held up by an endpoint slow to serve it again."""
+    isn't held up by an endpoint slow to serve it again. ``resend`` takes a model call the endpoint refused, its status,
+    the body sent and the refusal, and gives a body to send once more in its place, or None to answer the refusal; the
+    CLI sees only the second answer, and the call is recorded once, as that answer."""
     token = secrets.token_hex(16)
     async with ClientSession(timeout=ClientTimeout(total=None)) as client:
         async def forward(request: web.Request) -> web.StreamResponse:
@@ -288,8 +300,20 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                 attempts = _GET_ATTEMPTS if request.method == "GET" else 1
                 for attempt in range(1, attempts + 1):
                     try:
-                        async with client.request(request.method, f"{upstream}/{path}", params=request.query,
-                                                  data=body, headers=outgoing) as answer:
+                        async with contextlib.AsyncExitStack() as sent:
+                            answer = await sent.enter_async_context(client.request(
+                                request.method, f"{upstream}/{path}", params=request.query, data=body,
+                                headers=outgoing))
+                            refusal = None
+                            if call and resend is not None and answer.status >= 400:
+                                refusal = await answer.read()
+                                if (again := resend(answer.status, body, refusal)) is not None:
+                                    logger.warning("model relay: the endpoint refused a call (%s); sending it again "
+                                                   "as its refusal asks", answer.status)
+                                    body, refusal = again, None
+                                    answer = await sent.enter_async_context(client.request(
+                                        request.method, f"{upstream}/{path}", params=request.query, data=body,
+                                        headers=outgoing))
                             status = answer.status
                             reader = AnswerReader(stream=answer.content_type == "text/event-stream")
                             response = web.StreamResponse(status=answer.status, headers={
@@ -300,7 +324,7 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                                 await response.prepare(request)
                             except (ConnectionResetError, ClientError):
                                 listening = False
-                            async for chunk in answer.content.iter_any():
+                            async for chunk in _chunks(answer, refusal):
                                 if call:
                                     reader.feed(chunk)
                                 if listening:

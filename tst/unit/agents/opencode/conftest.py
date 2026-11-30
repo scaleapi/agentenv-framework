@@ -62,16 +62,6 @@ def stand_in_relay(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def no_output_limit(monkeypatch):
-    """A turn reads the model's output limit from the endpoint, which unit tests don't reach: none is given, as by an
-    endpoint that doesn't say. Its own tests use the real one."""
-    async def output_limit(model, environ=None):
-        return None
-
-    monkeypatch.setattr(opencode_bridge, "output_limit", output_limit)
-
-
-@pytest.fixture(autouse=True)
 def folders(monkeypatch, tmp_path):
     """The agent's workspace, sessions and changelog in the test's folder."""
     workspace = tmp_path / "workspace"
