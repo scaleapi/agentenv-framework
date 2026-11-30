@@ -12,6 +12,8 @@ from functools import partial
 from string import Template
 from typing import Any, Callable, Sequence
 
+from agent_env.task_step.task_steps.verifiers import user_satisfaction_grading_core as satisfaction
+
 logger = logging.getLogger(__name__)
 
 _SCAFFOLD_PATH = """An agent was given the following prompt and generated the trajectory and response below. Analyze the agent's trajectory and response against the following criteria.
@@ -1586,6 +1588,76 @@ def format_user_sim_checks_correction(
     return f"{eval_prompt.rstrip()}\n\n{correction_block}"
 
 
+# ---------------------------------------------------------------------------
+# user_satisfaction_log: grades the assistant from the person's side, as user_satisfaction_grading's judge does.
+#
+# One call answers for the whole run: the incident log (``user_satisfaction_grading_core.RUN_SCHEMA``). The step asks
+# it with one criterion, whose ``check_ins`` are the run's check-in numbers, and reads the log from that criterion's
+# one row (``answer``); the step renders the run and what to answer (``$trajectory_content``) and sends the rules as the
+# system message. An answer the log can't take (``satisfaction.answer_problems``) is asked again with what was wrong.
+_USER_SATISFACTION_LOG_PROMPT_INLINE = Template("$trajectory_content")
+_USER_SATISFACTION_LOG_PROMPT_PATH = Template(
+    "The person, the run and what to answer are in the file at $trajectory_path: read all of it before you answer.")
+_USER_SATISFACTION_LOG_PROMPT_NO_TRAJECTORY = Template("The person, the run and what to answer follow.")
+
+
+def _user_satisfaction_log_output_format() -> dict:
+    return {"type": "json_schema", "schema": satisfaction.RUN_SCHEMA}
+
+
+def diagnose_user_satisfaction_log_response(
+    response_text: str, criteria: list[dict],
+) -> tuple[list[dict] | None, JudgeResponseDiscrepancy | None]:
+    """The judge's log as the one row of its one criterion (``answer``), or a discrepancy for the correction prompt
+    naming each thing that keeps it from being a log: no JSON object, what the log's schema refuses, or a check-in
+    number the run doesn't have (the criterion's ``check_ins``)."""
+    if len(criteria) != 1:
+        raise ValueError(f"user_satisfaction_log grades a run as one criterion, not {len(criteria)}")
+    [criterion] = criteria
+    parsed = _user_sim_json(response_text)
+    problems = satisfaction.answer_problems(parsed, criterion.get("check_ins"))
+    if problems:
+        return None, JudgeResponseDiscrepancy(
+            expected_count=1, returned_count=0 if parsed is None else 1, expected_ids=[criterion["id"]],
+            missing_ids=[], duplicate_ids=[], unknown_ids=[], row_problems=problems)
+    return [{"id": criterion["id"], "answer": parsed, "score": 1.0, "result": True}], None
+
+
+def _parse_user_satisfaction_log_response(response_text: str, criteria: list[dict]) -> list[dict]:
+    """The row, or ValueError: an answer the log can't take is never scored."""
+    rows, discrepancy = diagnose_user_satisfaction_log_response(response_text, criteria)
+    if discrepancy is not None:
+        raise ValueError(f"user_satisfaction_log answer not usable: {discrepancy}")
+    assert rows is not None
+    return rows
+
+
+def format_user_satisfaction_log_correction(
+    *,
+    eval_prompt: str,
+    previous_response: str,
+    discrepancy: JudgeResponseDiscrepancy,
+    max_previous_response_chars: int = _CORRECTION_PROMPT_MAX_PREVIOUS_RESPONSE_CHARS,
+) -> str:
+    """The user_satisfaction_log correction prompt: what was wrong, then the ask for the whole log again."""
+    truncated = previous_response.strip()
+    if len(truncated) > max_previous_response_chars:
+        truncated = truncated[:max_previous_response_chars] + "\n... [truncated]"
+    correction_block = "\n".join([
+        "## Correction Required",
+        "",
+        "Your previous answer can't be used as the log:",
+        *[f"- {problem}" for problem in discrepancy.row_problems or [str(discrepancy)]],
+        "",
+        "Answer again with the whole log as one JSON object, in the shape asked for above: every list (actions, asks, "
+        "incidents, recovered, commitments, moods) and the end, every turn a check-in of the run.",
+        "",
+        "## Your Previous Response",
+        truncated,
+    ])
+    return f"{eval_prompt.rstrip()}\n\n{correction_block}"
+
+
 class JudgeOutputFormat(str, Enum):
     RUBRIC_BINARY = "rubric_binary"
     RUBRIC_PARTIAL = "rubric_partial"
@@ -1599,6 +1671,9 @@ class JudgeOutputFormat(str, Enum):
     # Grades the user sim (the AI playing the user), not the assistant: per criterion a reason, the turns it cites, a
     # pass / fail / n/a verdict, could_change_grade and assistant_asked (recorded only); a row lowers the score only on a fail that could change the grade.
     USER_SIM_CHECKS = "user_sim_checks"
+    # Grades the assistant from the person's side: one whole-run incident log (user_satisfaction_grading's), which the
+    # step scores itself.
+    USER_SATISFACTION_LOG = "user_satisfaction_log"
 
 
 DiagnoseResponse = Callable[[str, list[dict]], tuple[list[dict] | None, JudgeResponseDiscrepancy | None]]
@@ -1697,6 +1772,15 @@ JUDGE_OUTPUT_FORMAT_REGISTRY: dict[JudgeOutputFormat, JudgeOutputFormatSpec] = {
         # calls; and a short pass reason is normal here, so bulk verdicts aren't flagged.
         batchable=True,
         checks_bulk_verdicts=False,
+    ),
+    JudgeOutputFormat.USER_SATISFACTION_LOG: JudgeOutputFormatSpec(
+        output_format=_user_satisfaction_log_output_format(),
+        prompt_template_path=_USER_SATISFACTION_LOG_PROMPT_PATH,
+        prompt_template_inline=_USER_SATISFACTION_LOG_PROMPT_INLINE,
+        prompt_template_no_trajectory=_USER_SATISFACTION_LOG_PROMPT_NO_TRAJECTORY,
+        parse_response=_parse_user_satisfaction_log_response,
+        diagnose_response=diagnose_user_satisfaction_log_response,
+        format_correction_prompt=format_user_satisfaction_log_correction,
     ),
 }
 

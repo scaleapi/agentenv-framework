@@ -28,6 +28,7 @@ MINIMAL = {
     "run_docker_container": {"sandbox_name": "box"},
     "snapshot_env": {},
     "snapshot_computer_env": {},
+    "user_satisfaction_grading": {"run_step_id": "week"},
 }
 # What a step without a user-scoped field that has no default says it needs, before a run starts.
 UNSOURCED = {

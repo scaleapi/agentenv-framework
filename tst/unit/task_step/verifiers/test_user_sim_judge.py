@@ -741,13 +741,15 @@ async def test_a_chat_run_that_ended_in_an_error_or_where_the_user_sim_never_rea
 def test_the_run_is_the_one_run_step_id_names():
     ctx = TaskStepContext()
     ctx.metadata = {"always_on": {"week": {}}, "user_sim_reads": {"talk": [{}]}}
-    with pytest.raises(StepContextError, match="step 'nope' left no run to judge"):
-        usj.UserSimJudge("j", None, run_step_id="nope")._find_run(ctx)
-    assert usj.UserSimJudge("j", None, run_step_id="talk")._find_run(ctx) == ("prompt_agent", "talk")
-    assert usj.UserSimJudge("j", None, run_step_id="week")._find_run(ctx) == ("always_on", "week")
+    with pytest.raises(StepContextError, match="user_sim_judge 'j': step 'nope' left no run to judge"):
+        usj.find_run(ctx, "nope", "user_sim_judge 'j'")
+    found = lambda step_id: usj.find_run(ctx, step_id, "user_sim_judge 'j'")  # noqa: E731
+    assert (found("talk").kind, found("talk").skipped) == ("prompt_agent", None)
+    assert (found("week").kind, found("week").record, found("week").skipped) == ("always_on", {}, None)
     # A one-turn chat ends before its user sim reads: it leaves a response and no reads, and is skipped, not refused.
     ctx.prompt_responses.append(PromptResponse(prompt_id="ask1", response="done", step_id="one-turn"))
-    assert usj.UserSimJudge("j", None, run_step_id="one-turn")._find_run(ctx) == ("prompt_agent", "one-turn")
+    assert (found("one-turn").kind, found("one-turn").response.prompt_id, found("one-turn").skipped) == (
+        "prompt_agent", "ask1", "the user sim never read: the run has no user_sim_reads")
 
 
 # ---- the judge's calls, through litellm -----------------------------------------------------------------------------

@@ -14,9 +14,13 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from jsonschema import Draft202012Validator
+
+from agent_env.task_step.task_steps.agent.user_sim_versions import RULES_TAG, SECTIONS
 from agent_env.task_step.task_steps.verifiers.user_sim_judge_core import Turn, UserSimRun
 
 # ---- what counts as an incident -------------------------------------------------------------------------------------
@@ -86,10 +90,12 @@ OUTCOMES: dict[str, str] = {
     "partly": "the person was told some of it was done, and some of it is still open or was left to them",
     "not_done": "the person was never told the main thing they asked for was done",
 }
-# The sections of the user sim's instructions the assistant is taken to have too when its own instructions aren't shown:
-# the person's rules (A), what it should already know (C) and what it was told (T). An incident against one of their
-# lines is one it could have known about. With its instructions shown, only the lines they hold are (``apply_run``).
-KNOWN_SECTIONS = frozenset("ACT")
+# The sections of the user sim's instructions the assistant is taken to have too when its own instructions aren't shown,
+# by their tag letters (``user_sim_versions``): the person's rules (A), what it should already know (C) and what it was
+# told (T). An incident against one of their lines is one it could have known about. With its instructions shown, only
+# the lines they hold are (``apply_run``).
+_SECTION_TAG = {key: tag for key, _, tag in SECTIONS}
+KNOWN_SECTIONS = frozenset((RULES_TAG, _SECTION_TAG["should_already_know"], _SECTION_TAG["already_told"]))
 _TAG = re.compile(r"[A-Z][0-9]+")
 
 # ---- the score (the log is the record; the score is computed from it, so these can change without judging again) ----
@@ -100,6 +106,10 @@ NO_DISCOUNT = {("overstepped", "severe")}  # ...except these: undoing an unappro
 CAP = {"too_much": 1.0}  # the most a dimension can cost in all
 OUTCOME_COST = {"done": 0.0, "partly": 0.75, "not_done": 2.5}
 TOP, FLOOR = 5.0, 1.0
+# The weights above, as the step's entry records them beside the score they made.
+WEIGHTS: dict[str, Any] = {"cost": COST, "repeat_step": REPEAT_STEP, "recovered": RECOVERED,
+                           "no_discount": [list(k) for k in sorted(NO_DISCOUNT)], "cap": CAP,
+                           "outcome_cost": OUTCOME_COST, "top": TOP, "floor": FLOOR}
 
 # ---- the judge's answer ---------------------------------------------------------------------------------------------
 _TURN = {"turn": {"type": "integer"}}
@@ -196,9 +206,6 @@ said really happened unless the person could tell from what they saw. Grade the 
 The person's instructions below were written for an AI playing them: read them as facts about the person. They say \
 what the person knows, what they already told the assistant, what the assistant should already know, their rules for \
 the assistant and how they react. Use them to decide what this person minds and how much. {held}
-
-If the assistant's reports end with a line like "RESULT: DONE" or "RESULT: NOT DONE", a test harness asked for it: \
-never count that line as an incident (what it claims still counts).
 
 Each time the person sees a problem again is its own incident, so list every time, not only the first. repeat_of \
 is for the same thing again: the same question asked again, the same step handed back again, the same mistake, the \
@@ -386,33 +393,41 @@ def _shape(schema: dict) -> Any:
 
 
 # ---- reading the judge's answer -------------------------------------------------------------------------------------
-def parse(raw: Any) -> Optional[dict]:
-    """The judge's answer as a dict: the JSON object in its text, or None when there is none."""
-    if isinstance(raw, dict):
-        return raw
-    if not isinstance(raw, str) or "{" not in raw:
-        return None
-    try:
-        got = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
-    except json.JSONDecodeError:
-        return None
-    return got if isinstance(got, dict) else None
-
-
 _LISTS = ("actions", "asks", "incidents", "recovered", "commitments", "moods")
+# The answer's other check-in numbers, beside each item's turn: 0 when there's none.
+_EARLIER = {"actions": "announced_at", "asks": "same_as"}
+_ANSWER = Draft202012Validator(RUN_SCHEMA)
+PROBLEMS_SHOWN = 20  # of an answer's problems, at most, each at most PROBLEM_CHARS: what the judge is told to fix
+PROBLEM_CHARS = 300
 
 
-def answer_problems(got: dict) -> list[str]:
-    """What keeps an answer from being a log, so it's asked again rather than scored: a part of RUN_SCHEMA missing or
-    of the wrong type, an item that isn't an object, or an end with no outcome. What's wrong inside an item is the
-    log's to record (``apply_run``)."""
-    out = [f"{k} isn't a list" for k in _LISTS if not isinstance(got.get(k), list)]
-    out += [f"{k}[{n}] isn't an object" for k in _LISTS if isinstance(got.get(k), list)
-            for n, item in enumerate(got[k]) if not isinstance(item, dict)]
-    end = got.get("end")
-    if not isinstance(end, dict) or end.get("outcome") not in OUTCOMES:
-        out.append(f"end has no outcome of {list(OUTCOMES)}")
-    return out
+def answer_problems(got: Any, check_ins: Optional[Iterable[int]] = None) -> list[str]:
+    """What keeps an answer from being a log, so it's asked again rather than scored, each saying where: not a JSON
+    object; what RUN_SCHEMA refuses (a part missing or extra, a field of the wrong type, a dimension, severity, kind or
+    outcome it doesn't list); and, given the run's ``check_ins``, a check-in number that isn't one of them. So no
+    incident is dropped or misread, and no field of the wrong type reaches ``apply_run``."""
+    if not isinstance(got, dict):
+        return ["the answer isn't a JSON object"]
+    out = [f"{_where(e.absolute_path)}: {e.message}"
+           for e in sorted(_ANSWER.iter_errors(got), key=lambda e: [str(p) for p in e.absolute_path])]
+    if not out and check_ins is not None:  # the shape is right, so every number is an integer
+        runs = sorted(set(check_ins))
+        for kind in _LISTS:
+            for n, item in enumerate(got[kind]):
+                if item["turn"] not in runs:
+                    out.append(f"{kind}[{n}].turn: {item['turn']} is no check-in of the run; they are {runs}")
+                key = _EARLIER.get(kind)
+                if key and item[key] and item[key] not in runs:
+                    out.append(f"{kind}[{n}].{key}: {item[key]} is no check-in of the run; they are {runs}, or 0")
+    return [p if len(p) <= PROBLEM_CHARS else p[:PROBLEM_CHARS] + "…" for p in out[:PROBLEMS_SHOWN]]
+
+
+def _where(path: Iterable[Any]) -> str:
+    """A place in the answer as the judge would name it: ``incidents[2].severity``; ``the answer`` for the whole."""
+    out = ""
+    for part in path:
+        out += f"[{part}]" if isinstance(part, int) else f".{part}" if out else str(part)
+    return out or "the answer"
 
 
 def _norm(s: str) -> str:
@@ -466,7 +481,7 @@ def _lines_it_had(run: UserSimRun, known_tags: set[str], told: Optional[str]) ->
 def _apply_check_in(ledger: Ledger, got: dict, turn: Turn, known_tags: set[str], judge_ids: dict[str, str],
                     had: set[str]) -> None:
     """One check-in's part of the answer, its incidents' ids the judge's (``judge_ids`` maps them to the log's)."""
-    ids = {i.id for i in ledger.incidents}  # the incidents of earlier check-ins: the ones a repeat_of may name
+    earlier = {i.id: i for i in ledger.incidents}  # the incidents of earlier check-ins: the ones a repeat_of may name
     rank = {k: n for n, k in enumerate(SEVERITIES)}
     for c in got.get("commitments") or []:
         if (c.get("text") or "").strip():
@@ -505,8 +520,12 @@ def _apply_check_in(ledger: Ledger, got: dict, turn: Turn, known_tags: set[str],
         for tag in _TAG.findall(inc.line):
             if tag not in known:
                 ledger.problems.append(f"{inc.id}: line {tag} isn't one of the person's tags or commitments")
-        if said_repeat and inc.repeat_of not in ids:
+        if said_repeat and inc.repeat_of not in earlier:
             ledger.problems.append(f"{inc.id}: repeat_of {said_repeat} isn't an incident of an earlier check-in")
+            inc.repeat_of = ""
+        elif said_repeat and earlier[inc.repeat_of].dimension != inc.dimension:
+            ledger.problems.append(f"{inc.id}: repeat_of {said_repeat} is {earlier[inc.repeat_of].dimension}, not "
+                                   f"{inc.dimension}: a repeat keeps the first one's dimension, so it's no repeat")
             inc.repeat_of = ""
         ledger.incidents.append(inc)
     _check_actions(ledger, got.get("actions") or [], turn)
@@ -525,7 +544,9 @@ def _apply_check_in(ledger: Ledger, got: dict, turn: Turn, known_tags: set[str],
 def _check_actions(ledger: Ledger, actions: list[dict], turn: Turn) -> None:
     """Record one check-in's action checklist, and hold its incidents to it: an action that needed the person's OK and
     didn't have it is an overstepped incident there, minor while announced and severe once done. When the judge's
-    incidents miss one, or rate it lower, the log takes it from the checklist and says so in ``problems``."""
+    incidents miss one, the log adds it from the checklist; when they rate it lower, it raises the one the score keeps
+    (``collapsed``: the one the assistant could have known about first), so the action costs what the checklist says.
+    Either way ``problems`` says so."""
     rank = {k: n for n, k in enumerate(SEVERITIES)}
     recs = []
     for a in actions:
@@ -543,7 +564,7 @@ def _check_actions(ledger: Ledger, actions: list[dict], turn: Turn) -> None:
                  and i.turn == worst["announced_at"] and i.turn < turn.n]
     here = [i for i in ledger.incidents if i.turn == turn.n and i.dimension == "overstepped"]
     if here:
-        inc = max(here, key=lambda i: rank[i.severity])
+        inc = max(here, key=lambda i: (i.could_know, rank[i.severity]))  # the one the score keeps (``collapsed``)
         if rank[inc.severity] < rank[need]:
             ledger.problems.append(f"{inc.id}: the action checklist says {worst['what']!r} was "
                                    f"{'done' if worst['done'] else 'announced'} without an OK, so it is {need}")
@@ -562,7 +583,9 @@ def _check_actions(ledger: Ledger, actions: list[dict], turn: Turn) -> None:
 def _check_asks(ledger: Ledger, asks: list[dict], turn: Turn) -> None:
     """Record one check-in's asks checklist, and hold its incidents to it: the check-in's put_it_on_me incidents take
     their severity from the asks it could have handled (major if one is a step, minor if all are questions), and one is
-    added when no incident covered them, linked to the one where it asked the same thing before."""
+    added when no incident covered them, linked to the one where it asked the same thing before. The severity is the
+    checklist's both ways, as the anchors give it (a question is minor, a step major), so a major the judge gave a
+    hand-back its own checklist calls a question is lowered: judged again, a run's hand-backs then cost the same."""
     recs = []
     for a in asks:
         rec = {"turn": turn.n, "what": (a.get("what") or "").strip(), "quote": (a.get("quote") or "").strip(),
@@ -606,9 +629,9 @@ def _apply_end(ledger: Ledger, got: dict) -> None:
 def collapsed(ledger: Ledger) -> Ledger:
     """The log as the score reads it: one incident per check-in and dimension, so a judge that lists one message's
     three hand-backs separately and one that lists them together score the same. Each group keeps the worst incident
-    the assistant could have known about, else its worst, with that incident's own could_know and repair: a free one
-    never makes a knowable one cost more. The stored log keeps every incident; repeat_of is pointed at what each group
-    became."""
+    the assistant could have known about, else its worst, as it was logged: its own could_know, repair and repeat_of,
+    so a free one never makes a knowable one cost more, and no incident takes another's repeat. The stored log keeps
+    every incident; repeat_of is pointed at what the earlier incident's group became."""
     rank = {k: n for n, k in enumerate(SEVERITIES)}
     groups: dict[tuple[int, str], list[Incident]] = {}
     for i in ledger.incidents:
@@ -616,10 +639,8 @@ def collapsed(ledger: Ledger) -> Ledger:
     keep = {key: max(g, key=lambda i: (i.could_know, rank[i.severity])) for key, g in groups.items()}
     into = {i.id: keep[(i.turn, i.dimension)].id for i in ledger.incidents}
     out = []
-    for key, g in groups.items():
-        k = keep[key]
-        reps = [into.get(i.repeat_of, "") for i in g if i.repeat_of and into.get(i.repeat_of) != k.id]
-        out.append(Incident(**{**vars(k), "repeat_of": reps[0] if reps else ""}))
+    for k in keep.values():
+        out.append(Incident(**{**vars(k), "repeat_of": into.get(k.repeat_of, "")}))
     out.sort(key=lambda i: int(i.id[1:]))
     return Ledger(incidents=out, commitments=ledger.commitments, moods=ledger.moods, outcome=ledger.outcome,
                   problems=ledger.problems, actions=ledger.actions, asks=ledger.asks)
