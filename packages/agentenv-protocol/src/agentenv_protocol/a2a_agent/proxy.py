@@ -19,7 +19,7 @@ import shutil
 import signal
 from collections import defaultdict
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -58,7 +58,10 @@ from .extensions import (
     extension,
 )
 from .framework import AgentEnvAgent, AgentIdentity, a2a_agent
-from .tasks.v1 import AgentConfig, TaskRequest, TaskResult, TextPart, TrajectoryLog, Usage
+from .tasks.v1 import (
+    SERVICE_LEVEL_FIELDS, TOKEN_COUNTS, AgentConfig, ModelUsage, TaskRequest, TaskResult, TextPart, TrajectoryLog,
+    Usage, agreed_service_level, ttl_sum,
+)
 from ..tool_client import ToolResult, ToolSession, ToolSessionError
 from ..transfers import download
 from ..types import EnvironmentTool
@@ -112,7 +115,8 @@ class _Turn:
     pending: list[tuple[str, str]] = field(default_factory=list)  # (tool, its canonical arguments) not yet run
     last_event: str = field(default_factory=lambda: _now())
     model: str | None = None
-    model_usage: list[Usage] = field(default_factory=list)  # each recorded model call's, its input counting the cache
+    # Each recorded model call's model, as it named it, and usage, its input counting the cache.
+    model_calls: list[tuple[str | None, Usage]] = field(default_factory=list)
 
 
 @contextlib.asynccontextmanager
@@ -250,7 +254,7 @@ class ProxyAgent(AgentEnvAgent):
         turn.recorded = True
         turn.model = request.model or turn.model
         span = _span("chat", "chat", turn.last_event, turn.model, completion={"content": content})
-        turn.model_usage.append(usage)
+        turn.model_calls.append((request.model, usage))
         for key in ("input_tokens", "output_tokens"):
             if (count := getattr(usage, key)) is not None:
                 span["attributes"][f"gen_ai.usage.{key}"] = count
@@ -521,7 +525,7 @@ def _tool_error(message: str) -> ProxyToolResult:
     return ProxyToolResult(content=[{"type": "text", "text": f"error: {message}"}], is_error=True)
 
 
-_USAGE_SUMS = (*(f.name for f in fields(Usage) if f.name.endswith("_tokens")), "cost_usd")
+_USAGE_SUMS = (*TOKEN_COUNTS, "cost_usd")
 # Each provider's split of its cache writes by how long they're kept, which ``Usage.from_model_response`` keeps.
 _CACHE_WRITE_SPLITS = ("cache_creation", "cache_write_tokens_details")
 
@@ -559,8 +563,10 @@ def _turn_usage(turn: _Turn) -> Usage:
     as the lower bound it is; how many had cache counts with no word on whether their input held them
     (``cache_unsettled``), which leaves the turn's flag unknown; how many usages were in a shape none of the readers
     know (``unrecognized``); and each provider's split of the cache writes, summed, a reported ``Usage``'s split
-    counted only where it holds counts, as its ``provider_details`` may hold anything."""
-    calls = turn.model_usage
+    counted only where it holds counts, as its ``provider_details`` may hold anything. Its writes by how long they
+    were kept are the calls' summed, and its service tier and speed the ones the calls agree on
+    (``agreed_service_level``)."""
+    calls = [usage for _, usage in turn.model_calls]
     sums, unreported = {}, {}
     for name in _USAGE_SUMS:
         values = [value for call in calls if (value := getattr(call, name)) is not None]
@@ -580,8 +586,21 @@ def _turn_usage(turn: _Turn) -> Usage:
                **({"cache_unsettled": unsettled} if unsettled else {}),
                **({"unrecognized": unrecognized} if unrecognized else {}), **splits}
     return Usage(tool_call_count=len(turn.actions), **sums,
+                 cache_write_ttl_tokens=ttl_sum(call.cache_write_ttl_tokens for call in calls),
                  input_includes_cache=True if sums["input_tokens"] is not None and not unsettled else None,
-                 provider_details=details if calls else {})
+                 **{name: agreed_service_level(getattr(call, name) for call in calls) for name in SERVICE_LEVEL_FIELDS},
+                 models=_by_model(turn), provider_details=details if calls else {})
+
+
+def _by_model(turn: _Turn) -> tuple[ModelUsage, ...]:
+    """The turn's recorded calls by the model each named (``ModelUsage.of``); none when a call named none, since the
+    proxy has no configured model to count it under."""
+    by_model: dict[str, list[Usage]] = {}
+    for named, usage in turn.model_calls:
+        if named is None:
+            return ()
+        by_model.setdefault(named, []).append(usage)
+    return tuple(ModelUsage.of(name, of) for name, of in by_model.items())
 
 
 def _span(name: str, operation: str, started: str, model: str | None, *, prompt: Any = None,

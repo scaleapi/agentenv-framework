@@ -6,11 +6,14 @@ from .errors import Applied, AgentEnvError
 from .preflight import intake_fit_check
 from .tool_client import ToolResult, ToolSession, ToolSessionError
 from .agent_env_environment import (
+    DEFERRED_CALLS_META_KEY,
     HIDDEN_BY_DEFAULT_META_KEY,
     AgentEnvApplication,
     AgentEnvEnvironment,
     AgentEnvFastMCPApplication,
     AgentEnvStarletteApplication,
+    DeferredCall,
+    Defers,
     ForwardedTool,
     add_data,
     agent_skill,
@@ -56,6 +59,7 @@ from .manifest import (
 from .types import (
     CONTROL_TOKEN_ENV,
     CONTROL_TOKEN_HEADER,
+    CONTROL_TOKEN_SHA256_ENV,
     DATA_OBJECTS_EXTENSION_URI,
     INTAKE_EXTENSION_URI,
     MCP_PATH,
@@ -114,6 +118,9 @@ __all__ = [
     "ROLE_META_KEY",
     "SESSION_META_KEY",
     "HIDDEN_BY_DEFAULT_META_KEY",
+    "DEFERRED_CALLS_META_KEY",
+    "Defers",
+    "DeferredCall",
     "ROLE_HEADER",
     "DEFAULT_ROLE",
     "EnvironmentCapabilities",
@@ -167,6 +174,7 @@ __all__ = [
     "RPC_PATH",
     "CONTROL_TOKEN_ENV",
     "CONTROL_TOKEN_HEADER",
+    "CONTROL_TOKEN_SHA256_ENV",
     "WELL_KNOWN_PATH",
     "METHOD_RESET",
     "METHOD_ADD",

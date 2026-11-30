@@ -14,6 +14,7 @@ events = int(os.environ["AGENTENV_EVENTS_FD"])
 session = option.get("--resume") or "20260101_000000_abcdef"
 with open(os.environ["FAKE_HERMES_RECORD"], "w") as record:
     json.dump({"args": args, "cwd": os.getcwd(), "home": os.environ.get("HERMES_HOME"),
+               "record_media": os.environ.get("AGENTENV_RECORD_MEDIA"),
                "prompt": open(option["--prompt-file"]).read()}, record)
 
 

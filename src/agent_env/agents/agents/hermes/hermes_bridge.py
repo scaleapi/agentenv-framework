@@ -47,6 +47,7 @@ _PLUGIN_NAME = "agentenv"
 # Marks a SOUL.md this agent wrote, so a later turn with no system prompt gives Hermes its own back.
 _SOUL_MARKER = ".agentenv-soul"
 _EVENTS_FD_ENV = "AGENTENV_EVENTS_FD"
+_RECORD_MEDIA_ENV = "AGENTENV_RECORD_MEDIA"
 # How long the event pipe may stay open after the turn's process exits, held by something it left behind.
 _EVENTS_DRAIN_S = 2
 
@@ -63,6 +64,32 @@ def profile_dir(context_id: str) -> Path:
 
 
 @dataclass
+class CallCounts:
+    """Model calls' counts as their post_api_request events give them, with ``input_tokens`` counting the cache, and the
+    models they named; a call whose event carried no usage is counted in ``unreported``."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    calls: int = 0
+    unreported: int = 0
+    models: set[str] = field(default_factory=set)
+
+    def add(self, usage: object, model: object = None) -> None:
+        self.calls += 1
+        if isinstance(model, str) and model:
+            self.models.add(model)
+        if not isinstance(usage, dict) or not (usage.get("prompt_tokens") or usage.get("output_tokens")):
+            self.unreported += 1
+            return
+        self.input_tokens += int(usage.get("prompt_tokens") or 0)
+        self.output_tokens += int(usage.get("output_tokens") or 0)
+        self.cache_read_tokens += int(usage.get("cache_read_tokens") or 0)
+        self.cache_write_tokens += int(usage.get("cache_write_tokens") or 0)
+
+
+@dataclass
 class HermesResult:
     response: str
     tool_call_count: int
@@ -72,6 +99,10 @@ class HermesResult:
     error_code: str | None = None
     structured_output: object | None = None
     usage: dict = field(default_factory=dict)
+    # The model calls of other turns in the process, a delegate_task child's, which the usage file leaves out.
+    side_calls: CallCounts | None = None
+    # A turn killed before it wrote its usage file: the calls it made, counted from their events.
+    killed_calls: CallCounts | None = None
 
 
 def validate_output_format(output_format: dict) -> dict:
@@ -167,6 +198,8 @@ def build_config(
     role: str | None,
     skills_dir: Path,
     environ: Mapping[str, str] = os.environ,
+    *,
+    web_tools: bool,
 ) -> dict:
     """The profile's config.yaml for one turn, as JSON (which YAML reads). Everything dynamic is rebuilt each turn, and
     a context's turns run one at a time, so no turn reads another's."""
@@ -178,6 +211,9 @@ def build_config(
         "providers": {PROVIDER: provider},
         "skills": {"external_dirs": [str(skills_dir)]},
         "plugins": {"enabled": [_PLUGIN_NAME]},
+        # Hermes' review fork replays the turn on the main model in a thread the turn's exit kills before it reports
+        # its calls, which the proxy bills anyway, as Hermes turns it off for its own one-shot turns.
+        "auxiliary": {"background_review": {"enabled": False}},
     }
     if mcp_servers:
         servers: dict[str, dict] = {}
@@ -187,6 +223,8 @@ def build_config(
                 entry["headers"] = hdrs
             servers[name] = entry
         config["mcp_servers"] = servers
+    if not web_tools:
+        config["agent"] = {"disabled_toolsets": list(_WEB_TOOLSETS)}
     return config
 
 
@@ -295,12 +333,16 @@ async def run_hermes(
     task_id: str | None = None,
     role: str | None = None,
     effort: str | None = None,
+    *,
+    web_tools: bool,
     skills_dir: Path = HERMES_ROOT / "agentenv-skills",
     event_callback: Callable[[dict], None] | None = None,
     workspace: str = "/app",
+    record_media: bool = False,
 ) -> HermesResult:
     """Run one Hermes turn in ``workspace``. ``event_callback`` gets each event as the plugin writes it: exactly the
-    events of the returned trajectory, in order."""
+    events of the returned trajectory, in order. ``record_media``, for a task that builds an atif/1 copy, has the plugin
+    keep the bytes of the images a tool's result names."""
     model = model or DEFAULT_MODEL
     attribution = _attribution_headers(project_id, task_id)
     if attribution:
@@ -312,7 +354,8 @@ async def run_hermes(
             "\n\nReturn only a JSON object matching this schema, with no Markdown or surrounding text: "
             + json.dumps(schema, separators=(",", ":"))
         )
-    config = build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, skills_dir)
+    config = build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, skills_dir,
+                          web_tools=web_tools)
     # To its end even for a cancelled turn: a snapshot may archive the profile as soon as the turn lets go.
     home = await in_thread_to_its_end(prepare_profile, context_id, config, system_prompt)
 
@@ -338,7 +381,8 @@ async def run_hermes(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=workspace,
-                env={**os.environ, "HERMES_HOME": str(home), _EVENTS_FD_ENV: str(write_end)},
+                env={**os.environ, "HERMES_HOME": str(home), _EVENTS_FD_ENV: str(write_end),
+                     **({_RECORD_MEDIA_ENV: "1"} if record_media else {})},
                 pass_fds=(write_end,),
                 start_new_session=True,
             ))
@@ -360,7 +404,8 @@ async def run_hermes(
             _kill_cli(proc)
             await _reap(proc)
             return HermesResult(response="", tool_call_count=parser.tool_call_count, session_id=parser.session_id,
-                                trajectory=parser.trajectory, error=f"hermes timed out after {timeout_s}s")
+                                trajectory=parser.trajectory, error=f"hermes timed out after {timeout_s}s",
+                                killed_calls=parser.all_calls)
         except Exception:
             # A failure while reading, such as an event_callback that raises, must not leave the turn running.
             _kill_cli(proc)
@@ -422,8 +467,11 @@ class _EventParser:
     """Parse the plugin's JSON event lines one at a time.
 
     Every event carries its hook's name as ``type``. ``pre_tool_call`` events are the turn's tool calls,
-    ``post_llm_call`` carries the final answer, and any event's ``session_id`` is the session. The whole event list is
-    the trajectory, and each event is handed to ``event_callback`` as it is parsed.
+    ``post_llm_call`` carries the final answer, and the turn's events' ``session_id`` is the session: the turn is the
+    one whose ``turn_id`` the first model call carries, as the turn calls the model before it can delegate, and another
+    turn's events are a delegate_task child's, whose model calls are counted apart, and so are the auxiliary calls of
+    a session not the turn's. The whole event list is the trajectory, and each event is handed to ``event_callback``
+    as it is parsed.
     """
 
     def __init__(self, event_callback: Callable[[dict], None] | None = None) -> None:
@@ -434,6 +482,9 @@ class _EventParser:
         self.final: str | None = None
         self.errors: list[str] = []
         self.error_code: str | None = None
+        self.turn_id: str | None = None
+        self.all_calls = CallCounts()
+        self.side_calls = CallCounts()
 
     @property
     def tool_call_count(self) -> int:
@@ -451,9 +502,21 @@ class _EventParser:
         if not isinstance(event, dict):
             return
         self.trajectory.append(event)
-        if isinstance(event.get("session_id"), str) and event["session_id"]:
-            self.session_id = event["session_id"]
         kind = event.get("type")
+        if self.turn_id is None and kind in ("post_api_request", "api_request_error") and event.get("turn_id"):
+            self.turn_id = event["turn_id"]
+        theirs = self.turn_id is not None and event.get("turn_id") != self.turn_id
+        if isinstance(event.get("session_id"), str) and event["session_id"] and not theirs:
+            self.session_id = event["session_id"]
+        if kind == "post_api_request":
+            self.all_calls.add(event.get("usage"), event.get("model"))
+            if theirs:
+                self.side_calls.add(event.get("usage"), event.get("model"))
+        elif kind == "post_auxiliary_call" and not event.get("error"):
+            self.all_calls.add(event.get("usage"), event.get("model"))
+            # Hermes bills an auxiliary call to the session it ran in, so the usage file counts the turn's own.
+            if self.turn_id is not None and event.get("session_id") not in (None, "", self.session_id):
+                self.side_calls.add(event.get("usage"), event.get("model"))
         if kind == "pre_tool_call":
             self.tool_calls.add(str(event.get("tool_call_id") or f"tool-{len(self.tool_calls)}"))
         elif kind == "post_llm_call" and isinstance(event.get("assistant_response"), str):
@@ -487,4 +550,13 @@ class _EventParser:
             error=err,
             error_code=self.error_code if err else None,
             usage=usage,
+            side_calls=self.side_calls if self.side_calls.calls else None,
         )
+
+
+# The toolsets that reach the web, which agent.disabled_toolsets turns off.
+_WEB_TOOLSETS = ("web", "search", "browser", "x_search")
+
+
+# The Hermes commit whose one-shot runner was checked to drop _WEB_TOOLSETS' tools named in agent.disabled_toolsets.
+WEB_TOOLSETS_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"

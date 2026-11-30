@@ -113,7 +113,8 @@ def _ask_live_oak(rig, contact: dict) -> None:
 @pytest.mark.asyncio
 async def test_a_settle_is_capped_by_the_limit_the_contact_was_registered_with(monkeypatch, tmp_path):
     """The contact was registered with a 0.3 s limit and overruns it: the settle stops at that limit, its grace and
-    settle_timeout_seconds (0.5 s), not at the gateway's default."""
+    settle_timeout_seconds (0.5 s), not at the gateway's default, which a poll or two on a busy machine stays far
+    below."""
     monkeypatch.setattr(ao, "CONTACT_GRACE_SECONDS", 0.1)
     rig = Rig(monkeypatch, tmp_path)
     await rig.arm()
@@ -128,7 +129,7 @@ async def test_a_settle_is_capped_by_the_limit_the_contact_was_registered_with(m
     assert rig.record(ctx)["settings"]["contacts"]["longest_timeout_seconds"] == pytest.approx(0.3)
     assert step.settle_cap_seconds(0.3) == pytest.approx(0.5)
     [jump] = [j for j in rig.events(ctx, "clock_jump") if j["to"] == "2026-11-09T15:00:00Z"]
-    assert not jump["settled"] and jump["settle"]["seconds"] < 1.5
+    assert not jump["settled"] and jump["settle"]["seconds"] < step.settle_cap_seconds()
 
 
 @pytest.mark.asyncio
@@ -178,6 +179,8 @@ async def test_a_gateway_that_doesn_t_report_its_contacts_limits_gets_the_gatewa
 
 @pytest.mark.asyncio
 async def test_an_event_due_that_won_t_go_gets_the_settle_timeout_not_forever(monkeypatch, tmp_path):
+    """It waits settle_timeout_seconds, not the settle's cap, which is at least the contact grace: a poll or two on a
+    busy machine stays far below that."""
     rig = Rig(monkeypatch, tmp_path)
     await rig.arm()
     engine = rig.gw._trigger_engine
@@ -187,7 +190,7 @@ async def test_an_event_due_that_won_t_go_gets_the_settle_timeout_not_forever(mo
 
     [timeout] = rig.events(ctx, "settle_timeout")
     [env] = timeout["still_at_work"]
-    assert env["due_not_going"] == "2026-11-09T14:00:00Z" and timeout["settle"]["seconds"] < 1.5
+    assert env["due_not_going"] == "2026-11-09T14:00:00Z" and timeout["settle"]["seconds"] < ao.CONTACT_GRACE_SECONDS
 
 
 @pytest.mark.asyncio
@@ -258,3 +261,14 @@ async def test_a_turn_of_the_loop_past_the_reserve_ends_the_run_on_a_step_error(
     with pytest.raises(RuntimeError, match="the opening wake ran past its worst case"):
         await asyncio.wait_for(rig.run(rig.step(), ctx), 10)
     assert ctx.metadata[ao.ALWAYS_ON_KEY]["week"]["end_reason"] == "step_error"
+
+
+@pytest.mark.parametrize("gate", [{"patterns": True, "max_rewrites": 2},
+                                  {"judge_model": "j", "max_rewrites": 3, "judge_timeout_seconds": 45}],
+                         ids=["patterns", "judge"])
+def test_a_gated_read_has_time_for_every_rewrite_and_judge_call_and_the_reserve_grows_with_it(gate):
+    plain, gated = _step(), _step(user_sim_gate=gate)
+    turn = plain.user_timeout_seconds + ao.TURN_GRACE_SECONDS + ao.TRAJECTORY_FETCH_SECONDS
+    judging = (gate["max_rewrites"] + 1) * gate["judge_timeout_seconds"] if "judge_model" in gate else 0
+    assert gated.read_cap_seconds() == (ao.READ_ASKS + gate["max_rewrites"]) * turn + judging
+    assert gated.wake_reserve_seconds() - plain.wake_reserve_seconds() == gated.read_cap_seconds() - plain.read_cap_seconds()

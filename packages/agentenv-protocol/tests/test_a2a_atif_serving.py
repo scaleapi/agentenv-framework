@@ -7,6 +7,8 @@ import base64
 import json
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
@@ -226,6 +228,18 @@ async def _sub_agent_grows(log: TrajectoryLog, tag: str, hold: _Hold) -> TaskRes
     return TaskResult.text(f"{tag}: two files")
 
 
+@_scenario("running")
+async def _sub_agent_runs(log: TrajectoryLog, tag: str, hold: _Hold) -> TaskResult:
+    """Spawns a sub-agent that writes its steps while its call waits for a result, holding after each."""
+    _append(log, [*_spawning(tag), {"type": "say", "step": f"{tag}-s2", "text": "sub: still listing", "agent": f"{tag}-sub"}])
+    await hold.wait()
+    _append(log, [{"type": "say", "step": f"{tag}-s3", "text": "sub: two files", "agent": f"{tag}-sub"}])
+    await hold.wait()
+    _append(log, [{"type": "result", "id": f"{tag}-task", "out": "two files"},
+                  {"type": "say", "step": f"{tag}-2", "text": f"{tag}: the explorer found two files"}])
+    return TaskResult.text(f"{tag}: the explorer found two files")
+
+
 @_scenario("orphan")
 async def _spawn_never_answered(log: TrajectoryLog, tag: str, hold: _Hold) -> TaskResult:
     """Spawns a sub-agent and holds before its call's result, for a test to cancel it."""
@@ -290,6 +304,22 @@ def _read(client: TestClient, **payload: Any) -> Any:
     return client.post("/ext/trajectory", json=payload)
 
 
+def prescribe(client: TestClient, *formats: str) -> Any:
+    return client.post("/ext/trajectory/prescribe", json={"formats": list(formats)})
+
+
+@contextmanager
+def _serving(agent: Any, **kwargs: Any) -> Iterator[TestClient]:
+    """The agent served in-process with atif/1 prescribed when its card offers it, as a run that reads its atif/1
+    copies prescribes it before a conversation's first message."""
+    with TestClient(agent.create_app(), **kwargs) as client:
+        card = client.get("/.well-known/agent-card.json").json()
+        [trajectory] = [ext for ext in card["capabilities"]["extensions"] if ext["uri"] == TRAJECTORY_V1.uri] or [{}]
+        if "prescribe" in (trajectory.get("params") or {}).get("methods", {}):
+            assert prescribe(client, FORMAT).status_code == 200
+        yield client
+
+
 def _atif(client: TestClient, **payload: Any) -> dict[str, Any]:
     response = _read(client, format=FORMAT, **payload)
     assert response.status_code == 200, response.text
@@ -342,7 +372,7 @@ def test_every_read_serves_both_formats_and_names_its_format(monkeypatch: pytest
     monkeypatch.setattr(framework, "upload", capture)
     native_bodies = []
     for agent in (_toy(atif=None), _toy()):
-        with TestClient(agent.create_app()) as client:
+        with _serving(agent) as client:
             task_id = _send(client, "work t1", "m-1")
             _ended(client, task_id)
             bodies = [_read(client, **read).json() for read in (
@@ -351,7 +381,7 @@ def test_every_read_serves_both_formats_and_names_its_format(monkeypatch: pytest
             native_bodies.append(json.loads(json.dumps(bodies).replace(task_id, "TASK")))
     # Another agent's container, whose turn counts aren't the first one's.
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "another-container"))
-    with TestClient(_toy().create_app()) as client:
+    with _serving(_toy()) as client:
         task_id = _send(client, "work t1", "m-1")
         _ended(client, task_id)
         task = _atif(client, task_id=task_id)
@@ -386,7 +416,7 @@ def test_every_read_serves_both_formats_and_names_its_format(monkeypatch: pytest
     ("work", "completed"), ("failed", "failed"), ("raised", "failed"), ("canceled", "canceled")])
 def test_the_copy_validates_on_every_terminal_path(scenario: str, state: str) -> None:
     hold = _Hold()
-    with TestClient(_toy(hold).create_app()) as client:
+    with _serving(_toy(hold)) as client:
         task_id = _send(client, f"{scenario} t1", "m-1")
         if scenario == "canceled":
             hold.reached()
@@ -405,7 +435,7 @@ def test_the_copy_validates_on_every_terminal_path(scenario: str, state: str) ->
 
 
 def test_two_tasks_in_one_context_make_one_document() -> None:
-    with TestClient(_toy().create_app()) as client:
+    with _serving(_toy()) as client:
         first = _send(client, "work t1", "m-1")
         _ended(client, first)
         second = _send(client, "work t2", "m-2")
@@ -426,7 +456,7 @@ def test_two_tasks_in_one_context_make_one_document() -> None:
 def test_a_step_waiting_on_its_result_holds_back_the_steps_after_it() -> None:
     hold = _Hold()
     pages = []
-    with TestClient(_toy(hold).create_app()) as client:
+    with _serving(_toy(hold)) as client:
         task_id = _send(client, "late t1", "m-1")
         hold.reached(1)
         pages.append(_atif(client, context_id="ctx-1")["trajectory"])
@@ -454,7 +484,7 @@ def test_aux_records_reach_the_adapter_and_replay_gives_the_served_document(monk
     monkeypatch.setattr(framework, "upload", capture)
     grants = {name: {**_grant(), "write": {**_grant()["write"], "url": f"https://objects.example.test/{name}"}}
               for name in ("trajectory", "aux", "turn_context")}
-    with TestClient(_toy().create_app()) as client:
+    with _serving(_toy()) as client:
         tasks = []
         for tag in ("t1", "t2"):
             tasks.append(_send(client, f"hooks {tag}", f"m-{tag}"))
@@ -484,7 +514,7 @@ def test_aux_records_reach_the_adapter_and_replay_gives_the_served_document(monk
 
 
 def test_an_atif_context_read_goes_to_the_sdk_even_when_the_agent_binds_its_own() -> None:
-    with TestClient(_toy(bind_context=True).create_app()) as client:
+    with _serving(_toy(bind_context=True)) as client:
         task_id = _send(client, "work t1", "m-1")
         _ended(client, task_id)
         own = _read(client, context_id="ctx-1").json()
@@ -495,7 +525,7 @@ def test_an_atif_context_read_goes_to_the_sdk_even_when_the_agent_binds_its_own(
 
 def test_data_parts_are_written_as_the_conversation_or_the_profile() -> None:
     image = base64.b64encode(b"\x89PNG fake").decode()
-    with TestClient(_toy().create_app()) as client:
+    with _serving(_toy()) as client:
         task_id = _send(client, "data t1", "m-1", extra_parts=[
             {"kind": "data", "data": {"ticket": 42, "priority": "high"}},
             {"kind": "file", "file": {"name": "shot.png", "mimeType": "image/png", "bytes": image}},
@@ -516,7 +546,7 @@ def test_data_parts_are_written_as_the_conversation_or_the_profile() -> None:
 
 
 def test_an_adapter_agent_that_appends_and_returns_fails_the_turn() -> None:
-    with TestClient(_toy().create_app()) as client:
+    with _serving(_toy()) as client:
         task_id = _send(client, "both t1", "m-1")
         _ended(client, task_id, "failed")
         answer = client.post("/a2a", json={"jsonrpc": "2.0", "id": "g", "method": "tasks/get",
@@ -527,7 +557,7 @@ def test_an_adapter_agent_that_appends_and_returns_fails_the_turn() -> None:
 
 
 def test_a_returned_native_trajectory_runs_through_the_adapter_when_the_task_ends() -> None:
-    with TestClient(_toy(live=False).create_app()) as client:
+    with _serving(_toy(live=False)) as client:
         task_id = _send(client, "returned t1", "m-1")
         _ended(client, task_id)
         document = _atif(client, task_id=task_id)["trajectory"]
@@ -538,7 +568,7 @@ def test_a_returned_native_trajectory_runs_through_the_adapter_when_the_task_end
 
 
 def test_an_adapter_error_stops_the_copy_not_the_turn() -> None:
-    with TestClient(_toy().create_app()) as client:
+    with _serving(_toy()) as client:
         task_id = _send(client, "broken t1", "m-1")
         _ended(client, task_id)
         native = _read(client, task_id=task_id)
@@ -552,7 +582,7 @@ def test_an_adapter_error_stops_the_copy_not_the_turn() -> None:
 
 
 def test_cursor_pages_carry_the_header_and_their_tasks_sub_agents() -> None:
-    with TestClient(_toy().create_app()) as client:
+    with _serving(_toy()) as client:
         task_id = _send(client, "spawn t1", "m-1")
         _ended(client, task_id)
         document = _atif(client, task_id=task_id)["trajectory"]
@@ -575,7 +605,7 @@ def test_cursor_pages_carry_the_header_and_their_tasks_sub_agents() -> None:
 def test_a_reader_following_the_cursor_gets_the_steps_a_sub_agent_writes_after_its_result() -> None:
     hold = _Hold()
     pages = []
-    with TestClient(_toy(hold).create_app()) as client:
+    with _serving(_toy(hold)) as client:
         task_id = _send(client, "grow t1", "m-1")
         hold.reached()
         while not pages or pages[-1]["has_more"]:
@@ -592,9 +622,91 @@ def test_a_reader_following_the_cursor_gets_the_steps_a_sub_agent_writes_after_i
     assert _rebuild(pages) == document
 
 
+def _held(page: dict[str, Any], held: dict[str, Any]) -> dict[str, Any]:
+    """The read that follows ``page`` for a reader holding ``held`` (its header and digest, and each sub-agent's), which
+    takes in what ``page`` served."""
+    if "header" in page:
+        held["header"] = page["header"]
+    held["digest"] = page.get("header_digest", "")
+    for sub in page["subagents"]:
+        mine = held["subs"].setdefault(sub["trajectory_id"], {"steps": []})
+        mine.update({key: value for key, value in sub.items() if key != "steps"})
+        mine["steps"] = mine["steps"] + sub["steps"]
+    held["digests"] = page.get("subagent_header_digests", {})
+    held["steps"] = held["steps"] + page["events"]
+    return {"after": page["next"], "header_digest": held["digest"], "subagent_cursors": {
+        sub_id: {"after": sub["steps"][-1]["step_id"] if sub["steps"] else 0, "header_digest": held["digests"][sub_id]}
+        for sub_id, sub in held["subs"].items()}}
+
+
+def test_a_cursor_read_serves_a_running_sub_agents_new_steps_while_the_call_that_started_it_waits() -> None:
+    hold = _Hold()
+    held: dict[str, Any] = {"subs": {}, "steps": []}
+    with _serving(_toy(hold)) as client:
+        task_id = _send(client, "running t1", "m-1")
+        hold.reached()
+        first = _atif(client, task_id=task_id, after=0, header_digest="", subagent_cursors={})
+        plain = _atif(client, task_id=task_id, after=0)
+        follow = _held(first, held)
+        hold.resume.set()
+        hold.reached(2)
+        second = _atif(client, task_id=task_id, **follow)
+        plain_second = _atif(client, task_id=task_id, after=plain["next"])
+        again = _atif(client, task_id=task_id, **_held(second, held))
+        hold.resume.set()
+        _ended(client, task_id)
+    [sub] = first["subagents"]
+    assert [step["step_id"] for step in sub["steps"]] == [1] and sub["agent"]["name"] == "explorer"
+    assert first["subagent_header_digests"] == {"t1-sub": first["subagent_header_digests"]["t1-sub"]}
+    # The call that started it still waits: today's read serves nothing of it, a cursor read its new step alone.
+    assert second["events"] == [] and plain_second["events"] == [] and plain_second["subagents"] == []
+    assert [(s["trajectory_id"], [step["step_id"] for step in s["steps"]], "agent" in s) for s in second["subagents"]] \
+        == [("t1-sub", [2], False)]
+    assert again["subagents"] == [] and "header" not in again
+
+
+def test_a_read_naming_its_headers_digest_gets_the_header_only_when_it_changed() -> None:
+    hold = _Hold()
+    with _serving(_toy(hold)) as client:
+        task_id = _send(client, "grow t1", "m-1")
+        hold.reached()
+        first = _atif(client, task_id=task_id, after=0, header_digest="")
+        same = _atif(client, task_id=task_id, after=first["next"], header_digest=first["header_digest"])
+        plain = _atif(client, task_id=task_id, after=0)
+        hold.resume.set()
+        _ended(client, task_id)
+        ended = _atif(client, task_id=task_id, after=same["next"], header_digest=first["header_digest"])
+    assert first["header"] == plain["header"] and first["header_digest"].startswith("sha256:")
+    assert "header" not in same and same["header_digest"] == first["header_digest"]
+    # The task's end gives the header its final metrics, so it's served again under another digest.
+    assert ended["header"]["final_metrics"] and ended["header_digest"] != first["header_digest"]
+    assert "header_digest" not in plain and "subagent_header_digests" not in plain
+
+
+def test_a_reader_following_with_cursors_rebuilds_the_tasks_document() -> None:
+    hold = _Hold()
+    held: dict[str, Any] = {"subs": {}, "steps": []}
+    with _serving(_toy(hold)) as client:
+        task_id = _send(client, "running t1", "m-1")
+        follow = {"after": 0, "header_digest": "", "subagent_cursors": {}}
+        for _ in range(2):
+            hold.reached(_ + 1)
+            follow = _held(_atif(client, task_id=task_id, **follow), held)
+            hold.resume.set()
+        _ended(client, task_id)
+        while True:
+            page = _atif(client, task_id=task_id, **follow)
+            follow = _held(page, held)
+            if not page["has_more"] and page["state"] == "completed":
+                break
+        document = _atif(client, task_id=task_id)["trajectory"]
+    rebuilt = {**held["header"], "steps": held["steps"], "subagent_trajectories": list(held["subs"].values())}
+    assert rebuilt == document
+
+
 def test_a_spawn_its_task_ended_without_answering_keeps_its_sub_agent_referenced() -> None:
     hold = _Hold()
-    with TestClient(_toy(hold).create_app()) as client:
+    with _serving(_toy(hold)) as client:
         task_id = _send(client, "orphan t1", "m-1")
         hold.reached()
         client.post("/a2a", json={"jsonrpc": "2.0", "id": "c", "method": "tasks/cancel", "params": {"id": task_id}})
@@ -608,7 +720,7 @@ def test_a_spawn_its_task_ended_without_answering_keeps_its_sub_agent_referenced
 
 def test_an_unknown_or_unfinished_read_is_not_found() -> None:
     hold = _Hold()
-    with TestClient(_toy(hold).create_app()) as client:
+    with _serving(_toy(hold)) as client:
         task_id = _send(client, "canceled t1", "m-1")
         hold.reached()
         unfinished = _read(client, task_id=task_id, format=FORMAT)
@@ -621,7 +733,7 @@ def test_an_unknown_or_unfinished_read_is_not_found() -> None:
 
 def test_two_messages_sent_at_once_in_one_context_are_two_tasks_of_one_document() -> None:
     # The second waits on the context's lock; the first is closed in the copy before that lock lets the second start.
-    with TestClient(_toy().create_app()) as client:
+    with _serving(_toy()) as client:
         first = _send(client, "work t1", "m-1")
         second = _send(client, "work t2", "m-2")
         _ended(client, first)
@@ -637,7 +749,7 @@ def test_an_agent_on_the_envs_clock_stamps_the_sdks_steps_with_the_time_its_prog
     clock_file.write_text(f"@1748768400.000000000 x1 ^{time.time()}\n")
     monkeypatch.setattr(follower, "CLOCK_FILE", str(clock_file))
     monkeypatch.setattr(agent_clock, "follows", lambda: True)
-    with TestClient(_toy().create_app()) as client:
+    with _serving(_toy()) as client:
         task_id = _send(client, "data t1", "m-1")
         _ended(client, task_id)
         answer = _atif(client, task_id=task_id)

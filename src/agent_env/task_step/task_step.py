@@ -158,6 +158,11 @@ class TaskStep(ABC):
         ``preflight`` is, and also for a step whose preflight a dry run skips."""
         return []
 
+    def config_warnings(self) -> list[str]:
+        """Doubts about this step's own fields that don't stop it running, found without reading a store; empty when
+        fine. Task lint reports them as warnings, as it reports ``config_problems`` as errors."""
+        return []
+
     def task_problems(self, steps: list["TaskStep"]) -> list[str]:
         """Problems this step has with the task's other steps (``steps``: all of them, this one included, in order),
         found without reading a store; empty when fine. A task with any is refused when it loads."""
@@ -170,6 +175,13 @@ class TaskStep(ABC):
         override wins over the stored value. Empty dict when none set.
         """
         return (context.metadata.get("user_overrides") or {}).get("step_params", {}).get(self.id) or {}
+
+    def run_fields(self, context: TaskStepContext) -> dict[str, Any]:
+        """This step's fields as a run with ``context`` reads its ``entity_refs``: its stored fields with the run's
+        ``step_params`` over them. A step whose overrides follow other rules, as an agent id overridden without a
+        version reads its latest, applies them here with the method its run uses, so a plan resolves the refs its runs
+        read."""
+        return {**self.to_dict(), **self.step_param_overrides(context)}
 
     def to_dict(self) -> dict[str, Any]:
         base: dict[str, Any] = {"id": self.id, "type": self.type, "version": self.version, "fail_task_on_error": self.fail_task_on_error}

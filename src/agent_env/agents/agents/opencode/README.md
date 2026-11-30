@@ -12,6 +12,14 @@ later task resumes it with `-s <session_id>`; each context keeps its sessions in
 at once, as many as memory fits at about 900 MB each past the first 1 GB (`OPENCODE_MAX_CONCURRENT_TURNS` sets the
 number), and a context's turns one at a time.
 
+The CLI retries a model request that fails, but not a stream the endpoint breaks after it started: an error chunk,
+which reaches it as an `UnknownError`, or a dropped connection, which ends its step without a reason. Such a task is
+resumed in its session, with a message saying the turn was interrupted, up to `OPENCODE_API_ERROR_RETRIES` times (2 by
+default) while the task's deadline allows; its trajectory holds every attempt's events.
+
+The CLI's bash tool tells the model to work in `$TMPDIR/opencode`, which the CLI creates when it starts; the image keeps
+none of its own, so it is the agent's user's.
+
 Each run's settings reach the CLI as `OPENCODE_CONFIG_CONTENT`, so nothing but the system prompt is written for it on
 disk:
 
@@ -21,18 +29,29 @@ disk:
 - the model endpoint, `$LITELLM_BASE_URL/v1`, as an OpenAI-compatible provider with its key from `LITELLM_API_KEY`,
   `[model.headers]` (`LITELLM_EXTRA_HEADERS`) and the run's `project_id` and `task_id` as `x-litellm-customer-id` and
   `x-litellm-tags` on every model call. The run's tags join an `x-litellm-tags` that `[model.headers]` names, whose
-  own keys, such as `taskId`, win. Each call asks LiteLLM to drop `tool_choice`, which some providers refuse.
-- the model: the task's, else `OPENCODE_MODEL`, else `anthropic/claude-sonnet-4-6`;
+  own keys, such as `taskId`, win. Each call asks LiteLLM to drop `tool_choice`, which some providers refuse. The
+  provider reaches it through a model relay of the task's own on loopback (`model_relay.py`, shared with other
+  agents), which forwards each call as the endpoint answered it and counts it from the answer's usage: every step, a
+  subagent's session's, compaction's, the session title's and an answered retry's. The task's `Usage` is their sum,
+  `input_tokens` counting the cache; a call answered without usage is counted in `unreported_calls`, and a refused one
+  counts nothing.
+- the model: the task's, else `OPENCODE_MODEL`, else `anthropic/claude-sonnet-5-5`;
 - every registered MCP server, the task's `peer_agents` tools included, as a remote server. Its `AgentEnv-Role` header
-  is the role its registration names, unless the task has a role of its own;
+  is the role its registration names, unless the task has a role of its own. The CLI reaches them through a relay of
+  the task's own on loopback, which passes every request and answer on as it is but for a tool result's embedded file
+  that has text, which goes as a text resource, whose text the CLI puts in the tool result: a text file's bytes (a
+  `.txt`, a `.csv`) and a PDF's text, by `pdftotext` (poppler's, which the image has). OpenCode drops an embedded
+  file of any type but an image or a PDF, and gives a PDF only to a model that declares PDF input, so the model never
+  saw such a file. Images, and files with no text (binary, a scanned PDF), go on as they came. A legacy HTTP+SSE
+  server's stream names its messages' endpoint at the relay, which sends them on to the server;
 - every tool allowed, and the one that asks the user a question denied.
 
 | Extension | Implementation |
 |---|---|
-| `agent-config/v1` | `OpenCodeConfig`: `model`, `effort` (the provider's `reasoningEffort`), `system_prompt`, `output_format` (a JSON schema the answer is checked against), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `max_turns` (the steps, model requests, a task may make, as Claude Code's `--max-turns`: once the last one asks for another, the CLI is killed and the task fails with `Reached maximum number of turns (N)`. OpenCode v1's own `steps` limit isn't used, since it doesn't stop a model that keeps calling tools), `builtin_tools` (below) |
+| `agent-config/v1` | `OpenCodeConfig`: `model`, `effort` (the provider's `reasoningEffort`), `max_output_tokens` (prompt_agent's field of that name: the output tokens, reasoning included, one model request may produce, 32,000 by default; it sets `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`, the cap of a model with no `limit.output`; the config declares no `limit`, which the CLI takes only with a `limit.context` that would turn on auto-compaction. A task whose last step stops at the cap fails with `output_token_limit`), `system_prompt`, `output_format` (a JSON schema the answer is checked against), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `max_turns` (the steps, model requests, a task may make, as Claude Code's `--max-turns`: once the last one asks for another, the CLI is killed and the task fails with `Reached maximum number of turns (N)`. OpenCode v1's own `steps` limit isn't used, since it doesn't stop a model that keeps calling tools), `builtin_tools`, `web_tools` (below) |
 | `mcp-config/v1` | SDK default; each server passed to the task's CLI |
 | `skill-config/v1` | inline and bundle skills installed as `$XDG_CONFIG_HOME/opencode/skills/<name>/`, where OpenCode finds them |
-| `trajectory/v1` | the task's `opencode run --format json` events, live while it runs (format `opencode-events/1`) |
+| `trajectory/v1` | the task's `opencode run --format json` events, live while it runs (format `opencode-events/1`); `atif/1` too when the run prescribes it, built by `opencode_atif.py` from the events, the relay's record of each call (the `calls` aux file), so the title's, the sub-agents' and the refused calls are steps too, and each sub-agent session a task call ran, which the events leave out (the `subagents` aux file: its steps' parts, read from the CLI's session store, `opencode.db`, once the call ended), embedded with its own calls and results, each step joined to its model call by its counts, so sub-agents run at once are told apart, or, where no counts tell (a step cut short, an endpoint that sends no usage), by its sub-agent's model and when the call began; such a task's CLI also prints the model's reasoning (`--thinking`) |
 | `snapshot/v1` | `save` exports the context's session with `opencode export` and archives `/app`, once no task runs; `load` imports the session into the target context with `opencode import` and replaces `/app`'s contents, so a failed import leaves the workspace as it was. Where `tar` is GNU tar, the changelog too: an incremental archive of its roots after each task, with the roots the task removed, uploaded through the namespace grant, and applied in order, the removed roots removed; an increment is a whole task's changes, since OpenCode has no hook after each tool call, and conversation state is outside the roots |
 | `peer-agents/v1` | SDK default: the CLI reaches the task's other agents through the SDK's `peer_agents` MCP tools |
 | `attribution-probe/v1` | the `project_id` and `task_id` the last CLI run sent |
@@ -50,3 +69,6 @@ the workspace, and `doom_loop`. The names are `OpenCodeTool`'s in
 `opencode_bridge.py`, the CLI's permission names: `edit` also covers `write` and `apply_patch`, which can't be selected
 alone, and `read` covers the MCP resource tools. A test fails when package.json's `opencode-ai` moves, until
 `OpenCodeTool` and `TOOLS_CLI_VERSION` move with it.
+
+A `deploy_agent` `web_tools: false` denies the CLI's web tools, `websearch` and `webfetch`, in the same `permission`,
+whatever `builtin_tools` selects.

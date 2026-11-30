@@ -25,7 +25,7 @@ from pydantic import (
 )
 
 from ..atif import FORMAT as ATIF_FORMAT
-from ..atif import Adapter, AdapterSpec
+from ..atif import Adapter, AdapterSpec, media_file
 from ._triggers import MAX_SOLVER_MESSAGE_LENGTH
 from .tasks.v1 import AgentConfig
 from ..transfers import (
@@ -205,6 +205,47 @@ class TrajectoryObjectsResponse(ExtensionResponse):
     format: str | None = None
 
 
+#: The most media files one media call may name: a turn of a computer-use run holds a few hundred screenshots.
+MAX_MEDIA_OBJECTS = 10_000
+
+
+class TrajectoryMediaRequest(ExtensionRequest):
+    """The media files of a context's atif/1 copy the caller wants, by their paths in it (``media/<sha256>.<ext>``),
+    each under its own exact-object write grant."""
+
+    context_id: str = Field(min_length=1)
+    objects: dict[str, WriteObject] = Field(min_length=1, max_length=MAX_MEDIA_OBJECTS)
+
+    @field_validator("objects")
+    @classmethod
+    def _media_paths(cls, objects: dict[str, WriteObject]) -> dict[str, WriteObject]:
+        for path in objects:
+            media_file(path)
+        return objects
+
+
+class TrajectoryMediaResponse(ExtensionResponse):
+    """What a media call uploaded, by path; the paths the context holds no file for; and the uploads that failed, with
+    why. Neither of the last two stops the rest."""
+
+    objects: dict[str, Uploaded]
+    missing: list[str] = Field(default_factory=list)
+    failed: dict[str, str] = Field(default_factory=dict)
+
+
+class TrajectoryPrescribeRequest(ExtensionRequest):
+    """The trajectory formats beside native the agent builds for each conversation it starts from now on, each one
+    its card's ``formats`` lists; none for native only, which it always builds."""
+
+    formats: list[str] = Field(default_factory=list)
+
+
+class TrajectoryPrescribeResponse(ExtensionResponse):
+    """Every format the agent builds for a conversation it starts from now on: native first."""
+
+    formats: list[str]
+
+
 class AtifUploadedObjects(ExtensionResponse):
     trajectory: Uploaded
     aux: Uploaded | None = None
@@ -235,11 +276,25 @@ class TrajectoryState(str, Enum):
 MAX_TRAJECTORY_READ_EVENTS = 1_000
 
 
+class SubagentCursor(ExtensionRequest):
+    """How far a live atif/1 reader holds one sub-agent: its last step's ``step_id``, and its header's digest."""
+
+    after: StrictInt = Field(ge=0)
+    header_digest: str = ""
+
+
 class TaskEventsTrajectoryRequest(ExtensionRequest):
+    """A cursor read of a task's trajectory from event ``after``. An atif/1 read may also name the digest of the header
+    the reader holds (``header_digest``, "" for none), which the answer then leaves out while it's unchanged, and how
+    far it holds each sub-agent (``subagent_cursors``, {} at first), which has the answer serve each of the task's
+    sub-agents by its new closed steps alone, whether or not the step that started it has closed."""
+
     task_id: str
     after: StrictInt = Field(ge=0)
     limit: StrictInt | None = Field(default=None, ge=1, le=MAX_TRAJECTORY_READ_EVENTS)
     format: TrajectoryFormat | None = None
+    header_digest: str | None = None
+    subagent_cursors: dict[str, SubagentCursor] | None = None
 
 
 class ContextEventsTrajectoryRequest(ExtensionRequest):
@@ -268,7 +323,13 @@ class AtifEventsResponse(ExtensionResponse):
     ``subagents`` the embedded sub-agent trajectories of the
     tasks these steps belong to, as far as each is served, so the page stands alone. A sub-agent can gain steps while
     its task runs; a reader keeps each sub-agent's latest copy, and the page that serves a task's last step carries
-    them whole. The last page's header with every page's steps and the latest sub-agents is the document."""
+    them whole. The last page's header with every page's steps and the latest sub-agents is the document.
+
+    A read that named ``header_digest`` gets the header's digest, and the header only when it differs from the one the
+    reader holds. A read that named ``subagent_cursors`` gets each of its task's sub-agents with only the closed steps
+    past its cursor, and its header (the trajectory without its steps) only when that changed; ``subagent_header_digests``
+    then names each one's header digest. The reader's latest header, with every page's steps and each sub-agent's
+    latest header and steps, is the document."""
 
     context_id: str
     task_id: str
@@ -281,6 +342,8 @@ class AtifEventsResponse(ExtensionResponse):
     events: list[Any]
     next: int
     has_more: bool
+    header_digest: str | None = None
+    subagent_header_digests: dict[str, str] | None = None
 
 
 def _opaque_snapshot_objects(
@@ -816,6 +879,9 @@ class OperationDefinition:
     implementation: ImplementationOwner
     request: RequestDefinition | type[BaseModel] | None = None
     response: FieldSchema | type[BaseModel] | None = None
+    #: Served by the SDK alone, from state only it holds: no agent overrides it, and an agent that overrides the
+    #: extension's other SDK operations needn't override it with them.
+    sdk_only: bool = False
     response_model: type[BaseModel] | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
@@ -1104,6 +1170,7 @@ def _op(
     response_required: Iterable[str] = (),
     response_optional: Iterable[str] = (),
     variants: Iterable[RequestVariant] = (),
+    sdk_only: bool = False,
 ) -> OperationDefinition:
     response_required = _tuple(response_required)
     response_optional = _tuple(response_optional)
@@ -1123,6 +1190,7 @@ def _op(
         implementation=owner,
         request=request,
         response=response,
+        sdk_only=sdk_only,
     )
 
 
@@ -1194,6 +1262,8 @@ def _configure_trajectory(
     return ExtensionConfiguration(
         wire_params={"formats": formats, "native": native, "default": native} if native else {},
         options={"native": native, **({"atif": atif} if atif is not None else {})} if native else {},
+        # An agent that can build atif/1 builds it only when prescribed, and hands over its copies' media files.
+        features={"media", "prescribe"} if atif is not None else frozenset(),
         variants=(
             {"get": {"task_events", "context_events", "context", "context_objects"}} if live else {}
         ),
@@ -1340,6 +1410,34 @@ TRAJECTORY_V1 = ExtensionDefinition(
                 ),
             ),
         )
+    },
+    optional_features={
+        "media": OperationGroup(
+            operations={
+                "media": _op(
+                    "media",
+                    "POST",
+                    "/ext/trajectory/media",
+                    SDK,
+                    request_model=TrajectoryMediaRequest,
+                    response_model=TrajectoryMediaResponse,
+                    sdk_only=True,
+                ),
+            }
+        ),
+        "prescribe": OperationGroup(
+            operations={
+                "prescribe": _op(
+                    "prescribe",
+                    "POST",
+                    "/ext/trajectory/prescribe",
+                    SDK,
+                    request_model=TrajectoryPrescribeRequest,
+                    response_model=TrajectoryPrescribeResponse,
+                    sdk_only=True,
+                ),
+            }
+        ),
     },
     configuration_validator=_configure_trajectory,
 )

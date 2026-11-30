@@ -1,0 +1,383 @@
+{
+ "scenario": "reasoning",
+ "cli": "(b06756fd6256)",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-grok-build-reasoning",
+    "task_id": "2e1fe07d-b6ae-4833-8222-d143fe827ec2",
+    "message_id": "5a4e9de4469f4446b17ca23bfaa8ece6",
+    "agent_name": "Grok Build",
+    "agent_version": "1.0.0",
+    "agent_model": "xai/grok-4.6",
+    "started_at": "2026-11-29T19:13:26.215250Z",
+    "inbound": [
+     "Think it through, then reply with only the answer: how many positive integers below 1000 are divisible by 3 or 5 but not by 15?"
+    ],
+    "state": "completed",
+    "final": [
+     "400"
+    ],
+    "ended_at": "2026-11-29T19:13:36.818800Z"
+   },
+   "native": [
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:26.369+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:26.369+00:00"
+    },
+    {
+     "type": "thought",
+     "data": "I need to count positive",
+     "timestamp": "2026-11-29T19:13:28.414+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " integers below 1000",
+     "timestamp": "2026-11-29T19:13:28.414+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " that are divisible ",
+     "timestamp": "2026-11-29T19:13:28.414+00:00"
+    },
+    {
+     "type": "thought",
+     "data": "by 3 or 5 but not by",
+     "timestamp": "2026-11-29T19:13:28.453+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " 15.",
+     "timestamp": "2026-11-29T19:13:28.509+00:00"
+    },
+    {
+     "type": "thought",
+     "data": "\n\nI'll use inclusion-exclusion.",
+     "timestamp": "2026-11-29T19:13:31.209+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " The count is |A| + ",
+     "timestamp": "2026-11-29T19:13:31.308+00:00"
+    },
+    {
+     "type": "thought",
+     "data": "|B| - 2|A ∩ B|, where",
+     "timestamp": "2026-11-29T19:13:31.379+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " A are multiples of ",
+     "timestamp": "2026-11-29T19:13:31.461+00:00"
+    },
+    {
+     "type": "thought",
+     "data": "3 and B are multiples",
+     "timestamp": "2026-11-29T19:13:31.540+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " of 5. There are 333",
+     "timestamp": "2026-11-29T19:13:31.619+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " multiples of 3 below",
+     "timestamp": "2026-11-29T19:13:31.697+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " 1000.",
+     "timestamp": "2026-11-29T19:13:31.786+00:00"
+    },
+    {
+     "type": "thought",
+     "data": "\n\nThere are 199 multiples",
+     "timestamp": "2026-11-29T19:13:33.639+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " of 5 and 66 multiples of 15 below 1000. The final count is 400.",
+     "timestamp": "2026-11-29T19:13:33.642+00:00"
+    },
+    {
+     "type": "text",
+     "data": "400",
+     "timestamp": "2026-11-29T19:13:33.642+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write",
+      "peer_agents__peer_list",
+      "peer_agents__peer_get_card",
+      "peer_agents__peer_send_message",
+      "peer_agents__peer_start_task",
+      "peer_agents__peer_get_task",
+      "peer_agents__peer_cancel_task"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:33.766+00:00"
+    },
+    {
+     "type": "usage",
+     "usage": {
+      "input_tokens": 13090,
+      "output_tokens": 550,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 0,
+      "reasoning_tokens": 549
+     },
+     "signature": "gskAsZ4aB8Z3SZ9ZlGswdAuVB3hBL5kxUqQSGMSfjGNRsoGyw0obCUl+tmu/KeyLnjQ35W6Wagv141nh022J0uqp8J5JRQPD24HvMmMxLAFhUBOCPEFUD2e0r3WGNBCZtGbrDJORE8wKqEzElm77USVHtA89E1arJR2sjXA44g3dt7EpNzlg4BSMhz2rwVyChDflhModaP1wAJg0R+c/McJJxNVouluLqHdV4Z8mL/vr01+Pwj7K3/A0ddz+embFRe6SVBm14k8b4mmsp9jRKymC+RqCh/ljE/DOC4+eCP7FMhI0xwqLJ8D+Yl+jon0SJPnPPlsb7h/pDx2yfD2conIJKi3VcKGZ8lWngeedh1BPxzozaBN4/klsAL6sVFQ4B0LVHvxDTe9qzsWRQuRI15NuXVBd+qsIec19ZVSMTtXM8yJN0WsWnIjyIgbff5XvHZ3/Nupmxp5lMLc9k/FclzIifRstlu09pnZ07+ozAOi54Y9N+jB/49V1w5FhQ36J7+hqnFWPjUeNc10mWdXTlE2zTP2bglgkG2LjTV9j2G23E3r9WJTgrg/Uswgtn9YwKSCfDC99CcdB0iwVtDCa7Cy6RxqCYm8UyqcRAWLTI4cemJE0jCS5VuyzSjC11XAC0kVMpk39XR09buspLIrSz109WV4zs/yEyASiywcuOMKUJEZ2P4V4lCId3We+CI/YTKN7cw28ZJ99CMeekY+0Rvyg/g+Yw/fUAyju5v7HmE0/7Lty7tYL5snfniOjuf57mPUF1Luaj+RLDcccXlq1rZV4iiUT4ujdfEd6c+1Y5IJO83uoq7P4dvEJk0biTZiJaR5RO8/O9FgEF52vswHRsY3kwGlLFe3IUyEqyENdpqjriae0vYxZaPrCwGPsiWe4NWZ9+hRzU4AmfUAGbPwQ6zobULxA01KvF5gxNBqWYL8Fhu5VME4Jgx2Ubc3jIBKcPjtIn62ZeVET9KpZ3BsJOZfEuId02upBOl0Yg6IqxLOk2U5YLPX6te/9aqCFCeragHd2gQ6Lm1nBMZ9yECn9TA",
+     "timestamp": "2026-11-29T19:13:33.766+00:00"
+    },
+    {
+     "type": "end",
+     "stopReason": "end_turn",
+     "sessionId": "855d3828-4236-41df-9c6c-c27402c658db",
+     "requestId": "73d86da2-61cc-4b79-a92d-9be8ab98cdf9",
+     "cwd": "/app",
+     "usage": {
+      "input_tokens": 13090,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 0,
+      "output_tokens": 550,
+      "reasoning_tokens": 549,
+      "total_tokens": 13640
+     },
+     "num_turns": 1,
+     "total_cost_usd": 0.02948,
+     "total_cost_usd_ticks": 294800000,
+     "modelUsage": {
+      "grok-4.6": {
+       "inputTokens": 13090,
+       "outputTokens": 550,
+       "cacheReadInputTokens": 0,
+       "cacheCreationInputTokens": 0,
+       "modelCalls": 1,
+       "costUSD": 0.02948
+      }
+     },
+     "timestamp": "2026-11-29T19:13:33.799+00:00"
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "session_id": "855d3828-4236-41df-9c6c-c27402c658db",
+      "model": "xai/grok-4.6",
+      "effort": "xhigh"
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": null,
+       "conv": null,
+       "agent": null
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 1509,
+       "output_tokens": 225,
+       "total_tokens": 1734,
+       "cache_read_tokens": 1408,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:26.386Z",
+      "timestamp": "2026-11-29T19:13:29.146Z"
+     },
+     "after": 7
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "855d3828-4236-41df-9c6c-c27402c658db",
+       "conv": "855d3828-4236-41df-9c6c-c27402c658db",
+       "agent": "7fe01f25-fcb7-53cb-be5b-ecf1ad9273d3"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 13090,
+       "output_tokens": 550,
+       "total_tokens": 13640,
+       "cache_read_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:26.420Z",
+      "timestamp": "2026-11-29T19:13:33.764Z"
+     },
+     "after": 18
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "855d3828-4236-41df-9c6c-c27402c658db",
+       "conv": "turn-summary-b71580af-5925-4faf-b08d-ede70e9bbbfd",
+       "agent": "7fe01f25-fcb7-53cb-be5b-ecf1ad9273d3"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 1560,
+       "output_tokens": 202,
+       "total_tokens": 1762,
+       "cache_read_tokens": 1408,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:33.798Z",
+      "timestamp": "2026-11-29T19:13:36.817Z"
+     },
+     "after": 21
+    }
+   ],
+   "usage": {
+    "tool_call_count": 0,
+    "input_tokens": 16159,
+    "output_tokens": 977,
+    "total_tokens": 17136,
+    "cache_read_tokens": 2816,
+    "input_includes_cache": true,
+    "models": [
+     {
+      "model": "xai/grok-4.6",
+      "calls": 3,
+      "input_tokens": 16159,
+      "output_tokens": 977,
+      "cache_read_tokens": 2816,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 3
+    }
+   }
+  }
+ ]
+}
