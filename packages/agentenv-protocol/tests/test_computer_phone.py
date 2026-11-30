@@ -43,6 +43,7 @@ def test_half_the_phone_group_is_refused():
 @pytest.mark.parametrize("features, error", [
     ({"keys": "all"}, "a touch screen's keys are listed and leave out Power"),
     ({"keys": ("Enter", "AudioVolumeUp")}, "a touch screen's keys are listed and leave out Power"),
+    ({"buttons": ("left", "right")}, r"a touch screen's buttons are \('left',\), a tap, got \('left', 'right'\)"),
     ({"phone_buttons": ()}, "phone_buttons is a tuple of distinct buttons"),
     ({"phone_buttons": ("back", "menu")}, r"phone_buttons is a tuple .*, got \('back', 'menu'\)"),
     ({"phone_buttons": ("back", "back")}, "phone_buttons is a tuple of distinct buttons"),
@@ -50,6 +51,11 @@ def test_half_the_phone_group_is_refused():
 def test_a_touch_screens_features_are_checked_when_the_class_is_defined(features, error):
     with pytest.raises(TypeError, match=error):
         type("Driver", (PhoneFake,), features)
+
+
+def test_a_touch_screen_with_a_pointer_is_refused():
+    with pytest.raises(TypeError, match="a touch screen has no pointer: leave out the pointer group"):
+        type("Driver", (FakeDriver,), {"screen_kind": "touch", "keys": ("Enter",), "buttons": ("left",)})
 
 
 @pytest.mark.asyncio
@@ -72,7 +78,7 @@ async def test_the_phone_tools_reach_the_driver_and_a_button_the_card_doesnt_lis
     driver = NoPower()
     async with mcp_session(driver) as session:
         back = await session.call_tool("computer_button", {"button": "back"})
-        opened = await session.call_tool("computer_open", {"target": "com.android.settings", "screenshot": True})
+        opened = await session.call_tool("computer_open", {"target": " com.android.settings ", "screenshot": True})
         power = await session.call_tool("computer_button", {"button": "power"})
         blank = await session.call_tool("computer_open", {"target": " "})
 
@@ -89,8 +95,10 @@ async def test_a_phones_skill_says_input_is_touch_names_its_buttons_and_androids
     skill_md = await _skill(PhoneFake())
     input_part = skill_md.partition("## Input")[2].partition("## Shortcuts")[0]
     shortcuts = skill_md.partition("## Shortcuts")[2]
+    assert "- Android 13 (amd64), a touch screen." in skill_md and "desktop session" not in skill_md
+    assert "look, then tap, swipe and type on what the screen shows." in skill_md
     assert "- Input is touch: `computer_click` taps" in input_part and "Input is foreground" not in skill_md
-    assert "- Up to 1 taps in one `computer_click`." in input_part and "- Buttons:" not in input_part
+    assert "- Up to 1 tap in one `computer_click`." in input_part and "- Buttons:" not in input_part
     assert "- The phone's buttons, through `computer_button`: back, home, recents, power, volume_up, volume_down." \
         in input_part
     assert "`back` goes back a screen" in shortcuts and "Swipe down from the top edge" in shortcuts
@@ -125,6 +133,7 @@ async def test_a_desktop_skill_keeps_its_wording_and_names_no_phone():
     assert ("- Input is foreground: it goes to the focused window and moves the pointer, as a person's would."
             in skill_md)
     assert "- Buttons: left, right, middle; up to 3 clicks" in skill_md
+    assert "look, then click, type and press keys on what the screen shows." in skill_md
     assert "computer_button" not in skill_md and "Input is touch" not in skill_md
 
 

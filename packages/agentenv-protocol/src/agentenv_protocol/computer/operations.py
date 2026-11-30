@@ -46,6 +46,10 @@ GROUPS = {
 }
 #: The phone's own buttons, which are not keys: ``computer_button`` presses them.
 PHONE_BUTTONS = ("back", "home", "recents", "power", "volume_up", "volume_down")
+#: The W3C keys a touch screen's ``keys`` leave out, by the phone button that does their work, so each thing has one
+#: way; mute goes with ``volume_down``, which turns the sound down to nothing.
+BUTTON_KEYS = {"power": ("Power", "PowerOff"), "volume_up": ("AudioVolumeUp",),
+               "volume_down": ("AudioVolumeDown", "AudioVolumeMute")}
 OPTIONAL = ("set_display", "run_in_session", "write_files", "read_files", "record")
 INPUT = frozenset({"click", "drag", "scroll", "type_text", "press", "pointer_move", "pointer_down", "pointer_up",
                    "key_down", "key_up", "navigate", "history", "tabs", "dialog", "upload", "phone_button",

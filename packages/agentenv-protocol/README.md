@@ -766,8 +766,9 @@ reserved, and a class that names it is refused. agent-env's `computer_driver` en
 - **The computer skill.** `computer/v1` declares the seven tools, its params the driver's
   features, among them `screen`: `desktop`, `page` for a driver whose screen is a website
   browser's active tab, which a computer env pairs with exactly one website browser, or `touch` for a phone's,
-  whose `keys` are listed and leave out Power and the volume keys, since its buttons are `computer_button`'s; its
-  skill says input is touch, and on Android names the phone's ways around. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
+  whose `keys` are listed and leave out Power and the volume keys, since its buttons are `computer_button`'s, and
+  which has no pointer: its `buttons` are `("left",)`, a tap, and it declares no pointer group. Its skill says
+  input is touch, and on Android names the phone's ways around. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
   class): a SKILL.md written from the computer as it booted (its platform, session user and home,
   the live screen size, what its input takes, its platform's shortcuts, a distribution's where it
   has its own, as Omarchy does) and ending with the driver class's `notes`, markdown for what its
