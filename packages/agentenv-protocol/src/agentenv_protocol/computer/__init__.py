@@ -47,6 +47,7 @@ from .errors import (
     Unsupported,
 )
 from .operations import (
+    PHONE_BUTTONS,
     Display,
     Effect,
     ExecResult,
@@ -66,6 +67,8 @@ from .operations import (
     key_up,
     navigate,
     page_state,
+    phone_button,
+    phone_open,
     pointer_down,
     pointer_move,
     pointer_position,
@@ -94,6 +97,7 @@ if TYPE_CHECKING:
         COMPUTER_EXEC,
         COMPUTER_KEYBOARD,
         COMPUTER_PAGE,
+        COMPUTER_PHONE,
         COMPUTER_POINTER,
         COMPUTER_READY,
         COMPUTER_RECORDING,
@@ -110,7 +114,7 @@ if TYPE_CHECKING:
 _ON_USE = {
     "driver": ("ComputerDriverEnvironment", "computer_driver", "DEFAULT_IDENTITY", "DriverDeclaration"),
     "card": ("COMPUTER", "COMPUTER_READY", "COMPUTER_DISPLAY", "COMPUTER_SPACES", "COMPUTER_POINTER",
-             "COMPUTER_KEYBOARD", "COMPUTER_PAGE", "COMPUTER_EXEC", "COMPUTER_RECORDING"),
+             "COMPUTER_KEYBOARD", "COMPUTER_PAGE", "COMPUTER_PHONE", "COMPUTER_EXEC", "COMPUTER_RECORDING"),
     "recording": ("Recording", "RecordHints", "RecordedFrame", "RecordedSegment", "frames_in_thread"),
     "_macos": ("MacOSDriver",),
     "_x11": ("X11Driver",),
@@ -138,7 +142,7 @@ __all__ = [
     "PRINTABLE_KEYS",
     "display", "set_display", "capture", "click", "drag", "scroll", "type_text", "press",
     "pointer_move", "pointer_down", "pointer_up", "pointer_position", "key_down", "key_up",
-    "navigate", "history", "tabs", "dialog", "upload", "page_state",
+    "navigate", "history", "tabs", "dialog", "upload", "page_state", "phone_button", "phone_open", "PHONE_BUTTONS",
     "run_in_session", "write_files", "read_files", "record", "Recording", "RecordHints", "RecordedFrame",
     "RecordedSegment", "frames_in_thread", "RecordingManifest", "ManifestSegment",
     "ComputerError", "InvalidArgument", "OutOfBounds", "StaleFrame", "InputBusy", "PermissionDenied", "Unsupported",
@@ -146,5 +150,5 @@ __all__ = [
     "DeliveryFailed",
     "Internal",
     "COMPUTER", "COMPUTER_READY", "COMPUTER_DISPLAY", "COMPUTER_SPACES", "COMPUTER_POINTER", "COMPUTER_KEYBOARD",
-    "COMPUTER_PAGE", "COMPUTER_EXEC", "COMPUTER_RECORDING",
+    "COMPUTER_PAGE", "COMPUTER_PHONE", "COMPUTER_EXEC", "COMPUTER_RECORDING",
 ]

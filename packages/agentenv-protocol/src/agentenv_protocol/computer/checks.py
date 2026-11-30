@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from ..errors import AgentEnvError
 from .dataplane import RELATIVE_PATHS
 from .keys import canonical
-from .operations import declared
+from .operations import PHONE_BUTTONS, declared
 from .recording import check_recording
 from .settings import MAX_SCREENSHOT_DELAY_MS, ComputerSettings
 
@@ -15,6 +15,9 @@ BUTTONS = ("left", "right", "middle", "back", "forward")
 #: Where a driver runs, its card's ``placement``: inside its computer, the default, or beside a device it reaches.
 PLACEMENTS = ("inside", "beside")
 DEFAULT_PLACEMENT = "inside"
+SCREEN_KINDS = ("desktop", "page", "touch")
+#: The keys a touch screen's driver leaves out, since ``computer_button`` presses the device's buttons.
+BUTTON_KEYS = ("Power", "PowerOff", "AudioVolumeUp", "AudioVolumeDown", "AudioVolumeMute")
 
 
 def placement_problem(placement: object) -> str | None:
@@ -56,8 +59,15 @@ def check_features(cls: type) -> None:
             problems.append(f"keys: {e.message}")
     if not (isinstance(cls.Settings, type) and issubclass(cls.Settings, ComputerSettings)):
         problems.append(f"Settings is ComputerSettings or a subclass of it, got {cls.Settings!r}")
-    if cls.screen_kind not in ("desktop", "page"):
-        problems.append(f"screen_kind is desktop or page, got {cls.screen_kind!r}")
+    if cls.screen_kind not in SCREEN_KINDS:
+        problems.append(f"screen_kind is desktop, page or touch, got {cls.screen_kind!r}")
+    elif cls.screen_kind == "touch" and (cls.keys == "all" or set(cls.keys) & set(BUTTON_KEYS)):
+        problems.append(f"a touch screen's keys are listed and leave out {', '.join(BUTTON_KEYS)}: "
+                        "computer_button presses the device's buttons")
+    buttons = cls.phone_buttons
+    if not (isinstance(buttons, tuple) and buttons and set(buttons) <= set(PHONE_BUTTONS)
+            and len(set(buttons)) == len(buttons)):
+        problems.append(f"phone_buttons is a tuple of distinct buttons from {list(PHONE_BUTTONS)}, got {buttons!r}")
     if problem := placement_problem(cls.placement):
         problems.append(problem)
     try:

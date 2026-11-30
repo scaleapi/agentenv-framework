@@ -118,7 +118,7 @@ def test_unknown_predicates_are_refused():
     ({"keys": ("enter",)}, "keys are W3C key values in their W3C case"),
     ({"keys": ("Return",)}, "keys: 'Return' is not a W3C key value"),
     ({"display_modes": ((10, 10),)}, "display_modes and @set_display come together"),
-    ({"screen_kind": "tablet"}, "screen_kind is desktop or page, got 'tablet'"),
+    ({"screen_kind": "tablet"}, "screen_kind is desktop, page or touch, got 'tablet'"),
     ({"placement": "provider"}, "placement provider, a driver its device's provider serves, isn't supported yet"),
     ({"default_data_paths": "Download"}, "default_data_paths is a tuple of normalized paths relative to the session "
                                          "user's home, got 'Download'"),

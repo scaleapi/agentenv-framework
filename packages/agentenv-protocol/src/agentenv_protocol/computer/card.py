@@ -19,6 +19,7 @@ COMPUTER_SPACES = "urn:agentenv:computer-spaces/v1"
 COMPUTER_POINTER = "urn:agentenv:computer-pointer/v1"
 COMPUTER_KEYBOARD = "urn:agentenv:computer-keyboard/v1"
 COMPUTER_PAGE = "urn:agentenv:computer-page/v1"
+COMPUTER_PHONE = "urn:agentenv:computer-phone/v1"
 COMPUTER_EXEC = "urn:agentenv:computer-exec/v1"
 COMPUTER_RECORDING = "urn:agentenv:computer-recording/v1"
 
@@ -33,6 +34,7 @@ GROUP_TOOLS = {
                 "computer_pointer_list"),
     "keyboard": ("computer_keyboard_down", "computer_keyboard_up"),
     "page": ("computer_navigate", "computer_history", "computer_tabs", "computer_dialog", "computer_upload"),
+    "phone": ("computer_button", "computer_open"),
 }
 #: The tools whose description names the default coordinate space.
 POINT_TOOLS = ("computer_screenshot", "computer_click", "computer_drag", "computer_scroll", "computer_pointer_move",
@@ -115,6 +117,11 @@ def declared_extensions(driver: ComputerDriverEnvironment) -> list[EnvironmentEx
                                            "computer_navigate, computer_history, computer_tabs, computer_dialog and "
                                            "computer_upload; each frame names the page it shows.",
             params={"uploads": "~/Uploads"}))
+    if driver.has("phone"):
+        declared.append(EnvironmentExtension(
+            uri=COMPUTER_PHONE, description="The phone tools, for a touch screen with buttons of its own: "
+                                            "computer_button presses one, computer_open opens an app or a link.",
+            params={"phone_buttons": list(driver.phone_buttons)}))
     intake = IntakeDeclaration(get=[IntakeFormat(part="file", format="file-tree")])
     if driver.has("write_files"):
         intake.add = [IntakeFormat(part="file", format="file-tree", load="additive")]
