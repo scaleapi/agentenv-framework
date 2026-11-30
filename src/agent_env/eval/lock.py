@@ -66,7 +66,7 @@ class UnreadRef:
 @dataclass
 class TaskLock:
     """One task's part of the intent: its version, ``floating`` when the eval named none and this one was its latest
-    when planned; the ``sha256:`` hash of its content; ``reads``, every entity version its refs reach, the children a
+    when planned; the ``sha256:`` hash of its content without its id and version; ``reads``, every entity version its refs reach, the children a
     composite entity loads included; ``unread``, the refs it names that weren't read; and ``undeclared_steps``, the
     steps whose types declare no refs, whose reads aren't known."""
 

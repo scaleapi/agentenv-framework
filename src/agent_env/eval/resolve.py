@@ -70,7 +70,10 @@ def resolve(tasks: Sequence[tuple[Task, bool]], user_overrides: Mapping[str, Any
 
 
 def content_hash(task: Task) -> str:
-    return "sha256:" + hashlib.sha256(canonical_json(task.to_dict())).hexdigest()
+    """A hash of what the task runs, without its id and version, which its lock records beside it: a version that
+    republishes the same content hashes the same."""
+    content = {key: value for key, value in task.to_dict().items() if key not in ("id", "version")}
+    return "sha256:" + hashlib.sha256(canonical_json(content)).hexdigest()
 
 
 def intent_lock(user_overrides: Mapping[str, Any], *, agent_model: Optional[str] = None,

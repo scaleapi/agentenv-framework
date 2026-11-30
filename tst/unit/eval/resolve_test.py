@@ -144,6 +144,14 @@ def test_a_task_pins_what_it_reads_at_its_latest_and_records_the_children_those_
     assert lock.content_hash == content_hash(_task()) and lock.content_hash.startswith("sha256:")
 
 
+def test_the_content_hash_names_what_a_task_runs_not_its_id_or_version():
+    task = _task()
+    republished = Task(id="other", version=7, steps=task.steps)
+    changed = _task("t", DeployEnvTaskStep(id="env", version=None, env_id="office"))
+
+    assert content_hash(task) == content_hash(republished) != content_hash(changed)
+
+
 def test_a_child_stored_without_a_version_is_pinned_and_read_at_its_pin(local_stores):
     _office()
     docs = get_config().get_document_store()
