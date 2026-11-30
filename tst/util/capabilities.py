@@ -86,6 +86,9 @@ OMARCHY_IMAGE = "omarchy_image"
 #: ``AGENTENV_E2E_AGENT_IMAGES`` names one per agent (``claude-code=<tag>,codex=<tag>``): no CI job builds agent images.
 AGENT_CLOCK_IMAGE = "agent_clock_image"
 AGENT_CLOCK_IMAGES_ENV = "AGENTENV_E2E_AGENT_IMAGES"
+#: The CoreWeave GPU smoke tests run on the GPUs ``agent_gpu`` and ``container_gpu`` in
+#: ``[sandbox.providers.coreweave.config]`` ask for, which a config that leaves them out doesn't pay for.
+COREWEAVE_GPU = "coreweave_gpu"
 #: The shipped Omarchy base, whose source the capability looks for.
 OMARCHY_ARTIFACT = Path(__file__).parents[2] / "src" / "agent_env" / "computers" / "artifacts" / "omarchy-4.5" / "artifact.toml"
 
@@ -178,6 +181,21 @@ def skip_without_remote_sandbox(provider: str) -> pytest.MarkDecorator:
     return pytest.mark.skipif(
         not remote_sandbox_is_available(provider),
         reason=missing_capability_reason(REMOTE_SANDBOX),
+    )
+
+
+def skip_without_coreweave_gpu(*settings: str) -> pytest.MarkDecorator:
+    """Collection-time ``skipif`` for a CoreWeave test that needs a GPU one of ``settings`` asks for; where CoreWeave
+    itself can't be built, the skip is ``remote_sandbox``'s, as the rest of its smoke tests' is."""
+    if not remote_sandbox_is_available("coreweave"):
+        return skip_without_remote_sandbox("coreweave")
+    from agent_env.config import get_config
+
+    coreweave = get_config().section("sandbox").get("providers", {}).get("coreweave", {})
+    config = coreweave.get("config", {}) if isinstance(coreweave, dict) else {}
+    return pytest.mark.skipif(
+        not any(config.get(setting) for setting in settings),
+        reason=missing_capability_reason(COREWEAVE_GPU),
     )
 
 
