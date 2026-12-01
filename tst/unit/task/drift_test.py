@@ -234,6 +234,52 @@ def test_a_judge_that_read_more_turns_of_the_same_formats_read_the_same_thing():
     assert compare(_records(), _changed(change)).differences == []
 
 
+HASHED = {"sha256": "f" * 64, "bytes": 4096}
+
+
+@pytest.mark.parametrize("summary, rows", [(["atif/1@1"], []), (["atif/1@1", "native-stream"], [
+    ("trajectory formats a judge read", SOFT)])], ids=["the same formats", "another format too"])
+def test_a_long_conversations_formats_are_compared_by_their_summary_when_its_turns_are_kept_as_a_hash(summary, rows):
+    def change(records):
+        records.lock.verifiers["score"].graded_settings.update(trajectory_sources=HASHED,
+                                                               trajectory_formats_read=summary)
+
+    comparison = compare(_records(), _changed(change))
+    assert [(d.row, d.drift) for d in comparison.differences] == rows and comparison.not_compared == []
+
+
+def test_formats_kept_only_as_a_hash_arent_compared_and_the_listing_says_so():
+    def change(records):
+        records.lock.verifiers["score"].graded_settings["trajectory_sources"] = HASHED
+
+    comparison = compare(_records(), _changed(change))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == ["the trajectory formats verifier score read in attempt 0 of second: its record "
+                                       "keeps only a hash of them"]
+
+
+@pytest.mark.parametrize("override, rows", [(["atif/1"], []), ([], [("trajectory formats prescribed", HARD)])],
+                         ids=["the same formats", "other formats"])
+def test_an_attempt_recorded_before_its_prescribed_formats_is_compared_by_its_override_of_them(override, rows):
+    def change(records):
+        records.lock.intent.trajectory_formats = None
+        records.lock.intent.overrides["trajectory_formats"] = override
+
+    assert [(d.row, d.drift) for d in compare(_records(), _changed(change)).differences] == rows
+
+
+def test_an_attempt_that_records_neither_its_prescribed_formats_nor_an_override_isnt_compared_on_them():
+    def change(records):
+        records.lock.intent.trajectory_formats = None
+
+    comparison = compare(_records(), _changed(change))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == ["the trajectory formats attempt 0 of second prescribed: it records neither them "
+                                       "nor an override of them"]
+
+
 def test_a_change_the_overrides_made_to_a_judge_is_its_settings_hard_and_their_names_never():
     def change(records):
         verifier = records.lock.verifiers["score"]

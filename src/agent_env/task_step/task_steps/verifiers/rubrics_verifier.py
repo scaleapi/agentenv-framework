@@ -61,10 +61,12 @@ from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, ag
 from agent_env.task_step.task_steps.verifiers.verifier import (
     JUDGE_ENDPOINT_HOST_SETTING,
     OVERRIDDEN_SETTING,
+    TRAJECTORY_FORMATS_READ_SETTING,
     TRAJECTORY_SOURCES_SETTING,
     VERIFICATIONS_KEY,
     Verification,
     VerifierTaskStep,
+    trajectory_formats_read,
 )
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import (
     agent_error_text,
@@ -1041,6 +1043,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 settings[JUDGE_ENDPOINT_HOST_SETTING] = judge.endpoint_host
         if judge is not None and judge.sources:
             settings[TRAJECTORY_SOURCES_SETTING] = list(judge.sources)
+            settings[TRAJECTORY_FORMATS_READ_SETTING] = trajectory_formats_read(judge.sources)
         asked, bar = values.get("judge_samples"), values.get("min_judge_agreement")
         if not self._spec().samplable:
             # A run-wide judge_samples reaches every judge; one whose format can't take it grades once.
