@@ -1,0 +1,103 @@
+"""What a run's colleagues spent: the calls an env's gateway makes to its triggers' executors, which no step prompts,
+so no step's turns count them.
+
+Each env's gateway lists every such call with the usage it reported (``GET /triggers/usage``). A step that reads the
+env's triggers as it ends (``prompt_agent``, ``always_on``) and the run's teardown write that list as one ``colleague``
+entry per env and gateway boot into the context's step usage, under the ``register_env_triggers`` step that set its
+executors up; every step's completion takes the context's colleague entries into the ledger with its own, and the
+teardown writes its own there (``teardown.tear_down``). Each write is the whole list so far, so it replaces the one
+before (``ledger.merged``): a call counts once whoever writes it, and a gateway a retry redeployed, with a boot of its
+own, is kept beside the first."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Optional
+
+from agent_env.a2a_agent.protocol import read_usage
+from agent_env.config.model import UsageRole
+from agent_env.config.model_pricing import PriceSource, configured_prices
+from agent_env.env.gateway.constants import EXT_TRIGGERS_URI
+from agent_env.task_step.usage import STEP_USAGE_KEY, RoleUsage, UsageEntry, unreported
+
+if TYPE_CHECKING:
+    from agent_env.env.env import DeployedEnv
+    from agent_env.task_step.context import TaskStepContext
+
+logger = logging.getLogger(__name__)
+
+#: How long each env's list may take to read, in seconds.
+READ_TIMEOUT_SECONDS = 15
+
+
+def colleague_entry(calls: Iterable[Mapping], *, gateway_boot: str, env_id: str, endpoint_host: Optional[str],
+                    prices: PriceSource) -> Optional[UsageEntry]:
+    """One env gateway's executor calls as one ``colleague`` entry: each call's usage read as its executor reported it
+    (``read_usage``), one that reported none counted as a call of unknown usage, which makes the entry a lower bound,
+    never $0; priced as any role's turns are, by model where the executors gave their counts by model. It has no
+    attempt, since it holds the gateway's calls whichever attempt made them. None when there were no calls."""
+    role = RoleUsage(UsageRole.COLLEAGUE.value, endpoint_host=endpoint_host, attempt=None)
+    for call in calls:
+        usage, unparsed = read_usage(call.get("usage"))
+        role.add(usage if usage is not None else unreported(), unparsed)
+    if not role.turns:
+        return None
+    entry = role.entry(prices)
+    entry["env_id"] = env_id
+    entry["gateway_boot"] = gateway_boot
+    return entry
+
+
+async def record_colleague_usage(context: TaskStepContext, envs: Sequence[DeployedEnv]) -> list[dict]:
+    """Write each of ``envs``' colleagues' usage so far (``colleague_entry``) into ``context``'s step usage, under the
+    ``register_env_triggers`` step that set its executors up, and return them as ledger entries, each naming that step.
+    An env no such step set executors up on, or whose gateway doesn't list its calls, is skipped; a read that fails is
+    logged. Never raises."""
+    registrations = _registrations(context)
+    written = []
+    for env in envs:
+        registration = registrations.get(env.env_id)
+        if registration is None or not env.supports(EXT_TRIGGERS_URI, "usage"):
+            continue
+        try:
+            report = await env.invoke(EXT_TRIGGERS_URI, "usage", timeout=READ_TIMEOUT_SECONDS)
+            entry = colleague_entry(report.get("calls") or [], gateway_boot=str(report.get("boot")),
+                                    env_id=env.env_id, endpoint_host=_executors_host(context, registration),
+                                    prices=configured_prices())
+        except Exception as e:  # noqa: BLE001 - a colleague's usage never fails its step or the teardown
+            logger.warning("the colleague usage on env %s wasn't read: %s", env.env_id, e)
+            continue
+        if entry is not None:
+            _keep(context, registration["step_id"], entry)
+            written.append({**entry, "step_id": registration["step_id"]})
+    return written
+
+
+def _registrations(context: TaskStepContext) -> dict[str, dict]:
+    """Each env's first ``register_env_triggers`` record that set executors up, by env id."""
+    found: dict[str, dict] = {}
+    for registration in context.metadata.get("env_trigger_registrations") or []:
+        if (isinstance(registration, dict) and registration.get("env_id") and registration.get("step_id")
+                and _executor_names(registration)):
+            found.setdefault(registration["env_id"], registration)
+    return found
+
+
+def _executor_names(registration: dict) -> set[str]:
+    return {name for name in (registration.get("executor_agent_name"), *(registration.get("executor_agent_names")
+                                                                         or ())) if name}
+
+
+def _executors_host(context: TaskStepContext, registration: dict) -> Optional[str]:
+    """The host of the model endpoint the registration's executors were given, when they share one."""
+    names = _executor_names(registration)
+    hosts = {agent.model_endpoint_host for agent in context.deployed_agents if agent.agent_name in names}
+    return hosts.pop() if len(hosts) == 1 else None
+
+
+def _keep(context: TaskStepContext, step_id: str, entry: UsageEntry) -> None:
+    """``entry`` in ``step_id``'s step usage, in place of that gateway's earlier one."""
+    kept = context.metadata.setdefault(STEP_USAGE_KEY, {}).setdefault(step_id, [])
+    kept[:] = [*(e for e in kept if not (e.get("role") == entry["role"]
+                                         and e.get("gateway_boot") == entry["gateway_boot"])), entry]

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Self, TypeVar
 
 from agent_env.store.base import NotFoundError
 from agent_env.config import get_config
+from agent_env.config.model import UsageRole
 from agent_env.store.document_store import DocumentStore, DuplicateKeyError, Filter, Lte, Ne, Sort, SortKey, UnknownDocumentTypeError, UpdateSpec, VersionedEntityStore, VersionedEntityStoreCache, compare_and_swap
 from agent_env.store.query import QueryBuilder, to_document_query
 from agent_env.task.step_journal import (
@@ -368,8 +369,9 @@ _STEP_USAGE_PATH = f"context.metadata.{STEP_USAGE_KEY}"
 
 
 def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[dict]:
-    """``step_id``'s ledger entries as its completion leaves them in the stored context: the document's step usage
-    with the step's diff applied, the diff's writes to it or to a parent of it."""
+    """``step_id``'s ledger entries as its completion leaves them in the stored context, the document's step usage with
+    the step's diff applied (the diff's writes to it or to a parent of it), and the context's colleague entries, which
+    a step records under the step that set its env's executors up (``task_step.colleagues``)."""
     def touches(path: str) -> bool:
         return path == _STEP_USAGE_PATH or path.startswith(_STEP_USAGE_PATH + ".") or _STEP_USAGE_PATH.startswith(
             path + ".")
@@ -382,7 +384,10 @@ def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[
         add_to_sets={p: v for p, v in ops.add_to_sets.items() if touches(p)},
     ))
     step_usage = _get_path(scratch, _STEP_USAGE_PATH)
-    return entries_of({step_id: step_usage.get(step_id)} if isinstance(step_usage, dict) else None)
+    if not isinstance(step_usage, dict):
+        return []
+    colleagues = [entry for entry in entries_of(step_usage) if entry.get("role") == UsageRole.COLLEAGUE]
+    return [*entries_of({step_id: step_usage.get(step_id)}), *colleagues]
 
 
 class TaskInstanceStore:
@@ -968,6 +973,17 @@ class TaskInstanceStore:
         compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
                          counter_field=_REV)
 
+    def record_usage_sync(self, instance_id: str, entries: list[dict]) -> None:
+        """Merge ``entries``, finished usage entries each naming its ``step_id``, into ``instance_id``'s ledger alone,
+        by attempt, step and role (``ledger.merged``), so one sent again replaces itself: usage a run spent outside
+        its steps' own writes, as its colleagues' (``task_step.colleagues``) or an embedder's chat with its agent."""
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            spent = ledger_fields(doc, entries)
+            return UpdateSpec(set=spent) if spent else None
+
+        compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
+                         counter_field=_REV)
+
     def _end_write(self, instance_id: str, usage: list[dict], fields: Callable[[dict], dict], *,
                    owns: Callable[[dict], bool], also: Callable[[dict], dict] | None = None) -> None:
         """A write that ends a run or an attempt, a CAS: ``fields`` of the document when ``owns`` it, ``also``'s whatever
@@ -1139,6 +1155,16 @@ async def record_running_usage(instance_id: str, usage: list[dict]) -> bool:
         return True
     except Exception:
         logger.warning("Failed to record running usage for instance_id=%s", instance_id, exc_info=True)
+        return False
+
+
+async def record_usage(instance_id: str, entries: list[dict]) -> bool:
+    """Async ``TaskInstanceStore.record_usage_sync``; whether it was written. A store error is logged, not raised."""
+    try:
+        await asyncio.to_thread(get_task_instance_store().record_usage_sync, instance_id, entries)
+        return True
+    except Exception:
+        logger.warning("Failed to record usage for instance_id=%s", instance_id, exc_info=True)
         return False
 
 

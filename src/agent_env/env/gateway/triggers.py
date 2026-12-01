@@ -13,6 +13,7 @@ import logging
 import math
 import random
 import re
+import secrets
 import uuid
 from collections import deque
 from datetime import datetime, time, timedelta, timezone, tzinfo
@@ -464,6 +465,9 @@ class TriggerEngine:
         # One turn at a time per executor conversation (its URL and context id): fires of one trigger running side by
         # side would otherwise resume the same session at once.
         self._executor_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        # Every call made to an executor, with the usage it reported (`usage`), under this engine's own id.
+        self._executor_usage: list[dict] = []
+        self._usage_boot = secrets.token_hex(6)
 
     def register(self, body: Any) -> dict:
         """Additively add each trigger by id (idempotent upsert; conflicting id or bad shape -> 400); watch_roles and
@@ -571,7 +575,8 @@ class TriggerEngine:
         return {"ok": True, "removed": removed}
 
     def clear(self) -> dict:
-        """Full reset — triggers, config, and the event log (setup/testing only; never mid-task)."""
+        """Full reset — triggers, config, and the event log (setup/testing only; never mid-task). The executor calls
+        made so far stay in ``usage``: they were spent."""
         for task in list(self._tasks):
             task.cancel()
         self._tasks.clear()
@@ -983,6 +988,12 @@ class TriggerEngine:
             "events": events,
             "events_dropped": max(0, self._seq - len(events)),
         }
+
+    def usage(self) -> dict:
+        """Every call made to an executor so far (GET /triggers/usage): each one's ``role``, the executor's, and the
+        ``usage`` its final message reported, as it sent it, None when it reported none or no reply was read; ``boot``
+        is this engine's own id, so a reader that keeps the calls by it tells a restarted gateway's apart."""
+        return {"boot": self._usage_boot, "calls": [dict(call) for call in self._executor_usage]}
 
     def on_tool_call(self, role: str, name: str, arguments: dict,
                      result: Any) -> tuple[list[asyncio.Task], float | None]:
@@ -1755,8 +1766,18 @@ class TriggerEngine:
             moved.cancel()
 
     async def _call_executor(self, executor: dict | None, instruction: str, context_id: str) -> str | None:
+        """The executor's reply to ``instruction``, None when it gave none in time; the call and the usage its final
+        message reported go into ``usage`` however it ends, a call whose usage never came back included."""
         if executor is None:
             return None
+        reported: list[Any] = []
+        try:
+            return await self._send_to_executor(executor, instruction, context_id, reported)
+        finally:
+            self._executor_usage.append({"role": executor["role"], "usage": reported[-1] if reported else None})
+
+    async def _send_to_executor(self, executor: dict, instruction: str, context_id: str,
+                                reported: list[Any]) -> str | None:
         url = f"{executor['a2a_url']}/a2a"
         deadline = asyncio.get_running_loop().time() + executor["timeout_seconds"]
         async with httpx.AsyncClient(timeout=_EXECUTOR_HTTP_TIMEOUT_S) as client:
@@ -1787,9 +1808,11 @@ class TriggerEngine:
                                                     "method": "tasks/get", "params": {"id": task_id}})
                 poll.raise_for_status()
                 status = ((poll.json().get("result") or {}).get("status") or {})
+            parts = (status.get("message") or {}).get("parts") or []
+            reported.extend(p["data"]["usage"] for p in parts if p.get("kind") == "data"
+                            and isinstance(p.get("data"), dict) and p["data"].get("usage") is not None)
             if status.get("state") != "completed":
                 return None
-            parts = (status.get("message") or {}).get("parts") or []
             return "\n".join(p.get("text", "") for p in parts if p.get("kind") == "text")
 
     def _cancel(self, tid: str, trig: dict, **cause) -> None:

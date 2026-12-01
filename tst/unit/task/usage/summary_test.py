@@ -24,6 +24,19 @@ def _bounds(summary):
     return summary.bound, [share.bound for share in summary.shares]
 
 
+def test_the_roles_a_run_spends_outside_its_prompts_come_after_the_judge():
+    summary = summarize([
+        _entry("playground", "gpt-4.1-mini", 10, 1, 0.001),
+        _entry("colleague", "claude-sonnet-5-5", 20, 2, 0.002, attempt=None, step_id="triggers"),
+        _entry("judge", "gpt-4.1", 30, 3, 0.003),
+        _entry("validator", "gpt-4.1-nano", 40, 4, 0.004),
+        _entry("solver", "gpt-4.1-mini", 50, 5, 0.005),
+    ])
+
+    assert [share.role for share in summary.shares] == ["solver", "judge", "colleague", "validator", "playground"]
+    assert "; colleague claude-sonnet-5-5 $0.0020, 20 in, 2 out;" in cost_line(summary)
+
+
 def test_a_ledger_is_split_by_role_in_order_then_by_model_and_summed_across_steps():
     summary = summarize([
         _entry("judge", "claude-sonnet-4-6", 2900, 120, 0.0104),

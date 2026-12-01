@@ -56,6 +56,16 @@ class ModelRole(StrEnum):
         return "user simulator" if self is ModelRole.USER_SIMULATOR else self.value
 
 
+class UsageRole(StrEnum):
+    """A role a run's usage is recorded under that no ``[model.roles]`` key configures: an env trigger's executor,
+    which the env's gateway calls (``colleague``); a step that checks a run without grading it (``validator``); and a
+    chat an embedder holds with a run's agent outside its steps (``playground``)."""
+
+    COLLEAGUE = "colleague"
+    VALIDATOR = "validator"
+    PLAYGROUND = "playground"
+
+
 ROLE_SYNONYMS: dict[str, ModelRole] = {"agent": ModelRole.SOLVER, "user": ModelRole.USER_SIMULATOR}
 
 # What a run's overrides name for each role, read by the steps that call the role's model and by an eval's intent lock,

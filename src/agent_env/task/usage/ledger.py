@@ -24,13 +24,14 @@ def entries_of(step_usage: Optional[Mapping], step_ids: Optional[Collection[str]
 
 
 def _key(entry: dict) -> tuple:
-    return entry.get("attempt"), entry.get("step_id"), entry.get("role")
+    return entry.get("attempt"), entry.get("step_id"), entry.get("role"), entry.get("gateway_boot")
 
 
 def merged(ledger: list[dict], entries: list[dict]) -> list[dict]:
     """``ledger`` with ``entries`` in it. An entry replaces the one of its attempt, step and role: a step's entry is its
     sum so far, so a write sent again, or a later one of the same attempt, never counts twice. A retry or a resume
-    runs under a new attempt epoch, so its entries are new ones."""
+    runs under a new attempt epoch, so its entries are new ones. A colleague entry is one env gateway's executor calls
+    so far, kept by that gateway's ``gateway_boot`` too, so a gateway a retry redeployed adds its own."""
     out = list(ledger)
     at = {_key(entry): i for i, entry in enumerate(out)}
     for entry in entries:

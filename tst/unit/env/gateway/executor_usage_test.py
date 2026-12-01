@@ -1,0 +1,95 @@
+"""The gateway's list of every call made to a trigger's executor, with the usage its final message reported
+(``TriggerEngine.usage``, GET /triggers/usage), which a run's steps and teardown price as its colleagues' usage."""
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from agent_env.env.gateway import gateway as gw_mod
+from agent_env.env.gateway import triggers as triggers_mod
+from agent_env.env.gateway.clock import Clock
+from agent_env.env.gateway.constants import EXT_TRIGGERS_URI, GATEWAY_EXTENSIONS
+from agent_env.env.gateway.gateway import Gateway
+from agent_env.env.gateway.triggers import TriggerEngine
+from tst.unit.env.gateway.triggers_time_test import FakeNow, _FakeGateway
+
+EXECUTOR = {"a2a_url": "http://elias", "timeout_seconds": 5.0, "role": "elias"}
+_CLIENT = httpx.AsyncClient
+USAGE = {"input_tokens": 1200, "output_tokens": 80, "models": [
+    {"model": "claude-sonnet-5-5", "input_tokens": 1200, "output_tokens": 80}]}
+
+
+def _engine() -> TriggerEngine:
+    return TriggerEngine(_FakeGateway(Clock(now_fn=FakeNow())))
+
+
+def _executor_answers(monkeypatch, reply) -> None:
+    """The executor's A2A server, answering every request with ``reply(request)``."""
+    monkeypatch.setattr(triggers_mod.httpx, "AsyncClient",
+                        lambda **kwargs: _CLIENT(transport=httpx.MockTransport(reply), **kwargs))
+
+
+def _task(state: str, *parts: dict) -> httpx.Response:
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": "1", "result": {
+        "id": "task-1", "status": {"state": state, "message": {"role": "agent", "parts": list(parts)}}}})
+
+
+@pytest.mark.asyncio
+async def test_a_reply_and_the_usage_its_final_message_reported_are_kept(monkeypatch):
+    engine = _engine()
+    _executor_answers(monkeypatch, lambda request: _task(
+        "completed", {"kind": "text", "text": "Sure, I'll take it."}, {"kind": "data", "data": {"usage": USAGE}}))
+
+    reply = await engine._call_executor(EXECUTOR, "Reply to Dana", context_id="trigger-t1")
+
+    assert reply == "Sure, I'll take it."
+    assert engine.usage()["calls"] == [{"role": "elias", "usage": USAGE}]
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_ends_without_a_reply_is_kept_with_what_it_reported(monkeypatch):
+    engine = _engine()
+    _executor_answers(monkeypatch, lambda request: _task("failed", {"kind": "data", "data": {"usage": USAGE}}))
+    assert await engine._call_executor(EXECUTOR, "Reply", context_id="trigger-t1") is None
+
+    _executor_answers(monkeypatch, lambda request: httpx.Response(502))
+    with pytest.raises(httpx.HTTPStatusError):
+        await engine._call_executor(EXECUTOR, "Reply", context_id="trigger-t1")
+
+    _executor_answers(monkeypatch, lambda request: _task("completed", {"kind": "text", "text": "ok"}))
+    await engine._call_executor(EXECUTOR, "Reply", context_id="trigger-t1")
+
+    assert engine.usage()["calls"] == [{"role": "elias", "usage": USAGE}, {"role": "elias", "usage": None},
+                                       {"role": "elias", "usage": None}]
+
+
+@pytest.mark.asyncio
+async def test_a_cleared_engine_keeps_the_calls_made_and_its_boot(monkeypatch):
+    engine = _engine()
+    _executor_answers(monkeypatch, lambda request: _task(
+        "completed", {"kind": "text", "text": "ok"}, {"kind": "data", "data": {"usage": USAGE}}))
+    await engine._call_executor(EXECUTOR, "Reply", context_id="trigger-t1")
+    before = engine.usage()
+
+    engine.clear()
+
+    assert engine.usage() == before and len(before["calls"]) == 1
+    assert _engine().usage()["boot"] != before["boot"]
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_serves_the_list_and_its_card_offers_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(gw_mod, "GATEWAY_TRAJECTORY_FILE", str(tmp_path / "trajectory.jsonl"))
+    gw = Gateway(host="127.0.0.1", port=0, server_name="AgentEnvGateway", internal_mcp_servers=[])
+    try:
+        gw._trigger_engine._executor_usage.append({"role": "elias", "usage": USAGE})
+        transport = httpx.ASGITransport(app=gw._mcp.streamable_http_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+            served = (await client.get("/triggers/usage")).json()
+    finally:
+        gw._close_trajectory_file()
+
+    assert served == {"boot": gw._trigger_engine.usage()["boot"], "calls": [{"role": "elias", "usage": USAGE}]}
+    [triggers] = [ext for ext in GATEWAY_EXTENSIONS if ext["uri"] == EXT_TRIGGERS_URI]
+    assert triggers["params"]["methods"]["usage"] == {
+        "method": "GET", "endpoint": "/triggers/usage", "request": {"type": "object", "properties": {}}}

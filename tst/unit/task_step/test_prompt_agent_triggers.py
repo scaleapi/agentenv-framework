@@ -255,6 +255,30 @@ async def test_capture_uploads_state_and_records_summary():
 
 
 @pytest.mark.asyncio
+async def test_a_capture_records_what_the_envs_executors_spent_under_the_step_that_set_them_up():
+    usage = {"boot": "b1", "calls": [{"role": "elias", "usage": {"input_tokens": 1000, "output_tokens": 100}},
+                                     {"role": "elias", "usage": None}]}
+
+    async def fake_get(self, url, timeout, params=None, headers=None):
+        if url.endswith("/clock/state"):
+            return _resp(200, _CLOCK)
+        return _resp(200, usage if url.endswith("/triggers/usage") else _STATE)
+
+    ctx = TaskStepContext(
+        deployed_envs=[_env("env-a", "http://gw-a")], deployed_agents=[], instance_id="inst-1",
+        metadata={"env_trigger_registrations": [
+            {"step_id": "reg-1", "env_id": "env-a", "added": ["v6-rate"], "executor_agent_name": "elias"}]})
+
+    _, cfg_patch = _patched_store()
+    with patch.object(httpx.AsyncClient, "get", fake_get), cfg_patch:
+        await _capture_step()._persist_env_trigger_state(ctx)
+
+    [entry] = ctx.metadata["step_usage"]["reg-1"]
+    assert (entry["role"], entry["turns"], entry["input_tokens"], entry["partial"], entry["gateway_boot"]) == (
+        "colleague", 2, 1000, True, "b1")
+
+
+@pytest.mark.asyncio
 async def test_capture_is_kept_under_the_fixture_prefix():
     async def fake_get(self, url, timeout, params=None, headers=None):
         return _resp(200, _CLOCK if url.endswith("/clock/state") else _STATE)

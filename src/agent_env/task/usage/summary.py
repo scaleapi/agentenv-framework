@@ -12,14 +12,14 @@ from enum import StrEnum
 from functools import reduce
 from typing import TYPE_CHECKING, Any
 
-from agent_env.config.model import ModelRole
+from agent_env.config.model import ModelRole, UsageRole
 from agent_env.config.model_pricing import Assumed, Errs
 
 if TYPE_CHECKING:
     from agent_env.task_step.usage import ModelEntry, UsageEntry
 
 # The order roles are shown in; any other comes after them.
-_ROLES = tuple(role.value for role in ModelRole)
+_ROLES = tuple(role.value for role in (*ModelRole, *UsageRole))
 
 
 class Bound(StrEnum):

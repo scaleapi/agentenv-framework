@@ -1,0 +1,104 @@
+"""A run's colleagues' usage: an env gateway's executor calls as one ``colleague`` entry, written under the
+``register_env_triggers`` step that set its executors up (``task_step.colleagues``)."""
+from __future__ import annotations
+
+import logging
+
+import pytest
+
+from agent_env.config.model_pricing import configured_prices
+from agent_env.env.gateway.constants import EXT_TRIGGERS_URI
+from agent_env.task_step.colleagues import colleague_entry, record_colleague_usage
+from agent_env.task_step.context import DeployedAgent, TaskStepContext
+
+
+def _call(model: str = "gpt-4.1-mini", input_tokens: int = 1000, output_tokens: int = 100) -> dict:
+    return {"role": "elias", "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens, "models": [
+        {"model": model, "input_tokens": input_tokens, "output_tokens": output_tokens}]}}
+
+
+def _entry(calls: list[dict]):
+    return colleague_entry(calls, gateway_boot="b1", env_id="office", endpoint_host=None, prices=configured_prices())
+
+
+def test_an_envs_executor_calls_are_one_colleague_entry_priced_model_by_model():
+    entry = _entry([_call(), _call("gpt-4.1", input_tokens=2000)])
+
+    assert (entry["role"], entry["attempt"], entry["turns"], entry["env_id"], entry["gateway_boot"]) == (
+        "colleague", None, 2, "office", "b1")
+    assert (entry["input_tokens"], entry["output_tokens"], entry["cost_status"], entry["partial"]) == (
+        3000, 200, "priced", False)
+    assert {row["model"]: row["input_tokens"] for row in entry["models"]} == {"gpt-4.1-mini": 1000, "gpt-4.1": 2000}
+    assert entry["cost_usd"] == pytest.approx(sum(row["cost_usd"] for row in entry["models"]))
+
+
+def test_a_call_that_reported_nothing_makes_the_entry_a_lower_bound_never_zero():
+    some = _entry([_call(), {"role": "elias", "usage": None}])
+    none = _entry([{"role": "elias", "usage": None}])
+
+    assert (some["partial"], some["turns"], some["input_tokens"]) == (True, 2, 1000) and some["cost_usd"] > 0
+    assert (none["cost_status"], none["cost_usd"], none["partial"]) == ("unpriced", None, True)
+    assert _entry([]) is None
+
+
+class _Env:
+    """An env whose gateway lists ``calls`` under ``boot``, or fails the read with ``error``."""
+
+    def __init__(self, env_id: str = "office", calls=(), *, boot: str = "b1", lists: bool = True, error=None):
+        self.env_id, self.calls, self.boot, self.lists, self.error, self.reads = env_id, list(calls), boot, lists, error, 0
+
+    def supports(self, uri: str, method: str) -> bool:
+        return self.lists and (uri, method) == (EXT_TRIGGERS_URI, "usage")
+
+    async def invoke(self, uri: str, method: str, params=None, *, timeout=None):
+        self.reads += 1
+        if self.error is not None:
+            raise self.error
+        return {"boot": self.boot, "calls": list(self.calls)}
+
+
+def _context(*envs: str) -> TaskStepContext:
+    context = TaskStepContext()
+    context.metadata["env_trigger_registrations"] = [
+        {"step_id": f"triggers-{env_id}", "env_id": env_id, "added": [], "executor_agent_name": None,
+         "executor_agent_names": ["elias"]} for env_id in envs]
+    context.deployed_agents.append(DeployedAgent(agent_name="elias", api_url="http://elias", role="elias",
+                                                 model_endpoint_host="models.example"))
+    return context
+
+
+@pytest.mark.asyncio
+async def test_the_entry_goes_under_the_step_that_set_the_executors_up_and_each_write_replaces_the_last():
+    context, env = _context("office"), _Env(calls=[_call()])
+
+    first = await record_colleague_usage(context, [env])
+    env.calls.append(_call())
+    second = await record_colleague_usage(context, [env])
+
+    [kept] = context.metadata["step_usage"]["triggers-office"]
+    assert (kept["turns"], kept["endpoint_host"]) == (2, "models.example")
+    assert [(e["step_id"], e["turns"]) for e in first + second] == [("triggers-office", 1), ("triggers-office", 2)]
+
+
+@pytest.mark.asyncio
+async def test_a_redeployed_gateways_calls_are_kept_beside_the_first_ones():
+    context = _context("office")
+    await record_colleague_usage(context, [_Env(calls=[_call()], boot="b1")])
+    await record_colleague_usage(context, [_Env(calls=[_call(), _call()], boot="b2")])
+
+    kept = context.metadata["step_usage"]["triggers-office"]
+    assert [(e["gateway_boot"], e["turns"]) for e in kept] == [("b1", 1), ("b2", 2)]
+
+
+@pytest.mark.asyncio
+async def test_an_env_without_executors_or_a_list_is_skipped_and_a_failed_read_is_logged(caplog):
+    context = _context("office", "lab")
+    unregistered, unlisted = _Env("garage", [_call()]), _Env("lab", [_call()], lists=False)
+    failing = _Env("office", error=TimeoutError("no answer"))
+
+    with caplog.at_level(logging.WARNING, logger="agent_env.task_step.colleagues"):
+        assert await record_colleague_usage(context, [unregistered, unlisted, failing]) == []
+
+    assert (unregistered.reads, unlisted.reads, failing.reads) == (0, 0, 1)
+    assert "step_usage" not in context.metadata
+    assert any("office" in record.getMessage() for record in caplog.records)

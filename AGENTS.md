@@ -440,6 +440,17 @@ orchestrators call it the same way. What callers rely on:
   runner that doesn't set `ATTEMPT_EPOCH` writes entries with no attempt, kept by step and role alone: exact for a run
   without retries, a lower bound for one with. A runner that writes the instance some other way loses that spend
   from the ledger.
+- A run's colleagues, the executors an env's gateway calls when a trigger fires, are spent outside any prompt: the
+  gateway lists every such call with the usage its final message reported (`GET /triggers/usage`, under its own boot
+  id, kept through a `clear`). `prompt_agent` and `always_on` as they end, and the teardown, write the list as one
+  `colleague` entry per env and gateway boot (`task_step/colleagues.py`), with no attempt, under the
+  `register_env_triggers` step that set the executors up; the ledger keeps it by `gateway_boot` too, so each write is
+  the whole list and replaces the last, a call counts once whichever step or attempt wrote it, and a gateway a retry
+  redeployed is kept beside the first. A step's completion takes the context's colleague entries with its own, and
+  the teardown writes its own through `record_usage()`, which merges any finished entries into the ledger alone, as
+  an embedder's chat with a run's agent outside its steps (`playground`). `validator` is the role for a step that
+  checks a run without grading it. None of the three (`UsageRole`) is a `[model.roles]` key; `summarize` lists them
+  after the solver, user simulator and judge.
 - The runner writes its run identifier to `context.metadata["workflow_id"]` before calling `run()`;
   core stores it opaquely with the instance.
 - Each step runs under `protocol_v1.authorized` for the deployed envs in its context: a protocol-client
