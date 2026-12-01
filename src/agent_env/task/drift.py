@@ -465,7 +465,7 @@ ROWS: tuple[_Row, ...] = (
          compared=_started_alike),
     _Row("where a verifier's judge ran", (), Drift.SOFT, _placement, compared=_in_both(_verifiers)),
     _Row("trajectory formats a judge read", (), Drift.SOFT,
-         lambda r: {(step,): formats for step, formats in r.formats_read.items()},
+         lambda r: {(step,): r.formats_read.get(step) for step in _graded(r)},
          compared=_in_both(lambda r: r.formats_read), unknown=_formats_unknown),
     _Row("judge endpoint host", (), Drift.SOFT,
          lambda r: {(step,): v.graded_settings.get(JUDGE_ENDPOINT_HOST_SETTING) for step, v in _graded(r).items()},

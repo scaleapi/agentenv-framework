@@ -281,6 +281,18 @@ def test_formats_kept_only_as_a_hash_arent_compared_and_the_listing_says_so():
                                        "keeps only a hash of them"]
 
 
+def test_formats_both_attempts_keep_only_as_a_hash_are_said_not_to_be_compared():
+    first = _records()
+    first.lock.verifiers["score"].graded_settings["trajectory_sources"] = HASHED
+
+    comparison = compare(first, _changed(lambda r: r.lock.verifiers["score"].graded_settings.update(
+        trajectory_sources=HASHED)))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == ["trajectory formats a judge read of score: attempt 0 of first keeps only a hash "
+                                       "of them; attempt 0 of second keeps only a hash of them"]
+
+
 @pytest.mark.parametrize("override, rows", [(["atif/1"], []), ([], [("trajectory formats prescribed", HARD)])],
                          ids=["the same formats", "other formats"])
 def test_an_attempt_recorded_before_its_prescribed_formats_is_compared_by_its_override_of_them(override, rows):
