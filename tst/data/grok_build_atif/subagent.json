@@ -1,0 +1,913 @@
+{
+ "scenario": "subagent",
+ "cli": "(b06756fd6256)",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-grok-build-subagent",
+    "task_id": "4c946bc1-cc77-4e25-a5b0-eac73e03d1c9",
+    "message_id": "6ac2f14593854a77a87ff34e13ef5213",
+    "agent_name": "Grok Build",
+    "agent_version": "1.0.0",
+    "agent_model": "xai/grok-4.6",
+    "started_at": "2026-11-29T19:13:09.789438Z",
+    "inbound": [
+     "Use your spawn_subagent tool to start a sub-agent that runs `wc -l /etc/passwd` and reports the count back to you. Then reply with only that number."
+    ],
+    "state": "completed",
+    "final": [
+     "21"
+    ],
+    "ended_at": "2026-11-29T19:13:21.925186Z"
+   },
+   "native": [
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:09.942+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:09.942+00:00"
+    },
+    {
+     "type": "thought",
+     "data": "Spawning a sub-agent",
+     "timestamp": "2026-11-29T19:13:11.646+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " to run `wc -l /etc/passwd`",
+     "timestamp": "2026-11-29T19:13:11.646+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " and return the line",
+     "timestamp": "2026-11-29T19:13:11.657+00:00"
+    },
+    {
+     "type": "thought",
+     "data": " count.",
+     "timestamp": "2026-11-29T19:13:11.737+00:00"
+    },
+    {
+     "type": "text",
+     "data": "I'll",
+     "timestamp": "2026-11-29T19:13:13.010+00:00"
+    },
+    {
+     "type": "text",
+     "data": " start",
+     "timestamp": "2026-11-29T19:13:13.017+00:00"
+    },
+    {
+     "type": "text",
+     "data": " a",
+     "timestamp": "2026-11-29T19:13:13.022+00:00"
+    },
+    {
+     "type": "text",
+     "data": " sub",
+     "timestamp": "2026-11-29T19:13:13.031+00:00"
+    },
+    {
+     "type": "text",
+     "data": "-",
+     "timestamp": "2026-11-29T19:13:13.039+00:00"
+    },
+    {
+     "type": "text",
+     "data": "agent",
+     "timestamp": "2026-11-29T19:13:13.046+00:00"
+    },
+    {
+     "type": "text",
+     "data": " to",
+     "timestamp": "2026-11-29T19:13:13.054+00:00"
+    },
+    {
+     "type": "text",
+     "data": " run",
+     "timestamp": "2026-11-29T19:13:13.061+00:00"
+    },
+    {
+     "type": "text",
+     "data": " that",
+     "timestamp": "2026-11-29T19:13:13.065+00:00"
+    },
+    {
+     "type": "text",
+     "data": " command",
+     "timestamp": "2026-11-29T19:13:13.096+00:00"
+    },
+    {
+     "type": "text",
+     "data": " and",
+     "timestamp": "2026-11-29T19:13:13.122+00:00"
+    },
+    {
+     "type": "text",
+     "data": " wait",
+     "timestamp": "2026-11-29T19:13:13.153+00:00"
+    },
+    {
+     "type": "text",
+     "data": " for",
+     "timestamp": "2026-11-29T19:13:13.178+00:00"
+    },
+    {
+     "type": "text",
+     "data": " the",
+     "timestamp": "2026-11-29T19:13:13.206+00:00"
+    },
+    {
+     "type": "text",
+     "data": " line",
+     "timestamp": "2026-11-29T19:13:13.241+00:00"
+    },
+    {
+     "type": "text",
+     "data": " count",
+     "timestamp": "2026-11-29T19:13:13.263+00:00"
+    },
+    {
+     "type": "text",
+     "data": ".",
+     "timestamp": "2026-11-29T19:13:13.292+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write",
+      "peer_agents__peer_list",
+      "peer_agents__peer_get_card",
+      "peer_agents__peer_send_message",
+      "peer_agents__peer_start_task",
+      "peer_agents__peer_get_task",
+      "peer_agents__peer_cancel_task"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:13.728+00:00"
+    },
+    {
+     "type": "usage",
+     "usage": {
+      "input_tokens": 167,
+      "output_tokens": 283,
+      "cache_read_input_tokens": 12928,
+      "cache_creation_input_tokens": 0,
+      "reasoning_tokens": 206
+     },
+     "signature": "Xu6NIdfqaCA3LM2734BhhQMPxsv+b6TuD59UsYB7Yfo2AidImH4QpPjAkCJzeMSUoGEZyG0AsoNEgvZmRe+wqoFKhDaWODJE954+ijSbhu6NE0968HsfKAyrIGu45tE/AicDXG9562wKLc5kPHBspjvxHO82YPbHW0psQ1OBFQnBic0otVccMWCNkEl9Wr/T3ll6b/X7HxbA8Jjpoe2SaEQb6bru1iKFpOvWo54tr4as3FphRFPt/eT6zcxMX7FaYHMPY4r35EloPqDIilHPXEj6xr3Tvm2/jyvlFj6tp5x3mNLR1KQxU87/wkYh9guUNTFUtB0bXaq7cuQeFFNa62IK+qL9VnenbFm2tHl4Ufd79/XfmCN7TYl4WzjSqdBGQLGNxWsiXkH8e3FJ8/zIiezWDqxwHXd2T7yCv8f+3Ntr0msQnG6C0ZjilGscAVU+fqCj51NK4lDV8K7ryByB7HWiM+S0BeOr6Lu0LMyYtWUBh+pCScbwuyquktw0BESXbRD+tnTZWTfywSCoByaNBvDFVV5mH5bzYhAElLq3eCQL+6I5MNq8qqW4DSyRL9R1oEZc/wjrJ+6tQVda1QO2Uh3yPtbR5Hh1y22dxuceidGr4dAZmdw46A",
+     "timestamp": "2026-11-29T19:13:13.728+00:00"
+    },
+    {
+     "type": "tool_call",
+     "toolCallId": "call-2d64865a-c5da-4cd1-8f69-22c1368f5d10-0",
+     "title": "spawn_subagent",
+     "kind": "task",
+     "status": "pending",
+     "toolName": "spawn_subagent",
+     "rawInput": {
+      "prompt": "Run the command `wc -l /etc/passwd` in the terminal. Report back only the line count number (the integer from wc -l). Do not do anything else.",
+      "description": "Count passwd file lines",
+      "background": false
+     },
+     "content": [],
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:13.728+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-2d64865a-c5da-4cd1-8f69-22c1368f5d10-0",
+     "status": null,
+     "content": [],
+     "rawOutput": null,
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:13.728+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "wait_commands_or_subagents",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write",
+      "peer_agents__peer_list",
+      "peer_agents__peer_get_card",
+      "peer_agents__peer_send_message",
+      "peer_agents__peer_start_task",
+      "peer_agents__peer_get_task",
+      "peer_agents__peer_cancel_task"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:15.181+00:00"
+    },
+    {
+     "type": "usage",
+     "usage": {
+      "input_tokens": 10658,
+      "output_tokens": 58,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 0,
+      "reasoning_tokens": 29
+     },
+     "signature": "+eR6PF+ceCoGDrU8qGQIq9AIsuIoAfbxW1mVU73A/hBxePn4SloRf651Y147gqtH/x5T6g98wGPyKYu06+Wp/Sgw/3YQL37LbOz5Inap6nUfO7+ALnu4ZgRbVfA2CCLTyTFnlaCAjTLIaYmelxIJzEV4+sRHh21CJuWFuJ2dj27Gby0i6nqMd+pwXBB8KOtmBOzUnDZU6hZitg5doAXPHBogljp4+t3wW2Lo5YbIa/iocw",
+     "timestamp": "2026-11-29T19:13:15.181+00:00"
+    },
+    {
+     "type": "tool_call",
+     "toolCallId": "call-233ea053-e423-43bd-adeb-7e1571f78ea8-0",
+     "title": "run_terminal_command",
+     "kind": "execute",
+     "status": "pending",
+     "toolName": "run_terminal_command",
+     "rawInput": {
+      "command": "wc -l /etc/passwd",
+      "description": "Count lines in /etc/passwd"
+     },
+     "content": [],
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:15.182+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-233ea053-e423-43bd-adeb-7e1571f78ea8-0",
+     "status": null,
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "Count lines in /etc/passwd"
+       }
+      }
+     ],
+     "rawOutput": null,
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:15.182+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-233ea053-e423-43bd-adeb-7e1571f78ea8-0",
+     "status": "in_progress",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": ""
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "Bash",
+      "output": [],
+      "output_for_prompt": "",
+      "exit_code": 0,
+      "command": "wc -l /etc/passwd",
+      "truncated": false,
+      "signal": null,
+      "timed_out": false,
+      "description": null,
+      "current_dir": "/app",
+      "output_file": "",
+      "total_bytes": 0
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:15.185+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-233ea053-e423-43bd-adeb-7e1571f78ea8-0",
+     "status": "in_progress",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "21 /etc/passwd\n"
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "Bash",
+      "output": [
+       50,
+       49,
+       32,
+       47,
+       101,
+       116,
+       99,
+       47,
+       112,
+       97,
+       115,
+       115,
+       119,
+       100,
+       10
+      ],
+      "output_for_prompt": "21 /etc/passwd\n",
+      "exit_code": 0,
+      "command": "wc -l /etc/passwd",
+      "truncated": false,
+      "signal": null,
+      "timed_out": false,
+      "description": null,
+      "current_dir": "/app",
+      "output_file": "",
+      "total_bytes": 15
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:15.190+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-233ea053-e423-43bd-adeb-7e1571f78ea8-0",
+     "status": "completed",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "21 /etc/passwd\n"
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "Bash",
+      "output": [
+       50,
+       49,
+       32,
+       47,
+       101,
+       116,
+       99,
+       47,
+       112,
+       97,
+       115,
+       115,
+       119,
+       100,
+       10
+      ],
+      "output_for_prompt": "exit: 0\n21 /etc/passwd\n",
+      "exit_code": 0,
+      "command": "wc -l /etc/passwd",
+      "truncated": false,
+      "signal": null,
+      "timed_out": false,
+      "description": "Count lines in /etc/passwd",
+      "current_dir": "/app",
+      "output_file": "/home/agent/contexts/0b1858a97b2469e6/grok/sessions/%2Fapp/01a228b9-c800-7090-b41d-b0e8203af24e/terminal/call-233ea053-e423-43bd-adeb-7e1571f78ea8-0.log",
+      "total_bytes": 15
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:15.190+00:00"
+    },
+    {
+     "type": "text",
+     "data": "21",
+     "timestamp": "2026-11-29T19:13:16.497+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "wait_commands_or_subagents",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write",
+      "peer_agents__peer_list",
+      "peer_agents__peer_get_card",
+      "peer_agents__peer_send_message",
+      "peer_agents__peer_start_task",
+      "peer_agents__peer_get_task",
+      "peer_agents__peer_cancel_task"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:16.497+00:00"
+    },
+    {
+     "type": "usage",
+     "usage": {
+      "input_tokens": 9583,
+      "output_tokens": 18,
+      "cache_read_input_tokens": 1152,
+      "cache_creation_input_tokens": 0,
+      "reasoning_tokens": 17
+     },
+     "signature": "JPnOeke0dHyGe2jmyt9d++S833AoeM89bBVhpNiAOJHE4oMrKfLgCkNwIHU0J6OgFuTsKmsnhtjTCjbccn1lBs2MqH76fsjauNU8vwYgMKV99suLAw226FnnCp85Plx/Cp4qGsBXPKcPwN92qabsKMxZGFElsOu/MkgJxn4pTe4UZTLGxdRsV8b2y4Bl1PlfJA",
+     "timestamp": "2026-11-29T19:13:16.497+00:00"
+    },
+    {
+     "type": "tool_call_update",
+     "toolCallId": "call-2d64865a-c5da-4cd1-8f69-22c1368f5d10-0",
+     "status": "completed",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "21\n\n<subagent_meta>id=01a228b9-c800-7090-b41d-b0e8203af24e, tool_calls=1, turns=1, duration_ms=2805</subagent_meta>\n\n<subagent_result>\nsubagent_id: 01a228b9-c800-7090-b41d-b0e8203af24e\nTo continue this subagent's conversation, use resume_from=\"01a228b9-c800-7090-b41d-b0e8203af24e\".\n</subagent_result>"
+       }
+      }
+     ],
+     "rawOutput": {
+      "type": "SubagentCompleted",
+      "output": "21",
+      "subagent_id": "01a228b9-c800-7090-b41d-b0e8203af24e",
+      "subagent_type": "general-purpose",
+      "tool_calls": 1,
+      "turns": 1,
+      "duration_ms": 2805,
+      "worktree_path": null,
+      "resume_from_hint": "01a228b9-c800-7090-b41d-b0e8203af24e"
+     },
+     "locations": [],
+     "timestamp": "2026-11-29T19:13:16.563+00:00"
+    },
+    {
+     "type": "text",
+     "data": "21",
+     "timestamp": "2026-11-29T19:13:17.450+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write",
+      "peer_agents__peer_list",
+      "peer_agents__peer_get_card",
+      "peer_agents__peer_send_message",
+      "peer_agents__peer_start_task",
+      "peer_agents__peer_get_task",
+      "peer_agents__peer_cancel_task"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:13:17.502+00:00"
+    },
+    {
+     "type": "usage",
+     "usage": {
+      "input_tokens": 416,
+      "output_tokens": 19,
+      "cache_read_input_tokens": 13056,
+      "cache_creation_input_tokens": 0,
+      "reasoning_tokens": 18
+     },
+     "signature": "kAP0gQSOJ4td2JL/VRZuGGBpfxsXz9046RoZVGrWZrI6pbrPcz47+U+fwF3YaF3jtle04NWb0gWTGT2EuMyOnirvWbhiVpA1EwyQhWmPzd64/ndpcmF6F+19s948opTYopJka18pOqkBAc780gbOqGjVrlYFXSNl0LJDIESMQ/H3JslJo/PZkYYAgBYr0Om2vTGTu7o",
+     "timestamp": "2026-11-29T19:13:17.502+00:00"
+    },
+    {
+     "type": "end",
+     "stopReason": "end_turn",
+     "sessionId": "4f2f7490-39d0-41fe-89ee-95fd43f8dda8",
+     "requestId": "cb100945-b5d5-43c9-9238-469293e04b57",
+     "cwd": "/app",
+     "usage": {
+      "input_tokens": 20824,
+      "cache_read_input_tokens": 27136,
+      "cache_creation_input_tokens": 0,
+      "output_tokens": 378,
+      "reasoning_tokens": 270,
+      "total_tokens": 48338
+     },
+     "num_turns": 2,
+     "total_cost_usd": 0.057484,
+     "total_cost_usd_ticks": 574840000,
+     "modelUsage": {
+      "grok-4.6": {
+       "inputTokens": 20824,
+       "outputTokens": 378,
+       "cacheReadInputTokens": 27136,
+       "cacheCreationInputTokens": 0,
+       "modelCalls": 4,
+       "costUSD": 0.057484
+      }
+     },
+     "timestamp": "2026-11-29T19:13:17.538+00:00"
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "session_id": "4f2f7490-39d0-41fe-89ee-95fd43f8dda8",
+      "model": "xai/grok-4.6",
+      "effort": null
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": null,
+       "conv": null,
+       "agent": null
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 1515,
+       "output_tokens": 345,
+       "total_tokens": 1860,
+       "cache_read_tokens": 1408,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:09.960Z",
+      "timestamp": "2026-11-29T19:13:13.548Z"
+     },
+     "after": 23
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "4f2f7490-39d0-41fe-89ee-95fd43f8dda8",
+       "conv": "4f2f7490-39d0-41fe-89ee-95fd43f8dda8",
+       "agent": "a923e05a-9d63-5ab4-8332-3988fd552132"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 13095,
+       "output_tokens": 283,
+       "total_tokens": 13378,
+       "cache_read_tokens": 12928,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:09.996Z",
+      "timestamp": "2026-11-29T19:13:13.726Z"
+     },
+     "after": 23
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "01a228b9-c800-7090-b41d-b0e8203af24e",
+       "conv": "01a228b9-c800-7090-b41d-b0e8203af24e",
+       "agent": "a923e05a-9d63-5ab4-8332-3988fd552132"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 10658,
+       "output_tokens": 58,
+       "total_tokens": 10716,
+       "cache_read_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:13.821Z",
+      "timestamp": "2026-11-29T19:13:15.179Z"
+     },
+     "after": 27
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "01a228b9-c800-7090-b41d-b0e8203af24e",
+       "conv": "01a228b9-c800-7090-b41d-b0e8203af24e",
+       "agent": "a923e05a-9d63-5ab4-8332-3988fd552132"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 10735,
+       "output_tokens": 18,
+       "total_tokens": 10753,
+       "cache_read_tokens": 1152,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:15.193Z",
+      "timestamp": "2026-11-29T19:13:16.495Z"
+     },
+     "after": 34
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "4f2f7490-39d0-41fe-89ee-95fd43f8dda8",
+       "conv": "4f2f7490-39d0-41fe-89ee-95fd43f8dda8",
+       "agent": "a923e05a-9d63-5ab4-8332-3988fd552132"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 13472,
+       "output_tokens": 19,
+       "total_tokens": 13491,
+       "cache_read_tokens": 13056,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:16.565Z",
+      "timestamp": "2026-11-29T19:13:17.500Z"
+     },
+     "after": 39
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": null,
+       "conv": null,
+       "agent": null
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 1513,
+       "output_tokens": 404,
+       "total_tokens": 1917,
+       "cache_read_tokens": 1408,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:13.792Z",
+      "timestamp": "2026-11-29T19:13:18.287Z"
+     },
+     "after": 42
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "4f2f7490-39d0-41fe-89ee-95fd43f8dda8",
+       "conv": "turn-summary-2fd99ba1-67b6-466d-818e-4ffb451a742b",
+       "agent": "a923e05a-9d63-5ab4-8332-3988fd552132"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 1583,
+       "output_tokens": 81,
+       "total_tokens": 1664,
+       "cache_read_tokens": 1408,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:17.537Z",
+      "timestamp": "2026-11-29T19:13:19.058Z"
+     },
+     "after": 42
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": null,
+       "conv": null,
+       "agent": null
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 1498,
+       "output_tokens": 351,
+       "total_tokens": 1849,
+       "cache_read_tokens": 1408,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-29T19:13:17.550Z",
+      "timestamp": "2026-11-29T19:13:21.923Z"
+     },
+     "after": 42
+    }
+   ],
+   "usage": {
+    "tool_call_count": 2,
+    "input_tokens": 54069,
+    "output_tokens": 1559,
+    "total_tokens": 55628,
+    "cache_read_tokens": 32768,
+    "input_includes_cache": true,
+    "models": [
+     {
+      "model": "xai/grok-4.6",
+      "calls": 8,
+      "input_tokens": 54069,
+      "output_tokens": 1559,
+      "cache_read_tokens": 32768,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 8
+    }
+   }
+  }
+ ]
+}

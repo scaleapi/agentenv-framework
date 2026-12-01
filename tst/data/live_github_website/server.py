@@ -1,6 +1,7 @@
 """A live site for integration tests: github.com, whose pages its server serves none of. Its data plane reads a public
-repository through api.github.com and keeps what a task loads; its session is a test cookie, which GitHub ignores."""
-import json
+repository's README from raw.githubusercontent.com and keeps what a task loads; its session is a test cookie, which
+GitHub ignores. It's ready when github.com answers. Not api.github.com, which allows an unauthenticated caller 60 calls
+an hour, which CI's shared addresses spend."""
 import urllib.request
 from typing import Optional
 
@@ -15,24 +16,25 @@ from agentenv_protocol.website import WebsiteEnvironment, ready_check, session_s
 class GitHub(WebsiteEnvironment):
     class Settings(BaseModel):
         repository: str = "octocat/Hello-World"
+        branch: str = "master"
 
     def __init__(self) -> None:
         super().__init__()
         self.loaded: list = []
-        self._repository: Optional[dict] = None
+        self._readme: Optional[str] = None
 
-    def repository(self) -> dict:
-        """The repository as the public API answers, read once: an unauthenticated caller has 60 calls an hour."""
-        if self._repository is None:
-            url = f"https://api.github.com/repos/{self.settings.repository}"
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"}),
-                                        timeout=10) as response:
-                self._repository = json.load(response)
-        return self._repository
+    def readme(self) -> str:
+        """The repository's README as GitHub serves its raw files, read once."""
+        if self._readme is None:
+            url = f"https://raw.githubusercontent.com/{self.settings.repository}/{self.settings.branch}/README"
+            with urllib.request.urlopen(url, timeout=10) as response:
+                self._readme = response.read().decode()
+        return self._readme
 
     @ready_check
-    def api_answers(self) -> bool:
-        return self.repository()["full_name"] == self.settings.repository
+    def site_answers(self) -> bool:
+        with urllib.request.urlopen(urllib.request.Request("https://github.com/", method="HEAD"), timeout=10) as response:
+            return response.status == 200
 
     @session_state
     def account(self, user: Optional[str]) -> dict:
@@ -49,7 +51,7 @@ class GitHub(WebsiteEnvironment):
 
     @get_data
     async def _state(self) -> list:
-        return [DataPart(data={"repository": self.repository()["full_name"], "loaded": self.loaded})]
+        return [DataPart(data={"repository": self.settings.repository, "readme": self.readme(), "loaded": self.loaded})]
 
 
 if __name__ == "__main__":

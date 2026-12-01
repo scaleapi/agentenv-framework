@@ -7,15 +7,13 @@ Bumping the CLI runs this against the new version, so a version that moves or re
 import asyncio
 import json
 import os
-import shutil
 import subprocess
 import time
-from pathlib import Path
 
 import pytest
 
 from tst.unit.agents.opencode.agent import AGENT_DIR, opencode_bridge, opencode_date
-from tst.util import fake_openai
+from tst.integration.agent.opencode_endpoints import MODELS, calls, endpoint
 
 pytestmark = [pytest.mark.integration]
 
@@ -26,20 +24,6 @@ _DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
-@pytest.fixture(scope="module")
-def opencode_bin(tmp_path_factory) -> Path:
-    """The CLI installed as the image installs it: npm ci from the lockfile, then opencode-ai's own postinstall."""
-    npm, node = shutil.which("npm"), shutil.which("node")
-    assert npm and node, "node and npm install the pinned OpenCode CLI"
-    folder = tmp_path_factory.mktemp("opencode")
-    for name in ("package.json", "package-lock.json"):
-        shutil.copy(AGENT_DIR / name, folder / name)
-    subprocess.run([npm, "ci", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund", "--loglevel=error"],
-                   cwd=folder, check=True, timeout=600)
-    subprocess.run([node, "node_modules/opencode-ai/postinstall.mjs"], cwd=folder, check=True, timeout=120)
-    return folder / "node_modules" / ".bin" / "opencode"
-
-
 def test_the_cli_is_its_native_binary_so_the_real_time_marker_reaches_it(opencode_bin):
     """A launcher script would be what the marker starts, and libfaketime takes the marker out of its environment, so
     the CLI it starts would follow the env's clock."""
@@ -48,18 +32,22 @@ def test_the_cli_is_its_native_binary_so_the_real_time_marker_reaches_it(opencod
 
 
 def _system_texts(body: dict) -> list[str]:
+    """The request's system texts on any API: its system and developer messages (chat completions' ``messages``, the
+    Responses API's ``input``), the Responses API's ``instructions`` and the Messages API's ``system``."""
+    holders = [{"content": body.get("instructions")}, {"content": body.get("system")}]
+    holders += [message for messages in (body.get("messages"), body.get("input")) if isinstance(messages, list)
+                for message in messages if isinstance(message, dict) and message.get("role") in ("system", "developer")]
     texts = []
-    for message in body.get("messages") or []:
-        if message.get("role") not in ("system", "developer"):
-            continue
-        content = message.get("content")
+    for holder in holders:
+        content = holder.get("content")
         parts = content if isinstance(content, list) else [{"text": content}]
         texts += [part["text"] for part in parts if isinstance(part, dict) and isinstance(part.get("text"), str)]
     return texts
 
 
 def _descriptions(body: dict) -> dict[str, str]:
-    return {tool["function"]["name"]: tool["function"].get("description") or "" for tool in body.get("tools") or []}
+    tools = [tool.get("function", tool) for tool in body.get("tools") or []]
+    return {tool["name"]: tool.get("description") or "" for tool in tools}
 
 
 def _machine_dates() -> set[str]:
@@ -89,12 +77,9 @@ def _opencode_processes_under(pid: int) -> list[str]:
     return found
 
 
-def test_a_turn_on_an_armed_clock_tells_the_model_the_env_date_and_no_other(opencode_bin, tmp_path, monkeypatch):
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+def test_a_turn_on_an_armed_clock_tells_the_model_the_env_date_and_no_other(api, opencode_bin, tmp_path, monkeypatch):
     seen_clis: list[list[str]] = []
-
-    def respond(body: dict) -> fake_openai.Text:
-        seen_clis.append(_opencode_processes_under(os.getpid()))
-        return fake_openai.Text("done")
 
     async def env_today() -> tuple[str, int]:
         return ENV_TODAY, ENV_YEAR
@@ -109,13 +94,20 @@ def test_a_turn_on_an_armed_clock_tells_the_model_the_env_date_and_no_other(open
     monkeypatch.setattr(opencode_date, "_env_today", env_today)
     (tmp_path / "work").mkdir()
 
-    with fake_openai.FakeOpenAI(respond=respond) as endpoint:
-        monkeypatch.setenv("LITELLM_BASE_URL", endpoint.url)
-        result = asyncio.run(opencode_bridge.run_opencode("Say done.", "ctx", model="m", timeout_s=300,
-                                                          workspace=str(tmp_path / "work")))
+    with endpoint(api) as fake:
+        answer = fake.respond
+
+        def respond(body: dict):
+            seen_clis.append(_opencode_processes_under(os.getpid()))
+            return answer(body)
+
+        fake.respond = respond
+        monkeypatch.setenv("LITELLM_BASE_URL", fake.url)
+        result = asyncio.run(opencode_bridge.run_opencode("Say done.", "ctx", model=MODELS[api], timeout_s=300,
+                                                          workspace=str(tmp_path / "work"), web_tools=True))
 
     assert not result.error, result.error
-    sent = [seen.body for seen in endpoint.completions()]
+    sent = [seen.body for seen in calls(fake)]
     turns = [body for body in sent if any("<env>" in text for text in _system_texts(body))]
     assert turns, (f"OpenCode {VERSION} sent its <env> block in no system message, so the relay can't tell the model "
                    "the env's date: find where it puts its date now, and fix _ENV_DATE in opencode_date.py")

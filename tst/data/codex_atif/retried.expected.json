@@ -1,0 +1,162 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-codex-retried",
+ "agent": {
+  "name": "Codex",
+  "version": "1.0.0",
+  "model_name": "gpt-5.5"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-28T05:58:21.354325Z",
+   "source": "user",
+   "message": "Run `echo first` with your shell tool, then run `echo second` with it, then reply with both outputs on one line.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-codex-retried",
+     "task_id": "e66ea040-d3e6-4a39-a1c1-d50e585cb84c",
+     "message_id": "b5715d409bcd41de95871984997691e5",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-28T05:58:23.124Z",
+   "source": "agent",
+   "model_name": "gpt-5.5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_XZcY85hsCq0eSVc4ABxhh7Vu",
+     "function_name": "exec_command",
+     "arguments": {
+      "cmd": "echo first",
+      "shell": "sh"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_XZcY85hsCq0eSVc4ABxhh7Vu",
+      "content": "Chunk ID: 3413a0\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nfirst\n"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 13587,
+    "cached_tokens": 13184,
+    "completion_tokens": 26,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-28T05:58:25.607Z",
+   "source": "agent",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-28T05:58:32.226Z",
+   "source": "agent",
+   "model_name": "gpt-5.5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_GjGxXWwJKCfxSwHS21NY3zyP",
+     "function_name": "exec_command",
+     "arguments": {
+      "cmd": "echo second",
+      "shell": "sh"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_GjGxXWwJKCfxSwHS21NY3zyP",
+      "content": "Chunk ID: 747777\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nsecond\n"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 13704,
+    "cached_tokens": 13184,
+    "completion_tokens": 23,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "attempt": 2
+    }
+   }
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-28T05:58:33.600Z",
+   "source": "agent",
+   "model_name": "gpt-5.5",
+   "message": "first second",
+   "metrics": {
+    "prompt_tokens": 13773,
+    "cached_tokens": 13696,
+    "completion_tokens": 6,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "attempt": 2,
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 41064,
+  "total_completion_tokens": 55,
+  "total_cached_tokens": 40064,
+  "total_steps": 5,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "codex-exec-json/1",
+   "adapter": {
+    "name": "codex-exec-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

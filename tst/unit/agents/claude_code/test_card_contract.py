@@ -72,6 +72,7 @@ def test_the_config_takes_every_field_prompt_agent_sends_that_the_cli_has(app):
     assert config["set"]["request"]["supported"] == [
         "allowed_tools", "builtin_tools", "description", "effort", "max_thinking_tokens", "max_turns", "model", "name",
         "output_format", "peer_tools", "project_id", "role", "system_prompt", "task_id", "timeout_seconds",
+        "web_tools",
     ]
     assert set(config["set"]["request"]["schema"]["properties"]) == set(config["set"]["request"]["supported"])
     assert config["get"] == {"method": "GET", "response": {"required": ["config"]}}
@@ -86,7 +87,7 @@ def test_request_and_response_contracts(app):
             {"required": ["task_id", "objects"]},
             {"required": ["context_id"]},
             {"required": ["context_id", "objects"]},
-            {"required": ["task_id", "after"], "optional": ["limit"]},
+            {"required": ["task_id", "after"], "optional": ["limit", "header_digest", "subagent_cursors"]},
             {"required": ["context_id", "after"], "optional": ["limit"]},
         ],
     }

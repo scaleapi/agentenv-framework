@@ -27,6 +27,15 @@ def _result(**kw) -> codex_bridge.CodexResult:
     return codex_bridge.CodexResult(response="42", tool_call_count=2, session_id="t-1", **kw)
 
 
+def test_a_turn_carries_the_service_level_its_relay_read_with_or_without_counts():
+    counted = a2a_server._usage(_result(token_usage=TURN, service_level={"service_tier": "priority"}))
+    uncounted = a2a_server._usage(_result(model_requests=2, service_level={"service_tier": "default"}))
+
+    assert (counted.service_tier, counted.speed, counted.input_tokens) == ("priority", None, 28034)
+    assert (uncounted.service_tier, uncounted.input_tokens) == ("default", None)
+    assert "service_tier" not in a2a_server._usage(_result(token_usage=TURN)).to_dict()
+
+
 def test_a_turn_reports_what_its_model_calls_used_with_the_cache_in_its_input():
     usage = a2a_server._usage(_result(token_usage=TURN, model_requests=3))
     calls = [Usage.from_model_response(call) for call in CALLS]

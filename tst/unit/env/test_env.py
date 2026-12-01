@@ -128,8 +128,15 @@ async def test_a_record_with_a_control_token_sends_it_on_each_extension_call_onl
     assert [deployed.control_headers_for(url) for url in (env, f"{env}/svc/clock/agentenv", f"{env}0/x",
                                                           "https://override/trajectory")] == [
         {"Authorization": "Bearer t0ken"}] * 2 + [{}] * 2
+    assert [deployed.control_headers_or_grant(url) for url in (env, "https://override/trajectory")] == [
+        {"Authorization": "Bearer t0ken"}, None]
+    prefixed = _record(composed, _BASES[2])
+    prefixed.control_token = "t0ken"
+    assert [prefixed.control_headers_for(f"{prefixed.environment_url}{path}") for path in (
+        "/svc/clock/../x", "/svc/clock/../../../sb-other/x")] == [{"Authorization": "Bearer t0ken"}, {}]
     assert DeployedEnv.from_dict(dataclasses.asdict(deployed)).control_token == "t0ken"
     assert _record(composed).control_headers == {} and _record(composed).control_headers_for(env) == {}
+    assert _record(composed).control_headers_or_grant(env) is None
 
 
 def test_child_env_cards_come_from_the_card_by_name(composed):
@@ -443,3 +450,18 @@ def test_a_pgweb_link_opens_the_gateways_pgweb_once_and_carries_no_token():
                          ids=["no-pgweb", "no-token"])
 def test_a_record_without_pgweb_at_its_gateway_or_a_token_has_no_pgweb_link(changes):
     assert dataclasses.replace(_record(None), **changes).pgweb_link() is None
+
+
+def test_a_gateway_record_grants_each_childs_route_its_own_token_and_everything_else_the_gateways():
+    """A step reaching a multi env's computer through any gateway sends the computer's own token, not the env's."""
+    gateway = DeployedGatewayEnv(env_id="multi", env_version=1, gateway_url="https://gw.example", sandbox_id="gw",
+                                 environment_card_url=f"https://gw.example{WELL_KNOWN_PATH}", control_token="env-token",
+                                 child_envs={"desktop": {"control_token": "desk-own"}, "laptop": {}})
+    urls = ["https://gw.example/svc/desktop/agentenv/ext/computer-exec", "https://gw.example/svc/desktop",
+            "https://gw.example/svc/desktop-2/agentenv", "https://gw.example/svc/laptop/agentenv",
+            "https://gw.example/svc/pgweb/", "https://elsewhere/svc/desktop/agentenv"]
+    assert [gateway.control_headers_for(url) for url in urls] == [
+        {"Authorization": "Bearer desk-own"}] * 2 + [{"Authorization": "Bearer env-token"}] * 3 + [{}]
+    with protocol_v1.authorized(gateway.control_grants):
+        assert protocol_v1.request_headers(urls[0]) == {"Authorization": "Bearer desk-own"}
+        assert protocol_v1.request_headers(urls[4]) == {"Authorization": "Bearer env-token"}

@@ -88,7 +88,7 @@ def _holds_redacted_key(value: Any) -> bool:
 
 def regraft_redacted_keys(source: dict, target: dict) -> None:
     """Copy every ``_REDACTED_KEYS`` value in ``source`` into ``target`` in place; the inverse
-    of ``_strip_redacted_keys`` for a context rebuilt from a stored document."""
+    of ``strip_redacted_keys`` for a context rebuilt from a stored document."""
     for k, v in source.items():
         if k in _REDACTED_KEYS:
             target[k] = v
@@ -103,17 +103,17 @@ def regraft_redacted_keys(source: dict, target: dict) -> None:
             regraft_redacted_keys(v, child)
 
 
-def _strip_redacted_keys(value: Any) -> Any:
+def strip_redacted_keys(value: Any) -> Any:
     """Recursively strip `_REDACTED_KEYS` from any nested dicts in `value`.
 
-    Single source of truth used by both `to_safe_dict` (full-blob writes via
-    `record_task_failure`) and the path-level diff in `context_ops` so secrets
-    never reach Mongo regardless of which code path persists them.
+    The single source of truth for every record that keeps a run's values: `to_safe_dict` (full-blob writes via
+    `record_task_failure`), the path-level diff in `context_ops`, the run index and the eval instance store, so
+    secrets never reach a store whichever code path persists them.
     """
     if isinstance(value, dict):
-        return {k: _strip_redacted_keys(v) for k, v in value.items() if not _is_redacted(k, v)}
+        return {k: strip_redacted_keys(v) for k, v in value.items() if not _is_redacted(k, v)}
     if isinstance(value, list):
-        return [_strip_redacted_keys(v) for v in value]
+        return [strip_redacted_keys(v) for v in value]
     return value
 
 
@@ -397,7 +397,7 @@ class TaskStepContext:
         """Return a dict representation with sensitive keys recursively removed."""
         d = self.to_dict()
         if "metadata" in d:
-            d["metadata"] = _strip_redacted_keys(d["metadata"])
+            d["metadata"] = strip_redacted_keys(d["metadata"])
         return d
 
     @classmethod

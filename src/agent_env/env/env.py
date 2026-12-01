@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self
 from agentenv_protocol import client as protocol_v1
 from agentenv_protocol.website import READY_TIMEOUT_S, WEBSITE_EXTENSION_URI, WEBSITE_READY_OP, WebsiteReadiness, env_readiness
 
-from agent_env.entity.refs import EntityRef
+from agent_env.entity.pins import note_read, pinned_version
+from agent_env.entity.refs import EntityKind, EntityRef
 from agent_env.plugins._bundles import ENV_ALIASES, installed_aliases
 from agent_env.store.base import NotFoundError
 from agent_env.store.routing import namespace_routing_enabled
@@ -119,10 +120,21 @@ class DeployedEnv:
         """What a call to the env's framework-only routes sends: its control token, when it has one."""
         return protocol_v1.control_headers(self.control_token)
 
+    @property
+    def control_grants(self) -> dict[Optional[str], dict[str, str]]:
+        """The addresses under the env's that take a control token, each with the headers that carry it
+        (``protocol_v1.authorized``): the env's own address, with ``control_headers``."""
+        return {self.environment_url: self.control_headers}
+
     def control_headers_for(self, url: str) -> dict[str, str]:
-        """What a call to ``url`` sends of the env's control token: ``control_headers`` when ``url`` is the env's
-        address or under it, as a step's grant gives them, and none anywhere else, an override's address say."""
-        return protocol_v1.granted_headers(url, {self.environment_url: self.control_headers})
+        """What a call to ``url`` sends of a control token: the headers of the longest of ``control_grants`` that
+        ``url`` is or is under, as a step's grant gives them, and none anywhere else, an override's address say."""
+        return protocol_v1.granted_headers(url, self.control_grants)
+
+    def control_headers_or_grant(self, url: str) -> Optional[dict[str, str]]:
+        """``control_headers_for(url)``, or None when the record gives ``url`` no token, which leaves the call to
+        a run's grant (``protocol_v1.request_headers``)."""
+        return self.control_headers_for(url) or None
 
     def supports(self, uri: str, method: str) -> bool:
         """Whether the stored env card offers `method` on the extension at `uri`; no network."""
@@ -167,10 +179,11 @@ class DeployedEnv:
             environment_name = child.name
         else:
             card = self.environment_card if environment_name is None else self.get_child_env_card(environment_name)
-        if card is None or not self.environment_url or protocol_v1.find_extension_method(card, uri, method) is None:
+        if card is None or not self.environment_url or (op := protocol_v1.find_extension_method(card, uri, method)) is None:
             raise EnvCapabilityUnsupported(uri, method, self.env_id, self.instance_id, environment_name)
-        return await protocol_v1.invoke_extension(self.environment_url, card, uri, params, timeout, method=method,
-                                                  headers=self.control_headers)
+        return await protocol_v1.invoke_extension(
+            self.environment_url, card, uri, params, timeout, method=method,
+            headers=self.control_headers_for(f"{self.environment_url.rstrip('/')}{op.get('endpoint') or ''}"))
 
     async def readiness(self, timeout: float = READY_TIMEOUT_S) -> WebsiteReadiness:
         """Whether the env is ready, as the protocol determines a website env's health (``env_readiness``): every site
@@ -249,6 +262,15 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
     # the default stack, which has the VM to itself.
     stack_layout: Optional[dict] = None
 
+    @property
+    def control_grants(self) -> dict[Optional[str], dict[str, str]]:
+        """The gateway's address with its control token, and under it each child's /svc route with the child's own,
+        which reaches the child through any gateway, one that would put a child's in place of its own or not."""
+        return {**super().control_grants,
+                **{f"{self.environment_url.rstrip('/')}/svc/{name}": protocol_v1.control_headers(token)
+                   for name, record in self.child_envs.items()
+                   if self.environment_url and (token := (record or {}).get("control_token"))}}
+
     @classmethod
     def _fields_from(cls, data: dict) -> dict:
         return {
@@ -319,10 +341,12 @@ class Env(ABC):
         """The env ``id`` names: the store's env of that id, else the env an installed bundle gives the alias ``id``,
         which the store holds once a run of a bundle has used it. The alias's env answers to the alias's id, as the
         store's env of that id would, so a run's records name the env its task names; ``version`` is its env's. An alias
-        names its env only where namespace routing is on, as in the CLI. Raises NotFoundError."""
-        store = get_env_store()
+        names its env only where namespace routing is on, as in the CLI. With no ``version``, the run's pin for ``id``
+        stands for it (``agent_env.entity.pins``). Raises NotFoundError."""
+        store, asked = get_env_store(), version
+        version = pinned_version(EntityKind.ENV, id, version)
         try:
-            return store.get(id, version)
+            env = store.get(id, version)
         except NotFoundError:
             if not isinstance(id, str) or id.startswith("@") or "/" in id:  # neither an alias nor close to one
                 raise
@@ -336,6 +360,9 @@ class Env(ABC):
                 raise
             if named is None:
                 raise NotFoundError(refusal) from None
+        else:
+            note_read(EntityKind.ENV, id, asked, env)
+            return env
         if not namespace_routing_enabled():
             raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with {named.declared_by}, and "
                                 "an alias names its env only with namespace routing on, as the CLI and "
@@ -347,6 +374,7 @@ class Env(ABC):
                                 "isn't in the store yet: an `agent-env run` of a bundle that uses it writes it") from None
         env = copy.copy(env)
         env._stored_id, env.id = env.id, id
+        note_read(EntityKind.ENV, id, asked, env, alias=True)
         return env
 
     @property
