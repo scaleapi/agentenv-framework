@@ -54,8 +54,7 @@ def _error_of(response: httpx.Response) -> tuple[str, str, str | None]:
 class MirageApi:
     """The daemon calls, the same on the Python and the TypeScript daemon; the token is sent only to ``url``."""
 
-    def __init__(self, url: str = DEFAULT_URL, *, token: str | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(self, url: str, *, token: str | None = None, transport: httpx.AsyncBaseTransport | None = None):
         self.url = url.rstrip("/")
         self._token = token
         self._transport = transport
@@ -146,7 +145,7 @@ class _CompletedProcess:
 
 
 class MirageSandbox(VmSandbox):
-    """A workspace on a Mirage daemon; its client is its provider's, shared with the provider's other sandboxes."""
+    """A workspace on a Mirage daemon."""
 
     type = "mirage"
 
@@ -171,9 +170,6 @@ class MirageSandbox(VmSandbox):
     async def wait_for_vm(self) -> None:
         """A workspace answers once the daemon has made it."""
         await self._api.get_workspace(self.sandbox_id)
-
-    async def setup_vm_for_gateway(self, exposed_ports: list[int] | None = None) -> None:
-        await self.wait_for_vm()
 
     async def _download_object_to_vm(self, object_url: str, vm_path: str) -> None:
         """Read the object here and write it through the daemon's file calls, which need no egress from the

@@ -21,7 +21,7 @@ from agent_env.providers.sandbox_providers.mirage.sandbox import (
     MirageError,
     MirageSandbox,
 )
-from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, Sandbox
+from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SandboxProvider,
     apply_default_attribution,
@@ -165,23 +165,6 @@ class MirageSandboxProvider(SandboxProvider):
             await self._api.delete_workspace(sandbox_id)
         except Exception as exc:  # noqa: BLE001 - logged; the caller's own error is the one raised
             logger.error("Mirage workspace %s from a failed create is still on the daemon: %s", sandbox_id, exc)
-
-    async def create_container(
-        self,
-        *,
-        image_name: str,
-        port: int,
-        env: dict[str, str],
-        cpu: float = 1.0,
-        memory: int = 8192,
-        disk_size_gb: float = 10,
-        timeout: int = 3600 * 2,
-        attribution: Attribution | None = None,
-        network_policy: NetworkPolicy | None = None,
-        private_network: bool = False,
-        shm_mb: int | None = None,
-    ) -> Sandbox:
-        raise ValueError(f"a Mirage workspace runs no images, so it can't run {image_name}")
 
     async def get_sandbox(self, sandbox_id: str) -> MirageSandbox:
         """Reconnect. The daemon doesn't report a workspace's network setting, so the applied policy reads as unknown

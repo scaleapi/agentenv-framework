@@ -206,8 +206,8 @@ async def test_a_gone_workspace_is_not_found_and_terminating_it_is_not_an_error(
 
 
 @pytest.mark.asyncio
-async def test_a_container_is_refused(api):
-    with pytest.raises(ValueError, match="runs no images, so it can't run ghcr.io/acme/agent:1"):
+async def test_a_container_is_refused_before_anything_is_made(api):
+    with pytest.raises(ValueError, match=r"serves no ports, so it can't expose \[8080\]"):
         await _provider(api).create_container(image_name="ghcr.io/acme/agent:1", port=8080, env={})
     assert api.requests == []
 
