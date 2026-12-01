@@ -153,7 +153,7 @@ from agent_env.task_step.context import (
 )
 from agent_env.task_step.snapshot_utils.atif_copies import AtifCopies
 from agent_env.task_step.usage import StepUsage
-from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
@@ -422,6 +422,12 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
         if data.get("user_sim_gate") is not None:
             fields["user_sim_gate"] = data["user_sim_gate"]
         return cls(**cls._base_from_dict(data), retry_config=data.get("retry_config"), **fields, **own)
+
+    def default_retry_config(self, ancestors: list[TaskStep]) -> Optional[RetryConfig]:
+        """A turn that failed for an infrastructure reason (``AgentTurnInfraError``), or an attempt a dead worker lost,
+        is redone once on a fresh world, from the first env deploy before this step; never in the world it changed."""
+        deploy = next((s for s in ancestors if s.type == "deploy_env"), None)
+        return RetryConfig(deploy.id, max_retries=1, implied=True) if deploy is not None else None
 
     def task_problems(self, steps: list[TaskStep]) -> list[str]:
         """Its prompt is graded by always_on_agent_verifier: a plain rubrics_verifier, which would grade it from every

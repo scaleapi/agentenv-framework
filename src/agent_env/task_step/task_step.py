@@ -77,6 +77,11 @@ class RetryConfig:
 
     retry_from_step_id: str
     max_retries: int = 1
+    # A step type's own default (``TaskStep.default_retry_config``), never written into the stored task.
+    implied: bool = dataclasses.field(default=False, compare=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"retry_from_step_id": self.retry_from_step_id, "max_retries": self.max_retries}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RetryConfig":
@@ -163,6 +168,11 @@ class TaskStep(ABC):
         fine. Task lint reports them as warnings, as it reports ``config_problems`` as errors."""
         return []
 
+    def default_retry_config(self, ancestors: list["TaskStep"]) -> Optional["RetryConfig"]:
+        """The retry a step of this type takes when its task gives it none (``ancestors``: the steps it depends on,
+        directly or not, in task order); None for no retry. A task's own ``retry_config`` always wins."""
+        return None
+
     def task_problems(self, steps: list["TaskStep"]) -> list[str]:
         """Problems this step has with the task's other steps (``steps``: all of them, this one included, in order),
         found without reading a store; empty when fine. A task with any is refused when it loads."""
@@ -180,8 +190,8 @@ class TaskStep(ABC):
         base: dict[str, Any] = {"id": self.id, "type": self.type, "version": self.version, "fail_task_on_error": self.fail_task_on_error}
         if self.depends_on is not None:
             base["depends_on"] = [dataclasses.asdict(d) for d in self.depends_on]
-        if self.retry_config is not None:
-            base["retry_config"] = dataclasses.asdict(self.retry_config)
+        if self.retry_config is not None and not self.retry_config.implied:
+            base["retry_config"] = self.retry_config.to_dict()
         if self.step_role != type(self).step_role:
             base["step_role"] = self.step_role.value
         return base

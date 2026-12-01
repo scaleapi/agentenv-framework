@@ -392,6 +392,19 @@ class Task:
         self._validate_dag(self.steps)
         self._validate_pairings(self.steps)
         self._validate_headlines(self.headline_verifiers, self.steps)
+        self._imply_retries(self.steps)
+
+    @staticmethod
+    def _imply_retries(steps: list[TaskStep]) -> None:
+        """Give each step the task left without a ``retry_config`` the one its type implies
+        (``TaskStep.default_retry_config``). A step built without TaskStep, as some tests build one, has none."""
+        deps: dict[str, set[str]] | None = None
+        for step in steps:
+            if getattr(step, "retry_config", None) is not None or not hasattr(step, "default_retry_config"):
+                continue
+            deps = deps if deps is not None else _dependency_ids(steps)
+            ancestors = _ancestor_ids(step.id, deps)
+            step.retry_config = step.default_retry_config([s for s in steps if s.id in ancestors])
 
     @staticmethod
     def _validate_headlines(headlines: list[str] | None, steps: list[TaskStep]) -> None:

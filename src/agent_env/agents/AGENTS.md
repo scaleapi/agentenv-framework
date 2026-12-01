@@ -71,7 +71,8 @@ terminal state, `completed`, `failed` or `canceled`. Your `run()` is one turn.
   happen, and agent-env may retry it. An exception that escapes `run()` becomes an opaque `infra_error`, its text
   never sent. prompt_agent fails its step on either. always_on ends its run on either, but grades only an
   `agent_error` turn (a rubrics judge's 0): an `infra_error` turn fails the step once the run is recorded
-  (`AgentTurnInfraError`), so no verifier grades it and its `retry_config` can redo it. So a failure that may be the
+  (`AgentTurnInfraError`), so no verifier grades it, and the run is redone once from its env deploy (always_on's
+  default `retry_config`, which a task's own replaces). So a failure that may be the
   model's (a limit it ran into, a refusal, a malformed call) is an `agent_error`, not an `infra_error`.
 - **Context and sessions:** turns of one `context_id` run one at a time; different contexts run concurrently, and the
   validator relies on it, so don't serialize them. Return your runtime's conversation id as `session_ref` and the next
