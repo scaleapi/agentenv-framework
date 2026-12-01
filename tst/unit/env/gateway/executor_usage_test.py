@@ -52,7 +52,7 @@ async def test_a_reply_and_the_usage_its_final_message_reported_are_kept(monkeyp
     reply = await engine._call_executor(EXECUTOR, "Reply to Dana", context_id="trigger-t1")
 
     assert reply == "Sure, I'll take it."
-    assert engine.usage()["calls"] == [{"role": "elias", "usage": USAGE}]
+    assert (engine.usage()["calls"], engine.usage()["reading"]) == ([{"role": "elias", "usage": USAGE}], 0)
 
 
 @pytest.mark.asyncio
@@ -110,8 +110,9 @@ async def test_a_reply_held_past_its_time_limit_times_out_and_is_still_read_for_
     release.set()
     await asyncio.gather(*engine._executor_reads)
 
-    assert late["calls"] == [{"role": "elias", "usage": None}]
+    assert (late["calls"], late["reading"]) == ([{"role": "elias", "usage": None}], 1)
     assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
+    assert engine.usage()["reading"] == 0
 
 
 @pytest.mark.asyncio
@@ -183,7 +184,7 @@ async def test_the_gateway_serves_the_list_and_its_card_offers_it(tmp_path, monk
     finally:
         gw._close_trajectory_file()
 
-    assert served == {"boot": gw._trigger_engine.usage()["boot"], "version": 0,
+    assert served == {"boot": gw._trigger_engine.usage()["boot"], "version": 0, "reading": 0,
                       "calls": [{"role": "elias", "usage": USAGE}]}
     [triggers] = [ext for ext in GATEWAY_EXTENSIONS if ext["uri"] == EXT_TRIGGERS_URI]
     assert triggers["params"]["methods"]["usage"] == {

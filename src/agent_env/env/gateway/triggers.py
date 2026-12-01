@@ -481,8 +481,10 @@ class TriggerEngine:
         self._executor_usage: list[dict] = []
         self._usage_boot = secrets.token_hex(6)
         self._usage_version = 0
-        # The reads of calls still going, a late one's included, which a `clear` leaves to finish.
+        # The late reads of calls past their time limit, which a `clear` leaves to finish, and how many calls are
+        # still being read, those inside their time limit included.
         self._executor_reads: set[asyncio.Task] = set()
+        self._reading = 0
 
     def register(self, body: Any) -> dict:
         """Additively add each trigger by id (idempotent upsert; conflicting id or bad shape -> 400); watch_roles and
@@ -1009,8 +1011,9 @@ class TriggerEngine:
         each one's ``role``, the executor's, and the ``usage`` its final message reported, as it sent it, None while it
         runs and when it reported none or no reply was read. ``boot`` is this engine's own id, so a reader that keeps
         the calls by it tells a restarted gateway's apart, and ``version`` rises with every change to the list, so a
-        reader holding two copies keeps the later."""
-        return {"boot": self._usage_boot, "version": self._usage_version,
+        reader holding two copies keeps the later. ``reading`` is how many calls are still being read, a late one's
+        included, which a reader about to close the env can wait out."""
+        return {"boot": self._usage_boot, "version": self._usage_version, "reading": self._reading,
                 "calls": [dict(call) for call in self._executor_usage]}
 
     def on_tool_call(self, role: str, name: str, arguments: dict,
@@ -1793,6 +1796,7 @@ class TriggerEngine:
         call: dict[str, Any] = {"role": executor["role"], "usage": None}
         self._executor_usage.append(call)
         self._usage_version += 1
+        self._reading += 1
         return await self._send_to_executor(executor, instruction, context_id, call)
 
     async def _send_to_executor(self, executor: dict, instruction: str, context_id: str, call: dict) -> str | None:
@@ -1843,6 +1847,7 @@ class TriggerEngine:
             return self._replied(status, call)
         finally:
             if not handed_on:
+                self._reading -= 1
                 await client.aclose()
 
     def _replied(self, status: dict, call: dict) -> str | None:
@@ -1880,6 +1885,7 @@ class TriggerEngine:
                 if status.get("state") in _TERMINAL_A2A_STATES:
                     self._replied(status, call)
             finally:
+                self._reading -= 1
                 await client.aclose()
 
         late = asyncio.ensure_future(read())

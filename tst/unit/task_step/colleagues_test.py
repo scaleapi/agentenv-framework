@@ -8,6 +8,7 @@ import pytest
 
 from agent_env.config.model_pricing import configured_prices
 from agent_env.env.gateway.constants import EXT_TRIGGERS_URI
+from agent_env.task_step import colleagues
 from agent_env.task_step.colleagues import colleague_entry, record_colleague_usage
 from agent_env.task_step.context import DeployedAgent, TaskStepContext
 
@@ -43,10 +44,13 @@ def test_a_call_that_reported_nothing_makes_the_entry_a_lower_bound_never_zero()
 
 
 class _Env:
-    """An env whose gateway lists ``calls`` under ``boot``, or fails the read with ``error``."""
+    """An env whose gateway lists ``calls`` under ``boot``, or fails the read with ``error``; with ``reading`` calls still
+    being read, each read takes one off, and the last one off lists ``arriving``."""
 
-    def __init__(self, env_id: str = "office", calls=(), *, boot: str = "b1", lists: bool = True, error=None):
+    def __init__(self, env_id: str = "office", calls=(), *, boot: str = "b1", lists: bool = True, error=None,
+                 reading: int = 0, arriving=()):
         self.env_id, self.calls, self.boot, self.lists, self.error, self.reads = env_id, list(calls), boot, lists, error, 0
+        self.reading, self.arriving = reading, list(arriving)
 
     def supports(self, uri: str, method: str) -> bool:
         return self.lists and (uri, method) == (EXT_TRIGGERS_URI, "usage")
@@ -55,7 +59,12 @@ class _Env:
         self.reads += 1
         if self.error is not None:
             raise self.error
-        return {"boot": self.boot, "version": len(self.calls), "calls": list(self.calls)}
+        if self.reading and self.reads > 1:
+            self.reading -= 1
+            if not self.reading:
+                self.calls += self.arriving
+        return {"boot": self.boot, "version": len(self.calls) + self.reading, "reading": self.reading,
+                "calls": list(self.calls)}
 
 
 def _context(*envs: str) -> TaskStepContext:
@@ -90,6 +99,22 @@ async def test_a_read_of_an_earlier_list_never_replaces_a_later_one():
 
     [kept] = context.metadata["step_usage"]["triggers-office"]
     assert (kept["turns"], kept["gateway_version"]) == (2, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_wait_reads_until_no_call_is_still_being_read_and_no_longer_than_it_was_given(monkeypatch):
+    monkeypatch.setattr(colleagues, "WAIT_POLL_SECONDS", 0)
+    finishing = _Env(calls=[_call()], reading=2, arriving=[_call()])
+    stuck = _Env("lab", calls=[_call()], reading=10**9)
+
+    waited = await record_colleague_usage(_context("office"), [finishing], wait_seconds=30)
+    capped = await record_colleague_usage(_context("lab"), [stuck], wait_seconds=0.05)
+    prompt = _Env(calls=[_call()], reading=2, arriving=[_call()])
+    unwaited = await record_colleague_usage(_context("office"), [prompt])
+
+    assert ([e["turns"] for e in waited], finishing.reads) == ([2], 3)
+    assert [e["turns"] for e in capped] == [1] and stuck.reads > 1
+    assert ([e["turns"] for e in unwaited], prompt.reads) == ([1], 1)
 
 
 @pytest.mark.asyncio

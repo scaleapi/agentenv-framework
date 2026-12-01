@@ -12,6 +12,7 @@ from agent_env.task.store import TaskInstanceStore, set_task_instance_store
 from agent_env.task.task import Task
 from agent_env.task.teardown import tear_down
 from agent_env.task.usage.ledger import merged
+from agent_env.task_step import colleagues
 from agent_env.task_step.colleagues import record_colleague_usage
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import RetryConfig, TaskStep
@@ -99,6 +100,19 @@ async def test_a_retried_span_counts_each_executor_call_once(store):
 
     assert len(env.calls) == 4
     assert _colleagues(store, context.instance_id) == [(None, "triggers", 4)]
+
+
+@pytest.mark.asyncio
+async def test_the_teardown_waits_for_a_reply_still_being_read(store, monkeypatch):
+    monkeypatch.setattr(colleagues, "WAIT_POLL_SECONDS", 0)
+    env = _Env()
+    context = await Task(id="t", version=1, steps=[_Registers("triggers", 1), _Asks("ask", env)]).run(
+        context=TaskStepContext())
+    env.reads, env.reading, env.arriving = 0, 2, [_call()]
+
+    await tear_down(context, (), [env], timeout=5)
+
+    assert _colleagues(store, context.instance_id) == [(None, "triggers", 2)]
 
 
 @pytest.mark.asyncio

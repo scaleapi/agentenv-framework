@@ -444,7 +444,8 @@ orchestrators call it the same way. What callers rely on:
   gateway lists every such call as it starts, with the usage its final message reported once it ends
   (`GET /triggers/usage`, under its own boot id and a version every change raises, kept through a `clear`), a reply
   past its time limit still read for that usage in the background, for up to ten minutes more. `prompt_agent` and `always_on` as they end, and the teardown, write the list as one
-  `colleague` entry per env and gateway boot (`task_step/colleagues.py`), with no attempt, under the
+  `colleague` entry per env and gateway boot (`task_step/colleagues.py`), the teardown first waiting up to a minute for
+  calls the gateway is still reading (`reading`), with no attempt, under the
   `register_env_triggers` step that set the executors up; the ledger keeps it by `gateway_boot` too, so each write is
   the whole list and replaces the last, a call counts once whichever step or attempt wrote it, and a gateway a retry
   redeployed is kept beside the first. A step's completion takes the context's colleague entries with its own, and

@@ -11,6 +11,7 @@ own, is kept beside the first."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Optional
@@ -29,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 #: How long each env's list may take to read, in seconds.
 READ_TIMEOUT_SECONDS = 15
+#: How long the teardown waits for an env's executor calls still being read before it records them, in seconds.
+TEARDOWN_WAIT_SECONDS = 60
+#: How often a wait reads the list again, in seconds.
+WAIT_POLL_SECONDS = 2
 
 
 def colleague_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_version: int, env_id: str,
@@ -51,29 +56,41 @@ def colleague_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_vers
     return entry
 
 
-async def record_colleague_usage(context: TaskStepContext, envs: Sequence[DeployedEnv]) -> list[dict]:
+async def record_colleague_usage(context: TaskStepContext, envs: Sequence[DeployedEnv], *,
+                                 wait_seconds: float = 0) -> list[dict]:
     """Write each of ``envs``' colleagues' usage so far (``colleague_entry``) into ``context``'s step usage, under the
     ``register_env_triggers`` step that set its executors up, and return them as ledger entries, each naming that step.
+    With ``wait_seconds``, as the teardown gives it, an env whose gateway is still reading calls (a late reply's
+    included) is read again until it isn't, for at most that long, so a reply its env's close would cut off is counted.
     An env no such step set executors up on, or whose gateway doesn't list its calls, is skipped; a read that fails is
     logged. Never raises."""
     registrations = _registrations(context)
+    found = await asyncio.gather(*(_read(context, env, registrations[env.env_id], wait_seconds) for env in envs
+                                   if env.env_id in registrations and env.supports(EXT_TRIGGERS_URI, "usage")))
     written = []
-    for env in envs:
-        registration = registrations.get(env.env_id)
-        if registration is None or not env.supports(EXT_TRIGGERS_URI, "usage"):
-            continue
-        try:
-            report = await env.invoke(EXT_TRIGGERS_URI, "usage", timeout=READ_TIMEOUT_SECONDS)
-            entry = colleague_entry(report.get("calls") or [], gateway_boot=str(report.get("boot")),
-                                    gateway_version=int(report.get("version") or 0), env_id=env.env_id,
-                                    endpoint_host=_executors_host(context, registration), prices=configured_prices())
-        except Exception as e:  # noqa: BLE001 - a colleague's usage never fails its step or the teardown
-            logger.warning("the colleague usage on env %s wasn't read: %s", env.env_id, e)
-            continue
-        if entry is not None:
-            _keep(context, registration["step_id"], entry)
-            written.append({**entry, "step_id": registration["step_id"]})
+    for registration, entry in (pair for pair in found if pair is not None):
+        _keep(context, registration["step_id"], entry)
+        written.append({**entry, "step_id": registration["step_id"]})
     return written
+
+
+async def _read(context: TaskStepContext, env: DeployedEnv, registration: dict,
+                wait_seconds: float) -> Optional[tuple[dict, UsageEntry]]:
+    """``env``'s colleague entry, read once its gateway has no calls left to read or ``wait_seconds`` have passed;
+    None when it had no calls or couldn't be read."""
+    try:
+        until = asyncio.get_running_loop().time() + wait_seconds
+        report = await env.invoke(EXT_TRIGGERS_URI, "usage", timeout=READ_TIMEOUT_SECONDS)
+        while report.get("reading") and asyncio.get_running_loop().time() < until:
+            await asyncio.sleep(WAIT_POLL_SECONDS)
+            report = await env.invoke(EXT_TRIGGERS_URI, "usage", timeout=READ_TIMEOUT_SECONDS)
+        entry = colleague_entry(report.get("calls") or [], gateway_boot=str(report.get("boot")),
+                                gateway_version=int(report.get("version") or 0), env_id=env.env_id,
+                                endpoint_host=_executors_host(context, registration), prices=configured_prices())
+    except Exception as e:  # noqa: BLE001 - a colleague's usage never fails its step or the teardown
+        logger.warning("the colleague usage on env %s wasn't read: %s", env.env_id, e)
+        return None
+    return None if entry is None else (registration, entry)
 
 
 def _registrations(context: TaskStepContext) -> dict[str, dict]:
