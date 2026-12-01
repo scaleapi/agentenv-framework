@@ -12,7 +12,6 @@ import pytest
 from agent_env.providers.sandbox_providers.mirage import sandbox as sandbox_module
 from agent_env.providers.sandbox_providers.mirage.sandbox import (
     FILE_PIECE_BYTES,
-    UNKNOWN_EXIT_CODE,
     MirageApi,
     MirageSandbox,
 )
@@ -66,7 +65,7 @@ async def test_a_lost_answer_is_exit_minus_one(api):
     sandbox = _sandbox(api)
 
     code, stdout, stderr = await sandbox.exec_with_output("true")
-    assert (code, stdout) == (UNKNOWN_EXIT_CODE, "") and "RemoteProtocolError: closed" in stderr
+    assert (code, stdout) == (-1, "") and "RemoteProtocolError: closed" in stderr
     with pytest.raises(RuntimeError, match=r"exit -1"):
         await sandbox.exec_script("true")
 

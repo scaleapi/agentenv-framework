@@ -23,32 +23,23 @@ from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_URL = "http://127.0.0.1:8765"
-# What exec returns when the daemon's answer is lost; exec_script retries only this.
-UNKNOWN_EXIT_CODE = -1
-# The bytes one file call carries, base64 in its JSON body, which the daemon takes up to 4 MiB of.
+# A file call's bytes go base64 in a JSON body, which the daemon caps at 4 MiB.
 FILE_PIECE_BYTES = 2 * 1024 * 1024
-# A line's answer comes when it ends, which no time limit of the client's holds.
-_TIMEOUT = httpx.Timeout(60.0, read=None)
 
 
 class MirageError(RuntimeError):
-    """A Mirage daemon call that failed, with the status, error code and, for a file call, the errno it answered."""
+    """A failed daemon call, with the code and, for a file call, the errno of Mirage's ``{"error": {...}}`` body."""
 
     def __init__(self, response: httpx.Response):
+        try:
+            error = dict(response.json()["error"])
+        except (ValueError, KeyError, TypeError):
+            error = {}
         self.status_code = response.status_code
-        self.code, message, self.errno = _error_of(response)
+        self.code = error.get("code", "unknown")
+        self.errno = error.get("errno")
         super().__init__(f"Mirage {response.request.method} {response.request.url.path} answered "
-                         f"{response.status_code} {self.code}: {message}")
-
-
-def _error_of(response: httpx.Response) -> tuple[str, str, str | None]:
-    """``(code, message, errno)`` of the daemon's ``{"error": {"code", "message", "errno"?}}`` answer."""
-    try:
-        error = response.json()["error"]
-        return str(error["code"]), str(error["message"]), error.get("errno")
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return "unknown", response.text[:500], None
+                         f"{response.status_code} {self.code}: {error.get('message', response.text[:500])}")
 
 
 class MirageApi:
@@ -70,8 +61,9 @@ class MirageApi:
             headers = {"User-Agent": "agentenv-framework"}
             if self._token:
                 headers["Authorization"] = f"Bearer {self._token}"
+            # A line's answer comes when the line ends, so no read timeout.
             client = self._clients[loop] = httpx.AsyncClient(base_url=self.url, transport=self._transport,
-                                                             timeout=_TIMEOUT, headers=headers)
+                                                             timeout=httpx.Timeout(60.0, read=None), headers=headers)
         return client
 
     async def close(self) -> None:
@@ -113,7 +105,7 @@ class MirageApi:
         try:
             response = await self._workspace_call(workspace_id, "POST", "/shell", json={"command": line, "cwd": "/"})
         except httpx.TransportError as exc:
-            return UNKNOWN_EXIT_CODE, b"", f"{type(exc).__name__}: {exc}".encode()
+            return -1, b"", f"{type(exc).__name__}: {exc}".encode()
         result = response.json()
         return result["exit_code"], result["stdout"].encode(), result["stderr"].encode()
 

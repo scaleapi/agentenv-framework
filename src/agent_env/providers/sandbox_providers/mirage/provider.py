@@ -15,12 +15,7 @@ import httpx
 
 from agent_env.attribution import Attribution
 from agent_env.config.errors import ConfigError
-from agent_env.providers.sandbox_providers.mirage.sandbox import (
-    DEFAULT_URL,
-    MirageApi,
-    MirageError,
-    MirageSandbox,
-)
+from agent_env.providers.sandbox_providers.mirage.sandbox import MirageApi, MirageError, MirageSandbox
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SandboxProvider,
@@ -68,7 +63,7 @@ class MirageSandboxProvider(SandboxProvider):
     def __init__(
         self,
         *,
-        url: str = DEFAULT_URL,
+        url: str = "http://127.0.0.1:8765",
         token: str | None = None,
         workspace: dict[str, Any] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
