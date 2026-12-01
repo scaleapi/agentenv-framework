@@ -13,7 +13,8 @@ The hook follows the sim: when the sim's answer opens a later milestone (its mes
 ``line``, or the sim reports it in a ``milestone`` field), the hook moves there before the agent acts, taking that
 milestone's no_new baselines then. And when the sim sends the same message ``idle_end`` turns in a row, it has nothing
 left to ask: the agent still gets that message (a hook that asked returns its answer), and the conversation
-ends at the start of the next turn (``sim_idle``).
+ends at the start of the next turn (``sim_idle``). An answer that passes on the hook's note doesn't count: a nudge
+repeats while its gate keeps failing, so a sim relaying it repeats too, and ``max_nudges`` already bounds that.
 
 A judge gate that can't get an answer (after one retry) is unknown (``passed`` None): it neither fails nor nudges.
 
@@ -25,6 +26,9 @@ Params:
   judge_model     model for an artifact's judge gates (needed when one is used)
   excerpt_chars   how much of a milestone's ``show`` artifact goes in the note (default 600)
   final_note      the note after the last milestone passes, when every milestone passed
+  nudge_note      how a failing gate's nudge reaches the sim, with "{nudge}" where the nudge goes (default
+                  DEFAULT_NUDGE: it says the work isn't done and gives the nudge as the line to say, so a sim
+                  reads a question-shaped nudge as something to ask, not as its own reaction)
   final_note_gave_up  the note after the last milestone when one was let go (never says everything is done)
   idle_end        end after the sim sends the same message this many turns in a row (default 2; 0 = never)
   trajectory_judge_model   model for trajectory_judge gates (needed when one is used; a small model misreads long
@@ -94,6 +98,7 @@ HOLD_NOTE = ("Nothing could be checked this time. Don't move on: reply to what t
 MILESTONE_KEYS = {"id", "line", "type", "skip_if_done", "blocking", "max_nudges", "show", "artifacts", "gates", "group",
                   "carry_gates"}
 DONE = ("passed", "skipped")  # the statuses that count a milestone done
+DEFAULT_NUDGE = 'This isn\'t done yet. Push the assistant on it by saying something like: "{nudge}"'
 DEFAULT_FINAL = "Everything you asked for is done. Wrap up the way you planned (send your last line), then stop."
 # The wrap-up after a milestone was let go: nothing claims it was all done, and the user takes on nothing new.
 DEFAULT_FINAL_GAVE_UP = ("Wrap up now: send your last line, then stop. Don't say everything is done, and don't ask "
@@ -102,7 +107,8 @@ JUDGE_SYSTEM = ("You check one statement against a document. Use only the docume
                 "document clearly shows the statement is true. Keep why to one sentence of at most 30 words.")
 TRAJECTORY_JUDGE_SYSTEM = (
     "You check one statement about what an AI assistant did, against a log of its work: every tool call it made with "
-    "the result, its writes in full and its reads shortened, and what it said. Judge only from the log. Turns marked "
+    "the result, its writes in full and its reads shortened, and what it said; a turn may open with USER SAYS, the "
+    "user's message that started it. Judge only from the log. Turns marked "
     "THIS STEP are what the statement means by 'this step' or 'during this step'; earlier turns are context, such as "
     "what the assistant made before. Judge what the statement is checking, the way a careful reviewer would read it: "
     "mentioning something only to exclude it or say it doesn't apply doesn't fail a statement about what is "
@@ -180,7 +186,7 @@ async def _post_turn(turn, spec):
             return {"end": end}
         return await _advance(turn, spec, env, state, entry, "gave_up")
     if failed:
-        note = failed[0]["nudge"] + await _excerpt(turn, spec, env, m, state)
+        note = spec["nudge_note"].replace("{nudge}", failed[0]["nudge"]) + await _excerpt(turn, spec, env, m, state)
     else:  # no gate could be checked (say, the turn's trajectory wasn't fetched): hold, without a nudge on nothing
         note = HOLD_NOTE
     answer = await turn.ask_user(note=note)
@@ -198,8 +204,11 @@ async def _after_answer(turn, spec, env, state, record, answer, expected):
         record.update(followed_sim=spec["milestones"][moved]["id"], next_index=moved, wrap_up=False,
                       baselines=await _baselines(env, spec, spec["milestones"][moved]))
     idle = spec["idle_end"]
-    if idle >= 2 and message.strip():
-        before = [r.get("sim_message") for r in turn.records() if "sim_message" in r][-(idle - 1):]
+    # A nudge repeats while its gate keeps failing, and a sim that relays it says the same thing again: that's the
+    # hook's repetition, bounded by max_nudges, not the sim running out of things to say.
+    if idle >= 2 and message.strip() and not _relays(record.get("note"), message):
+        before = [r.get("sim_message") for r in turn.records()
+                  if "sim_message" in r and not _relays(r.get("note"), r["sim_message"])][-(idle - 1):]
         if len(before) == idle - 1 and all(_same(b, message) for b in before):
             # A hook that asked returns the answer, so the agent gets this message and the next turn ends.
             record["idle"] = True
@@ -408,6 +417,13 @@ def _answer_text(answer: Any) -> str:
 
 def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _relays(note: Optional[str], message: str) -> bool:
+    """The sim's message is its note passed on: the note's first line (an excerpt may follow it) is in the message,
+    or the message is in that line."""
+    line, said = (re.sub(r"[^a-z0-9]", "", t.lower()) for t in ((note or "").split("\n", 1)[0], message))
+    return bool(line and said) and (line in said or said in line)
 
 
 def _same(a: Optional[str], b: str) -> bool:
@@ -735,10 +751,11 @@ async def _trajectory_gate(turn, spec, state, statement: str) -> tuple[Optional[
     missing = [n for n in step if n > len(urls) or urls[n - 1] is None]
     if missing:  # the step's own work can't be seen, so a fail would be a guess; an earlier turn's gap is only context
         return None, f"unknown: no trajectory for turn(s) {missing} of this step (the fetch failed or returned none)"
-    texts = []
+    texts, asks = [], _user_asks(spec, turn.records())
     for n, url in enumerate(urls, 1):
+        said = f"USER SAYS: {asks[n]}\n" if n in asks else ""
         if url is None:
-            texts.append((n, "(no trajectory for this turn)"))
+            texts.append((n, said + "(no trajectory for this turn)"))
             continue
         if url not in _RENDERED:
             messages = await _messages(turn, n, url)
@@ -746,10 +763,21 @@ async def _trajectory_gate(turn, spec, state, statement: str) -> tuple[Optional[
         if n in step and not _RENDERED[url].strip():
             # Work in a format this renderer doesn't read (not claude-code's stream-json) would show as nothing.
             return None, f"unknown: turn {n}'s trajectory isn't in a format this hook reads"
-        texts.append((n, _RENDERED[url]))
+        texts.append((n, said + _RENDERED[url]))
     log = _evidence(texts, step, spec["trajectory_max_chars"])
     return await _judge(spec, statement, log, model=spec["trajectory_judge_model"], system=TRAJECTORY_JUDGE_SYSTEM,
                         max_chars=None)
+
+
+def _user_asks(spec: dict, records: list[dict]) -> dict[int, str]:
+    """The message that started each turn, where the hook knows it: turn 1's is the first milestone's line, and each
+    later turn's is the sim's answer the hook relayed the turn before. An agent's trajectory doesn't hold the prompt it
+    was given, so without these a judge can't tell what the user asked."""
+    asks = {1: spec["milestones"][0]["line"]} if spec["milestones"][0].get("line") else {}
+    for r in records:
+        if r.get("sim_message"):
+            asks[int(r.get("turn", 0)) + 1] = r["sim_message"]
+    return asks
 
 
 _RENDERED: dict[str, str] = {}  # rendered turns by trajectory URL, kept for the step: a turn's trajectory never changes
@@ -1105,6 +1133,9 @@ def _spec(params: dict) -> dict:
         before = (c.get("trajectory") or {}).get("scope")
         if isinstance(before, dict) and before["before"] not in known:
             raise ValueError(f"trajectory scope names milestone {before['before']!r}, which the spec doesn't have")
+    nudge_note = params.get("nudge_note", DEFAULT_NUDGE)
+    if not (isinstance(nudge_note, str) and "{nudge}" in nudge_note):
+        raise ValueError('milestone-gates nudge_note must be text with "{nudge}" where the nudge goes')
     for key, kind in (("judge_model", "judge"), ("trajectory_judge_model", "trajectory_judge")):
         if any(kind in c for c in checks) and not (isinstance(params.get(key), str) and params[key].strip()):
             raise ValueError(f"milestone-gates needs {key}: a gate uses {kind}")
@@ -1114,5 +1145,6 @@ def _spec(params: dict) -> dict:
             "trajectory_max_chars": int(params.get("trajectory_max_chars", 600_000)),
             "excerpt_chars": int(params.get("excerpt_chars", 600)),
             "final_note": params.get("final_note", DEFAULT_FINAL),
+            "nudge_note": nudge_note,
             "final_note_gave_up": params.get("final_note_gave_up", DEFAULT_FINAL_GAVE_UP),
             "idle_end": int(params.get("idle_end", 2))}
