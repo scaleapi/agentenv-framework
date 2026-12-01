@@ -48,7 +48,7 @@ http-server = [
 
 [[package]]
 name = "agentenv-framework"
-version = "0.9.1673"
+version = "0.9.1674"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk" },
@@ -245,7 +245,7 @@ requires-dist = [
     { name = "jsonschema", specifier = ">=4.20" },
     { name = "litellm", specifier = ">=1.104.0,<1.107" },
     { name = "mcp", specifier = ">=1.25,<2" },
-    { name = "modal", specifier = ">=1.6.3" },
+    { name = "modal", specifier = ">=1.6.3,<1.7" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "nemo-gym", marker = "python_full_version >= '3.13.14' and extra == 'nemo-gym'", specifier = ">=0.7.0rc0" },
     { name = "omegaconf", marker = "python_full_version >= '3.13.14' and extra == 'nemo-gym'", specifier = ">=2.3" },
@@ -289,7 +289,7 @@ provides-extras = ["openenv", "harness", "trl", "nemo-gym", "verl", "skyrl", "mi
 
 [[package]]
 name = "agentenv-framework-protocol"
-version = "0.1.688"
+version = "0.1.689"
 source = { editable = "packages/agentenv-protocol" }
 dependencies = [
     { name = "httpx" },
