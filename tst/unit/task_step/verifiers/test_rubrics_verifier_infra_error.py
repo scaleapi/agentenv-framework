@@ -7,7 +7,7 @@ import pytest
 
 from agent_env.bundle.run import Outcome, TaskRun
 from agent_env.task import Task
-from agent_env.task.task import recorded_scores
+from agent_env.task.result import recorded_scores
 from agent_env.task_step.context import PromptResponse, TaskStepContext
 from agent_env.task_step.task_steps.verifiers.aggregate_verifiers import AggregateVerifiersTaskStep
 from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import (
