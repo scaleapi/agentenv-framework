@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import tempfile
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,8 @@ _DOCKER_TYPES = {"application/vnd.docker.distribution.manifest.list.v2+json",
 _DIGEST = re.compile(r"^(?:sha256:[a-f0-9]{64}|sha384:[a-f0-9]{96}|sha512:[a-f0-9]{128})$")
 _DOCKER_HUB_API = "registry-1.docker.io"
 _TIMEOUT_SECONDS = 30
+# A read the network dropped (a timeout, a reset connection) is sent once more after this many seconds.
+_RETRY_AFTER_SECONDS = 1.0
 
 
 class NoSuchImageError(ValueError):
@@ -323,38 +326,49 @@ class _Repository:
 
     def _send(self, method: str, path: str, accept: str | None, *, stream: bool, content: bytes | Path | None = None,
               content_type: str | None = None) -> httpx.Response:
-        """``path`` is under the repository, or a whole URL the registry gave; a file's ``content`` streams from disk."""
+        """``path`` is under the repository, or a whole URL the registry gave; a file's ``content`` streams from disk. A
+        GET or HEAD the network dropped is sent once more, as a registry, GHCR among them, now and then times out."""
         url = path if path.startswith(("http://", "https://")) else f"{self._base}/{path}"
         try:
-            for attempt in range(2):
-                headers = {"Accept": accept} if accept else {}
-                if content_type:
-                    headers["Content-Type"] = content_type
-                if self._token:
-                    headers["Authorization"] = f"Bearer {self._token}"
-                with contextlib.ExitStack() as opened:
-                    body = content
-                    if isinstance(content, Path):
-                        headers["Content-Length"] = str(content.stat().st_size)
-                        body = opened.enter_context(content.open("rb"))
-                    request = self._client.build_request(method, url, headers=headers, content=body)
-                    # Basic credentials go with every request until a Bearer token replaces them.
-                    response = self._client.send(request, auth=None if self._token else self._basic, stream=stream)
-                # A held token is asked for again once: GHCR scopes it to the first challenge, a pull's before a push.
-                if response.status_code != 401 or attempt:
-                    return response
-                if stream:
-                    response.read()
-                    response.close()
-                if (token := _bearer_token(self._client, response, self._basic, self._what)) is None:
-                    return response
-                self._token = token
-            return response
+            try:
+                return self._sent(method, url, accept, stream=stream, content=content, content_type=content_type)
+            except httpx.TransportError:
+                if method not in ("GET", "HEAD"):
+                    raise
+                time.sleep(_RETRY_AFTER_SECONDS)
+                return self._sent(method, url, accept, stream=stream, content=content, content_type=content_type)
         except httpx.HTTPError as e:
             thing = "its manifest" if path.startswith("manifests/") else f"the blob {path.removeprefix('blobs/')}"
-            verb = "write it to" if method == "PUT" else "read it from"
-            raise ValueError(f"{self._what}: couldn't {verb.replace('it', thing)} {self._host}: "
-                             f"{type(e).__name__}: {e}") from e
+            what = f"write {thing} to" if method == "PUT" else f"read {thing} from"
+            raise ValueError(f"{self._what}: couldn't {what} {self._host}: {type(e).__name__}: {e}") from e
+
+    def _sent(self, method: str, url: str, accept: str | None, *, stream: bool, content: bytes | Path | None,
+              content_type: str | None) -> httpx.Response:
+        """One send of the request, asking a held token again once when the registry refuses it."""
+        for attempt in range(2):
+            headers = {"Accept": accept} if accept else {}
+            if content_type:
+                headers["Content-Type"] = content_type
+            if self._token:
+                headers["Authorization"] = f"Bearer {self._token}"
+            with contextlib.ExitStack() as opened:
+                body = content
+                if isinstance(content, Path):
+                    headers["Content-Length"] = str(content.stat().st_size)
+                    body = opened.enter_context(content.open("rb"))
+                request = self._client.build_request(method, url, headers=headers, content=body)
+                # Basic credentials go with every request until a Bearer token replaces them.
+                response = self._client.send(request, auth=None if self._token else self._basic, stream=stream)
+            # A held token is asked for again once: GHCR scopes it to the first challenge, a pull's before a push.
+            if response.status_code != 401 or attempt:
+                return response
+            if stream:
+                response.read()
+                response.close()
+            if (token := _bearer_token(self._client, response, self._basic, self._what)) is None:
+                return response
+            self._token = token
+        return response
 
     def _raise_for(self, response: httpx.Response) -> None:
         if response.status_code == 200:
