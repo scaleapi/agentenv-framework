@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_env.store.image_store.registry_api import pin_digest
+from agent_env.store.image_store.registry_api import NoSuchImageError, pin_digest
 from agent_env.utils.docker.context import BuildContext
 
 logger = logging.getLogger(__name__)
@@ -133,13 +133,25 @@ def published_bundle_image(sources: str) -> tuple[str, str] | None:
 
 
 def _registry_digest(ref: str) -> str | None:
+    """A lookup that couldn't reach the registry is tried once more: without the digest a compose builds the image
+    itself, under another key, so one timeout would change what it builds."""
     if ref not in _SERVED:
         try:
-            _SERVED[ref] = pin_digest(ref, None, timeout=_LOOKUP_TIMEOUT_SECONDS).rpartition("@")[2]
+            _SERVED[ref] = _lookup(ref)
         except ValueError as e:
             logger.info(f"No published image for {ref}: {e}")
             return None
     return _SERVED[ref]
+
+
+def _lookup(ref: str) -> str:
+    try:
+        pinned = pin_digest(ref, None, timeout=_LOOKUP_TIMEOUT_SECONDS)
+    except NoSuchImageError:
+        raise
+    except ValueError:
+        pinned = pin_digest(ref, None, timeout=_LOOKUP_TIMEOUT_SECONDS)
+    return pinned.rpartition("@")[2]
 
 
 def release_digests(path: Path = RELEASE_FILE) -> dict[str, str]:

@@ -33,6 +33,8 @@ _SHUTDOWN_S = 5.0
 _GET_ATTEMPTS = 3
 _GET_RETRY_S = 0.5
 _COUNTS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens")
+# How many times one refused model call may be sent again, each time as ``resend`` gives it.
+_RESENDS = 3
 
 
 class Refusal(Exception):
@@ -212,6 +214,15 @@ def _request_model(body: bytes) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
+async def _chunks(answer, read: bytes | None) -> AsyncIterator[bytes]:
+    """The answer's body as it arrives, or as ``read`` when it was read already."""
+    if read is not None:
+        yield read
+        return
+    async for chunk in answer.content.iter_any():
+        yield chunk
+
+
 def answer_usage(answer: bytes) -> Usage | None:
     """The usage a whole answer carried, as ``AnswerReader`` reads it."""
     reader = AnswerReader()
@@ -226,6 +237,8 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                       describe: Callable[[Mapping[str, str], bytes], dict[str, Any]] | None = None,
                       root_paths: tuple[str, ...] = (),
                       pages: Mapping[str, bytes] | None = None,
+                      resend: Callable[[int, bytes, bytes], bytes | None] | None = None,
+                      sent: Callable[[bytes], dict[str, Any]] | None = None,
                       ) -> AsyncIterator[str]:
     """Serve a relay to ``upstream``, the endpoint's API root, on loopback, and yield its root, which takes the
     endpoint's paths after it (``<root>/v1/chat/completions``). Its path names a token of its own, so a process left
@@ -242,7 +255,11 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
     is forwarded to ``upstream`` as the endpoint serves it, never answered from ``models``, and handled otherwise as
     a path under the root is. ``pages`` maps a path, as a root path or one under the root (``muse-code/models``), to
     the JSON a GET of it is answered with, the endpoint's own answer read before, so a CLI that reads it each run
-    isn't held up by an endpoint slow to serve it again."""
+    isn't held up by an endpoint slow to serve it again. ``resend`` takes a model call the endpoint refused, its status,
+    the body sent and the refusal, and gives a body to send in its place, or None to answer the refusal, up to
+    ``_RESENDS`` times; the CLI sees only the last answer, and the call is recorded once, as that answer. ``sent``
+    takes each model call's body as it went to the endpoint, after the rewrite and any resend, and gives what joins the
+    call's record, as ``describe`` does."""
     token = secrets.token_hex(16)
     async with ClientSession(timeout=ClientTimeout(total=None)) as client:
         async def forward(request: web.Request) -> web.StreamResponse:
@@ -288,8 +305,23 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                 attempts = _GET_ATTEMPTS if request.method == "GET" else 1
                 for attempt in range(1, attempts + 1):
                     try:
-                        async with client.request(request.method, f"{upstream}/{path}", params=request.query,
-                                                  data=body, headers=outgoing) as answer:
+                        async with contextlib.AsyncExitStack() as answers:
+                            answer = await answers.enter_async_context(client.request(
+                                request.method, f"{upstream}/{path}", params=request.query, data=body,
+                                headers=outgoing))
+                            refusal = None
+                            for _ in range(_RESENDS if call and resend is not None else 0):
+                                if answer.status < 400:
+                                    break
+                                refusal = await answer.read()
+                                if (again := resend(answer.status, body, refusal)) is None:
+                                    break
+                                logger.warning("model relay: the endpoint refused a call (%s); sending it again "
+                                               "as its refusal asks", answer.status)
+                                body, refusal = again, None
+                                answer = await answers.enter_async_context(client.request(
+                                    request.method, f"{upstream}/{path}", params=request.query, data=body,
+                                    headers=outgoing))
                             status = answer.status
                             reader = AnswerReader(stream=answer.content_type == "text/event-stream")
                             response = web.StreamResponse(status=answer.status, headers={
@@ -300,7 +332,7 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                                 await response.prepare(request)
                             except (ConnectionResetError, ClientError):
                                 listening = False
-                            async for chunk in answer.content.iter_any():
+                            async for chunk in _chunks(answer, refusal):
                                 if call:
                                     reader.feed(chunk)
                                 if listening:
@@ -324,6 +356,12 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                 raise
             finally:
                 if call:
+                    if started is not None and sent is not None:
+                        try:
+                            extra = {**(extra or {}), **sent(body)}
+                        except Exception:
+                            logger.warning("the model relay's sent failed; this call's record goes without it",
+                                           exc_info=True)
                     calls.add(status, reader.usage(), _request_model(body), started=started, extra=extra)
 
         app = web.Application(client_max_size=_MAX_REQUEST_BYTES)

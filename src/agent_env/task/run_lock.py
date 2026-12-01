@@ -1,0 +1,225 @@
+"""What each attempt of a run ran and was asked to do, recorded on its task instance by the process that runs its
+steps, so two runs of a task, or a run and its resume, can be told apart and compared. The records' fields are
+declared in ``agent_env.task.run_records``: ``RunRuntime``, the code that ran it, and ``RunLock``, what it was asked to
+do (its intent, computed as the eval engine's plan computes its own, ``agent_env.eval.intent``) and what it resolved.
+
+Each attempt a process starts keeps one of each, by the ``attempt_epoch`` it started under; an attempt a retry starts
+within the run belongs to the records before it, since the same process runs it with the same code. They are written
+``started`` when the run starts and ``finished``, with what it read, when it ends, however it ends, so a run that dies
+midway keeps what it started with, unless it dies within moments of starting. A write that fails, or can't be queued,
+is logged, never failing the run. Neither is awaited: both go to the record writers (``agent_env.task.record_writer``),
+in the run's context, so neither holds up the run or the threads its other work shares when the store is slow, nor adds
+a point where a cancel can land outside the run's own handling of one. The finished record may land just after the run
+returns, and the two may land in either order: the store keeps the finished one (``record_run_records_sync``).
+
+``Task.run`` records them through ``run_recorded``; a worker that runs a task's steps itself enters ``run_recorded``
+around them the same way, once per attempt, in the process that runs all of the attempt's steps: a second block on the
+same attempt replaces the first's finished records. Reads made on a thread that doesn't carry the run's context, as the
+computer composer's pool, aren't listed, nor is the sandbox provider of a sandbox a step makes and keeps to itself, out
+of the context's deployments, as an agent judge's or a sandbox verifier's.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import dataclasses
+import functools
+import hashlib
+import logging
+import platform
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Optional, Sequence
+
+from agent_env.config import get_config
+from agent_env.entity.pins import PINS_KEY, Read, checked_pins, recording
+from agent_env.eval.intent import content_hash, recorded_overrides, role_models, run_overrides
+from agent_env.plugins import (
+    ARTIFACTS,
+    ENV_PROVIDERS,
+    ENVS,
+    SANDBOX_PROVIDERS,
+    TASK_STEPS,
+    distribution_of,
+    distribution_version,
+    install_origin,
+    installed_plugins,
+)
+from agent_env.plugins._requirements import CORE, installed
+from agent_env.task.record_writer import write_record
+from agent_env.task.result import RESULT_RULES_VERSION
+from agent_env.task.run_records import (
+    InstalledPlugin,
+    ReadRecord,
+    RunIntent,
+    RunLock,
+    RunRuntime,
+    Stage,
+    VerifierRecord,
+)
+from agent_env.task.store import record_run_records
+from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY, VerifierTaskStep
+from agent_env.utils.canonical import canonical_json
+
+if TYPE_CHECKING:
+    from agent_env.task import Task
+
+logger = logging.getLogger(__name__)
+
+
+def _group(entry_point_group: str) -> str:
+    """A registry's name in a record: its entry-point group's without the ``agent_env.`` prefix (``task_steps``)."""
+    return entry_point_group.removeprefix("agent_env.")
+
+
+_READ_KINDS = {"env": _group(ENVS), "artifact": _group(ARTIFACTS)}
+
+
+def started_runtime(attempt_epoch: int, steps: Sequence[TaskStep]) -> RunRuntime:
+    """The runtime of an attempt this process starts, with its steps' types; ``finished_records`` adds the other types
+    the run used."""
+    return RunRuntime(
+        attempt_epoch=attempt_epoch,
+        packages={name: installed(name) for name in CORE},
+        python=platform.python_version(),
+        plugins={name: InstalledPlugin(version, install_origin(name)) for name, version in installed_plugins().items()},
+        config_selected_by=get_config().config_found_by(),
+        types={_group(TASK_STEPS): {step.type: distribution_of(type(step)) for step in steps}},
+    )
+
+
+def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepContext, attempt_epoch: int) -> RunLock:
+    """The lock of an attempt this process starts: its intent and its verifiers as they stand at the start. ``steps``
+    are the steps it runs, its seed applied; ``task`` the task as stored, whose content its hash names."""
+    user_overrides = context.metadata.get("user_overrides") or {}
+    overrides = run_overrides(user_overrides, agent_model=context.agent_model,
+                              agent_artifact_id=context.agent_artifact_id)
+    return RunLock(
+        attempt_epoch=attempt_epoch,
+        intent=RunIntent(
+            task_id=task.id,
+            task_version=task.version,
+            content_hash=content_hash(task),
+            steps_hash=steps_hash(steps),
+            pins=checked_pins(user_overrides.get(PINS_KEY)),
+            roles=role_models(overrides),
+            overrides=recorded_overrides(overrides),
+            result_rules_version=RESULT_RULES_VERSION,
+        ),
+        verifiers={step.id: VerifierRecord(step.type, distribution_of(type(step)), distribution_version(type(step)),
+                                           step.recorded_settings(context))
+                   for step in steps if isinstance(step, VerifierTaskStep)},
+    )
+
+
+def steps_hash(steps: Sequence[TaskStep]) -> str:
+    """A hash of the steps as this run runs them, its seed applied, beside the task's own content hash: two runs of one
+    task with different seeds ask different things of their agents, which this tells apart without recording the
+    seed's values."""
+    return "sha256:" + hashlib.sha256(canonical_json([step.to_dict() for step in steps])).hexdigest()
+
+
+def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read],
+                     context: TaskStepContext) -> tuple[RunRuntime, RunLock]:
+    """The attempt's records once its run ends: in its lock, ``reads``, every entity version it read, and each verifier
+    it graded with the settings its grade records (``graded_settings``), which a judge completes as it calls; in its
+    runtime, the types of the envs, artifacts and providers it used."""
+    reads = list(reads)
+    types = {group: dict(found) for group, found in runtime.types.items()}
+    for read in reads:
+        if (group := _READ_KINDS.get(str(read.kind))) and read.type and read.cls is not None:
+            types.setdefault(group, {})[read.type] = distribution_of(read.cls)
+    for group, used in ((_group(SANDBOX_PROVIDERS), _sandbox_types(context)),
+                        (_group(ENV_PROVIDERS), _env_provider_types(context))):
+        for name, impl in used.items():
+            types.setdefault(group, {})[name] = distribution_of(impl) if impl is not None else None
+    grades = context.metadata.get(GRADES_KEY) or {}
+    verifiers = {step_id: (dataclasses.replace(verifier, graded_settings=grades[step_id].get("verifier_settings"))
+                           if _graded_in(grades.get(step_id), lock.attempt_epoch) else verifier)
+                 for step_id, verifier in lock.verifiers.items()}
+    return (dataclasses.replace(runtime, types=types, stage=Stage.FINISHED),
+            dataclasses.replace(lock, verifiers=verifiers, reads=read_records(reads), stage=Stage.FINISHED))
+
+
+def _graded_in(grade: Any, attempt_epoch: int) -> bool:
+    """Whether ``grade`` was written by the attempt that started under ``attempt_epoch`` or a retry within it, which
+    runs under a later epoch; not one a resume restored from an earlier attempt, nor one that names no epoch."""
+    epoch = grade.get("attempt_epoch") if isinstance(grade, dict) else None
+    return isinstance(epoch, int) and epoch >= attempt_epoch
+
+
+def read_records(reads: Iterable[Read]) -> list[ReadRecord]:
+    """Each read as its lock lists it, by kind, id and version. ``reads`` are distinct already
+    (``entity.pins.Reads``), each carrying whether it was read at its latest or through an alias."""
+    records = [ReadRecord(str(read.kind), read.id, read.version, read.type, read.asked is None, read.alias,
+                          read.image_identity) for read in reads]
+    return sorted(records, key=lambda record: (record.kind, record.id, record.version))
+
+
+@contextlib.asynccontextmanager
+async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence[TaskStep],
+                       context: TaskStepContext, attempt_epoch: int) -> AsyncIterator[None]:
+    """Record the attempt's start on ``instance_id``, list every entity the block reads, and record that when the block
+    ends, however it ends. Without an instance, as when registering the run failed, the block runs unrecorded. Neither
+    write is awaited, so the block's cancel and its end are the run's own."""
+    started = _started(instance_id, task, steps, context, attempt_epoch) if instance_id else None
+    if started is None:
+        yield
+        return
+    runtime, lock = started
+    _write(instance_id, runtime, lock)
+    with recording() as reads:
+        try:
+            yield
+        finally:
+            try:
+                runtime, lock = finished_records(runtime, lock, reads, context)
+            except Exception:
+                logger.warning("The reads of attempt %s of %s couldn't be recorded", attempt_epoch, instance_id,
+                               exc_info=True)
+            else:
+                _write(instance_id, runtime, lock)
+
+
+def _write(instance_id: str, runtime: RunRuntime, lock: RunLock) -> None:
+    """Write the attempt's records on the record writers, to the document store the run writes to, resolved now, in the
+    run's context: a write may land after the run returns and its caller leaves its ``namespace_routing`` block, and an
+    ``@local`` run's records must still go to the local stores. A write that fails is logged by
+    ``record_run_records``, and one that can't be queued, as when no writer thread can start, here."""
+    try:
+        docs = get_config().get_document_store()
+        write_record(functools.partial(contextvars.copy_context().run, record_run_records, instance_id, runtime, lock,
+                                       docs))
+    except Exception:
+        logger.warning("The %s records of attempt %s of %s couldn't be queued", lock.stage, lock.attempt_epoch,
+                       instance_id, exc_info=True)
+
+
+def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context: TaskStepContext,
+             attempt_epoch: int) -> Optional[tuple[RunRuntime, RunLock]]:
+    """The attempt's started records, made on the event loop, which reads installed metadata and the context but no
+    store; None, logged, when they can't be made, so the run goes on unrecorded."""
+    try:
+        return started_runtime(attempt_epoch, steps), started_lock(task, steps, context, attempt_epoch)
+    except Exception:
+        logger.warning("What attempt %s of %s runs couldn't be recorded", attempt_epoch, instance_id, exc_info=True)
+        return None
+
+
+def _sandbox_types(context: TaskStepContext) -> dict[str, Any]:
+    """The sandbox types of the deployments the run's context records, each with its provider's ``module:Class`` or
+    class as its registry holds it; None for one this process doesn't register. A sandbox a step keeps to itself, as an
+    agent judge's, isn't among them."""
+    names = {d.sandbox_type for d in [*context.deployed_sandboxes, *context.deployed_agents] if d.sandbox_type}
+    names |= {d.sandbox_type for d in context.deployed_envs if getattr(d, "sandbox_type", None)}
+    registry = get_config().sandbox_registry()
+    return {name: (registry.get(name) or {}).get("impl") for name in sorted(names)}
+
+
+def _env_provider_types(context: TaskStepContext) -> dict[str, Any]:
+    """The env provider types the run deployed through, each with its registered class; None for one this process
+    doesn't register."""
+    names = sorted({d.env_provider_type for d in context.deployed_envs if d.env_provider_type})
+    registry = get_config().env_provider_registry()
+    return {name: registry.get(name) for name in names}

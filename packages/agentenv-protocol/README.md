@@ -90,6 +90,16 @@ step names it. Steps that name it show and hide it as they do any tool. Steps fo
 that role's earlier named steps, and a full reset (`role: "*", tools: "*"`) clears all of them, so
 grant a hidden tool after such steps. Trigger tool actions call it as usual.
 
+A config extension can reveal hidden tools the config it applies makes usable: its reply carries
+`"reveal_tools": [names]`, the tools as the server lists them, and `apply_server_config` then names
+them for every role (`role: "*"`), as a tool-access step would, so the agent under test sees them too.
+A missing, `null` or empty list reveals nothing; any other value that is not a list of tool names (or
+names `"*"`) fails the step. A later full reset (every tool, every role) hides them again. Because the
+reveal names every role, it also re-enables a revealed tool for a role an earlier step denied it to. Only
+a step that names the tool hides it from one role: a step for every tool skips tools listed hidden by
+default, in either order. To keep a revealed tool from a role, deny that tool by name after
+`apply_server_config`.
+
 A tool's successful result can ask the gateway to call the same server later, for something the
 server does at a time of its own (a scheduled message posted at its time) that no tool call would
 otherwise mark. Its `_meta` `"agentenv.io/deferredCalls"` (`DEFERRED_CALLS_META_KEY`) is a list of

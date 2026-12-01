@@ -60,6 +60,7 @@ from agent_env.config.provenance import (
 if TYPE_CHECKING:
     from pymongo.database import Database
 
+    from agent_env.config.model_pricing import PriceSource
     from agent_env.store.document_store import DocumentStore, LocalSqliteDocumentStore
     from agent_env.store.image_store import ImageStore
     from agent_env.store.object_store import ObjectStore
@@ -278,6 +279,9 @@ class Config:
     _model_cfg: Optional[model_config.ModelConfig] = field(default=None, repr=False, compare=False)
     _runner: Optional[Any] = field(default=None, repr=False, compare=False)
     _runner_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
+    # Where model usage is priced, once built: the [model_prices] source chained before LiteLLM's map, or the map alone.
+    _model_prices: Optional[PriceSource] = field(default=None, repr=False, compare=False)
+    _model_prices_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
     _registries: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _plugin_failures: PluginFailures = field(default_factory=PluginFailures, repr=False, compare=False)
 
@@ -701,6 +705,10 @@ class Config:
         """The config table at ``names``: ``{}`` when absent, an error when mis-shaped."""
         return self._document().section(*names)
 
+    def config_found_by(self) -> str:
+        """How the config file this Config reads was found (``loader.discover_config``), never its path."""
+        return self._document().found_by
+
     def config_path(self) -> Optional[Path]:
         """The config.toml this Config resolves against. The process resolves one document,
         so every section and every local-store path agree about which file they came from."""
@@ -986,6 +994,30 @@ class Config:
     def set_runner(self, runner) -> None:
         """Install an explicit runner; get_runner() then returns it verbatim."""
         self._runner = runner
+
+    def get_model_prices(self) -> PriceSource:
+        """Where model usage is priced (cached, so a source that raises warns once): the source ``[model_prices]`` names, then
+        LiteLLM's map, as one ``PriceChain``; the map alone without the table, or, with a warning, when the source
+        can't be built, so pricing never fails for it."""
+        if self._model_prices is None:
+            with self._model_prices_lock:
+                if self._model_prices is None:
+                    self._model_prices = self._build_model_prices()
+        return self._model_prices
+
+    def _build_model_prices(self) -> PriceSource:
+        from agent_env.config import loader as _loader
+        from agent_env.config.model_pricing import PriceChain, PriceSource, litellm_prices
+
+        section = self.section("model_prices")
+        if not section:
+            return litellm_prices()
+        try:
+            source = _loader.build_store(dict(section), PriceSource, secret_resolver=self._resolve_secret)
+        except Exception as error:
+            logger.warning("[model_prices] can't be built, so usage is priced from LiteLLM's map alone: %s", error)
+            return litellm_prices()
+        return PriceChain((source, litellm_prices()))
 
     def _build_default_runner(self):
         from agent_env.config import loader as _loader

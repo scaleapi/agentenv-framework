@@ -361,7 +361,7 @@ class Env(ABC):
             if named is None:
                 raise NotFoundError(refusal) from None
         else:
-            note_read(EntityKind.ENV, id, asked, env.version)
+            note_read(EntityKind.ENV, id, asked, env)
             return env
         if not namespace_routing_enabled():
             raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with {named.declared_by}, and "
@@ -374,7 +374,7 @@ class Env(ABC):
                                 "isn't in the store yet: an `agent-env run` of a bundle that uses it writes it") from None
         env = copy.copy(env)
         env._stored_id, env.id = env.id, id
-        note_read(EntityKind.ENV, id, asked, env.version, alias=True)
+        note_read(EntityKind.ENV, id, asked, env, alias=True)
         return env
 
     @property

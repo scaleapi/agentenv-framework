@@ -8,13 +8,14 @@ as the bridge joins the answer, and its tool calls with their results. The SDK s
 has ended, a sub-agent's first at times just before the relay sees it end, so a tool call is its trajectory's last ended
 call's, else its call in flight, and a trajectory new once the turn's is known is a sub-agent's. A thought or text
 streams while its call does and the bridge holds it until the next chunk, naming no trajectory; each trajectory counts
-its step indices up, so it is the call still writing that step, else a call of the trajectory nearest below it that
-hasn't streamed it or a later one. A sub-agent runs on after its ``invoke_subagent`` call returns: the first call of a
-new conversation after one streamed, or in flight as it streams, is that sub-agent's, and so is every later call of that
-conversation, its steps in a trajectory embedded under the call. A
-call that ends while another is its trajectory's open step, as a refused call or one of a conversation no sub-agent
-claims, is a step of its own before its trajectory's next one, written once that opens since the open one may still
-stream, a refused one holding its error with no model call."""
+its step indices up from where its first record of the task puts it, below an earlier task's steps when the turn's start
+over (a new conversation, its store gone, or a snapshot loaded without the SDK's state), so it is the call still writing
+that step, else a call of the trajectory nearest below it that hasn't streamed it or a later one. A sub-agent runs on
+after its ``invoke_subagent`` call returns: the first call of a new conversation after one streamed, or in flight as it
+streams, is that sub-agent's, and so is every later call of that conversation, its steps in a trajectory embedded under
+the call. A call that ends while another is its trajectory's open step, as a refused call or one of a conversation no
+sub-agent claims, is a step of its own before its trajectory's next one, written once that opens since the open one may
+still stream, a refused one holding its error with no model call."""
 from __future__ import annotations
 
 import base64
@@ -75,7 +76,7 @@ class _Call:
         return self.root or self.agent is not None
 
 
-@atif_adapter(native_format=NATIVE_FORMAT, version="0.2.0", input_includes_cache=True, tested_with=TESTED_WITH)
+@atif_adapter(native_format=NATIVE_FORMAT, version="0.2.1", input_includes_cache=True, tested_with=TESTED_WITH)
 class AntigravityAtif(Adapter):
     """One A2A context's Antigravity conversation as ATIF, from the SDK's chunks and hook results and the relay's
     ``calls`` records of the model calls the harness made."""
@@ -84,7 +85,7 @@ class AntigravityAtif(Adapter):
         self._n = 0
         self._ids: set[str] = set()
         # Each SDK trajectory's sub-agent, None for the turn's own, whose trajectory keeps its id from task to task, and
-        # the latest step index each has streamed.
+        # the latest step index each has streamed, which a task resets at the first one it streams.
         self._slots: dict[str, str | None] = {}
         self._tops: dict[str | None, int] = {}
         self._new_task()
@@ -100,8 +101,9 @@ class AntigravityAtif(Adapter):
         self._agents: dict[str, str] = {}
         self._roots: set[str | None] = set()
         # Each trajectory's step its latest thought or text is of, with the call that streamed it, until it streams a
-        # later step.
+        # later step, and the trajectories that have streamed a step this task.
         self._writing: dict[str | None, tuple[int, _Call]] = {}
+        self._reached: set[str | None] = set()
 
     @aux("calls", type="agentenv.model_request")
     def request(self, record: dict[str, Any], turn: Any) -> None:
@@ -154,7 +156,7 @@ class AntigravityAtif(Adapter):
         trajectory, index = _step(record.get("step_id") or streamed)
         call = self._streaming(turn, trajectory=trajectory)
         if index is not None:
-            self._tops[call.agent] = max(index, self._tops.get(call.agent, index))
+            self._reach(call.agent, index)
             if (writing := self._writing.get(call.agent)) is not None and index >= writing[0]:
                 del self._writing[call.agent]
         call_id = self._unique(streamed)
@@ -242,17 +244,26 @@ class AntigravityAtif(Adapter):
                 call = self._open[call.agent]
             else:
                 self._open_step(call, turn)
-        if index is not None and index >= self._tops.get(call.agent, -1):
-            self._tops[call.agent] = index
+        if index is not None and self._reach(call.agent, index):
             self._writing[call.agent] = (index, call)
         call.streamed = True
         return call
+
+    def _reach(self, agent: str | None, index: int) -> bool:
+        """Whether step ``index`` is the latest a trajectory has streamed, its first this task being so whatever an
+        earlier task streamed: a turn whose steps start over streams indices an earlier task did."""
+        if agent in self._reached and index < self._tops.get(agent, -1):
+            return False
+        self._reached.add(agent)
+        self._tops[agent] = index
+        return True
 
     def _shown(self, index: int, flying: list[_Call], thought: bool) -> _Call | None:
         """The call a thought or text of step ``index`` is of. Each trajectory counts its step indices up, so it's the
         call still writing that step in its trajectory: a text after its step's thought, or a step's text the bridge
         wrote as two records, another trajectory's chunk between. Else it's a call of a trajectory that hasn't streamed
-        that step or a later one, the one whose latest step is nearest below it first: of its last ended call and its
+        that step or a later one, none before its first step of the task, the one whose latest step is nearest below it
+        first: of its last ended call and its
         call in flight that have streamed nothing, as a call streams one step, the one in flight for a thought, which
         the bridge holds until its text starts, and the ended one for a text, which it holds until the next chunk; then
         the earliest, as the chunk that makes the bridge write a held one is mostly a later call's."""
@@ -260,7 +271,7 @@ class AntigravityAtif(Adapter):
         for slot in [None, *dict.fromkeys(call.agent for call in calls if call.agent is not None)]:
             if (writing := self._writing.get(slot)) is not None and writing[0] == index:
                 return writing[1]
-            if (top := self._tops.get(slot, -1)) >= index:
+            if (top := self._tops.get(slot, -1) if slot in self._reached else -1) >= index:
                 continue
             ended, live = (None if call is None or call.streamed else call
                            for call in (_latest(self._ended, [slot]), _latest(flying, [slot])))

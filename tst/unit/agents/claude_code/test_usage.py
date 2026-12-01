@@ -102,7 +102,7 @@ def test_a_one_model_turns_writes_kept_an_hour_are_priced_at_the_hours_rate(monk
     usage = a2a_server._usage(_result(run_usage=[], model_usage=tally, session_base={}))
     prices = PriceTable({HAIKU: ModelPrice(input=1.0, output=5.0, cache_read=0.1, cache_write=1.25,
                                            cache_write_ttl_rates={3600: 2.0})}, "litellm@test")
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: prices)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: prices)
     context = TaskStepContext()
     steps = StepUsage(context, "solve")
     steps.start(ModelRole.SOLVER, HAIKU, None)
@@ -311,7 +311,7 @@ def test_a_turn_off_the_standard_speed_records_it_on_its_entry_with_its_cost_mar
     usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_2, ("standard", "fast")), model_usage=TALLY_2,
                                       session_base=TALLY_1))
     prices = PriceTable({HAIKU: ModelPrice(input=1.0, output=5.0, cache_read=0.1, cache_write=1.25)}, "litellm@test")
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: prices)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: prices)
     context = TaskStepContext()
     steps = StepUsage(context, "solve")
     steps.start(ModelRole.SOLVER, HAIKU, None)

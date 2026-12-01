@@ -1,6 +1,9 @@
 """The per-turn OPENCODE_CONFIG_CONTENT (_build_config) and what reaches the CLI.
 
-* `additional_drop_params: ["tool_choice"]` must be present on EVERY model entry: some LiteLLM adapters
+Each model is called on its vendor's API (``model_api``): a Claude model on the Messages API with adaptive thinking at
+the turn's effort, a GPT model on the Responses API with its reasoning effort, any other on chat completions, where:
+
+* `additional_drop_params: ["tool_choice"]` must be present on every model entry: some LiteLLM adapters
   (fireworks_ai, e.g. kimi-k3) hard-reject `tool_choice` (400 UnsupportedParamsError) instead of dropping it, and
   opencode always sends its tool set. Unknown snake_case option keys pass through @ai-sdk/openai-compatible into the
   request body verbatim, which is what makes this work.
@@ -14,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tst.unit.agents.opencode.agent import a2a_server, model_relay, opencode_bridge
+from tst.unit.agents.opencode.agent import a2a_server, model_relay, opencode_api, opencode_bridge
 from tst.unit.agents.opencode.fake_cli import FakeCLI
 
 _build_config = opencode_bridge._build_config
@@ -24,6 +27,73 @@ _STOP = {"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-fin
 
 def _model_entry(config: dict, model: str = MODEL) -> dict:
     return config["provider"]["litellm"]["models"][model]
+
+
+@pytest.mark.parametrize(("model", "api"), [
+    ("claude-fable-5-2", "messages"), ("anthropic/claude-sonnet-5-5", "messages"),
+    ("bedrock/us.anthropic.claude-opus-5-5", "messages"), ("gpt-6.2-astra", "responses"),
+    ("openai/gpt-5.5", "responses"), ("azure/gpt-6-sol", "responses"), ("gpt-oss-120b", "chat"),
+    ("fireworks_ai/accounts/fireworks/models/gpt-oss-120b", "chat"), ("openrouter/openai/gpt-5.5", "chat"),
+    (MODEL, "chat"), ("gemini/gemini-3-pro", "chat"), ("m", "chat"),
+])
+def test_each_model_is_called_on_its_vendors_api(model, api):
+    assert opencode_bridge.model_api(model) == api
+
+
+@pytest.mark.parametrize(("model", "npm", "options"), [
+    ("claude-fable-5-2", "@ai-sdk/anthropic", {"thinking": {"type": "adaptive", "display": "summarized"},
+                                                "effort": "max"}),
+    ("gpt-6.2-astra", "@ai-sdk/openai", {"reasoningEffort": "max", "reasoningSummary": "auto"}),
+    (MODEL, "@ai-sdk/openai-compatible", {"additional_drop_params": ["tool_choice"], "reasoningEffort": "max"}),
+])
+def test_each_api_has_its_provider_and_the_effort_as_that_provider_takes_it(model, npm, options):
+    config = _build_config(model, None, {}, None, effort="max", web_tools=True)
+
+    assert config["provider"]["litellm"]["npm"] == npm
+    assert _model_entry(config, model)["options"] == options
+
+
+@pytest.mark.parametrize(("model", "api", "npm"), [
+    ("my-gateway-alias", "messages", "@ai-sdk/anthropic"), ("o4-mini", "responses", "@ai-sdk/openai"),
+    ("claude-fable-5-2", "chat", "@ai-sdk/openai-compatible"),
+])
+def test_a_configured_api_overrides_the_one_the_models_name_picks(monkeypatch, spawned, model, api, npm):
+    """For a model whose name doesn't say its family, such as a gateway's own alias."""
+    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model=model, api=api, web_tools=True))
+
+    ((_argv, env),) = spawned
+    assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["litellm"]["npm"] == npm
+    assert ("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX" in env) == (api == "messages")
+    assert a2a_server.OpenCodeConfig(api=api).api == api
+
+
+@pytest.mark.parametrize("model", ["claude-fable-5-2", "gpt-6.2-astra"])
+def test_a_turn_with_no_effort_sends_no_thinking_or_reasoning_effort(model):
+    assert _model_entry(_build_config(model, None, {}, None, web_tools=True), model)["options"] == {}
+
+
+@pytest.mark.parametrize(("model", "betas"), [("claude-fable-5-2", opencode_api.ANTHROPIC_BETAS), ("gpt-6.2-astra", None)])
+def test_a_claude_model_gets_the_betas_opencodes_own_anthropic_provider_sends(model, betas):
+    headers = _build_config(model, None, {"x-route": "eu"}, None, web_tools=True)["provider"]["litellm"]["options"]["headers"]
+
+    assert headers.get("anthropic-beta") == betas and headers["x-route"] == "eu"
+
+
+def test_betas_the_endpoints_model_headers_name_win():
+    config = _build_config("claude-fable-5-2", None, {"anthropic-beta": "mine"}, None, web_tools=True)
+
+    assert config["provider"]["litellm"]["options"]["headers"]["anthropic-beta"] == "mine"
+
+
+def test_a_turns_usage_says_what_its_models_refusals_taught(monkeypatch, spawned):
+    learned = {"claude-haiku-4-5": opencode_api.Learned(budget_thinking=True)}
+    monkeypatch.setattr(opencode_api, "LEARNED", learned)
+    monkeypatch.setattr(opencode_bridge, "LEARNED", learned)
+
+    result = asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model="claude-haiku-4-5",
+                                                      web_tools=True))
+
+    assert result.usage.provider_details["adapted"] == {"budget_thinking": True}
 
 
 def test_tool_choice_always_dropped():
@@ -249,6 +319,59 @@ def test_a_turn_with_no_max_output_tokens_sets_no_output_cap(monkeypatch, spawne
     ((_argv, env),) = spawned
     assert "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX" not in env
     assert "limit" not in _model_entry(json.loads(env["OPENCODE_CONFIG_CONTENT"]), "m")
+
+
+@pytest.mark.parametrize(("model", "step", "cap"), [
+    ("claude-fable-5-2", None, "128000"), ("claude-fable-5-2", 1000, "1000"), ("gpt-6.2-astra", None, None),
+    ("gpt-6.2-astra", 1000, "1000"), ("m", None, None),
+])
+def test_a_claude_model_may_produce_its_limit_unless_the_step_sets_a_cap(monkeypatch, spawned, model, step, cap):
+    """As Claude Code asks every current Claude model; a GPT model's cap the relay drops, as Codex sends none, and any
+    other model keeps the CLI's 32,000."""
+    monkeypatch.delenv("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX", raising=False)
+
+    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model=model, max_output_tokens=step,
+                                             web_tools=True))
+
+    ((_argv, env),) = spawned
+    assert env.get("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX") == cap
+
+
+def _rewritten(api: str, call: dict, *, uncapped: bool = True) -> dict:
+    return json.loads(asyncio.run(opencode_bridge._call_rewrite(api, uncapped=uncapped)(json.dumps(call).encode())))
+
+
+def test_an_uncapped_responses_call_goes_without_the_clis_output_cap(monkeypatch):
+    monkeypatch.setattr(opencode_api, "LEARNED", {})
+    monkeypatch.setattr(opencode_bridge, "LEARNED", opencode_api.LEARNED)
+    call = {"model": "gpt-6.2-astra", "max_output_tokens": 32000, "input": []}
+
+    assert _rewritten("responses", call) == {"model": "gpt-6.2-astra", "input": []}
+    assert _rewritten("responses", call, uncapped=False) == call
+    assert _rewritten("chat", {**call, "max_tokens": 32000}) == {**call, "max_tokens": 32000}
+
+
+def test_a_call_asks_from_the_start_what_its_models_refusals_said_it_takes(monkeypatch):
+    learned = {"claude-haiku-4-5": opencode_api.Learned(budget_thinking=True)}
+    monkeypatch.setattr(opencode_api, "LEARNED", learned)
+    monkeypatch.setattr(opencode_bridge, "LEARNED", learned)
+    call = {"model": "claude-haiku-4-5", "max_tokens": 64000, "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"}}
+
+    assert _rewritten("messages", call) == {"model": "claude-haiku-4-5", "max_tokens": 64000,
+                                            "thinking": {"type": "enabled", "budget_tokens": 4096}}
+
+
+def test_a_claude_model_whose_limit_a_refusal_named_asks_it_on_later_turns(monkeypatch, spawned):
+    learned = {"claude-gateway-small": opencode_api.Learned(output_limit=64000)}
+    monkeypatch.setattr(opencode_api, "LEARNED", learned)
+    monkeypatch.setattr(opencode_bridge, "LEARNED", learned)
+
+    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model="claude-gateway-small",
+                                             web_tools=True))
+
+    ((_argv, env),) = spawned
+    assert env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"] == "64000"
 
 
 @pytest.mark.parametrize("value", [0, -1])

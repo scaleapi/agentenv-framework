@@ -72,7 +72,7 @@ class Artifact(BaseModel):
         artifact = get_artifact_store().get(id, pinned_version(EntityKind.ARTIFACT, id, version))
         if not isinstance(artifact, cls):
             raise TypeError(f"artifact {id!r} is a {artifact.type!r} artifact, not a {cls.__name__}")
-        note_read(EntityKind.ARTIFACT, id, version, artifact.version)
+        note_read(EntityKind.ARTIFACT, id, version, artifact)
         return artifact
 
     @classmethod

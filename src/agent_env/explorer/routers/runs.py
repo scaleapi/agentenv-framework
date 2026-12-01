@@ -22,7 +22,15 @@ from agent_env.explorer.entity_ids import EntityId
 from agent_env.explorer.routers.common import PaginatedResponse, docs
 from agent_env.runner.runner import RunStatus
 from agent_env.store import Filter
-from agent_env.task.store import TaskStepStatus, count_task_instances, find_task_instance, task_instances
+from agent_env.task.store import (
+    RUN_LOCKS_KEY,
+    RUNTIMES_KEY,
+    TaskInstance,
+    TaskStepStatus,
+    count_task_instances,
+    find_task_instance,
+    task_instances,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -261,8 +269,8 @@ def list_instances(
 ) -> PaginatedResponse:
     items = task_instances(task_id, task_version=task_version, limit=limit, offset=offset)
     total = count_task_instances(task_id, task_version=task_version)
-    return PaginatedResponse(items=[dataclasses.asdict(i) for i in items], total=total, limit=limit, offset=offset,
-                             has_more=offset + len(items) < total)
+    return PaginatedResponse(items=[_instance_view(i, records=False) for i in items], total=total, limit=limit,
+                             offset=offset, has_more=offset + len(items) < total)
 
 
 @router.get("/{task_id}/instances/{instance_id}")
@@ -270,7 +278,18 @@ def get_instance(task_id: EntityId, instance_id: EntityId) -> dict:
     instance = find_task_instance(instance_id)
     if instance is None:
         raise HTTPException(status_code=404, detail=f"instance {instance_id} not found")
-    return dataclasses.asdict(instance)
+    return _instance_view(instance, records=True)
+
+
+def _instance_view(instance: TaskInstance, *, records: bool) -> dict:
+    """An instance as the API gives it, its run records as they're stored (``to_dict``); a listing leaves them out,
+    since each attempt's reads would come with every row."""
+    view = dataclasses.asdict(dataclasses.replace(instance, runtimes=[], run_locks=[]))
+    del view[RUNTIMES_KEY], view[RUN_LOCKS_KEY]
+    if records:
+        view[RUNTIMES_KEY] = [runtime.to_dict() for runtime in instance.runtimes]
+        view[RUN_LOCKS_KEY] = [lock.to_dict() for lock in instance.run_locks]
+    return view
 
 
 # --- run groups -------------------------------------------------------------

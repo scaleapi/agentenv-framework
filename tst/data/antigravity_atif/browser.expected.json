@@ -236,7 +236,7 @@
    "native_format": "antigravity-sdk/1",
    "adapter": {
     "name": "antigravity-sdk-atif",
-    "version": "0.2.0"
+    "version": "0.2.1"
    }
   }
  }

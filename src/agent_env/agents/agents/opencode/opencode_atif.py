@@ -394,6 +394,12 @@ class OpenCodeAtif(Adapter):
         self._held = [held for held in self._held if not _among(held, span)]
         self._write(step, main, turn, children=children)
 
+    def _sent_effort(self, held: dict[str, Any] | None) -> str | None:
+        """The effort a call was sent, which a model's refusal may have lowered from the turn's, as the relay recorded
+        it (``sent``); the turn's for a call it recorded nothing of."""
+        sent = held.get("sent") if held is not None else None
+        return _string(sent.get("effort")) if _is_mapping(sent) else self._effort
+
     def _write(self, step: _Step, main: dict[str, Any] | None, turn: Any, *, agent: str | None = None,
                children: dict[str, _Child] | None = None) -> None:
         """A step with its call's model and usage, none for a call answered without usage, whose zeros the CLI prints
@@ -402,8 +408,8 @@ class OpenCodeAtif(Adapter):
         model = (_string(main.get("model")) if main is not None else None) or self._model \
             or turn.context.agent_model
         key = step.key
-        turn.step(key=key, model_name=model, reasoning_effort=self._effort, time=_iso(step.started), agent=agent,
-                  **usage)
+        turn.step(key=key, model_name=model, reasoning_effort=self._sent_effort(main), time=_iso(step.started),
+                  agent=agent, **usage)
         texts = []
         for record in step.content:
             part = record["part"]
@@ -478,7 +484,7 @@ class OpenCodeAtif(Adapter):
                        else "the call reached no endpoint", kind="infra_error",
                        code=str(status) if status is not None else None, step=key, agent=agent)
         else:
-            turn.step(key=key, model_name=model, reasoning_effort=self._effort, time=when, agent=agent,
+            turn.step(key=key, model_name=model, reasoning_effort=self._sent_effort(held), time=when, agent=agent,
                       **_usage(held.get("usage")))
         return key
 

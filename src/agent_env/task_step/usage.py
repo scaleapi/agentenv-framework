@@ -14,7 +14,7 @@ from agentenv_protocol.a2a_agent import SERVICE_LEVEL_FIELDS, Usage, agreed_serv
 
 from agent_env.config.model import ModelRole
 from agent_env.config.model_pricing import (
-    Cost, CostStatus, PriceTable, ReportedBy, Tokens, litellm_prices, price,
+    Cost, CostStatus, PriceSource, ReportedBy, Tokens, configured_prices, price,
 )
 from agent_env.task_step.context import ATTEMPT_EPOCH, DeployedAgent, TaskStepContext
 
@@ -61,13 +61,13 @@ class ModelEntry(CostFields):
 class UsageEntry(CostFields):
     """One role's usage in one step, as ``PromptResponse.usage`` and ``metadata["step_usage"]`` hold it. A count or
     a cost is None when nothing reported it, never 0. ``cost_usd`` is the cost ``cost_status`` and ``cost_source``
-    describe: priced from LiteLLM's price map, the ``uncached_input_tokens`` and the cache and output counts each at
-    its ``unit_prices`` rate, the agent's own figure, or None when unpriced, with the agent's figure always in
-    ``reported_cost_usd``. When a turn's calls used several models (``Usage.models``), ``models`` holds each model's
-    counts and cost at its own rate, ``cost_usd`` is their sum, and the entry has no ``unit_prices`` or
-    ``uncached_input_tokens`` of its own. ``service_tier`` and ``speed`` are the ones the turns agree on
-    (``agreed_service_level``), left out when none reported one; a cost priced off the standard ones is marked
-    ``standard_service_tier``."""
+    describe: priced from a listed price (``configured_prices``), the ``uncached_input_tokens`` and the cache and
+    output counts each at its ``unit_prices`` rate, the agent's own figure, or None when unpriced, with the agent's
+    figure always in ``reported_cost_usd``. When a turn's calls used several models (``Usage.models``), ``models``
+    holds each model's counts and cost at its own rate, ``cost_usd`` is their sum, and the entry has no
+    ``unit_prices`` or ``uncached_input_tokens`` of its own. ``service_tier`` and ``speed`` are the ones the turns
+    agree on (``agreed_service_level``), left out when none reported one; a cost priced off the standard ones is
+    marked ``standard_service_tier``."""
 
     role: str
     model: Optional[str]
@@ -103,7 +103,7 @@ class RoleUsage:
     turns: list[Optional[Usage]] = field(default_factory=list)
     unparsed: list[dict] = field(default_factory=list)
     call_costs: list[Cost] = field(default_factory=list)
-    # Whose figure a turn's ``cost_usd`` is: an agent's own (the price map wins over it), or an endpoint's bill (it
+    # Whose figure a turn's ``cost_usd`` is: an agent's own (a listed price wins over it), or an endpoint's bill (it
     # wins over the map).
     reported_by: ReportedBy = ReportedBy.HARNESS
 
@@ -113,7 +113,7 @@ class RoleUsage:
         if unparsed:
             self.unparsed.append(unparsed)
 
-    def entry(self, prices: PriceTable = PriceTable()) -> UsageEntry:
+    def entry(self, prices: PriceSource) -> UsageEntry:
         """The turns summed and priced: each count the sum of the turns that reported it, None when none did, never
         0, and the sum's cost by ``price`` from ``prices``, the agent's own figure kept beside it; each
         turn's tokens are read by its own ``input_includes_cache`` before they're summed, so turns that disagree on it
@@ -154,7 +154,7 @@ class RoleUsage:
             entry["unparsed_turns"] = len(self.unparsed)
         return entry
 
-    def _by_model(self, counted: list[Usage], prices: PriceTable) -> list[tuple[ModelEntry, Cost]]:
+    def _by_model(self, counted: list[Usage], prices: PriceSource) -> list[tuple[ModelEntry, Cost]]:
         """The turns' counts by model, each priced at its own model's rate: a turn's ``models``, and a turn without them
         counted as the role's model's. A row says its own writes by how long they were kept, or takes them from its
         turn (``_row_ttl``) when it doesn't, as an older agent's row may not, and is priced at its turn's service tier
@@ -219,7 +219,7 @@ def _agreed(records: list[Any]) -> Optional[bool]:
     return flags.pop() if len(flags) == 1 else None
 
 
-def _cost_of(tokens: Optional[Tokens], figures: list[Optional[float]], *, model: Optional[str], prices: PriceTable,
+def _cost_of(tokens: Optional[Tokens], figures: list[Optional[float]], *, model: Optional[str], prices: PriceSource,
              reported_by: ReportedBy) -> Cost:
     """``price`` given the turns' (or a model's shares') own figures: they stand in for the map only when every one
     came, since a sum of some isn't the cost, so a model the map lacks is then unpriced; their sum is kept beside the
@@ -233,13 +233,16 @@ def _cost_of(tokens: Optional[Tokens], figures: list[Optional[float]], *, model:
 
 def _summed(costs: list[Cost], reported_usd: Optional[float]) -> Cost:
     """An entry's cost from its models' costs: their sum, as sure as the least sure of them. Unpriced when one is, so
-    a sum short of a model is never shown; reported, with its source, when one is the agent's figure; else priced."""
+    a sum short of a model is never shown; reported, with its source, when one is the agent's figure; else priced. Its
+    source is the one its costs of that status share, None when they came from several (each row keeps its own)."""
     unpriced = next((cost for cost in costs if cost.status is CostStatus.UNPRICED), None)
     if unpriced is not None:
         return Cost(None, CostStatus.UNPRICED, None, reported_usd, unpriced=unpriced.unpriced)
     least = next((cost for cost in costs if cost.status is not CostStatus.PRICED), costs[0])
+    sources = {cost.source for cost in costs if cost.status is least.status}
     assumed = tuple(dict.fromkeys(assumed for cost in costs for assumed in cost.assumed))
-    return Cost(sum(cost.usd for cost in costs), least.status, least.source, reported_usd, assumed=assumed,
+    return Cost(sum(cost.usd for cost in costs), least.status, sources.pop() if len(sources) == 1 else None,
+                reported_usd, assumed=assumed,
                 cache_write_ttl_tokens=ttl_sum(cost.cache_write_ttl_tokens for cost in costs))
 
 
@@ -277,14 +280,14 @@ def _unreported_calls(usage: Usage) -> int:
 
 class StepUsage:
     """A prompt step's usage, role by role: each role ``start``ed with its model and agent, each of its finished turns
-    recorded with ``turn``, and the entries, priced from LiteLLM's price map, written to
+    recorded with ``turn``, and the entries, priced from ``configured_prices``, written to
     ``metadata["step_usage"][step_id]`` after every turn."""
 
     def __init__(self, context: TaskStepContext, step_id: str) -> None:
         self._context = context
         self._step_id = step_id
         self._roles: dict[ModelRole, RoleUsage] = {}
-        self._prices = litellm_prices()
+        self._prices = configured_prices()
 
     def start(self, role: ModelRole, model: Optional[str], agent: Optional[DeployedAgent]) -> None:
         """Count ``role``'s turns on ``model``, recording the model and the host of the endpoint ``agent`` was given in
