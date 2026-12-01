@@ -50,14 +50,14 @@ class _Env:
     def __init__(self, env_id: str = "office", calls=(), *, boot: str = "b1", lists: bool = True, error=None,
                  reading: int = 0, arriving=()):
         self.env_id, self.calls, self.boot, self.lists, self.error, self.reads = env_id, list(calls), boot, lists, error, 0
-        self.reading, self.arriving = reading, list(arriving)
+        self.reading, self.arriving, self.fails_after = reading, list(arriving), 0
 
     def supports(self, uri: str, method: str) -> bool:
         return self.lists and (uri, method) == (EXT_TRIGGERS_URI, "usage")
 
     async def invoke(self, uri: str, method: str, params=None, *, timeout=None):
         self.reads += 1
-        if self.error is not None:
+        if self.error is not None and self.reads > self.fails_after:
             raise self.error
         if self.reading and self.reads > 1:
             self.reading -= 1
@@ -115,6 +115,17 @@ async def test_a_wait_reads_until_no_call_is_still_being_read_and_no_longer_than
     assert ([e["turns"] for e in waited], finishing.reads) == ([2], 3)
     assert [e["turns"] for e in capped] == [1] and stuck.reads > 1
     assert ([e["turns"] for e in unwaited], prompt.reads) == ([1], 1)
+
+
+@pytest.mark.asyncio
+async def test_a_wait_whose_later_read_fails_records_the_list_it_last_read(monkeypatch):
+    monkeypatch.setattr(colleagues, "WAIT_POLL_SECONDS", 0)
+    env = _Env(calls=[_call(), _call()], reading=5, error=TimeoutError("no answer"))
+    env.fails_after = 1
+
+    [entry] = await record_colleague_usage(_context("office"), [env], wait_seconds=30)
+
+    assert (entry["turns"], env.reads) == (2, 2)
 
 
 @pytest.mark.asyncio

@@ -76,14 +76,23 @@ async def record_colleague_usage(context: TaskStepContext, envs: Sequence[Deploy
 
 async def _read(context: TaskStepContext, env: DeployedEnv, registration: dict,
                 wait_seconds: float) -> Optional[tuple[dict, UsageEntry]]:
-    """``env``'s colleague entry, read once its gateway has no calls left to read or ``wait_seconds`` have passed;
-    None when it had no calls or couldn't be read."""
+    """``env``'s colleague entry, read once its gateway has no calls left to read or ``wait_seconds`` have passed, from
+    the last list read when a later read fails; None when it had no calls or couldn't be read at all."""
+    until = asyncio.get_running_loop().time() + wait_seconds
     try:
-        until = asyncio.get_running_loop().time() + wait_seconds
         report = await env.invoke(EXT_TRIGGERS_URI, "usage", timeout=READ_TIMEOUT_SECONDS)
-        while report.get("reading") and asyncio.get_running_loop().time() < until:
-            await asyncio.sleep(WAIT_POLL_SECONDS)
+    except Exception as e:  # noqa: BLE001 - a colleague's usage never fails its step or the teardown
+        logger.warning("the colleague usage on env %s wasn't read: %s", env.env_id, e)
+        return None
+    while report.get("reading") and asyncio.get_running_loop().time() < until:
+        await asyncio.sleep(WAIT_POLL_SECONDS)
+        try:
             report = await env.invoke(EXT_TRIGGERS_URI, "usage", timeout=READ_TIMEOUT_SECONDS)
+        except Exception as e:  # noqa: BLE001 - the last list read is recorded
+            logger.warning("the colleague usage on env %s wasn't read again, so its last read is recorded: %s",
+                           env.env_id, e)
+            break
+    try:
         entry = colleague_entry(report.get("calls") or [], gateway_boot=str(report.get("boot")),
                                 gateway_version=int(report.get("version") or 0), env_id=env.env_id,
                                 endpoint_host=_executors_host(context, registration), prices=configured_prices())
