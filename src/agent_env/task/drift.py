@@ -16,9 +16,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Callable, Iterable, Mapping, Optional
+from functools import cached_property
+from typing import Any, Callable, Mapping, Optional
 
-from agent_env.task.run_records import ReadRecord, RunLock, RunRuntime
+from agent_env.plugins import TASK_STEPS
+from agent_env.task.run_records import RunLock, RunRuntime, Stage
 from agent_env.task.store import TaskInstance
 
 Key = tuple[str, ...]
@@ -27,6 +29,9 @@ Key = tuple[str, ...]
 _PLACEMENT_OVERRIDES = frozenset({"agent_sandbox", "env_sandbox"})
 # The override that holds each step's own, by step id (``TaskStep.step_param_overrides``).
 _STEP_PARAMS = "step_params"
+# The registry of the types an attempt records from its start, its steps'; the others it records once it finishes.
+_STEP_TYPES = TASK_STEPS.removeprefix("agent_env.")
+_READ_FIELDS = ("version", "type", "image_identity", "latest", "alias")
 
 
 class Drift(StrEnum):
@@ -37,7 +42,8 @@ class Drift(StrEnum):
 
 @dataclass(frozen=True)
 class Records:
-    """One attempt's records: the runtime and the lock it keeps on its instance, by its ``attempt_epoch``."""
+    """One attempt's records: the runtime and the lock it keeps on its instance, by its ``attempt_epoch``. Compared as
+    they stand when first compared, as what it read is indexed then."""
 
     instance_id: str
     runtime: RunRuntime
@@ -64,6 +70,32 @@ class Records:
         runtime = next(r for r in instance.runtimes if r.attempt_epoch == epoch)
         lock = next(lock for lock in instance.run_locks if lock.attempt_epoch == epoch)
         return cls(instance.instance_id, runtime, lock)
+
+    @property
+    def finished(self) -> bool:
+        return self.lock.finished and self.runtime.stage == Stage.FINISHED
+
+    @cached_property
+    def by_entity(self) -> Optional[dict[str, dict[Key, Any]]]:
+        """Each field of what the attempt read (``_READ_FIELDS``), by the entity's kind and id: the value, or the values
+        in order across the versions of it it read, an unknown image identity left out; None when its reads aren't
+        recorded."""
+        if self.lock.reads is None:
+            return None
+        found: dict[str, dict[Key, set]] = {name: {} for name in _READ_FIELDS}
+        for read in self.lock.reads:
+            for name in _READ_FIELDS:
+                value = getattr(read, name)
+                if name != "image_identity" or value is not None:
+                    found[name].setdefault((read.kind, read.id), set()).add(value)
+        return {name: {key: values.pop() if len(values) == 1 else tuple(sorted(values, key=lambda v: (v is None, v)))
+                       for key, values in by_key.items()}
+                for name, by_key in found.items()}
+
+    @cached_property
+    def entities(self) -> frozenset[Key]:
+        """Each entity the attempt read, by kind and id; none when its reads aren't recorded."""
+        return frozenset((self.by_entity or {}).get("version", {}))
 
     def to_dict(self) -> dict:
         return {"instance_id": self.instance_id, "attempt_epoch": self.attempt_epoch, "stage": str(self.lock.stage)}
@@ -147,16 +179,16 @@ def compare(a: Records, b: Records) -> Comparison:
                 continue
             drift = row.classify(key, a, b) if row.classify is not None else row.drift
             differences.append(Difference(row.name, key, before, after, drift, row.regrade and drift is Drift.HARD))
-    not_compared = [f"what each read: attempt {r.attempt_epoch} of {r.instance_id} didn't finish, so its reads aren't "
-                    "recorded" for r in unread]
+    not_compared = [f"attempt {r.attempt_epoch} of {r.instance_id} didn't finish, so what it read and the types it "
+                    "used beyond its steps' aren't recorded" for r in unread]
     if not unread and not _same_steps(a, b) and (only := _read(a) ^ _read(b)):
         not_compared.append(f"the {len(only)} entit{'y' if len(only) == 1 else 'ies'} only one of them read: "
                             f"{_ran(a)} and {_ran(b)}, so they ran different steps")
     return Comparison(a, b, differences, not_compared)
 
 
-def _read(records: Records) -> set[Key]:
-    return {(read.kind, read.id) for read in records.lock.reads or ()}
+def _read(records: Records) -> frozenset[Key]:
+    return records.entities
 
 
 def _same_steps(a: Records, b: Records) -> bool:
@@ -183,25 +215,18 @@ def _one(value: Any) -> dict[Key, Any]:
     return {(): value}
 
 
-def _by_entity(records: Records, field_name: str, *, known: bool = False) -> Optional[dict[Key, Any]]:
-    """Each entity the attempt read, by kind and id, with the value of ``field_name``, or the values, in order, across
-    the versions of it it read, those that are None left out when ``known``; None when its reads aren't recorded."""
-    reads: Optional[Iterable[ReadRecord]] = records.lock.reads
-    if reads is None:
-        return None
-    found: dict[Key, set] = {}
-    for read in reads:
-        value = getattr(read, field_name)
-        if known and value is None:
-            continue
-        found.setdefault((read.kind, read.id), set()).add(value)
-    return {key: values.pop() if len(values) == 1 else tuple(sorted(values, key=lambda v: (v is None, v)))
-            for key, values in found.items()}
+def _by_entity(records: Records, field_name: str) -> Optional[dict[Key, Any]]:
+    return None if records.by_entity is None else records.by_entity[field_name]
 
 
 def _version_drift(key: Key, a: Records, b: Records) -> Drift:
-    identities = [(_by_entity(records, "image_identity", known=True) or {}).get(key) for records in (a, b)]
+    identities = [(_by_entity(records, "image_identity") or {}).get(key) for records in (a, b)]
     return Drift.NEVER if identities[0] and identities[0] == identities[1] else Drift.HARD
+
+
+def _types_recorded(key: Key, a: Records, b: Records) -> bool:
+    """A step type is recorded from an attempt's start, any other type once it finishes."""
+    return key[0] == _STEP_TYPES or (a.finished and b.finished)
 
 
 def _overrides(records: Records) -> dict[Key, Any]:
@@ -263,8 +288,8 @@ ROWS: tuple[_Row, ...] = (
     _Row("entity version", ("ReadRecord.kind", "ReadRecord.id", "ReadRecord.version"), Drift.HARD,
          lambda r: _by_entity(r, "version"), classify=_version_drift, compared=_read_by_both_or_same_steps),
     _Row("entity type", ("ReadRecord.type",), Drift.HARD, lambda r: _by_entity(r, "type"), compared=_read_by_both),
-    _Row("image identity", ("ReadRecord.image_identity",), Drift.HARD,
-         lambda r: _by_entity(r, "image_identity", known=True), compared=_read_by_both),
+    _Row("image identity", ("ReadRecord.image_identity",), Drift.HARD, lambda r: _by_entity(r, "image_identity"),
+         compared=_read_by_both),
     _Row("read at its latest", ("ReadRecord.latest",), Drift.NEVER, lambda r: _by_entity(r, "latest"),
          compared=_read_by_both),
     _Row("read through an alias", ("ReadRecord.alias",), Drift.NEVER, lambda r: _by_entity(r, "alias"),
@@ -298,7 +323,8 @@ ROWS: tuple[_Row, ...] = (
          lambda r: {(name,): plugin.origin for name, plugin in r.runtime.plugins.items()},
          compared=_in_both(_plugins)),
     _Row("type's package", ("RunRuntime.types",), Drift.SOFT,
-         lambda r: {(group, name): found for group, types in r.runtime.types.items() for name, found in types.items()}),
+         lambda r: {(group, name): found for group, types in r.runtime.types.items() for name, found in types.items()},
+         compared=_types_recorded),
     _Row("config found by", ("RunRuntime.config_selected_by",), Drift.NEVER,
          lambda r: _one(r.runtime.config_selected_by)),
 )

@@ -239,16 +239,20 @@ def test_a_verifier_one_attempt_didnt_grade_is_compared_by_its_starting_settings
     assert compare(_records(), _changed(change)).differences == []
 
 
-def test_an_attempt_that_didnt_finish_is_compared_without_its_reads():
+def test_an_attempt_that_didnt_finish_is_compared_without_its_reads_and_the_types_beyond_its_steps():
+    """As a killed run leaves it: started records, its step types alone and no reads."""
     def change(records):
         records.lock.reads = None
-        records.lock.stage = Stage.STARTED
+        records.lock.stage = records.runtime.stage = Stage.STARTED
+        records.runtime.types = {"task_steps": dict(records.runtime.types["task_steps"])}
+    first = _records()
+    first.runtime.types["envs"] = {"multi": "agentenv-framework"}
 
-    comparison = compare(_records(), _changed(change))
+    comparison = compare(first, _changed(change))
 
     assert comparison.differences == []
-    assert comparison.not_compared == ["what each read: attempt 0 of second didn't finish, so its reads aren't "
-                                       "recorded"]
+    assert comparison.not_compared == ["attempt 0 of second didn't finish, so what it read and the types it used "
+                                       "beyond its steps' aren't recorded"]
 
 
 @pytest.mark.parametrize("gap, change, row", [
