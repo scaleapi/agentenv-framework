@@ -623,6 +623,19 @@ def test_a_turns_recorded_calls_are_given_by_the_model_each_named(client):
         {"model": "gpt-4o-mini", "calls": 2, "input_tokens": 300, "output_tokens": 5, "input_includes_cache": True}]
 
 
+@pytest.mark.parametrize("tiers, expected", [
+    ([("standard", "standard"), ("default", None)], {"service_tier": "standard", "speed": "standard"}),
+    ([("priority", None), ("standard", "fast")], {"service_tier": "mixed", "speed": "fast"}),
+    ([(None, None), (None, None)], {}),
+], ids=["agree", "disagree", "none"])
+def test_a_turns_service_tier_and_speed_are_the_ones_its_calls_agree_on(client, tiers, expected):
+    usage = _recorded_turn(client, [(None, {"input_tokens": 10, "output_tokens": 1,
+                                            **({"service_tier": tier} if tier else {}),
+                                            **({"speed": speed} if speed else {})}) for tier, speed in tiers])
+
+    assert {key: usage[key] for key in ("service_tier", "speed") if key in usage} == expected
+
+
 def test_a_turn_with_a_call_that_named_no_model_gives_no_rows(client):
     usage = _recorded_turn(client, [("gpt-4.1-mini", {"prompt_tokens": 1000, "completion_tokens": 10}),
                                     (None, {"prompt_tokens": 200, "completion_tokens": 2})])
@@ -734,6 +747,7 @@ def test_a_reported_usages_cache_write_split_counts_only_where_it_holds_counts(c
     task = _settled(client, task_id)
     assert task["status"]["state"] == "completed"
     assert _usage(task)["provider_details"] == {"model_calls": 3, "cache_creation": {"ephemeral_5m_input_tokens": 7}}
+    assert _usage(task)["cache_write_ttl_tokens"] == {"5m": 7}
 
 
 def test_a_turn_sums_each_providers_cache_write_split_and_counts_usage_it_couldnt_read(client):
@@ -746,10 +760,12 @@ def test_a_turn_sums_each_providers_cache_write_split_and_counts_usage_it_couldn
         assert _proxy(client, "record", task_id=task_id, message="Thinking.", usage=usage).status_code == 200
     _proxy(client, "reply", task_id=task_id, parts=[{"kind": "text", "text": "Done."}])
 
-    assert _usage(_settled(client, task_id))["provider_details"] == {
+    usage = _usage(_settled(client, task_id))
+    assert usage["provider_details"] == {
         "model_calls": 3, "unrecognized": 1,
         "unreported": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 1, "cache_write_tokens": 1},
         "cache_creation": {"ephemeral_1h_input_tokens": 7813, "ephemeral_5m_input_tokens": 20}}
+    assert usage["cache_write_ttl_tokens"] == {"1h": 7813, "5m": 20}
 
 
 def test_an_env_tool_named_bash_is_held_to_all_its_recorded_arguments(terminal, monkeypatch, tmp_path):

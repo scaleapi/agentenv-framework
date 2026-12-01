@@ -24,9 +24,10 @@ ALWAYS_OFF = [TOOLS.ASK_QUESTION, TOOLS.GENERATE_IMAGE]
 class ToolError(Exception):
     """What the SDK gives its ``on_tool_error`` hook."""
 
-    def __init__(self, message: str, call_id: str, tool_name: str, server_name: str | None = None) -> None:
+    def __init__(self, message: str, call_id: str, tool_name: str, server_name: str | None = None,
+                 step_id: str | None = None) -> None:
         super().__init__(message)
-        self.call_id, self.tool_name, self.server_name = call_id, tool_name, server_name
+        self.call_id, self.tool_name, self.server_name, self.step_id = call_id, tool_name, server_name, step_id
 
 
 def _run(turn: Turn | None = None, **kwargs: Any) -> tuple[antigravity_bridge.AntigravityResult, list[dict]]:
@@ -35,7 +36,7 @@ def _run(turn: Turn | None = None, **kwargs: Any) -> tuple[antigravity_bridge.An
         fake_sdk.Agent.turns.append(turn)
     events: list[dict] = []
     arguments = dict(model="m", session_id=None, mcp_servers=None, system_prompt=None, timeout_s=30, role=None,
-                     builtin_tools=None, max_turns=None, workspace="/w", event_callback=events.append)
+                     builtin_tools=None, web_tools=True, max_turns=None, workspace="/w", event_callback=events.append)
     result = asyncio.run(antigravity_bridge.run_antigravity("go", **{**arguments, **kwargs}))
     return result, events
 
@@ -169,6 +170,27 @@ def test_a_selection_of_the_sdks_tools_is_its_capabilities(selection, expected):
         agent_behavior=fake_sdk.AgentBehavior.AUTONOMOUS, **expected)
 
 
+@pytest.mark.parametrize("selection, expected", [
+    (None, {"disabled_tools": [*ALWAYS_OFF, TOOLS.SEARCH_WEB, TOOLS.READ_URL_CONTENT]}),
+    ({"only": ["view_file", "search_web"]}, {"enabled_tools": [TOOLS.VIEW_FILE, TOOLS.FINISH]}),
+    ({"disable": ["run_command", "search_web"]},
+     {"disabled_tools": [*ALWAYS_OFF, TOOLS.RUN_COMMAND, TOOLS.SEARCH_WEB, TOOLS.READ_URL_CONTENT]}),
+], ids=["no-selection", "only-with-search-web", "disable-list"])
+def test_web_tools_off_turns_the_sdks_web_tools_off_whatever_the_selection_keeps(selection, expected):
+    config = a2a_server.AntigravityConfig(builtin_tools=selection, web_tools=False)
+
+    _run(Turn(), builtin_tools=config.builtin_tools, web_tools=config.web_tools)
+
+    assert _config()["capabilities"] == fake_sdk.CapabilitiesConfig(
+        agent_behavior=fake_sdk.AgentBehavior.AUTONOMOUS, **expected)
+
+
+def test_the_card_takes_web_tools_so_deploy_agent_can_turn_them_off(ag):
+    extension = A2AAgent.find_extension(ag.card, A2AAgent.EXT_AGENT_CONFIG)
+
+    assert "web_tools" in extension["params"]["methods"]["set"]["request"]["supported"]
+
+
 @pytest.mark.parametrize("selection, match", [
     ({"only": ["ask_question"]}, "ask_question"),
     ({"disable": ["finish"]}, "finish"),
@@ -295,11 +317,33 @@ def test_a_failed_tool_call_is_its_result_with_the_error():
     _, events = _run(Turn(steps=[
         ("call", ToolCall(id="h1", name="run_command")),
         ("chunk", ToolCall(id="s1", name="run_command", step_index=0)),
-        ("error", ToolError("exit status 1", call_id="h1", tool_name="run_command")),
+        ("error", ToolError("exit status 1", call_id="h1", tool_name="run_command", step_id="c:2")),
     ]))
 
-    assert events[-1] == {"kind": "tool_result", "id": "h1", "name": "run_command", "server_name": None,
-                          "result": None, "error": "exit status 1", "call_ref": "s1"}
+    assert events[-1] == {"kind": "tool_result", "id": "h1", "step_id": "c:2", "name": "run_command",
+                          "server_name": None, "result": None, "error": "exit status 1", "call_ref": "s1"}
+
+
+class _Unwritable(ToolResult):
+    """A hook result pydantic can't write as JSON, as one holding bytes that aren't text."""
+
+    def model_dump(self, mode=None, exclude=None, warnings=True):
+        if mode == "json":
+            raise ValueError("Unable to serialize unknown type: <class 'bytes'>")
+        return super().model_dump(mode=mode, exclude=exclude, warnings=warnings)
+
+
+def test_a_result_pydantic_cant_write_as_json_has_its_value_as_text_and_no_error():
+    """Only what JSON can't hold becomes text: the error it has none of stays null, not "None", a failure to a reader."""
+    _, events = _run(Turn(steps=[
+        ("call", ToolCall(id="h1", name="run_command")),
+        ("chunk", ToolCall(id="s1", name="run_command", step_index=0)),
+        ("result", _Unwritable(id="h1", name="run_command", step_id="c:4", result={"output": b"\xff"}, error=None,
+                               server_name=None)),
+    ]))
+
+    assert events[-1] == {"kind": "tool_result", "id": "h1", "name": "run_command", "step_id": "c:4",
+                          "result": "{'output': b'\\xff'}", "error": None, "server_name": None, "call_ref": "s1"}
 
 
 def test_a_result_whose_call_never_streamed_is_kept_unlinked():
@@ -428,7 +472,7 @@ def test_a_cancelled_turn_files_its_records_under_the_conversation_it_reached(mo
     async def cancelled() -> None:
         turn = asyncio.create_task(antigravity_bridge.run_antigravity(
             "look", model="m", session_id=None, mcp_servers=None, system_prompt=None, timeout_s=30, role=None,
-            builtin_tools=None, max_turns=None, workspace="/w", event_callback=lambda _: None,
+            builtin_tools=None, web_tools=True, max_turns=None, workspace="/w", event_callback=lambda _: None,
             attachment_paths=[str(image)]))
         await asyncio.sleep(0.2)
         turn.cancel()

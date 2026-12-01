@@ -141,7 +141,7 @@ from agent_env.env.gateway.constants import (
     EXT_USER_CHAT_URI,
     due_deferred_calls,
 )
-from agent_env.config.model import ModelRole
+from agent_env.config.model import ModelRole, run_model
 from agent_env.store import DuplicateKeyError, get_config
 from agent_env.task_step.context import (
     INFRA_ERROR,
@@ -932,7 +932,7 @@ class _Run:
         prompt_agent's ``_resolve_user_model`` honours it), else the user_sim step's ``model``."""
         overrides = self.ctx.metadata.get("user_overrides") or {}
         own = ((overrides.get("step_params") or {}).get(self.us.get("step_id")) or {}).get("model")
-        return user_sim_model(own=own, run=overrides.get("user_model"), step=self.us["model"])
+        return user_sim_model(own=own, run=run_model(ModelRole.USER_SIMULATOR, overrides), step=self.us["model"])
 
     async def _configure_checks(self) -> None:
         """Give the agent's role scheduled checks (notifications/v1) on each env whose clock is set: by default when

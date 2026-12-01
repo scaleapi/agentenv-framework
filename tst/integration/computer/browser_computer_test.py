@@ -1787,8 +1787,11 @@ async def test_a_compose_of_chromium_from_a_release_record_pulls_its_image_and_t
 
     print(json.dumps({"told": told, "composed": {arch: {k: v for k, v in built.items() if k != "probe"}
                                                  for arch, built in composed_now.items()}}, indent=1, default=str))
-    assert {arch: (built["image"], built["published"], built["reused"]) for arch, built in composed_now.items()
-            if arch in released} == {arch: (image, True, True) for arch, image in released.items()}
+    assert {arch: (built["image"], built.get("published"), built["reused"]) for arch, built in composed_now.items()
+            if arch in released} == {arch: (image, True, True) for arch, image in released.items()}, (
+        f"the release record's lock inputs {[locks[arch]['inputs'] for arch in released]}, keys "
+        f"{[pairs[arch]['key'] for arch in released]}; this compose's {[composed_now[arch]['lock'] for arch in released]}, "
+        f"{[composed_now[arch]['key'] for arch in released]}")
     assert composed_now[ARCH]["status"] == "ready"
     assert not [line for line in told if "resolving" in line or "building the image" in line], told
     assert booted == released[ARCH] and tabs and not report.failed

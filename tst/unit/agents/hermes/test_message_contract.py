@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -15,7 +16,7 @@ from pathlib import Path
 import pytest
 from agentenv_protocol.a2a_agent import ModelUsage, Uploaded
 
-from tst.unit.agents.hermes.agent import a2a_server, hermes_bridge, hermes_kit
+from tst.unit.agents.hermes.agent import AGENT_DIR, a2a_server, hermes_bridge, hermes_kit
 from tst.unit.agents.hermes.conftest import result
 
 
@@ -80,7 +81,7 @@ async def test_a_contexts_turns_run_one_at_a_time_each_resuming_the_last(hermes,
 async def test_the_turns_config_servers_and_workspace_reach_hermes(monkeypatch, hermes, turns, folders):
     monkeypatch.setenv("A2A_PORT", "8000")
     config = {"model": "provider/model", "effort": "high", "system_prompt": "be brief", "project_id": "p-1",
-              "task_id": "t-1", "role": "solver", "timeout_seconds": 42}
+              "task_id": "t-1", "role": "solver", "timeout_seconds": 42, "web_tools": False}
     async with hermes.client() as client:
         assert (await client.post("/ext/agent-config", json=config)).status_code == 200
         await client.post("/ext/mcp-config", json={"name": "env", "url": "https://mcp.example/mcp",
@@ -89,10 +90,10 @@ async def test_the_turns_config_servers_and_workspace_reach_hermes(monkeypatch, 
 
     (call,) = turns.calls
     assert {key: call[key] for key in ("prompt", "model", "effort", "system_prompt", "project_id", "task_id", "role",
-                                       "timeout_s", "workspace", "skills_dir")} == {
+                                       "timeout_s", "workspace", "skills_dir", "web_tools")} == {
         "prompt": "go", "model": "provider/model", "effort": "high", "system_prompt": "be brief",
         "project_id": "p-1", "task_id": "t-1", "role": "solver", "timeout_s": 42, "workspace": str(folders),
-        "skills_dir": a2a_server.SKILLS_DIR}
+        "skills_dir": a2a_server.SKILLS_DIR, "web_tools": False}
     assert call["mcp_servers"]["env"] == {"url": "https://mcp.example/mcp", "headers": {"X-Key": "k"}}
     assert call["mcp_servers"]["peer_agents"]["url"] == "http://127.0.0.1:8000/ext/peer-agents/mcp"
     assert task["status"]["state"] == "completed"
@@ -346,6 +347,45 @@ def test_calls_that_reported_counts_are_kept_beside_those_that_reported_none():
         "provider_details": {"api_calls": 4, "unreported_calls": 2, "cost_status": "estimated"}}
 
 
+def _aux(turn, session, prompt, output, error=None):
+    event = {"type": "post_auxiliary_call", "turn_id": turn, "session_id": session, "aux_task": "vision",
+             "model": "claude-haiku-4-5"}
+    if error is None:
+        event["usage"] = {"input_tokens": prompt, "prompt_tokens": prompt, "output_tokens": output,
+                          "cache_read_tokens": 0, "cache_write_tokens": 0}
+    else:
+        event["error"] = error
+    return event
+
+
+def test_a_childs_auxiliary_calls_are_counted_beside_its_main_ones_and_the_turns_own_are_left_to_the_usage_file():
+    """Hermes bills an auxiliary call to the session it ran in: the usage file counts the turn's own, title and
+    compression, and leaves out a child's, such as its vision call; a failed attempt reported no counts."""
+    parser = _events(_aux("A", "parent", 288, 10), _call("A", "parent", 13081, 82), _aux("", "parent", 300, 5),
+                     _call("B", "child", 9161, 60), _aux("B", "child", 500, 8), _aux("B", "child", 0, 0, "Timeout"),
+                     _call("A", "parent", 13535, 4))
+    report = {"input_tokens": 26616, "output_tokens": 86, "total_tokens": 26702, "cache_read_tokens": 0,
+              "cache_write_tokens": 0, "api_calls": 2, "cost_status": "unknown",
+              "auxiliary": {"api_calls": 2, "input_tokens": 588, "output_tokens": 15, "cache_read_tokens": 0,
+                            "cache_write_tokens": 0, "total_tokens": 603},
+              "total_including_auxiliary": {"api_calls": 4}}
+
+    usage = a2a_server._usage(parser.result(b"", b"", 0, report))
+
+    assert (parser.side_calls.calls, parser.all_calls.calls) == (2, 6)
+    assert (usage.input_tokens, usage.output_tokens, usage.provider_details["api_calls"]) == (
+        26616 + 588 + 9161 + 500, 86 + 15 + 60 + 8, 6)
+
+
+def test_a_killed_turns_auxiliary_calls_are_among_the_calls_it_made():
+    parser = _events(_aux("A", "s", 288, 10), _call("A", "s", 13073, 53))
+
+    usage = a2a_server._usage(result(usage={}, killed_calls=parser.all_calls))
+
+    assert (usage.input_tokens, usage.output_tokens) == (288 + 13073, 10 + 53)
+    assert usage.provider_details == {"api_calls": 2, "unreported_calls": 1}
+
+
 def test_a_killed_turn_keeps_the_calls_it_made_as_a_lower_bound():
     """hermes-timeout-claude, recorded on 2026-11-20: two calls (13,073 and 13,156 in, 53 and 81 out) before the turn
     ran out of time, killed before it wrote its usage file."""
@@ -397,9 +437,27 @@ def test_a_killed_turns_counts_are_the_model_its_calls_named():
 
 
 def test_the_profile_turns_hermes_review_fork_off():
-    config = hermes_bridge.build_config("m", None, {}, None, Path("/skills"), environ={"LITELLM_BASE_URL": "http://x"})
+    config = hermes_bridge.build_config("m", None, {}, None, Path("/skills"),
+                                        environ={"LITELLM_BASE_URL": "http://x"}, web_tools=True)
 
     assert config["auxiliary"] == {"background_review": {"enabled": False}}
+
+
+def test_web_tools_off_turns_off_hermes_web_search_and_browser_toolsets():
+    def config(web_tools: bool) -> dict:
+        return hermes_bridge.build_config("m", None, {}, None, Path("/skills"), environ={"LITELLM_BASE_URL": "x"},
+                                          web_tools=web_tools)
+
+    assert config(False)["agent"] == {"disabled_toolsets": ["web", "search", "browser", "x_search"]}
+    assert "agent" not in config(True)
+
+
+def test_the_web_toolsets_are_those_of_the_hermes_commit_the_dockerfile_pins():
+    pinned = re.search(r"^ARG HERMES_COMMIT=(\S+)$", (AGENT_DIR / "Dockerfile").read_text(), re.M).group(1)
+
+    assert hermes_bridge.WEB_TOOLSETS_COMMIT == pinned, (
+        "Hermes moved: check that agent.disabled_toolsets still drops web_search, web_extract and the browser tools "
+        "from a one-shot turn, then move WEB_TOOLSETS_COMMIT")
 
 
 def test_a_turn_whose_calls_reported_no_usage_has_unknown_counts():

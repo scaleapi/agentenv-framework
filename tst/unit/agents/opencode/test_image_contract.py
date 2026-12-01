@@ -74,7 +74,7 @@ def test_the_requirements_are_the_protocol_floor_the_output_format_validator_the
     requirements = [line for line in (AGENT_DIR / "requirements.txt").read_text().splitlines()
                     if line and not line.startswith("#")]
 
-    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.643", "jsonschema>=4.18,<5", "aiohttp>=3.9,<4",
+    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.676", "jsonschema>=4.18,<5", "aiohttp>=3.9,<4",
                             "certifi"]
 
 
@@ -104,6 +104,14 @@ def test_the_cli_is_installed_from_the_lockfile_exactly_with_its_build_for_the_t
         assert "npm ci --ignore-scripts --omit=dev" in text
         assert "node node_modules/opencode-ai/postinstall.mjs" in text
         assert "-name 'opencode-*' ! -name opencode-ai -exec rm -rf {} +" in text
+
+
+def test_the_build_leaves_the_cli_no_folder_of_roots_in_tmp():
+    """opencode-ai's postinstall checks the build with `opencode --version`, which makes the CLI's folders, among them
+    $TMPDIR/opencode, the folder its bash tool tells the model to work in: run as root, it would leave that folder in
+    the image, which the agent's user can't write to."""
+    assert "HOME=$scratch TMPDIR=$scratch node node_modules/opencode-ai/postinstall.mjs" in DOCKERFILE
+    assert 'rm -rf "$scratch"' in DOCKERFILE
 
 
 def test_tls_checks_stay_on():

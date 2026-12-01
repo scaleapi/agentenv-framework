@@ -77,6 +77,9 @@ class DeployEnvTaskStep(TaskStep):
         return (user_overrides.get("env_state_type") or self.env_state_type,
                 user_overrides.get("env_state_instance_id") or self.env_state_instance_id)
 
+    def run_fields(self, context: TaskStepContext) -> dict[str, Any]:
+        return {**super().run_fields(context), "env_version": self.run_env_version(context)}
+
     def run_env_version(self, context: TaskStepContext) -> Optional[int]:
         """The env version a run with ``context`` deploys: this step's ``step_params`` ``env_version`` over its own,
         None for the latest."""

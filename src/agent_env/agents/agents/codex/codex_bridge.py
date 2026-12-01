@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -17,12 +18,17 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from codex_config import MODEL_HEADERS_ENV, model_headers
+from agent_egress import clock_armed, egress_env
+from codex_config import MODEL_HEADERS_ENV, endpoint_root, model_headers, relayed_provider
+from codex_date import env_date_rewrite
+from codex_rollout import ROLLOUT_POLL_S, RolloutTail
+from model_relay import Calls, model_relay
+from tail_follow import following
 
 logger = logging.getLogger(__name__)
 WORKSPACE_DIR = os.environ.get("CODEX_WORKSPACE_DIR", "/app")
@@ -92,11 +98,13 @@ def get_last_attribution_snapshot() -> dict[str, str | None]:
         return dict(_last_attribution)
 
 
-def cli_env(environ: Mapping[str, str], *, project_id: str | None = None,
-            task_id: str | None = None) -> dict[str, str]:
+def cli_env(environ: Mapping[str, str], *, project_id: str | None = None, task_id: str | None = None,
+            urls: Iterable[str] = (), armed: bool = False) -> dict[str, str]:
     """The CLI's environment: this process's, with the endpoint's key also under the name codex's own precheck
     reads, and the run's attribution, which config.toml's env_http_headers sends as headers on each model call. The
-    run's tags join the x-litellm-tags [model.headers] names."""
+    run's tags join the x-litellm-tags [model.headers] names. On an armed clock (``armed``) it has the egress proxy
+    (``egress_env``) for what the CLI's commands and MCP clients reach, the env's MCP servers (``urls``) among them;
+    the CLI's model calls go to the turn's relay on loopback, which stays direct."""
     env = dict(environ)
     if env.get("LITELLM_API_KEY") and not env.get("OPENAI_API_KEY"):
         env["OPENAI_API_KEY"] = env["LITELLM_API_KEY"]
@@ -110,7 +118,7 @@ def cli_env(environ: Mapping[str, str], *, project_id: str | None = None,
                        if name.lower() == _TAGS_HEADER), "")
     if joined := _join_tags(configured, ",".join(tags)):
         env["LITELLM_TAGS"] = joined
-    return env
+    return {**env, **egress_env(environ, urls, armed=armed)}
 
 
 @dataclass
@@ -144,6 +152,8 @@ class CodexResult:
     # flight when the bridge stopped it at its tool-call limit, timeout or stall is in neither count. A stop during a
     # tool call cut none: the response that asked for the tool was counted.
     unreported_calls: int = 0
+    # The service tier and speed the turn's model calls agree on, as its relay read their answers.
+    service_level: dict[str, str] = field(default_factory=dict)
 
 
 # Inactivity watchdog: if the CLI emits no output for this many seconds (e.g. a
@@ -773,6 +783,8 @@ async def _run_codex_once(
     config_overrides: Sequence[str] = (),
     max_turns: int | None = None,
     prior_tool_calls: int = 0,
+    mcp_urls: Sequence[str] = (),
+    calls: Calls | None = None,
 ) -> CodexResult:
     # JSON Schema: codex's `--output-schema` flag takes a FILE PATH (unlike
     # claude-code's inline-JSON `--json-schema`). Write the inner schema to a
@@ -821,7 +833,7 @@ async def _run_codex_once(
         f"inactivity_watchdog={inactivity_s}s)"
     )
 
-    subprocess_env = cli_env(os.environ, project_id=project_id, task_id=task_id)
+    subprocess_env = cli_env(os.environ, project_id=project_id, task_id=task_id, urls=mcp_urls, armed=clock_armed())
     if project_id or task_id:
         _record_attribution(project_id=project_id, task_id=task_id)
         logger.info(
@@ -830,8 +842,14 @@ async def _run_codex_once(
             subprocess_env.get("LITELLM_TAGS", "(unset)"),
         )
 
+    # The CLI, a static binary on real time, writes the machine's date; the endpoint is called through a relay of this
+    # run's own, which tells the model the env's on an armed clock (codex_date).
+    relays = contextlib.AsyncExitStack()
     proc = None
     try:
+        if (upstream := endpoint_root(os.environ)) is not None:
+            relay = await relays.enter_async_context(model_relay(upstream, calls or Calls(), rewrite=env_date_rewrite))
+            cmd += [arg for override in relayed_provider(relay) for arg in ("-c", override)]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,
@@ -934,6 +952,7 @@ async def _run_codex_once(
         )
     finally:
         _RUNNING.discard(proc)
+        await relays.aclose()
         if schema_file is not None and schema_file.exists():
             try:
                 schema_file.unlink()
@@ -954,16 +973,59 @@ async def run_codex(
     event_callback: Callable[[dict], None] | None = None,
     config_overrides: Sequence[str] = (),
     max_turns: int | None = None,
+    mcp_urls: Sequence[str] = (),
+    aux_callback: Callable[[str, dict], None] | None = None,
+) -> CodexResult:
+    """Run one logical turn with bounded transient recovery (``_run_codex_attempts``). With ``aux_callback``, each
+    rollout record the turn writes, its sub-agents' too, is fed to it as the atif/1 adapter's ``rollout`` aux record
+    while the CLI runs (``RolloutTail``)."""
+    attempts = functools.partial(
+        _run_codex_attempts, prompt, thread_id, model=model, effort=effort, system_prompt=system_prompt,
+        output_format=output_format, timeout_s=timeout_s, project_id=project_id, task_id=task_id,
+        config_overrides=config_overrides, max_turns=max_turns, mcp_urls=mcp_urls)
+    if aux_callback is None:
+        return await attempts(event_callback=event_callback)
+    tail = await asyncio.to_thread(RolloutTail, thread_id, SESSIONS_DIR, find_rollout_path)
+
+    def on_event(event: dict) -> None:
+        if event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
+            tail.bind(event["thread_id"])
+        if event_callback is not None:
+            event_callback(event)
+
+    def read(final: bool) -> list[tuple[str, dict]]:
+        return [("rollout", record) for record in tail.read(final=final)]
+
+    async with following(read, aux_callback, ROLLOUT_POLL_S, "rollout"):
+        return await attempts(event_callback=on_event)
+
+
+async def _run_codex_attempts(
+    prompt: str,
+    thread_id: str | None,
+    model: str | None = None,
+    effort: str | None = None,
+    system_prompt: str | None = None,
+    output_format: dict | None = None,
+    timeout_s: int = 600,
+    project_id: str | None = None,
+    task_id: str | None = None,
+    event_callback: Callable[[dict], None] | None = None,
+    config_overrides: Sequence[str] = (),
+    max_turns: int | None = None,
+    mcp_urls: Sequence[str] = (),
 ) -> CodexResult:
     """Run one logical turn with bounded transient recovery.
 
     `max_turns` bounds the turn's tool calls, each of which is one model request when the CLI sends no parallel calls,
     as for a model its catalog has no entry for; `model_requests` counts the requests from the rollout. The turn's
-    counts include its subagents' calls, read from their own rollouts.
+    counts include its subagents' calls, read from their own rollouts, and its service level what every attempt's relay
+    read from the answers (`calls`). `mcp_urls` are the env's MCP servers, which the CLI's MCP clients connect to.
     """
     deadline = time.monotonic() + timeout_s
     before = read_rollout(thread_id) or Rollout()
     subagent_baselines = _subagent_baselines(thread_id)
+    calls = Calls()
     retries_left = _configured_api_error_retries()
     attempt_prompt = prompt
     attempt_thread = thread_id
@@ -995,6 +1057,8 @@ async def run_codex(
             config_overrides=config_overrides,
             max_turns=max_turns,
             prior_tool_calls=tool_call_count,
+            mcp_urls=mcp_urls,
+            calls=calls,
         )
         failure = _resumable_api_failure(result)
         tool_call_count += result.tool_call_count
@@ -1043,6 +1107,7 @@ async def run_codex(
                 else:
                     result.threads = [ThreadCalls(after.model, dict(result.token_usage), result.model_requests)]
             _add_subagent_calls(result, subagent_baselines)
+            result.service_level = calls.service_level()
             return result
 
         first_failure = first_failure or result.error_detail

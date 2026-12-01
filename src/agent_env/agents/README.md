@@ -31,7 +31,8 @@ selection picks the CLI's own tools: `{"disable": "*"}` and `{"only": [...]}` be
 turn off becomes `--disallowedTools`, which keeps the CLI's defaults for the rest, and any selection adds
 `--strict-mcp-config`, so its MCP servers are only the task env's. A `deploy_agent` `peer_tools: false` also leaves out the peer_agents MCP
 server, so the agent can't message the task's other agents; an agent whose agent-config takes no `peer_tools` fails
-the deploy. Tool search is off unless the agent's environment sets
+the deploy. A `deploy_agent` `web_tools: false` adds `WebSearch` and `WebFetch` to `--disallowedTools`, whatever
+`builtin_tools` selects. Tool search is off unless the agent's environment sets
 `ENABLE_TOOL_SEARCH`, so the CLI sends the env's tools and its own up front. The names are `ClaudeCodeTool`'s in
 `claude_bridge.py`: every tool the pinned CLI has, though which it offers by default depends on the model. A test fails
 when the Dockerfile's `CLAUDE_CODE_VERSION` moves, until `ClaudeCodeTool` and `TOOLS_CLI_VERSION` move with it.
@@ -74,12 +75,23 @@ The A2A server starts with the real-time marker, so it and its records stay on r
   hosts it reaches by plain HTTP alone, which have no certificate to check, go direct. `NO_PROXY` goes by host, not
   scheme, so a host the agent also reaches over TLS stays behind the proxy. The image's proxy reaches private networks
   too (`AGENTENV_EGRESS_PRIVATE`), so a host over TLS at a private address works at any date as well. Unarmed, the page
-  holds real time and the CLI goes out directly.
+  holds real time and the CLI goes out directly. Which way it goes is settled when the bridge starts the CLI, so a clock
+  armed while a CLI runs reaches its proxy settings with the next one: arm the clock before the turn that needs it.
 - **One rule for every clocked agent.** That rule is `agent_egress.py` in `utils/agent_clock`, which only agent images
   take (`agent_clock = "utils/agent_clock"` in `shared_sources.toml`), so changing it rebuilds no computer base. The
   bridge imports it, and the image and `install.sh` copy it beside the bridge with the clock's `clockpage.py`, whose
-  layout and check it reads the page by, so every agent put on the clock, OpenCode's and Letta Code's too, goes out
-  the same way.
+  layout and check it reads the page by, so every agent put on the clock, OpenCode's, Letta Code's, Antigravity's,
+  Codex's, Grok Build's and Muse Code's too, goes out the same way.
+- **Codex's CLI on real time.** The Codex CLI is a static binary, which the preloaded library never reaches, so it
+  keeps real time whatever the clock; the commands it runs read the env's time. While the clock is armed, each CLI
+  run's model relay puts the env's date, read from `date`, where the CLI writes its own, and refuses a call it can't date
+  (`codex_date.py`).
+- **Grok Build's CLI on real time.** The Grok Build CLI is a static binary as well, so it keeps real time whatever the
+  clock, while the commands it runs read the env's time. While the clock is armed, each CLI run's model relay puts the
+  env's date, read from `date`, where the CLI writes its own, and refuses a call it can't date (`grok_date.py`).
+- **Muse Code's CLI on real time.** The Muse Code CLI is a static binary too, so it keeps real time whatever the clock,
+  while the commands it runs read the env's time. While the clock is armed, each CLI run's model relay puts the env's
+  date, read from `date`, where the CLI writes its own, and refuses a call it can't date (`muse_date.py`).
 
 Started as a user other than root, the image runs the A2A server alone, on real time, as before.
 
@@ -122,6 +134,25 @@ alias, or by its id, `@local/agentenv-framework/agents/opencode`. It calls the `
 OpenAI-compatible one, `<base>/v1/chat/completions`, and takes its model from the prompt, else
 `anthropic/claude-sonnet-5-5`. It declares `install/v1` too, into a container or onto a `vm` sandbox's Linux host,
 with glibc. Its folder's `README.md` covers the extensions it implements.
+
+`agents/grok-build/` runs xAI's [Grok Build](https://docs.x.ai/build/overview) CLI behind the protocol's A2A agent
+framework: each turn is one `grok --output-format streaming-json` run, resumed in the context's Grok session, the task
+env's MCP servers go to the context's own `config.toml`, and its streaming-json events are the turn's trajectory. Name
+it as `grok-build`, its alias, or by its id, `@local/agentenv-framework/agents/grok-build`. It calls the `[model]`
+endpoint as an OpenAI-compatible one, `<base>/v1`, through a model relay that adds the run's attribution and counts
+usage, and takes its model from the prompt, else `xai/grok-4.6`, which runs as the CLI's own `grok-4.6` with only its
+routing changed. It declares `install/v1` too, into a container or onto a `vm` sandbox's Linux host, on any libc. Its
+folder's `README.md` covers the extensions it implements.
+
+`agents/muse-code/` runs Meta's [Muse Code](https://dev.meta.ai/docs/muse-code/) CLI behind the protocol's A2A agent
+framework: each turn is one `muse exec --json` run, resumed in the context's Muse session, the task env's MCP servers go
+to the context's own `settings.json`, and its `exec --json` records are the turn's trajectory. Name it as `muse-code`,
+its alias, or by its id, `@local/agentenv-framework/agents/muse-code`. It calls the `[model]` endpoint's
+OpenAI-compatible Responses API, `<base>/v1/responses`, and Meta's model catalog at `<base>/muse-code/models`, through a
+model relay that adds the run's attribution and counts usage, and takes its model from the prompt, else
+`meta_ai/muse-spark-1.3`, which the CLI runs as Meta's own `muse-spark-1.3` with only its routing changed. It declares
+`install/v1` too, into a container or onto a `vm` sandbox's Linux host, on any libc. Its image and an install fetch
+the pinned CLI from Meta and check its sha256. Its folder's `README.md` covers the extensions it implements.
 
 `agents/antigravity/` runs Google's [Antigravity SDK](https://pypi.org/project/google-antigravity/) behind the
 protocol's A2A agent framework, in process rather than a CLI: each turn is one `Agent.chat()` of the SDK, resumed in the
@@ -174,8 +205,10 @@ it as `hermes`, its alias, or by its id, `@local/agentenv-framework/agents/herme
 an OpenAI-compatible one, `<base>/v1/chat/completions`, and takes its model from the prompt, else
 `anthropic/claude-sonnet-4-6`. Its folder's `README.md` covers the extensions it implements.
 
-A release publishes Antigravity's, Codex's, Gemini's, Hermes', OpenCode's, pi's, OpenHands' and Pydantic AI's images
-too, at `ghcr.io/scaleapi/agentenv-antigravity:src-<hex>`, `ghcr.io/scaleapi/agentenv-codex:src-<hex>`, `ghcr.io/scaleapi/agentenv-gemini:src-<hex>`,
+A release publishes Antigravity's, Codex's, Gemini's, Grok Build's, Muse Code's, Hermes', OpenCode's, pi's, OpenHands'
+and Pydantic AI's images too, at `ghcr.io/scaleapi/agentenv-antigravity:src-<hex>`,
+`ghcr.io/scaleapi/agentenv-codex:src-<hex>`, `ghcr.io/scaleapi/agentenv-gemini:src-<hex>`,
+`ghcr.io/scaleapi/agentenv-grok-build:src-<hex>`, `ghcr.io/scaleapi/agentenv-muse-code:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-hermes:src-<hex>`, `ghcr.io/scaleapi/agentenv-opencode:src-<hex>`, `ghcr.io/scaleapi/agentenv-pi:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-openhands:src-<hex>` and `ghcr.io/scaleapi/agentenv-pydantic-ai:src-<hex>`, each built again only when its folder changes, and a run deploys
 them as it does Claude Code's: it pulls the image
@@ -192,5 +225,5 @@ store credentials. A release publishes its image at `ghcr.io/scaleapi/agentenv-p
 others'. It has no alias and no smoke task: with nobody driving it, a prompt only waits out its deadline.
 
 `agent-env run agents` runs every agent's smoke task, pulling or building each image; `--task claude-code-smoke` runs
-Claude Code's alone, `--task codex-smoke` Codex's, `--task gemini-smoke` Gemini's, `--task hermes-smoke` Hermes', `--task opencode-smoke` OpenCode's,
+Claude Code's alone, `--task codex-smoke` Codex's, `--task gemini-smoke` Gemini's, `--task grok-build-smoke` Grok Build's, `--task muse-code-smoke` Muse Code's, `--task hermes-smoke` Hermes', `--task opencode-smoke` OpenCode's,
 `--task antigravity-smoke` Antigravity's, `--task pi-smoke` pi's, `--task openhands-smoke` OpenHands', `--task pydantic-ai-smoke` Pydantic AI's.

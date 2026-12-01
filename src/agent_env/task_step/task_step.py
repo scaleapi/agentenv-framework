@@ -186,6 +186,13 @@ class TaskStep(ABC):
         """
         return (context.metadata.get("user_overrides") or {}).get("step_params", {}).get(self.id) or {}
 
+    def run_fields(self, context: TaskStepContext) -> dict[str, Any]:
+        """This step's fields as a run with ``context`` reads its ``entity_refs``: its stored fields with the run's
+        ``step_params`` over them. A step whose overrides follow other rules, as an agent id overridden without a
+        version reads its latest, applies them here with the method its run uses, so a plan resolves the refs its runs
+        read."""
+        return {**self.to_dict(), **self.step_param_overrides(context)}
+
     def to_dict(self) -> dict[str, Any]:
         base: dict[str, Any] = {"id": self.id, "type": self.type, "version": self.version, "fail_task_on_error": self.fail_task_on_error}
         if self.depends_on is not None:

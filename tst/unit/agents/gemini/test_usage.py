@@ -5,6 +5,7 @@ without counts, or still running when the turn ended, counts as a call whose usa
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -90,7 +91,10 @@ def native(upstream, agent):
 
 
 def _records(agent) -> list[dict]:
-    return agent._routes[TOKEN].calls.records
+    """The route's records, each stamped with when its call ended, without the stamp."""
+    records = agent._routes[TOKEN].calls.records
+    assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", record["timestamp"]) for record in records)
+    return [{key: value for key, value in record.items() if key != "timestamp"} for record in records]
 
 
 def test_the_passthrough_records_each_generate_call_and_what_it_used(native, agent, client):
@@ -135,6 +139,19 @@ def test_the_bridge_records_the_cache_and_reasoning_its_chat_completion_carried(
     assert garbled["outcome"] == "unreported"
 
 
+def test_the_bridge_and_the_passthrough_record_the_service_tier_their_answers_name(vertex, agent, client):
+    vertex.response = httpx.Response(200, json={
+        "service_tier": "priority", "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}})
+    client.post(GENERATE, json=_GREQ)
+
+    [answered] = _records(agent)
+    assert answered["usage"]["service_tier"] == "priority"
+    assert gemini_bridge.native_call_usage(_sse({**BASELINE[0], "trafficType": "ON_DEMAND"}))["service_tier"] == (
+        "ON_DEMAND")
+    assert "service_tier" not in gemini_bridge.native_call_usage(_sse(BASELINE[0]))
+
+
 @pytest.fixture
 def vertex(upstream, agent):
     _route(agent, model="vertex_ai/global/gemini-3.1-pro-preview", project_id="p-1")
@@ -169,6 +186,20 @@ def test_a_turns_usage_sums_its_calls_with_each_model_kept_apart():
             {"model": "gemini-2.5-flash-lite", "calls": 1, "input_tokens": 300, "output_tokens": 5,
              "cache_read_tokens": 0, "input_includes_cache": True}],
         "provider_details": {"model_calls": 3, "reasoning_tokens": 12}}
+
+
+@pytest.mark.parametrize("tiers, expected", [
+    (["ON_DEMAND", "ON_DEMAND"], "ON_DEMAND"), (["ON_DEMAND", "priority"], "mixed"), ([None, None], None),
+], ids=["agree", "disagree", "none"])
+def test_a_turns_service_tier_is_the_one_its_answered_calls_agree_on(tiers, expected):
+    calls = _calls(*({**_answered("gemini-2.5-flash", 900, 4),
+                      "counts": {**_answered("gemini-2.5-flash", 900, 4)["counts"],
+                                 **({"service_tier": tier} if tier else {})}} for tier in tiers))
+
+    usage = a2a_server._turn_usage(calls, 0, [])
+
+    assert usage.service_tier == expected and usage.speed is None
+    assert ("service_tier" in usage.to_dict()) is (expected is not None)
 
 
 def test_a_call_that_named_no_model_counts_as_the_configured_models():

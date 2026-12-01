@@ -304,6 +304,12 @@ impls = ["pkg.artifacts:CustomArtifact"]
 [task_steps]
 impls = ["pkg.steps:CustomStep"]
 
+[model_prices]
+impl = "pkg.prices:Catalog"
+
+[model_prices.config]
+refresh_s = 3600
+
 [gateway]
 console_frame_ancestors = ["https://app.example.com"]
 
@@ -322,7 +328,8 @@ timeout = 30
 
 _ALIASED = ("document", "object", "image", "secret", "runner")
 _EVERY_TABLE = ("document", "object", "image", "secret", "runner", "model", "conversations",
-                "agents", "trajectories", "sandbox", "state", "envs", "artifacts", "task_steps", "gateway", "explorer")
+                "agents", "trajectories", "sandbox", "state", "envs", "artifacts", "task_steps", "model_prices", "gateway",
+                "explorer")
 
 
 @pytest.mark.parametrize("toml", [None, MONGO_TOML, FULL_SURFACE_TOML])

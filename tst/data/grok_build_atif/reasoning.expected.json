@@ -1,0 +1,93 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-grok-build-reasoning",
+ "agent": {
+  "name": "Grok Build",
+  "version": "1.0.0",
+  "model_name": "xai/grok-4.6"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-29T19:13:26.215250Z",
+   "source": "user",
+   "message": "Think it through, then reply with only the answer: how many positive integers below 1000 are divisible by 3 or 5 but not by 15?",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-grok-build-reasoning",
+     "task_id": "2e1fe07d-b6ae-4833-8222-d143fe827ec2",
+     "message_id": "5a4e9de4469f4446b17ca23bfaa8ece6",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-29T19:13:26.386Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 1509,
+    "cached_tokens": 1408,
+    "completion_tokens": 225
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-29T19:13:33.798Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 1560,
+    "cached_tokens": 1408,
+    "completion_tokens": 202
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-29T19:13:26.420Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "reasoning_effort": "xhigh",
+   "message": "400",
+   "reasoning_content": "I need to count positive integers below 1000 that are divisible by 3 or 5 but not by 15.\n\nI'll use inclusion-exclusion. The count is |A| + |B| - 2|A ∩ B|, where A are multiples of 3 and B are multiples of 5. There are 333 multiples of 3 below 1000.\n\nThere are 199 multiples of 5 and 66 multiples of 15 below 1000. The final count is 400.",
+   "metrics": {
+    "prompt_tokens": 13090,
+    "cached_tokens": 0,
+    "completion_tokens": 550
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed",
+     "reasoning": [
+      {
+       "chars": 337,
+       "visibility": "summary"
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 16159,
+  "total_completion_tokens": 977,
+  "total_cached_tokens": 2816,
+  "total_steps": 4
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "grok-streaming-json/1",
+   "adapter": {
+    "name": "grok-streaming-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

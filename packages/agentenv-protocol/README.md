@@ -90,6 +90,16 @@ step names it. Steps that name it show and hide it as they do any tool. Steps fo
 that role's earlier named steps, and a full reset (`role: "*", tools: "*"`) clears all of them, so
 grant a hidden tool after such steps. Trigger tool actions call it as usual.
 
+A config extension can reveal hidden tools the config it applies makes usable: its reply carries
+`"reveal_tools": [names]`, the tools as the server lists them, and `apply_server_config` then names
+them for every role (`role: "*"`), as a tool-access step would, so the agent under test sees them too.
+A missing, `null` or empty list reveals nothing; any other value that is not a list of tool names (or
+names `"*"`) fails the step. A later full reset (every tool, every role) hides them again. Because the
+reveal names every role, it also re-enables a revealed tool for a role an earlier step denied it to. Only
+a step that names the tool hides it from one role: a step for every tool skips tools listed hidden by
+default, in either order. To keep a revealed tool from a role, deny that tool by name after
+`apply_server_config`.
+
 A tool's successful result can ask the gateway to call the same server later, for something the
 server does at a time of its own (a scheduled message posted at its time) that no tool call would
 otherwise mark. Its `_meta` `"agentenv.io/deferredCalls"` (`DEFERRED_CALLS_META_KEY`) is a list of
@@ -651,7 +661,8 @@ class Store(ForwardingSite):
 
 ## Computer drivers
 
-A computer driver is what runs inside a computer an agent uses through screenshots and input. Write
+A computer driver is what runs inside a computer an agent uses through screenshots and input, or
+beside a device it reaches (see Where it runs below). Write
 one as a `ComputerDriverEnvironment` subclass from `agentenv_protocol.computer`, which needs the
 `computer` extra (`pip install 'agentenv-framework-protocol[computer]'`: mcp, uvicorn, Pillow and PyAV).
 The driver marks the methods that capture the screen and send input; the base class serves the
@@ -704,8 +715,10 @@ pixels), at the display's size times its scale. Input operations may return an `
 | `@pointer_move`, `@pointer_down`, `@pointer_up`, `@pointer_position` | all or none | `computer-pointer/v1` and its five tools; click and scroll at the pointer |
 | `@key_down`, `@key_up` | both or none | `computer-keyboard/v1` and its two tools |
 | `@navigate`, `@history`, `@tabs`, `@dialog`, `@upload`, `@page_state` | all or none, for a screen that is a website browser's page | `computer-page/v1` and its five tools; the `page` of every frame |
-| `@run_in_session` | no; a Linux default | `computer-exec/v1` |
-| `@write_files` | no; a Linux default | `data/add` |
+| `@phone_button`, `@phone_open` | both or none, for a phone's touch screen | `computer-phone/v1`, its `phone_buttons`, and `computer_button` and `computer_open` |
+| `@run_in_session` | no; a default on Linux, macOS, Windows and Android | `computer-exec/v1` |
+| `@write_files` | no; a default on Linux, macOS, Windows and Android | `data/add` |
+| `@read_files` | no; a default on Android | what `data/get` reads in place of the driver's own home |
 | `@record` | no | the stream `computer-recording/v1` records from; without it the base class polls `@capture` |
 
 The class is checked when it is defined: a missing required operation, half a group, two methods
@@ -713,12 +726,22 @@ for one operation that some platform could both match, or features that don't ma
 decorators raise `TypeError`. Predicates (`os`, `distribution`, `version`, `arch`, `display`)
 choose a method per platform, read from `/etc/os-release`, the machine and `XDG_SESSION_TYPE` or
 `DISPLAY`: `@capture(display="x11")` and `@capture(display="wayland")` can sit side by side. A
-driver's own `@run_in_session` or `@write_files` replaces the base class's Linux default, which runs
-as the driver's user inside the desktop session. The base class keeps its state in `self._computer`
+driver's own `@run_in_session`, `@write_files` or `@read_files` replaces the base class's default for
+its OS. On Linux, macOS and Windows that default acts as the driver's user inside the desktop
+session. On Android it goes through adb (`AGENTENV_ADB`, else the `adb` on `PATH`, with adb's own
+`ANDROID_SERIAL` and `ADB_SERVER_SOCKET`) as the device's `shell` user under `/sdcard`, and a written
+file is announced to the media scanner. The base class keeps its state in `self._computer`
 and names its own members `_computer_*` and `computer_*`; a driver that redefines one of them, or
 another private member of the base class, is refused when it is defined, so a helper of the
 driver's can't silently replace one. What the optional operations give is served only when the
 driver has them, through the `served_tools`, `served_extensions` and `served_operations` hooks.
+
+**Where it runs.** A driver runs `inside` its computer, as the session user, unless its class says
+`placement = "beside"`. It then runs next to a device it reaches, such as an Android phone over
+adb, and passes `__init__` the device's `Platform`, since what it would detect is its own host's.
+`computer/v1`'s params carry `placement`. `provider`, a driver the device's provider serves, is
+reserved, and a class that names it is refused. agent-env's `computer_driver` env names the placement in its
+`env.toml` too, and a put where the two differ is refused.
 
 **What the base class serves:**
 
@@ -736,7 +759,10 @@ driver has them, through the `served_tools`, `served_extensions` and `served_ope
   group, `computer_navigate` opens a URL in the active tab, `computer_history` goes `back`, `forward`
   or `reload`s, `computer_tabs` lists, opens, switches and closes tabs by the browser's own ids and
   answers with the tabs after it, `computer_dialog` answers the page's open dialog and
-  `computer_upload` gives its open file chooser files in `~/Uploads`.
+  `computer_upload` gives its open file chooser files in `~/Uploads`. With the phone group,
+  `computer_button` presses one of the device's buttons its card lists (`back`, `home`, `recents`, `power`,
+  `volume_up`, `volume_down`; a driver narrows them with `phone_buttons`), and `computer_open` opens an installed
+  app, by package name or launcher label, or a URL in the app that handles it.
 - **Frames and spaces.** Points are pixels of a named frame (your latest by default), or a
   0..`norm_scale` grid over it with `space: "norm"`. A point outside the frame or the range is
   refused (`out_of_bounds`), never clamped. The last 64 frames are kept, and a frame goes stale
@@ -748,8 +774,11 @@ driver has them, through the `served_tools`, `served_extensions` and `served_ope
   on the page, input it blocks (all but `computer_tabs`, `computer_dialog` and `computer_upload`) is
   refused `dialog_open`, with `applied: "no"`.
 - **The computer skill.** `computer/v1` declares the seven tools, its params the driver's
-  features, among them `screen`: `desktop`, or `page` for a driver whose screen is a website
-  browser's active tab, which a computer env pairs with exactly one website browser. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
+  features, among them `screen`: `desktop`, `page` for a driver whose screen is a website
+  browser's active tab, which a computer env pairs with exactly one website browser, or `touch` for a phone's,
+  whose `keys` are listed and leave out Power and the volume keys, since its buttons are `computer_button`'s, and
+  which has no pointer: its `buttons` are `("left",)`, a tap, and it declares no pointer group. Its skill says
+  input is touch, and on Android names the phone's ways around. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
   class): a SKILL.md written from the computer as it booted (its platform, session user and home,
   the live screen size, what its input takes, its platform's shortcuts, a distribution's where it
   has its own, as Omarchy does) and ending with the driver class's `notes`, markdown for what its
@@ -768,9 +797,13 @@ driver has them, through the `served_tools`, `served_extensions` and `served_ope
   user's home, under the `data-objects/v1` marker (`{"path": ...}`), as inline bytes, an https URL,
   or a `transfers.ReadObject` read grant under the marker's `read`, and writes them atomically.
   `data/get` returns the files under the `paths` it's given, relative to the home, or under the
-  card's `default_data_paths` (`Desktop`, `Documents`, `Downloads`) when it's given none, inline or
-  uploaded under a `write_namespace` grant, leaving out the paths its apps keep their data in. An
-  environment whose `@get_data` hook takes no `paths` refuses them.
+  card's `default_data_paths` when it's given none, inline or uploaded under a `write_namespace`
+  grant, leaving out the paths its apps keep their data in. The default paths are `Desktop`,
+  `Documents` and `Downloads`, unless the driver class declares its own
+  (`default_data_paths = ("Download", "DCIM")`): a tuple of normalized relative paths, checked when
+  the class is defined. With `@read_files`, `data/get` reads the files through it. A beside
+  driver's recordings, under `.agentenv-recordings`, still come from its own home. An environment
+  whose `@get_data` hook takes no `paths` refuses them.
 - **The card** (the name from `ENVIRONMENT_NAME`, then `@computer_driver`'s), and per-role tool
   access (`tool_access` is on).
 
@@ -1488,8 +1521,12 @@ cannot drift.
 `cache_read_tokens` and `cache_write_tokens`, and `input_includes_cache`, which
 says whether `input_tokens` counts both cache counts (`True`), neither
 (`False`), or is unknown (`None`, the default). Set the flag whenever you set
-the cache counts: a price can't read them without it. Runtime-specific counts go
-in `provider_details`, but cache counts go in their own fields. `Usage.from_dict`
+the cache counts: a price can't read them without it. `cache_write_ttl_tokens`
+counts the cache writes by how long they were kept, by a time of one unit
+(`{"5m": 200, "1h": 300}`; `s`, `m`, `h` or `d`), which a price charges at each
+time's rate; writes it doesn't count are taken as kept the provider's default
+time. Runtime-specific counts go in `provider_details`, but cache counts go in
+their own fields. `Usage.from_dict`
 reads what `to_dict` wrote under any protocol version, a field it leaves out
 being `None` and a key it doesn't know ignored, and `TaskResult.failure(...,
 usage=...)` carries usage on a failure as `success` does.
@@ -1497,7 +1534,8 @@ usage=...)` carries usage on a failure as `success` does.
 An agent that knows each call's model gives a turn's counts by model in
 `Usage.models`, on every turn: one `ModelUsage` per model, with the model's
 name as called, its `calls`, its token and cache counts read as `Usage`'s are,
-and the agent's own `cost_usd` for them when it has one. That prices a
+its cache writes by time when the agent knows them, and the agent's own
+`cost_usd` for them when it has one. That prices a
 subagent on a smaller model, a side call for a title, or a whole turn a CLI
 ran on another model at that model's own rate. The rows cover every call the
 turn counted; a call the agent can't name goes under the model it was
@@ -1515,10 +1553,13 @@ and Responses (`input_tokens`) shapes and Anthropic's:
 - Anthropic's `input_tokens` counts neither `cache_read_input_tokens` nor
   `cache_creation_input_tokens`, and neither does the `prompt_tokens` a LiteLLM
   proxy sends with those two beside it, so they're added, to `total_tokens` too.
-- A provider's split of its cache writes by how long they're kept, priced apart
-  (Anthropic's `cache_creation`, OpenAI's `cache_write_tokens_details`), is kept
-  in `provider_details`, and so are the keys of a usage in none of these shapes,
-  as `unrecognized`. A value that isn't a count is left out.
+- A provider's split of its cache writes by how long they're kept (Anthropic's
+  `cache_creation`, OpenAI's `cache_write_tokens_details`) is kept in
+  `provider_details` and read into `cache_write_ttl_tokens`, by the time each
+  count's name holds (`ephemeral_1h_input_tokens`, `ttl_12h_tokens`); so are the
+  keys of a usage in none of these shapes, as `unrecognized`. A value that isn't
+  a count is left out. A `Usage` built or read without `cache_write_ttl_tokens`
+  takes it from such a split in its `provider_details`, else from its rows.
 
 Through a gateway, whether a response's input counts the cache depends on the
 model behind it: a LiteLLM proxy's Claude answers through Chat Completions leave
@@ -1924,6 +1965,20 @@ from agentenv_protocol.a2a_agent import AgentConfig, BuiltinTools
 
 class MyAgentConfig(AgentConfig):
     builtin_tools: BuiltinTools[Literal["shell", "read_file", "web_fetch"]] | None = None
+```
+
+An agent whose own tools include web search or fetch also takes `web_tools: bool = True` and maps `false` to turning
+those tools off, whatever they are called; the MCP tools AgentEnv gives it stay. A task sets it on `deploy_agent`
+without knowing which agent runs. `false` for an agent whose config has no `web_tools` is refused before the deploy
+sends it anything. A `network_policy` that restricts egress makes `false` the default for an agent that takes it; an
+agent that doesn't keeps its web tools, with a warning. A `builtin_tools` list to turn off that names another agent's
+web tools, such as Claude Code's `WebSearch` and `WebFetch`, becomes `web_tools: false` on an agent whose schema
+doesn't have them. An agent with no web tools of its own can declare the field and ignore it, so such a task runs
+on it too.
+
+```python
+class MyAgentConfig(AgentConfig):
+    web_tools: bool = True
 ```
 
 `output_format` is author-owned in v1 rather than a field on the base

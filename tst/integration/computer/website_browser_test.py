@@ -298,8 +298,8 @@ async def test_browser_sign_in_signs_a_multi_envs_browser_in_to_its_site_and_aga
 
 @pytest.fixture(scope="module")
 def live_site(session_site):
-    """A live website env at github.com, under session_site's local id: its server reads a public repository through
-    api.github.com."""
+    """A live website env at github.com, under session_site's local id: its server reads a public repository's README
+    from raw.githubusercontent.com."""
     uid = uuid.uuid4().hex[:8]
     with namespace_routing():
         return WebsiteEnv.put(id=f"{session_site.id.rsplit('/', 1)[0]}/github", environment_name="github",
@@ -358,7 +358,8 @@ async def test_a_live_site_beside_a_synthetic_one_loads_at_its_real_names_signed
     assert {"name": "agentenv_test_session", "value": "alex"} in [
         {key: cookie[key] for key in ("name", "value")} for cookie in cookies]
     assert shop_user == "bea"
-    assert "octocat/Hello-World" in json.dumps(exported.model_dump(mode="json"))
+    state = json.dumps(exported.model_dump(mode="json"))
+    assert "octocat/Hello-World" in state and "Hello World!" in state
     assert context.metadata["browser_steps"]["in-github"]["names"] == ["github.com"]
     assert (context.metadata["reproducible"], [site["environment_name"] for site in
                                                context.metadata["live_websites"][office.id]]) == (False, ["github"])
