@@ -246,6 +246,60 @@ function main(): void {
     assert(new Set(downloads.map(d => d.key)).size === downloads.length, 'keys stay unique');
   }
 
+  // An atif/1 run whose second turn's copy failed, so that turn kept its native trajectory: per-turn [A, B, A]. The
+  // button downloads the response's own trajectory, A, which the last turn stored, not the middle turn's B.
+  {
+    const [run] = buildBarDownloads(
+      [
+        {
+          agent_trajectory_s3_uri: 'obj://atif/doc',
+          target_agent_per_turn_trajectory_s3_uris: ['obj://atif/doc', 'obj://native/2', 'obj://atif/doc'],
+          step_id: 'copied',
+          model: 'm',
+        },
+      ],
+    );
+    assert(
+      run?.objectUrl === 'obj://atif/doc' && run.key === 'obj://atif/doc',
+      'a run of [A, B, A] downloads A, the response\'s own trajectory',
+    );
+    assert(
+      run?.label === 'Trajectory (turn 3 of 3)' && run.title === 'Download Trajectory, turn 3 of 3 (m)',
+      'its label names the last turn that stored A',
+    );
+    assert(
+      run?.turnPicker?.turns.map(t => t.objectUrl).join('|') === 'obj://atif/doc|obj://native/2',
+      'its picker still lists every distinct trajectory',
+    );
+  }
+
+  // A response that records only its per-turn list downloads the last turn that stored one.
+  {
+    const [run] = buildBarDownloads(
+      [{ target_agent_per_turn_trajectory_object_urls: ['obj://w/1', 'obj://w/2', null] }],
+    );
+    assert(
+      run?.objectUrl === 'obj://w/2' && run.label === 'Trajectory (turn 2 of 3)',
+      'with no agent_trajectory url, the button falls back to the run\'s last trajectory',
+    );
+  }
+
+  // A response url the per-turn list lacks can't be placed in a turn, so it isn't called the last turn's.
+  {
+    const [run] = buildBarDownloads(
+      [
+        {
+          agent_trajectory_s3_uri: 'obj://x/final',
+          target_agent_per_turn_trajectory_s3_uris: ['obj://x/1', 'obj://x/2'],
+        },
+      ],
+    );
+    assert(
+      run?.objectUrl === 'obj://x/final' && run.label === 'Trajectory (last available)',
+      'a url outside the per-turn list is labelled "last available"',
+    );
+  }
+
   if (failures > 0) {
     console.error(`\n${failures} assertion(s) failed`);
     process.exit(1);

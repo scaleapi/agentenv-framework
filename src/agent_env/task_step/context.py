@@ -310,8 +310,9 @@ class PromptResponse:
     agent_name: str | None = None
     step_id: str | None = None
     structured_output: Any = None
-    # The LAST turn's trajectory only: a multi-turn prompt_agent step's last turn, an always_on step's last wake. Each
-    # turn's is in ``target_agent_per_turn_trajectory_object_urls``; ``trajectory_object_urls()`` reads the whole run.
+    # The last AVAILABLE trajectory only: the last turn's (an always_on step's last wake) unless its upload failed, then
+    # the latest earlier turn's that stored one. Each turn's is in ``target_agent_per_turn_trajectory_object_urls``;
+    # ``trajectory_object_urls()`` reads the whole run.
     agent_trajectory_object_url: str | None = None
     agent_trajectory_object_prefix: str | None = None
     # One trajectory per turn, in turn order (an always_on step's wakes and nudges), None for a turn that stored none.
@@ -323,8 +324,8 @@ class PromptResponse:
 
     def trajectory_object_urls(self) -> list[str]:
         """The whole run's trajectories, in turn order: each turn's, skipping turns that stored none and repeats (an
-        atif/1 run's turns share one document), then ``agent_trajectory_object_url`` (the last turn's alone, an
-        always_on step's last wake) when the list lacks it; a response with no per-turn list has just that one."""
+        atif/1 run's turns share one document), then ``agent_trajectory_object_url`` (the last available trajectory
+        alone) when the list lacks it; a response with no per-turn list has just that one."""
         urls = list(dict.fromkeys(url for url in self.target_agent_per_turn_trajectory_object_urls or [] if url))
         if self.agent_trajectory_object_url and self.agent_trajectory_object_url not in urls:
             urls.append(self.agent_trajectory_object_url)

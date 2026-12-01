@@ -893,7 +893,8 @@ export function TaskInstanceViewer({
             ) : (
               barDownloads.map(item =>
                 item.turnPicker ? (
-                  // A response of several turns: its button downloads the last turn, the chevron picks any turn.
+                  // A response of several turns: its button downloads the last available trajectory, the chevron picks
+                  // any turn.
                   <div key={item.key} className="flex items-center">
                     <button
                       onClick={() => runBarDownload(item)}

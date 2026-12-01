@@ -9,8 +9,8 @@ export interface TrajectoryUrlKeys {
   target_agent_per_turn_trajectory_object_urls?: unknown;
 }
 
-/** The trajectory of the response's last turn, if it has one. On an always_on step that is the last wake alone:
- *  `runTrajectoryUrls` reads the whole run. */
+/** The response's last available trajectory, if it has one: its last turn's, or the latest earlier turn's when the
+ *  last turn's upload failed. On an always_on step that is one wake alone: `runTrajectoryUrls` reads the whole run. */
 export function trajectoryUrl(
   pr: TrajectoryUrlKeys | null | undefined,
 ): string | undefined {
@@ -39,7 +39,7 @@ export interface RunTrajectory {
 }
 
 /** Every trajectory of the response, in turn order: each turn's, skipping the turns that stored none and repeats (an
- *  atif/1 run's turns share one document), then the last turn's url when the list lacks it. Core's
+ *  atif/1 run's turns share one document), then the last available trajectory's url when the list lacks it. Core's
  *  `PromptResponse.trajectory_object_urls` reads the same. */
 export function runTrajectoryUrls(
   pr: TrajectoryUrlKeys | null | undefined,
