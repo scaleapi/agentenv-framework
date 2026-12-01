@@ -1,0 +1,73 @@
+{
+ "scenario": "refused",
+ "cli": "0.1.24",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-antigravity-refused",
+    "task_id": "b2a0d9a7-1758-46f3-aeee-d30e92814d44",
+    "message_id": "e8eafa028f4b48ee8ae925dc71b0aacd",
+    "agent_name": "Antigravity",
+    "agent_version": "1.0.0",
+    "agent_model": "anthropic/claude-sonnet-5-5",
+    "started_at": "2026-11-28T17:39:50.108687Z",
+    "inbound": [
+     "Reply with ok."
+    ],
+    "state": "failed",
+    "final": [
+     "Agent execution terminated due to error. (\"request failed (code 400): refused by the recording proxy\")"
+    ],
+    "ended_at": "2026-11-28T17:39:50.261242Z",
+    "data": [
+     {
+      "data": {
+       "error_type": "antigravity_error",
+       "error_code": "antigravity_error",
+       "error_message": "Agent execution terminated due to error. (\"request failed (code 400): refused by the recording proxy\")"
+      }
+     }
+    ],
+    "error": {
+     "kind": "infra_error",
+     "message": "Agent execution terminated due to error. (\"request failed (code 400): refused by the recording proxy\")",
+     "code": "antigravity_error"
+    }
+   },
+   "native": [],
+   "aux": [
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_request",
+      "via": "relay",
+      "seq": 1,
+      "conversation": "a556ae49e6db53a4",
+      "turn": true,
+      "model": "anthropic/claude-sonnet-5-5",
+      "started": "2026-11-28T17:39:50.240Z"
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-sonnet-5-5",
+      "status": 400,
+      "outcome": "refused",
+      "started": "2026-11-28T17:39:50.239Z",
+      "timestamp": "2026-11-28T17:39:50.243Z",
+      "seq": 1
+     },
+     "after": 0
+    }
+   ],
+   "usage": {
+    "tool_call_count": 0
+   }
+  }
+ ]
+}

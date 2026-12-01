@@ -30,6 +30,9 @@ class _Deploys:
         await asyncio.sleep(self.nap)
         return context
 
+    def to_dict(self):
+        return {"id": self.id, "version": self.version, "steps": []}
+
 
 def test_ctrl_c_cancels_the_running_runs_lets_a_finished_ones_teardown_finish_and_exits_130(monkeypatch):
     tasks = {"done": _Deploys("done", 0), "slow": _Deploys("slow", 30)}

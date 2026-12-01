@@ -27,6 +27,7 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 import shlex
 import time
 from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, ClassVar, Optional
@@ -130,6 +131,29 @@ _DISK_HOST_MEMORY_MB = 2048
 _DISK_IDLE_TIMEOUT_S = 30 * 60
 
 
+#: The most bytes of arguments an exec sends as argv (Modal's cap is 64 KiB); a longer one goes over stdin.
+_MAX_EXEC_ARG_BYTES = 48 * 1024
+#: The size of each write of that argv to stdin.
+_STDIN_WRITE_BYTES = 32 * 1024
+#: Reads a NUL-separated argv from stdin and runs it, with no input of its own. Linux caps one argument at 128 KiB
+#: (MAX_ARG_STRLEN), so a shell's ``-c`` script goes into a file that the shell reads, removes and evals, keeping its $0
+#: and $@. Another program's ``-c`` (python3, say) is left as it is.
+#: The argv sits between two copies of a token, so a stream cut short fails instead of running.
+_FROM_STDIN = (
+    'mapfile -d "" -t _ae_argv && [ "${#_ae_argv[@]}" -ge 3 ] && [ "${_ae_argv[0]}" = "${_ae_argv[-1]}" ] || '
+    '{ echo "agent-env: the argv on stdin was cut short" >&2; exit 1; }; '
+    '_ae_argv=("${_ae_argv[@]:1:${#_ae_argv[@]}-2}"); '
+    'if [ "${#_ae_argv[@]}" -ge 3 ] && [ "${_ae_argv[1]}" = -c ] && [ "${_ae_argv[2]:0:1}" != - ] && '
+    'case "${_ae_argv[0]##*/}" in bash|sh) true;; *) false;; esac; then '
+    '_ae_file=$(mktemp) || exit 1; trap \'rm -f -- "$_ae_file"\' EXIT; '
+    'printf %s "${_ae_argv[2]}" > "$_ae_file" || exit 1; '
+    r"""_ae_argv[2]="_ae_s=\$(cat -- ${_ae_file@Q} || echo 'exit 1'; echo x); rm -f -- ${_ae_file@Q}; """
+    r"""eval \"unset _ae_s; \${_ae_s%x}\""; fi; """
+    'shopt -s execfail; exec "${_ae_argv[@]}" </dev/null; _ae_rc=$?; '  # bash 5.1 skips the EXIT trap after a failed exec
+    '[ -z "${_ae_file-}" ] || rm -f -- "$_ae_file"; exit "$_ae_rc"'
+)
+
+
 class ModalVmSandbox(VmSandbox):
     """A Modal VM sandbox (runtime="vm") presented through the VmSandbox contract.
 
@@ -172,7 +196,21 @@ class ModalVmSandbox(VmSandbox):
         # helpers prefix commands with "sudo" (sandbox.py). Strip it, exactly like
         # LocalSandbox.exec does, so those helpers work unchanged.
         cmd = [c for c in command if c != "sudo"]
-        process = await self._sb.exec.aio(*cmd, text=False)
+        if sum(len(c.encode()) + 1 for c in cmd) <= _MAX_EXEC_ARG_BYTES:
+            process = await self._sb.exec.aio(*cmd, text=False)
+            return _ModalProcessAdapter(process)
+        # Past Modal's exec limit (a parallel load of many signed image URLs, say), the argv goes over stdin and the
+        # sandbox reads it back, as kosa8 does through a file.
+        if any("\0" in c for c in cmd):
+            raise ValueError("embedded null byte")  # over stdin it would split one argument in two
+        process = await self._sb.exec.aio("bash", "-c", _FROM_STDIN, text=False)
+        token = secrets.token_hex(16)
+        argv = b"".join(c.encode() + b"\0" for c in (token, *cmd, token))
+        for i in range(0, len(argv), _STDIN_WRITE_BYTES):
+            process.stdin.write(argv[i:i + _STDIN_WRITE_BYTES])
+            await process.stdin.drain.aio()
+        process.stdin.write_eof()
+        await process.stdin.drain.aio()
         return _ModalProcessAdapter(process)
 
     async def _exec_with_stdin(self, script: str, stdin: AsyncIterator[bytes]) -> tuple[int, str, str]:

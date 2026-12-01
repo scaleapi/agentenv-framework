@@ -304,6 +304,16 @@ class DockerImageArtifact(Artifact):
         return f"{self.image_name}@{self.image_digest}" if self.image_digest else self.image_name
 
     @property
+    def image_identity(self) -> str | None:
+        """What the image is, whichever build of it ran: ``source:<digest>``, its build context's content hash, when it
+        has one, so a rebuild of the same context is the same image; else ``registry:<digest>``, the digest it is
+        pinned to; None for an image held only as a tarball, which this artifact's version names."""
+        if self.source_digest:
+            return f"source:{self.source_digest}"
+        digest = self.image_digest or self.image_name.partition("@")[2]
+        return f"registry:{digest}" if digest else None
+
+    @property
     def context_only(self) -> bool:
         """Whether only the image's build context is stored: no tar.gz, and an image name that names no registry, the
         tag the image's build gives it."""

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+from agent_env.config.model import role_model_overrides
 from agent_env.env.bootstrap import InfraSetup, ensure_default_envs
 from agent_env.env.envs.computer.utils.composer import Composing
 from agent_env.providers import build_sandbox_provider
@@ -33,11 +34,12 @@ from agent_env.task_step.task_steps.verifiers.judge_utils import judge_samples a
 from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY
 from agent_env.store.base import NotFoundError
 from agent_env.store.routing import namespace_routing, run_scope
-from agent_env.task.store import find_task_instance, record_task_cancelled
+from agent_env.task.store import find_task_instance
 from agent_env.task.interrupts import Interrupts
 from agent_env.task.lint import said
 from agent_env.utils.progress import run_progress
-from agent_env.task.task import Task, recorded_scores
+from agent_env.task.result import RunResult, decide, record_cancelled_run, recorded_scores
+from agent_env.task.task import Task
 from agent_env.task.teardown import TeardownReport, attempt_epoch, record_teardown, teardown_run
 from agent_env.task.usage.summary import UsageSummary, summarize
 from agent_env.task_step.context import TaskStepContext, sandbox_overrides
@@ -64,6 +66,12 @@ class Outcome(Enum):
     UNSCORED = "unscored"
     FAILED = "failed"  # the run raised, or a step failed without stopping it
     CANCELLED = "cancelled"  # Ctrl-C or SIGTERM stopped it, or stopped it starting
+
+
+# A run's result as the bundle summary names it.
+_OUTCOMES = {RunResult.PASSED: Outcome.PASSED, RunResult.BELOW_THRESHOLD: Outcome.BELOW_ONE,
+             RunResult.GRADED: Outcome.UNSCORED, RunResult.UNGRADED: Outcome.FAILED,
+             RunResult.CANCELLED: Outcome.CANCELLED}
 
 
 @dataclass(frozen=True)
@@ -116,13 +124,8 @@ class TaskRun:
 
     @property
     def outcome(self) -> Outcome:
-        if self.cancelled:
-            return Outcome.CANCELLED
-        if self.error is not None or self.failed_steps:
-            return Outcome.FAILED
-        if not self.scores:
-            return Outcome.UNSCORED
-        return Outcome.PASSED if all(score >= 1 for score in self.scores.values()) else Outcome.BELOW_ONE
+        """The run's result, decided as its instance's ``result`` is."""
+        return _OUTCOMES[decide(self.task.steps, self.context, self.error, self.cancelled).result]
 
 
 @dataclass(frozen=True)
@@ -409,7 +412,8 @@ def _mark_cancelled(runs: tuple[TaskRun, ...], reason: str) -> None:
     for run in runs:
         if run.cancelled and run.instance_id:
             with run_scope(run.task.id):
-                record_task_cancelled(run.instance_id, reason, Task._utc_now_str())
+                record_cancelled_run(run.instance_id, reason, Task._utc_now_str(), run.task.steps, run.context,
+                                     attempt_epoch=run.attempt_epoch)
 
 
 def _with_usage(runs: tuple[TaskRun, ...]) -> tuple[TaskRun, ...]:
@@ -577,7 +581,7 @@ def _overrides(sandbox: str | None, user_model: str | None, judge_model: str | N
     """The run's ``user_overrides``: where everything deploys, the models the user simulator and judges run on, how
     many samples the judges take and how many of them must agree."""
     overrides = sandbox_overrides(sandbox) if sandbox else {}
-    overrides.update({key: value for key, value in (("user_model", user_model), ("judge_model", judge_model)) if value})
+    overrides.update(role_model_overrides(user_model, judge_model))
     overrides.update(judge_samples_rule.overrides(judge_samples, min_judge_agreement))
     return overrides
 

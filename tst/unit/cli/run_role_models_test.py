@@ -30,6 +30,9 @@ class _Recorded:
         self.contexts.append(context)
         return context
 
+    def to_dict(self):
+        return {"id": self.id, "version": self.version, "steps": []}
+
 
 @pytest.fixture
 def task(monkeypatch):

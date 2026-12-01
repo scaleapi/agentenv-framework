@@ -12,6 +12,8 @@ from .operations import Effect
 
 #: The ``_meta`` key of a tool answer that carries a frame: when the driver captured it, in real time (RFC 3339, UTC).
 CAPTURED_AT_META = "agentenv.io/capturedAt"
+#: The ``_meta`` key of a tool answer that carries an image: the image's size in bytes, before base64.
+IMAGE_BYTES_META = "agentenv.io/imageBytes"
 
 
 class DisplayData(BaseModel):
@@ -128,10 +130,14 @@ def send(result: BaseModel, image: tuple[str, str] | None = None,
          captured_at: datetime | None = None) -> CallToolResult:
     """A result as a tool answers: the summary as the text block, then the image (base64, MIME type) when there is
     one, and the result as structured content with its unset fields left out; when its frame was ``captured_at``,
-    that real time in its ``_meta``, which a client doesn't show its model."""
+    that real time in its ``_meta``, which a client doesn't show its model, and with an image, its size in bytes."""
     content: list = [TextContent(type="text", text=result.summary)]
     if image is not None:
         content.append(ImageContent(type="image", data=image[0], mimeType=image[1]))
-    meta = {CAPTURED_AT_META: captured_at.isoformat().replace("+00:00", "Z")} if captured_at is not None else None
+    meta = {}
+    if captured_at is not None:
+        meta[CAPTURED_AT_META] = captured_at.isoformat().replace("+00:00", "Z")
+    if image is not None:
+        meta[IMAGE_BYTES_META] = len(image[0]) * 3 // 4 - image[0][-2:].count("=")
     return CallToolResult(content=content, structuredContent=result.model_dump(mode="json", exclude_none=True),
-                          _meta=meta)
+                          _meta=meta or None)

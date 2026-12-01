@@ -1,7 +1,8 @@
 """Verify an agent whose agent-config takes ``builtin_tools`` honours it. A second agent is deployed with
-``{"disable": "*"}`` and no envs, so it has no MCP tools and any tool call it makes is one of its own: asked to run a
-shell command, it must make none. On that agent, a tool its card doesn't name is refused, and agent-config reads the
-selection back. The validation agent itself is never limited, since the other checks need its tools.
+``{"disable": "*"}`` and no envs: asked to run a shell command, it must make no tool call, or answer that it has no tool
+that can, as an agent does that reaches its MCP tools (the SDK's peer tools among them) through a tool search and
+searches them first. On that agent, a tool its card doesn't name is refused, and agent-config reads the selection
+back. The validation agent itself is never limited, since the other checks need its tools.
 
 An agent whose agent-config doesn't take ``builtin_tools`` is recorded as not supporting it, which isn't a failure.
 
@@ -93,9 +94,11 @@ class VerifyA2ABuiltinToolsStep(TaskStep):
         checks = {
             "unknown_tool_refused": refused == 400,
             "read_back": None if config is None else _set(config.get("builtin_tools")) == {"disable": "*"},
-            "no_tool_calls": count == 0 if count is not None else response.response.strip() == NO_TOOLS,
+            "no_tool_calls": count == 0 if count is not None else None,
+            "answered_no_tools": response.response.strip() == NO_TOOLS,
         }
-        passed = all(check is not False for check in checks.values())
+        passed = (checks["unknown_tool_refused"] and checks["read_back"] is not False
+                  and bool(checks["no_tool_calls"] or checks["answered_no_tools"]))
         if not passed:
             logger.warning("builtin_tools not honoured by '%s': %s", self.a2a_agent_id, checks)
         self._record(context, {"supported": True, "passed": passed, **checks, "tool_call_count": count,

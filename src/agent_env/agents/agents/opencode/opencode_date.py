@@ -58,20 +58,32 @@ async def env_date_rewrite(body: bytes) -> bytes:
 
 
 def _texts(request: dict, roles: tuple[str, ...]):
-    """Each text of the request's messages in ``roles``, as (holder, key), so it can be replaced in place."""
-    for message in request.get("messages") or []:
-        if not isinstance(message, dict) or message.get("role") not in roles:
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            yield message, "content"
-        elif isinstance(content, list):
-            yield from ((part, "text") for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
+    """Each system text of the request, as (holder, key), so it can be replaced in place: its messages' in ``roles``
+    (chat completions' ``messages``, the Responses API's ``input`` items), the Responses API's ``instructions`` and
+    the Messages API's top-level ``system``."""
+    if isinstance(request.get("instructions"), str):
+        yield request, "instructions"
+    yield from _content(request, "system")
+    for messages in (request.get("messages"), request.get("input")):
+        for message in messages if isinstance(messages, list) else []:
+            if isinstance(message, dict) and message.get("role") in roles:
+                yield from _content(message, "content")
+
+
+def _content(holder: dict, key: str):
+    """The texts of ``holder[key]``: itself if a string, else each of its parts' ``text``."""
+    content = holder.get(key)
+    if isinstance(content, str):
+        yield holder, key
+    elif isinstance(content, list):
+        yield from ((part, "text") for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
 
 
 def _search_descriptions(request: dict):
+    """The websearch tool's description: under ``function`` on chat completions, on the tool itself on the Responses
+    and Messages APIs."""
     for tool in request.get("tools") or []:
-        function = tool.get("function") if isinstance(tool, dict) else None
+        function = tool.get("function", tool) if isinstance(tool, dict) else None
         if isinstance(function, dict) and function.get("name") == "websearch" \
                 and isinstance(function.get("description"), str):
             yield function, "description"

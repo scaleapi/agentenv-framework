@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import subprocess
 import time
 
@@ -15,6 +14,7 @@ import pytest
 from aiohttp import web
 
 from tst.unit.agents.opencode.agent import model_relay, opencode_date
+from tst.util import fake_date
 
 # OpenCode's system prompt as its SystemPrompt.environment writes it (opencode-ai 1.17.18, src/session/system.ts).
 ENV_BLOCK = ("Here is some useful information about the environment you are running in:\n<env>\n"
@@ -37,23 +37,10 @@ def _call(system=SYSTEM, *, parts=False, tools=True, user=SYSTEM) -> dict:
 
 @pytest.fixture
 def env_clock(tmp_path, monkeypatch):
-    """An armed clock, in UTC, whose time a stand-in ``date`` prints (``FAKE_DATE_OUT``; it fails without one) before
-    it exits (``FAKE_DATE_EXIT``), recording the environment it got."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "date").write_text('#!/bin/sh\nenv > "$FAKE_DATE_ENV"\n[ "$1" = "+%s %N" ] || exit 2\n'
-                                  '[ -n "$FAKE_DATE_SLEEP" ] && sleep "$FAKE_DATE_SLEEP"\n'
-                                  '[ -n "$FAKE_DATE_KID" ] && { sleep 30 & echo $! > "$FAKE_DATE_KID"; }\n'
-                                  '[ -n "$FAKE_DATE_OUT" ] || { echo no clock >&2; exit 1; }\necho "$FAKE_DATE_OUT"\n'
-                                  'exit "${FAKE_DATE_EXIT:-0}"\n')
-    (bin_dir / "date").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-    monkeypatch.setenv("FAKE_DATE_ENV", str(tmp_path / "date.env"))
-    monkeypatch.setenv("AGENTENV_REAL_TIME", "1")
-    monkeypatch.setenv("TZ", "UTC")
-    time.tzset()
+    """An armed clock, in UTC, whose time the stand-in ``date`` prints (tst/util/fake_date.py)."""
+    recorded = fake_date.install(tmp_path, monkeypatch)
     monkeypatch.setattr(opencode_date, "clock_armed", lambda: True)
-    yield tmp_path / "date.env"
+    yield recorded
     monkeypatch.undo()
     time.tzset()
 
@@ -81,6 +68,36 @@ def test_on_an_armed_clock_the_model_is_told_the_env_date_a_command_reads(env_cl
     assert call["tools"][0]["function"]["description"] == SEARCH.replace("2026", str(year))
     assert call["tools"][1]["function"]["description"] == "The current year is 2026."
     assert "AGENTENV_REAL_TIME" not in env_clock.read_text() and "TZ=UTC" in env_clock.read_text()
+
+
+def test_a_responses_call_takes_the_env_date_in_its_instructions_system_input_and_flat_tools(env_clock, monkeypatch):
+    monkeypatch.setenv("FAKE_DATE_OUT", "1801742400 000000000")
+    parts = [{"type": "input_text", "text": SYSTEM}]
+
+    call = _rewrite({"model": "gpt-6.2-astra", "instructions": SYSTEM,
+                     "input": [{"role": "developer", "content": parts}, {"role": "system", "content": SYSTEM},
+                               {"role": "user", "content": parts}],
+                     "tools": [{"type": "function", "name": "websearch", "description": SEARCH}]})
+
+    dated = SYSTEM.replace("Sat Nov 21 2026", "Thu Feb 04 2027")
+    assert call["instructions"] == dated
+    assert [call["input"][0]["content"][0]["text"], call["input"][1]["content"]] == [dated, dated]
+    assert call["input"][2]["content"][0]["text"] == SYSTEM
+    assert call["tools"][0]["description"] == SEARCH.replace("2026", "2027")
+
+
+@pytest.mark.parametrize("parts", [False, True])
+def test_a_messages_call_takes_the_env_date_in_its_system(env_clock, monkeypatch, parts):
+    monkeypatch.setenv("FAKE_DATE_OUT", "1801742400 000000000")
+    system = [{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}] if parts else SYSTEM
+
+    call = _rewrite({"model": "claude-fable-5-2", "system": system, "messages": [{"role": "user", "content": SYSTEM}],
+                     "tools": [{"name": "websearch", "description": SEARCH, "input_schema": {}}]})
+
+    dated = SYSTEM.replace("Sat Nov 21 2026", "Thu Feb 04 2027")
+    assert (call["system"][0]["text"] if parts else call["system"]) == dated
+    assert call["messages"][0]["content"] == SYSTEM
+    assert call["tools"][0]["description"] == SEARCH.replace("2026", "2027")
 
 
 def test_every_env_blocks_date_line_takes_the_env_date_so_the_clis_does_wherever_it_comes(env_clock, monkeypatch):
@@ -185,12 +202,13 @@ def test_a_date_that_cant_be_read_refuses_the_call_rather_than_tell_the_model_re
 
 def test_a_date_that_exits_leaving_a_process_on_its_output_is_refused_and_that_process_killed(env_clock, monkeypatch,
                                                                                               tmp_path):
-    """The date has exited, so only its session's group still reaches what it left holding the pipes."""
-    monkeypatch.setattr(opencode_date, "_DATE_TIMEOUT_S", 1)
+    """The date has exited, so only its session's group still reaches what it left holding the pipes. The timeout
+    leaves a loaded machine time to start the stand-in and its child."""
+    monkeypatch.setattr(opencode_date, "_DATE_TIMEOUT_S", 3)
     monkeypatch.setenv("FAKE_DATE_OUT", "1801742400 000000000")
     monkeypatch.setenv("FAKE_DATE_KID", str(tmp_path / "kid"))
 
-    with pytest.raises(opencode_date.Refusal, match="date gave no answer within 1 s"):
+    with pytest.raises(opencode_date.Refusal, match="date gave no answer within 3 s"):
         _rewrite(_call())
 
     kid, deadline = (tmp_path / "kid").read_text().strip(), time.monotonic() + 5

@@ -12,6 +12,12 @@ from dataclasses import replace
 import pytest
 from agentenv_protocol.a2a_agent import ModelUsage, Usage
 
+from agent_env.a2a_agent.protocol import TerminalResponse
+from agent_env.config.model import ModelRole
+from agent_env.config.model_pricing import ModelPrice, PriceTable
+from agent_env.task_step import usage as usage_module
+from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.usage import StepUsage
 from tst.unit.agents.claude_code.agent import a2a_server, claude_bridge
 from tst.unit.agents.claude_code.support import FakeCLI
 from tst.unit.agents.claude_code.test_claude_bridge_retry import _event, _write_session, scripted  # noqa: F401
@@ -89,6 +95,25 @@ def test_a_turn_whose_subagent_ran_on_another_model_gives_each_models_counts_and
     assert usage.cost_usd == pytest.approx(0.054) and usage.input_tokens == 64020 + 22010
 
 
+def test_a_one_model_turns_writes_kept_an_hour_are_priced_at_the_hours_rate(monkeypatch):
+    tally = {HAIKU: {"inputTokens": 10, "outputTokens": 90, "cacheReadInputTokens": 20000,
+                     "cacheCreationInputTokens": 2000, "cacheCreationEphemeral5mInputTokens": 500,
+                     "cacheCreationEphemeral1hInputTokens": 1500, "costUSD": 0.004}}
+    usage = a2a_server._usage(_result(run_usage=[], model_usage=tally, session_base={}))
+    prices = PriceTable({HAIKU: ModelPrice(input=1.0, output=5.0, cache_read=0.1, cache_write=1.25,
+                                           cache_write_ttl_rates={3600: 2.0})}, "litellm@test")
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: prices)
+    context = TaskStepContext()
+    steps = StepUsage(context, "solve")
+    steps.start(ModelRole.SOLVER, HAIKU, None)
+
+    steps.turn(ModelRole.SOLVER, TerminalResponse(response_text="", usage=usage))
+
+    [row] = context.metadata["step_usage"]["solve"][0]["models"]
+    assert row["cost_usd"] == pytest.approx((10 * 1.0 + 90 * 5.0 + 20000 * 0.1 + 500 * 1.25 + 1500 * 2.0) / 1e6)
+    assert row["cache_write_ttl_tokens"] == {"1h": 1500} and "cost_assumed" not in row
+
+
 def test_a_resumed_turn_counts_its_own_calls_not_the_sessions():
     usage = a2a_server._usage(_result(run_usage=RESULTS_2, model_usage=TALLY_2, session_base=TALLY_1))
 
@@ -162,9 +187,9 @@ def test_run_claude_starts_a_resumed_turn_from_the_sessions_last_tally(scripted,
         scripted["queue"].append(("".join(_event(type="result", subtype="success", result="42", session_id=session,
                                                  usage=usage, modelUsage=tally) for usage in results).encode(), 0))
 
-    first = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False))
-    second = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=True))
-    elsewhere = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-2", resume=True))
+    first = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False, web_tools=True))
+    second = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=True, web_tools=True))
+    elsewhere = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-2", resume=True, web_tools=True))
 
     assert (first.run_usage, first.model_usage, first.session_base) == (RESULTS_1, TALLY_1, {})
     # Its transcript has model calls but no cost-state, so the base is the process's own last tally.
@@ -198,7 +223,7 @@ def test_a_run_killed_before_it_exited_isnt_in_the_next_turns_base(scripted, mon
     scripted["queue"].append((_event(type="result", subtype="success", result="42", session_id="sess-1",
                                      usage=RESULTS_2[0], modelUsage=TALLY_2).encode(), 0))
 
-    resumed = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=True))
+    resumed = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=True, web_tools=True))
 
     assert resumed.session_base == TALLY_1
 
@@ -214,7 +239,7 @@ def test_run_claude_keeps_each_runs_usage_across_a_resume(scripted):  # noqa: F8
     scripted["queue"].append((_event(type="result", subtype="success", result="42", session_id="sess-1",
                                      usage=RESULTS_1[1], modelUsage=TALLY_1).encode(), 0))
 
-    result = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False))
+    result = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False, web_tools=True))
 
     assert result.attempts == 2 and result.run_usage == RESULTS_1 and result.model_usage == TALLY_1
 
@@ -233,7 +258,7 @@ def test_a_run_that_hangs_after_its_result_keeps_the_usage_it_reported(monkeypat
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", hung)
         results.append(asyncio.run(claude_bridge._spawn_claude(prompt="p", session_id="s", resume=False,
-                                                               timeout_s=0.2)))
+                                                               timeout_s=0.2, web_tools=True)))
 
     after, before = results
     assert after.error and (after.run_usage, after.model_usage, after.unreported_calls) == (RESULTS_2, TALLY_2, 0)
@@ -252,3 +277,47 @@ def test_the_atif_turn_record_counts_the_turn_apart_from_its_cache_and_not_at_al
     lower_bound = replace(counted, provider_details={"unreported_calls": 2})
     assert a2a_server._turn_record(lower_bound) == {"type": "turn", "cost_usd": 0.2}
 
+
+def _tiered(results, *tiers):
+    return [{**result, **({"service_tier": tier} if tier is not None else {}),
+             **({"speed": speed} if speed is not None else {})} for result, (tier, speed) in zip(results, tiers)]
+
+
+@pytest.mark.parametrize("base", [{}, None], ids=["tally", "results"])
+def test_a_turn_keeps_the_service_tier_and_speed_its_results_agree_on(base):
+    usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_1, ("standard", "standard"), ("standard", None)),
+                                      model_usage=TALLY_1, session_base=base, subagent_calls=2))
+
+    assert (usage.service_tier, usage.speed) == ("standard", "standard")
+
+
+def test_results_that_disagree_give_mixed_and_results_without_them_give_none():
+    mixed = a2a_server._usage(_result(run_usage=_tiered(RESULTS_1, ("standard", "fast"), ("priority", "fast")),
+                                      model_usage=TALLY_1, session_base={}))
+    plain = a2a_server._usage(_result(run_usage=RESULTS_1, model_usage=TALLY_1, session_base={}))
+
+    assert (mixed.service_tier, mixed.speed) == ("mixed", "fast")
+    assert (plain.service_tier, plain.speed) == (None, None)
+
+
+def test_results_naming_the_standard_tier_differently_agree_on_it():
+    usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_1, ("standard", "Standard"), ("default", "STANDARD")),
+                                      model_usage=TALLY_1, session_base={}))
+
+    assert (usage.service_tier, usage.speed) == ("standard", "Standard")
+
+
+def test_a_turn_off_the_standard_speed_records_it_on_its_entry_with_its_cost_marked(monkeypatch):
+    usage = a2a_server._usage(_result(run_usage=_tiered(RESULTS_2, ("standard", "fast")), model_usage=TALLY_2,
+                                      session_base=TALLY_1))
+    prices = PriceTable({HAIKU: ModelPrice(input=1.0, output=5.0, cache_read=0.1, cache_write=1.25)}, "litellm@test")
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: prices)
+    context = TaskStepContext()
+    steps = StepUsage(context, "solve")
+    steps.start(ModelRole.SOLVER, HAIKU, None)
+
+    steps.turn(ModelRole.SOLVER, TerminalResponse(response_text="", usage=usage))
+
+    [entry] = context.metadata["step_usage"]["solve"]
+    assert (entry["service_tier"], entry["speed"]) == ("standard", "fast")
+    assert entry["cost_assumed"] == ["standard_service_tier"]
