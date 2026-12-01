@@ -441,8 +441,9 @@ orchestrators call it the same way. What callers rely on:
   without retries, a lower bound for one with. A runner that writes the instance some other way loses that spend
   from the ledger.
 - A run's colleagues, the executors an env's gateway calls when a trigger fires, are spent outside any prompt: the
-  gateway lists every such call with the usage its final message reported (`GET /triggers/usage`, under its own boot
-  id, kept through a `clear`). `prompt_agent` and `always_on` as they end, and the teardown, write the list as one
+  gateway lists every such call as it starts, with the usage its final message reported once it ends
+  (`GET /triggers/usage`, under its own boot id and a version every change raises, kept through a `clear`), a reply
+  past its time limit still read for that usage in the background, for up to ten minutes more. `prompt_agent` and `always_on` as they end, and the teardown, write the list as one
   `colleague` entry per env and gateway boot (`task_step/colleagues.py`), with no attempt, under the
   `register_env_triggers` step that set the executors up; the ledger keeps it by `gateway_boot` too, so each write is
   the whole list and replaces the last, a call counts once whichever step or attempt wrote it, and a gateway a retry
