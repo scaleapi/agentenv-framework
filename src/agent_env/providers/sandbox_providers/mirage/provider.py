@@ -26,13 +26,14 @@ from agent_env.providers.sandbox_providers.sandbox_provider import (
 logger = logging.getLogger(__name__)
 
 NAME_PREFIX = "agentenv"
+NAME_SUFFIX_LENGTH = 16
 _SECTION = "[sandbox.providers.mirage.config]"
 _CONFIG_KEYS = frozenset({"url", "token", "workspace"})
 _cleanups: set[asyncio.Task] = set()
 
 
 def workspace_id() -> str:
-    return f"{NAME_PREFIX}-{uuid.uuid4().hex[:16]}"
+    return f"{NAME_PREFIX}-{uuid.uuid4().hex[:NAME_SUFFIX_LENGTH]}"
 
 
 def network_setting(policy: NetworkPolicy) -> bool | dict[str, list[str]]:

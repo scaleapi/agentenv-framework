@@ -61,9 +61,8 @@ class MirageApi:
             headers = {"User-Agent": "agentenv-framework"}
             if self._token:
                 headers["Authorization"] = f"Bearer {self._token}"
-            # A line's answer comes when the line ends, so no read timeout.
             client = self._clients[loop] = httpx.AsyncClient(base_url=self.url, transport=self._transport,
-                                                             timeout=httpx.Timeout(60.0, read=None), headers=headers)
+                                                             timeout=60.0, headers=headers)
         return client
 
     async def close(self) -> None:
@@ -103,7 +102,9 @@ class MirageApi:
         """Run ``line`` from ``/`` in a session of its own. One whose answer is lost is exit -1: the daemon cancels a
         line whose caller is gone, so nothing of it runs on."""
         try:
-            response = await self._workspace_call(workspace_id, "POST", "/shell", json={"command": line, "cwd": "/"})
+            # A line's answer comes when the line ends, so only this call has no read timeout.
+            response = await self._workspace_call(workspace_id, "POST", "/shell", json={"command": line, "cwd": "/"},
+                                                  timeout=httpx.Timeout(60.0, read=None))
         except httpx.TransportError as exc:
             return -1, b"", f"{type(exc).__name__}: {exc}".encode()
         result = response.json()

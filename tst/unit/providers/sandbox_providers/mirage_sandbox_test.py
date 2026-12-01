@@ -60,6 +60,21 @@ async def test_exec_keeps_the_lines_exit_code_and_streams_apart(api):
 
 
 @pytest.mark.asyncio
+async def test_only_a_line_waits_for_its_answer_with_no_read_timeout(api):
+    timeouts = []
+    handle = api._handle
+
+    def record(request: httpx.Request) -> httpx.Response:
+        timeouts.append((request.url.path.rsplit("/", 1)[-1], request.extensions["timeout"]["read"]))
+        return handle(request)
+
+    sandbox = MirageSandbox(MirageApi(URL, transport=httpx.MockTransport(record)), WORKSPACE, network_policy=None)
+    await sandbox.exec("true")
+    await sandbox.terminate()
+    assert timeouts == [("shell", None), (WORKSPACE, 60.0)]
+
+
+@pytest.mark.asyncio
 async def test_a_lost_answer_is_exit_minus_one(api):
     api.shell_answers = [httpx.RemoteProtocolError("closed"), httpx.ConnectError("refused")]
     sandbox = _sandbox(api)

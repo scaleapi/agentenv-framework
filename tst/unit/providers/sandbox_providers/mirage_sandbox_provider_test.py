@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import httpx
 import pytest
 
 from agent_env.config.errors import ConfigError
-from agent_env.providers.sandbox_providers.mirage.provider import MirageSandboxProvider, network_setting, workspace_id
+from agent_env.providers.sandbox_providers.mirage.provider import (
+    NAME_SUFFIX_LENGTH,
+    MirageSandboxProvider,
+    network_setting,
+    workspace_id,
+)
 from agent_env.providers.sandbox_providers.mirage.sandbox import MirageError
 from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError
@@ -30,7 +36,7 @@ def _provider(api: FakeMirage, **kwargs) -> MirageSandboxProvider:
 
 def test_workspace_ids_are_unique_and_carry_no_attribution():
     name = workspace_id()
-    assert name.startswith("agentenv-") and len(name) == len("agentenv-") + 16
+    assert name.startswith("agentenv-") and len(name) == len("agentenv-") + NAME_SUFFIX_LENGTH
     assert workspace_id() != name
 
 
@@ -163,6 +169,25 @@ async def test_a_create_whose_answer_is_lost_deletes_the_workspace_it_made(api):
     api.create_answer = httpx.ReadError("connection lost")
     with pytest.raises(httpx.ReadError):
         await _provider(api).create_vm()
+    assert api.workspaces == {} and len(api.deleted) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_create_cancelled_while_the_daemon_answers_deletes_the_workspace_it_made(api):
+    arrived, never = asyncio.Event(), asyncio.Event()
+
+    async def slow_create(request: httpx.Request) -> httpx.Response:
+        response = api._handle(request)
+        if request.method == "POST" and request.url.path == "/v1/workspaces":
+            arrived.set()
+            await never.wait()
+        return response
+
+    create = asyncio.create_task(MirageSandboxProvider(url=URL, transport=httpx.MockTransport(slow_create)).create_vm())
+    await arrived.wait()
+    create.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await create
     assert api.workspaces == {} and len(api.deleted) == 1
 
 
