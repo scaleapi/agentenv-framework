@@ -60,6 +60,7 @@ from agent_env.task_step.task_steps.verifiers.run_context import Run, load_run_c
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, aggregate_score
 from agent_env.task_step.task_steps.verifiers.verifier import (
     JUDGE_ENDPOINT_HOST_SETTING,
+    JUDGE_SANDBOX_TYPE_SETTING,
     OVERRIDDEN_SETTING,
     TRAJECTORY_FORMATS_READ_SETTING,
     TRAJECTORY_SOURCES_SETTING,
@@ -1001,7 +1002,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             "judge_batch_concurrency": _override_or(overrides, "judge_batch_concurrency", self.judge_batch_concurrency),
             "judge_samples": _override_or(overrides, "judge_samples", self.judge_samples),
             "min_judge_agreement": _override_or(overrides, "min_judge_agreement", self.min_judge_agreement),
-            "judge_sandbox_type": (overrides.get("agent_sandbox") or self.judge_sandbox_type)
+            JUDGE_SANDBOX_TYPE_SETTING: (overrides.get("agent_sandbox") or self.judge_sandbox_type)
             if use_agent_judge and self.agent_name is None else self.judge_sandbox_type,
         }
 

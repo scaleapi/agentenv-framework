@@ -153,7 +153,7 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
     assert runtime.types["task_steps"] == {"run_lock_test_reads": None, "run_lock_test_score": None}
     assert runtime.types["envs"] == {"multi": "agentenv-framework", "mcp_server": "agentenv-framework"}
     assert runtime.types["artifacts"] == {"docker_image": "agentenv-framework"}
-    assert lock.finished
+    assert lock.finished and lock.completed is True
     intent = lock.intent
     assert (intent.task_id, intent.task_version, intent.content_hash, intent.result_rules_version) == (
         "t", 1, content_hash(task), RESULT_RULES_VERSION)
@@ -172,8 +172,9 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
         "data": None}
 
 
-@pytest.mark.parametrize("overrides, formats", [({}, []), ({"trajectory_formats": ["atif/1"]}, ["atif/1"])],
-                         ids=["the config's", "the run's"])
+@pytest.mark.parametrize("overrides, formats", [({}, []), ({"trajectory_formats": ["atif/1"]}, ["atif/1"]),
+                                               ({"trajectory_formats": "atif/1"}, None)],
+                         ids=["the config's", "the run's", "named wrongly, the rest recorded"])
 def test_a_run_records_the_trajectory_formats_it_prescribes(overrides, formats):
     _, context = _run(_task(), overrides)
     assert find_task_instance(context.instance_id).run_locks[0].intent.trajectory_formats == formats
@@ -250,7 +251,7 @@ def test_a_run_that_fails_records_what_it_read():
     assert record_writer.flush_run_records(10)
 
     [lock] = find_task_instance(context.instance_id).run_locks
-    assert lock.finished and {r.id for r in lock.reads} >= {"office", "solver", "data"}
+    assert lock.finished and lock.completed is False and {r.id for r in lock.reads} >= {"office", "solver", "data"}
 
 
 def test_a_cancelled_run_records_what_it_read_before_the_cancel():
@@ -393,14 +394,15 @@ def test_every_field_of_the_records_survives_a_round_trip():
                          plugins={"acme-steps": plugin}, config_selected_by="environment",
                          types={"task_steps": {"grade": "acme-steps"}}, stage=Stage.FINISHED, record_version=7)
     intent = RunIntent(task_id="t", task_version=3, content_hash="sha256:c", steps_hash="sha256:s",
-                       steps_run=["reads", "score"], trajectory_formats=["atif/1"], pins={"env": {"office": 2}}, roles={"judge": RoleModel("j", "run", "models.example")},
+                       steps_run=["reads", "score"], trajectory_formats=["atif/1"], pins={"env": {"office": 2}},
+                       roles={"judge": RoleModel("j", "run", "models.example")},
                        overrides={"judge_model": "j"}, result_rules_version=4)
     verifier = VerifierRecord(type="score", distribution="acme-steps", version="1.2.0", settings={"a": 1},
                               graded_settings={"a": 2})
     read = ReadRecord(kind="env", id="office", version=2, type="multi", latest=True, alias=True,
                       image_identity="source:sha256:x")
-    lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read], stage=Stage.FINISHED,
-                   record_version=7)
+    lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read], completed=True,
+                   stage=Stage.FINISHED, record_version=7)
     for sample in (plugin, runtime, intent, verifier, read, lock):
         for f in dataclasses.fields(sample):
             default = f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default

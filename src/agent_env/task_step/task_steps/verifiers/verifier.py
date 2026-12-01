@@ -37,6 +37,11 @@ JUDGE_ENDPOINT_HOST_SETTING = "judge_endpoint_host"
 TRAJECTORY_SOURCES_SETTING = "trajectory_sources"
 TRAJECTORY_FORMATS_READ_SETTING = "trajectory_formats_read"
 OVERRIDDEN_SETTING = "overridden"
+GRADING_EVIDENCE_SETTINGS = frozenset({JUDGE_ENDPOINT_HOST_SETTING, TRAJECTORY_SOURCES_SETTING,
+                                       TRAJECTORY_FORMATS_READ_SETTING, OVERRIDDEN_SETTING})
+# Settings that say where a verifier's judge runs, as a run's sandbox overrides do, not what it grades with.
+JUDGE_SANDBOX_TYPE_SETTING = "judge_sandbox_type"
+PLACEMENT_SETTINGS = frozenset({JUDGE_SANDBOX_TYPE_SETTING})
 DEFAULT_MIN_PASSING_SCORE = 1.0
 OUTPUT_INLINE_BYTES = 16 * 1024
 SETTING_INLINE_BYTES = 1024

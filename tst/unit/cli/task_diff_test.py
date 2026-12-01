@@ -172,8 +172,9 @@ def test_two_runs_of_a_task_with_different_step_params_and_a_resume_of_one():
     resumed = _diff(first)
 
     assert differs.exit_code == 1, differs.output
-    assert "hard   override step_params score:" in differs.output
+    assert "hard   override step_params score threshold: - -> 0.9" in differs.output
     assert "verifier settings score threshold: 0.5 -> 0.9  (regrade)" in differs.output
     assert resumed.exit_code == 0 and f"attempt 0 of {first} -> attempt 1 of {first}" in resumed.output
     assert 'never  steps it ran: ["reads", "score"] -> ["score"]' in resumed.output
-    assert "not compared: the 7 entities only one of them read: attempt 0" in resumed.output
+    assert "not compared: the 7 entities only one of them read, as they didn't both run and complete" in resumed.output
+    assert "0 hard, 0 soft, 1 never: the same thing ran, in what both recorded" in resumed.output

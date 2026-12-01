@@ -28,7 +28,8 @@ HARD, SOFT, NEVER = Drift.HARD, Drift.SOFT, Drift.NEVER
 
 def _records(instance_id="first", epoch=0) -> Records:
     """An attempt whose every field is set, the base each case changes one thing of."""
-    runtime = RunRuntime(attempt_epoch=epoch, packages={"agentenv-framework": "1.0", "agentenv-framework-protocol": "1.0"},
+    runtime = RunRuntime(attempt_epoch=epoch,
+                         packages={"agentenv-framework": "1.0", "agentenv-framework-protocol": "1.0"},
                          python="3.12.4", plugins={"acme-steps": InstalledPlugin("1.2.0", "index")},
                          config_selected_by="discovered", types={"task_steps": {"grade": "acme-steps"}},
                          stage=Stage.FINISHED)
@@ -36,18 +37,21 @@ def _records(instance_id="first", epoch=0) -> Records:
                        steps_run=["deploy", "score"], trajectory_formats=["atif/1"], pins={"env": {"office": 1}},
                        roles={"solver": RoleModel("m", "run", "models.example"),
                               "judge": RoleModel("j", "config_role", "models.example")},
-                       overrides={"judge_model": "j", "agent_sandbox": "local",
+                       overrides={"judge_model": "j", "judge_samples": 1, "agent_sandbox": "local",
                                   "step_params": {"score": {"threshold": 0.5}}},
                        result_rules_version=1)
-    verifiers = {"score": VerifierRecord("grade", "acme-steps", "1.2.0", {"threshold": 0.5, "overridden": []},
+    verifiers = {"score": VerifierRecord("grade", "acme-steps", "1.2.0",
+                                         {"threshold": 0.5, "overridden": [], "judge_sandbox_type": "local"},
                                          {"threshold": 0.5, "model": "j", "overridden": [],
-                                          "judge_endpoint_host": "models.example",
-                                          "trajectory_sources": [{"turn": 1, "format": "atif/1", "adapter_version": "1"}]})}
+                                          "judge_sandbox_type": "local", "judge_endpoint_host": "models.example",
+                                          "trajectory_sources": [
+                                              {"turn": 1, "format": "atif/1", "adapter_version": "1"}]})}
     reads = [ReadRecord("env", "office", 1, "multi", latest=True),
              ReadRecord("artifact", "office-image", 3, "docker_image", image_identity="source:sha256:x"),
              ReadRecord("agent", "solver", 2, "a2a_agent", latest=True),
-             ReadRecord("artifact", "solver-image", 1, "docker_image", image_identity="registry:sha256:h1")]
-    return Records(instance_id, runtime, RunLock(epoch, intent, verifiers, reads, stage=Stage.FINISHED))
+             ReadRecord("artifact", "solver-image", 1, "docker_image", image_identity="registry:sha256:h1"),
+             ReadRecord("artifact", "macos-15", 1, "computer")]
+    return Records(instance_id, runtime, RunLock(epoch, intent, verifiers, reads, completed=True, stage=Stage.FINISHED))
 
 
 def _changed(change: Callable[[Records], None]) -> Records:
@@ -58,6 +62,12 @@ def _changed(change: Callable[[Records], None]) -> Records:
 
 def _read(records: Records, entity_id: str, **fields) -> None:
     records.lock.reads[:] = [replace(r, **fields) if r.id == entity_id else r for r in records.lock.reads]
+
+
+def _unfinished(records: Records) -> None:
+    """As a killed attempt leaves its records: started, its reads not recorded."""
+    records.lock.reads, records.lock.completed = None, None
+    records.lock.stage = records.runtime.stage = Stage.STARTED
 
 
 def _threshold(records: Records, value: float) -> None:
@@ -97,6 +107,8 @@ CASES = (
     Case("steps as run", _set("lock.intent.steps_hash", "sha256:t"), (), HARD),
     Case("steps it ran", _set("lock.intent.steps_run", ["score"]), (), NEVER),
     Case("trajectory formats prescribed", _set("lock.intent.trajectory_formats", []), (), HARD),
+    Case("pins", lambda r: (_unfinished(r), r.lock.intent.pins["env"].update(office=2)), ("env", "office"), HARD),
+    Case("completed its steps", _set("lock.completed", False), (), NEVER),
     Case("entity version", lambda r: _read(r, "office", version=2), ("env", "office"), HARD),
     Case("entity type", lambda r: _read(r, "office", type="mcp_server"), ("env", "office"), HARD),
     Case("image identity", lambda r: _read(r, "solver-image", image_identity="registry:sha256:h2"),
@@ -109,15 +121,19 @@ CASES = (
          lambda r: r.lock.intent.roles.update(judge=RoleModel("j", "config_role", "other.example")), ("judge",), SOFT),
     Case("role model's source", lambda r: r.lock.intent.roles.update(judge=RoleModel("j", "run", "models.example")),
          ("judge",), NEVER),
-    Case("override", _set("lock.intent.overrides.judge_model", "k"), ("judge_model",), HARD),
+    Case("override", _set("lock.intent.overrides.judge_samples", 3), ("judge_samples",), HARD),
     Case("result rules", _set("lock.intent.result_rules_version", 2), (), HARD, regrade=True),
     Case("verifier", lambda r: r.lock.verifiers.update(score=replace(r.lock.verifiers["score"], type="rubric")),
          ("score",), HARD),
     Case("verifier settings", lambda r: _threshold(r, 0.9), ("score", "threshold"), HARD, regrade=True),
-    Case("verifier settings set while grading",
+    Case("verifier settings as graded",
          lambda r: r.lock.verifiers["score"].graded_settings.update(model="k"), ("score", "model"), HARD, regrade=True),
+    Case("where a verifier's judge ran", lambda r: [settings.update(judge_sandbox_type="modal") for settings in (
+        r.lock.verifiers["score"].settings, r.lock.verifiers["score"].graded_settings)],
+         ("score", "judge_sandbox_type"), SOFT),
     Case("trajectory formats a judge read",
-         lambda r: r.lock.verifiers["score"].graded_settings.update(trajectory_sources=[{"turn": 1, "format": "native"}]),
+         lambda r: r.lock.verifiers["score"].graded_settings.update(
+             trajectory_sources=[{"turn": 1, "format": "native"}]),
          ("score",), SOFT),
     Case("judge endpoint host",
          lambda r: r.lock.verifiers["score"].graded_settings.update(judge_endpoint_host="fallback.example"),
@@ -128,7 +144,8 @@ CASES = (
                                                                              distribution="acme-grades")),
          ("score",), SOFT),
     Case("verifier package version",
-         lambda r: r.lock.verifiers.update(score=replace(r.lock.verifiers["score"], version="1.3.0")), ("score",), SOFT),
+         lambda r: r.lock.verifiers.update(score=replace(r.lock.verifiers["score"], version="1.3.0")),
+         ("score",), SOFT),
     Case("core package", _set("runtime.packages.agentenv-framework", "1.1"), ("agentenv-framework",), SOFT),
     Case("python", _set("runtime.python", "3.13.1"), (), SOFT),
     Case("plugin", lambda r: r.runtime.plugins.update({"acme-steps": InstalledPlugin("1.3.0", "index")}),
@@ -208,8 +225,9 @@ def test_a_resume_that_ran_the_rest_is_compared_on_what_both_read():
     comparison = compare(_records(), _changed(change))
 
     assert [(d.row, d.drift) for d in comparison.differences] == [("steps it ran", NEVER)]
-    assert comparison.not_compared == ["the 3 entities only one of them read: attempt 0 of first ran 2 steps and "
-                                       "attempt 0 of second ran 1 step, so they ran different steps"]
+    assert comparison.not_compared == ["the 4 entities only one of them read, as they didn't both run and complete the "
+                                       "same steps: attempt 0 of first ran 2 steps and completed them, and attempt 0 "
+                                       "of second ran 1 step and completed them"]
     assert comparison.like_for_like
 
 
@@ -221,8 +239,9 @@ def test_an_attempt_that_doesnt_record_its_steps_is_compared_on_what_both_read()
     comparison = compare(_records(), _changed(change))
 
     assert [d.row for d in comparison.differences] == ["steps it ran"]
-    assert comparison.not_compared == ["the 1 entity only one of them read: attempt 0 of first ran 2 steps and attempt "
-                                       "0 of second doesn't record which steps it ran, so they ran different steps"]
+    assert comparison.not_compared == ["the 1 entity only one of them read, as they didn't both run and complete the "
+                                       "same steps: attempt 0 of first ran 2 steps and completed them, and attempt 0 "
+                                       "of second doesn't record which steps it ran"]
 
 
 def test_a_judge_that_read_more_turns_of_the_same_formats_read_the_same_thing():
@@ -300,14 +319,61 @@ def test_prescribed_formats_given_as_an_override_are_compared_once_as_prescribed
     assert (difference.row, difference.drift) == ("trajectory formats prescribed", HARD)
 
 
-def test_where_a_run_ran_is_soft_and_each_steps_params_are_their_own_override():
+def test_a_failed_run_and_a_passing_one_differ_only_in_whether_they_completed_their_steps():
+    """The failed one stopped before it read the agent or used an env, which isn't a difference in what they were asked
+    to run."""
     def change(records):
-        records.lock.intent.overrides.update(agent_sandbox="modal", step_params={"score": {"threshold": 0.9}})
+        records.lock.completed = False
+        records.lock.reads[:] = [r for r in records.lock.reads if r.id not in ("solver", "solver-image")]
+        records.runtime.types.pop("envs", None)
+    first = _records()
+    first.runtime.types["envs"] = {"multi": "agentenv-framework"}
+
+    comparison = compare(first, _changed(change))
+
+    assert [(d.row, d.drift) for d in comparison.differences] == [("completed its steps", NEVER)]
+    assert comparison.not_compared == ["the 2 entities only one of them read, as they didn't both run and complete the "
+                                       "same steps: attempt 0 of first ran 2 steps and completed them, and attempt 0 "
+                                       "of second ran 2 steps and didn't complete them"]
+    assert comparison.like_for_like
+
+
+def test_where_a_run_ran_is_soft_and_each_of_a_steps_params_is_its_own_override():
+    def change(records):
+        records.lock.intent.overrides.update(agent_sandbox="modal", sandbox="modal",
+                                             step_params={"score": {"threshold": 0.9}})
 
     comparison = compare(_records(), _changed(change))
 
-    assert [(d.key, d.drift) for d in comparison.differences] == [(("agent_sandbox",), SOFT),
-                                                                  (("step_params", "score"), HARD)]
+    assert [(d.key, d.drift) for d in comparison.differences] == [
+        (("agent_sandbox",), SOFT), (("sandbox",), SOFT), (("step_params", "score", "threshold"), HARD)]
+
+
+def test_overrides_of_a_roles_model_or_endpoint_are_the_role_rows_and_a_secrets_reference_is_never_drift():
+    def change(records):
+        records.lock.intent.overrides.update(
+            judge_model="k", litellm_base_url="other.example", litellm_api_key="env:ANOTHER_KEY",
+            step_params={"score": {"threshold": 0.5, "litellm_base_url": "127.0.0.1:41234",
+                                   "litellm_api_key": "env:EPISODE_KEY"}})
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.key, d.drift) for d in comparison.differences] == [
+        (("litellm_api_key",), NEVER), (("step_params", "score", "litellm_api_key"), NEVER),
+        (("step_params", "score", "litellm_base_url"), SOFT)]
+
+
+def test_a_setting_two_judges_started_with_otherwise_is_one_difference_however_they_graded():
+    """One started with no effort and its judge resolved one; the other was given that effort from the start."""
+    def change(records):
+        verifier = records.lock.verifiers["score"]
+        verifier.settings["effort"] = verifier.graded_settings["effort"] = "high"
+    first = _records()
+    first.lock.verifiers["score"].graded_settings["effort"] = "high"
+
+    [difference] = compare(first, _changed(change)).differences
+    assert (difference.row, difference.key, difference.old, difference.new) == (
+        "verifier settings", ("score", "effort"), None, "high")
 
 
 def test_a_verifier_added_is_one_difference_however_many_fields_it_has():
@@ -347,13 +413,12 @@ def test_an_attempt_that_didnt_finish_is_compared_without_its_reads_and_the_type
      lambda r: _read(r, "solver-image", image_identity="registry:sha256:h2"), "image identity"),
     ("an unpinned effort: one run pins it",
      lambda r: r.lock.intent.overrides.update(agent_effort="high"), "override"),
-    ("an unrecorded macOS build: the computer's image differs",
-     lambda r: r.lock.reads.append(ReadRecord("artifact", "macos-15", 1, "computer", image_identity="registry:sha256:m")),
-     "entity version"),
+    ("an unrecorded macOS build: the computer, built from another base image, is a new version of its artifact",
+     lambda r: _read(r, "macos-15", version=2), "entity version"),
 ], ids=["harness version", "effort", "macos build"])
 def test_the_run_manifest_gaps_each_show_up_as_a_hard_difference(gap, change, row):
-    comparison = compare(_records(), _changed(change))
-    assert row in {d.row for d in comparison.differences} and not comparison.like_for_like, gap
+    [difference] = compare(_records(), _changed(change)).differences
+    assert (difference.row, difference.drift) == (row, HARD), gap
 
 
 def test_an_instances_records_by_attempt_and_its_latest_by_default():

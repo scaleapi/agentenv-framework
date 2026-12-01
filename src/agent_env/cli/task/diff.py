@@ -65,7 +65,7 @@ def _parse(spec: str) -> tuple[str, Optional[int]]:
     """``INSTANCE@EPOCH`` as the instance and the epoch, else the instance alone: an id may start with ``@``, as a
     local one does, so only a last ``@`` followed by digits names an attempt."""
     head, at, tail = spec.rpartition("@")
-    return (head, int(tail)) if at and head and tail.isdigit() else (spec, None)
+    return (head, int(tail)) if at and head and tail.isascii() and tail.isdigit() else (spec, None)
 
 
 def _fail(message: str) -> NoReturn:
@@ -81,8 +81,11 @@ def _echo(comparison: Comparison) -> None:
     for note in comparison.not_compared:
         click.echo(f"  not compared: {note}")
     counts = ", ".join(f"{len(comparison.of(drift))} {drift}" for drift in Drift)
-    verdict = ("the same thing ran" if comparison.like_for_like else "they didn't run the same thing")
-    click.echo(f"{counts}: {verdict}" if comparison.differences else "no differences: the same thing ran")
+    if not comparison.like_for_like:
+        verdict = "they didn't run the same thing"
+    else:
+        verdict = "the same thing ran" + (", in what both recorded" if comparison.not_compared else "")
+    click.echo(f"{counts}: {verdict}" if comparison.differences else f"no differences: {verdict}")
     if comparison.regrade:
         click.echo("Their grades are under different result rules or verifier settings: regrade one under the other's "
                    "before comparing their scores.")

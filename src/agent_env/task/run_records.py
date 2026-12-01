@@ -21,6 +21,11 @@ from agent_env.eval.lock import RoleModel
 RUN_RECORD_VERSION = 1
 
 
+def registry_name(entry_point_group: str) -> str:
+    """A registry's name in a record: its entry-point group's without the ``agent_env.`` prefix (``task_steps``)."""
+    return entry_point_group.removeprefix("agent_env.")
+
+
 class Stage(StrEnum):
     """``started`` when the attempt began; ``finished`` once it ended, however it ended, with what it read."""
 
@@ -194,12 +199,14 @@ class ReadRecord:
 @dataclass
 class RunLock:
     """What an attempt was asked to do (``intent``) and what it resolved: each verifier's record by step id, and, once
-    ``finished``, every entity version it read (``reads``), children included; None while ``started``."""
+    ``finished``, every entity version it read (``reads``), children included, and whether it ``completed`` the steps
+    it was asked to run, none failing it, raising or tolerated, and no cancel; both None while ``started``."""
 
     attempt_epoch: int
     intent: RunIntent
     verifiers: dict[str, VerifierRecord] = field(default_factory=dict)
     reads: Optional[list[ReadRecord]] = None
+    completed: Optional[bool] = None
     stage: Stage | str = Stage.STARTED
     record_version: int = RUN_RECORD_VERSION
 
@@ -216,6 +223,7 @@ class RunLock:
             "resolved": {
                 "verifiers": {step_id: verifier.to_dict() for step_id, verifier in self.verifiers.items()},
                 "reads": None if self.reads is None else [read.to_dict() for read in self.reads],
+                "completed": self.completed,
             },
         }
 
@@ -229,6 +237,7 @@ class RunLock:
             verifiers={step_id: VerifierRecord.from_dict(verifier)
                        for step_id, verifier in (resolved.get("verifiers") or {}).items()},
             reads=None if reads is None else [ReadRecord.from_dict(read) for read in reads],
+            completed=resolved.get("completed"),
             stage=_stage(data.get("stage", Stage.STARTED)),
             record_version=data.get("record_version", RUN_RECORD_VERSION),
         )

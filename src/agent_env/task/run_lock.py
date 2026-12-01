@@ -31,6 +31,7 @@ import platform
 from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Optional, Sequence
 
 from agent_env.config import get_config
+from agent_env.config.errors import ConfigError
 from agent_env.entity.pins import PINS_KEY, Read, checked_pins, recording
 from agent_env.eval.intent import content_hash, recorded_overrides, role_models, run_overrides
 from agent_env.plugins import (
@@ -55,9 +56,10 @@ from agent_env.task.run_records import (
     RunRuntime,
     Stage,
     VerifierRecord,
+    registry_name,
 )
 from agent_env.task.store import record_run_records
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.prompt_agent import prescribed_formats
 from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY, VerifierTaskStep
@@ -69,12 +71,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _group(entry_point_group: str) -> str:
-    """A registry's name in a record: its entry-point group's without the ``agent_env.`` prefix (``task_steps``)."""
-    return entry_point_group.removeprefix("agent_env.")
-
-
-_READ_KINDS = {"env": _group(ENVS), "artifact": _group(ARTIFACTS)}
+_READ_KINDS = {"env": registry_name(ENVS), "artifact": registry_name(ARTIFACTS)}
 
 
 def started_runtime(attempt_epoch: int, steps: Sequence[TaskStep]) -> RunRuntime:
@@ -86,7 +83,7 @@ def started_runtime(attempt_epoch: int, steps: Sequence[TaskStep]) -> RunRuntime
         python=platform.python_version(),
         plugins={name: InstalledPlugin(version, install_origin(name)) for name, version in installed_plugins().items()},
         config_selected_by=get_config().config_found_by(),
-        types={_group(TASK_STEPS): {step.type: distribution_of(type(step)) for step in steps}},
+        types={registry_name(TASK_STEPS): {step.type: distribution_of(type(step)) for step in steps}},
     )
 
 
@@ -106,7 +103,7 @@ def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepConte
             content_hash=content_hash(task),
             steps_hash=steps_hash(steps),
             steps_run=[step.id for step in steps[start_step:end_step]],
-            trajectory_formats=list(prescribed_formats(context)),
+            trajectory_formats=_prescribed(context),
             pins=checked_pins(user_overrides.get(PINS_KEY)),
             roles=role_models(overrides),
             overrides=recorded_overrides(overrides),
@@ -118,6 +115,15 @@ def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepConte
     )
 
 
+def _prescribed(context: TaskStepContext) -> Optional[list[str]]:
+    """The trajectory formats the run prescribes; None when its override or config names them wrongly, which fails the
+    step that prescribes them, not the record of the rest."""
+    try:
+        return list(prescribed_formats(context))
+    except (StepContextError, ConfigError):
+        return None
+
+
 def steps_hash(steps: Sequence[TaskStep]) -> str:
     """A hash of the steps as this run runs them, its seed applied, beside the task's own content hash: two runs of one
     task with different seeds ask different things of their agents, which this tells apart without recording the
@@ -125,18 +131,19 @@ def steps_hash(steps: Sequence[TaskStep]) -> str:
     return "sha256:" + hashlib.sha256(canonical_json([step.to_dict() for step in steps])).hexdigest()
 
 
-def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read],
-                     context: TaskStepContext) -> tuple[RunRuntime, RunLock]:
+def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], context: TaskStepContext,
+                     raised: bool = False) -> tuple[RunRuntime, RunLock]:
     """The attempt's records once its run ends: in its lock, ``reads``, every entity version it read, and each verifier
-    it graded with the settings its grade records (``graded_settings``), which a judge completes as it calls; in its
-    runtime, the types of the envs, artifacts and providers it used."""
+    it graded with the settings its grade records (``graded_settings``), which a judge completes as it calls, and
+    whether it completed the steps it was asked to run (``raised`` when the block ended by an exception or a cancel);
+    in its runtime, the types of the envs, artifacts and providers it used."""
     reads = list(reads)
     types = {group: dict(found) for group, found in runtime.types.items()}
     for read in reads:
         if (group := _READ_KINDS.get(str(read.kind))) and read.type and read.cls is not None:
             types.setdefault(group, {})[read.type] = distribution_of(read.cls)
-    for group, used in ((_group(SANDBOX_PROVIDERS), _sandbox_types(context)),
-                        (_group(ENV_PROVIDERS), _env_provider_types(context))):
+    for group, used in ((registry_name(SANDBOX_PROVIDERS), _sandbox_types(context)),
+                        (registry_name(ENV_PROVIDERS), _env_provider_types(context))):
         for name, impl in used.items():
             types.setdefault(group, {})[name] = distribution_of(impl) if impl is not None else None
     grades = context.metadata.get(GRADES_KEY) or {}
@@ -144,7 +151,16 @@ def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read],
                            if _graded_in(grades.get(step_id), lock.attempt_epoch) else verifier)
                  for step_id, verifier in lock.verifiers.items()}
     return (dataclasses.replace(runtime, types=types, stage=Stage.FINISHED),
-            dataclasses.replace(lock, verifiers=verifiers, reads=read_records(reads), stage=Stage.FINISHED))
+            dataclasses.replace(lock, verifiers=verifiers, reads=read_records(reads),
+                                completed=not raised and not _failed_in(context, lock.intent.steps_run),
+                                stage=Stage.FINISHED))
+
+
+def _failed_in(context: TaskStepContext, steps_run: Optional[Sequence[str]]) -> bool:
+    """Whether a step the attempt ran failed and wasn't retried, as one whose failure the task tolerates."""
+    ran = set(steps_run or ())
+    return any(isinstance(failed, dict) and failed.get("step_id") in ran and not failed.get("retried")
+               for failed in context.metadata.get("failed_steps") or ())
 
 
 def _graded_in(grade: Any, attempt_epoch: int) -> bool:
@@ -177,11 +193,13 @@ async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence
     runtime, lock = started
     _write(instance_id, runtime, lock)
     with recording() as reads:
+        raised = True
         try:
             yield
+            raised = False
         finally:
             try:
-                runtime, lock = finished_records(runtime, lock, reads, context)
+                runtime, lock = finished_records(runtime, lock, reads, context, raised)
             except Exception:
                 logger.warning("The reads of attempt %s of %s couldn't be recorded", attempt_epoch, instance_id,
                                exc_info=True)
