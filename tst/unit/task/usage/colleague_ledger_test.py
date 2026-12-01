@@ -119,3 +119,13 @@ def test_a_gateways_colleague_entry_replaces_its_last_one_and_another_gateways_i
     ledger = merged([first], [{**first, "turns": 2}, {**first, "gateway_boot": "b2", "turns": 1}])
 
     assert [(entry["gateway_boot"], entry["turns"]) for entry in ledger] == [("b1", 2), ("b2", 1)]
+
+
+def test_a_write_of_an_earlier_list_never_takes_calls_back():
+    later = {"attempt": None, "step_id": "triggers", "role": "colleague", "gateway_boot": "b1", "gateway_version": 4,
+             "turns": 2}
+
+    ledger = merged([later], [{**later, "gateway_version": 2, "turns": 1}])
+
+    assert [(entry["gateway_version"], entry["turns"]) for entry in ledger] == [(4, 2)]
+

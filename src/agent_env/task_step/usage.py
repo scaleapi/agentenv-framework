@@ -90,6 +90,7 @@ class UsageEntry(CostFields):
     unparsed_turns: NotRequired[int]
     env_id: NotRequired[str]
     gateway_boot: NotRequired[str]
+    gateway_version: NotRequired[int]
 
 
 @dataclass
@@ -267,6 +268,13 @@ def _combined(costs: list[Cost]) -> Cost:
                 uncached_input=sum(uncached) if priced and None not in uncached else None,
                 unit_prices=next(iter(rates.values())) if len(rates) == 1 else None, assumed=assumed,
                 cache_write_ttl_tokens=ttl_sum(c.cache_write_ttl_tokens for c in priced))
+
+
+def older(entry: dict, than: dict) -> bool:
+    """Whether ``entry`` was read from an earlier copy of its gateway's executor calls than ``than`` was
+    (``gateway_version``); never for an entry that isn't a colleague's."""
+    version, kept = entry.get("gateway_version"), than.get("gateway_version")
+    return isinstance(version, int) and isinstance(kept, int) and version < kept
 
 
 def unreported() -> Usage:

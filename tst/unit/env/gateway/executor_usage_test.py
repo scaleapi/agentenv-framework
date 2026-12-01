@@ -2,6 +2,8 @@
 (``TriggerEngine.usage``, GET /triggers/usage), which a run's steps and teardown price as its colleagues' usage."""
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -64,6 +66,26 @@ async def test_a_call_that_ends_without_a_reply_is_kept_with_what_it_reported(mo
 
 
 @pytest.mark.asyncio
+async def test_a_call_is_listed_while_it_waits_for_its_reply_and_every_change_raises_the_version(monkeypatch):
+    engine, release = _engine(), asyncio.Event()
+
+    async def replies_later(self, executor, instruction, context_id, reported):
+        await release.wait()
+        reported.append(USAGE)
+        return "ok"
+
+    monkeypatch.setattr(TriggerEngine, "_send_to_executor", replies_later)
+    call = asyncio.ensure_future(engine._call_executor(EXECUTOR, "Reply", context_id="trigger-t1"))
+    await asyncio.sleep(0)
+    waiting = engine.usage()
+    release.set()
+    await call
+
+    assert (waiting["version"], waiting["calls"]) == (1, [{"role": "elias", "usage": None}])
+    assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
+
+
+@pytest.mark.asyncio
 async def test_a_cleared_engine_keeps_the_calls_made_and_its_boot(monkeypatch):
     engine = _engine()
     _executor_answers(monkeypatch, lambda request: _task(
@@ -89,7 +111,8 @@ async def test_the_gateway_serves_the_list_and_its_card_offers_it(tmp_path, monk
     finally:
         gw._close_trajectory_file()
 
-    assert served == {"boot": gw._trigger_engine.usage()["boot"], "calls": [{"role": "elias", "usage": USAGE}]}
+    assert served == {"boot": gw._trigger_engine.usage()["boot"], "version": 0,
+                      "calls": [{"role": "elias", "usage": USAGE}]}
     [triggers] = [ext for ext in GATEWAY_EXTENSIONS if ext["uri"] == EXT_TRIGGERS_URI]
     assert triggers["params"]["methods"]["usage"] == {
         "method": "GET", "endpoint": "/triggers/usage", "request": {"type": "object", "properties": {}}}

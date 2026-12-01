@@ -19,7 +19,7 @@ from agent_env.a2a_agent.protocol import read_usage
 from agent_env.config.model import UsageRole
 from agent_env.config.model_pricing import PriceSource, configured_prices
 from agent_env.env.gateway.constants import EXT_TRIGGERS_URI
-from agent_env.task_step.usage import STEP_USAGE_KEY, RoleUsage, UsageEntry, unreported
+from agent_env.task_step.usage import STEP_USAGE_KEY, RoleUsage, UsageEntry, older, unreported
 
 if TYPE_CHECKING:
     from agent_env.env.env import DeployedEnv
@@ -31,12 +31,13 @@ logger = logging.getLogger(__name__)
 READ_TIMEOUT_SECONDS = 15
 
 
-def colleague_entry(calls: Iterable[Mapping], *, gateway_boot: str, env_id: str, endpoint_host: Optional[str],
-                    prices: PriceSource) -> Optional[UsageEntry]:
+def colleague_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_version: int, env_id: str,
+                    endpoint_host: Optional[str], prices: PriceSource) -> Optional[UsageEntry]:
     """One env gateway's executor calls as one ``colleague`` entry: each call's usage read as its executor reported it
-    (``read_usage``), one that reported none counted as a call of unknown usage, which makes the entry a lower bound,
-    never $0; priced as any role's turns are, by model where the executors gave their counts by model. It has no
-    attempt, since it holds the gateway's calls whichever attempt made them. None when there were no calls."""
+    (``read_usage``), one still running or that reported none counted as a call of unknown usage, which makes the entry
+    a lower bound, never $0; priced as any role's turns are, by model where the executors gave their counts by model.
+    It has no attempt, since it holds the gateway's calls whichever attempt made them, and it keeps the version of the
+    list it was read from (``ledger.older``). None when there were no calls."""
     role = RoleUsage(UsageRole.COLLEAGUE.value, endpoint_host=endpoint_host, attempt=None)
     for call in calls:
         usage, unparsed = read_usage(call.get("usage"))
@@ -46,6 +47,7 @@ def colleague_entry(calls: Iterable[Mapping], *, gateway_boot: str, env_id: str,
     entry = role.entry(prices)
     entry["env_id"] = env_id
     entry["gateway_boot"] = gateway_boot
+    entry["gateway_version"] = gateway_version
     return entry
 
 
@@ -63,8 +65,8 @@ async def record_colleague_usage(context: TaskStepContext, envs: Sequence[Deploy
         try:
             report = await env.invoke(EXT_TRIGGERS_URI, "usage", timeout=READ_TIMEOUT_SECONDS)
             entry = colleague_entry(report.get("calls") or [], gateway_boot=str(report.get("boot")),
-                                    env_id=env.env_id, endpoint_host=_executors_host(context, registration),
-                                    prices=configured_prices())
+                                    gateway_version=int(report.get("version") or 0), env_id=env.env_id,
+                                    endpoint_host=_executors_host(context, registration), prices=configured_prices())
         except Exception as e:  # noqa: BLE001 - a colleague's usage never fails its step or the teardown
             logger.warning("the colleague usage on env %s wasn't read: %s", env.env_id, e)
             continue
@@ -97,7 +99,10 @@ def _executors_host(context: TaskStepContext, registration: dict) -> Optional[st
 
 
 def _keep(context: TaskStepContext, step_id: str, entry: UsageEntry) -> None:
-    """``entry`` in ``step_id``'s step usage, in place of that gateway's earlier one."""
+    """``entry`` in ``step_id``'s step usage, in place of that gateway's earlier one, unless it was read from an
+    earlier copy of the gateway's list, as a step running beside another can read it."""
     kept = context.metadata.setdefault(STEP_USAGE_KEY, {}).setdefault(step_id, [])
-    kept[:] = [*(e for e in kept if not (e.get("role") == entry["role"]
-                                         and e.get("gateway_boot") == entry["gateway_boot"])), entry]
+    same = [e for e in kept if e.get("role") == entry["role"] and e.get("gateway_boot") == entry["gateway_boot"]]
+    if any(older(entry, e) for e in same):
+        return
+    kept[:] = [*(e for e in kept if e not in same), entry]

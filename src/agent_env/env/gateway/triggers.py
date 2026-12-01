@@ -465,9 +465,11 @@ class TriggerEngine:
         # One turn at a time per executor conversation (its URL and context id): fires of one trigger running side by
         # side would otherwise resume the same session at once.
         self._executor_locks: dict[tuple[str, str], asyncio.Lock] = {}
-        # Every call made to an executor, with the usage it reported (`usage`), under this engine's own id.
+        # Every call made to an executor, with the usage it reported (`usage`), under this engine's own id and a
+        # version every change to the list raises.
         self._executor_usage: list[dict] = []
         self._usage_boot = secrets.token_hex(6)
+        self._usage_version = 0
 
     def register(self, body: Any) -> dict:
         """Additively add each trigger by id (idempotent upsert; conflicting id or bad shape -> 400); watch_roles and
@@ -990,10 +992,13 @@ class TriggerEngine:
         }
 
     def usage(self) -> dict:
-        """Every call made to an executor so far (GET /triggers/usage): each one's ``role``, the executor's, and the
-        ``usage`` its final message reported, as it sent it, None when it reported none or no reply was read; ``boot``
-        is this engine's own id, so a reader that keeps the calls by it tells a restarted gateway's apart."""
-        return {"boot": self._usage_boot, "calls": [dict(call) for call in self._executor_usage]}
+        """Every call made to an executor so far (GET /triggers/usage), a call still waiting for its reply included:
+        each one's ``role``, the executor's, and the ``usage`` its final message reported, as it sent it, None while it
+        runs and when it reported none or no reply was read. ``boot`` is this engine's own id, so a reader that keeps
+        the calls by it tells a restarted gateway's apart, and ``version`` rises with every change to the list, so a
+        reader holding two copies keeps the later."""
+        return {"boot": self._usage_boot, "version": self._usage_version,
+                "calls": [dict(call) for call in self._executor_usage]}
 
     def on_tool_call(self, role: str, name: str, arguments: dict,
                      result: Any) -> tuple[list[asyncio.Task], float | None]:
@@ -1766,15 +1771,21 @@ class TriggerEngine:
             moved.cancel()
 
     async def _call_executor(self, executor: dict | None, instruction: str, context_id: str) -> str | None:
-        """The executor's reply to ``instruction``, None when it gave none in time; the call and the usage its final
-        message reported go into ``usage`` however it ends, a call whose usage never came back included."""
+        """The executor's reply to ``instruction``, None when it gave none in time. The call goes into ``usage`` as it
+        starts, with no usage while it runs, and takes the usage its final message reported when it ends, however it
+        ends; one whose usage never came back keeps none."""
         if executor is None:
             return None
+        call: dict[str, Any] = {"role": executor["role"], "usage": None}
+        self._executor_usage.append(call)
+        self._usage_version += 1
         reported: list[Any] = []
         try:
             return await self._send_to_executor(executor, instruction, context_id, reported)
         finally:
-            self._executor_usage.append({"role": executor["role"], "usage": reported[-1] if reported else None})
+            if reported:
+                call["usage"] = reported[-1]
+                self._usage_version += 1
 
     async def _send_to_executor(self, executor: dict, instruction: str, context_id: str,
                                 reported: list[Any]) -> str | None:

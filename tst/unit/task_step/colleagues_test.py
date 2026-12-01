@@ -18,7 +18,8 @@ def _call(model: str = "gpt-4.1-mini", input_tokens: int = 1000, output_tokens: 
 
 
 def _entry(calls: list[dict]):
-    return colleague_entry(calls, gateway_boot="b1", env_id="office", endpoint_host=None, prices=configured_prices())
+    return colleague_entry(calls, gateway_boot="b1", gateway_version=len(calls), env_id="office", endpoint_host=None,
+                           prices=configured_prices())
 
 
 def test_an_envs_executor_calls_are_one_colleague_entry_priced_model_by_model():
@@ -54,7 +55,7 @@ class _Env:
         self.reads += 1
         if self.error is not None:
             raise self.error
-        return {"boot": self.boot, "calls": list(self.calls)}
+        return {"boot": self.boot, "version": len(self.calls), "calls": list(self.calls)}
 
 
 def _context(*envs: str) -> TaskStepContext:
@@ -78,6 +79,17 @@ async def test_the_entry_goes_under_the_step_that_set_the_executors_up_and_each_
     [kept] = context.metadata["step_usage"]["triggers-office"]
     assert (kept["turns"], kept["endpoint_host"]) == (2, "models.example")
     assert [(e["step_id"], e["turns"]) for e in first + second] == [("triggers-office", 1), ("triggers-office", 2)]
+
+
+@pytest.mark.asyncio
+async def test_a_read_of_an_earlier_list_never_replaces_a_later_one():
+    context, env = _context("office"), _Env(calls=[_call(), _call()])
+    await record_colleague_usage(context, [env])
+
+    await record_colleague_usage(context, [_Env(calls=[_call()])])
+
+    [kept] = context.metadata["step_usage"]["triggers-office"]
+    assert (kept["turns"], kept["gateway_version"]) == (2, 2)
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from typing import Any, Optional
 
+from agent_env.task_step.usage import older
+
 LEDGER_KEY = "usage"
 TOTAL_KEY = "usage_total"
 _COUNTS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
@@ -31,13 +33,15 @@ def merged(ledger: list[dict], entries: list[dict]) -> list[dict]:
     """``ledger`` with ``entries`` in it. An entry replaces the one of its attempt, step and role: a step's entry is its
     sum so far, so a write sent again, or a later one of the same attempt, never counts twice. A retry or a resume
     runs under a new attempt epoch, so its entries are new ones. A colleague entry is one env gateway's executor calls
-    so far, kept by that gateway's ``gateway_boot`` too, so a gateway a retry redeployed adds its own."""
+    so far, kept by that gateway's ``gateway_boot`` too, so a gateway a retry redeployed adds its own, and never
+    replaced by an earlier copy of the gateway's list (``older``), which a parallel step's write can land with."""
     out = list(ledger)
     at = {_key(entry): i for i, entry in enumerate(out)}
     for entry in entries:
         key = _key(entry)
         if key in at:
-            out[at[key]] = entry
+            if not older(entry, out[at[key]]):
+                out[at[key]] = entry
         else:
             at[key] = len(out)
             out.append(entry)

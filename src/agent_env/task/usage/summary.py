@@ -151,7 +151,8 @@ def summarize(ledger: Iterable[UsageEntry]) -> UsageSummary | None:
             if part.get("cost_usd") is not None and part.get("cost_source"):
                 sources.add(part["cost_source"])
     ordered = sorted(shares.values(), key=lambda share: (_rank(share.role), share.role, share.model or ""))
-    return UsageSummary(shares=tuple(ordered), attempts=len({entry.get("attempt") for entry in entries}),
+    numbered = {entry.get("attempt") for entry in entries if entry.get("attempt") is not None}
+    return UsageSummary(shares=tuple(ordered), attempts=len(numbered) or 1,
                         sources=tuple(sorted(sources)))
 
 

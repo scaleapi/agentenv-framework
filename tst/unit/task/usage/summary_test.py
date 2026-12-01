@@ -35,6 +35,7 @@ def test_the_roles_a_run_spends_outside_its_prompts_come_after_the_judge():
 
     assert [share.role for share in summary.shares] == ["solver", "judge", "colleague", "validator", "playground"]
     assert "; colleague claude-sonnet-5-5 $0.0020, 20 in, 2 out;" in cost_line(summary)
+    assert summary.attempts == 1
 
 
 def test_a_ledger_is_split_by_role_in_order_then_by_model_and_summed_across_steps():
