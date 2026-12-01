@@ -218,6 +218,7 @@ def test_a_resume_in_another_process_adds_its_own_records_and_keeps_the_first():
 
     assert [r.attempt_epoch for r in instance.runtimes] == [r.attempt_epoch for r in instance.run_locks] == [0, 1]
     assert instance.run_locks[0].reads and instance.run_locks[1].reads == []
+    assert [lock.intent.steps_run for lock in instance.run_locks] == [["reads", "score"], ["score"]]
 
 
 def test_a_resume_names_the_settings_only_of_the_verifiers_it_graded_though_a_retry_rebuilds_its_context():
@@ -385,7 +386,7 @@ def test_every_field_of_the_records_survives_a_round_trip():
                          plugins={"acme-steps": plugin}, config_selected_by="environment",
                          types={"task_steps": {"grade": "acme-steps"}}, stage=Stage.FINISHED, record_version=7)
     intent = RunIntent(task_id="t", task_version=3, content_hash="sha256:c", steps_hash="sha256:s",
-                       pins={"env": {"office": 2}}, roles={"judge": RoleModel("j", "run", "models.example")},
+                       steps_run=["reads", "score"], pins={"env": {"office": 2}}, roles={"judge": RoleModel("j", "run", "models.example")},
                        overrides={"judge_model": "j"}, result_rules_version=4)
     verifier = VerifierRecord(type="score", distribution="acme-steps", version="1.2.0", settings={"a": 1},
                               graded_settings={"a": 2})

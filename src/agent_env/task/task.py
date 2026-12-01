@@ -671,7 +671,8 @@ class Task:
         state = self._build_scheduler_state(steps, start_step, end_step)
         if instance:
             state.epoch = instance.attempt_epoch
-        async with run_recorded(instance_id, self, steps, context, state.epoch):
+        async with run_recorded(instance_id, self, steps, context, state.epoch, start_step=start_step,
+                                end_step=end_step):
             # _drive_dag drains in-flight steps and records the failure itself if it raises.
             first_error, first_error_step_id = await self._drive_dag(
                 steps, state, total, context, instance_id,

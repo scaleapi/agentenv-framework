@@ -97,9 +97,10 @@ class RunRuntime:
 @dataclass
 class RunIntent:
     """What an attempt was asked to do, computed as an eval plan computes its own (``agent_env.eval.intent``): the task's
-    id, version and content hash; ``steps_hash``, of its steps as this run runs them, its seed applied; its pins; each
-    role's model and endpoint host as this process's config resolves them; its overrides without secrets; and the
-    result rules version."""
+    id, version and content hash; ``steps_hash``, of its steps as this run runs them, its seed applied; ``steps_run``,
+    the ids of the steps it was asked to run, from its start step to its end step, as a resume runs only the rest, None
+    for a record that predates it; its pins; each role's model and endpoint host as this process's config resolves
+    them; its overrides without secrets; and the result rules version."""
 
     task_id: str
     task_version: int
@@ -109,6 +110,7 @@ class RunIntent:
     roles: dict[str, RoleModel] = field(default_factory=dict)
     overrides: dict[str, Any] = field(default_factory=dict)
     result_rules_version: int = 0
+    steps_run: Optional[list[str]] = None
 
     def to_dict(self) -> dict:
         return {
@@ -116,6 +118,7 @@ class RunIntent:
             "task_version": self.task_version,
             "content_hash": self.content_hash,
             "steps_hash": self.steps_hash,
+            "steps_run": None if self.steps_run is None else list(self.steps_run),
             "pins": self.pins,
             "roles": {name: role.to_dict() for name, role in self.roles.items()},
             "overrides": self.overrides,
@@ -129,6 +132,7 @@ class RunIntent:
             task_version=data["task_version"],
             content_hash=data["content_hash"],
             steps_hash=data.get("steps_hash", ""),
+            steps_run=None if data.get("steps_run") is None else list(data["steps_run"]),
             pins=data.get("pins") or {},
             roles={name: RoleModel.from_dict(role) for name, role in (data.get("roles") or {}).items()},
             overrides=data.get("overrides") or {},

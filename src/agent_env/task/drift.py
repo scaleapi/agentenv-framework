@@ -7,8 +7,9 @@ version was asked for. Every field of the records is in a row or in ``NOT_COMPAR
 
 An image's identity, not its artifact's version, says whether it changed: an image read at another version with the same
 identity is the same image, so its version's change is ``never``. A row that reports a thing added or removed, a
-verifier, a role or a plugin, is the only one that does; the rows of that thing's other fields compare it only where
-both attempts have it.
+verifier, a role, a plugin or an entity read, is the only one that does; the rows of that thing's other fields compare
+it only where both attempts have it. An entity only one attempt read is a difference only when both ran the same steps
+(``RunIntent.steps_run``): a resume runs only the rest, which read less, and what it didn't read isn't compared.
 """
 
 from __future__ import annotations
@@ -148,7 +149,34 @@ def compare(a: Records, b: Records) -> Comparison:
             differences.append(Difference(row.name, key, before, after, drift, row.regrade and drift is Drift.HARD))
     not_compared = [f"what each read: attempt {r.attempt_epoch} of {r.instance_id} didn't finish, so its reads aren't "
                     "recorded" for r in unread]
+    if not unread and not _same_steps(a, b) and (only := _read(a) ^ _read(b)):
+        not_compared.append(f"the {len(only)} entit{'y' if len(only) == 1 else 'ies'} only one of them read: "
+                            f"{_ran(a)} and {_ran(b)}, so they ran different steps")
     return Comparison(a, b, differences, not_compared)
+
+
+def _read(records: Records) -> set[Key]:
+    return {(read.kind, read.id) for read in records.lock.reads or ()}
+
+
+def _same_steps(a: Records, b: Records) -> bool:
+    return a.lock.intent.steps_run is not None and a.lock.intent.steps_run == b.lock.intent.steps_run
+
+
+def _read_by_both(key: Key, a: Records, b: Records) -> bool:
+    return key in _read(a) and key in _read(b)
+
+
+def _read_by_both_or_same_steps(key: Key, a: Records, b: Records) -> bool:
+    return _same_steps(a, b) or _read_by_both(key, a, b)
+
+
+def _ran(records: Records) -> str:
+    steps = records.lock.intent.steps_run
+    where = f"attempt {records.attempt_epoch} of {records.instance_id}"
+    if steps is None:
+        return f"{where} doesn't record which steps it ran"
+    return f"{where} ran {len(steps)} step{'s' * (len(steps) != 1)}"
 
 
 def _one(value: Any) -> dict[Key, Any]:
@@ -230,13 +258,17 @@ ROWS: tuple[_Row, ...] = (
     _Row("task version", ("RunIntent.task_version",), Drift.HARD, lambda r: _one(r.lock.intent.task_version)),
     _Row("task content", ("RunIntent.content_hash",), Drift.HARD, lambda r: _one(r.lock.intent.content_hash)),
     _Row("steps as run", ("RunIntent.steps_hash",), Drift.HARD, lambda r: _one(r.lock.intent.steps_hash)),
+    _Row("steps it ran", ("RunIntent.steps_run",), Drift.NEVER,
+         lambda r: _one(None if r.lock.intent.steps_run is None else tuple(r.lock.intent.steps_run))),
     _Row("entity version", ("ReadRecord.kind", "ReadRecord.id", "ReadRecord.version"), Drift.HARD,
-         lambda r: _by_entity(r, "version"), classify=_version_drift),
-    _Row("entity type", ("ReadRecord.type",), Drift.HARD, lambda r: _by_entity(r, "type")),
+         lambda r: _by_entity(r, "version"), classify=_version_drift, compared=_read_by_both_or_same_steps),
+    _Row("entity type", ("ReadRecord.type",), Drift.HARD, lambda r: _by_entity(r, "type"), compared=_read_by_both),
     _Row("image identity", ("ReadRecord.image_identity",), Drift.HARD,
-         lambda r: _by_entity(r, "image_identity", known=True)),
-    _Row("read at its latest", ("ReadRecord.latest",), Drift.NEVER, lambda r: _by_entity(r, "latest")),
-    _Row("read through an alias", ("ReadRecord.alias",), Drift.NEVER, lambda r: _by_entity(r, "alias")),
+         lambda r: _by_entity(r, "image_identity", known=True), compared=_read_by_both),
+    _Row("read at its latest", ("ReadRecord.latest",), Drift.NEVER, lambda r: _by_entity(r, "latest"),
+         compared=_read_by_both),
+    _Row("read through an alias", ("ReadRecord.alias",), Drift.NEVER, lambda r: _by_entity(r, "alias"),
+         compared=_read_by_both),
     _Row("role model", ("RoleModel.model",), Drift.HARD,
          lambda r: {(name,): role.model for name, role in r.lock.intent.roles.items()}),
     _Row("role endpoint host", ("RoleModel.endpoint_host",), Drift.SOFT,

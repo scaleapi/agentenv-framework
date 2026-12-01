@@ -33,7 +33,7 @@ def _records(instance_id="first", epoch=0) -> Records:
                          config_selected_by="discovered", types={"task_steps": {"grade": "acme-steps"}},
                          stage=Stage.FINISHED)
     intent = RunIntent(task_id="t", task_version=1, content_hash="sha256:c", steps_hash="sha256:s",
-                       pins={"env": {"office": 1}},
+                       steps_run=["deploy", "score"], pins={"env": {"office": 1}},
                        roles={"solver": RoleModel("m", "run", "models.example"),
                               "judge": RoleModel("j", "config_role", "models.example")},
                        overrides={"judge_model": "j", "agent_sandbox": "local",
@@ -93,6 +93,7 @@ CASES = (
     Case("task version", _set("lock.intent.task_version", 2), (), HARD),
     Case("task content", _set("lock.intent.content_hash", "sha256:d"), (), HARD),
     Case("steps as run", _set("lock.intent.steps_hash", "sha256:t"), (), HARD),
+    Case("steps it ran", _set("lock.intent.steps_run", ["score"]), (), NEVER),
     Case("entity version", lambda r: _read(r, "office", version=2), ("env", "office"), HARD),
     Case("entity type", lambda r: _read(r, "office", type="mcp_server"), ("env", "office"), HARD),
     Case("image identity", lambda r: _read(r, "solver-image", image_identity="registry:sha256:h2"),
@@ -175,6 +176,41 @@ def test_an_entity_read_at_two_versions_lists_both_in_order():
     differences = compare(_records(), _changed(change)).differences
     assert [(d.row, d.old, d.new) for d in differences] == [("entity version", 2, (2, 10)),
                                                             ("read at its latest", True, (False, True))]
+
+
+def test_an_entity_only_one_attempt_read_is_hard_drift_when_both_ran_the_same_steps():
+    """As when the configured default agent changed: the same steps read another agent."""
+    def change(records):
+        records.lock.reads[:] = [r for r in records.lock.reads if r.id != "solver"]
+
+    [difference] = compare(_records(), _changed(change)).differences
+    assert (difference.row, difference.key, difference.old, difference.new, difference.drift) == (
+        "entity version", ("agent", "solver"), 2, None, HARD)
+
+
+def test_a_resume_that_ran_the_rest_is_compared_on_what_both_read():
+    def change(records):
+        records.lock.intent.steps_run = ["score"]
+        records.lock.reads[:] = [r for r in records.lock.reads if r.id == "office"]
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.drift) for d in comparison.differences] == [("steps it ran", NEVER)]
+    assert comparison.not_compared == ["the 3 entities only one of them read: attempt 0 of first ran 2 steps and "
+                                       "attempt 0 of second ran 1 step, so they ran different steps"]
+    assert comparison.like_for_like
+
+
+def test_an_attempt_that_doesnt_record_its_steps_is_compared_on_what_both_read():
+    def change(records):
+        records.lock.intent.steps_run = None
+        records.lock.reads.pop()
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [d.row for d in comparison.differences] == ["steps it ran"]
+    assert comparison.not_compared == ["the 1 entity only one of them read: attempt 0 of first ran 2 steps and attempt "
+                                       "0 of second doesn't record which steps it ran, so they ran different steps"]
 
 
 def test_where_a_run_ran_is_soft_and_each_steps_params_are_their_own_override():

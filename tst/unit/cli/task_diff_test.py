@@ -7,14 +7,33 @@ import json
 import pytest
 from click.testing import CliRunner
 
+from agent_env.a2a_agent import A2AAgent
 from agent_env.cli.task.diff import _parse, diff
+from agent_env.env.env import Env
 from agent_env.eval.lock import RoleModel
 from agent_env.task import Task
 from agent_env.task.record_writer import flush_run_records
 from agent_env.task.run_records import RunIntent, RunLock, RunRuntime, Stage, VerifierRecord
 from agent_env.task.store import get_task_instance_store
 from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
+from tst.util import entities
+
+
+class _Reads(TaskStep):
+    """Reads an env and an agent at their latest, as a deploy does."""
+
+    type = "task_diff_test_reads"
+    entity_refs = ()
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data))
+
+    async def execute(self, context):
+        await asyncio.to_thread(lambda: (Env.get("office"), A2AAgent.get("solver")))
+        return context
 
 
 class _Score(VerifierTaskStep):
@@ -117,10 +136,13 @@ def test_what_cant_be_compared_exits_2_and_says_why(args, message):
     assert result.exit_code == 2 and message in result.output
 
 
-def test_two_runs_of_a_task_with_different_step_params_and_a_resume_of_one(monkeypatch):
-    """Records a real run wrote, through Task.run: a run with another verifier threshold differs in its override and
-    its verifier's settings; a resume that reruns only the verifier ran the same thing as its first attempt."""
-    task = Task(id="t", version=1, steps=[_Score(id="score", version=None, verifier_id="score")])
+def test_two_runs_of_a_task_with_different_step_params_and_a_resume_of_one():
+    """Records real runs wrote, through Task.run: a run with another verifier threshold differs in its override and
+    its verifier's settings; a resume that reruns only the verifier, reading nothing, ran the same thing as its first
+    attempt, what only the first read not compared."""
+    entities.office()
+    task = Task(id="t", version=1, steps=[_Reads(id="reads", version=None),
+                                          _Score(id="score", version=None, verifier_id="score")])
 
     def run(**kwargs):
         context = TaskStepContext(metadata={"user_overrides": kwargs.pop("overrides", {})})
@@ -130,7 +152,7 @@ def test_two_runs_of_a_task_with_different_step_params_and_a_resume_of_one(monke
 
     first = run()
     other = run(overrides={"step_params": {"score": {"threshold": 0.9}}})
-    run(instance_id=first, start_step=0)
+    run(instance_id=first, start_step=1)
 
     differs = _diff(first, other)
     resumed = _diff(first)
@@ -139,3 +161,5 @@ def test_two_runs_of_a_task_with_different_step_params_and_a_resume_of_one(monke
     assert "hard   override step_params score:" in differs.output
     assert "verifier settings score threshold: 0.5 -> 0.9  (regrade)" in differs.output
     assert resumed.exit_code == 0 and f"attempt 0 of {first} -> attempt 1 of {first}" in resumed.output
+    assert 'never  steps it ran: ["reads", "score"] -> ["score"]' in resumed.output
+    assert "not compared: the 7 entities only one of them read: attempt 0" in resumed.output

@@ -89,9 +89,11 @@ def started_runtime(attempt_epoch: int, steps: Sequence[TaskStep]) -> RunRuntime
     )
 
 
-def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepContext, attempt_epoch: int) -> RunLock:
+def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepContext, attempt_epoch: int,
+                 start_step: int = 0, end_step: Optional[int] = None) -> RunLock:
     """The lock of an attempt this process starts: its intent and its verifiers as they stand at the start. ``steps``
-    are the steps it runs, its seed applied; ``task`` the task as stored, whose content its hash names."""
+    are the task's steps, its seed applied, of which the attempt runs ``start_step`` to ``end_step``; ``task`` the task
+    as stored, whose content its hash names."""
     user_overrides = context.metadata.get("user_overrides") or {}
     overrides = run_overrides(user_overrides, agent_model=context.agent_model,
                               agent_artifact_id=context.agent_artifact_id)
@@ -102,6 +104,7 @@ def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepConte
             task_version=task.version,
             content_hash=content_hash(task),
             steps_hash=steps_hash(steps),
+            steps_run=[step.id for step in steps[start_step:end_step]],
             pins=checked_pins(user_overrides.get(PINS_KEY)),
             roles=role_models(overrides),
             overrides=recorded_overrides(overrides),
@@ -159,11 +162,13 @@ def read_records(reads: Iterable[Read]) -> list[ReadRecord]:
 
 @contextlib.asynccontextmanager
 async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence[TaskStep],
-                       context: TaskStepContext, attempt_epoch: int) -> AsyncIterator[None]:
+                       context: TaskStepContext, attempt_epoch: int, *, start_step: int = 0,
+                       end_step: Optional[int] = None) -> AsyncIterator[None]:
     """Record the attempt's start on ``instance_id``, list every entity the block reads, and record that when the block
-    ends, however it ends. Without an instance, as when registering the run failed, the block runs unrecorded. Neither
-    write is awaited, so the block's cancel and its end are the run's own."""
-    started = _started(instance_id, task, steps, context, attempt_epoch) if instance_id else None
+    ends, however it ends. The block runs ``steps[start_step:end_step]``, which its lock names. Without an instance, as
+    when registering the run failed, the block runs unrecorded. Neither write is awaited, so the block's cancel and its
+    end are the run's own."""
+    started = _started(instance_id, task, steps, context, attempt_epoch, start_step, end_step) if instance_id else None
     if started is None:
         yield
         return
@@ -197,11 +202,12 @@ def _write(instance_id: str, runtime: RunRuntime, lock: RunLock) -> None:
 
 
 def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context: TaskStepContext,
-             attempt_epoch: int) -> Optional[tuple[RunRuntime, RunLock]]:
+             attempt_epoch: int, start_step: int, end_step: Optional[int]) -> Optional[tuple[RunRuntime, RunLock]]:
     """The attempt's started records, made on the event loop, which reads installed metadata and the context but no
     store; None, logged, when they can't be made, so the run goes on unrecorded."""
     try:
-        return started_runtime(attempt_epoch, steps), started_lock(task, steps, context, attempt_epoch)
+        return (started_runtime(attempt_epoch, steps),
+                started_lock(task, steps, context, attempt_epoch, start_step, end_step))
     except Exception:
         logger.warning("What attempt %s of %s runs couldn't be recorded", attempt_epoch, instance_id, exc_info=True)
         return None
