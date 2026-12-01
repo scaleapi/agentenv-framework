@@ -60,7 +60,9 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   ``agent_error``, or anything but ``infra_error``) ends only its wake: it is recorded (a ``turn_failed`` event, and
   the run's ``failed_turns`` with its ``error_type``, ``error_code`` and message), what it sent the user is taken as
   any wake's is, and the run goes on to its next event, the next wake, check or user message, the response keeping no
-  ``error_type``. ``FAILED_TURNS_IN_A_ROW_MAX`` failed turns in a row end the run (agent_turn_failed), as does a turn
+  ``error_type``. That wake opens with the step's note that the last turn ended with an error (``FAILED_TURN_TEXT``,
+  never the error itself), recorded as a cut-off's is: ``failed_turn_notice`` on its ``wake`` event, ``told_in_wake``
+  on the failed turn's entry. ``FAILED_TURNS_IN_A_ROW_MAX`` failed turns in a row end the run (agent_turn_failed), as does a turn
   agent-env gave up waiting on (agent_turn_timeout: it may still be running, ``_no_answer``); either sets the
   response's ``error_type`` as prompt_agent does. Every verifier judges such a run as a whole, its failed turns among
   its wakes and counted against the agent (``ended_on_agent_failure``), never skips it for them. The record says how
@@ -247,6 +249,10 @@ TIME_LIMIT, TOOL_CALL_LIMIT = "time_limit", "tool_call_limit"
 LIMIT_WORDS = {TIME_LIMIT: "time limit", TOOL_CALL_LIMIT: "tool-call limit"}
 CUT_OFF_TEXT = ("(Your last turn was cut off at its {limit} before you finished. What you did before then stands; "
                 "anything you were in the middle of did not finish.)")
+# What the next wake opens with after a failed turn the run went on from: the same for every harness and every kind of
+# failure, and never the error's own text, which can name the infrastructure.
+FAILED_TURN_TEXT = ("(Your last turn ended with an error before you finished. What you did before then stands; anything "
+                    "you were in the middle of did not finish.)")
 # A harness reports a turn it ended at the step's limits as a failed turn; no A2A field names the limit. At the
 # tool-call limit every harness says Claude Code's words. At its time limit a harness gives an error code ending in
 # ".timeout" (Pi, Pydantic AI, OpenHands, browser-use), or says "<harness> timed out after <n>s" first in its error
@@ -551,6 +557,7 @@ class _Run:
         self.cut_off_notice: Optional[dict] = None  # the last of them, until the next wake tells the agent
         self.failed_turns: list[dict] = []       # every agent turn that failed, canceled, was rejected or timed out
         self.failed_in_a_row = 0                 # the agent's own failed turns since its last turn that ran
+        self.failed_turn_notice: Optional[dict] = None  # the last failed turn the run went on from, until a wake tells
 
     async def restore(self) -> None:
         """Put back what the step changed on the gateways, latest first, so later steps of the task see the settings
@@ -1503,6 +1510,11 @@ class _Run:
             parts = [_step_part(self._cut_off_text(told["limit"]), "cut_off_notice"), *parts]
             told["told_in_wake"] = self.wakes + 1
             self.cut_off_notice = None
+        failed = self.failed_turn_notice
+        if failed is not None:  # the last turn failed and the run went on: this wake opens by saying so
+            parts = [_step_part(FAILED_TURN_TEXT, "failed_turn_notice"), *parts]
+            failed["told_in_wake"] = self.wakes + 1
+            self.failed_turn_notice = None
         last = last or self.wakes + 1 >= step.max_wakes
         if last and step.final_reminder:
             parts.append(_step_part(step.final_reminder.format(first=self.person["first"]), "final_reminder"))
@@ -1523,7 +1535,8 @@ class _Run:
         self.log("wake", n=self.wakes, virtual_time=_iso(sent_at), woke_by=woke_by, notifications=notifications or [],
                  last=last, parts_text="\n".join(p.get("text", "") for p in parts if p.get("kind") == "text"),
                  **({"files": files} if files else {}),
-                 **({"cut_off_notice": {"wake": told["wake"], "limit": told["limit"]}} if told else {}))
+                 **({"cut_off_notice": {"wake": told["wake"], "limit": told["limit"]}} if told else {}),
+                 **({"failed_turn_notice": {"wake": failed["wake"], "turn": failed["turn"]}} if failed else {}))
         t = time.time()
         try:
             turn = await self._agent_turn(parts, msg_id, record)
@@ -1776,11 +1789,14 @@ class _Run:
 
     def _failure(self, turn: str, error_type: str, error: str, error_code: Optional[str], *, went_on: bool) -> None:
         """A failed agent turn, in the timeline (``turn_failed``) and the run's record (``failed_turns``): its wake,
-        which turn, its error_type, error_code and message, and whether the run went on after it."""
+        which turn, its error_type, error_code and message, and whether the run went on after it; one it went on from
+        is told at the next wake (``failed_turn_notice``), which its entry then names (``told_in_wake``)."""
         entry = {"wake": self.wakes, "turn": turn, "error_type": error_type, "error_code": error_code,
                  "error": (error or "")[:FAILED_TURN_ERROR_CHARS], "went_on": went_on}
         self.log("turn_failed", **entry, **({"in_a_row": self.failed_in_a_row} if error_type != INFRA_ERROR else {}))
         self.failed_turns.append(entry)
+        if went_on:
+            self.failed_turn_notice = entry
 
     def _failed(self, error_type: str, error: str, error_code: Optional[str] = None) -> None:
         """An agent turn ended the run (FAILED_TURNS_IN_A_ROW_MAX failed in a row, one timed out, or one failed for an

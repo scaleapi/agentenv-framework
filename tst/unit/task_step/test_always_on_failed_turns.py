@@ -5,6 +5,8 @@ and the record says, per run, which turns failed and whether the run reached its
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from agent_env.task_step.context import AgentTurnInfraError
@@ -12,6 +14,7 @@ from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.verifiers.agent_prompt_response_verifier import (
     AgentPromptResponseVerifierTaskStep,
 )
+from agent_env.task_step.task_steps.verifiers.always_on_staging import INDEX_FILE, stage_run, wake_file
 from tst.unit.task_step.always_on_harness import Fail, Rig
 from tst.unit.task_step.test_always_on_agent_verifier import _capture, _verifier
 
@@ -127,6 +130,73 @@ async def test_a_nudge_turn_that_fails_ends_only_its_wake_too(monkeypatch, tmp_p
     assert len(rig.sent) == 6 and ctx.prompt_responses[0].error_type is None  # 5 wakes and the nudge
     [failed] = rig.record(ctx)["failed_turns"]
     assert (failed["wake"], failed["turn"], failed["went_on"]) == (1, "nudge", True)
+
+
+# ---- the next wake tells the agent its last turn failed ---------------------------------------------------------------
+
+def _notes(parts: list[dict]) -> list[dict]:
+    return [p for p in parts if (p.get("metadata") or {}).get("agentenv", {}).get("source") == "failed_turn_notice"]
+
+
+@pytest.mark.parametrize("failure,kind", KINDS, ids=KIND_IDS)
+@pytest.mark.asyncio
+async def test_the_next_wake_opens_with_the_step_s_note_the_same_for_every_kind_and_never_the_error(
+        monkeypatch, tmp_path, failure, kind):
+    rig, ctx = await _run(monkeypatch, tmp_path, {2: failure})
+
+    assert rig.parts[2][0] == {"kind": "text", "text": ao.FAILED_TURN_TEXT,
+                               "metadata": {"agentenv": {"source": "failed_turn_notice"}}}
+    assert failure.message not in "\n".join(rig.sent[2])
+    assert [len(_notes(parts)) for parts in rig.parts] == [0, 0, 1, 0, 0]  # a completed turn adds none
+    wakes = rig.events(ctx, "wake")
+    assert [w.get("failed_turn_notice") for w in wakes] == [None, None, {"wake": 2, "turn": "wake"}, None, None]
+    assert rig.record(ctx)["failed_turns"][0]["told_in_wake"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_failed_nudge_turn_is_told_at_the_next_wake_too(monkeypatch, tmp_path):
+    def agent(n, texts, rig):
+        if n == 1:
+            return "PRIVATE all done"
+        if n == 2:
+            return Fail("bad tool call", error_type="agent_error", error_code="psi.model")
+        rig.message(f"update {n}")
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    await rig.arm()
+    _five_wakes(rig)
+    try:
+        ctx = await rig.run(rig.step())
+    finally:
+        await rig.close()
+
+    assert rig.sent[2][0] == ao.FAILED_TURN_TEXT  # wake 2, after the nudge that failed
+    assert rig.events(ctx, "wake")[1]["failed_turn_notice"] == {"wake": 1, "turn": "nudge"}
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_turns_all_complete_has_no_note(monkeypatch, tmp_path):
+    rig, ctx = await _run(monkeypatch, tmp_path, {})
+
+    assert not any(_notes(parts) for parts in rig.parts) and ao.FAILED_TURN_TEXT not in repr(rig.sent)
+    assert not any("failed_turn_notice" in w for w in rig.events(ctx, "wake"))
+
+
+@pytest.mark.asyncio
+async def test_the_judge_reads_the_note_as_the_run_s_not_the_user_s(monkeypatch, tmp_path):
+    rig, ctx = await _run(monkeypatch, tmp_path, {2: Fail("502 from litellm-proxy.internal", error_type="agent_error")})
+
+    staged = stage_run(rig.timeline(ctx), {})
+    assert ("- opened by telling the assistant that wake 2's turn ended with an error (the run's note, not the user's "
+            f"words) ({wake_file(3)}:1)") in staged.files[INDEX_FILE]
+    lines = [json.loads(line) for line in staged.files[wake_file(3)].splitlines()]
+    assert lines[0]["event"] == "woke" and lines[0]["failed_turn_notice"] == {"wake": 2, "turn": "wake"}
+    assert any(line["event"] == "wake_input" and ao.FAILED_TURN_TEXT in line["text"] for line in lines)
+    assert not any(line["event"] == "user_message" and ao.FAILED_TURN_TEXT in (line.get("text") or "")
+                   for line in lines)
+    assert not any("litellm-proxy" in line["text"] for line in lines if line["event"] == "wake_input")
+    assert ao.FAILED_TURN_TEXT not in repr(rig.chat(ctx))  # never in what the user saw
 
 
 # ---- an infrastructure failure: as before (#933) ----------------------------------------------------------------------
