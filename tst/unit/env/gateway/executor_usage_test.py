@@ -76,21 +76,22 @@ async def test_a_call_that_ends_without_a_reply_is_kept_with_what_it_reported(mo
 async def test_a_call_is_listed_while_it_waits_for_its_reply_and_every_change_raises_the_version(monkeypatch):
     engine, release = _engine(), asyncio.Event()
 
-    async def replies_later(self, executor, instruction, context_id, call):
+    async def replies_later(self, executor, instruction, context_id, call, answer):
         await release.wait()
         call["usage"] = USAGE
         self._usage_version += 1
-        return "ok"
+        answer.set_result("ok")
 
-    monkeypatch.setattr(TriggerEngine, "_send_to_executor", replies_later)
+    monkeypatch.setattr(TriggerEngine, "_exchange", replies_later)
     call = asyncio.ensure_future(engine._call_executor(EXECUTOR, "Reply", context_id="trigger-t1"))
     await asyncio.sleep(0)
     waiting = engine.usage()
     release.set()
     await call
 
-    assert (waiting["version"], waiting["calls"]) == (1, [{"role": "elias", "usage": None}])
+    assert (waiting["version"], waiting["reading"], waiting["calls"]) == (1, 1, [{"role": "elias", "usage": None}])
     assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
+    assert engine.usage()["reading"] == 0
 
 
 @pytest.mark.asyncio
@@ -108,7 +109,7 @@ async def test_a_reply_held_past_its_time_limit_times_out_and_is_still_read_for_
     late = engine.usage()
     engine.clear()
     release.set()
-    await asyncio.gather(*engine._executor_reads)
+    await asyncio.gather(*engine._exchanges)
 
     assert (late["calls"], late["reading"]) == ([{"role": "elias", "usage": None}], 1)
     assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
@@ -128,7 +129,7 @@ async def test_a_task_still_working_at_its_time_limit_is_none_and_still_polled_f
     _executor_answers(monkeypatch, answers)
     reply = await engine._call_executor({**EXECUTOR, "timeout_seconds": 0.0}, "Reply", context_id="trigger-t1")
     done.set()
-    await asyncio.gather(*engine._executor_reads)
+    await asyncio.gather(*engine._exchanges)
 
     assert reply is None
     assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
@@ -153,9 +154,26 @@ async def test_a_call_cancelled_while_its_task_is_polled_is_still_read_for_its_u
     with pytest.raises(asyncio.CancelledError):
         await call
     done.set()
-    await asyncio.gather(*engine._executor_reads)
+    await asyncio.gather(*engine._exchanges)
 
     assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
+
+
+@pytest.mark.asyncio
+async def test_a_read_that_fails_after_the_fire_has_its_answer_leaves_the_usage_unknown(monkeypatch):
+    monkeypatch.setattr(triggers_mod.asyncio, "sleep", _no_wait)
+    engine, broken = _engine(), asyncio.Event()
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502) if broken.is_set() else _task("working")
+
+    _executor_answers(monkeypatch, answers)
+    reply = await engine._call_executor({**EXECUTOR, "timeout_seconds": 0.0}, "Reply", context_id="trigger-t1")
+    broken.set()
+    await asyncio.gather(*engine._exchanges)
+
+    assert reply is None
+    assert (engine.usage()["calls"], engine.usage()["reading"]) == ([{"role": "elias", "usage": None}], 0)
 
 
 @pytest.mark.asyncio

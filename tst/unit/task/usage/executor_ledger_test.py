@@ -9,6 +9,7 @@ import pytest
 from agent_env.config import set_document_store
 from agent_env.store import LocalSqliteDocumentStore
 from agent_env.task.store import TaskInstanceStore, set_task_instance_store
+from agent_env.task import teardown
 from agent_env.task.task import Task
 from agent_env.task.teardown import tear_down
 from agent_env.task.usage.ledger import merged
@@ -110,6 +111,24 @@ async def test_the_teardown_waits_for_a_reply_still_being_read(store, monkeypatc
         context=TaskStepContext())
     env.reads, env.reading, env.arriving = 0, 2, [_call()]
 
+    await tear_down(context, (), [env], timeout=5)
+
+    assert _executors(store, context.instance_id) == [(None, "triggers", 2)]
+
+
+@pytest.mark.asyncio
+async def test_the_teardown_ends_the_recordings_while_it_waits_for_a_reply(store, monkeypatch):
+    monkeypatch.setattr(executors, "WAIT_POLL_SECONDS", 0)
+    monkeypatch.setattr(teardown, "TEARDOWN_WAIT_SECONDS", 5)
+    env = _Env()
+    context = await Task(id="t", version=1, steps=[_Registers("triggers", 1), _Asks("ask", env)]).run(
+        context=TaskStepContext())
+    env.reads, env.reading, env.arriving = 0, 10**9, [_call()]
+
+    async def end_open_recordings(context, env_ids):  # the reply lands only once the recordings have ended
+        env.reading = 1
+
+    monkeypatch.setattr(teardown, "end_open_recordings", end_open_recordings)
     await tear_down(context, (), [env], timeout=5)
 
     assert _executors(store, context.instance_id) == [(None, "triggers", 2)]

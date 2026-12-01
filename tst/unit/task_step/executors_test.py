@@ -139,14 +139,27 @@ async def test_a_redeployed_gateways_calls_are_kept_beside_the_first_ones():
 
 
 @pytest.mark.asyncio
-async def test_an_env_without_executors_or_a_list_is_skipped_and_a_failed_read_is_logged(caplog):
-    context = _context("office", "lab")
-    unregistered, unlisted = _Env("garage", [_call()]), _Env("lab", [_call()], lists=False)
-    failing = _Env("office", error=TimeoutError("no answer"))
+async def test_an_env_without_executors_is_skipped_and_a_failed_read_is_logged(caplog):
+    context = _context("office")
+    unregistered, failing = _Env("garage", [_call()]), _Env("office", error=TimeoutError("no answer"))
 
     with caplog.at_level(logging.WARNING, logger="agent_env.task_step.executors"):
-        assert await record_executor_usage(context, [unregistered, unlisted, failing]) == []
+        assert await record_executor_usage(context, [unregistered, failing]) == []
 
-    assert (unregistered.reads, unlisted.reads, failing.reads) == (0, 0, 1)
+    assert (unregistered.reads, failing.reads) == (0, 1)
     assert "step_usage" not in context.metadata
     assert any("office" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_an_env_whose_gateway_doesnt_list_its_calls_makes_the_cost_a_lower_bound_and_says_so_once(caplog):
+    context, unlisted = _context("lab"), _Env("lab", [_call()], lists=False)
+
+    with caplog.at_level(logging.WARNING, logger="agent_env.task_step.executors"):
+        [first] = await record_executor_usage(context, [unlisted])
+        [again] = await record_executor_usage(context, [unlisted])
+
+    assert (first["gateway_boot"], first["turns"], first["partial"], first["cost_status"]) == (
+        "unlisted", 1, True, "unpriced")
+    assert again == first and unlisted.reads == 0
+    assert len([record for record in caplog.records if "lab" in record.getMessage()]) == 1

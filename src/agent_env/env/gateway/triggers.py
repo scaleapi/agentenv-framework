@@ -481,10 +481,9 @@ class TriggerEngine:
         self._executor_usage: list[dict] = []
         self._usage_boot = secrets.token_hex(6)
         self._usage_version = 0
-        # The late reads of calls past their time limit, which a `clear` leaves to finish, and how many calls are
-        # still being read, those inside their time limit included.
-        self._executor_reads: set[asyncio.Task] = set()
-        self._reading = 0
+        # Each call's exchange with its executor still being read, past its time limit included, which a `clear` leaves
+        # to finish.
+        self._exchanges: set[asyncio.Task] = set()
 
     def register(self, body: Any) -> dict:
         """Additively add each trigger by id (idempotent upsert; conflicting id or bad shape -> 400); watch_roles and
@@ -1013,7 +1012,8 @@ class TriggerEngine:
         the calls by it tells a restarted gateway's apart, and ``version`` rises with every change to the list, so a
         reader holding two copies keeps the later. ``reading`` is how many calls are still being read, a late one's
         included, which a reader about to close the env can wait out."""
-        return {"boot": self._usage_boot, "version": self._usage_version, "reading": self._reading,
+        return {"boot": self._usage_boot, "version": self._usage_version,
+                "reading": sum(not exchange.done() for exchange in self._exchanges),
                 "calls": [dict(call) for call in self._executor_usage]}
 
     def on_tool_call(self, role: str, name: str, arguments: dict,
@@ -1789,66 +1789,77 @@ class TriggerEngine:
     async def _call_executor(self, executor: dict | None, instruction: str, context_id: str) -> str | None:
         """The executor's reply to ``instruction``, None when it gave none in time. The call goes into ``usage`` as it
         starts, with no usage while it runs, and takes the usage its final message reported when it ends, however it
-        ends; a reply past the time limit is still read for that usage, in the background, up to ``_LATE_REPLY_S``
-        more (``_read_late``), since a late reply is spent too. One whose usage never came back keeps none."""
+        ends: its exchange (``_exchange``) runs in a task of its own, which reads on past the time limit, or past a fire
+        that gave up on it, for up to ``_LATE_REPLY_S`` more, since a late reply is spent too."""
         if executor is None:
             return None
         call: dict[str, Any] = {"role": executor["role"], "usage": None}
         self._executor_usage.append(call)
         self._usage_version += 1
-        self._reading += 1
-        return await self._send_to_executor(executor, instruction, context_id, call)
+        answer: asyncio.Future = asyncio.get_running_loop().create_future()
+        exchange = asyncio.ensure_future(self._exchange(executor, instruction, context_id, call, answer))
+        self._exchanges.add(exchange)
+        exchange.add_done_callback(self._exchanges.discard)
+        return await answer
 
-    async def _send_to_executor(self, executor: dict, instruction: str, context_id: str, call: dict) -> str | None:
+    async def _exchange(self, executor: dict, instruction: str, context_id: str, call: dict,
+                        answer: asyncio.Future) -> None:
+        """Send ``instruction`` and read the executor's reply to its end for the usage its final message reports,
+        settling ``answer`` as the fire sees it: the reply; None for a task still working at the time limit;
+        ``ReadTimeout`` for a reply still held past it; or the error it failed with. Once ``answer`` is settled the read
+        goes on for the usage alone, until ``_LATE_REPLY_S`` past the fire's wait; a read that fails then leaves the
+        call's usage unknown."""
+        def settle(reply: str | None = None, error: Exception | None = None) -> None:
+            if answer.done():
+                return
+            if error is not None:
+                answer.set_exception(error)
+            else:
+                answer.set_result(reply)
+
+        loop = asyncio.get_running_loop()
         url = f"{executor['a2a_url']}/a2a"
-        deadline = asyncio.get_running_loop().time() + executor["timeout_seconds"]
-        client = httpx.AsyncClient(timeout=_EXECUTOR_HTTP_TIMEOUT_S)
-        handed_on = False
+        deadline = loop.time() + executor["timeout_seconds"]
+        # An executor holds message/send open until its task ends, so the fire waits as long as the executor may take,
+        # and a little longer, so a reply that completes just past the time limit is still its reply.
+        read_s = max(_EXECUTOR_HTTP_TIMEOUT_S, executor["timeout_seconds"]) + _EXECUTOR_HTTP_TIMEOUT_S
+        until = loop.time() + read_s + _LATE_REPLY_S
         try:
-            # An executor holds message/send open until its task ends, so the read waits as long as the executor may
-            # take, and a little longer, so a reply that completes just past the time limit is still read; past that
-            # the call times out, and its read goes on in the background for the usage alone.
-            read_s = max(_EXECUTOR_HTTP_TIMEOUT_S, executor["timeout_seconds"]) + _EXECUTOR_HTTP_TIMEOUT_S
-            send = asyncio.ensure_future(client.post(
-                url, timeout=httpx.Timeout(_EXECUTOR_HTTP_TIMEOUT_S, read=read_s + _LATE_REPLY_S), json={
-                    "jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "message/send",
-                    "params": {"message": {"role": "user", "messageId": uuid.uuid4().hex,
-                                           "contextId": context_id,
-                                           "parts": [{"kind": "text", "text": instruction}]}},
-                }))
-            try:
-                response = await asyncio.wait_for(asyncio.shield(send), timeout=read_s)
-            except TimeoutError:
-                handed_on = self._read_late(client, url, call, send=send)
-                raise httpx.ReadTimeout("") from None  # as the read itself timed out before
-            except asyncio.CancelledError:  # a call its fire gave up on is spent too
-                handed_on = self._read_late(client, url, call, send=send)
-                raise
-            response.raise_for_status()
-            result = response.json().get("result") or {}
-            task_id = result.get("id")
-            if not task_id:
-                return None
-            status = result.get("status") or {}
-            # Polled until the time limit, then once more: a reply that completed in the last poll's gap is kept.
-            last = False
-            try:
+            async with httpx.AsyncClient(timeout=_EXECUTOR_HTTP_TIMEOUT_S) as client:
+                held = loop.call_later(read_s, settle, None, httpx.ReadTimeout(""))
+                try:
+                    response = await client.post(
+                        url, timeout=httpx.Timeout(_EXECUTOR_HTTP_TIMEOUT_S, read=read_s + _LATE_REPLY_S), json={
+                            "jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "message/send",
+                            "params": {"message": {"role": "user", "messageId": uuid.uuid4().hex,
+                                                   "contextId": context_id,
+                                                   "parts": [{"kind": "text", "text": instruction}]}},
+                        })
+                finally:
+                    held.cancel()
+                response.raise_for_status()
+                result = response.json().get("result") or {}
+                task_id, status = result.get("id"), result.get("status") or {}
+                if not task_id:
+                    settle(None)
+                    return
+                # Polled until the time limit, then once more at once, so a reply that completed in the last poll's
+                # gap is the fire's; after that, for the usage alone.
                 while status.get("state") not in _TERMINAL_A2A_STATES:
-                    if last:
-                        handed_on = self._read_late(client, url, call, task_id=task_id)
-                        return None
-                    last = asyncio.get_running_loop().time() >= deadline
+                    if loop.time() >= until:
+                        return
+                    last = not answer.done() and loop.time() >= deadline
                     if not last:
                         await asyncio.sleep(2)
                     status = await _task_status(client, url, task_id)
-            except asyncio.CancelledError:  # a call its fire gave up on is spent too
-                handed_on = self._read_late(client, url, call, task_id=task_id)
-                raise
-            return self._replied(status, call)
+                    if last and status.get("state") not in _TERMINAL_A2A_STATES:
+                        settle(None)
+                settle(self._replied(status, call))
+        except Exception as e:  # noqa: BLE001 - the fire's error; once it has its answer, the usage stays unknown
+            settle(error=e)
         finally:
-            if not handed_on:
-                self._reading -= 1
-                await client.aclose()
+            if not answer.done():
+                answer.cancel()
 
     def _replied(self, status: dict, call: dict) -> str | None:
         """The text of an ended executor task's final message when it completed; the usage that message reported goes
@@ -1862,41 +1873,6 @@ class TriggerEngine:
         if status.get("state") != "completed":
             return None
         return "\n".join(p.get("text", "") for p in parts if p.get("kind") == "text")
-
-    def _read_late(self, client: httpx.AsyncClient, url: str, call: dict, *, send: asyncio.Future | None = None,
-                   task_id: str | None = None) -> bool:
-        """Read a call that ran past its time limit until its task ends, at most ``_LATE_REPLY_S``, in the background,
-        for the usage its final message reports: the ``send`` still waiting for its reply, or the task to poll. Closes
-        ``client`` when done; a `clear` leaves it to finish."""
-        async def read() -> None:
-            try:
-                tid, status = task_id, {}
-                if send is not None:
-                    response = await send
-                    response.raise_for_status()
-                    result = response.json().get("result") or {}
-                    tid, status = result.get("id"), result.get("status") or {}
-                until = asyncio.get_running_loop().time() + _LATE_REPLY_S
-                while tid and status.get("state") not in _TERMINAL_A2A_STATES:
-                    if asyncio.get_running_loop().time() >= until:
-                        return
-                    await asyncio.sleep(2)
-                    status = await _task_status(client, url, tid)
-                if status.get("state") in _TERMINAL_A2A_STATES:
-                    self._replied(status, call)
-            finally:
-                self._reading -= 1
-                await client.aclose()
-
-        late = asyncio.ensure_future(read())
-        self._executor_reads.add(late)
-        late.add_done_callback(self._read_done)
-        return True
-
-    def _read_done(self, read: asyncio.Task) -> None:
-        self._executor_reads.discard(read)
-        if not read.cancelled():
-            read.exception()  # a late read that fails leaves its call's usage unknown, never an error
 
     def _cancel(self, tid: str, trig: dict, **cause) -> None:
         """Retire a deadline its `unless` call answered, and the time triggers anchored on it, which can no longer fire."""
