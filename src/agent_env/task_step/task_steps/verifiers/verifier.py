@@ -29,6 +29,12 @@ VERIFICATIONS_KEY = "verifications"
 # The version of the rules the base applies to every verifier's rows and pass rule; a change that can move a grade
 # bumps it, and every grade records it in its verifier_settings.
 SCORING_RULES = 1
+# Keys a verifier's settings may hold that record how its grading went, not what it graded with: the host its judge's
+# calls reached, the trajectory source of each turn it read, and which settings a run's overrides changed, whose values
+# the settings hold too. A comparison of two runs' settings reads these apart (``agent_env.task.drift``).
+JUDGE_ENDPOINT_HOST_SETTING = "judge_endpoint_host"
+TRAJECTORY_SOURCES_SETTING = "trajectory_sources"
+OVERRIDDEN_SETTING = "overridden"
 DEFAULT_MIN_PASSING_SCORE = 1.0
 OUTPUT_INLINE_BYTES = 16 * 1024
 SETTING_INLINE_BYTES = 1024

@@ -10,6 +10,11 @@ identity is the same image, so its version's change is ``never``. A row that rep
 verifier, a role, a plugin or an entity read, is the only one that does; the rows of that thing's other fields compare
 it only where both attempts have it. An entity only one attempt read is a difference only when both ran the same steps
 (``RunIntent.steps_run``): a resume runs only the rest, which read less, and what it didn't read isn't compared.
+
+A verifier's settings record how its grading went beside what it graded with: which trajectory formats its judge read,
+the host its calls reached and which settings a run's overrides changed. Those aren't settings: each has a row of its
+own, the formats a judge read soft, as a copy that failed is read natively, while the formats the run prescribed are
+hard.
 """
 
 from __future__ import annotations
@@ -22,6 +27,11 @@ from typing import Any, Callable, Mapping, Optional
 from agent_env.plugins import TASK_STEPS
 from agent_env.task.run_records import RunLock, RunRuntime, Stage
 from agent_env.task.store import TaskInstance
+from agent_env.task_step.task_steps.verifiers.verifier import (
+    JUDGE_ENDPOINT_HOST_SETTING,
+    OVERRIDDEN_SETTING,
+    TRAJECTORY_SOURCES_SETTING,
+)
 
 Key = tuple[str, ...]
 
@@ -29,6 +39,10 @@ Key = tuple[str, ...]
 _PLACEMENT_OVERRIDES = frozenset({"agent_sandbox", "env_sandbox"})
 # The override that holds each step's own, by step id (``TaskStep.step_param_overrides``).
 _STEP_PARAMS = "step_params"
+# The override of the trajectory formats a run prescribes, which the intent's own row compares as resolved.
+_TRAJECTORY_FORMATS = "trajectory_formats"
+# What a verifier's settings record of how its grading went, each compared by a row of its own, not as a setting.
+_GRADING_EVIDENCE = frozenset({JUDGE_ENDPOINT_HOST_SETTING, TRAJECTORY_SOURCES_SETTING, OVERRIDDEN_SETTING})
 # The registry of the types an attempt records from its start, its steps'; the others it records once it finishes.
 _STEP_TYPES = TASK_STEPS.removeprefix("agent_env.")
 _READ_FIELDS = ("version", "type", "image_identity", "latest", "alias")
@@ -150,9 +164,10 @@ class Comparison:
 
 @dataclass(frozen=True)
 class _Row:
-    """A lock-table row: the record ``fields`` it covers, as ``Class.field``; its class; its values in an attempt's
-    records by key, None when the attempt didn't record them; and, for a row whose class or reach depends on the key,
-    ``classify`` and ``compared``."""
+    """A lock-table row: the record ``fields`` it covers, as ``Class.field``, none for a row of part of a field another
+    row covers, as how a verifier's grading went; its class; its values in an attempt's records by key, None when the
+    attempt didn't record them; and, for a row whose class or reach depends on the key, ``classify`` and
+    ``compared``."""
 
     name: str
     fields: tuple[str, ...]
@@ -233,6 +248,8 @@ def _overrides(records: Records) -> dict[Key, Any]:
     """The run's overrides by name, a step's ``step_params`` by the step's id."""
     values: dict[Key, Any] = {}
     for name, value in records.lock.intent.overrides.items():
+        if name == _TRAJECTORY_FORMATS:
+            continue
         if name == _STEP_PARAMS and isinstance(value, Mapping):
             values.update({(name, str(step)): params for step, params in value.items()})
         else:
@@ -267,7 +284,7 @@ def _plugins(records: Records) -> Mapping[str, Any]:
 
 def _settings(records: Records) -> dict[Key, Any]:
     return {(step, name): value for step, verifier in records.lock.verifiers.items()
-            for name, value in verifier.settings.items()}
+            for name, value in verifier.settings.items() if name not in _GRADING_EVIDENCE}
 
 
 def _set_while_grading(records: Records) -> dict[Key, Any]:
@@ -275,7 +292,16 @@ def _set_while_grading(records: Records) -> dict[Key, Any]:
     grade records otherwise than it started with, which the starting settings' row already compares."""
     return {(step, name): value for step, verifier in records.lock.verifiers.items()
             for name, value in (verifier.graded_settings or {}).items()
-            if name not in verifier.settings or verifier.settings[name] != value}
+            if name not in _GRADING_EVIDENCE and (name not in verifier.settings or verifier.settings[name] != value)}
+
+
+def _formats_read(records: Records) -> dict[Key, Any]:
+    """The formats each judge read its turns as, each with the ATIF adapter version that built it, however many turns
+    it read: whether a turn was read natively is partly how the run went, as a copy that failed is read natively."""
+    return {(step,): tuple(sorted({f"{source.get('format') or 'native'}"
+                                   + (f"@{source['adapter_version']}" if source.get("adapter_version") else "")
+                                   for source in verifier.graded_settings.get(TRAJECTORY_SOURCES_SETTING) or ()}))
+            for step, verifier in _graded(records).items()}
 
 
 ROWS: tuple[_Row, ...] = (
@@ -285,6 +311,8 @@ ROWS: tuple[_Row, ...] = (
     _Row("steps as run", ("RunIntent.steps_hash",), Drift.HARD, lambda r: _one(r.lock.intent.steps_hash)),
     _Row("steps it ran", ("RunIntent.steps_run",), Drift.NEVER,
          lambda r: _one(None if r.lock.intent.steps_run is None else tuple(r.lock.intent.steps_run))),
+    _Row("trajectory formats prescribed", ("RunIntent.trajectory_formats",), Drift.HARD,
+         lambda r: _one(None if r.lock.intent.trajectory_formats is None else tuple(r.lock.intent.trajectory_formats))),
     _Row("entity version", ("ReadRecord.kind", "ReadRecord.id", "ReadRecord.version"), Drift.HARD,
          lambda r: _by_entity(r, "version"), classify=_version_drift, compared=_read_by_both_or_same_steps),
     _Row("entity type", ("ReadRecord.type",), Drift.HARD, lambda r: _by_entity(r, "type"), compared=_read_by_both),
@@ -310,6 +338,13 @@ ROWS: tuple[_Row, ...] = (
          compared=_in_both(_verifiers)),
     _Row("verifier settings set while grading", ("VerifierRecord.graded_settings",), Drift.HARD, _set_while_grading,
          regrade=True, compared=_in_both(_graded)),
+    _Row("trajectory formats a judge read", (), Drift.SOFT, _formats_read, compared=_in_both(_graded)),
+    _Row("judge endpoint host", (), Drift.SOFT,
+         lambda r: {(step,): v.graded_settings.get(JUDGE_ENDPOINT_HOST_SETTING) for step, v in _graded(r).items()},
+         compared=_in_both(_graded)),
+    _Row("verifier settings overridden", (), Drift.NEVER,
+         lambda r: {(step,): tuple(v.settings.get(OVERRIDDEN_SETTING) or ()) for step, v in r.lock.verifiers.items()},
+         compared=_in_both(_verifiers)),
     _Row("verifier package", ("VerifierRecord.distribution",), Drift.SOFT,
          lambda r: {(step,): v.distribution for step, v in r.lock.verifiers.items()}, compared=_in_both(_verifiers)),
     _Row("verifier package version", ("VerifierRecord.version",), Drift.SOFT,

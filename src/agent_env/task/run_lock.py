@@ -59,6 +59,7 @@ from agent_env.task.run_records import (
 from agent_env.task.store import record_run_records
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.task_steps.prompt_agent import prescribed_formats
 from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY, VerifierTaskStep
 from agent_env.utils.canonical import canonical_json
 
@@ -105,6 +106,7 @@ def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepConte
             content_hash=content_hash(task),
             steps_hash=steps_hash(steps),
             steps_run=[step.id for step in steps[start_step:end_step]],
+            trajectory_formats=list(prescribed_formats(context)),
             pins=checked_pins(user_overrides.get(PINS_KEY)),
             roles=role_models(overrides),
             overrides=recorded_overrides(overrides),

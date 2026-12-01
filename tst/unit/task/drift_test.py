@@ -33,14 +33,16 @@ def _records(instance_id="first", epoch=0) -> Records:
                          config_selected_by="discovered", types={"task_steps": {"grade": "acme-steps"}},
                          stage=Stage.FINISHED)
     intent = RunIntent(task_id="t", task_version=1, content_hash="sha256:c", steps_hash="sha256:s",
-                       steps_run=["deploy", "score"], pins={"env": {"office": 1}},
+                       steps_run=["deploy", "score"], trajectory_formats=["atif/1"], pins={"env": {"office": 1}},
                        roles={"solver": RoleModel("m", "run", "models.example"),
                               "judge": RoleModel("j", "config_role", "models.example")},
                        overrides={"judge_model": "j", "agent_sandbox": "local",
                                   "step_params": {"score": {"threshold": 0.5}}},
                        result_rules_version=1)
-    verifiers = {"score": VerifierRecord("grade", "acme-steps", "1.2.0", {"threshold": 0.5},
-                                         {"threshold": 0.5, "model": "j"})}
+    verifiers = {"score": VerifierRecord("grade", "acme-steps", "1.2.0", {"threshold": 0.5, "overridden": []},
+                                         {"threshold": 0.5, "model": "j", "overridden": [],
+                                          "judge_endpoint_host": "models.example",
+                                          "trajectory_sources": [{"turn": 1, "format": "atif/1", "adapter_version": "1"}]})}
     reads = [ReadRecord("env", "office", 1, "multi", latest=True),
              ReadRecord("artifact", "office-image", 3, "docker_image", image_identity="source:sha256:x"),
              ReadRecord("agent", "solver", 2, "a2a_agent", latest=True),
@@ -94,6 +96,7 @@ CASES = (
     Case("task content", _set("lock.intent.content_hash", "sha256:d"), (), HARD),
     Case("steps as run", _set("lock.intent.steps_hash", "sha256:t"), (), HARD),
     Case("steps it ran", _set("lock.intent.steps_run", ["score"]), (), NEVER),
+    Case("trajectory formats prescribed", _set("lock.intent.trajectory_formats", []), (), HARD),
     Case("entity version", lambda r: _read(r, "office", version=2), ("env", "office"), HARD),
     Case("entity type", lambda r: _read(r, "office", type="mcp_server"), ("env", "office"), HARD),
     Case("image identity", lambda r: _read(r, "solver-image", image_identity="registry:sha256:h2"),
@@ -113,6 +116,14 @@ CASES = (
     Case("verifier settings", lambda r: _threshold(r, 0.9), ("score", "threshold"), HARD, regrade=True),
     Case("verifier settings set while grading",
          lambda r: r.lock.verifiers["score"].graded_settings.update(model="k"), ("score", "model"), HARD, regrade=True),
+    Case("trajectory formats a judge read",
+         lambda r: r.lock.verifiers["score"].graded_settings.update(trajectory_sources=[{"turn": 1, "format": "native"}]),
+         ("score",), SOFT),
+    Case("judge endpoint host",
+         lambda r: r.lock.verifiers["score"].graded_settings.update(judge_endpoint_host="fallback.example"),
+         ("score",), SOFT),
+    Case("verifier settings overridden",
+         lambda r: r.lock.verifiers["score"].settings.update(overridden=["threshold"]), ("score",), NEVER),
     Case("verifier package", lambda r: r.lock.verifiers.update(score=replace(r.lock.verifiers["score"],
                                                                              distribution="acme-grades")),
          ("score",), SOFT),
@@ -132,6 +143,7 @@ CASES = (
 
 def test_every_row_has_a_case_and_every_record_field_a_row_or_a_reason():
     assert {case.row for case in CASES} == {row.name for row in ROWS}
+    assert len({row.name for row in ROWS}) == len(ROWS)
     fields = {f"{cls.__name__}.{f.name}" for cls in RECORD_CLASSES for f in dataclasses.fields(cls)}
     in_rows = [name for row in ROWS for name in row.fields]
     assert len(in_rows) == len(set(in_rows)) and not set(in_rows) & set(NOT_COMPARED)
@@ -211,6 +223,35 @@ def test_an_attempt_that_doesnt_record_its_steps_is_compared_on_what_both_read()
     assert [d.row for d in comparison.differences] == ["steps it ran"]
     assert comparison.not_compared == ["the 1 entity only one of them read: attempt 0 of first ran 2 steps and attempt "
                                        "0 of second doesn't record which steps it ran, so they ran different steps"]
+
+
+def test_a_judge_that_read_more_turns_of_the_same_formats_read_the_same_thing():
+    """Two runs alike but for how long their conversations went."""
+    def change(records):
+        records.lock.verifiers["score"].graded_settings["trajectory_sources"] = [
+            {"turn": turn, "format": "atif/1", "adapter_version": "1"} for turn in (1, 2, 3, 4, 5)]
+
+    assert compare(_records(), _changed(change)).differences == []
+
+
+def test_a_change_the_overrides_made_to_a_judge_is_its_settings_hard_and_their_names_never():
+    def change(records):
+        verifier = records.lock.verifiers["score"]
+        verifier.settings.update(threshold=0.9, overridden=["threshold"])
+        verifier.graded_settings.update(threshold=0.9, overridden=["threshold"])
+
+    differences = compare(_records(), _changed(change)).differences
+    assert [(d.row, d.key, d.drift) for d in differences] == [
+        ("verifier settings", ("score", "threshold"), HARD), ("verifier settings overridden", ("score",), NEVER)]
+
+
+def test_prescribed_formats_given_as_an_override_are_compared_once_as_prescribed():
+    def change(records):
+        records.lock.intent.overrides["trajectory_formats"] = []
+        records.lock.intent.trajectory_formats = []
+
+    [difference] = compare(_records(), _changed(change)).differences
+    assert (difference.row, difference.drift) == ("trajectory formats prescribed", HARD)
 
 
 def test_where_a_run_ran_is_soft_and_each_steps_params_are_their_own_override():

@@ -172,6 +172,13 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
         "data": None}
 
 
+@pytest.mark.parametrize("overrides, formats", [({}, []), ({"trajectory_formats": ["atif/1"]}, ["atif/1"])],
+                         ids=["the config's", "the run's"])
+def test_a_run_records_the_trajectory_formats_it_prescribes(overrides, formats):
+    _, context = _run(_task(), overrides)
+    assert find_task_instance(context.instance_id).run_locks[0].intent.trajectory_formats == formats
+
+
 def test_the_grades_verifier_version_and_settings_are_the_locks():
     task = _task(_Score(id="score", version=None, verifier_id="score"),
                  AggregateVerifiersTaskStep(id="total", version=None, sources=["score"]))
@@ -386,7 +393,7 @@ def test_every_field_of_the_records_survives_a_round_trip():
                          plugins={"acme-steps": plugin}, config_selected_by="environment",
                          types={"task_steps": {"grade": "acme-steps"}}, stage=Stage.FINISHED, record_version=7)
     intent = RunIntent(task_id="t", task_version=3, content_hash="sha256:c", steps_hash="sha256:s",
-                       steps_run=["reads", "score"], pins={"env": {"office": 2}}, roles={"judge": RoleModel("j", "run", "models.example")},
+                       steps_run=["reads", "score"], trajectory_formats=["atif/1"], pins={"env": {"office": 2}}, roles={"judge": RoleModel("j", "run", "models.example")},
                        overrides={"judge_model": "j"}, result_rules_version=4)
     verifier = VerifierRecord(type="score", distribution="acme-steps", version="1.2.0", settings={"a": 1},
                               graded_settings={"a": 2})

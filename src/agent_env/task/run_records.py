@@ -99,8 +99,10 @@ class RunIntent:
     """What an attempt was asked to do, computed as an eval plan computes its own (``agent_env.eval.intent``): the task's
     id, version and content hash; ``steps_hash``, of its steps as this run runs them, its seed applied; ``steps_run``,
     the ids of the steps it was asked to run, from its start step to its end step, as a resume runs only the rest, None
-    for a record that predates it; its pins; each role's model and endpoint host as this process's config resolves
-    them; its overrides without secrets; and the result rules version."""
+    for a record that predates it; ``trajectory_formats``, the formats beside native it prescribes to the agents whose
+    trajectories its judges read, from its overrides or else the config, None for a record that predates it; its pins;
+    each role's model and endpoint host as this process's config resolves them; its overrides without secrets; and the
+    result rules version."""
 
     task_id: str
     task_version: int
@@ -111,6 +113,7 @@ class RunIntent:
     overrides: dict[str, Any] = field(default_factory=dict)
     result_rules_version: int = 0
     steps_run: Optional[list[str]] = None
+    trajectory_formats: Optional[list[str]] = None
 
     def to_dict(self) -> dict:
         return {
@@ -119,6 +122,7 @@ class RunIntent:
             "content_hash": self.content_hash,
             "steps_hash": self.steps_hash,
             "steps_run": None if self.steps_run is None else list(self.steps_run),
+            "trajectory_formats": None if self.trajectory_formats is None else list(self.trajectory_formats),
             "pins": self.pins,
             "roles": {name: role.to_dict() for name, role in self.roles.items()},
             "overrides": self.overrides,
@@ -133,6 +137,7 @@ class RunIntent:
             content_hash=data["content_hash"],
             steps_hash=data.get("steps_hash", ""),
             steps_run=None if data.get("steps_run") is None else list(data["steps_run"]),
+            trajectory_formats=None if data.get("trajectory_formats") is None else list(data["trajectory_formats"]),
             pins=data.get("pins") or {},
             roles={name: RoleModel.from_dict(role) for name, role in (data.get("roles") or {}).items()},
             overrides=data.get("overrides") or {},
