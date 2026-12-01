@@ -7,7 +7,8 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
   harness put in the turn (``harness_note``: a compaction summary, a message it sent the assistant, its account of
   why the wake failed, which has ``failure``), then the rest
   of the wake in time order (``app_change`` for every change, ``turn_end`` with its closing reply,
-  ``message_to_user``, a ``nudge`` and its calls, the user's reads). A turn that ended at its time or tool-call limit
+  ``message_to_user``, a ``nudge`` and its calls, ``turn_failed`` for a turn that failed and whether the run went on
+  after it, the user's reads). A turn that ended at its time or tool-call limit
   while the run went on (the step's ``continue_after_wake_limit``) has ``cut_off`` on its ``turn_end`` (or ``nudge``)
   and a ``wake_cut_off`` line; the next wake's ``woke`` line has ``cut_off_notice``. A turn's
   trajectory is matched to its wake by the timeline's ``trajectory_url``; one that's missing is a line saying so. A
@@ -471,6 +472,11 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
                            f"and the run went on ({path}:{i})")
             elif line.get("state") not in (None, "completed", "TaskState.completed"):
                 out.append(f"- error: its turn ended {line.get('state')} ({path}:{i})")
+        elif event == "turn_failed":
+            which = "nudge turn" if line.get("turn") == "nudge" else "turn"
+            then = "the wake ended there and the run went on" if line.get("went_on") else "the run ended there"
+            out.append(f"- error: its {which} failed ({line.get('error_code') or line.get('error_type')}); {then} "
+                       f"({path}:{i})")
         elif event in ("trajectory_missing", "trajectory_unreadable"):
             out.append(f"- error: the {line.get('turn')}'s trajectory is "
                        f"{'missing' if event == 'trajectory_missing' else 'unreadable'}: its tool calls aren't here "

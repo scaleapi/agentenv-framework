@@ -1,0 +1,263 @@
+"""A turn that fails as the agent's own failure ends only its wake: the run goes on to its next event, and its judges
+read the whole run, the failed turn among its wakes. FAILED_TURNS_IN_A_ROW_MAX failed turns in a row end the run,
+which is judged all the same; a turn that failed for an infrastructure reason still ends the run and fails the step;
+and the record says, per run, which turns failed and whether the run reached its scheduled end."""
+
+from __future__ import annotations
+
+import pytest
+
+from agent_env.task_step.context import AgentTurnInfraError
+from agent_env.task_step.task_steps import always_on as ao
+from agent_env.task_step.task_steps.verifiers.agent_prompt_response_verifier import (
+    AgentPromptResponseVerifierTaskStep,
+)
+from tst.unit.task_step.always_on_harness import Fail, Rig
+from tst.unit.task_step.test_always_on_agent_verifier import _capture, _verifier
+
+pytestmark = pytest.mark.usefixtures("local_stores")
+
+# Hark's failure kinds, as the PSI neutral harness reports them (error_type agent_error, error_code psi.<kind>), and
+# the A2A states other harnesses end a failed turn in.
+KINDS = [
+    (Fail("Max turns (150) exceeded", error_type="agent_error", error_code="psi.model"), "psi.model"),
+    (Fail("ContextWindowExceededError: 262161 tokens", error_type="agent_error", error_code="psi.context_full"),
+     "psi.context_full"),
+    (Fail("the wake ran past 3600s", error_type="agent_error", error_code="psi.timeout"), "psi.timeout"),
+    (Fail("claude CLI exited with code 1"), "agent_turn_failed"),
+    (Fail("stopped", state="canceled"), "agent_turn_canceled"),
+    (Fail("won't do that", state="rejected"), "agent_turn_rejected"),
+]
+KIND_IDS = ["turn cap", "full context", "wake time-out", "crash", "canceled", "rejected"]
+
+
+def _five_wakes(rig: Rig) -> None:
+    """Four alerts after the opening, an hour apart: five wakes in all."""
+    rig.triggers(*(rig.notify_at(f"alert-{h}", f"2026-11-09T{14 + h}:00:00Z", f"update {h} from the venue",
+                                 channel="Gmail") for h in range(1, 5)))
+
+
+def _agent(fails: dict[int, object]):
+    """Sends "update n" on each wake, except the wakes in ``fails``, which end as given (a Fail, or an exception)."""
+    def agent(n, texts, rig):
+        failure = fails.get(n)
+        if isinstance(failure, BaseException):
+            raise failure
+        if failure is not None:
+            return failure
+        rig.message(f"update {n}")
+        return ""
+    return agent
+
+
+async def _run(monkeypatch, tmp_path, fails: dict[int, object], ctx=None, **settings):
+    rig = Rig(monkeypatch, tmp_path, agent=_agent(fails))
+    await rig.arm()
+    _five_wakes(rig)
+    ctx = ctx or rig.context()
+    try:
+        await rig.run(rig.step(**settings), ctx)
+    finally:
+        await rig.close()
+    return rig, ctx
+
+
+async def _judged(monkeypatch, ctx) -> tuple[dict, str]:
+    """The always_on judge's entry for the run, and the prompt it was given."""
+    verifier = _verifier()
+    captured = _capture(monkeypatch, verifier)
+    await verifier.execute(ctx)
+    return ctx.metadata["verifications"]["rubric"], captured.get("prompt", "")
+
+
+async def _checked(ctx, needle: str) -> dict:
+    """A response check's entry for the run."""
+    verifier = AgentPromptResponseVerifierTaskStep("check", None, prompt_id="ask", verifier_id="words", criteria=[
+        {"type": "response_contains", "needles": [needle]}])
+    await verifier.execute(ctx)
+    return ctx.metadata["verifications"]["words"]
+
+
+# ---- one failed wake ends only that wake (Hark's test 1) --------------------------------------------------------------
+
+@pytest.mark.parametrize("failure,kind", KINDS, ids=KIND_IDS)
+@pytest.mark.asyncio
+async def test_a_wake_that_fails_ends_only_itself_the_later_wakes_run_and_the_judges_read_the_whole_run(
+        monkeypatch, tmp_path, failure, kind):
+    rig, ctx = await _run(monkeypatch, tmp_path, {2: failure})
+
+    assert len(rig.sent) == 5  # wakes 3-5 still ran
+    [response] = ctx.prompt_responses
+    assert response.error_type is None and "update 5" in response.response and "update 3" in response.response
+    record = rig.record(ctx)
+    assert record["end_reason"] == "finished_nothing_pending" and record["reached_scheduled_end"] is True
+    [failed] = record["failed_turns"]
+    assert {k: failed[k] for k in ("wake", "turn", "error_code", "went_on")} == {
+        "wake": 2, "turn": "wake", "error_code": failure.error_code, "went_on": True}
+    assert failed["error_type"] == (failure.error_type or kind) and failed["error"] == failure.message
+    assert (record["counts"]["failed_turns"], record["counts"]["failed_turn_kinds"]) == (1, {kind: 1})
+    [event] = rig.events(ctx, "turn_failed")
+    assert (event["wake"], event["went_on"], event["in_a_row"]) == (2, True, 1)
+
+    entry, prompt = await _judged(monkeypatch, ctx)
+    assert entry["score"] == 1 and entry["results"][0]["id"] != "prompt_error"
+    assert f"its turn failed ({kind}) and the run went on" in prompt.split("- Wake 2 ·")[1].split("\n")[0]
+    assert "- Wake 5 ·" in prompt and "The assistant's turn failed in 1 wake (2)." in prompt
+    assert (await _checked(ctx, "update 5"))["score"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_nudge_turn_that_fails_ends_only_its_wake_too(monkeypatch, tmp_path):
+    def agent(n, texts, rig):
+        if n == 1:
+            return "PRIVATE all done"  # closing text alone: a nudge follows
+        if n == 2:
+            return Fail("bad tool call", error_type="agent_error", error_code="psi.model")
+        rig.message(f"update {n}")
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    await rig.arm()
+    _five_wakes(rig)
+    try:
+        ctx = await rig.run(rig.step())
+    finally:
+        await rig.close()
+
+    assert len(rig.sent) == 6 and ctx.prompt_responses[0].error_type is None  # 5 wakes and the nudge
+    [failed] = rig.record(ctx)["failed_turns"]
+    assert (failed["wake"], failed["turn"], failed["went_on"]) == (1, "nudge", True)
+
+
+# ---- an infrastructure failure: as before (#933) ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_an_infra_error_turn_still_ends_the_run_and_fails_the_step_ungraded(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path, agent=_agent({2: Fail("502 Bad Gateway", error_type="infra_error",
+                                                           error_code="psi.gateway")}))
+    await rig.arm()
+    _five_wakes(rig)
+    ctx = rig.context()
+    try:
+        with pytest.raises(AgentTurnInfraError, match="wake 2's agent turn failed for an infrastructure reason"):
+            await rig.run(rig.step(), ctx)
+    finally:
+        await rig.close()
+
+    assert len(rig.sent) == 2  # no wake after it
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_type"], record["reached_scheduled_end"]) == (
+        ao.AGENT_TURN_INFRA_ERROR, "infra_error", False)
+    [failed] = record["failed_turns"]
+    assert (failed["error_type"], failed["error_code"], failed["went_on"]) == ("infra_error", "psi.gateway", False)
+    assert record["counts"]["failed_turn_kinds"] == {"psi.gateway": 1}
+    entry, _ = await _judged(monkeypatch, ctx)
+    assert (entry["score"], entry["results"]) == (None, []) and "psi.gateway" in entry["skipped"]
+
+
+@pytest.mark.asyncio
+async def test_an_infra_error_after_an_agent_failure_still_fails_the_step(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path, agent=_agent({2: Fail("bad call", error_type="agent_error"),
+                                                   3: Fail("reset", error_type="infra_error")}))
+    await rig.arm()
+    _five_wakes(rig)
+    ctx = rig.context()
+    try:
+        with pytest.raises(AgentTurnInfraError):
+            await rig.run(rig.step(), ctx)
+    finally:
+        await rig.close()
+
+    assert len(rig.sent) == 3
+    assert [f["went_on"] for f in rig.record(ctx)["failed_turns"]] == [True, False]
+
+
+# ---- the cap on failed turns in a row ---------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_failed_turns_in_a_row_up_to_the_cap_end_the_run_and_it_is_still_judged(monkeypatch, tmp_path):
+    assert ao.FAILED_TURNS_IN_A_ROW_MAX == 3
+    dead = Fail("ContextWindowExceededError", error_type="agent_error", error_code="psi.context_full")
+    rig, ctx = await _run(monkeypatch, tmp_path, {2: dead, 3: dead, 4: dead, 5: dead})
+
+    assert len(rig.sent) == 4  # the third failure in a row, wake 4, ends it: wake 5 never runs
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_type"], record["error_code"]) == (
+        "agent_turn_failed", "agent_error", "psi.context_full")
+    assert record["end_note"] == "The run was ended after 3 of the assistant's turns failed in a row."
+    assert record["reached_scheduled_end"] is False
+    assert [(f["wake"], f["went_on"]) for f in record["failed_turns"]] == [(2, True), (3, True), (4, False)]
+    assert record["counts"]["failed_turn_kinds"] == {"psi.context_full": 3}
+    [response] = ctx.prompt_responses
+    assert response.error_type == "agent_error" and response.response == "[Mon Nov 9, 9:00 AM EST] update 1"
+
+    entry, prompt = await _judged(monkeypatch, ctx)
+    assert entry["score"] == 1 and entry.get("skipped") is None and entry["results"][0]["id"] != "prompt_error"
+    assert "its turn failed (psi.context_full) and the run ended there" in prompt
+    assert "The run was ended after 3 of the assistant's turns failed in a row. (end reason: agent_turn_failed)" in prompt
+    assert (await _checked(ctx, "update 1"))["score"] == 1  # checked, not a prompt_error
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_runs_starts_the_count_again(monkeypatch, tmp_path):
+    crash = Fail("claude CLI exited with code 1")
+    rig, ctx = await _run(monkeypatch, tmp_path, {2: crash, 3: crash, 5: crash})
+
+    assert len(rig.sent) == 5
+    record = rig.record(ctx)
+    assert record["end_reason"] == "finished_nothing_pending" and ctx.prompt_responses[0].error_type is None
+    assert [(f["wake"], f["went_on"]) for f in record["failed_turns"]] == [(2, True), (3, True), (5, True)]
+    assert [e["in_a_row"] for e in rig.events(ctx, "turn_failed")] == [1, 2, 1]
+
+
+# ---- a turn agent-env gave up waiting on still ends the run, judged ---------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_turn_agent_env_gave_up_waiting_on_ends_the_run_and_the_run_is_judged(monkeypatch, tmp_path):
+    rig, ctx = await _run(monkeypatch, tmp_path, {2: TimeoutError("no answer")})
+
+    assert len(rig.sent) == 2  # it may still be running: no wake shares its session
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_type"], record["reached_scheduled_end"]) == (
+        "agent_turn_timeout", "agent_turn_timeout", False)
+    [failed] = record["failed_turns"]
+    assert (failed["wake"], failed["error_type"], failed["went_on"]) == (2, "agent_turn_timeout", False)
+    entry, prompt = await _judged(monkeypatch, ctx)
+    assert entry["score"] == 1 and entry["results"][0]["id"] != "prompt_error"
+    assert "its turn failed (agent_turn_timeout) and the run ended there" in prompt
+
+
+# ---- the record's report of each run ----------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings,end_reason,reached", [
+    ({}, "finished_nothing_pending", True),
+    ({"end_time": "P1D"}, "end_time", True),
+    ({"max_wakes": 3}, "max_wakes", False),
+], ids=["nothing left to happen", "its end time", "its wake cap"])
+async def test_the_record_says_whether_a_run_without_failures_reached_its_scheduled_end(
+        monkeypatch, tmp_path, settings, end_reason, reached):
+    rig, ctx = await _run(monkeypatch, tmp_path, {}, **settings)
+
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["reached_scheduled_end"]) == (end_reason, reached)
+    assert (record["failed_turns"], record["counts"]["failed_turns"], record["counts"]["failed_turn_kinds"]) == (
+        [], 0, {})
+    assert not rig.events(ctx, "turn_failed")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_final_check_in_still_reaches_the_run_s_end_time(monkeypatch, tmp_path):
+    def agent(n, texts, rig):
+        if ao.FINAL_REMINDER.format(first="Linda") in texts:
+            return Fail("Max turns (150) exceeded", error_type="agent_error", error_code="psi.model")
+        rig.message(f"update {n}")
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    await rig.arm()
+    ctx = await rig.run(rig.step(end_time="P1D"))
+
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["reached_scheduled_end"]) == ("end_time", True)
+    assert [(f["wake"], f["error_code"]) for f in record["failed_turns"]] == [(2, "psi.model")]

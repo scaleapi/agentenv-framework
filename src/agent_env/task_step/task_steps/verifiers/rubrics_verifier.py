@@ -821,6 +821,13 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     if self.writes_mistakes_entry else None)
         return RubricsVerdict(skipped=reason, output=self._entry_format_fields(), mistakes_entry=mistakes)
 
+    def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """Whether a prompt response whose agent failed (an ``error_type`` that isn't ``infra_error``) is judged as it
+        stands rather than scored 0 unjudged (a ``prompt_error`` row): never here, since a prompt_agent turn that
+        failed left no answer to judge. always_on_agent_verifier judges an always_on run that ended on its agent's own
+        failure, as a whole."""
+        return False
+
     def _judge_model(self, context: TaskStepContext) -> str:
         """The model this judge asks for in this run: the run's ``judge_model``, the step's own, then the config's judge
         role and default, and claude-sonnet-5-5 last."""
@@ -1128,7 +1135,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                       f"{prompt_response.error_code}), not the assistant's")
             logger.warning(f"Not grading '{self.verifier_id}': {reason}")
             return self._not_graded(reason)
-        if prompt_response.error_type:
+        if prompt_response.error_type and not self._judges_failed_run(context, stored_response):
             logger.warning(f"Skipping verification '{self.verifier_id}': prompt had error_type={prompt_response.error_type}")
             return self._skipped("prompt_error", f"Skipped: prompt had error_type={prompt_response.error_type}")
         run_context = None

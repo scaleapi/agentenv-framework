@@ -2530,7 +2530,7 @@
       "id": "prompt_error",
       "score": 0,
       "result": false,
-      "message": "Skipped: prompt had error_type=agent_turn_timeout"
+      "message": "Skipped: prompt had error_type=user_sim_error"
      }
     ],
     "score": 0,

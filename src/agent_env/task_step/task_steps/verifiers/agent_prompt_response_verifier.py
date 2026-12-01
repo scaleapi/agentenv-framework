@@ -88,7 +88,7 @@ class AgentPromptResponseVerifierTaskStep(VerifierTaskStep):
         if prompt_response is None:
             raise StepContextError(f"PromptResponse with prompt_id='{self.prompt_id}' not found in context")
 
-        if prompt_response.error_type:
+        if prompt_response.error_type and not _ended_on_agent_failure(context, prompt_response.step_id):
             logger.warning(
                 f"Skipping verification '{self.verifier_id}': prompt had error_type={prompt_response.error_type}"
             )
@@ -183,3 +183,11 @@ def _criterion_problems(criterion: Any) -> list[str]:
     except re.error as e:
         return [f"pattern {pattern!r} doesn't compile: {e}"]
     return []
+
+
+def _ended_on_agent_failure(context: TaskStepContext, step_id: Optional[str]) -> bool:
+    """An always_on run that ended on its agent's own failure has a response that stands, every message it sent the
+    user, and is checked as any run's is (``ended_on_agent_failure``); any other failed prompt scores 0 unchecked."""
+    from agent_env.task_step.task_steps.always_on import ended_on_agent_failure  # here: always_on imports our peers
+
+    return ended_on_agent_failure(context.metadata, step_id)

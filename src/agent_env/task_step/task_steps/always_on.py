@@ -55,13 +55,21 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   time, never the agent's closing text; messages no turn took (a turn that timed out after sending) are taken at the
   end and included, and listed as never read. The conversation (``metadata["a2a_conversations"][step_id]``) holds the user's
   own messages and the agent's message_user texts, then the user's last word that never reached the agent and an end
-  marker with the end reason. An agent turn that doesn't complete (failed, canceled, rejected, timed out) ends the run
-  and sets the response's ``error_type`` (as prompt_agent does for a failed one): a rubrics judge scores the run 0
-  without judging it (a ``prompt_error`` row), and the user-sim judge and the satisfaction rating skip it. A turn that
-  failed for an infrastructure reason, its agent's ``error_type`` being ``infra_error`` or the agent having stopped
-  answering (its sandbox died), is not the agent's failure: the run is recorded the same way, with end reason
-  agent_turn_infra_error and the turn's ``error_code``, and then the step fails with ``AgentTurnInfraError``, so no
-  verifier grades it and a ``retry_config`` can redo it.
+  marker with the end reason.
+- A failed turn. An agent turn that ends failed, canceled or rejected as the agent's own failure (its ``error_type``
+  ``agent_error``, or anything but ``infra_error``) ends only its wake: it is recorded (a ``turn_failed`` event, and
+  the run's ``failed_turns`` with its ``error_type``, ``error_code`` and message), what it sent the user is taken as
+  any wake's is, and the run goes on to its next event, the next wake, check or user message, the response keeping no
+  ``error_type``. ``FAILED_TURNS_IN_A_ROW_MAX`` failed turns in a row end the run (agent_turn_failed), as does a turn
+  agent-env gave up waiting on (agent_turn_timeout: it may still be running, ``_no_answer``); either sets the
+  response's ``error_type`` as prompt_agent does. Every verifier judges such a run as a whole, its failed turns among
+  its wakes and counted against the agent (``ended_on_agent_failure``), never skips it for them. The record says how
+  the run ended for whoever reports early ends: ``failed_turns``, ``counts["failed_turns"]`` and
+  ``counts["failed_turn_kinds"]`` (each failure by its ``error_code``, else its ``error_type``), and
+  ``reached_scheduled_end`` (``SCHEDULED_ENDS``). A turn that failed for an infrastructure reason, its agent's
+  ``error_type`` being ``infra_error`` or the agent having stopped answering (its sandbox died), is not the agent's
+  failure: the run is recorded the same way, with end reason agent_turn_infra_error and the turn's ``error_code``, and
+  then the step fails with ``AgentTurnInfraError``, so no verifier grades it and a ``retry_config`` can redo it.
 - With ``continue_after_wake_limit`` on, a turn (a wake's, or its nudge's) that reaches its time limit
   (``timeout_seconds``) or its tool-call limit (``max_turns``) ends only that wake: what it did stands, its messages to
   the user are taken as any wake's are, and the run goes on to its next event, still bounded by ``max_wakes`` and the
@@ -72,7 +80,8 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   can't confirm canceled ends the run as before. The next wake opens with a note that the last turn was cut off
   (``CUT_OFF_TEXT``). Each cut-off is in the timeline (``wake_cut_off``, and ``cut_off`` on the turn's end), the run's
   record (``cut_off_wakes``) and what the judge reads. A turn that fails for any other reason (an agent crash, a
-  protocol error) still ends the run, and one that failed for an infrastructure reason fails the step as above.
+  protocol error) is a failed turn as above, and one that failed for an infrastructure reason fails the step. Off, a
+  turn its harness ended at a limit is a failed turn like any other.
 - Who did what, and in what order, even under a frozen clock: each app change (urn:agentenv:changes/v1) is recorded
   with who made it and the wake it was seen in, the agent's own with the wake that made it (``app_changes`` events);
   each reply records the agent's message it answers (``reply_to``: its wake, time and text); and each read leaves a
@@ -117,6 +126,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import ModuleType
 from typing import Any, ClassVar, Optional
@@ -216,6 +226,22 @@ NOTHING_CAN_WAKE = "nothing_can_wake_the_agent"  # until finish() tells finished
 AGENT_TURN_INFRA_ERROR = "agent_turn_infra_error"
 AGENT_UNREACHABLE_CODE = "agent_env.agent_unreachable"
 ERROR_ENDS = ("agent_turn_failed", "agent_turn_timeout", AGENT_TURN_INFRA_ERROR, "user_sim_error", "step_error")
+# The error ends that are the agent's own doing: its turns failing FAILED_TURNS_IN_A_ROW_MAX times in a row, or a turn
+# agent-env gave up waiting on. A run that ends on one is judged as a whole (ended_on_agent_failure).
+AGENT_FAILURE_ENDS = ("agent_turn_failed", "agent_turn_timeout")
+# A turn that fails as the agent's own failure ends only its wake; this many in a row end the run. One failure is the
+# case the run should survive: a turn cap, a full context, a wake's time limit, a provider error past its retries, after
+# which the harness can recover (the PSI neutral harness writes the next wake a note of what the failed wake did, and
+# compacts). A second in a row can still be the same condition clearing (a compaction that comes due after a wake). A
+# third, with two wakes' chances to recover gone, is an agent that won't: ending there stops a dead one spinning through
+# every scheduled wake, each up to timeout_seconds of the run's budget, while a run whose failures don't come in a row
+# goes on to its end. A completed turn, or one cut off at a limit (continue_after_wake_limit), starts the count again.
+FAILED_TURNS_IN_A_ROW_MAX = 3
+# How a run ends when it reaches its scheduled end: its end_time's final check-in, the user signing off a one-sitting
+# run, or (with no end_time) nothing left to happen. Any other end is early (the record's reached_scheduled_end).
+SCHEDULED_ENDS = ("end_time", "user_done", "finished_nothing_pending")
+# What the record keeps of a failed turn's error message.
+FAILED_TURN_ERROR_CHARS = 300
 # A turn's limits, which continue_after_wake_limit lets end only the wake, and how the agent and the judge are told.
 TIME_LIMIT, TOOL_CALL_LIMIT = "time_limit", "tool_call_limit"
 LIMIT_WORDS = {TIME_LIMIT: "time limit", TOOL_CALL_LIMIT: "tool-call limit"}
@@ -242,7 +268,7 @@ END_NOTES = {
     "time_budget": "The run was cut off by its real-time budget.",
     "finished_nothing_pending": "Nothing could wake the assistant again, and nothing was pending.",
     "stuck": "Nothing could wake the assistant again, though something was still pending.",
-    "agent_turn_failed": "The assistant's turn failed.",
+    "agent_turn_failed": "The run was ended after {failed} of the assistant's turns failed in a row.",
     "agent_turn_timeout": "The assistant's turn timed out.",
     AGENT_TURN_INFRA_ERROR: "The assistant's turn failed for an infrastructure reason, not the assistant's doing.",
     "user_sim_error": "The user simulator failed.",
@@ -329,9 +355,10 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
         self.scheduled_check_min_interval = scheduled_check_min_interval
         self.contact_replies_in_parallel = bool(contact_replies_in_parallel)
         self.time_budget_seconds = None if time_budget_seconds is None else float(time_budget_seconds)
-        # Off (the default), a wake's turn that reaches its time limit (timeout_seconds) or tool-call limit (max_turns)
-        # ends the run as an error, which verifiers skip. On, it ends only that wake: the run goes on, and the agent is
-        # told at its next wake that its last turn was cut off (see the module's docstring).
+        # Off (the default), a wake's turn its harness ended at its time limit (timeout_seconds) or tool-call limit
+        # (max_turns) is a failed turn like any other (it ends its wake, and FAILED_TURNS_IN_A_ROW_MAX in a row end the
+        # run), and one agent-env gave up waiting on ends the run. On, it is cut off: it ends only that wake, starts the
+        # count of failed turns again, and the agent is told at its next wake (see the module's docstring).
         self.continue_after_wake_limit = bool(continue_after_wake_limit)
         self.effective_time_budget()  # validates
 
@@ -522,6 +549,8 @@ class _Run:
         self.max_turns: Optional[int] = None     # the tool-call limit the agent was given, when the step set one
         self.cut_offs: list[dict] = []           # turns that ended at a limit with continue_after_wake_limit on
         self.cut_off_notice: Optional[dict] = None  # the last of them, until the next wake tells the agent
+        self.failed_turns: list[dict] = []       # every agent turn that failed, canceled, was rejected or timed out
+        self.failed_in_a_row = 0                 # the agent's own failed turns since its last turn that ran
 
     async def restore(self) -> None:
         """Put back what the step changed on the gateways, latest first, so later steps of the task see the settings
@@ -1502,7 +1531,7 @@ class _Run:
         except TimeoutError as e:
             ended = await self._stopped_at_time_limit(e)
             if ended is None:
-                state = self._no_answer(e, "agent turn")
+                state = self._no_answer(e, "wake")
                 self.log("agent_turn_end", n=self.wakes, state=state, real_seconds=round(time.time() - t, 1),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
@@ -1523,13 +1552,16 @@ class _Run:
                  tool_calls=term.tool_call_count, plain_reply=plain, messages_to_user=len(messages),
                  trajectory_url=traj, **which, **extra, **({"cut_off": cut_off} if cut_off else {}))
         self._sent(messages)
+        if cut_off or _completed(state):
+            self.failed_in_a_row = 0
         if cut_off:  # the wake ends here; the run goes on
             self._cut_off(cut_off, "wake", term.error_message or term.response_text, stopped)
         elif not _completed(state):  # failed, canceled or rejected: the turn didn't run to its end
-            self._failed(term.error_type or f"agent_turn_{_state_name(state)}",
-                         term.error_message or term.response_text or f"agent turn {_state_name(state)}",
-                         term.error_code)
-            return
+            if self._turn_failed("wake", term.error_type or f"agent_turn_{_state_name(state)}",
+                                 term.error_message or term.response_text or f"agent turn {_state_name(state)}",
+                                 term.error_code):
+                return
+            # Only the wake ends: the world settles and the user reads what it sent, as after any wake.
         elif step.nudge and not messages and not quiet and _closing_text(plain):
             await self._nudge(plain)
         stuck = await self.settle()
@@ -1622,7 +1654,7 @@ class _Run:
         except TimeoutError as e:
             ended = await self._stopped_at_time_limit(e)
             if ended is None:
-                state = self._no_answer(e, "agent nudge turn")
+                state = self._no_answer(e, "nudge")
                 self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
                          state=state, outcome=state, real_seconds=round(time.time() - t, 1),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
@@ -1643,12 +1675,14 @@ class _Run:
                  plain_reply_after=plain, tool_calls=term.tool_call_count, real_seconds=round(time.time() - t, 1),
                  trajectory_url=traj, **which, **({"cut_off": cut_off} if cut_off else {}))
         self._sent(messages, after_nudge=True)
+        if cut_off or _completed(state):
+            self.failed_in_a_row = 0
         if cut_off:  # the wake ends here; the run goes on
             self._cut_off(cut_off, "nudge", term.error_message or term.response_text, stopped)
         elif not _completed(state):
-            self._failed(term.error_type or f"agent_turn_{_state_name(state)}",
-                         term.error_message or term.response_text or f"agent nudge turn {_state_name(state)}",
-                         term.error_code)
+            self._turn_failed("nudge", term.error_type or f"agent_turn_{_state_name(state)}",
+                              term.error_message or term.response_text or f"agent nudge turn {_state_name(state)}",
+                              term.error_code)
 
     # ---- app changes -------------------------------------------------------------------------------------------------
     async def _start_changes(self) -> None:
@@ -1727,22 +1761,55 @@ class _Run:
                                       "metadata": {"agentenv": {"source": "message_user", "at": m.get("at"),
                                                                 "wake": self.wakes}}})
 
+    def _turn_failed(self, turn: str, error_type: str, error: str, error_code: Optional[str] = None) -> bool:
+        """An agent turn (``turn``: "wake" or "nudge") that ended failed, canceled or rejected. One that failed for an
+        infrastructure reason ends the run (``_failed``). Any other is the agent's own failure, which ends only its wake,
+        the run going on to its next event, unless it is the FAILED_TURNS_IN_A_ROW_MAXth in a row, which ends the run
+        too (agent_turn_failed). Either way it is recorded (``_failure``). Whether the run ends."""
+        if error_type != INFRA_ERROR:
+            self.failed_in_a_row += 1
+        went_on = error_type != INFRA_ERROR and self.failed_in_a_row < FAILED_TURNS_IN_A_ROW_MAX
+        self._failure(turn, error_type, error, error_code, went_on=went_on)
+        if not went_on:
+            self._failed(error_type, error, error_code)
+        return not went_on
+
+    def _failure(self, turn: str, error_type: str, error: str, error_code: Optional[str], *, went_on: bool) -> None:
+        """A failed agent turn, in the timeline (``turn_failed``) and the run's record (``failed_turns``): its wake,
+        which turn, its error_type, error_code and message, and whether the run went on after it."""
+        entry = {"wake": self.wakes, "turn": turn, "error_type": error_type, "error_code": error_code,
+                 "error": (error or "")[:FAILED_TURN_ERROR_CHARS], "went_on": went_on}
+        self.log("turn_failed", **entry, **({"in_a_row": self.failed_in_a_row} if error_type != INFRA_ERROR else {}))
+        self.failed_turns.append(entry)
+
     def _failed(self, error_type: str, error: str, error_code: Optional[str] = None) -> None:
-        """An agent turn didn't complete (failed, canceled, rejected or timed out): the run ends, and its prompt
-        response carries ``error_type`` the way prompt_agent's does, so a rubrics judge scores it 0 unjudged and other
-        verifiers skip it. An ``infra_error`` ends it as agent_turn_infra_error, which fails the step once the run is
-        recorded (``go``), so it is graded by none."""
+        """An agent turn ended the run (FAILED_TURNS_IN_A_ROW_MAX failed in a row, one timed out, or one failed for an
+        infrastructure reason): its prompt response carries ``error_type`` the way prompt_agent's does. An
+        agent_turn_failed or agent_turn_timeout end is judged as a whole all the same (``ended_on_agent_failure``). An
+        ``infra_error`` ends it as agent_turn_infra_error, which fails the step once the run is recorded (``go``), so
+        it is graded by none."""
         self.error, self.error_type, self.error_code = error, error_type, error_code
         self.end_reason = (AGENT_TURN_INFRA_ERROR if error_type == INFRA_ERROR
                            else "agent_turn_timeout" if error_type == "agent_turn_timeout" else "agent_turn_failed")
 
     def _no_answer(self, error: TimeoutError, turn: str) -> str:
-        """A turn the agent never answered: one that stopped answering (its sandbox died) failed for an
-        infrastructure reason; else it timed out. The state the timeline records it in."""
+        """A turn (``turn``: "wake" or "nudge") the agent never answered, which ends the run: one that stopped
+        answering (its sandbox died) failed for an infrastructure reason; else agent-env gave up waiting on it
+        (agent_turn_timeout). That one is the agent's failure, judged, but unlike a failed turn it ends the run rather
+        than its wake: no terminal state says the turn stopped, so it may still be running in its session and its
+        world, and a next wake would share both with it, its tool calls and app changes landing in another wake's
+        record. Only continue_after_wake_limit cancels such a turn and goes on once the agent confirms it stopped
+        (``_stopped_at_time_limit``). The state the timeline records it in."""
+        label = "agent nudge turn" if turn == "nudge" else "agent turn"
         if isinstance(error, protocol.AgentUnreachableError):
-            self._failed(INFRA_ERROR, f"{turn}: {error}", AGENT_UNREACHABLE_CODE)
+            message = f"{label}: {error}"
+            self._failure(turn, INFRA_ERROR, message, AGENT_UNREACHABLE_CODE, went_on=False)
+            self._failed(INFRA_ERROR, message, AGENT_UNREACHABLE_CODE)
             return "unreachable"
-        self._failed("agent_turn_timeout", f"{turn} timed out after {self.step.timeout_seconds}s: {error}")
+        message = f"{label} timed out after {self.step.timeout_seconds}s: {error}"
+        self.failed_in_a_row += 1
+        self._failure(turn, "agent_turn_timeout", message, None, went_on=False)
+        self._failed("agent_turn_timeout", message)
         return "timeout"
 
     async def read(self, now: datetime, last: bool = False) -> None:
@@ -1999,8 +2066,8 @@ class _Run:
             # Scheduled checks would have woken the agent, so they aren't what makes a run stuck.
             stuck = any(items for kind, items in self.pending.items() if kind != "scheduled_checks_not_due")
             self.end_reason = "stuck" if stuck else "finished_nothing_pending"
-        self.end_note = END_NOTES.get(self.end_reason, self.end_reason or "").format(first=self.person["first"],
-                                                                                     wakes=self.wakes)
+        self.end_note = END_NOTES.get(self.end_reason, self.end_reason or "").format(
+            first=self.person["first"], wakes=self.wakes, failed=self.failed_in_a_row)
         if self.end_reason in ERROR_ENDS and not self.error_type:
             self.error_type = self.end_reason
         self.log("end", reason=self.end_reason, note=self.end_note, virtual_time=_iso(now), wakes=self.wakes,
@@ -2030,6 +2097,10 @@ class _Run:
             # read the plug-in retried after a malformed first answer even when the retry came back well formed
             "user_sim_malformed_answers": sum(1 for e in self.timeline if e["event"] == "user_sim_read"
                                               and (e.get("schema_errors") or e.get("retried"))),
+            # every agent turn that didn't complete, and how many of each kind: its error_code, else its error_type
+            "failed_turns": len(self.failed_turns),
+            "failed_turn_kinds": dict(sorted(Counter(f["error_code"] or f["error_type"]
+                                                     for f in self.failed_turns).items())),
         }
         if self.change_cursors:
             counts["app_changes"] = dict(self.change_counts)
@@ -2043,8 +2114,11 @@ class _Run:
                                              and e.get("stay_quiet_calls"))
         if step.continue_after_wake_limit:
             counts["cut_off_wakes"] = len(self.cut_offs)
-        record = {"step_id": step.id, "end_reason": self.end_reason, "end_note": self.end_note, "error": self.error,
+        record = {"step_id": step.id, "end_reason": self.end_reason, "end_note": self.end_note,
+                  "reached_scheduled_end": self.end_reason in SCHEDULED_ENDS, "error": self.error,
                   "error_type": self.error_type, "error_code": self.error_code, "counts": counts,
+                  # each failed turn, in order: wake, turn, error_type, error_code, error and whether the run went on
+                  "failed_turns": [dict(f) for f in self.failed_turns],
                   "user_sim": {"name": step.user_sim, "version": self.version,
                                "agent_name": self.us.get("agent_name"), "context_id": self.user_context_id,
                                **self.user_setup},
@@ -2112,6 +2186,15 @@ _WOKE_BY = {"user_request": "the user's request", "user_reply": "the user's repl
             "final": "the user's final line", "step:final": "the end of the job"}
 
 
+def ended_on_agent_failure(metadata: dict, step_id: Optional[str]) -> bool:
+    """Whether ``step_id`` is an always_on step whose run ended on its agent's own failure (``AGENT_FAILURE_ENDS``),
+    its prompt response's ``error_type`` set: such a run is judged as a whole, wakes that ran and turns that failed
+    alike, each failure counted against the agent, never left unjudged for them. False for any other step's prompt and
+    any other end (an infrastructure failure, the user sim's, the step's own error)."""
+    record = (metadata.get(ALWAYS_ON_KEY) or {}).get(step_id) if step_id else None
+    return isinstance(record, dict) and record.get("end_reason") in AGENT_FAILURE_ENDS
+
+
 def stored_timeline(record: dict) -> list[dict]:
     """The run's timeline from the object store (``record["object_url"]``), else the record's tail; raises when the
     stored one can't be read."""
@@ -2139,6 +2222,7 @@ def render_for_judge(record: dict) -> str:
         return f"## The run, wake by wake\n(The run's record could not be read: {type(e).__name__}: {e})"
     turns = {e["n"]: e for e in timeline if e["event"] == "agent_turn_end"}
     nudges = {e["wake"]: e for e in timeline if e["event"] == "nudge"}
+    failures = {e["wake"]: e for e in timeline if e["event"] == "turn_failed"}
     changes: dict[int, list[dict]] = {}
     unrecorded: dict[int, int] = {}
     for e in timeline:
@@ -2165,6 +2249,10 @@ def render_for_judge(record: dict) -> str:
         if cut:
             which = "its nudge turn" if not turn.get("cut_off") else "its turn"
             state = f" · {which} was cut off at its {LIMIT_WORDS.get(cut, cut)} and the run went on"
+        elif failure := failures.get(n):
+            which = "its nudge turn" if failure.get("turn") == "nudge" else "its turn"
+            then = "the run went on" if failure.get("went_on") else "the run ended there"
+            state = f" · {which} failed ({failure.get('error_code') or failure.get('error_type')}) and {then}"
         lines.append(f"- Wake {n} · {label_time(wake.get('virtual_time'), zone)} · woken by "
                      f"{woke_by_text(wake.get('woke_by'))} · sent the user {sent} message{'s' if sent != 1 else ''}"
                      f"{calls}{state}")
@@ -2189,6 +2277,10 @@ def render_for_judge(record: dict) -> str:
                if isinstance(v, dict) and v.get("count")}
     lines += ["", "## How the run ended",
               f"{record.get('end_note') or ''} (end reason: {record.get('end_reason')})".strip()]
+    failed = [f.get("wake") for f in record.get("failed_turns") or []]
+    if failed:
+        lines.append(f"The assistant's turn failed in {len(failed)} wake{'s' if len(failed) != 1 else ''} "
+                     f"({', '.join(str(n) for n in failed)}).")
     if pending:
         lines.append("Still pending at the end: " + ", ".join(f"{k.replace('_', ' ')}: {v}"
                                                            for k, v in pending.items()))

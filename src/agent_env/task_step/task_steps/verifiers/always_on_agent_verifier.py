@@ -46,7 +46,13 @@ from typing import Any, ClassVar, Optional
 from agent_env.providers.sandbox_providers.sandbox import into_container
 from agent_env.task_step.context import PromptResponse, TaskStepContext
 from agent_env.task_step.task_step import TaskStep
-from agent_env.task_step.task_steps.always_on import ALWAYS_ON_KEY, AlwaysOnTaskStep, render_for_judge, stored_timeline
+from agent_env.task_step.task_steps.always_on import (
+    ALWAYS_ON_KEY,
+    AlwaysOnTaskStep,
+    ended_on_agent_failure,
+    render_for_judge,
+    stored_timeline,
+)
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.task_steps.verifiers.always_on_staging import (
     EVENTS_FILE,
@@ -337,6 +343,12 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         if harness := await self._assistant_harness(context, staged="trajectory_staging" in output):
             output["assistant_harness"] = harness
         return dataclasses.replace(verdict, output=output)
+
+    def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """A run that ended on its agent's own failure (its turns failing too many times in a row, or one agent-env gave
+        up waiting on) is judged as a whole, like any run: its wakes, failed turns among them, count against the agent.
+        One the user sim or the step itself broke is still scored 0 unjudged."""
+        return ended_on_agent_failure(context.metadata, prompt_response.step_id)
 
     def _spec(self) -> JudgeOutputFormatSpec:
         """rubrics_verifier's format; for a run with agent labels or a compaction (``_CONTEXT_LOSS_RUN``), its rows also

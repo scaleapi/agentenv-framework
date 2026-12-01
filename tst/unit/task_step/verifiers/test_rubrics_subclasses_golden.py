@@ -129,12 +129,12 @@ async def test_an_unstaged_always_on_grade_with_its_harness_leaves_the_entry_its
 @pytest.mark.usefixtures("local_stores")
 @pytest.mark.asyncio
 async def test_an_always_on_prompt_error_the_gate_fails_leaves_the_entry_its_golden_file_holds(monkeypatch, tmp_path):
-    def fails(n, texts, rig):
-        raise TimeoutError("no answer")
-
-    rig = A.Rig(monkeypatch, tmp_path, agent=fails)
+    """A run its user sim broke is still scored 0 unjudged; one its agent's own failure ended is judged."""
+    rig = A.Rig(monkeypatch, tmp_path)
     await rig.arm()
     context = await rig.run(rig.step())
+    rig.record(context).update(end_reason="user_sim_error", error_type="user_sim_error")
+    context.prompt_responses[0].error_type = "user_sim_error"
     context.prompt_responses[0].agent_name = "assistant"
     verifier = A._verifier(fail_task_when_not_passing=True, default_model=JUDGE_MODEL)
     A._capture(monkeypatch, verifier)
