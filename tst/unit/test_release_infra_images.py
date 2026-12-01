@@ -237,6 +237,20 @@ def test_what_a_registry_can_rate_limit_is_tried_again():
     assert JOBS["infra-build"]["strategy"]["max-parallel"] <= 4
 
 
+def test_every_local_registry_pulls_its_image_with_retry_before_it_starts():
+    """mirror.gcr.io rate-limits anonymous pulls, and a bare ``docker run`` of the registry failed its job on one."""
+    pull = "infra_build.py retry docker pull --quiet mirror.gcr.io/library/registry:2"
+    workflows = {path.name: yaml.safe_load(path.read_text()) for path in (REPO / ".github" / "workflows").glob("*.yml")}
+    jobs = {(name, job_id): job for name, flow in workflows.items() for job_id, job in flow["jobs"].items()}
+    starts = [(key, step["run"]) for key, job in jobs.items() for step in job.get("steps", [])
+              if "--name registry" in step.get("run", "")]
+
+    assert len(starts) == 5
+    for key, run in starts:
+        assert pull in run and run.index(pull) < run.index("docker run"), key
+    assert not [key for key, job in jobs.items() if "registry" in job.get("services", {})]
+
+
 def test_the_folders_a_computers_compose_writes_are_made_before_docker_mounts_one():
     """Docker makes a missing folder it mounts root's, and the compose then can't write its record beside it, as
     v0.9.1544's couldn't."""
