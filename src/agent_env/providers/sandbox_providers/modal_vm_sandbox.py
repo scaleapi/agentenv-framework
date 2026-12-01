@@ -149,7 +149,8 @@ _FROM_STDIN = (
     'printf %s "${_ae_argv[2]}" > "$_ae_file" || exit 1; '
     r"""_ae_argv[2]="_ae_s=\$(cat -- ${_ae_file@Q} || echo 'exit 1'; echo x); rm -f -- ${_ae_file@Q}; """
     r"""eval \"unset _ae_s; \${_ae_s%x}\""; fi; """
-    'shopt -s execfail; exec "${_ae_argv[@]}" </dev/null; exit'
+    'shopt -s execfail; exec "${_ae_argv[@]}" </dev/null; _ae_rc=$?; '  # bash 5.1 skips the EXIT trap after a failed exec
+    '[ -z "${_ae_file-}" ] || rm -f -- "$_ae_file"; exit "$_ae_rc"'
 )
 
 
