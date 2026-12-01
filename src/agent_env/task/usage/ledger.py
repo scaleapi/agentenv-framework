@@ -32,7 +32,7 @@ def _key(entry: dict) -> tuple:
 def merged(ledger: list[dict], entries: list[dict]) -> list[dict]:
     """``ledger`` with ``entries`` in it. An entry replaces the one of its attempt, step and role: a step's entry is its
     sum so far, so a write sent again, or a later one of the same attempt, never counts twice. A retry or a resume
-    runs under a new attempt epoch, so its entries are new ones. A colleague entry is one env gateway's executor calls
+    runs under a new attempt epoch, so its entries are new ones. An executor entry is one env gateway's executor calls
     so far, kept by that gateway's ``gateway_boot`` too, so a gateway a retry redeployed adds its own, and never
     replaced by an earlier copy of the gateway's list (``older``), which a parallel step's write can land with."""
     out = list(ledger)

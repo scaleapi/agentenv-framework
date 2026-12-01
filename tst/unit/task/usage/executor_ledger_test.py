@@ -1,4 +1,4 @@
-"""A run's colleagues' usage in its ledger through ``Task.run`` and its teardown: the context's colleague entry joins
+"""A run's executors' usage in its ledger through ``Task.run`` and its teardown: the context's executor entry joins
 the ledger as each step completes, each executor call counts once whichever step or attempt wrote it, and the
 teardown writes the calls that came after the last step. Real LocalSqliteDocumentStore."""
 
@@ -12,11 +12,11 @@ from agent_env.task.store import TaskInstanceStore, set_task_instance_store
 from agent_env.task.task import Task
 from agent_env.task.teardown import tear_down
 from agent_env.task.usage.ledger import merged
-from agent_env.task_step import colleagues
-from agent_env.task_step.colleagues import record_colleague_usage
+from agent_env.task_step import executors
+from agent_env.task_step.executors import record_executor_usage
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import RetryConfig, TaskStep
-from tst.unit.task_step.colleagues_test import _call, _Env
+from tst.unit.task_step.executors_test import _call, _Env
 
 
 @pytest.fixture
@@ -43,7 +43,7 @@ class _Registers(TaskStep):
 
 
 class _Asks(TaskStep):
-    """A step whose agent a colleague answers once, recording the colleagues' usage as it ends; it fails on the attempts
+    """A step whose agent an executor answers once, recording the executors' usage as it ends; it fails on the attempts
     ``fail_on`` names."""
 
     type = "asks"
@@ -55,7 +55,7 @@ class _Asks(TaskStep):
     async def execute(self, context):
         self.attempts += 1
         self.env.calls.append(_call())
-        await record_colleague_usage(context, [self.env])
+        await record_executor_usage(context, [self.env])
         if self.attempts in self.fail_on:
             raise RuntimeError(f"{self.id} fails on attempt {self.attempts}")
         return context
@@ -69,16 +69,16 @@ class _Reads(TaskStep):
         self.store, self.seen = store, None
 
     async def execute(self, context):
-        self.seen = _colleagues(self.store, context.instance_id)
+        self.seen = _executors(self.store, context.instance_id)
         return context
 
 
-def _colleagues(store, instance_id):
-    return [(e["attempt"], e["step_id"], e["turns"]) for e in store.get(instance_id).usage if e["role"] == "colleague"]
+def _executors(store, instance_id):
+    return [(e["attempt"], e["step_id"], e["turns"]) for e in store.get(instance_id).usage if e["role"] == "executor"]
 
 
 @pytest.mark.asyncio
-async def test_the_colleague_entry_joins_the_ledger_as_each_step_completes_and_counts_each_call_once(store):
+async def test_the_executor_entry_joins_the_ledger_as_each_step_completes_and_counts_each_call_once(store):
     env = _Env()
     reads = _Reads("reads", store)
     steps = [_Registers("triggers", 1), _Asks("ask", env), reads, _Asks("follow-up", env)]
@@ -86,7 +86,7 @@ async def test_the_colleague_entry_joins_the_ledger_as_each_step_completes_and_c
     context = await Task(id="t", version=1, steps=steps).run(context=TaskStepContext())
 
     assert reads.seen == [(None, "triggers", 1)]
-    assert _colleagues(store, context.instance_id) == [(None, "triggers", 2)]
+    assert _executors(store, context.instance_id) == [(None, "triggers", 2)]
     assert store.get(context.instance_id).usage_total["input_tokens"] == 2000
 
 
@@ -99,12 +99,12 @@ async def test_a_retried_span_counts_each_executor_call_once(store):
     context = await Task(id="t", version=1, steps=steps).run(context=TaskStepContext())
 
     assert len(env.calls) == 4
-    assert _colleagues(store, context.instance_id) == [(None, "triggers", 4)]
+    assert _executors(store, context.instance_id) == [(None, "triggers", 4)]
 
 
 @pytest.mark.asyncio
 async def test_the_teardown_waits_for_a_reply_still_being_read(store, monkeypatch):
-    monkeypatch.setattr(colleagues, "WAIT_POLL_SECONDS", 0)
+    monkeypatch.setattr(executors, "WAIT_POLL_SECONDS", 0)
     env = _Env()
     context = await Task(id="t", version=1, steps=[_Registers("triggers", 1), _Asks("ask", env)]).run(
         context=TaskStepContext())
@@ -112,7 +112,7 @@ async def test_the_teardown_waits_for_a_reply_still_being_read(store, monkeypatc
 
     await tear_down(context, (), [env], timeout=5)
 
-    assert _colleagues(store, context.instance_id) == [(None, "triggers", 2)]
+    assert _executors(store, context.instance_id) == [(None, "triggers", 2)]
 
 
 @pytest.mark.asyncio
@@ -124,11 +124,11 @@ async def test_the_teardown_writes_the_calls_that_came_after_the_last_step(store
 
     await tear_down(context, (), [env], timeout=5)
 
-    assert _colleagues(store, context.instance_id) == [(None, "triggers", 2)]
+    assert _executors(store, context.instance_id) == [(None, "triggers", 2)]
 
 
-def test_a_gateways_colleague_entry_replaces_its_last_one_and_another_gateways_is_kept():
-    first = {"attempt": None, "step_id": "triggers", "role": "colleague", "gateway_boot": "b1", "turns": 1}
+def test_a_gateways_executor_entry_replaces_its_last_one_and_another_gateways_is_kept():
+    first = {"attempt": None, "step_id": "triggers", "role": "executor", "gateway_boot": "b1", "turns": 1}
 
     ledger = merged([first], [{**first, "turns": 2}, {**first, "gateway_boot": "b2", "turns": 1}])
 
@@ -136,7 +136,7 @@ def test_a_gateways_colleague_entry_replaces_its_last_one_and_another_gateways_i
 
 
 def test_a_write_of_an_earlier_list_never_takes_calls_back():
-    later = {"attempt": None, "step_id": "triggers", "role": "colleague", "gateway_boot": "b1", "gateway_version": 4,
+    later = {"attempt": None, "step_id": "triggers", "role": "executor", "gateway_boot": "b1", "gateway_version": 4,
              "turns": 2}
 
     ledger = merged([later], [{**later, "gateway_version": 2, "turns": 1}])

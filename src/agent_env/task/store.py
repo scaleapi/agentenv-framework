@@ -370,8 +370,8 @@ _STEP_USAGE_PATH = f"context.metadata.{STEP_USAGE_KEY}"
 
 def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[dict]:
     """``step_id``'s ledger entries as its completion leaves them in the stored context, the document's step usage with
-    the step's diff applied (the diff's writes to it or to a parent of it), and the context's colleague entries, which
-    a step records under the step that set its env's executors up (``task_step.colleagues``)."""
+    the step's diff applied (the diff's writes to it or to a parent of it), and the context's executor entries, which
+    a step records under the step that set its env's executors up (``task_step.executors``)."""
     def touches(path: str) -> bool:
         return path == _STEP_USAGE_PATH or path.startswith(_STEP_USAGE_PATH + ".") or _STEP_USAGE_PATH.startswith(
             path + ".")
@@ -386,8 +386,8 @@ def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[
     step_usage = _get_path(scratch, _STEP_USAGE_PATH)
     if not isinstance(step_usage, dict):
         return []
-    colleagues = [entry for entry in entries_of(step_usage) if entry.get("role") == UsageRole.COLLEAGUE]
-    return [*entries_of({step_id: step_usage.get(step_id)}), *colleagues]
+    executors = [entry for entry in entries_of(step_usage) if entry.get("role") == UsageRole.EXECUTOR]
+    return [*entries_of({step_id: step_usage.get(step_id)}), *executors]
 
 
 class TaskInstanceStore:
@@ -976,7 +976,7 @@ class TaskInstanceStore:
     def record_usage_sync(self, instance_id: str, entries: list[dict]) -> None:
         """Merge ``entries``, finished usage entries each naming its ``step_id``, into ``instance_id``'s ledger alone,
         by attempt, step and role (``ledger.merged``), so one sent again replaces itself: usage a run spent outside
-        its steps' own writes, as its colleagues' (``task_step.colleagues``) or an embedder's chat with its agent."""
+        its steps' own writes, as its executors' (``task_step.executors``) or an embedder's chat with its agent."""
         def _mutate(doc: dict) -> UpdateSpec | None:
             spent = ledger_fields(doc, entries)
             return UpdateSpec(set=spent) if spent else None

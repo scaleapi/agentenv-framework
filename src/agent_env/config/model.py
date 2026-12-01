@@ -58,10 +58,10 @@ class ModelRole(StrEnum):
 
 class UsageRole(StrEnum):
     """A role a run's usage is recorded under that no ``[model.roles]`` key configures: an env trigger's executor,
-    which the env's gateway calls (``colleague``); a step that checks a run without grading it (``validator``); and a
+    which the env's gateway calls (``executor``); a step that checks a run without grading it (``validator``); and a
     chat an embedder holds with a run's agent outside its steps (``playground``)."""
 
-    COLLEAGUE = "colleague"
+    EXECUTOR = "executor"
     VALIDATOR = "validator"
     PLAYGROUND = "playground"
 

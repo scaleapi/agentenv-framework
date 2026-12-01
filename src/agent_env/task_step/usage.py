@@ -272,7 +272,7 @@ def _combined(costs: list[Cost]) -> Cost:
 
 def older(entry: dict, than: dict) -> bool:
     """Whether ``entry`` was read from an earlier copy of its gateway's executor calls than ``than`` was
-    (``gateway_version``); never for an entry that isn't a colleague's."""
+    (``gateway_version``); never for an entry that isn't an executor's."""
     version, kept = entry.get("gateway_version"), than.get("gateway_version")
     return isinstance(version, int) and isinstance(kept, int) and version < kept
 

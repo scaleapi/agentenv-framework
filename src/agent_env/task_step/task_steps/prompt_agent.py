@@ -40,7 +40,7 @@ from agent_env.env.gateway.constants import (
 )
 from agent_env.store import DuplicateKeyError, get_config
 from agent_env.store.object_store import ObjectStore
-from agent_env.task_step.colleagues import record_colleague_usage
+from agent_env.task_step.executors import record_executor_usage
 from agent_env.task_step.context import (
     DeployedAgent,
     PromptResponse,
@@ -1043,7 +1043,7 @@ class PromptAgentTaskStep(TaskStep):
     async def _persist_env_trigger_state(self, context: TaskStepContext) -> None:
         """Snapshot each trigger-registered env's /triggers/state to the configured object store, plus a
         metadata summary, bounded by _CAPTURE_BUDGET_SECONDS, then record what its executors have spent so far
-        (``record_colleague_usage``). Never raises."""
+        (``record_executor_usage``). Never raises."""
         try:
             await asyncio.wait_for(
                 self._capture_env_trigger_state(context), timeout=self._CAPTURE_BUDGET_SECONDS)
@@ -1062,7 +1062,7 @@ class PromptAgentTaskStep(TaskStep):
                         "captured_at_utc": datetime.now(timezone.utc).isoformat(),
                         "capture_step_id": self.id,
                     }
-        await record_colleague_usage(context, context.deployed_envs)
+        await record_executor_usage(context, context.deployed_envs)
 
     @staticmethod
     def _registered_env_ids(context: TaskStepContext) -> set[str]:

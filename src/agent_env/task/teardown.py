@@ -33,7 +33,7 @@ from agent_env.store.routing import run_scope
 from agent_env.task.interrupts import tearing_down
 from agent_env.task.store import get_task_instance_store, record_usage
 from agent_env.task_step.context import TaskStepContext
-from agent_env.task_step.colleagues import TEARDOWN_WAIT_SECONDS, record_colleague_usage
+from agent_env.task_step.executors import TEARDOWN_WAIT_SECONDS, record_executor_usage
 from agent_env.task_step.task_steps.computer_recording import end_open_recordings, register_open_recordings
 from agent_env.task_step.task_steps.browser.recording import (end_open_browser_recordings,
                                                              register_open_browser_recordings)
@@ -134,7 +134,7 @@ async def teardown_run(context: TaskStepContext, *, timeout: float = TERMINATE_T
 
 async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbox], envs: Sequence[DeployedEnv], *,
                     timeout: float) -> TeardownReport:
-    """Record what ``envs``' trigger executors spent (``record_colleague_usage``), waiting up to
+    """Record what ``envs``' trigger executors spent (``record_executor_usage``), waiting up to
     ``TEARDOWN_WAIT_SECONDS`` for replies still being read, end the recordings the run left open
     on them, its computers' and its browsers', with fresh grants, close each
     env still up, register any recording still open from its namespace, then terminate each of ``sandboxes`` by id, all at once and each within
@@ -144,9 +144,9 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
     up = {sandbox.sandbox_id for sandbox in pending}
     env_ids = [env.env_id for env in envs]
     try:
-        colleagues = await record_colleague_usage(context, envs, wait_seconds=TEARDOWN_WAIT_SECONDS)
-        if colleagues and context.instance_id:
-            await record_usage(context.instance_id, colleagues)
+        executors = await record_executor_usage(context, envs, wait_seconds=TEARDOWN_WAIT_SECONDS)
+        if executors and context.instance_id:
+            await record_usage(context.instance_id, executors)
         try:
             async with asyncio.timeout(timeout):
                 await end_open_recordings(context, env_ids)

@@ -1,10 +1,10 @@
-"""What a run's colleagues spent: the calls an env's gateway makes to its triggers' executors, which no step prompts,
-so no step's turns count them.
+"""What a run's trigger executors spent: the calls an env's gateway makes to them when a trigger fires, which no step
+prompts, so no step's turns count them.
 
 Each env's gateway lists every such call with the usage it reported (``GET /triggers/usage``). A step that reads the
-env's triggers as it ends (``prompt_agent``, ``always_on``) and the run's teardown write that list as one ``colleague``
+env's triggers as it ends (``prompt_agent``, ``always_on``) and the run's teardown write that list as one ``executor``
 entry per env and gateway boot into the context's step usage, under the ``register_env_triggers`` step that set its
-executors up; every step's completion takes the context's colleague entries into the ledger with its own, and the
+executors up; every step's completion takes the context's executor entries into the ledger with its own, and the
 teardown writes its own there (``teardown.tear_down``). Each write is the whole list so far, so it replaces the one
 before (``ledger.merged``): a call counts once whoever writes it, and a gateway a retry redeployed, with a boot of its
 own, is kept beside the first."""
@@ -36,14 +36,14 @@ TEARDOWN_WAIT_SECONDS = 60
 WAIT_POLL_SECONDS = 2
 
 
-def colleague_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_version: int, env_id: str,
+def executor_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_version: int, env_id: str,
                     endpoint_host: Optional[str], prices: PriceSource) -> Optional[UsageEntry]:
-    """One env gateway's executor calls as one ``colleague`` entry: each call's usage read as its executor reported it
+    """One env gateway's executor calls as one ``executor`` entry: each call's usage read as its executor reported it
     (``read_usage``), one still running or that reported none counted as a call of unknown usage, which makes the entry
     a lower bound, never $0; priced as any role's turns are, by model where the executors gave their counts by model.
     It has no attempt, since it holds the gateway's calls whichever attempt made them, and it keeps the version of the
     list it was read from (``ledger.older``). None when there were no calls."""
-    role = RoleUsage(UsageRole.COLLEAGUE.value, endpoint_host=endpoint_host, attempt=None)
+    role = RoleUsage(UsageRole.EXECUTOR.value, endpoint_host=endpoint_host, attempt=None)
     for call in calls:
         usage, unparsed = read_usage(call.get("usage"))
         role.add(usage if usage is not None else unreported(), unparsed)
@@ -56,9 +56,9 @@ def colleague_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_vers
     return entry
 
 
-async def record_colleague_usage(context: TaskStepContext, envs: Sequence[DeployedEnv], *,
+async def record_executor_usage(context: TaskStepContext, envs: Sequence[DeployedEnv], *,
                                  wait_seconds: float = 0) -> list[dict]:
-    """Write each of ``envs``' colleagues' usage so far (``colleague_entry``) into ``context``'s step usage, under the
+    """Write each of ``envs``' executors' usage so far (``executor_entry``) into ``context``'s step usage, under the
     ``register_env_triggers`` step that set its executors up, and return them as ledger entries, each naming that step.
     With ``wait_seconds``, as the teardown gives it, an env whose gateway is still reading calls (a late reply's
     included) is read again until it isn't, for at most that long, so a reply its env's close would cut off is counted.
@@ -76,28 +76,28 @@ async def record_colleague_usage(context: TaskStepContext, envs: Sequence[Deploy
 
 async def _read(context: TaskStepContext, env: DeployedEnv, registration: dict,
                 wait_seconds: float) -> Optional[tuple[dict, UsageEntry]]:
-    """``env``'s colleague entry, read once its gateway has no calls left to read or ``wait_seconds`` have passed, from
+    """``env``'s executor entry, read once its gateway has no calls left to read or ``wait_seconds`` have passed, from
     the last list read when a later read fails; None when it had no calls or couldn't be read at all."""
     until = asyncio.get_running_loop().time() + wait_seconds
     try:
         report = await env.invoke(EXT_TRIGGERS_URI, "usage", timeout=READ_TIMEOUT_SECONDS)
-    except Exception as e:  # noqa: BLE001 - a colleague's usage never fails its step or the teardown
-        logger.warning("the colleague usage on env %s wasn't read: %s", env.env_id, e)
+    except Exception as e:  # noqa: BLE001 - an executor's usage never fails its step or the teardown
+        logger.warning("the executor usage on env %s wasn't read: %s", env.env_id, e)
         return None
     while report.get("reading") and asyncio.get_running_loop().time() < until:
         await asyncio.sleep(WAIT_POLL_SECONDS)
         try:
             report = await env.invoke(EXT_TRIGGERS_URI, "usage", timeout=READ_TIMEOUT_SECONDS)
         except Exception as e:  # noqa: BLE001 - the last list read is recorded
-            logger.warning("the colleague usage on env %s wasn't read again, so its last read is recorded: %s",
+            logger.warning("the executor usage on env %s wasn't read again, so its last read is recorded: %s",
                            env.env_id, e)
             break
     try:
-        entry = colleague_entry(report.get("calls") or [], gateway_boot=str(report.get("boot")),
+        entry = executor_entry(report.get("calls") or [], gateway_boot=str(report.get("boot")),
                                 gateway_version=int(report.get("version") or 0), env_id=env.env_id,
                                 endpoint_host=_executors_host(context, registration), prices=configured_prices())
-    except Exception as e:  # noqa: BLE001 - a colleague's usage never fails its step or the teardown
-        logger.warning("the colleague usage on env %s wasn't read: %s", env.env_id, e)
+    except Exception as e:  # noqa: BLE001 - an executor's usage never fails its step or the teardown
+        logger.warning("the executor usage on env %s wasn't read: %s", env.env_id, e)
         return None
     return None if entry is None else (registration, entry)
 

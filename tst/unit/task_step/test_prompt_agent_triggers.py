@@ -275,7 +275,7 @@ async def test_a_capture_records_what_the_envs_executors_spent_under_the_step_th
 
     [entry] = ctx.metadata["step_usage"]["reg-1"]
     assert (entry["role"], entry["turns"], entry["input_tokens"], entry["partial"], entry["gateway_boot"]) == (
-        "colleague", 2, 1000, True, "b1")
+        "executor", 2, 1000, True, "b1")
 
 
 @pytest.mark.asyncio

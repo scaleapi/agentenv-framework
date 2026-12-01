@@ -1,5 +1,5 @@
-"""A run's colleagues' usage: an env gateway's executor calls as one ``colleague`` entry, written under the
-``register_env_triggers`` step that set its executors up (``task_step.colleagues``)."""
+"""A run's executors' usage: an env gateway's executor calls as one ``executor`` entry, written under the
+``register_env_triggers`` step that set its executors up (``task_step.executors``)."""
 from __future__ import annotations
 
 import logging
@@ -8,8 +8,8 @@ import pytest
 
 from agent_env.config.model_pricing import configured_prices
 from agent_env.env.gateway.constants import EXT_TRIGGERS_URI
-from agent_env.task_step import colleagues
-from agent_env.task_step.colleagues import colleague_entry, record_colleague_usage
+from agent_env.task_step import executors
+from agent_env.task_step.executors import executor_entry, record_executor_usage
 from agent_env.task_step.context import DeployedAgent, TaskStepContext
 
 
@@ -19,15 +19,15 @@ def _call(model: str = "gpt-4.1-mini", input_tokens: int = 1000, output_tokens: 
 
 
 def _entry(calls: list[dict]):
-    return colleague_entry(calls, gateway_boot="b1", gateway_version=len(calls), env_id="office", endpoint_host=None,
+    return executor_entry(calls, gateway_boot="b1", gateway_version=len(calls), env_id="office", endpoint_host=None,
                            prices=configured_prices())
 
 
-def test_an_envs_executor_calls_are_one_colleague_entry_priced_model_by_model():
+def test_an_envs_executor_calls_are_one_executor_entry_priced_model_by_model():
     entry = _entry([_call(), _call("gpt-4.1", input_tokens=2000)])
 
     assert (entry["role"], entry["attempt"], entry["turns"], entry["env_id"], entry["gateway_boot"]) == (
-        "colleague", None, 2, "office", "b1")
+        "executor", None, 2, "office", "b1")
     assert (entry["input_tokens"], entry["output_tokens"], entry["cost_status"], entry["partial"]) == (
         3000, 200, "priced", False)
     assert {row["model"]: row["input_tokens"] for row in entry["models"]} == {"gpt-4.1-mini": 1000, "gpt-4.1": 2000}
@@ -81,9 +81,9 @@ def _context(*envs: str) -> TaskStepContext:
 async def test_the_entry_goes_under_the_step_that_set_the_executors_up_and_each_write_replaces_the_last():
     context, env = _context("office"), _Env(calls=[_call()])
 
-    first = await record_colleague_usage(context, [env])
+    first = await record_executor_usage(context, [env])
     env.calls.append(_call())
-    second = await record_colleague_usage(context, [env])
+    second = await record_executor_usage(context, [env])
 
     [kept] = context.metadata["step_usage"]["triggers-office"]
     assert (kept["turns"], kept["endpoint_host"]) == (2, "models.example")
@@ -93,9 +93,9 @@ async def test_the_entry_goes_under_the_step_that_set_the_executors_up_and_each_
 @pytest.mark.asyncio
 async def test_a_read_of_an_earlier_list_never_replaces_a_later_one():
     context, env = _context("office"), _Env(calls=[_call(), _call()])
-    await record_colleague_usage(context, [env])
+    await record_executor_usage(context, [env])
 
-    await record_colleague_usage(context, [_Env(calls=[_call()])])
+    await record_executor_usage(context, [_Env(calls=[_call()])])
 
     [kept] = context.metadata["step_usage"]["triggers-office"]
     assert (kept["turns"], kept["gateway_version"]) == (2, 2)
@@ -103,14 +103,14 @@ async def test_a_read_of_an_earlier_list_never_replaces_a_later_one():
 
 @pytest.mark.asyncio
 async def test_a_wait_reads_until_no_call_is_still_being_read_and_no_longer_than_it_was_given(monkeypatch):
-    monkeypatch.setattr(colleagues, "WAIT_POLL_SECONDS", 0)
+    monkeypatch.setattr(executors, "WAIT_POLL_SECONDS", 0)
     finishing = _Env(calls=[_call()], reading=2, arriving=[_call()])
     stuck = _Env("lab", calls=[_call()], reading=10**9)
 
-    waited = await record_colleague_usage(_context("office"), [finishing], wait_seconds=30)
-    capped = await record_colleague_usage(_context("lab"), [stuck], wait_seconds=0.05)
+    waited = await record_executor_usage(_context("office"), [finishing], wait_seconds=30)
+    capped = await record_executor_usage(_context("lab"), [stuck], wait_seconds=0.05)
     prompt = _Env(calls=[_call()], reading=2, arriving=[_call()])
-    unwaited = await record_colleague_usage(_context("office"), [prompt])
+    unwaited = await record_executor_usage(_context("office"), [prompt])
 
     assert ([e["turns"] for e in waited], finishing.reads) == ([2], 3)
     assert [e["turns"] for e in capped] == [1] and stuck.reads > 1
@@ -119,11 +119,11 @@ async def test_a_wait_reads_until_no_call_is_still_being_read_and_no_longer_than
 
 @pytest.mark.asyncio
 async def test_a_wait_whose_later_read_fails_records_the_list_it_last_read(monkeypatch):
-    monkeypatch.setattr(colleagues, "WAIT_POLL_SECONDS", 0)
+    monkeypatch.setattr(executors, "WAIT_POLL_SECONDS", 0)
     env = _Env(calls=[_call(), _call()], reading=5, error=TimeoutError("no answer"))
     env.fails_after = 1
 
-    [entry] = await record_colleague_usage(_context("office"), [env], wait_seconds=30)
+    [entry] = await record_executor_usage(_context("office"), [env], wait_seconds=30)
 
     assert (entry["turns"], env.reads) == (2, 2)
 
@@ -131,8 +131,8 @@ async def test_a_wait_whose_later_read_fails_records_the_list_it_last_read(monke
 @pytest.mark.asyncio
 async def test_a_redeployed_gateways_calls_are_kept_beside_the_first_ones():
     context = _context("office")
-    await record_colleague_usage(context, [_Env(calls=[_call()], boot="b1")])
-    await record_colleague_usage(context, [_Env(calls=[_call(), _call()], boot="b2")])
+    await record_executor_usage(context, [_Env(calls=[_call()], boot="b1")])
+    await record_executor_usage(context, [_Env(calls=[_call(), _call()], boot="b2")])
 
     kept = context.metadata["step_usage"]["triggers-office"]
     assert [(e["gateway_boot"], e["turns"]) for e in kept] == [("b1", 1), ("b2", 2)]
@@ -144,8 +144,8 @@ async def test_an_env_without_executors_or_a_list_is_skipped_and_a_failed_read_i
     unregistered, unlisted = _Env("garage", [_call()]), _Env("lab", [_call()], lists=False)
     failing = _Env("office", error=TimeoutError("no answer"))
 
-    with caplog.at_level(logging.WARNING, logger="agent_env.task_step.colleagues"):
-        assert await record_colleague_usage(context, [unregistered, unlisted, failing]) == []
+    with caplog.at_level(logging.WARNING, logger="agent_env.task_step.executors"):
+        assert await record_executor_usage(context, [unregistered, unlisted, failing]) == []
 
     assert (unregistered.reads, unlisted.reads, failing.reads) == (0, 0, 1)
     assert "step_usage" not in context.metadata

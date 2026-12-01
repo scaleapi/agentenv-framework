@@ -1,5 +1,5 @@
 """The gateway's list of every call made to a trigger's executor, with the usage its final message reported
-(``TriggerEngine.usage``, GET /triggers/usage), which a run's steps and teardown price as its colleagues' usage."""
+(``TriggerEngine.usage``, GET /triggers/usage), which a run's steps and teardown price as its trigger executors' usage."""
 from __future__ import annotations
 
 import asyncio
