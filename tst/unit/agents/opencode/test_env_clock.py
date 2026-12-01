@@ -12,7 +12,7 @@ import contextlib
 
 import pytest
 
-from tst.unit.agents.opencode.agent import agent_egress, opencode_bridge, opencode_date
+from tst.unit.agents.opencode.agent import agent_egress, opencode_bridge
 
 PROXY = "http://127.0.0.1:3128"
 
@@ -67,11 +67,17 @@ def test_every_turns_relay_puts_the_env_date_in_its_model_calls(monkeypatch):
         seen["base_url"] = kwargs["base_url"]
         return opencode_bridge.OpencodeResult(response="", tool_call_count=0, session_id=None)
 
+    async def dated(body: bytes) -> bytes:
+        return body.replace(b"today", b"the env's date")
+
     monkeypatch.setattr(opencode_bridge, "model_relay", relay)
     monkeypatch.setattr(opencode_bridge, "_run_opencode", turn)
-    asyncio.run(opencode_bridge.run_opencode("go", "ctx", web_tools=True))
+    monkeypatch.setattr(opencode_bridge, "env_date_rewrite", dated)
+    for model in ("m", "gpt-6.2-astra", "claude-fable-5-2"):
+        asyncio.run(opencode_bridge.run_opencode("go", "ctx", model=model, web_tools=True))
 
-    assert seen == {"rewrite": opencode_date.env_date_rewrite, "base_url": "http://relay"}
+        assert seen["base_url"] == "http://relay"
+        assert asyncio.run(seen["rewrite"](b'{"system": "today"}')) == b'{"system": "the env\'s date"}'
 
 
 @pytest.mark.parametrize("base_url, direct", [("http://10.0.0.5:4000", True), ("https://litellm.example.com", False)])

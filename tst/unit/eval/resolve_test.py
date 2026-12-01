@@ -7,19 +7,19 @@ from agent_env.a2a_agent import A2AAgent
 from agent_env.a2a_agent import a2a_agent as a2a_agent_module
 from agent_env.artifact import Artifact
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
-from agent_env.artifact.store import ArtifactStore, get_artifact_store
+from agent_env.artifact.store import ArtifactStore
 from agent_env.config import configure, get_config
 from agent_env.config.runtime import Config
 from agent_env.entity.pins import PINS_KEY, checked_pins, pinned_version, run_pins
 from agent_env.entity.refs import EntityKind, EntityRef
 from agent_env.env.env import Env
-from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.store import ENVS_COLLECTION, get_env_store
 from agent_env.eval.instance import EvalInstance, EvalSettings, EvalSource, RunnerDeclarations, planned_slots
 from agent_env.eval.instance_store import create_eval_instance, get_eval_instance, get_slots
 from agent_env.eval.lock import IntentLock, LockedRead, TaskLock, Unread, UnreadRef
-from agent_env.eval.resolve import _Resolver, content_hash, intent_lock, pinned_lines, resolve, task_refs
+from agent_env.eval.intent import content_hash
+from agent_env.eval.resolve import _Resolver, intent_lock, pinned_lines, resolve, task_refs
 from agent_env.plugins._bundles import ALIASES_FILE, InstalledBundle, installed_aliases
 from agent_env.store.query import Filter
 from agent_env.task import Task
@@ -31,6 +31,7 @@ from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
 from agent_env.task_step.task_steps.install_agent import InstallAgentTaskStep
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.snapshot_env import SnapshotEnvTaskStep
+from tst.util import entities
 
 INFRA = ("default", "default-db", "playwright-mcp")
 
@@ -68,24 +69,12 @@ def registries(monkeypatch):
     monkeypatch.setattr(_Reads, "seen", [])
 
 
-def _image(image_id):
-    return get_artifact_store().put_document(DockerImageArtifact(
-        id=image_id, description=image_id, image_name=f"registry.example/{image_id}:v1",
-        tar_gz_s3_url=f"s3://bucket/{image_id}.tar.gz"))
-
-
-def _server(env_id):
-    return MCPServerEnv.put(id=env_id, docker_image_artifact=_image(f"{env_id}-image"), environment_name=env_id)
-
-
-def _agent(agent_id):
-    return A2AAgent.put(id=agent_id, docker_image_artifact=_image(f"{agent_id}-image"))
+_image, _server, _agent = entities.image, entities.server, entities.agent
 
 
 def _office():
     """``office``, a multi env holding ``crm`` and ``inbox``, and the agent ``solver``."""
-    MultiEnv.put(id="office", mcp_server_envs=[_server("crm"), _server("inbox")])
-    _agent("solver")
+    entities.office(children=("crm", "inbox"))
 
 
 def _task(task_id="t", *steps):

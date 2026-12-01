@@ -9,8 +9,10 @@ stream, and returns a structured result.
   - Config is passed per-invocation via OPENCODE_CONFIG_CONTENT (inline JSON
     env var), no config file on disk, so concurrent turns never race, and the
     endpoint's headers, LiteLLM attribution and the current MCP server set are
-    baked in per call. OpenCode talks to the LiteLLM endpoint directly through
-    the @ai-sdk/openai-compatible provider it bundles.
+    baked in per call. OpenCode talks to the LiteLLM endpoint through a provider
+    it bundles: a Claude model's Anthropic Messages API and an OpenAI GPT
+    model's Responses API, as Claude Code and Codex call them, and any other
+    model's chat completions (``model_api``).
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,12 +45,14 @@ from agent_egress import clock_armed, egress_env
 from agentenv_protocol.a2a_agent import Usage
 from agentenv_protocol.a2a_agent.clock import follows
 from model_relay import Calls, model_relay
+from opencode_api import (ANTHROPIC_BETAS, CLAUDE_OUTPUT_TOKENS, LEARNED, PROVIDER_PACKAGES, adapt, adapted, model_api, model_options,
+                          resend, sent)
 from opencode_date import env_date_rewrite
 
 logger = logging.getLogger(__name__)
 
 # The model a run uses when neither the task nor the agent-config names one; the
-# @ai-sdk/openai-compatible provider forwards it verbatim as the chat model.
+# provider forwards it verbatim as the model.
 DEFAULT_MODEL = os.environ.get("OPENCODE_MODEL", "anthropic/claude-sonnet-5-5")
 ERROR_MESSAGE_LIMIT = 4000
 ROLE_HEADER = "AgentEnv-Role"
@@ -321,6 +325,7 @@ def _build_config(
     armed: bool = False,
     *,
     web_tools: bool,
+    api: str | None = None,
 ) -> dict:
     """Assemble the inline OpenCode config passed via OPENCODE_CONFIG_CONTENT.
 
@@ -328,6 +333,9 @@ def _build_config(
     is no on-disk config to race on. On an armed clock only the endpoint is enabled, whose calls the relay dates, so a
     provider a project's config adds can't send the model the machine's date."""
     options: dict = {"baseURL": _base_url(environ), "apiKey": "{env:LITELLM_API_KEY}"}
+    api = api or model_api(model)
+    if api == "messages":
+        headers = {"anthropic-beta": ANTHROPIC_BETAS, **headers}
     if headers:
         options["headers"] = dict(headers)
 
@@ -335,7 +343,7 @@ def _build_config(
         "$schema": "https://opencode.ai/config.json",
         "provider": {
             "litellm": {
-                "npm": "@ai-sdk/openai-compatible",
+                "npm": PROVIDER_PACKAGES[api],
                 "name": "LiteLLM",
                 "options": options,
                 # Declaring image input is required for OpenCode to forward
@@ -360,10 +368,7 @@ def _build_config(
                 "models": {model: {
                     "name": model,
                     "modalities": {"input": ["text", "image"], "output": ["text"]},
-                    "options": {
-                        "additional_drop_params": ["tool_choice"],
-                        **({"reasoningEffort": effort} if effort else {}),
-                    },
+                    "options": model_options(api, effort),
                 }},
             }
         },
@@ -389,6 +394,28 @@ def _build_config(
         config["mcp"] = mcp
 
     return config
+
+
+def _call_rewrite(api: str, *, uncapped: bool) -> Callable[[bytes], Awaitable[bytes]]:
+    """The turn's relay's rewrite of each model call on ``api``: the env's date (``env_date_rewrite``); on the
+    Responses API with the turn ``uncapped``, the call without the output cap the CLI always sends, as Codex sends
+    none, so the model may produce all it can; and asking only what its model's refusals said it takes (``adapt``)."""
+    async def rewrite(body: bytes) -> bytes:
+        body = await env_date_rewrite(body)
+        if not ((api == "responses" and uncapped) or (api != "chat" and LEARNED)):
+            return body
+        try:
+            call = json.loads(body)
+        except ValueError:
+            return body
+        if not isinstance(call, dict):
+            return body
+        uncap = api == "responses" and uncapped and call.pop("max_output_tokens", None) is not None
+        if not (adapt(api, call) or uncap):
+            return body
+        return json.dumps(call, separators=(",", ":")).encode()
+
+    return rewrite
 
 
 def _system_prompt_file(context_id: str, system_prompt: str) -> Path:
@@ -544,11 +571,18 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
                               "effort": kwargs.get("effort")})
         event_callback = _feeding_subagents(context_data_dir(context_id) / SESSION_STORE, aux_callback, event_callback)
     feeding = {"event_callback": event_callback, "thinking": aux_callback is not None}
+    api = kwargs["api"] = kwargs.get("api") or model_api(kwargs.get("model") or DEFAULT_MODEL)
+    capped = bool(kwargs.get("max_output_tokens"))
+    if api == "messages" and not capped:
+        learned = LEARNED.get(kwargs.get("model") or DEFAULT_MODEL)
+        kwargs["max_output_tokens"] = (learned and learned.output_limit) or CLAUDE_OUTPUT_TOKENS
     trajectory: list[dict] = []
     tool_calls = steps = 0
     attempts = 1
     first_failure: str | None = None
-    async with (model_relay(_base_url(os.environ).removesuffix("/v1"), calls, rewrite=env_date_rewrite) as relay,
+    async with (model_relay(_base_url(os.environ).removesuffix("/v1"), calls,
+                            rewrite=_call_rewrite(api, uncapped=not capped),
+                            resend=resend(api) if api != "chat" else None, sent=sent(api)) as relay,
                 _tool_files_relay(kwargs.get("mcp_servers")) as mcp_servers):
         kwargs["mcp_servers"] = mcp_servers
         result = await _run_opencode(prompt, context_id, base_url=relay, timeout_s=timeout_s, max_turns=max_turns,
@@ -589,6 +623,9 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
     result = replace(result, trajectory=trajectory, tool_call_count=tool_calls, attempts=attempts, steps=steps,
                      error=error[:ERROR_MESSAGE_LIMIT] if error else None)
     result.usage = calls.usage(tool_calls, kwargs.get("model"))
+    if taught := adapted(kwargs.get("model") or DEFAULT_MODEL):
+        # What the model's calls were asked instead of what the task asked, which its refusals taught.
+        result.usage.provider_details["adapted"] = taught
     return result
 
 
@@ -669,6 +706,7 @@ async def _run_opencode(
     base_url: str | None = None,
     max_output_tokens: int | None = None,
     thinking: bool = False,
+    api: str | None = None,
 ) -> OpencodeResult:
     """Run one `opencode run` turn in ``workspace``, its provider calling ``base_url``, the endpoint's when None. ``event_callback`` gets each JSON event as the CLI prints it:
     exactly the events of the returned trajectory, in order. ``builtin_tools`` selects the CLI's own tools, and
@@ -681,7 +719,7 @@ async def _run_opencode(
     ``steps_done`` before it against the limit.
 
     ``max_output_tokens`` raises or lowers the output tokens, reasoning included, one model request may produce; None
-    keeps OpenCode's default of 32,000. ``thinking`` has the CLI print the model's reasoning too, as ``reasoning``
+    keeps OpenCode's default of 32,000 (``run_opencode`` gives a Claude model its limit and a GPT model none). ``thinking`` has the CLI print the model's reasoning too, as ``reasoning``
     events."""
     model = model or DEFAULT_MODEL
     attribution = _attribution_headers(project_id, task_id)
@@ -703,7 +741,7 @@ async def _run_opencode(
     config = _build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, effort,
                            environ={**os.environ, "LITELLM_BASE_URL": base_url} if base_url else os.environ,
                            instructions=instructions, builtin_tools=builtin_tools, armed=armed,
-                           web_tools=web_tools)
+                           web_tools=web_tools, api=api)
 
     # Resume a specific session by id (multi-turn continuity). `--continue`
     # does NOT replay history to the model; `-s <session_id>` does. First turn

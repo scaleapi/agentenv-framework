@@ -89,7 +89,12 @@ class ComputerRuntime:
         page = captured.page if isinstance(captured, Image) and isinstance(captured.page, PageState) else None
         if page is None and self.has("page"):
             page = await self.page_now()
-        return self.frames.add(image, display, inputs, identity=identity, page=page)
+        encoded = None
+        if isinstance(captured, Image) and captured.mode == "png":
+            encoded = {"png": captured.data}
+        elif isinstance(captured, Image) and captured.mode == "jpeg":
+            encoded = {("jpeg", None): captured.data}
+        return self.frames.add(image, display, inputs, identity=identity, page=page, encoded=encoded)
 
     async def page_now(self) -> PageState:
         page = await self.call("page_state")
