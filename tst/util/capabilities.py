@@ -15,6 +15,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import httpx
 import pytest
 
 MISSING_CAPABILITY_PREFIX = "agentenv-capability-missing: "
@@ -143,30 +144,21 @@ def remote_sandbox_is_available(provider: str) -> bool:
     ``/v1/health`` at the provider's ``url``."""
     if provider not in ("modal", "modal_vm", "e2b", "sail_vm", "tensorlake", "tenki", "vercel", "boxd", "coreweave", "daytona", "boat", "agent37", "kosa8", "mirage"):
         raise ValueError(f"unknown remote sandbox provider {provider!r}")
-    if provider == "mirage":
-        import httpx
-
+    if provider in ("e2b", "sail_vm", "tensorlake", "tenki", "vercel", "boxd", "coreweave", "daytona", "boat", "agent37", "kosa8", "mirage"):
         from agent_env.config.errors import ConfigError
         from agent_env.providers.sandbox_providers.sandbox_provider import build_sandbox_provider
 
         try:
-            mirage = build_sandbox_provider("mirage")
-        except ConfigError:
-            return False
-        try:
-            return httpx.get(f"{mirage._api.url}/v1/health", timeout=5).status_code == 200
-        except httpx.HTTPError:
-            return False
-    if provider in ("e2b", "sail_vm", "tensorlake", "tenki", "vercel", "boxd", "coreweave", "daytona", "boat", "agent37", "kosa8"):
-        from agent_env.config.errors import ConfigError
-        from agent_env.providers.sandbox_providers.sandbox_provider import build_sandbox_provider
-
-        try:
-            build_sandbox_provider(provider)
+            built = build_sandbox_provider(provider)
         except ConfigError:
             return False
         except Exception:
             return True
+        if provider == "mirage":
+            try:
+                return httpx.get(f"{built._api.url}/v1/health", timeout=5).status_code == 200
+            except httpx.HTTPError:
+                return False
         if provider != "vercel":
             return True
         from agent_env.config import get_config

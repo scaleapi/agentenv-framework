@@ -34,6 +34,8 @@ from agent_env.providers.sandbox_providers.tenki.provider import TenkiSandboxPro
 from agent_env.providers.sandbox_providers.tensorlake.provider import TensorlakeSandboxProvider
 from agent_env.providers.sandbox_providers.vercel.provider import VercelSandboxProvider
 from tst.unit.providers.sandbox_providers.coreweave_fakes import fake_sandbox_cls
+from tst.unit.providers.sandbox_providers.mirage_fakes import URL as MIRAGE_URL
+from tst.unit.providers.sandbox_providers.mirage_fakes import FakeMirage
 
 
 def _modal_provider(cls):
@@ -173,8 +175,7 @@ async def _kosa8() -> Sandbox:
 
 
 async def _mirage() -> Sandbox:
-    from tst.unit.providers.sandbox_providers.mirage_fakes import URL, FakeMirage
-    provider = MirageSandboxProvider(url=URL, transport=FakeMirage().transport())
+    provider = MirageSandboxProvider(url=MIRAGE_URL, transport=FakeMirage().transport())
     return await provider.create_vm(exposed_ports=[], setup_for_gateway=False)
 
 

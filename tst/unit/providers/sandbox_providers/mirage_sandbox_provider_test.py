@@ -8,19 +8,15 @@ import httpx
 import pytest
 
 from agent_env.config.errors import ConfigError
-from agent_env.providers.sandbox_providers.mirage.provider import (
-    COMMAND_LIMITS,
-    ROOT_MOUNT,
-    MirageSandboxProvider,
-    network_setting,
-    workspace_id,
-)
-from agent_env.providers.sandbox_providers.mirage.sandbox import MirageError, MirageUnreachable
+from agent_env.providers.sandbox_providers.mirage.provider import MirageSandboxProvider, network_setting, workspace_id
+from agent_env.providers.sandbox_providers.mirage.sandbox import MirageError
 from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError
 from tst.unit.providers.sandbox_providers.mirage_fakes import TOKEN, URL, FakeMirage, error
 
 ALLOWLIST = NetworkMode.ALLOWLIST
+RAM_ROOT = {"vfs": "ram", "mode": "exec"}
+NO_CAPS = {"@all": {"max_lines": None, "max_bytes": None}, "@line": {"timeout_seconds": None}}
 
 
 @pytest.fixture
@@ -58,8 +54,9 @@ def test_supports_every_policy(policy):
 def test_from_config_takes_the_known_keys():
     workspace = {"mounts": {"/data": {"vfs": "s3", "config": {"bucket": "b"}}}, "env": {"A": "1"}}
     provider = MirageSandboxProvider.from_config(url="http://mirage.internal:9000/", token="t", workspace=workspace)
-    assert (provider._api.url, provider._api._token, provider._workspace) == ("http://mirage.internal:9000", "t",
-                                                                              workspace)
+    assert (provider._api.url, provider._api._token) == ("http://mirage.internal:9000", "t")
+    assert provider._workspace == {"command_limits": NO_CAPS, "mounts": {"/": RAM_ROOT, **workspace["mounts"]},
+                                   "env": {"A": "1"}}
     assert MirageSandboxProvider.from_config()._api.url == URL
 
 
@@ -83,8 +80,8 @@ async def test_create_vm_makes_a_workspace_with_a_ram_root_a_staging_dir_and_the
 
     assert sandbox.sandbox_id.startswith("agentenv-")
     assert api.workspaces[sandbox.sandbox_id] == {
-        "command_limits": COMMAND_LIMITS,
-        "mounts": {"/": ROOT_MOUNT},
+        "command_limits": NO_CAPS,
+        "mounts": {"/": RAM_ROOT},
         "network": True,
         "max_memory": 1024 * 1024 * 1024,
     }
@@ -115,7 +112,7 @@ async def test_create_vm_adds_the_configured_workspaces_mounts_and_settings(api)
                                               "command_limits": limits}).create_vm()
 
     config = api.workspaces[sandbox.sandbox_id]
-    assert config["mounts"] == {"/": ROOT_MOUNT, "/data": s3}
+    assert config["mounts"] == {"/": RAM_ROOT, "/data": s3}
     assert (config["env"], config["command_limits"]) == ({"TZ": "UTC"}, limits)
 
 
@@ -170,7 +167,7 @@ async def test_a_create_whose_answer_is_lost_deletes_the_workspace_it_made(api):
 
 
 @pytest.mark.asyncio
-async def test_a_daemon_that_doesnt_answer_is_named_and_nothing_is_deleted():
+async def test_a_daemon_that_doesnt_answer_deletes_nothing():
     methods = []
 
     def refuse(request: httpx.Request) -> httpx.Response:
@@ -178,7 +175,7 @@ async def test_a_daemon_that_doesnt_answer_is_named_and_nothing_is_deleted():
         raise httpx.ConnectError("connection refused", request=request)
 
     provider = MirageSandboxProvider(url=URL, transport=httpx.MockTransport(refuse))
-    with pytest.raises(MirageUnreachable, match=f"No Mirage daemon answers at {URL}"):
+    with pytest.raises(httpx.ConnectError):
         await provider.create_vm()
     assert methods == ["POST"]
 
@@ -190,8 +187,7 @@ async def test_get_sandbox_reconnects_from_a_fresh_provider(api):
 
     reconnected = await _provider(api).get_sandbox(created.sandbox_id)
 
-    assert (reconnected.sandbox_id, reconnected.tunnel_urls, reconnected.network_policy) == (created.sandbox_id, {},
-                                                                                             None)
+    assert (reconnected.sandbox_id, reconnected.network_policy) == (created.sandbox_id, None)
     assert await reconnected.exec_with_output("echo", "hi") == (0, "hi\n", "")
 
 

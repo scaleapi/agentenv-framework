@@ -1,10 +1,10 @@
 # `mirage` sandbox provider
 
-Runs agent-env sandboxes as [Mirage](https://github.com/strukto-ai/mirage) workspaces. A workspace is a bash-compatible
-shell over a virtual filesystem, with RAM at its root and any Mirage mounts (object stores, databases, SaaS apps) beside
-it. Each sandbox is a workspace on a Mirage daemon, which this provider drives over its HTTP API. It serves
-`deploy_sandbox` steps, and [Steps](#steps) lists what runs in one. A workspace serves no ports, so envs and agents
-stay on another provider.
+Runs agent-env sandboxes as [Mirage](https://github.com/strukto-ai/mirage) virtual terminals, sandbox-like terminal
+environments for AI agents. Each `deploy_sandbox` step gets its own Mirage workspace, which starts with KBs of memory:
+Mirage keeps the shell and the files, and programs run on the
+[machines](https://docs.mirage.strukto.ai/home/setup/machine/overview) its config names, so a container or cloud
+sandbox serves only as compute. A workspace serves no ports, so envs and agents stay on another provider.
 
 ## Set up
 
@@ -44,24 +44,6 @@ agent-env run hello --sandbox mirage
 `agent-env -v run …` also logs each workspace as it starts
 (`Mirage workspace started: id=… daemon=… memory=…MiB network=… attribution=…`).
 
-## Steps
-
-A Mirage sandbox comes from a `deploy_sandbox` step with `sandbox_mode: "vm"`. Every command a step sends runs in the
-workspace's shell, so a step can use Mirage's own commands and whatever programs the Mirage workspace config gives the
-workspace, such as `python3` or `docker` on a [machine](https://docs.mirage.strukto.ai/home/setup/machine/overview).
-
-| Step                                                   | On a Mirage sandbox                                                                  |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| `load_artifact`, `verify_sandbox`, `collect_artifacts` | Run.                                                                                 |
-| `run_code`                                             | Needs `python3` in the workspace; without it, exits 127 (`python3: command not found`). |
-| `run_docker_container`                                 | Needs `docker` in the workspace; without it, fails with `docker: command not found`. |
-| `run_container_unit_tests_verifier`                    | Runs in a container `run_docker_container` started.                                  |
-| `install_agent`, `deploy_agent` with `sandbox_name`    | Can't run: the agent is reached on a port of the sandbox, and a workspace serves none. |
-| `deploy_sandbox` with `exposed_ports`                  | Refused: a workspace serves no ports.                                                |
-
-For a step that needs ports, deploy that sandbox, or the agent, on another provider. Each `deploy_sandbox` step picks
-its own `sandbox_type`, so one task can hold a Mirage sandbox and another provider's.
-
 ## Configuration reference
 
 All keys go under `[sandbox.providers.mirage.config]`. Unknown keys are refused.
@@ -72,7 +54,39 @@ All keys go under `[sandbox.providers.mirage.config]`. Unknown keys are refused.
 | `token`     | none                    | The daemon's bearer token, as an `env:` or `secret:` reference.                               |
 | `workspace` | none                    | A [Mirage workspace config](https://docs.mirage.strukto.ai/home/configuration/workspace) that every sandbox starts from, such as its `mounts` or `env`. It can't set `network`, `max_memory` or the id, which come from each step. |
 
-For example, a read-only S3 bucket at `/data` in every sandbox:
+## Examples
+
+**Mirage's commands only.** With no machine, a sandbox has Mirage's shell and its own commands. `load_artifact`,
+`verify_sandbox` and `collect_artifacts` run and `agent-env run hello` passes; `python3` and `docker` are
+`command not found`, so `run_code` exits 127. The config is `url` alone.
+
+**Python inside Mirage.** Mirage's in-process Monty interpreter runs `python3 -c` and the Python scripts a step loads.
+`run_code` doesn't run on it: its runner needs `subprocess` and `signal`, which Monty lacks.
+
+```toml
+[sandbox.providers.mirage.config.workspace.machines.py]
+provider = "in_process"
+runtime = "monty"
+```
+
+**A Docker container as the compute.** Mirage serves the container's filesystem as the workspace and runs every program
+in the container, `run_code` included, while its shell stays Mirage's. You start the container; the daemon's host needs
+`docker`. Six SWE-bench Verified trajectories replayed this way, one container per instance image, with every recorded
+exit code matching.
+
+```toml
+[sandbox.providers.mirage.config.workspace.machines.box]
+provider = "docker"
+container = "my-container"
+captures = ["@python", "@external"]
+
+[sandbox.providers.mirage.config.workspace.mounts."/"]
+vfs = "machine"
+mode = "exec"
+config = { machines = ["box"], root = "/" }
+```
+
+**A read-only S3 bucket at `/data`** in every sandbox, beside the RAM root:
 
 ```toml
 [sandbox.providers.mirage.config.workspace.mounts."/data"]
@@ -107,8 +121,8 @@ config = { bucket = "datasets", region = "us-east-1", aws_access_key_id = "env:A
 
 ## Things to know
 
-- **The shell is Mirage's:** bash-compatible, with coreutils, `curl`, `jq`, `tar` and more, plus what the Mirage
-  workspace config adds.
+- **The shell is Mirage's:** bash-compatible, with coreutils, `curl`, `jq`, `tar` and more. Other programs, such as
+  `python3` or `docker`, run on the machines in `workspace.machines` (see [Examples](#examples)).
 - **Each command runs in a session of its own,** from `/`, so a `cd` or `export` doesn't carry over. There are no
   users, so the `sudo` agent-env prefixes is dropped.
 - **No output caps:** Mirage's defaults (2,000 lines for `cat`, `head` and the like, 600 s a line) are lifted;

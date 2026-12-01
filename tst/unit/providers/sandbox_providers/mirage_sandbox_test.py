@@ -79,6 +79,14 @@ async def test_a_line_in_a_gone_workspace_is_not_found(api):
 
 
 @pytest.mark.asyncio
+async def test_a_file_call_into_a_missing_folder_is_its_errno_not_a_gone_workspace(api):
+    api.write_answer = error(404, "not_found", errno="ENOENT")
+    with pytest.raises(sandbox_module.MirageError, match="404 not_found") as raised:
+        await _sandbox(api)._write_bytes_to_vm_path(b"x", "/no/such/dir/f")
+    assert raised.value.errno == "ENOENT"
+
+
+@pytest.mark.asyncio
 async def test_a_line_the_daemon_refuses_raises_its_error(api):
     api.shell_answers = [error(429, "rate_limited")]
     with pytest.raises(sandbox_module.MirageError, match="429 rate_limited"):

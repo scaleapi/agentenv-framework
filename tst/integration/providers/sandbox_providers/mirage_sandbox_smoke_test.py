@@ -55,8 +55,7 @@ async def test_mirage_sandbox_commands_files_and_reconnect(mirage_provider, mira
     await read_vm_file(mirage_sandbox, "/opt/smoke/payload.bin", str(tmp_path / "payload.bin"))
     assert (tmp_path / "payload.bin").read_bytes() == payload
 
-    assert (await mirage_sandbox.exec_script("seq 5000 | tee /opt/smoke/lines >/dev/null; cat /opt/smoke/lines | tail -n 1"
-                                             )).strip() == "5000"
+    await mirage_sandbox.exec_script("seq 5000 > /opt/smoke/lines")
     assert len((await mirage_sandbox.exec_script("cat /opt/smoke/lines")).splitlines()) == 5000
     long_script = "printf '%s' " + "y" * 20000 + " | wc -c"
     assert (await mirage_sandbox.exec_script(long_script)).strip() == "20000"

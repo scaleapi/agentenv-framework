@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -17,15 +16,14 @@ TOKEN = "mirage-test-token"
 ShellAnswer = httpx.Response | Exception | dict[str, Any]
 
 
-def error(status: int, code: str) -> httpx.Response:
-    return httpx.Response(status, json={"error": {"code": code, "message": code}})
+def error(status: int, code: str, errno: str | None = None) -> httpx.Response:
+    return httpx.Response(status, json={"error": {"code": code, "message": code, **({"errno": errno} if errno else {})}})
 
 
 class FakeMirage:
-    """Workspaces, their files and their lines on a daemon at ``URL``. A create keeps the workspace's config. Each line
-    answers with the next of ``shell_answers`` (a result dict, a response, or an exception to raise), then with
-    ``shell_result``. A create answers ``create_answer`` when it is set: a response refuses it, an exception is raised
-    after the workspace is made. ``token``, when set, is required on every call; else none may carry one."""
+    """Workspaces, their files and their lines on a daemon at ``URL``. Each line answers with the next of
+    ``shell_answers`` (a result dict, a response, or an exception to raise), else exit 0. A set ``create_answer``
+    refuses a create (a response) or is raised after the workspace is made (an exception)."""
 
     def __init__(self, token: str | None = None) -> None:
         self.token = token
@@ -36,8 +34,8 @@ class FakeMirage:
         self.deleted: list[str] = []
         self.requests: list[httpx.Request] = []
         self.shell_answers: list[ShellAnswer] = []
-        self.shell_result: Callable[[str], ShellAnswer] = lambda line: {}
         self.create_answer: httpx.Response | Exception | None = None
+        self.write_answer: httpx.Response | None = None
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self._handle)
@@ -48,8 +46,6 @@ class FakeMirage:
         expected = f"Bearer {self.token}" if self.token else None
         assert request.headers.get("Authorization") == expected
         parts = request.url.path.strip("/").split("/")
-        if parts == ["v1", "health"]:
-            return httpx.Response(200, json={"status": "ok", "workspaces": len(self.workspaces)})
         if parts == ["v1", "workspaces"] and request.method == "POST":
             return self._create(json.loads(request.content))
         workspace_id = parts[2]
@@ -61,7 +57,7 @@ class FakeMirage:
             self.deleted.append(workspace_id)
             return httpx.Response(204)
         if not route:
-            return httpx.Response(200, json={"id": workspace_id, "status": "running"})
+            return httpx.Response(200, json={"id": workspace_id})
         if route == ["shell"]:
             return self._shell(workspace_id, json.loads(request.content))
         if route in (["vfs", "write"], ["vfs", "append"]):
@@ -76,19 +72,20 @@ class FakeMirage:
         self.workspaces[body["id"]] = body["config"]
         if self.create_answer is not None:
             raise self.create_answer
-        return httpx.Response(201, json={"id": body["id"], "status": "running"})
+        return httpx.Response(201, json={"id": body["id"]})
 
     def _shell(self, workspace_id: str, body: dict[str, Any]) -> httpx.Response:
         self.lines.append((workspace_id, body["command"], body["cwd"]))
-        answer = self.shell_answers.pop(0) if self.shell_answers else self.shell_result(body["command"])
+        answer = self.shell_answers.pop(0) if self.shell_answers else {}
         if isinstance(answer, Exception):
             raise answer
         if isinstance(answer, httpx.Response):
             return answer
-        return httpx.Response(200, json={"exit_code": answer.get("exit_code", 0), "stdout": answer.get("stdout", ""),
-                                         "stderr": answer.get("stderr", ""), "decision": None, "line_id": "l1"})
+        return httpx.Response(200, json={"exit_code": 0, "stdout": "", "stderr": "", **answer})
 
     def _write(self, workspace_id: str, call: str, body: dict[str, Any]) -> httpx.Response:
+        if self.write_answer is not None:
+            return self.write_answer
         data = base64.b64decode(body["data"])
         assert len(data) <= FILE_PIECE_BYTES
         self.file_calls.append((call, body["path"], len(data)))

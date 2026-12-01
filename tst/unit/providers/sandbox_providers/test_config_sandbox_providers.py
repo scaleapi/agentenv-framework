@@ -407,8 +407,8 @@ def test_mirage_builtin_receives_its_url_token_and_a_workspace_with_interpolated
 
     assert isinstance(provider, MirageSandboxProvider)
     assert (provider._api.url, provider._api._token) == ("http://mirage.internal:9000", "resolved-token")
-    assert provider._workspace == {"mounts": {"/data": {"vfs": "s3", "config": {
-        "bucket": "datasets", "secret_access_key": "resolved-s3-secret"}}}}
+    assert provider._workspace["mounts"]["/data"] == {"vfs": "s3", "config": {
+        "bucket": "datasets", "secret_access_key": "resolved-s3-secret"}}
 
 
 def test_mirage_unknown_key_is_a_config_error(monkeypatch, tmp_path):

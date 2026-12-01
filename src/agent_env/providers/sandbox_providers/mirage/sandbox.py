@@ -1,10 +1,7 @@
 """A Mirage workspace presented through the :class:`VmSandbox` contract.
 
-Mirage is a virtual terminal for agents: a bash-compatible shell over one virtual filesystem that mounts RAM, disk,
-object stores and SaaS at prefixes. A Mirage daemon holds each workspace, and every call here goes to its HTTP API. A
-command runs in the workspace's shell in a session of its own, so a ``cd`` or ``export`` doesn't outlive it, as with
-``docker exec``. The shell has no users, so the ``sudo`` agent-env prefixes is dropped. A file reaches it through the
-daemon's file calls, not a download inside it.
+Every call goes to the Mirage daemon's HTTP API. Each command runs in a session of its own, as with ``docker exec``,
+and the shell has no users, so agent-env's ``sudo`` prefix is dropped.
 """
 
 from __future__ import annotations
@@ -36,36 +33,26 @@ _TIMEOUT = httpx.Timeout(60.0, read=None)
 
 
 class MirageError(RuntimeError):
-    """A Mirage daemon call that failed, with the status and error code it answered."""
+    """A Mirage daemon call that failed, with the status, error code and, for a file call, the errno it answered."""
 
     def __init__(self, response: httpx.Response):
         self.status_code = response.status_code
-        self.code, message = _error_of(response)
+        self.code, message, self.errno = _error_of(response)
         super().__init__(f"Mirage {response.request.method} {response.request.url.path} answered "
                          f"{response.status_code} {self.code}: {message}")
 
 
-class MirageUnreachable(RuntimeError):
-    """No Mirage daemon answers at the provider's URL: a call that never reached one."""
-
-
-def _error_of(response: httpx.Response) -> tuple[str, str]:
-    """``(code, message)`` of the daemon's ``{"error": {"code": "...", "message": "..."}}`` answer."""
+def _error_of(response: httpx.Response) -> tuple[str, str, str | None]:
+    """``(code, message, errno)`` of the daemon's ``{"error": {"code", "message", "errno"?}}`` answer."""
     try:
-        body = response.json()
-    except ValueError:
-        return "unknown", response.text[:500]
-    error = body.get("error") if isinstance(body, dict) else None
-    if not isinstance(error, dict):
-        return "unknown", str(body)[:500]
-    return str(error.get("code", "unknown")), str(error.get("message", ""))
+        error = response.json()["error"]
+        return str(error["code"]), str(error["message"]), error.get("errno")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "unknown", response.text[:500], None
 
 
 class MirageApi:
-    """The Mirage daemon calls a sandbox makes, the same on the Python and the TypeScript daemon.
-
-    The token comes from the provider's resolved config and is sent only to ``url``. ``transport`` is injectable so unit
-    tests never open a connection."""
+    """The daemon calls, the same on the Python and the TypeScript daemon; the token is sent only to ``url``."""
 
     def __init__(self, url: str = DEFAULT_URL, *, token: str | None = None,
                  transport: httpx.AsyncBaseTransport | None = None):
@@ -94,57 +81,46 @@ class MirageApi:
             await client.aclose()
 
     async def _call(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
-        try:
-            response = await self._client().request(method, path, **kwargs)
-        except httpx.ConnectError as exc:
-            raise MirageUnreachable(f"No Mirage daemon answers at {self.url}: {exc}") from exc
+        response = await self._client().request(method, path, **kwargs)
         if response.status_code >= 400:
             raise MirageError(response)
         return response
 
-    async def health(self) -> dict[str, Any]:
-        return (await self._call("GET", "/v1/health")).json()
-
-    async def create_workspace(self, workspace_id: str, config: dict[str, Any]) -> dict[str, Any]:
-        response = await self._call("POST", "/v1/workspaces", json={"id": workspace_id, "config": config})
-        return response.json()
-
-    async def get_workspace(self, workspace_id: str) -> dict[str, Any]:
+    async def _workspace_call(self, workspace_id: str, method: str, route: str = "", **kwargs: Any) -> httpx.Response:
         try:
-            return (await self._call("GET", f"/v1/workspaces/{workspace_id}")).json()
+            return await self._call(method, f"/v1/workspaces/{workspace_id}{route}", **kwargs)
         except MirageError as exc:
-            if exc.status_code == 404:
+            # A missing workspace is not_found with no errno; a file call's not_found carries ENOENT.
+            if exc.code == "not_found" and exc.errno is None:
                 raise SandboxNotFoundError(f"Mirage workspace {workspace_id!r} was not found") from exc
             raise
+
+    async def create_workspace(self, workspace_id: str, config: dict[str, Any]) -> None:
+        await self._call("POST", "/v1/workspaces", json={"id": workspace_id, "config": config})
+
+    async def get_workspace(self, workspace_id: str) -> None:
+        await self._workspace_call(workspace_id, "GET")
 
     async def delete_workspace(self, workspace_id: str) -> None:
         """Delete a workspace; one that is already gone is not an error."""
         try:
-            await self._call("DELETE", f"/v1/workspaces/{workspace_id}")
-        except MirageError as exc:
-            if exc.status_code != 404:
-                raise
+            await self._workspace_call(workspace_id, "DELETE")
+        except SandboxNotFoundError:
             logger.info("Mirage workspace %s was already gone at terminate", workspace_id)
 
     async def shell(self, workspace_id: str, line: str) -> tuple[int, bytes, bytes]:
-        """Run ``line`` from ``/`` in a session of its own and return ``(exit, stdout, stderr)``. One whose answer is
-        lost is exit -1: the daemon cancels a line whose caller is gone, so nothing of it runs on."""
+        """Run ``line`` from ``/`` in a session of its own. One whose answer is lost is exit -1: the daemon cancels a
+        line whose caller is gone, so nothing of it runs on."""
         try:
-            response = await self._client().post(f"/v1/workspaces/{workspace_id}/shell",
-                                                 json={"command": line, "cwd": "/"})
+            response = await self._workspace_call(workspace_id, "POST", "/shell", json={"command": line, "cwd": "/"})
         except httpx.TransportError as exc:
             return UNKNOWN_EXIT_CODE, b"", f"{type(exc).__name__}: {exc}".encode()
-        if response.status_code == 404:
-            raise SandboxNotFoundError(f"Mirage workspace {workspace_id!r} was not found")
-        if response.status_code >= 400:
-            raise MirageError(response)
         result = response.json()
         return result["exit_code"], result["stdout"].encode(), result["stderr"].encode()
 
     async def write(self, workspace_id: str, path: str, data: bytes, *, append: bool = False) -> None:
-        call = "append" if append else "write"
-        await self._call("POST", f"/v1/workspaces/{workspace_id}/vfs/{call}",
-                         json={"path": path, "data": base64.b64encode(data).decode()})
+        await self._workspace_call(workspace_id, "POST", "/vfs/append" if append else "/vfs/write",
+                                   json={"path": path, "data": base64.b64encode(data).decode()})
 
 
 class _BytesReader:

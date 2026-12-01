@@ -1,8 +1,7 @@
 """Mirage workspace sandbox provider.
 
-Each sandbox is one workspace on a Mirage daemon: a bash shell over a virtual filesystem, its root a RAM mount and its
-other mounts the configured workspace's. It serves ``deploy_sandbox`` steps, and its shell runs what the Mirage
-workspace config gives it. A workspace serves no ports, so it holds no env's gateway and no agent.
+Each sandbox is a Mirage virtual terminal: a workspace on a Mirage daemon, with a virtual shell, filesystem, CLIs and
+machines. A workspace serves no ports, so it holds no env's gateway and no agent.
 """
 
 from __future__ import annotations
@@ -21,7 +20,6 @@ from agent_env.providers.sandbox_providers.mirage.sandbox import (
     MirageApi,
     MirageError,
     MirageSandbox,
-    MirageUnreachable,
 )
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -35,26 +33,14 @@ logger = logging.getLogger(__name__)
 NAME_PREFIX = "agentenv"
 _SECTION = "[sandbox.providers.mirage.config]"
 _CONFIG_KEYS = frozenset({"url", "token", "workspace"})
-# The keys of a workspace config each sandbox's step sets: its network from the step's policy, its memory cap from the
-# step's memory, and its id.
-_PER_SANDBOX = frozenset({"network", "max_memory", "workspace_id"})
-ROOT_MOUNT = {"vfs": "ram", "mode": "write"}
-# A VM's shell: no command's output is cut and no line is timed out, where Mirage's defaults cap `cat`, `grep`, `head`
-# and `tail` at 2,000 lines and a line at 600 s. A configured workspace's own ``command_limits`` replaces these.
-COMMAND_LIMITS = {"@all": {"max_lines": None, "max_bytes": None}, "@line": {"timeout_seconds": None}}
-# Where agent-env stages a file on a VM; a RAM root starts empty.
-STAGING_DIR = "/tmp"
 _cleanups: set[asyncio.Task] = set()
 
 
 def workspace_id() -> str:
-    """``agentenv-<random>``, the workspace's id on the daemon and the sandbox's."""
     return f"{NAME_PREFIX}-{uuid.uuid4().hex[:16]}"
 
 
 def network_setting(policy: NetworkPolicy) -> bool | dict[str, list[str]]:
-    """The workspace's ``network`` for ``policy``: anywhere, nowhere, or only the hosts, ``*.`` wildcards, addresses and
-    ranges it allows."""
     if not policy.restricts_egress:
         return True
     if policy.closed:
@@ -87,7 +73,13 @@ class MirageSandboxProvider(SandboxProvider):
         workspace: dict[str, Any] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
-        self._workspace = dict(workspace or {})
+        workspace = workspace or {}
+        # Mirage cuts `cat` at 2,000 lines and a line at 600 s by default, which breaks agent-env's file reads.
+        self._workspace = {
+            "command_limits": {"@all": {"max_lines": None, "max_bytes": None}, "@line": {"timeout_seconds": None}},
+            **workspace,
+            "mounts": {"/": {"vfs": "ram", "mode": "exec"}, **workspace.get("mounts", {})},
+        }
         self._api = MirageApi(url, token=token, transport=transport)
 
     @classmethod
@@ -103,7 +95,7 @@ class MirageSandboxProvider(SandboxProvider):
         if workspace is not None:
             if not isinstance(workspace, dict):
                 raise ConfigError(f"{_SECTION} 'workspace' must be a table: a Mirage workspace config")
-            if taken := sorted(_PER_SANDBOX & set(workspace)):
+            if taken := sorted({"network", "max_memory", "workspace_id"} & set(workspace)):
                 raise ConfigError(f"{_SECTION} 'workspace' sets {taken}, which each sandbox's step sets")
             if not isinstance(workspace.get("mounts", {}), dict):
                 raise ConfigError(f"{_SECTION} 'workspace.mounts' must be a table of mounts by path")
@@ -111,8 +103,7 @@ class MirageSandboxProvider(SandboxProvider):
 
     @classmethod
     def supports_network_policy(cls, policy: NetworkPolicy) -> bool:
-        """Every policy: Mirage holds each workspace to an allowlist of hostnames, ``*.`` wildcards, addresses and
-        ranges, its shell's connections and its mounts' alike."""
+        """Mirage holds a workspace's shell and mounts to hostnames, ``*.`` wildcards, addresses and ranges."""
         return True
 
     async def close(self) -> None:
@@ -134,11 +125,8 @@ class MirageSandboxProvider(SandboxProvider):
         network_policy: NetworkPolicy | None = None,
         env: dict[str, str] | None = None,
     ) -> MirageSandbox:
-        """Create a workspace whose memory is capped at ``memory`` MiB and whose connections the policy holds, in force
-        from its first line. It boots no image and serves no port, so an ``image`` or ``exposed_ports`` is refused
-        rather than ignored, and there is no gateway to set up. ``boot_mode`` and ``env`` have no Mirage equivalent here
-        and are ignored, as are ``cpu``, ``disk_size_gb`` and ``timeout``: a workspace has no CPU, disk or lifetime
-        limit."""
+        """A workspace boots no image and serves no port, so ``image`` and ``exposed_ports`` are refused; it has no
+        CPU, disk or lifetime limit, so ``cpu``, ``disk_size_gb`` and ``timeout`` are ignored."""
         if image is not None:
             raise ValueError("a Mirage workspace boots no image; a per-call image is unsupported")
         if exposed_ports:
@@ -154,30 +142,21 @@ class MirageSandboxProvider(SandboxProvider):
             for key, value in apply_default_attribution(dict(attribution or {})).items()
             if value is not None
         }
-        config = {
-            "command_limits": COMMAND_LIMITS,
-            **self._workspace,
-            "mounts": {"/": ROOT_MOUNT, **self._workspace.get("mounts", {})},
-            "network": network_setting(effective_policy),
-            "max_memory": memory * 1024 * 1024,
-        }
+        config = {**self._workspace, "network": network_setting(effective_policy), "max_memory": memory * 1024 * 1024}
         sandbox = MirageSandbox(self._api, workspace_id(), network_policy=effective_policy)
         made = False
         try:
             await self._api.create_workspace(sandbox.sandbox_id, config)
             made = True
-            await sandbox.exec_script(f"mkdir -p {STAGING_DIR}")
+            await sandbox.exec_script("mkdir -p /tmp")  # where agent-env stages files; a RAM root starts empty
         except BaseException as exc:
-            # A workspace the daemon made, or may have made before its answer was lost, is deleted before the create's
-            # own error or cancellation is raised; one it refused, or never heard of, wasn't made.
-            if made or not isinstance(exc, (MirageError, MirageUnreachable)):
+            # A lost answer may still have made the workspace; a refusal or no daemon didn't.
+            if made or not isinstance(exc, (MirageError, httpx.ConnectError)):
                 await _settle(self._delete_quietly(sandbox.sandbox_id))
             raise
         logger.info(
-            "Mirage workspace started: id=%s daemon=%s memory=%sMiB network=%s attribution=%s "
-            "(no CPU, disk or lifetime limit: cpu=%s disk_size_gb=%s timeout=%s ignored)",
-            sandbox.sandbox_id, self._api.url, memory, config["network"], resolved_attribution, cpu, disk_size_gb,
-            timeout,
+            "Mirage workspace started: id=%s daemon=%s memory=%sMiB network=%s attribution=%s",
+            sandbox.sandbox_id, self._api.url, memory, config["network"], resolved_attribution,
         )
         return sandbox
 
