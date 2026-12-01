@@ -527,7 +527,7 @@ def test_the_index_has_a_line_for_a_compaction_naming_its_wakes_and_pointing_at_
         "written_by": "assistant", "wakes_summarized": 3, "wakes_kept": 2, "first_kept_wake": 4}
 
 
-def _failed_v7_run(run, kind: str):
+def _failed_v7_run(run, kind: str, message: str = "APIStatusError: Error code: 502"):
     """The v7 run with wake 4's trace ending in the harness's account of why the wake failed (a harness.error span)."""
     timeline, turns = _v7_run(run)
     spans = json.loads((RECORDED / "turn_otel_v7_compaction_gpt.json").read_text())
@@ -536,7 +536,7 @@ def _failed_v7_run(run, kind: str):
                   "status": {"status_code": "ERROR"},
                   "attributes": {"gen_ai.agent.name": "harness", "gen_ai.main_agent.name": "Orchestrator",
                                  "harness.error.kind": kind, "harness.error.class": "APIStatusError",
-                                 "harness.error.message": "APIStatusError: Error code: 502", "harness.error.http_status": 502}})
+                                 "harness.error.message": message, "harness.error.http_status": 502}})
     turns[_url(timeline, 4)] = turn_events(json.dumps(spans))
     return timeline, turns
 
@@ -557,6 +557,17 @@ def test_a_wake_the_harness_says_failed_has_a_note_with_its_failure_and_an_index
     block = staged.files[INDEX_FILE][staged.files[INDEX_FILE].index("## Wake 4 "):]
     assert f"- error: the harness says the wake failed ({kind}){whose} (wakes/wake_004.jsonl:{i})" in block
     assert staged.record["harness_failures"] == [{"wake": 4, "kind": kind}]
+
+
+def test_a_long_failure_message_moves_aside_with_the_note_and_its_line_fits(run):
+    body = "upstream said: " + "x" * (3 * LINE_CHARS)
+    staged = stage_run(*_failed_v7_run(run, "gateway", message=body))
+
+    wake4 = staged.files["wakes/wake_004.jsonl"]
+    [note] = [line for line in _lines(staged.files, "wakes/wake_004.jsonl") if line.get("failure")]
+    assert "message" not in note["failure"] and note["failure"]["kind"] == "gateway"
+    assert all(len(line) <= LINE_CHARS for line in wake4.splitlines())
+    assert any(body in text.replace("\n", "") for path, text in staged.files.items() if path != "wakes/wake_004.jsonl")
 
 
 def test_a_run_whose_harness_reports_no_failure_records_none(run):

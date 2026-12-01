@@ -8,8 +8,8 @@ an aggregate of gates alone scores 1 when they all pass. A failed or missing sou
 skipped source is left out, and every source skipped, or a gate skipped, skips it.
 
 ``verifier_ids``, the older form, names its sources by their ``verifier_id`` and pools the rows of their legacy
-``verifications`` entries, as it always has: a source whose entry has no rows adds nothing. It takes none of the
-newer fields.
+``verifications`` entries, as it always has: a source whose entry has no rows adds nothing, and every source's entry
+skipped skips it. It takes none of the newer fields.
 """
 from __future__ import annotations
 
@@ -206,6 +206,9 @@ class AggregateVerifiersTaskStep(VerifierTaskStep):
                 f"Available: {list(all_verifications.keys())}"
             )
 
+        output = {"source_verifier_ids": list(self.verifier_ids)}
+        if self.verifier_ids and all(all_verifications[vid].get("skipped") is not None for vid in self.verifier_ids):
+            return Verification(skipped="every source it weighs was skipped", output=output)
         merged_results: list[dict] = []
         for vid in self.verifier_ids:
             merged_results.extend(all_verifications[vid].get("results", []))
@@ -216,7 +219,7 @@ class AggregateVerifiersTaskStep(VerifierTaskStep):
             f"AggregateVerifiers '{self.verifier_id}': merged {len(self.verifier_ids)} verifier(s), "
             f"{len(non_skipped)}/{len(merged_results)} criteria evaluated, score={score}"
         )
-        return Verification(score=score, output={"source_verifier_ids": list(self.verifier_ids)})
+        return Verification(score=score, output=output)
 
 
 def legacy_entry_writers(steps: Sequence[TaskStep]) -> dict[str, str]:

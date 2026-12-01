@@ -307,10 +307,13 @@ class _Stager:
             elif kind == "note":
                 if e.get("compaction"):
                     self.summary_writers[e["compaction"]["written_by"]] += 1
-                if e.get("failure"):
-                    self.harness_failures.append({"wake": w.n, "kind": e["failure"].get("kind")})
+                failure = e.get("failure")
+                if failure:
+                    self.harness_failures.append({"wake": w.n, "kind": failure.get("kind")})
+                    # Its message is in the note's text, which moves to a file when long; ``failure`` stays inline.
+                    failure = {k: v for k, v in failure.items() if k != "message"}
                 lines.append(_line("harness_note", w.n, turn=which, step=e.get("step"), compaction=e.get("compaction"),
-                                   failure=e.get("failure"), text=e["text"]))
+                                   failure=failure, text=e["text"]))
             elif kind == "raw":
                 lines.append(_line("trajectory_item", w.n, turn=which, item=e["event"]))
         staged = sum(len(_dumps(line).encode()) for line in lines) + side

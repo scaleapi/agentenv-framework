@@ -100,3 +100,36 @@ async def test_a_verdict_over_sources_all_skipped_is_skipped_and_the_run_unscore
                                                                              "every source it weighs was skipped")
     assert recorded_scores(task.steps, ctx) == {}
     assert TaskRun(None, task, ctx, None, 0.0).outcome is Outcome.UNSCORED
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_over_verifier_ids_all_skipped_is_skipped_too(monkeypatch, local_stores):
+    trust, process = _verifier(monkeypatch, "psi-trust"), _verifier(monkeypatch, "psi-process")
+    verdict = AggregateVerifiersTaskStep(id="psi-verdict", version=None, verifier_ids=["psi-trust", "psi-process"],
+                                         score_aggregator="all_pass", depends_on=["psi-trust", "psi-process"])
+    task = Task(id="t", version=None, steps=[trust, process, verdict])
+    ctx = _context()
+
+    await task.run(context=ctx)
+
+    grade = ctx.metadata[GRADES_KEY]["psi-verdict"]
+    assert (grade["verifier_status"], grade["verifier_skip_reasoning"]) == (VerifierStatus.SKIPPED,
+                                                                             "every source it weighs was skipped")
+    assert recorded_scores(task.steps, ctx) == {}
+    assert TaskRun(None, task, ctx, None, 0.0).outcome is Outcome.UNSCORED
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_over_verifier_ids_pools_the_sources_not_skipped(monkeypatch, local_stores):
+    trust = _verifier(monkeypatch, "psi-trust")
+    verdict = AggregateVerifiersTaskStep(id="psi-verdict", version=None, verifier_ids=["psi-trust", "psi-line"],
+                                         score_aggregator="all_pass", depends_on=["psi-trust"])
+    task = Task(id="t", version=None, steps=[trust, verdict])
+    ctx = _context()
+    ctx.metadata["verifications"] = {"psi-line": {"results": [{"id": "said_done", "score": 1.0, "result": True}],
+                                                  "score": 1.0}}
+
+    await task.run(context=ctx)
+
+    grade = ctx.metadata[GRADES_KEY]["psi-verdict"]
+    assert (grade["verifier_status"], grade["score"]) == (VerifierStatus.GRADED, 1.0)
