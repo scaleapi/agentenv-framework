@@ -31,6 +31,13 @@ def _executor_answers(monkeypatch, reply) -> None:
                         lambda **kwargs: _CLIENT(transport=httpx.MockTransport(reply), **kwargs))
 
 
+_SLEEP = asyncio.sleep
+
+
+async def _no_wait(seconds: float) -> None:
+    await _SLEEP(0)
+
+
 def _task(state: str, *parts: dict) -> httpx.Response:
     return httpx.Response(200, json={"jsonrpc": "2.0", "id": "1", "result": {
         "id": "task-1", "status": {"state": state, "message": {"role": "agent", "parts": list(parts)}}}})
@@ -69,9 +76,10 @@ async def test_a_call_that_ends_without_a_reply_is_kept_with_what_it_reported(mo
 async def test_a_call_is_listed_while_it_waits_for_its_reply_and_every_change_raises_the_version(monkeypatch):
     engine, release = _engine(), asyncio.Event()
 
-    async def replies_later(self, executor, instruction, context_id, reported):
+    async def replies_later(self, executor, instruction, context_id, call):
         await release.wait()
-        reported.append(USAGE)
+        call["usage"] = USAGE
+        self._usage_version += 1
         return "ok"
 
     monkeypatch.setattr(TriggerEngine, "_send_to_executor", replies_later)
@@ -82,6 +90,46 @@ async def test_a_call_is_listed_while_it_waits_for_its_reply_and_every_change_ra
     await call
 
     assert (waiting["version"], waiting["calls"]) == (1, [{"role": "elias", "usage": None}])
+    assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
+
+
+@pytest.mark.asyncio
+async def test_a_reply_held_past_its_time_limit_times_out_and_is_still_read_for_its_usage(monkeypatch):
+    monkeypatch.setattr(triggers_mod, "_EXECUTOR_HTTP_TIMEOUT_S", 0.05)
+    engine, release = _engine(), asyncio.Event()
+
+    async def answers_late(request: httpx.Request) -> httpx.Response:
+        await release.wait()
+        return _task("completed", {"kind": "text", "text": "late"}, {"kind": "data", "data": {"usage": USAGE}})
+
+    _executor_answers(monkeypatch, answers_late)
+    with pytest.raises(httpx.ReadTimeout):
+        await engine._call_executor({**EXECUTOR, "timeout_seconds": 0.05}, "Reply", context_id="trigger-t1")
+    late = engine.usage()
+    engine.clear()
+    release.set()
+    await asyncio.gather(*engine._executor_reads)
+
+    assert late["calls"] == [{"role": "elias", "usage": None}]
+    assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
+
+
+@pytest.mark.asyncio
+async def test_a_task_still_working_at_its_time_limit_is_none_and_still_polled_for_its_usage(monkeypatch):
+    monkeypatch.setattr(triggers_mod.asyncio, "sleep", _no_wait)
+    engine, done = _engine(), asyncio.Event()
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        if done.is_set() and b"tasks/get" in request.content:
+            return _task("completed", {"kind": "text", "text": "late"}, {"kind": "data", "data": {"usage": USAGE}})
+        return _task("working")
+
+    _executor_answers(monkeypatch, answers)
+    reply = await engine._call_executor({**EXECUTOR, "timeout_seconds": 0.0}, "Reply", context_id="trigger-t1")
+    done.set()
+    await asyncio.gather(*engine._executor_reads)
+
+    assert reply is None
     assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
 
 
