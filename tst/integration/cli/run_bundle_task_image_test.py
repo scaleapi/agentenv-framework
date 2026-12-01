@@ -53,7 +53,7 @@ def test_a_task_container_from_an_image_folder_is_built_by_the_first_run_alone(s
     root = state / "bundle"
     (root / "artifacts/task-image").mkdir(parents=True)
     (root / "artifacts/task-image/Dockerfile").write_text(
-        "FROM mirror.gcr.io/library/debian:bookworm-slim\nRUN echo built > /built\n")
+        "FROM public.ecr.aws/docker/library/debian:bookworm-slim\nRUN echo built > /built\n")
     (root / "tasks").mkdir()
     (root / "tasks/grade.json").write_text(TASK)
     builds, build = [], host_images._build

@@ -19,7 +19,7 @@ from tst.util.capabilities import missing_capability_reason
 
 pytestmark = pytest.mark.integration
 
-IMAGE = "mirror.gcr.io/library/debian:bookworm-slim"
+IMAGE = "public.ecr.aws/docker/library/debian:bookworm-slim"
 
 
 @pytest.fixture

@@ -20,7 +20,7 @@ from tst.util.proxy_bake import BAKE_RECIPE, PROXY_DIR
 
 pytestmark = [pytest.mark.integration, pytest.mark.int_test_slow]
 
-TASK_DOCKERFILE = """FROM mirror.gcr.io/library/debian:bookworm-slim
+TASK_DOCKERFILE = """FROM public.ecr.aws/docker/library/debian:bookworm-slim
 RUN mkdir -p /work && echo hello > /work/greeting.txt
 WORKDIR /work
 """

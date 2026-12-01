@@ -172,7 +172,7 @@ async def test_runs_of_an_image_artifact_build_it_once_and_teardown_leaves_it_fo
     suffix = uuid.uuid4().hex[:8]
     (local_backends / "image").mkdir()
     (local_backends / "image/Dockerfile").write_text(
-        f"FROM mirror.gcr.io/library/debian:bookworm-slim\nRUN echo {suffix} > /built\n")
+        f"FROM public.ecr.aws/docker/library/debian:bookworm-slim\nRUN echo {suffix} > /built\n")
     image = DockerImageArtifact.put_context(f"rdc4-img-{suffix}", description="a task image",
                                             context_path=str(local_backends / "image"), dockerfile_path="Dockerfile",
                                             platform=None)
