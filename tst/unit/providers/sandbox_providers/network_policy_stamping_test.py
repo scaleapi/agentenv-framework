@@ -23,6 +23,7 @@ from agent_env.providers.sandbox_providers.e2b.provider import E2BSandboxProvide
 from agent_env.providers.sandbox_providers.kosa8.provider import Kosa8SandboxProvider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandboxProvider
 from agent_env.providers.sandbox_providers.lume.provider import LumeSandboxProvider
+from agent_env.providers.sandbox_providers.mirage.provider import MirageSandboxProvider
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
 from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandboxProvider
 from agent_env.providers.sandbox_providers.sail_vm import _sdk as sail_sdk
@@ -171,6 +172,12 @@ async def _kosa8() -> Sandbox:
     return await provider.create_vm(exposed_ports=[], setup_for_gateway=False)
 
 
+async def _mirage() -> Sandbox:
+    from tst.unit.providers.sandbox_providers.mirage_fakes import URL, FakeMirage
+    provider = MirageSandboxProvider(url=URL, transport=FakeMirage().transport())
+    return await provider.create_vm(exposed_ports=[], setup_for_gateway=False)
+
+
 async def _smol_vm() -> Sandbox:
     pytest.importorskip("smol")
     from agent_env.providers.sandbox_providers.smol_vm import provider as smol_module
@@ -210,6 +217,7 @@ FACTORIES = {
     "boat": _boat,
     "agent37": _agent37,
     "kosa8": _kosa8,
+    "mirage": _mirage,
     "smol_vm": _smol_vm,
     "local": _local,
     "lume": _lume,

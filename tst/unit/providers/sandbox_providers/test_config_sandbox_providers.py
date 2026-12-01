@@ -16,6 +16,7 @@ from agent_env.providers.sandbox_providers.daytona.provider import DaytonaSandbo
 from agent_env.providers.sandbox_providers.e2b.provider import E2BSandboxProvider
 from agent_env.providers.sandbox_providers.kosa8.provider import Kosa8SandboxProvider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandboxProvider
+from agent_env.providers.sandbox_providers.mirage.provider import MirageSandboxProvider
 from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandboxProvider
 from agent_env.providers.sandbox_providers.sail_vm.provider import SailVmSandboxProvider
 from agent_env.providers.sandbox_providers.sandbox import Sandbox
@@ -386,6 +387,39 @@ def test_kosa8_missing_api_key_is_a_config_error(monkeypatch, tmp_path):
 
     with pytest.raises(ConfigError, match="requires a non-empty 'api_key'"):
         build_sandbox_provider("kosa8")
+
+
+def test_mirage_builtin_receives_its_url_token_and_a_workspace_with_interpolated_mount_secrets(monkeypatch, tmp_path):
+    cfg = _write_config(tmp_path, """
+        [sandbox.providers.mirage.config]
+        url = "http://mirage.internal:9000"
+        token = "env:MIRAGE_TEST_TOKEN"
+
+        [sandbox.providers.mirage.config.workspace.mounts."/data"]
+        vfs = "s3"
+        config = { bucket = "datasets", secret_access_key = "env:MIRAGE_TEST_S3_SECRET" }
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+    monkeypatch.setenv("MIRAGE_TEST_TOKEN", "resolved-token")
+    monkeypatch.setenv("MIRAGE_TEST_S3_SECRET", "resolved-s3-secret")
+
+    provider = build_sandbox_provider("mirage")
+
+    assert isinstance(provider, MirageSandboxProvider)
+    assert (provider._api.url, provider._api._token) == ("http://mirage.internal:9000", "resolved-token")
+    assert provider._workspace == {"mounts": {"/data": {"vfs": "s3", "config": {
+        "bucket": "datasets", "secret_access_key": "resolved-s3-secret"}}}}
+
+
+def test_mirage_unknown_key_is_a_config_error(monkeypatch, tmp_path):
+    cfg = _write_config(tmp_path, """
+        [sandbox.providers.mirage.config]
+        api_key = "not-a-mirage-key"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+
+    with pytest.raises(ConfigError, match="unknown key"):
+        build_sandbox_provider("mirage")
 
 
 def test_coreweave_builtin_receives_an_interpolated_key(monkeypatch, tmp_path):

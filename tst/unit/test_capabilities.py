@@ -213,3 +213,41 @@ def test_vercel_is_present_with_all_ambient_credential_names(monkeypatch):
         monkeypatch.setenv(name, "configured")
     _fake_vercel_config(monkeypatch, {})
     assert capabilities.remote_sandbox_is_available("vercel") is True
+
+
+def _fake_mirage_daemon(monkeypatch, outcome):
+    from types import SimpleNamespace
+
+    import httpx
+
+    monkeypatch.setattr(
+        "agent_env.providers.sandbox_providers.sandbox_provider.build_sandbox_provider",
+        lambda spec: SimpleNamespace(_api=SimpleNamespace(url="http://127.0.0.1:8765")),
+    )
+
+    def get(url, timeout):
+        assert url == "http://127.0.0.1:8765/v1/health"
+        if isinstance(outcome, Exception):
+            raise outcome
+        return httpx.Response(outcome)
+
+    monkeypatch.setattr(httpx, "get", get)
+
+
+def test_mirage_is_present_when_its_daemon_answers(monkeypatch):
+    _fake_mirage_daemon(monkeypatch, 200)
+    assert capabilities.remote_sandbox_is_available("mirage") is True
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["unhealthy", "refused"])
+def test_mirage_is_absent_when_its_daemon_doesnt_answer(monkeypatch, refused):
+    import httpx
+
+    _fake_mirage_daemon(monkeypatch, httpx.ConnectError("refused") if refused else 503)
+    assert capabilities.remote_sandbox_is_available("mirage") is False
+    assert capabilities.skip_without_remote_sandbox("mirage").kwargs["reason"] == "agentenv-capability-missing: remote_sandbox"
+
+
+def test_mirage_is_absent_when_its_config_is_refused(monkeypatch):
+    _fake_builder(monkeypatch, "mirage", ConfigError("[sandbox.providers.mirage.config] has unknown key(s): ['x']"))
+    assert capabilities.remote_sandbox_is_available("mirage") is False

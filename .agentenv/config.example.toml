@@ -49,6 +49,11 @@ agent_default = "local"   # agents too
 # api_key = "secret:kosa8_api_key"    # or "env:KOSA8_API_KEY"
 # region = "us"                       # optional: "us", "eu", "us-ash1" or "eu-hel1"
 
+# Optional Mirage workspaces, for deploy_sandbox steps (no extra; needs a running Mirage daemon):
+# [sandbox.providers.mirage.config]
+# url = "http://127.0.0.1:8765"
+# token = "secret:mirage_token"       # optional
+
 # Optional CoreWeave Sandboxes (install the 'coreweave' extra):
 # [sandbox.providers.coreweave.config]
 # api_key = "secret:cwsandbox_api_key"   # or wandb_api_key, with optional wandb_entity and wandb_project
