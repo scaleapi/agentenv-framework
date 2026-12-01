@@ -5,7 +5,7 @@
 /** How many downloads may sit inline in the bar before they collapse. */
 export const MAX_INLINE_BAR_DOWNLOADS = 2;
 
-import { type TrajectoryUrlKeys, trajectoryUrl } from './trajectory-url';
+import { type TrajectoryUrlKeys, runTrajectoryUrls } from './trajectory-url';
 
 /** The subset of a prompt-response the bar needs to label a trajectory. */
 export interface BarDownloadTrajectory extends TrajectoryUrlKeys {
@@ -25,24 +25,33 @@ export interface BarDownload {
 
 /** Build the bar's download list from a run's prompt responses.
  *  Trajectories are labelled by step_id, else prompt_id, else "Trajectory N"; a single trajectory gets the bare
- *  "Trajectory". Entries with no URI are dropped. */
+ *  "Trajectory". A response of several turns (a multi-turn prompt_agent step, an always_on step's wakes) gives one
+ *  entry per turn's trajectory, in turn order, its label naming the turn: its last turn's alone would leave the
+ *  earlier turns undownloadable. Entries with no URI are dropped. */
 export function buildBarDownloads(
   promptResponses: BarDownloadTrajectory[],
 ): BarDownload[] {
-  const withTrajectory = promptResponses.filter(pr => trajectoryUrl(pr));
+  const withTrajectory = promptResponses
+    .map(pr => ({ pr, runs: runTrajectoryUrls(pr) }))
+    .filter(({ runs }) => runs.length > 0);
   const single = withTrajectory.length === 1;
 
-  return withTrajectory.map((pr, i) => {
-    const label = single
+  return withTrajectory.flatMap(({ pr, runs }, i) => {
+    const base = single
       ? 'Trajectory'
       : pr.step_id || pr.prompt_id || `Trajectory ${i + 1}`;
-    const objectUrl = trajectoryUrl(pr) as string;
-    return {
-      key: objectUrl,
-      label,
-      title: pr.model ? `Download ${label} (${pr.model})` : `Download ${label}`,
-      objectUrl,
-    };
+    return runs.map(({ url, turn, turns }) => {
+      const label =
+        runs.length > 1 && turn !== undefined
+          ? `${base}, turn ${turn} of ${turns}`
+          : base;
+      return {
+        key: url,
+        label,
+        title: pr.model ? `Download ${label} (${pr.model})` : `Download ${label}`,
+        objectUrl: url,
+      };
+    });
   });
 }
 

@@ -4,7 +4,7 @@
  * Runner: plain TS, exits non-zero on assertion failure. From this package:
  *   npx tsx src/lib/trajectory-url.smoke.ts
  */
-import { perTurnTrajectoryUrls, trajectoryUrl } from './trajectory-url';
+import { perTurnTrajectoryUrls, runTrajectoryUrls, trajectoryUrl } from './trajectory-url';
 
 let failures = 0;
 function assert(cond: unknown, msg: string): void {
@@ -76,6 +76,42 @@ function main(): void {
       trajectoryUrl({ agent_trajectory_object_url: 42 }) === undefined,
       'a non-string URL is ignored',
     );
+  }
+
+  // The whole run, not its last turn: an always_on step's agent_trajectory_s3_uri is its last wake alone.
+  {
+    const run = runTrajectoryUrls({
+      agent_trajectory_s3_uri: 'obj://w/4.json',
+      target_agent_per_turn_trajectory_s3_uris: [
+        'obj://w/1.json',
+        null,
+        'obj://w/3.json',
+        'obj://w/4.json',
+      ],
+    });
+    assert(
+      JSON.stringify(run) ===
+        JSON.stringify([
+          { url: 'obj://w/1.json', turn: 1, turns: 4 },
+          { url: 'obj://w/3.json', turn: 3, turns: 4 },
+          { url: 'obj://w/4.json', turn: 4, turns: 4 },
+        ]),
+      'every wake in wake order, each with its turn, the failed one left out',
+    );
+    const atif = runTrajectoryUrls({
+      agent_trajectory_object_url: 'obj://atif/doc.json',
+      target_agent_per_turn_trajectory_object_urls: Array(3).fill('obj://atif/doc.json'),
+    });
+    assert(
+      atif.length === 1 && atif[0]?.url === 'obj://atif/doc.json',
+      'turns sharing one document read it once',
+    );
+    assert(
+      JSON.stringify(runTrajectoryUrls({ agent_trajectory_s3_uri: 'obj://one.json' })) ===
+        JSON.stringify([{ url: 'obj://one.json' }]),
+      'a response with no per-turn list has its one trajectory',
+    );
+    assert(runTrajectoryUrls({}).length === 0, 'no key: no trajectories');
   }
 
   if (failures > 0) {

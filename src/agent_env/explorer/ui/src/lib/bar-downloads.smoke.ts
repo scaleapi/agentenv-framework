@@ -156,6 +156,55 @@ function main(): void {
     );
   }
 
+  // An always_on step: its agent_trajectory_s3_uri is the last wake alone, so each wake gets its own download.
+  {
+    const downloads = buildBarDownloads(
+      [
+        {
+          agent_trajectory_s3_uri: 'obj://w/3',
+          target_agent_per_turn_trajectory_s3_uris: ['obj://w/1', null, 'obj://w/3'],
+          step_id: 'week',
+        },
+      ],
+    );
+    assert(
+      downloads.map(d => d.objectUrl).join(',') === 'obj://w/1,obj://w/3',
+      'every wake that stored a trajectory is downloadable, in wake order',
+    );
+    assert(
+      downloads.map(d => d.label).join('|') === 'Trajectory, turn 1 of 3|Trajectory, turn 3 of 3',
+      'each wake is labelled by its turn',
+    );
+  }
+
+  // Beside other steps the wakes keep their step's label; a single-turn step keeps its plain one.
+  {
+    const downloads = buildBarDownloads(
+      [
+        { agent_trajectory_s3_uri: 'obj://t/setup', step_id: 'setup' },
+        {
+          agent_trajectory_object_url: 'obj://w/2',
+          target_agent_per_turn_trajectory_object_urls: ['obj://w/1', 'obj://w/2'],
+          step_id: 'week',
+        },
+        {
+          agent_trajectory_s3_uri: 'obj://atif/doc',
+          target_agent_per_turn_trajectory_s3_uris: ['obj://atif/doc', 'obj://atif/doc'],
+          step_id: 'copied',
+        },
+      ],
+    );
+    assert(
+      downloads.map(d => d.label).join('|') ===
+        'setup|week, turn 1 of 2|week, turn 2 of 2|copied',
+      'a multi-turn step gives one entry per turn; turns sharing a document give one',
+    );
+    assert(
+      new Set(downloads.map(d => d.key)).size === downloads.length,
+      'keys stay unique',
+    );
+  }
+
   if (failures > 0) {
     console.error(`\n${failures} assertion(s) failed`);
     process.exit(1);

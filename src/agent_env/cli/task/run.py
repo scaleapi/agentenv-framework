@@ -117,6 +117,9 @@ def _format_prompt_response(pr) -> str:
     ]
     if pr.agent_trajectory_object_url:
         lines.append(f"  agent_trajectory_object_url: {pr.agent_trajectory_object_url}")
+    if len(urls := pr.trajectory_object_urls()) > 1:
+        lines.append(f"  trajectory_object_urls ({len(urls)}, in turn order):")
+        lines.extend(f"    - {url}" for url in urls)
     if pr.agent_trajectory_object_prefix:
         lines.append(f"  agent_trajectory_object_prefix: {pr.agent_trajectory_object_prefix}")
     if pr.agent_trajectory_file_path:

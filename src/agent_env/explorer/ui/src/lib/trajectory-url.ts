@@ -9,7 +9,8 @@ export interface TrajectoryUrlKeys {
   target_agent_per_turn_trajectory_object_urls?: unknown;
 }
 
-/** The trajectory of the response's last turn, if it has one. */
+/** The trajectory of the response's last turn, if it has one. On an always_on step that is the last wake alone:
+ *  `runTrajectoryUrls` reads the whole run. */
 export function trajectoryUrl(
   pr: TrajectoryUrlKeys | null | undefined,
 ): string | undefined {
@@ -27,4 +28,32 @@ export function perTurnTrajectoryUrls(
   return Array.isArray(urls)
     ? urls.map(url => (typeof url === 'string' && url ? url : null))
     : undefined;
+}
+
+/** One of a run's trajectories: its url, and the 1-based turn it is the trajectory of among `turns` turns (both
+ *  undefined for a response that keeps no per-turn list). */
+export interface RunTrajectory {
+  url: string;
+  turn?: number;
+  turns?: number;
+}
+
+/** Every trajectory of the response, in turn order: each turn's, skipping the turns that stored none and repeats (an
+ *  atif/1 run's turns share one document), then the last turn's url when the list lacks it. Core's
+ *  `PromptResponse.trajectory_object_urls` reads the same. */
+export function runTrajectoryUrls(
+  pr: TrajectoryUrlKeys | null | undefined,
+): RunTrajectory[] {
+  const perTurn = perTurnTrajectoryUrls(pr) ?? [];
+  const out: RunTrajectory[] = [];
+  const seen = new Set<string>();
+  perTurn.forEach((url, index) => {
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      out.push({ url, turn: index + 1, turns: perTurn.length });
+    }
+  });
+  const last = trajectoryUrl(pr);
+  if (last && !seen.has(last)) out.push({ url: last });
+  return out;
 }
