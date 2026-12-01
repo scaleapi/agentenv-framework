@@ -130,8 +130,10 @@ _DISK_HOST_MEMORY_MB = 2048
 _DISK_IDLE_TIMEOUT_S = 30 * 60
 
 
-#: The most bytes of arguments an exec sends as argv; Modal rejects one past ~48 KB. A longer one goes over stdin.
-_MAX_EXEC_ARG_BYTES = 32 * 1024
+#: The most bytes of arguments an exec sends as argv (Modal's cap is 64 KiB); a longer one goes over stdin.
+_MAX_EXEC_ARG_BYTES = 48 * 1024
+#: The size of each write of that argv to stdin.
+_STDIN_WRITE_BYTES = 32 * 1024
 #: Reads a NUL-separated argv from stdin and runs it, with no input of its own. Linux caps one argument at 128 KiB
 #: (MAX_ARG_STRLEN), so a shell's ``-c`` script goes into a file that the shell reads, removes and evals, keeping its $0
 #: and $@. Another program's ``-c`` (python3, say) is left as it is.
@@ -192,8 +194,8 @@ class ModalVmSandbox(VmSandbox):
         # sandbox reads it back, as kosa8 does through a file.
         process = await self._sb.exec.aio("bash", "-c", _FROM_STDIN, text=False)
         argv = b"".join(c.encode() + b"\0" for c in cmd)
-        for i in range(0, len(argv), _MAX_EXEC_ARG_BYTES):
-            process.stdin.write(argv[i:i + _MAX_EXEC_ARG_BYTES])
+        for i in range(0, len(argv), _STDIN_WRITE_BYTES):
+            process.stdin.write(argv[i:i + _STDIN_WRITE_BYTES])
             await process.stdin.drain.aio()
         process.stdin.write_eof()
         await process.stdin.drain.aio()

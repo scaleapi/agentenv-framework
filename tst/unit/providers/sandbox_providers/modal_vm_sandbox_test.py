@@ -73,8 +73,48 @@ async def test_exec_past_modals_arg_limit_sends_the_argv_over_stdin():
     assert captured["cmd"] == ("bash", "-c", mvs._FROM_STDIN)
     sent = b"".join(call.args[0] for call in process.stdin.write.call_args_list)
     assert sent == b"bash\0-c\0" + script.encode() + b"\0"
-    assert all(len(call.args[0]) <= mvs._MAX_EXEC_ARG_BYTES for call in process.stdin.write.call_args_list)
+    assert all(len(call.args[0]) <= mvs._STDIN_WRITE_BYTES for call in process.stdin.write.call_args_list)
     process.stdin.write_eof.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_exec_a_full_file_write_chunk_stays_plain_argv():
+    # A 32 KiB chunk of a file write (`_write_bytes_to_vm_path`) is under Modal's cap, so it goes as argv, not stdin.
+    sb = MagicMock()
+    sb.object_id = "sb-test"
+    captured: dict = {}
+
+    async def fake_exec(*cmd, text=False):
+        captured["cmd"] = cmd
+        return MagicMock()
+
+    sb.exec.aio = fake_exec
+    script = f"printf '%s' '{'A' * ModalVmSandbox._WFT_CHUNK_BYTES}' >> /tmp/f.b64"
+    await ModalVmSandbox(sb, {}).exec("bash", "-c", script)
+
+    assert captured["cmd"] == ("bash", "-c", script)
+
+
+@pytest.mark.asyncio
+async def test_exec_switches_to_stdin_just_past_the_argv_limit():
+    sb = MagicMock()
+    sb.object_id = "sb-test"
+    seen: list = []
+    process = MagicMock()
+    process.stdin.drain.aio = AsyncMock()
+
+    async def fake_exec(*cmd, text=False):
+        seen.append(cmd)
+        return process
+
+    sb.exec.aio = fake_exec
+    fixed = len(b"bash") + len(b"-c") + 2  # the two other args and their NULs/separators
+    at_limit = "x" * (mvs._MAX_EXEC_ARG_BYTES - fixed - 1)
+    await ModalVmSandbox(sb, {}).exec("bash", "-c", at_limit)
+    await ModalVmSandbox(sb, {}).exec("bash", "-c", at_limit + "xx")
+
+    assert seen[0] == ("bash", "-c", at_limit)
+    assert seen[1] == ("bash", "-c", mvs._FROM_STDIN)
 
 
 def _bash_has_mapfile_d() -> bool:
