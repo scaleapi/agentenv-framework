@@ -114,6 +114,19 @@ function main(): void {
     assert(runTrajectoryUrls({}).length === 0, 'no key: no trajectories');
   }
 
+  // A multi-turn prompt_agent step (a user-sim conversation): agent_trajectory_object_url is its last turn alone.
+  {
+    const run = runTrajectoryUrls({
+      agent_trajectory_object_url: 'obj://chat/3.json',
+      target_agent_per_turn_trajectory_object_urls: ['obj://chat/1.json', 'obj://chat/2.json', 'obj://chat/3.json'],
+    });
+    assert(
+      run.map(r => `${r.turn}/${r.turns}=${r.url}`).join('|') ===
+        '1/3=obj://chat/1.json|2/3=obj://chat/2.json|3/3=obj://chat/3.json',
+      'every turn of the conversation in turn order, the last not repeated',
+    );
+  }
+
   if (failures > 0) {
     console.error(`\n${failures} assertion(s) failed`);
     process.exit(1);

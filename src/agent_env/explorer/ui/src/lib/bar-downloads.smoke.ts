@@ -156,7 +156,19 @@ function main(): void {
     );
   }
 
-  // An always_on step: its agent_trajectory_s3_uri is the last wake alone, so each wake gets its own download.
+  // A single trajectory keeps its plain entry: no turn in the label, no turn picker.
+  {
+    const [only] = buildBarDownloads(
+      [{ agent_trajectory_s3_uri: 'obj://t/one', target_agent_per_turn_trajectory_s3_uris: ['obj://t/one'], model: 'm' }],
+    );
+    assert(
+      JSON.stringify(only) ===
+        JSON.stringify({ key: 'obj://t/one', label: 'Trajectory', title: 'Download Trajectory (m)', objectUrl: 'obj://t/one' }),
+      'a one-turn response is the same entry as a response with no per-turn list',
+    );
+  }
+
+  // An always_on step: one entry for the run. Its button downloads the last wake, the picker every wake.
   {
     const downloads = buildBarDownloads(
       [
@@ -164,45 +176,74 @@ function main(): void {
           agent_trajectory_s3_uri: 'obj://w/3',
           target_agent_per_turn_trajectory_s3_uris: ['obj://w/1', null, 'obj://w/3'],
           step_id: 'week',
+          model: 'm',
+        },
+      ],
+    );
+    assert(downloads.length === 1, 'an always_on run of several wakes is one entry');
+    const [run] = downloads;
+    assert(
+      run?.label === 'Trajectory (turn 3 of 3)' && run.objectUrl === 'obj://w/3',
+      'its button downloads the last wake, its label naming that turn',
+    );
+    assert(run?.title === 'Download Trajectory, turn 3 of 3 (m)', 'the tooltip names the turn and the model');
+    assert(
+      run?.turnPicker?.turns.map(t => `${t.label}=${t.objectUrl}`).join('|') ===
+        'turn 1 of 3=obj://w/1|turn 3 of 3=obj://w/3',
+      'the turn picker lists every wake that stored a trajectory, in wake order',
+    );
+    assert(run?.turnPicker?.label === 'Trajectory (3 turns)', 'the picker counts the run\'s turns');
+  }
+
+  // A multi-turn prompt_agent step (a user-sim conversation of 20 turns) beside a single-turn step: two entries, not 21.
+  {
+    const turns = Array.from({ length: 20 }, (_, i) => `obj://chat/${i + 1}`);
+    const downloads = buildBarDownloads(
+      [
+        { agent_trajectory_object_url: 'obj://t/setup', step_id: 'setup' },
+        {
+          agent_trajectory_object_url: turns[19],
+          target_agent_per_turn_trajectory_object_urls: turns,
+          step_id: 'converse',
         },
       ],
     );
     assert(
-      downloads.map(d => d.objectUrl).join(',') === 'obj://w/1,obj://w/3',
-      'every wake that stored a trajectory is downloadable, in wake order',
+      downloads.map(d => d.label).join('|') === 'setup|converse (turn 20 of 20)',
+      'one entry per prompt response, the conversation labelled by its last turn',
     );
+    assert(downloads[0]?.turnPicker === undefined, 'the single-turn step has no turn picker');
     assert(
-      downloads.map(d => d.label).join('|') === 'Trajectory, turn 1 of 3|Trajectory, turn 3 of 3',
-      'each wake is labelled by its turn',
+      JSON.stringify(downloads[1]?.turnPicker?.turns.map(t => t.objectUrl)) === JSON.stringify(turns) &&
+        downloads[1]?.turnPicker?.turns[0]?.label === 'turn 1 of 20' &&
+        downloads[1]?.turnPicker?.turns[0]?.title === 'Download converse, turn 1 of 20',
+      'the conversation\'s picker offers every turn, labelled "turn k of n"',
     );
+    assert(!shouldCollapseBarDownloads(downloads.length), 'two entries stay inline');
   }
 
-  // Beside other steps the wakes keep their step's label; a single-turn step keeps its plain one.
+  // A Claude Code atif/1 run's turns share one document: one plain entry, while a step of distinct turns gets a picker.
   {
     const downloads = buildBarDownloads(
       [
-        { agent_trajectory_s3_uri: 'obj://t/setup', step_id: 'setup' },
+        {
+          agent_trajectory_s3_uri: 'obj://atif/doc',
+          target_agent_per_turn_trajectory_s3_uris: ['obj://atif/doc', 'obj://atif/doc', 'obj://atif/doc'],
+          step_id: 'copied',
+        },
         {
           agent_trajectory_object_url: 'obj://w/2',
           target_agent_per_turn_trajectory_object_urls: ['obj://w/1', 'obj://w/2'],
           step_id: 'week',
         },
-        {
-          agent_trajectory_s3_uri: 'obj://atif/doc',
-          target_agent_per_turn_trajectory_s3_uris: ['obj://atif/doc', 'obj://atif/doc'],
-          step_id: 'copied',
-        },
       ],
     );
     assert(
-      downloads.map(d => d.label).join('|') ===
-        'setup|week, turn 1 of 2|week, turn 2 of 2|copied',
-      'a multi-turn step gives one entry per turn; turns sharing a document give one',
+      downloads.map(d => `${d.label}:${d.turnPicker ? d.turnPicker.turns.length : 0}`).join('|') ===
+        'copied:0|week (turn 2 of 2):2',
+      'turns sharing a document give one entry and no picker; distinct turns give a picker',
     );
-    assert(
-      new Set(downloads.map(d => d.key)).size === downloads.length,
-      'keys stay unique',
-    );
+    assert(new Set(downloads.map(d => d.key)).size === downloads.length, 'keys stay unique');
   }
 
   if (failures > 0) {

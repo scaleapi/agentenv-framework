@@ -46,7 +46,7 @@ import {
 import {
   buildBarDownloads,
   shouldCollapseBarDownloads,
-  type BarDownload,
+  type BarDownloadFile,
 } from '../lib/bar-downloads';
 import { collectedZipFiles, isAbsoluteArtifactPath } from '../lib/collected-zip-files';
 
@@ -613,7 +613,7 @@ export function TaskInstanceViewer({
   );
   const collapseBarDownloads = shouldCollapseBarDownloads(barDownloads.length);
   const runBarDownload = useCallback(
-    (download: BarDownload) => {
+    (download: BarDownloadFile) => {
       void handleDownloadTrajectory(download.objectUrl);
     },
     [handleDownloadTrajectory],
@@ -853,31 +853,94 @@ export function TaskInstanceViewer({
                       the menu's a11y tree; Radix tracks items by context, not
                       DOM parentage, so keyboard navigation is unaffected. */}
                   <div role="none" className="max-h-80 overflow-y-auto">
-                    {barDownloads.map(item => (
-                      <DropdownMenu.Item
-                        key={item.key}
-                        onSelect={() => runBarDownload(item)}
-                        title={item.title}
-                      >
-                        <Download size={12} />
-                        {item.label}
-                      </DropdownMenu.Item>
-                    ))}
+                    {barDownloads.map(item =>
+                      item.turnPicker ? (
+                        // A response of several turns is one row, its turns in a submenu.
+                        <DropdownMenu.Sub key={item.key}>
+                          <DropdownMenu.SubTrigger title={item.turnPicker.title}>
+                            <Download size={12} />
+                            {item.turnPicker.label}
+                          </DropdownMenu.SubTrigger>
+                          <DropdownMenu.SubContent>
+                            <div role="none" className="max-h-80 overflow-y-auto">
+                              {item.turnPicker.turns.map(turn => (
+                                <DropdownMenu.Item
+                                  key={turn.key}
+                                  onSelect={() => runBarDownload(turn)}
+                                  title={turn.title}
+                                >
+                                  <Download size={12} />
+                                  {turn.label}
+                                </DropdownMenu.Item>
+                              ))}
+                            </div>
+                          </DropdownMenu.SubContent>
+                        </DropdownMenu.Sub>
+                      ) : (
+                        <DropdownMenu.Item
+                          key={item.key}
+                          onSelect={() => runBarDownload(item)}
+                          title={item.title}
+                        >
+                          <Download size={12} />
+                          {item.label}
+                        </DropdownMenu.Item>
+                      ),
+                    )}
                   </div>
                 </DropdownMenu.Content>
               </DropdownMenu.Root>
             ) : (
-              barDownloads.map(item => (
-                <button
-                  key={item.key}
-                  onClick={() => runBarDownload(item)}
-                  title={item.title}
-                  className="flex items-center gap-1 px-2 py-1 rounded text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--accent)] transition-colors"
-                >
-                  <Download size={12} />
-                  {item.label}
-                </button>
-              ))
+              barDownloads.map(item =>
+                item.turnPicker ? (
+                  // A response of several turns: its button downloads the last turn, the chevron picks any turn.
+                  <div key={item.key} className="flex items-center">
+                    <button
+                      onClick={() => runBarDownload(item)}
+                      title={item.title}
+                      className="flex items-center gap-1 pl-2 pr-1 py-1 rounded-l text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--accent)] transition-colors"
+                    >
+                      <Download size={12} />
+                      {item.label}
+                    </button>
+                    <DropdownMenu.Root>
+                      <DropdownMenu.Trigger>
+                        <button
+                          title={item.turnPicker.title}
+                          aria-label={item.turnPicker.title}
+                          className="flex items-center px-1 py-1 rounded-r text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--accent)] transition-colors"
+                        >
+                          <ChevronDown size={12} />
+                        </button>
+                      </DropdownMenu.Trigger>
+                      <DropdownMenu.Content sideOffset={4} align="end">
+                        <div role="none" className="max-h-80 overflow-y-auto">
+                          {item.turnPicker.turns.map(turn => (
+                            <DropdownMenu.Item
+                              key={turn.key}
+                              onSelect={() => runBarDownload(turn)}
+                              title={turn.title}
+                            >
+                              <Download size={12} />
+                              {turn.label}
+                            </DropdownMenu.Item>
+                          ))}
+                        </div>
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Root>
+                  </div>
+                ) : (
+                  <button
+                    key={item.key}
+                    onClick={() => runBarDownload(item)}
+                    title={item.title}
+                    className="flex items-center gap-1 px-2 py-1 rounded text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--accent)] transition-colors"
+                  >
+                    <Download size={12} />
+                    {item.label}
+                  </button>
+                ),
+              )
             )}
           </div>
         </div>

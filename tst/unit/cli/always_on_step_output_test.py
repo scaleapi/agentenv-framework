@@ -50,3 +50,25 @@ def test_a_single_turn_response_lists_no_trajectories_beside_its_one():
     [lines] = _step_output_lines(SimpleNamespace(type="always_on", id="loop"), context)
 
     assert "agent_trajectory_object_url: s3://b/only.json" in lines and "trajectory_object_urls" not in lines
+
+
+def test_a_multi_turn_prompt_agent_steps_output_lists_every_turns_trajectory():
+    turns = [f"s3://b/turn-{n}.json" for n in range(1, 4)]
+    context = TaskStepContext(prompt_responses=[PromptResponse(
+        prompt_id="chat", response="Booked.", step_id="chat", agent_trajectory_object_url=turns[-1],
+        target_agent_per_turn_trajectory_object_urls=turns)])
+
+    [lines] = _step_output_lines(SimpleNamespace(type="prompt_agent", id="chat"), context)
+
+    assert f"agent_trajectory_object_url: {turns[-1]}" in lines
+    assert "trajectory_object_urls (3, in turn order):\n" + "\n".join(f"    - {u}" for u in turns) in lines
+
+
+def test_turns_sharing_one_atif_document_list_it_once():
+    context = TaskStepContext(prompt_responses=[PromptResponse(
+        prompt_id="chat", response="Booked.", step_id="chat", agent_trajectory_object_url="s3://b/atif.json",
+        target_agent_per_turn_trajectory_object_urls=["s3://b/atif.json"] * 3)])
+
+    [lines] = _step_output_lines(SimpleNamespace(type="prompt_agent", id="chat"), context)
+
+    assert "agent_trajectory_object_url: s3://b/atif.json" in lines and "trajectory_object_urls" not in lines
