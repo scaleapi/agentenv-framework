@@ -15,6 +15,11 @@ plain rubrics_verifier, and this verifier only an always_on step's prompt: a tas
 A run that kept no timeline has its turns staged the same way by position, one wake file a turn, so the judge never
 reads a trajectory as stored.
 
+A wake whose turn stored no trajectory (a turn agent-env gave up waiting on stores none, nor may a turn that failed) is
+staged from the run's record with a line saying its trajectory is missing, which the judge's prompt names too. A run
+with failed turns is judged so even when no turn stored one (``_judges_without_trajectory``); a run that failed no turn
+and stored none is refused, as rubrics_verifier refuses it.
+
 With full_app_changes (opt-in, with use_trajectory), each staged app change also carries its changed fields in full, an
 UPDATE's old and new values, an INSERT's or DELETE's whole row, from the run's ``metadata["env_changes"]`` (what a
 snapshot_env step with include_env_changes records, which the task must run after the always_on step and before this
@@ -44,7 +49,7 @@ from contextvars import ContextVar
 from typing import Any, ClassVar, Optional
 
 from agent_env.providers.sandbox_providers.sandbox import into_container
-from agent_env.task_step.context import PromptResponse, TaskStepContext
+from agent_env.task_step.context import INFRA_ERROR, PromptResponse, TaskStepContext
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.always_on import (
     ALWAYS_ON_KEY,
@@ -350,6 +355,15 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         One the user sim or the step itself broke is still scored 0 unjudged."""
         return ended_on_agent_failure(context.metadata, prompt_response.step_id)
 
+    def _judges_without_trajectory(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """A run with a turn that failed as its agent's own failure is judged with use_trajectory even when no turn
+        stored a trajectory: a turn agent-env gave up waiting on stores none, nor may a turn that failed, so a run that
+        ended on its opening wake's, or on failed turns alone, can have none. Each such turn is staged from the run's
+        record with a line saying its trajectory is missing, as any missing one is, and the judge is told. A run that
+        failed no turn and stored none is refused, as rubrics_verifier refuses it: nothing explains the gap."""
+        record = (context.metadata.get(ALWAYS_ON_KEY) or {}).get(prompt_response.step_id) or {}
+        return any(f.get("error_type") != INFRA_ERROR for f in record.get("failed_turns") or [])
+
     def _spec(self) -> JudgeOutputFormatSpec:
         """rubrics_verifier's format; for a run with agent labels or a compaction (``_CONTEXT_LOSS_RUN``), its rows also
         take ``context_loss`` and ``context_loss_evidence``."""
@@ -612,10 +626,14 @@ def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False) -> 
 
 def turns_by_position(prompt_response: PromptResponse) -> list[dict]:
     """A timeline for a run that kept none: one wake a turn, in the order the turns ran (a nudge's turn is one of its
-    own), with its trajectory and the text it was sent (the prompt response keeps each turn's, cut)."""
+    own), with its trajectory and the text it was sent (the prompt response keeps each turn's, cut). A turn sent that
+    has no entry among the trajectories (one agent-env gave up waiting on, which ended the run) is one whose
+    trajectory is missing, never left out."""
     sent = prompt_response.source_agent_per_turn_prompt_parts or []
+    urls = prompt_response.target_agent_per_turn_trajectory_object_urls or []
     timeline: list[dict] = []
-    for n, url in enumerate(prompt_response.target_agent_per_turn_trajectory_object_urls or [], 1):
+    for n in range(1, max(len(urls), len(sent)) + 1):
+        url = urls[n - 1] if n <= len(urls) else None
         parts = (sent[n - 1] if n <= len(sent) else None) or []
         text = "\n".join(p.get("text") or "" for p in parts if isinstance(p, dict) and p.get("kind") == "text")
         timeline += [{"event": "wake", "n": n, "parts_text": text},

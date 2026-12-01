@@ -6,17 +6,26 @@ and the record says, per run, which turns failed and whether the run reached its
 from __future__ import annotations
 
 import json
+from typing import Optional
 
 import pytest
 
-from agent_env.task_step.context import AgentTurnInfraError
+from agent_env.providers.sandbox_providers import sandbox_provider
+from agent_env.task_step.context import AgentTurnInfraError, DeployedAgent
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.verifiers.agent_prompt_response_verifier import (
     AgentPromptResponseVerifierTaskStep,
 )
 from agent_env.task_step.task_steps.verifiers.always_on_staging import INDEX_FILE, stage_run, wake_file
 from tst.unit.task_step.always_on_harness import Fail, Rig
-from tst.unit.task_step.test_always_on_agent_verifier import _capture, _verifier
+from tst.unit.task_step.test_always_on_agent_verifier import (
+    JUDGE_TRAJECTORY,
+    RECORDED,
+    _agent_judge,
+    _capture,
+    _Sandbox,
+    _verifier,
+)
 
 pytestmark = pytest.mark.usefixtures("local_stores")
 
@@ -71,6 +80,48 @@ async def _judged(monkeypatch, ctx) -> tuple[dict, str]:
     captured = _capture(monkeypatch, verifier)
     await verifier.execute(ctx)
     return ctx.metadata["verifications"]["rubric"], captured.get("prompt", "")
+
+
+async def _judged_with_trajectories(monkeypatch, ctx, sources: Optional[dict[str, str]] = None,
+                                    ) -> tuple[dict, str, dict[str, str]]:
+    """The always_on judge's entry for the run with use_trajectory (an agent judge, the run staged as files in its
+    sandbox), the prompt it was given, and the files staged, by their names under the run's directory. ``sources``
+    serves the trajectories the run stored (a Rig agent stores none)."""
+    verifier = _verifier(use_agent_judge=True, use_trajectory=True, agent_name="judge")
+    sandbox = _Sandbox()
+
+    class Provider:
+        async def get_sandbox(self, sandbox_id):
+            return sandbox
+
+    monkeypatch.setattr(sandbox_provider, "get_agent_sandbox_provider", lambda: Provider())
+    ctx.deployed_agents.append(DeployedAgent(agent_name="judge", api_url="http://judge.test",
+                                             a2a_url="http://judge.test", sandbox_id="sb-judge"))
+    captured = _agent_judge(monkeypatch, verifier, {**(sources or {}), "mem://judge/1.json": JUDGE_TRAJECTORY})
+    await verifier.execute(ctx)
+    [root] = {path.split("/")[3] for path in sandbox.files}
+    files = {path.split(f"/{root}/", 1)[1]: text for path, text in sandbox.files.items()}
+    return ctx.metadata["verifications"]["rubric"], captured["prompt"], files
+
+
+def _lines(text: str) -> list[dict]:
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def _missing_said(entry: dict, prompt: str, files: dict[str, str], wakes: list[int]) -> None:
+    """The run was judged (not refused, not a prompt_error) with each of ``wakes`` staged from the run's record and a
+    line saying its trajectory is missing, which the judge's prompt names too."""
+    assert entry["score"] == 1 and entry.get("skipped") is None and entry["results"][0]["id"] != "prompt_error"
+    assert entry["trajectory_staging"]["missing_trajectories"] == wakes
+    assert "## The run, wake by wake" in prompt and "## The run's files" in prompt
+    assert ("These wakes' tool calls are not in the files (their trajectory is missing or unreadable), so for them "
+            f"only the run's record is there: {', '.join(map(str, wakes))}.") in prompt
+    for n in wakes:
+        lines = _lines(files[wake_file(n)])
+        assert [line["event"] for line in lines if line["event"] in ("wake_input", "trajectory_missing")] == [
+            "wake_input", "trajectory_missing"]
+        [block] = [b for b in files[INDEX_FILE].split("\n## ") if f"· {wake_file(n)} (" in b.split("\n")[0]]
+        assert "the turn's trajectory is missing: its tool calls aren't here" in block
 
 
 async def _checked(ctx, needle: str) -> dict:
@@ -331,3 +382,84 @@ async def test_a_failed_final_check_in_still_reaches_the_run_s_end_time(monkeypa
     record = rig.record(ctx)
     assert (record["end_reason"], record["reached_scheduled_end"]) == ("end_time", True)
     assert [(f["wake"], f["error_code"]) for f in record["failed_turns"]] == [(2, "psi.model")]
+
+
+# ---- with use_trajectory, a run this judges whose failed turns stored no trajectory -----------------------------------
+
+@pytest.mark.asyncio
+async def test_an_opening_wake_agent_env_gave_up_waiting_on_is_judged_with_use_trajectory_its_trajectory_missing(
+        monkeypatch, tmp_path):
+    """A turn agent-env gave up waiting on stores no trajectory: an opening wake that did leaves the run none at all.
+    The run is judged from its record, the wake staged with a line saying its trajectory is missing."""
+    rig, ctx = await _run(monkeypatch, tmp_path, {1: TimeoutError("no answer")})
+
+    assert rig.record(ctx)["end_reason"] == "agent_turn_timeout"
+    [response] = ctx.prompt_responses
+    assert (response.target_agent_per_turn_trajectory_object_urls, response.agent_trajectory_object_url) == (None, None)
+    entry, prompt, files = await _judged_with_trajectories(monkeypatch, ctx)
+
+    _missing_said(entry, prompt, files, [1])
+    assert "its turn failed (agent_turn_timeout) and the run ended there" in prompt
+    [failed] = [line for line in _lines(files[wake_file(1)]) if line["event"] == "turn_failed"]
+    assert failed["error_type"] == "agent_turn_timeout" and not failed.get("went_on")
+
+
+@pytest.mark.asyncio
+async def test_a_run_its_failed_turns_in_a_row_ended_with_no_trajectory_stored_is_judged_with_use_trajectory(
+        monkeypatch, tmp_path):
+    dead = Fail("ContextWindowExceededError", error_type="agent_error", error_code="psi.context_full")
+    rig, ctx = await _run(monkeypatch, tmp_path, {1: dead, 2: dead, 3: dead})
+
+    assert rig.record(ctx)["end_reason"] == "agent_turn_failed"
+    assert not any(ctx.prompt_responses[0].target_agent_per_turn_trajectory_object_urls or [])
+    entry, prompt, files = await _judged_with_trajectories(monkeypatch, ctx)
+
+    _missing_said(entry, prompt, files, [1, 2, 3])
+    assert "The run was ended after 3 of the assistant's turns failed in a row." in prompt
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_went_on_after_its_failed_turns_with_no_trajectory_stored_is_judged_too(
+        monkeypatch, tmp_path):
+    """Its failed turns ended only their wakes, so the run ended at its wake cap, no error on its response: judged as
+    any run with failed turns is, though it stored no trajectory."""
+    crash = Fail("claude CLI exited with code 1")
+    rig, ctx = await _run(monkeypatch, tmp_path, {1: crash, 2: crash}, max_wakes=2)
+
+    assert rig.record(ctx)["end_reason"] == "max_wakes" and ctx.prompt_responses[0].error_type is None
+    entry, prompt, files = await _judged_with_trajectories(monkeypatch, ctx)
+
+    _missing_said(entry, prompt, files, [1, 2])
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_failed_no_turn_and_stored_no_trajectory_is_still_refused(monkeypatch, tmp_path):
+    """No failure explains the missing trajectories (an agent that keeps none, with use_trajectory set): refused, as
+    rubrics_verifier refuses it, never judged without them."""
+    _, ctx = await _run(monkeypatch, tmp_path, {})
+
+    with pytest.raises(RuntimeError, match="No trajectory available for prompt_id='ask'"):
+        await _judged_with_trajectories(monkeypatch, ctx)
+
+
+@pytest.mark.asyncio
+async def test_by_position_a_last_turn_agent_env_gave_up_waiting_on_is_a_turn_whose_trajectory_is_missing(
+        monkeypatch, tmp_path):
+    """A run that kept no timeline is staged one turn a wake from its prompt response, whose per-turn trajectories
+    have none for a turn agent-env gave up waiting on: that turn, sent but never answered, is still staged, with the
+    text it was sent and a line saying its trajectory is missing."""
+    rig, ctx = await _run(monkeypatch, tmp_path, {2: TimeoutError("no answer")})
+    del rig.record(ctx)["object_url"]
+    [response] = ctx.prompt_responses
+    response.target_agent_per_turn_trajectory_object_urls = ["s3://wakes/1.json"]
+    response.agent_trajectory_object_url = "s3://wakes/1.json"
+    assert len(response.source_agent_per_turn_prompt_parts) == 2
+
+    entry, prompt, files = await _judged_with_trajectories(
+        monkeypatch, ctx, {"s3://wakes/1.json": (RECORDED / "turn_claude_code.json").read_text()})
+
+    assert entry["trajectory_staging"]["turns_by_position"] is True
+    assert entry["trajectory_staging"]["wakes"] == 2 and entry["trajectory_staging"]["trajectories"] == 1
+    _missing_said(entry, prompt, files, [2])
+    [sent] = [line for line in _lines(files[wake_file(2)]) if line["event"] == "wake_input"]
+    assert "update 1 from the venue" in sent["text"]  # wake 2, woken by the first alert
