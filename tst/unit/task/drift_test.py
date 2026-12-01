@@ -227,7 +227,7 @@ def test_a_resume_that_ran_the_rest_is_compared_on_what_both_read():
 
     assert [(d.row, d.drift) for d in comparison.differences] == [("steps it ran", NEVER)]
     assert comparison.not_compared == [
-        "entity version of agent solver, artifact macos-15, artifact office-image and 1 more: not compared, as only one "
+        "entity version of agent solver, artifact macos-15, artifact office-image and 1 more: only one "
         "of them read it, and they didn't both run and complete the same steps: attempt 0 of first ran 2 steps and "
         "completed them, and attempt 0 of second ran 1 step and completed them"]
     assert comparison.like_for_like
@@ -242,7 +242,7 @@ def test_an_attempt_that_doesnt_record_its_steps_is_compared_on_what_both_read()
 
     assert comparison.differences == []
     assert comparison.not_compared == [
-        "entity version of artifact macos-15: not compared, as only one of them read it, and they didn't both run and "
+        "entity version of artifact macos-15: only one of them read it, and they didn't both run and "
         "complete the same steps: attempt 0 of first ran 2 steps and completed them, and attempt 0 of second doesn't "
         "record which steps it ran"]
 
@@ -277,7 +277,7 @@ def test_formats_kept_only_as_a_hash_arent_compared_and_the_listing_says_so():
     comparison = compare(_records(), _changed(change))
 
     assert comparison.differences == []
-    assert comparison.not_compared == ["trajectory formats a judge read of score: not compared, as attempt 0 of second "
+    assert comparison.not_compared == ["trajectory formats a judge read of score: attempt 0 of second "
                                        "keeps only a hash of them"]
 
 
@@ -298,7 +298,7 @@ def test_an_attempt_that_records_neither_its_prescribed_formats_nor_an_override_
     comparison = compare(_records(), _changed(change))
 
     assert comparison.differences == []
-    assert comparison.not_compared == ["trajectory formats prescribed: not compared, as attempt 0 of second records "
+    assert comparison.not_compared == ["trajectory formats prescribed: attempt 0 of second records "
                                        "neither them nor an override of them"]
 
 
@@ -308,7 +308,7 @@ def test_an_override_of_the_formats_that_isnt_a_list_is_said_to_be_so():
         records.lock.intent.overrides["trajectory_formats"] = "atif/1"
 
     assert compare(_records(), _changed(change)).not_compared == [
-        "trajectory formats prescribed: not compared, as attempt 0 of second names them by an override that isn't a "
+        "trajectory formats prescribed: attempt 0 of second names them by an override that isn't a "
         "list of formats"]
 
 
@@ -348,8 +348,8 @@ def test_a_failed_run_and_a_passing_one_differ_only_in_whether_they_completed_th
     why = ("they didn't both run and complete the same steps: attempt 0 of first ran 2 steps and completed them, and "
            "attempt 0 of second ran 2 steps and didn't complete them")
     assert comparison.not_compared == [
-        f"entity version of agent solver, artifact solver-image: not compared, as only one of them read it, and {why}",
-        f"type's package of envs multi: not compared, as only one of them used it, and {why}"]
+        f"entity version of agent solver, artifact solver-image: only one of them read it, and {why}",
+        f"type's package of envs multi: only one of them used it, and {why}"]
     assert comparison.like_for_like
 
 

@@ -247,7 +247,7 @@ def compare(a: Records, b: Records) -> Comparison:
             differences.append(Difference(row.name, key, before, after, drift, row.regrade and drift is Drift.HARD))
     not_compared = [f"{r.where} didn't finish, so what it read and the types it used beyond its steps' aren't recorded"
                     for r in (a, b) if r.lock.reads is None]
-    not_compared += [f"{row}{_listed(keys)}: not compared, as {why}" for (row, why), keys in unknown.items()]
+    not_compared += [f"{row}{_listed(keys)}: {why}" for (row, why), keys in unknown.items()]
     return Comparison(a, b, differences, not_compared)
 
 
