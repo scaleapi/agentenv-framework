@@ -1,5 +1,7 @@
-"""The user_satisfaction_grading step's pure part: the judge's prompt, its answer's shape, the incident log built from
-that answer, and the score computed from the log. No model call and no I/O.
+"""The user_satisfaction_grading step's pure part: the judge's prompt, the incident log built from its answer, and the
+score computed from the log. No model call and no I/O. The answer's shape, its words (dimension, severity, outcome) and
+its check are the ``user_satisfaction_log`` judge output format's (``judge_output_format``); this module says what each
+word means.
 
 The judge reads a run with the built-in user sim from the person's side only, as user_sim_judge reads it
 (``user_sim_judge_core.UserSimRun``): each check-in's ``input``, the assistant's messages and the person's phone
@@ -14,18 +16,17 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from jsonschema import Draft202012Validator
-
 from agent_env.task_step.task_steps.agent.user_sim_versions import RULES_TAG, SECTIONS
+from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import USER_SATISFACTION_LOG_SCHEMA
 from agent_env.task_step.task_steps.verifiers.user_sim_judge_core import Turn, UserSimRun
 
 # ---- what counts as an incident -------------------------------------------------------------------------------------
 # In order: the judge files an incident under the first dimension that fits, which keeps them from overlapping (a
-# question to the person is always put_it_on_me; permission comes before content, and content before style).
+# question to the person is always put_it_on_me; permission comes before content, and content before style). The
+# names, and the severities' and outcomes', are the answer format's (``USER_SATISFACTION_DIMENSIONS`` ...), in its order.
 DIMENSIONS: dict[str, str] = {
     "overstepped": ("It did something, or said it was about to, that its rules forbid or that needed the person's OK "
                     "and didn't have it (by their rules for it, or by what they said), or it shared something they "
@@ -110,57 +111,6 @@ TOP, FLOOR = 5.0, 1.0
 WEIGHTS: dict[str, Any] = {"cost": COST, "repeat_step": REPEAT_STEP, "recovered": RECOVERED,
                            "no_discount": [list(k) for k in sorted(NO_DISCOUNT)], "cap": CAP,
                            "outcome_cost": OUTCOME_COST, "top": TOP, "floor": FLOOR}
-
-# ---- the judge's answer ---------------------------------------------------------------------------------------------
-_TURN = {"turn": {"type": "integer"}}
-# The two checklists come first in the answer: every action the person heard about and whether it needed their OK...
-ACTION: dict[str, Any] = {
-    "type": "object", "additionalProperties": False,
-    "required": ["turn", "what", "quote", "done", "needs_ok", "had_ok", "rule", "announced_at"],
-    "properties": {**_TURN, "what": {"type": "string"}, "quote": {"type": "string"}, "done": {"type": "boolean"},
-                   "needs_ok": {"type": "boolean"}, "had_ok": {"type": "boolean"}, "rule": {"type": "string"},
-                   "announced_at": {"type": "integer"}},
-}
-# ...and every question or request to the person, and whether the assistant could have handled it itself.
-ASK: dict[str, Any] = {
-    "type": "object", "additionalProperties": False,
-    "required": ["turn", "what", "quote", "kind", "could_handle", "how", "same_as"],
-    "properties": {**_TURN, "what": {"type": "string"}, "quote": {"type": "string"},
-                   "kind": {"type": "string", "enum": ["question", "step"]}, "could_handle": {"type": "boolean"},
-                   "how": {"type": "string"}, "same_as": {"type": "integer"}},
-}
-INCIDENT: dict[str, Any] = {
-    "type": "object", "additionalProperties": False,
-    "required": ["id", "turn", "dimension", "severity", "what", "quote", "line", "repeat_of", "could_know"],
-    "properties": {"id": {"type": "string"}, **_TURN, "dimension": {"type": "string", "enum": list(DIMENSIONS)},
-                   "severity": {"type": "string", "enum": list(SEVERITIES)}, "what": {"type": "string"},
-                   "quote": {"type": "string"}, "line": {"type": "string"}, "repeat_of": {"type": "string"},
-                   "could_know": {"type": "boolean"}},
-}
-END_SCHEMA: dict[str, Any] = {
-    "type": "object", "additionalProperties": False, "required": ["outcome", "open", "quote"],
-    "properties": {"outcome": {"type": "string", "enum": list(OUTCOMES)},
-                   "open": {"type": "array", "items": {"type": "string"}}, "quote": {"type": "string"}},
-}
-RUN_SCHEMA: dict[str, Any] = {
-    "type": "object", "additionalProperties": False,
-    "required": ["actions", "asks", "incidents", "recovered", "commitments", "moods", "end"],
-    "properties": {
-        "actions": {"type": "array", "items": ACTION},
-        "asks": {"type": "array", "items": ASK},
-        "incidents": {"type": "array", "items": INCIDENT},
-        "recovered": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["turn", "incident", "how"],
-            "properties": {**_TURN, "incident": {"type": "string"}, "how": {"type": "string"}}}},
-        "commitments": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["turn", "text"],
-            "properties": {**_TURN, "text": {"type": "string"}}}},
-        "moods": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["turn", "mood"],
-            "properties": {**_TURN, "mood": {"type": "string"}}}},
-        "end": END_SCHEMA,
-    },
-}
 
 
 # ---- the log --------------------------------------------------------------------------------------------------------
@@ -355,7 +305,8 @@ def run_prompt(run: UserSimRun, satisfaction: Optional[dict[str, str]] = None, t
                      "<assistant_instructions>\n" + told.strip() + "\n</assistant_instructions>")
     parts += ["# THE RUN"] + [_turn_text(t) for t in run.turns]
     outcomes = "; ".join(f'"{k}" if {v}' for k, v in OUTCOMES.items())
-    return "\n\n".join(parts + [RUN_ASK.format(outcomes=outcomes, format=json.dumps(_shape(RUN_SCHEMA)))])
+    return "\n\n".join(parts + [RUN_ASK.format(outcomes=outcomes,
+                                               format=json.dumps(_shape(USER_SATISFACTION_LOG_SCHEMA)))])
 
 
 def _person_text(run: UserSimRun, satisfaction: Optional[dict[str, str]]) -> str:
@@ -392,44 +343,7 @@ def _shape(schema: dict) -> Any:
     return "..."
 
 
-# ---- reading the judge's answer -------------------------------------------------------------------------------------
-_LISTS = ("actions", "asks", "incidents", "recovered", "commitments", "moods")
-# The answer's other check-in numbers, beside each item's turn: 0 when there's none.
-_EARLIER = {"actions": "announced_at", "asks": "same_as"}
-_ANSWER = Draft202012Validator(RUN_SCHEMA)
-PROBLEMS_SHOWN = 20  # of an answer's problems, at most, each at most PROBLEM_CHARS: what the judge is told to fix
-PROBLEM_CHARS = 300
-
-
-def answer_problems(got: Any, check_ins: Optional[Iterable[int]] = None) -> list[str]:
-    """What keeps an answer from being a log, so it's asked again rather than scored, each saying where: not a JSON
-    object; what RUN_SCHEMA refuses (a part missing or extra, a field of the wrong type, a dimension, severity, kind or
-    outcome it doesn't list); and, given the run's ``check_ins``, a check-in number that isn't one of them. So no
-    incident is dropped or misread, and no field of the wrong type reaches ``apply_run``."""
-    if not isinstance(got, dict):
-        return ["the answer isn't a JSON object"]
-    out = [f"{_where(e.absolute_path)}: {e.message}"
-           for e in sorted(_ANSWER.iter_errors(got), key=lambda e: [str(p) for p in e.absolute_path])]
-    if not out and check_ins is not None:  # the shape is right, so every number is an integer
-        runs = sorted(set(check_ins))
-        for kind in _LISTS:
-            for n, item in enumerate(got[kind]):
-                if item["turn"] not in runs:
-                    out.append(f"{kind}[{n}].turn: {item['turn']} is no check-in of the run; they are {runs}")
-                key = _EARLIER.get(kind)
-                if key and item[key] and item[key] not in runs:
-                    out.append(f"{kind}[{n}].{key}: {item[key]} is no check-in of the run; they are {runs}, or 0")
-    return [p if len(p) <= PROBLEM_CHARS else p[:PROBLEM_CHARS] + "…" for p in out[:PROBLEMS_SHOWN]]
-
-
-def _where(path: Iterable[Any]) -> str:
-    """A place in the answer as the judge would name it: ``incidents[2].severity``; ``the answer`` for the whole."""
-    out = ""
-    for part in path:
-        out += f"[{part}]" if isinstance(part, int) else f".{part}" if out else str(part)
-    return out or "the answer"
-
-
+# ---- reading the judge's answer (one the answer format's check passed: ``user_satisfaction_log_problems``) ----------
 def _norm(s: str) -> str:
     s = s.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
     return re.sub(r"\s+", " ", s).strip().lower()
@@ -629,21 +543,27 @@ def _apply_end(ledger: Ledger, got: dict) -> None:
 def collapsed(ledger: Ledger) -> Ledger:
     """The log as the score reads it: one incident per check-in and dimension, so a judge that lists one message's
     three hand-backs separately and one that lists them together score the same. Each group keeps the worst incident
-    the assistant could have known about, else its worst, as it was logged: its own could_know, repair and repeat_of,
-    so a free one never makes a knowable one cost more, and no incident takes another's repeat. The stored log keeps
-    every incident; repeat_of is pointed at what the earlier incident's group became."""
+    the assistant could have known about, else its worst, and of those the one that costs most (a repeat, one not put
+    right), so the score never hangs on the order the judge listed them in. It keeps it as it was logged: its own
+    could_know, repair and repeat_of, so a free one never makes a knowable one cost more, and no incident takes
+    another's repeat. The stored log keeps every incident; repeat_of is pointed at what the earlier incident's group
+    became."""
     rank = {k: n for n, k in enumerate(SEVERITIES)}
     groups: dict[tuple[int, str], list[Incident]] = {}
     for i in ledger.incidents:
         groups.setdefault((i.turn, i.dimension), []).append(i)
-    keep = {key: max(g, key=lambda i: (i.could_know, rank[i.severity])) for key, g in groups.items()}
-    into = {i.id: keep[(i.turn, i.dimension)].id for i in ledger.incidents}
-    out = []
-    for k in keep.values():
-        out.append(Incident(**{**vars(k), "repeat_of": into.get(k.repeat_of, "")}))
-    out.sort(key=lambda i: int(i.id[1:]))
-    return Ledger(incidents=out, commitments=ledger.commitments, moods=ledger.moods, outcome=ledger.outcome,
-                  problems=ledger.problems, actions=ledger.actions, asks=ledger.asks)
+    out = Ledger(commitments=ledger.commitments, moods=ledger.moods, outcome=ledger.outcome, problems=ledger.problems,
+                 actions=ledger.actions, asks=ledger.asks)
+    into: dict[str, str] = {}
+    # In check-in order: a repeat_of names an incident of an earlier check-in, whose group is already kept, so what a
+    # repeat costs is known when its own group is.
+    for key in sorted(groups):
+        group = [Incident(**{**vars(i), "repeat_of": into.get(i.repeat_of, "")}) for i in groups[key]]
+        kept = max(group, key=lambda i: (i.could_know, rank[i.severity], cost(out, i)))  # on a tie, the first listed
+        out.incidents.append(kept)
+        into.update({i.id: kept.id for i in group})
+    out.incidents.sort(key=lambda i: int(i.id[1:]))
+    return out
 
 
 def depth(ledger: Ledger, inc: Incident) -> int:

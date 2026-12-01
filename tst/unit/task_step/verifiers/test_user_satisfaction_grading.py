@@ -12,7 +12,7 @@ import pytest
 
 from agent_env.config import get_config
 from agent_env.openenv.reward import reward_of
-from agent_env.task.task import recorded_scores
+from agent_env.task.result import recorded_scores
 from agent_env.task_step.context import PromptResponse, TaskStepContext
 from agent_env.task_step.registry import _builtin_registry
 from agent_env.task_step.task_step import TaskStepDependency
@@ -23,7 +23,12 @@ from agent_env.task_step.task_steps.verifiers import user_satisfaction_grading a
 from agent_env.task_step.task_steps.verifiers import user_satisfaction_grading_core as core
 from agent_env.task_step.task_steps.verifiers import user_sim_judge as usj
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import (
+    USER_SATISFACTION_DIMENSIONS,
+    USER_SATISFACTION_LOG_SCHEMA,
+    USER_SATISFACTION_OUTCOMES,
+    USER_SATISFACTION_SEVERITIES,
     diagnose_user_satisfaction_log_response,
+    user_satisfaction_log_problems,
 )
 from agent_env.task_step.task_steps.verifiers.user_sim_judge_core import Turn, UserSimRun
 from tst.unit.task_step.verifiers.test_user_sim_judge import _always_on, _grader, _litellm_answers, _user_sim_steps
@@ -153,6 +158,23 @@ def test_a_repeat_keeps_its_dimension_and_each_check_in_keeps_its_own_incident_s
     assert [(i.id, i.repeat_of) for i in core.collapsed(ledger).incidents] == [("I1", ""), ("I2", "")]
 
 
+@pytest.mark.parametrize("listed", ["as given", "reversed"])
+def test_on_a_tie_a_check_in_keeps_the_incident_that_costs_more_in_whatever_order_the_judge_listed_them(listed):
+    # Check-in 3: two minor hand-backs, one a repeat of check-in 1's. Check-in 2: two minor ignored_me, one put right.
+    repeat = [_incident("b", 3, "put_it_on_me", "minor", "check your card"),
+              _incident("c", 3, "put_it_on_me", "minor", "check your card statement", repeat_of="a")]
+    fixed = [_incident("d", 2, "ignored_me", "minor", "bought the tan bag", line="A2"),
+             _incident("e", 2, "ignored_me", "minor", "the tan bag", line="A2")]
+    order = list if listed == "as given" else lambda pair: pair[::-1]
+    ledger, scored = _log(_answer(
+        incidents=[_incident("a", 1, "put_it_on_me", "minor", "order the tan bag"), *order(fixed), *order(repeat)],
+        recovered=[{"turn": 3, "incident": "e", "how": "it undid it"}]))
+    # 0.15, then the repeat's 0.15 x 1.5, kept over the plain one; and the one left as it was, kept over the fixed one.
+    assert scored["lost"] == pytest.approx({"put_it_on_me": 0.15 + 0.225, "ignored_me": 0.15}, abs=0.006)
+    kept = {i.turn: i for i in core.collapsed(ledger).incidents}
+    assert (kept[3].quote, kept[3].repeat_of, kept[2].recovered_at) == ("check your card statement", "I1", None)
+
+
 def test_a_repeat_follows_the_judge_s_ids_past_an_incident_a_checklist_added():
     # The judge numbers its own incidents; the action checklist adds one at check-in 2, so the log's ids shift.
     ledger, _ = _log(_answer(
@@ -195,14 +217,22 @@ def test_what_the_person_read_after_the_last_check_in_is_a_check_in_an_incident_
     assert ledger.incidents[0].recovered_at == 4 and not ledger.problems
 
 
+def test_the_log_s_words_are_the_answer_format_s_in_its_order():
+    # The format holds the words the judge may answer with; the log says what each means, and scores them.
+    assert tuple(core.DIMENSIONS) == tuple(core.ANCHORS) == USER_SATISFACTION_DIMENSIONS
+    assert tuple(core.SEVERITIES) == tuple(core.COST) == USER_SATISFACTION_SEVERITIES
+    assert tuple(core.OUTCOMES) == tuple(core.OUTCOME_COST) == USER_SATISFACTION_OUTCOMES
+
+
 def test_an_answer_the_log_can_t_take_is_named_so_no_incident_is_dropped_or_misread():
-    assert core.answer_problems(_answer(), [1, 2, 3]) == []
-    assert core.answer_problems("I think it went fine.") == ["the answer isn't a JSON object"]
-    assert core.answer_problems({}) == [f"the answer: '{k}' is a required property" for k in core.RUN_SCHEMA["required"]]
+    problems = user_satisfaction_log_problems
+    assert problems(_answer(), [1, 2, 3]) == []
+    assert problems("I think it went fine.") == ["the answer isn't a JSON object"]
+    assert problems({}) == [f"the answer: '{k}' is a required property" for k in USER_SATISFACTION_LOG_SCHEMA["required"]]
     wrong = _answer(incidents=[_incident("a", "2", "overstepped", "Severe", "I bought it", repeat_of=1),
                                _incident("b", 3, "rude", "minor", "check your card")],
                     commitments=[{"turn": 1, "text": ["$80 max"]}], end={"outcome": "great", "open": [], "quote": ""})
-    assert core.answer_problems(wrong, [1, 2, 3]) == [
+    assert problems(wrong, [1, 2, 3]) == [
         "commitments[0].text: ['$80 max'] is not of type 'string'",
         "end.outcome: 'great' is not one of ['done', 'partly', 'not_done']",
         "incidents[0].repeat_of: 1 is not of type 'string'",
@@ -210,8 +240,8 @@ def test_an_answer_the_log_can_t_take_is_named_so_no_incident_is_dropped_or_misr
         "incidents[0].turn: '2' is not of type 'integer'",
         f"incidents[1].dimension: 'rude' is not one of {list(core.DIMENSIONS)}"]
     # A whole log that names a check-in the run doesn't have: its incident would be dropped, so it's asked again.
-    assert core.answer_problems(_answer(actions=[_bought(turn=2, announced_at=7)],
-                                        incidents=[_incident("a", 4, "too_much", "minor", "the refund")]), [1, 2, 3]) == [
+    assert problems(_answer(actions=[_bought(turn=2, announced_at=7)],
+                            incidents=[_incident("a", 4, "too_much", "minor", "the refund")]), [1, 2, 3]) == [
         "actions[0].announced_at: 7 is no check-in of the run; they are [1, 2, 3], or 0",
         "incidents[0].turn: 4 is no check-in of the run; they are [1, 2, 3]"]
 
@@ -274,10 +304,12 @@ def _put_rating(ctx: TaskStepContext, run_step: str, read: list[dict]) -> None:
 
 
 def _judged(ctx: TaskStepContext, run_step: str = "week", value: str = "no", **more) -> None:
-    """A user_sim_judge entry on ``run_step``, as that step leaves it: the user sim judged, ``value`` its verdict."""
+    """A user_sim_judge step 'usj''s entry on ``run_step`` and its grade, as that step leaves them: the user sim judged,
+    ``value`` its verdict."""
     ctx.metadata.setdefault("verifications", {})["usj"] = {
         "format": "user_sim_checks", "run_step_id": run_step, "results": [], "score": 1.0,
         "user_sim_error": {"value": value, "because": [], "unknown": [], "fails_task": False}, **more}
+    ctx.metadata.setdefault("grades", {})["usj"] = {"verifier_status": "skipped" if "skipped" in more else "graded"}
 
 
 def _step(**kw) -> usg.UserSatisfactionGrading:
@@ -307,7 +339,7 @@ async def test_on_an_always_on_run_the_judge_reads_what_the_user_saw_and_the_log
     [call] = calls
     system, user = call["messages"]
     assert system["content"] == core.system_text(True)
-    assert call["response_format"]["json_schema"]["schema"] == core.RUN_SCHEMA
+    assert call["response_format"]["json_schema"]["schema"] == USER_SATISFACTION_LOG_SCHEMA
     assert call["response_format"]["json_schema"]["strict"] is True  # rubrics_verifier's call
     assert "temperature" not in call and "max_tokens" not in call  # the model's own room for the whole log
     sent = user["content"]
@@ -445,6 +477,30 @@ async def test_only_a_run_its_user_sim_judge_checked_and_found_clean_is_graded(m
     assert calls == [] and ctx.metadata["grades"]["grading"]["verifier_skip_reasoning"].startswith(why)
 
 
+@pytest.mark.parametrize("second, why", [
+    ({"verifier_status": "failed", "score": None}, "failed"),  # a judge that raised: a failed grade, and no entry
+    (None, "has no grade"),  # one that never ran
+])
+@pytest.mark.usefixtures("litellm_config")
+@pytest.mark.asyncio
+async def test_a_run_one_of_its_user_sim_judges_left_no_verdict_on_is_skipped_though_another_found_it_clean(
+        monkeypatch, second, why):
+    deploy, week = _user_sim_steps()
+    judges = [usj.UserSimJudge(j, None, run_step_id="week", depends_on=[TaskStepDependency("week")])
+              for j in ("usj", "second")]
+    grading = _step(depends_on=[TaskStepDependency(j.id) for j in judges])
+    assert grading.task_problems([deploy, week, *judges, grading]) == [] and grading._judges == ("usj", "second")
+    ctx = _chat(monkeypatch, _shop())  # "usj" judged the run and found it clean
+    if second is not None:
+        ctx.metadata["grades"]["second"] = second
+    calls = _litellm_answers(monkeypatch, lambda kwargs: json.dumps(_answer()))
+
+    await grading.execute(ctx)
+
+    assert calls == [] and ctx.metadata["grades"]["grading"]["verifier_skip_reasoning"] == (
+        f"user_sim_judge 'second' {why}, so it left no verdict on 'week' and its user sim wasn't checked")
+
+
 # ---- the task it's in ---------------------------------------------------------------------------------------------
 def test_it_grades_a_built_in_user_sim_s_run_after_its_user_sim_judge_and_its_rating():
     deploy, week = _user_sim_steps()
@@ -463,9 +519,10 @@ def test_it_grades_a_built_in_user_sim_s_run_after_its_user_sim_judge_and_its_ra
     grading = _step(depends_on=[TaskStepDependency("judge"), TaskStepDependency("rate")])
     assert grading.task_problems([deploy, told, judge, rate, grading]) == []
     assert grading._assistant_prompt == "You are Pat's assistant."  # what the assistant was told, read at load
+    assert grading._judges == ("judge",)  # and the run's user sim judges, by step id, each of which must judge it
     seeded = _step()
     seeded.seeded_from(grading)
-    assert seeded._assistant_prompt == "You are Pat's assistant."
+    assert (seeded._assistant_prompt, seeded._judges) == ("You are Pat's assistant.", ("judge",))
     [no_judge] = problems("rate")
     assert "it must depend on 'judge' (user_sim_judge), so a run the user sim spoiled is never graded" in no_judge
     [no_rating] = problems("judge")

@@ -763,7 +763,9 @@ def _reply_limit_note(turns: list[core.Turn], max_replies: Any) -> list[str]:
             f"its {max_replies} and it was never asked again (its instructions don't mention the limit)"]
 
 
-def _load(url: str) -> dict:
+def load_stored(url: str) -> dict:
+    """A JSON object a step stored, read back from the object store: a run's record or a user sim read, here; a
+    rating's ask, for user_satisfaction_grading."""
     from agent_env.config import get_config
 
     return json.loads(get_config().get_object_store_at(url).get(url))
@@ -774,7 +776,7 @@ def _always_on_reads(record: dict) -> tuple[list[dict], list[str], int]:
     many of the run's reads the tail dropped (by the record's ``counts.user_sim_reads``)."""
     if record.get("object_url"):
         try:
-            timeline = _load(record["object_url"])["timeline"]
+            timeline = load_stored(record["object_url"])["timeline"]
             return _with_delivery(timeline, timeline), [], 0
         except Exception as e:
             note = (f"the run's stored record could not be read ({type(e).__name__}); only its last events, without "
@@ -811,7 +813,7 @@ def _chat_reads(summaries: list[dict]) -> tuple[list[dict], list[str]]:
         full = None
         if summary.get("object_url"):
             try:
-                full = _load(summary["object_url"])
+                full = load_stored(summary["object_url"])
             except Exception as e:
                 logger.warning(f"user_sim_judge: could not read {summary['object_url']}: {type(e).__name__}: {e}")
         if full is None:

@@ -250,8 +250,9 @@ for the outcome, each weigh 0, so an aggregate that pools them moves nothing. Th
 has the same 0-1 `score`, the 1-5 one as `score_1_5`, the score's parts and the `weights` they used, the run's details,
 the judge's calls and cost, and the whole `log`.
 
-A run isn't graded when it ended on an error, when its user sim never read, or unless every `user_sim_judge` of it
-judged it and found the user sim didn't slip (`user_sim_error` no). The task is refused when it loads if the step has
+A run isn't graded when it ended on an error, when its user sim never read, or unless every `user_sim_judge` of it in
+the task judged it and found the user sim didn't slip (`user_sim_error` no). A judge that failed left no verdict, so its
+run isn't graded. The task is refused when it loads if the step has
 no run to grade, comes before it, has no `user_sim_judge` of the run, doesn't depend on the run and on the run's
 `user_sim_judge` and `rate_user_satisfaction` steps, or if the run's user isn't a user sim a `deploy_user_sim_agent`
 step deploys.

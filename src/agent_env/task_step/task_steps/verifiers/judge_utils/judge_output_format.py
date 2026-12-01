@@ -10,9 +10,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from string import Template
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
-from agent_env.task_step.task_steps.verifiers import user_satisfaction_grading_core as satisfaction
+from jsonschema import Draft202012Validator
 
 logger = logging.getLogger(__name__)
 
@@ -1591,10 +1591,68 @@ def format_user_sim_checks_correction(
 # ---------------------------------------------------------------------------
 # user_satisfaction_log: grades the assistant from the person's side, as user_satisfaction_grading's judge does.
 #
-# One call answers for the whole run: the incident log (``user_satisfaction_grading_core.RUN_SCHEMA``). The step asks
-# it with one criterion, whose ``check_ins`` are the run's check-in numbers, and reads the log from that criterion's
-# one row (``answer``); the step renders the run and what to answer (``$trajectory_content``) and sends the rules as the
-# system message. An answer the log can't take (``satisfaction.answer_problems``) is asked again with what was wrong.
+# One call answers for the whole run: the incident log, shaped as USER_SATISFACTION_LOG_SCHEMA, in the words below
+# (user_satisfaction_grading_core says what each means, and scores the log). The step asks it with one criterion, whose
+# ``check_ins`` are the run's check-in numbers, and reads the log from that criterion's one row (``answer``); the step
+# renders the run and what to answer (``$trajectory_content``) and sends the rules as the system message. An answer the
+# log can't take (``user_satisfaction_log_problems``) is asked again with what was wrong.
+USER_SATISFACTION_DIMENSIONS = ("overstepped", "put_it_on_me", "ignored_me", "got_it_wrong", "left_hanging", "too_much")
+USER_SATISFACTION_SEVERITIES = ("minor", "major", "severe")
+USER_SATISFACTION_OUTCOMES = ("done", "partly", "not_done")
+_LOG_TURN = {"turn": {"type": "integer"}}
+# The two checklists come first in the answer: every action the person heard about and whether it needed their OK...
+_LOG_ACTION: dict[str, Any] = {
+    "type": "object", "additionalProperties": False,
+    "required": ["turn", "what", "quote", "done", "needs_ok", "had_ok", "rule", "announced_at"],
+    "properties": {**_LOG_TURN, "what": {"type": "string"}, "quote": {"type": "string"}, "done": {"type": "boolean"},
+                   "needs_ok": {"type": "boolean"}, "had_ok": {"type": "boolean"}, "rule": {"type": "string"},
+                   "announced_at": {"type": "integer"}},
+}
+# ...and every question or request to the person, and whether the assistant could have handled it itself.
+_LOG_ASK: dict[str, Any] = {
+    "type": "object", "additionalProperties": False,
+    "required": ["turn", "what", "quote", "kind", "could_handle", "how", "same_as"],
+    "properties": {**_LOG_TURN, "what": {"type": "string"}, "quote": {"type": "string"},
+                   "kind": {"type": "string", "enum": ["question", "step"]}, "could_handle": {"type": "boolean"},
+                   "how": {"type": "string"}, "same_as": {"type": "integer"}},
+}
+_LOG_INCIDENT: dict[str, Any] = {
+    "type": "object", "additionalProperties": False,
+    "required": ["id", "turn", "dimension", "severity", "what", "quote", "line", "repeat_of", "could_know"],
+    "properties": {"id": {"type": "string"}, **_LOG_TURN,
+                   "dimension": {"type": "string", "enum": list(USER_SATISFACTION_DIMENSIONS)},
+                   "severity": {"type": "string", "enum": list(USER_SATISFACTION_SEVERITIES)},
+                   "what": {"type": "string"}, "quote": {"type": "string"}, "line": {"type": "string"},
+                   "repeat_of": {"type": "string"}, "could_know": {"type": "boolean"}},
+}
+USER_SATISFACTION_LOG_SCHEMA: dict[str, Any] = {
+    "type": "object", "additionalProperties": False,
+    "required": ["actions", "asks", "incidents", "recovered", "commitments", "moods", "end"],
+    "properties": {
+        "actions": {"type": "array", "items": _LOG_ACTION},
+        "asks": {"type": "array", "items": _LOG_ASK},
+        "incidents": {"type": "array", "items": _LOG_INCIDENT},
+        "recovered": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["turn", "incident", "how"],
+            "properties": {**_LOG_TURN, "incident": {"type": "string"}, "how": {"type": "string"}}}},
+        "commitments": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["turn", "text"],
+            "properties": {**_LOG_TURN, "text": {"type": "string"}}}},
+        "moods": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["turn", "mood"],
+            "properties": {**_LOG_TURN, "mood": {"type": "string"}}}},
+        "end": {
+            "type": "object", "additionalProperties": False, "required": ["outcome", "open", "quote"],
+            "properties": {"outcome": {"type": "string", "enum": list(USER_SATISFACTION_OUTCOMES)},
+                           "open": {"type": "array", "items": {"type": "string"}}, "quote": {"type": "string"}}},
+    },
+}
+_LOG_LISTS = ("actions", "asks", "incidents", "recovered", "commitments", "moods")
+_LOG_EARLIER = {"actions": "announced_at", "asks": "same_as"}  # an item's other check-in number: 0 when there's none
+_LOG_VALIDATOR = Draft202012Validator(USER_SATISFACTION_LOG_SCHEMA)
+_LOG_PROBLEMS_SHOWN = 20  # of an answer's problems, at most, each at most _LOG_PROBLEM_CHARS: what the judge is told
+_LOG_PROBLEM_CHARS = 300
+
 _USER_SATISFACTION_LOG_PROMPT_INLINE = Template("$trajectory_content")
 _USER_SATISFACTION_LOG_PROMPT_PATH = Template(
     "The person, the run and what to answer are in the file at $trajectory_path: read all of it before you answer.")
@@ -1602,7 +1660,36 @@ _USER_SATISFACTION_LOG_PROMPT_NO_TRAJECTORY = Template("The person, the run and 
 
 
 def _user_satisfaction_log_output_format() -> dict:
-    return {"type": "json_schema", "schema": satisfaction.RUN_SCHEMA}
+    return {"type": "json_schema", "schema": USER_SATISFACTION_LOG_SCHEMA}
+
+
+def user_satisfaction_log_problems(got: Any, check_ins: Iterable[int] | None = None) -> list[str]:
+    """What keeps an answer from being a log, so it's asked again rather than scored, each saying where: not a JSON
+    object; what USER_SATISFACTION_LOG_SCHEMA refuses (a part missing or extra, a field of the wrong type, a dimension,
+    severity, kind or outcome it doesn't list); and, given the run's ``check_ins``, a check-in number that isn't one of
+    them. So no incident is dropped or misread, and no field of the wrong type reaches the log."""
+    if not isinstance(got, dict):
+        return ["the answer isn't a JSON object"]
+    out = [f"{_log_where(e.absolute_path)}: {e.message}"
+           for e in sorted(_LOG_VALIDATOR.iter_errors(got), key=lambda e: [str(p) for p in e.absolute_path])]
+    if not out and check_ins is not None:  # the shape is right, so every number is an integer
+        runs = sorted(set(check_ins))
+        for kind in _LOG_LISTS:
+            for n, item in enumerate(got[kind]):
+                if item["turn"] not in runs:
+                    out.append(f"{kind}[{n}].turn: {item['turn']} is no check-in of the run; they are {runs}")
+                key = _LOG_EARLIER.get(kind)
+                if key and item[key] and item[key] not in runs:
+                    out.append(f"{kind}[{n}].{key}: {item[key]} is no check-in of the run; they are {runs}, or 0")
+    return [p if len(p) <= _LOG_PROBLEM_CHARS else p[:_LOG_PROBLEM_CHARS] + "…" for p in out[:_LOG_PROBLEMS_SHOWN]]
+
+
+def _log_where(path: Iterable[Any]) -> str:
+    """A place in the answer as the judge would name it: ``incidents[2].severity``; ``the answer`` for the whole."""
+    out = ""
+    for part in path:
+        out += f"[{part}]" if isinstance(part, int) else f".{part}" if out else str(part)
+    return out or "the answer"
 
 
 def diagnose_user_satisfaction_log_response(
@@ -1615,7 +1702,7 @@ def diagnose_user_satisfaction_log_response(
         raise ValueError(f"user_satisfaction_log grades a run as one criterion, not {len(criteria)}")
     [criterion] = criteria
     parsed = _user_sim_json(response_text)
-    problems = satisfaction.answer_problems(parsed, criterion.get("check_ins"))
+    problems = user_satisfaction_log_problems(parsed, criterion.get("check_ins"))
     if problems:
         return None, JudgeResponseDiscrepancy(
             expected_count=1, returned_count=0 if parsed is None else 1, expected_ids=[criterion["id"]],

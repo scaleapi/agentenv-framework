@@ -23,7 +23,7 @@ The rest is fixed, and a task that sets it is refused when it loads (``PINNED``)
 format and one call for the whole run. A run's ``use_agent_judge``, ``judge_batch_size``, ``grade_up_to_turn`` or
 trajectory filter doesn't change that either (``RUN_FIXED``): the judge's rules are its system message, which an agent
 judge isn't sent. The model call, its key and base, its retries and its record (``judge_calls``) are rubrics_verifier's.
-An answer the log can't take (``user_satisfaction_grading_core.answer_problems``) is asked again with what was wrong
+An answer the log can't take (``judge_output_format.user_satisfaction_log_problems``) is asked again with what was wrong
 (the entry's ``judge_output_discrepancies``), ``DEFAULT_MAX_RETRIES`` tries in all, after which the grade fails with no
 score.
 
@@ -51,21 +51,20 @@ output.
 
 A run isn't graded, but skipped, when it ended on an error, when its user sim never read or it has no check-ins, and
 unless every user_sim_judge of it judged it and found its user sim didn't slip (``user_sim_judge.user_sim_errors``:
-``user_sim_error`` no). When the task loads it is refused without ``run_step_id``, when that step isn't an always_on or
-prompt_agent step the built-in user sim plays, when this step comes before it, when the task has no user_sim_judge of
-the run, and when this step doesn't depend on the run, on each user_sim_judge of it and on each rate_user_satisfaction
-of it.
+``user_sim_error`` no). That is each user_sim_judge of the run the task has, found when it loads: one that failed left
+only a failed grade, and one that never ran no grade, so neither left a verdict, and the run is skipped. When the task
+loads it is refused without ``run_step_id``, when that step isn't an always_on or prompt_agent step the built-in user
+sim plays, when this step comes before it, when the task has no user_sim_judge of the run, and when this step doesn't
+depend on the run, on each user_sim_judge of it and on each rate_user_satisfaction of it.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
-import json
 import logging
 from dataclasses import dataclass
 from typing import Any, ClassVar, Optional
 
-from agent_env.config import get_config
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.context import PromptResponse, StepContextError, TaskStepContext
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
@@ -78,10 +77,16 @@ from agent_env.task_step.task_steps.verifiers.user_sim_judge import (
     UserSimJudge,
     answered_calls,
     find_run,
+    load_stored,
     user_sim_errors,
 )
 from agent_env.task_step.task_steps.verifiers.user_sim_judge_core import UserSimRun
-from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
+from agent_env.task_step.task_steps.verifiers.verifier import (
+    GRADES_KEY,
+    Verification,
+    VerifierStatus,
+    VerifierTaskStep,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +142,10 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
         self.run_step_id = run_step_id
         self.judge_model = judge_model  # None: rubrics_verifier's default, the config's judge model
         self._assistant_prompt: Optional[str] = None  # the run step's system_prompt, read when the task loads
+        # The step ids of the task's user_sim_judges of the run, found when it loads: each must have judged the run (its
+        # grade says so, as a verifier id needn't be the same each time the task loads). None for a step built outside
+        # a task: then only the verdicts on the run are read.
+        self._judges: Optional[tuple[str, ...]] = None
         self._run: Optional[_ThisRun] = None
 
     # ---- settings ----------------------------------------------------------------------------------------------
@@ -178,7 +187,8 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
                          "step deploys; it grades only the built-in user sim's run")
         of_run = [s for s in steps if isinstance(s, (UserSimJudge, RateUserSatisfactionTaskStep))
                   and run_step_of(s, steps)[0] is run]
-        if not any(isinstance(s, UserSimJudge) for s in of_run):
+        self._judges = tuple(s.id for s in of_run if isinstance(s, UserSimJudge))
+        if not self._judges:
             found.append(f"{where}: the task has no user_sim_judge of '{run.id}'; add one and depend on it, so a run "
                          "the user sim spoiled is never graded")
         ancestors = _ancestor_ids(self.id, _dependency_ids(steps))
@@ -191,9 +201,11 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
         return found
 
     def seeded_from(self, written: UserSatisfactionGrading) -> None:
-        """This step is ``written`` with the run's seed filled in (``substitute_seed_in_steps``): keep what the
-        assistant was told, which ``written`` read from the task's run step; the seed is filled in when it's read."""
+        """This step is ``written`` with the run's seed filled in (``substitute_seed_in_steps``): keep what ``written``
+        read from the task when it loaded, what the assistant was told (the seed is filled in when it's read) and the
+        run's user_sim_judges."""
         self._assistant_prompt = written._assistant_prompt
+        self._judges = written._judges
 
     def criterion_rows(self) -> Optional[int]:
         return len(core.DIMENSIONS) + 1
@@ -242,7 +254,8 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
         found = find_run(context, self.run_step_id, f"{self.type} '{self.id}'", does="grade")
         entry: dict[str, Any] = {"run_step_id": found.step_id, "run_kind": found.kind,
                                  "judge_model": self._judge_model(context)}
-        skipped = found.skipped or _unchecked(user_sim_errors(context, found.step_id), found.step_id)
+        skipped = found.skipped or _unchecked(user_sim_errors(context, found.step_id), found.step_id, self._judges,
+                                              context.metadata.get(GRADES_KEY) or {})
         if skipped:
             return self._skip(skipped, entry)
         if found.response is None:
@@ -307,7 +320,7 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
         unread = read_at = None
         if rating.get("object_url"):
             try:
-                read = (await asyncio.to_thread(_stored, rating["object_url"])).get("read") or {}
+                read = (await asyncio.to_thread(load_stored, rating["object_url"])).get("read") or {}
                 unread, read_at = read.get("assistant_messages") or [], read.get("time")
             except Exception as e:
                 entry["notes"].append(f"the rating's stored ask could not be read ({type(e).__name__}): what the user "
@@ -335,9 +348,17 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
                                                system=self._this().system, cached_prefix=cached_prefix)
 
 
-def _unchecked(verdicts: dict[str, dict], run_step_id: str) -> Optional[str]:
-    """Why the run isn't graded, from its user sim judges' verdicts (``user_sim_errors``): there is none, or one didn't
-    judge the run, or one didn't find that its user sim didn't slip. None when each judged it and found it didn't."""
+def _unchecked(verdicts: dict[str, dict], run_step_id: str, judges: Optional[tuple[str, ...]],
+               grades: dict[str, dict]) -> Optional[str]:
+    """Why the run isn't graded, from its user sim judges' grades and verdicts (``user_sim_errors``): one of the task's
+    ``judges`` of the run (their step ids) failed or never ran, so it left no verdict, only a failed grade or none;
+    there is no verdict; one didn't judge the run; or one didn't find that its user sim didn't slip. None when each
+    judged it and found it didn't."""
+    for judge in judges or ():
+        status = (grades.get(judge) or {}).get("verifier_status")
+        if status not in (VerifierStatus.GRADED, VerifierStatus.SKIPPED):  # skipped: its verdict says why, below
+            return (f"user_sim_judge '{judge}' {'failed' if status else 'has no grade'}, so it left no verdict on "
+                    f"'{run_step_id}' and its user sim wasn't checked")
     if not verdicts:
         return f"no user_sim_judge verdict on '{run_step_id}': only a run whose user sim was checked is graded"
     for key, verdict in verdicts.items():
@@ -347,11 +368,6 @@ def _unchecked(verdicts: dict[str, dict], run_step_id: str) -> Optional[str]:
             return (f"user_sim_judge '{key}' found user_sim_error={verdict.get('value')}: only a run whose user sim "
                     "didn't slip is graded")
     return None
-
-
-def _stored(url: str) -> dict:
-    """A JSON object a step stored, read back from the object store."""
-    return json.loads(get_config().get_object_store_at(url).get(url))
 
 
 def _rows(scored: dict, outcome: Optional[str]) -> list[dict[str, Any]]:

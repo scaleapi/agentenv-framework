@@ -672,7 +672,7 @@ async def test_on_a_chat_run_the_judge_reads_each_stored_read_and_the_prompt_it_
     shown = run_text.split("<instructions>\n")[1].split("\n</instructions>")[0] + "\n"
     assert hashlib.sha256(shown.encode()).hexdigest() == us["prompt_sha256"]  # the prompt deploy_user_sim_agent set
     for summary in ctx.metadata["user_sim_reads"]["talk"]:
-        full = usj._load(summary["object_url"])
+        full = usj.load_stored(summary["object_url"])
         assert "<sent>\n" + full["input"].strip() + "\n</sent>" in run_text
     assert 'outcome: reply\nmessage: "make it shorter"' in run_text and "D1" not in run_text.split("</instructions>")[1]
     assert 'outcome: done\nmessage: "perfect, thanks!"' in run_text
