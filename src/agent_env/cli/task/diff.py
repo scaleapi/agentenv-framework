@@ -21,12 +21,13 @@ def diff(first: str, second: Optional[str], as_json: bool):
     """List every difference between what two attempts of a task ran, as their run records keep it, each hard, soft
     or never drift by the lock table. FIRST and SECOND each name a task instance, for its latest attempt, or one of
     its attempts as INSTANCE@EPOCH. With FIRST alone, its first attempt is compared with its latest, as a run with its
-    resume. Exits 0 when the two ran the same thing, 1 when they didn't (hard drift), 2 when they can't be compared."""
-    if second is None:
-        a, b = _first_and_latest(first)
-    else:
-        a, b = _records(first), _records(second)
-    comparison = compare(a, b)
+    resume. Exits 0 when the two ran the same thing, 1 when they didn't (hard drift), 2 when they can't be compared,
+    as when the store can't be read: so 1 is only ever a verdict."""
+    try:
+        a, b = _first_and_latest(first) if second is None else (_records(first), _records(second))
+        comparison = compare(a, b)
+    except Exception as e:
+        _fail(f"{type(e).__name__}: {e}")
     if as_json:
         click.echo(json.dumps(comparison.to_dict(), indent=2, default=str))
     else:

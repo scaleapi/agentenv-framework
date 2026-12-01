@@ -2,6 +2,7 @@
 names what it can't compare."""
 
 import asyncio
+import importlib
 import json
 
 import pytest
@@ -19,6 +20,9 @@ from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
 from tst.util import entities
+
+# The module, which the group's ``diff`` command shadows as an attribute of its package.
+diff_module = importlib.import_module("agent_env.cli.task.diff")
 
 
 class _Reads(TaskStep):
@@ -134,6 +138,16 @@ def test_what_cant_be_compared_exits_2_and_says_why(args, message):
     result = _diff(*[arg.replace("ONE", instance_id) for arg in args])
 
     assert result.exit_code == 2 and message in result.output
+
+
+def test_a_store_that_fails_exits_2_never_1_which_is_a_verdict(monkeypatch):
+    def unreachable(instance_id):
+        raise ConnectionError("the store is unreachable")
+
+    monkeypatch.setattr(diff_module, "find_task_instance", unreachable)
+    result = _diff("one", "two")
+
+    assert result.exit_code == 2 and "ConnectionError: the store is unreachable" in result.output
 
 
 def test_two_runs_of_a_task_with_different_step_params_and_a_resume_of_one():
