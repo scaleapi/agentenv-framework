@@ -27,7 +27,7 @@ from agent_env.store.routing import run_scope
 from agent_env.task_step.preflight import pinned
 from agent_env.task.outcome import FailedStep
 from agent_env.task.result import record_cancelled_run, record_run_end
-from agent_env.task.run_lock import run_recorded
+from agent_env.task.run_lock import run_recorded, step_dispatched, step_ended
 from agent_env.task.teardown import env_record_ids
 from agent_env.task.usage.ledger import entries_of
 from agent_env.task.usage.running import running_usage
@@ -671,8 +671,7 @@ class Task:
         state = self._build_scheduler_state(steps, start_step, end_step)
         if instance:
             state.epoch = instance.attempt_epoch
-        async with run_recorded(instance_id, self, steps, context, state.epoch, start_step=start_step,
-                                end_step=end_step):
+        async with run_recorded(instance_id, self, steps, context, state.epoch):
             # _drive_dag drains in-flight steps and records the failure itself if it raises.
             first_error, first_error_step_id = await self._drive_dag(
                 steps, state, total, context, instance_id,
@@ -772,6 +771,7 @@ class Task:
             started_utc = datetime.now(timezone.utc).isoformat()
             # This step's own asyncio task, so a sibling dispatched alongside it doesn't see it.
             ATTEMPT_EPOCH.set(dispatch_epoch)
+            step_dispatched(step.id)
             try:
                 with protocol_v1.authorized({url: sent for d in context.deployed_envs for url, sent in d.control_grants.items()}):
                     async with running_usage(instance_id, step.id, context):
@@ -779,6 +779,7 @@ class Task:
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
+                step_ended(step.id, exc)
                 duration = time.monotonic() - started_mono
                 fatal = getattr(step, "fail_task_on_error", True)
                 context.metadata.setdefault("failed_steps", []).append(FailedStep.from_exception(
@@ -787,6 +788,7 @@ class Task:
                 if not fatal:
                     await _heartbeat_step(step, pre_context, _store.TaskStepStatus.FAILURE, dispatch_epoch)
                 raise
+            step_ended(step.id)
             duration = time.monotonic() - started_mono
             await _heartbeat_step(step, pre_context, _store.TaskStepStatus.SUCCESS, dispatch_epoch)
             logger.info(

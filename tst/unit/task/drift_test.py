@@ -34,7 +34,7 @@ def _records(instance_id="first", epoch=0) -> Records:
                          config_selected_by="discovered", types={"task_steps": {"grade": "acme-steps"}},
                          stage=Stage.FINISHED)
     intent = RunIntent(task_id="t", task_version=1, content_hash="sha256:c", steps_hash="sha256:s",
-                       steps_run=["deploy", "score"], trajectory_formats=["atif/1"], pins={"env": {"office": 1}},
+                       trajectory_formats=["atif/1"], pins={"env": {"office": 1}},
                        roles={"solver": RoleModel("m", "run", "models.example"),
                               "judge": RoleModel("j", "config_role", "models.example")},
                        overrides={"judge_model": "j", "judge_samples": 1, "agent_sandbox": "local",
@@ -51,7 +51,8 @@ def _records(instance_id="first", epoch=0) -> Records:
              ReadRecord("agent", "solver", 2, "a2a_agent", latest=True),
              ReadRecord("artifact", "solver-image", 1, "docker_image", image_identity="registry:sha256:h1"),
              ReadRecord("artifact", "macos-15", 1, "computer")]
-    return Records(instance_id, runtime, RunLock(epoch, intent, verifiers, reads, completed=True, stage=Stage.FINISHED))
+    return Records(instance_id, runtime, RunLock(epoch, intent, verifiers, reads, steps_run=["deploy", "score"],
+                                                 completed=True, stage=Stage.FINISHED))
 
 
 def _changed(change: Callable[[Records], None]) -> Records:
@@ -66,7 +67,7 @@ def _read(records: Records, entity_id: str, **fields) -> None:
 
 def _unfinished(records: Records) -> None:
     """As a killed attempt leaves its records: started, its reads not recorded."""
-    records.lock.reads, records.lock.completed = None, None
+    records.lock.reads, records.lock.steps_run, records.lock.completed = None, None, None
     records.lock.stage = records.runtime.stage = Stage.STARTED
 
 
@@ -105,7 +106,7 @@ CASES = (
     Case("task version", _set("lock.intent.task_version", 2), (), HARD),
     Case("task content", _set("lock.intent.content_hash", "sha256:d"), (), HARD),
     Case("steps as run", _set("lock.intent.steps_hash", "sha256:t"), (), HARD),
-    Case("steps it ran", _set("lock.intent.steps_run", ["score"]), (), NEVER),
+    Case("steps it ran", _set("lock.steps_run", ["score"]), (), NEVER),
     Case("trajectory formats prescribed", _set("lock.intent.trajectory_formats", []), (), HARD),
     Case("pins", lambda r: (_unfinished(r), r.lock.intent.pins["env"].update(office=2)), ("env", "office"), HARD),
     Case("completed its steps", _set("lock.completed", False), (), NEVER),
@@ -219,29 +220,31 @@ def test_an_entity_only_one_attempt_read_is_hard_drift_when_both_ran_the_same_st
 
 def test_a_resume_that_ran_the_rest_is_compared_on_what_both_read():
     def change(records):
-        records.lock.intent.steps_run = ["score"]
+        records.lock.steps_run = ["score"]
         records.lock.reads[:] = [r for r in records.lock.reads if r.id == "office"]
 
     comparison = compare(_records(), _changed(change))
 
     assert [(d.row, d.drift) for d in comparison.differences] == [("steps it ran", NEVER)]
-    assert comparison.not_compared == ["the 4 entities only one of them read, as they didn't both run and complete the "
-                                       "same steps: attempt 0 of first ran 2 steps and completed them, and attempt 0 "
-                                       "of second ran 1 step and completed them"]
+    assert comparison.not_compared == [
+        "entity version of agent solver, artifact macos-15, artifact office-image and 1 more: not compared, as only one "
+        "of them read it, and they didn't both run and complete the same steps: attempt 0 of first ran 2 steps and "
+        "completed them, and attempt 0 of second ran 1 step and completed them"]
     assert comparison.like_for_like
 
 
 def test_an_attempt_that_doesnt_record_its_steps_is_compared_on_what_both_read():
     def change(records):
-        records.lock.intent.steps_run = None
+        records.lock.steps_run = None
         records.lock.reads.pop()
 
     comparison = compare(_records(), _changed(change))
 
-    assert [d.row for d in comparison.differences] == ["steps it ran"]
-    assert comparison.not_compared == ["the 1 entity only one of them read, as they didn't both run and complete the "
-                                       "same steps: attempt 0 of first ran 2 steps and completed them, and attempt 0 "
-                                       "of second doesn't record which steps it ran"]
+    assert comparison.differences == []
+    assert comparison.not_compared == [
+        "entity version of artifact macos-15: not compared, as only one of them read it, and they didn't both run and "
+        "complete the same steps: attempt 0 of first ran 2 steps and completed them, and attempt 0 of second doesn't "
+        "record which steps it ran"]
 
 
 def test_a_judge_that_read_more_turns_of_the_same_formats_read_the_same_thing():
@@ -274,7 +277,7 @@ def test_formats_kept_only_as_a_hash_arent_compared_and_the_listing_says_so():
     comparison = compare(_records(), _changed(change))
 
     assert comparison.differences == []
-    assert comparison.not_compared == ["the trajectory formats verifier score read in attempt 0 of second: its record "
+    assert comparison.not_compared == ["trajectory formats a judge read of score: not compared, as attempt 0 of second "
                                        "keeps only a hash of them"]
 
 
@@ -295,8 +298,18 @@ def test_an_attempt_that_records_neither_its_prescribed_formats_nor_an_override_
     comparison = compare(_records(), _changed(change))
 
     assert comparison.differences == []
-    assert comparison.not_compared == ["the trajectory formats attempt 0 of second prescribed: it records neither them "
-                                       "nor an override of them"]
+    assert comparison.not_compared == ["trajectory formats prescribed: not compared, as attempt 0 of second records "
+                                       "neither them nor an override of them"]
+
+
+def test_an_override_of_the_formats_that_isnt_a_list_is_said_to_be_so():
+    def change(records):
+        records.lock.intent.trajectory_formats = None
+        records.lock.intent.overrides["trajectory_formats"] = "atif/1"
+
+    assert compare(_records(), _changed(change)).not_compared == [
+        "trajectory formats prescribed: not compared, as attempt 0 of second names them by an override that isn't a "
+        "list of formats"]
 
 
 def test_a_change_the_overrides_made_to_a_judge_is_its_settings_hard_and_their_names_never():
@@ -332,9 +345,11 @@ def test_a_failed_run_and_a_passing_one_differ_only_in_whether_they_completed_th
     comparison = compare(first, _changed(change))
 
     assert [(d.row, d.drift) for d in comparison.differences] == [("completed its steps", NEVER)]
-    assert comparison.not_compared == ["the 2 entities only one of them read, as they didn't both run and complete the "
-                                       "same steps: attempt 0 of first ran 2 steps and completed them, and attempt 0 "
-                                       "of second ran 2 steps and didn't complete them"]
+    why = ("they didn't both run and complete the same steps: attempt 0 of first ran 2 steps and completed them, and "
+           "attempt 0 of second ran 2 steps and didn't complete them")
+    assert comparison.not_compared == [
+        f"entity version of agent solver, artifact solver-image: not compared, as only one of them read it, and {why}",
+        f"type's package of envs multi: not compared, as only one of them used it, and {why}"]
     assert comparison.like_for_like
 
 
@@ -349,10 +364,10 @@ def test_where_a_run_ran_is_soft_and_each_of_a_steps_params_is_its_own_override(
         (("agent_sandbox",), SOFT), (("sandbox",), SOFT), (("step_params", "score", "threshold"), HARD)]
 
 
-def test_overrides_of_a_roles_model_or_endpoint_are_the_role_rows_and_a_secrets_reference_is_never_drift():
+def test_an_endpoint_override_is_the_role_rows_and_soft_in_a_step_and_a_secrets_reference_is_never_drift():
     def change(records):
         records.lock.intent.overrides.update(
-            judge_model="k", litellm_base_url="other.example", litellm_api_key="env:ANOTHER_KEY",
+            litellm_base_url="other.example", litellm_api_key="env:ANOTHER_KEY",
             step_params={"score": {"threshold": 0.5, "litellm_base_url": "127.0.0.1:41234",
                                    "litellm_api_key": "env:EPISODE_KEY"}})
 
@@ -361,6 +376,23 @@ def test_overrides_of_a_roles_model_or_endpoint_are_the_role_rows_and_a_secrets_
     assert [(d.key, d.drift) for d in comparison.differences] == [
         (("litellm_api_key",), NEVER), (("step_params", "score", "litellm_api_key"), NEVER),
         (("step_params", "score", "litellm_base_url"), SOFT)]
+
+
+def test_a_model_override_is_hard_though_the_role_it_names_resolves_alike():
+    """The config names model A and the task's prompt step names B: a plain run uses B, and one given the override of
+    A uses A, though the role's model, resolved where no step names one, is A in both."""
+    def change(records):
+        records.lock.intent.overrides["agent_model"] = "A"
+    first = _records()
+    first.lock.intent.roles["solver"] = RoleModel("A", "config_role", "models.example")
+    second = _changed(change)
+    second.lock.intent.roles["solver"] = RoleModel("A", "run", "models.example")
+
+    comparison = compare(first, second)
+
+    assert [(d.row, d.key, d.drift) for d in comparison.differences] == [
+        ("role model's source", ("solver",), NEVER), ("override", ("agent_model",), HARD)]
+    assert not comparison.like_for_like
 
 
 def test_a_setting_two_judges_started_with_otherwise_is_one_difference_however_they_graded():

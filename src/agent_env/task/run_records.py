@@ -102,10 +102,10 @@ class RunRuntime:
 @dataclass
 class RunIntent:
     """What an attempt was asked to do, computed as an eval plan computes its own (``agent_env.eval.intent``): the task's
-    id, version and content hash; ``steps_hash``, of its steps as this run runs them, its seed applied; ``steps_run``,
-    the ids of the steps it was asked to run, from its start step to its end step, as a resume runs only the rest, None
-    for a record that predates it; ``trajectory_formats``, the formats beside native it prescribes to the agents whose
-    trajectories its judges read, from its overrides or else the config, None for a record that predates it; its pins;
+    id, version and content hash; ``steps_hash``, of its steps as this run runs them, its seed applied;
+    ``trajectory_formats``, the formats beside native it prescribes to the agents whose trajectories its judges read,
+    from its overrides or else the config, None for a record that predates it or when the value names them wrongly;
+    its pins;
     each role's model and endpoint host as this process's config resolves them; its overrides without secrets; and the
     result rules version."""
 
@@ -117,7 +117,6 @@ class RunIntent:
     roles: dict[str, RoleModel] = field(default_factory=dict)
     overrides: dict[str, Any] = field(default_factory=dict)
     result_rules_version: int = 0
-    steps_run: Optional[list[str]] = None
     trajectory_formats: Optional[list[str]] = None
 
     def to_dict(self) -> dict:
@@ -126,7 +125,6 @@ class RunIntent:
             "task_version": self.task_version,
             "content_hash": self.content_hash,
             "steps_hash": self.steps_hash,
-            "steps_run": None if self.steps_run is None else list(self.steps_run),
             "trajectory_formats": None if self.trajectory_formats is None else list(self.trajectory_formats),
             "pins": self.pins,
             "roles": {name: role.to_dict() for name, role in self.roles.items()},
@@ -141,7 +139,6 @@ class RunIntent:
             task_version=data["task_version"],
             content_hash=data["content_hash"],
             steps_hash=data.get("steps_hash", ""),
-            steps_run=None if data.get("steps_run") is None else list(data["steps_run"]),
             trajectory_formats=None if data.get("trajectory_formats") is None else list(data["trajectory_formats"]),
             pins=data.get("pins") or {},
             roles={name: RoleModel.from_dict(role) for name, role in (data.get("roles") or {}).items()},
@@ -199,13 +196,16 @@ class ReadRecord:
 @dataclass
 class RunLock:
     """What an attempt was asked to do (``intent``) and what it resolved: each verifier's record by step id, and, once
-    ``finished``, every entity version it read (``reads``), children included, and whether it ``completed`` the steps
-    it was asked to run, none failing it, raising or tolerated, and no cancel; both None while ``started``."""
+    ``finished``, every entity version it read (``reads``), children included; the ids of the steps it ran
+    (``steps_run``), in the task's order, a retry's included, as a resume runs only the rest; and whether it
+    ``completed`` them, each reaching its end, a verdict that fails its step included; each None while ``started``,
+    and the last two for a record without them."""
 
     attempt_epoch: int
     intent: RunIntent
     verifiers: dict[str, VerifierRecord] = field(default_factory=dict)
     reads: Optional[list[ReadRecord]] = None
+    steps_run: Optional[list[str]] = None
     completed: Optional[bool] = None
     stage: Stage | str = Stage.STARTED
     record_version: int = RUN_RECORD_VERSION
@@ -223,6 +223,7 @@ class RunLock:
             "resolved": {
                 "verifiers": {step_id: verifier.to_dict() for step_id, verifier in self.verifiers.items()},
                 "reads": None if self.reads is None else [read.to_dict() for read in self.reads],
+                "steps_run": None if self.steps_run is None else list(self.steps_run),
                 "completed": self.completed,
             },
         }
@@ -237,6 +238,7 @@ class RunLock:
             verifiers={step_id: VerifierRecord.from_dict(verifier)
                        for step_id, verifier in (resolved.get("verifiers") or {}).items()},
             reads=None if reads is None else [ReadRecord.from_dict(read) for read in reads],
+            steps_run=None if resolved.get("steps_run") is None else list(resolved["steps_run"]),
             completed=resolved.get("completed"),
             stage=_stage(data.get("stage", Stage.STARTED)),
             record_version=data.get("record_version", RUN_RECORD_VERSION),

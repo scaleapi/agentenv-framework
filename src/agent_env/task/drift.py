@@ -8,13 +8,16 @@ version was asked for. Every field of the records is in a row or in ``NOT_COMPAR
 An image's identity, not its artifact's version, says whether it changed: an image read at another version with the same
 identity is the same image, so its version's change is ``never``. A row that reports a thing added or removed, a
 verifier, a role, a plugin or an entity read, is the only one that does; the rows of that thing's other fields compare
-it only where both attempts have it. An entity only one attempt read is a difference only when both ran the same steps
-(``RunIntent.steps_run``) and completed them (``RunLock.completed``): a resume runs only the rest, which read less, and
-a run that failed stopped short of what the other read, so what one didn't read isn't compared.
+it only where both attempts have it. An entity only one attempt read, or a type only one used, is a difference only when
+both ran the same steps (``RunLock.steps_run``) and completed them (``RunLock.completed``): a resume runs only the rest,
+which read less, and a run that failed stopped short of what the other read. A step that reads only on some data, as a
+user simulator's judge that skips with no graded turns doesn't read its agent, is the limit of that rule.
 
-An override is compared by what it changes: the role rows compare a role's model and endpoint as they resolve, so
-the overrides naming them aren't listed again; one naming a secret, as an API key's reference, is never drift; one of
-where a run's sandboxes run is soft, as is an endpoint a step's ``step_params`` name.
+An override is compared by what it changes: one naming a secret, as an API key's reference, is never drift; one of where
+a run's sandboxes run, and an endpoint, are soft, as a role's endpoint host is, which the role rows compare as it
+resolves; any other is hard, a role's model among them, which the role rows can't tell from a step's own.
+
+What a row can't compare it says why in the comparison's ``not_compared``.
 
 A verifier's settings record how its grading went beside what it graded with: which trajectory formats its judge read,
 the host its calls reached and which settings a run's overrides changed, and where its judge ran. Those aren't settings:
@@ -30,7 +33,7 @@ from enum import StrEnum
 from functools import cached_property
 from typing import Any, Callable, Mapping, Optional
 
-from agent_env.config.model import RUN_ENDPOINT_KEYS, RUN_MODEL_KEYS
+from agent_env.config.model import RUN_ENDPOINT_OVERRIDES
 from agent_env.plugins import TASK_STEPS
 from agent_env.task.run_records import RunLock, RunRuntime, Stage, registry_name
 from agent_env.task.store import TaskInstance
@@ -51,9 +54,6 @@ Key = tuple[str, ...]
 _STEP_PARAMS = "step_params"
 # The override of the trajectory formats a run prescribes, which the intent's own row compares as resolved.
 _TRAJECTORY_FORMATS = "trajectory_formats"
-_ENDPOINT_OVERRIDES = frozenset(key for keys in RUN_ENDPOINT_KEYS.values() for key in keys)
-# A run's overrides of each role's model and endpoint, which the role rows compare as they resolve.
-_ROLE_OVERRIDES = frozenset(RUN_MODEL_KEYS.values()) | _ENDPOINT_OVERRIDES
 # What a verifier's settings record that isn't what it graded with, each compared by a row of its own.
 _NOT_GRADING_SETTINGS = GRADING_EVIDENCE_SETTINGS | PLACEMENT_SETTINGS
 # The registry of the types an attempt records from its start, its steps'; the others it records once it finishes.
@@ -142,11 +142,15 @@ class Records:
     @cached_property
     def prescribed_formats(self) -> Optional[tuple[str, ...]]:
         """The trajectory formats the attempt prescribed, or, for one recorded before they were, its own override of
-        them; None when it records neither."""
+        them; None when it records neither, or names them by an override that isn't a list of them."""
         intent = self.lock.intent
         formats = intent.trajectory_formats if intent.trajectory_formats is not None else intent.overrides.get(
             _TRAJECTORY_FORMATS)
         return tuple(formats) if isinstance(formats, list) else None
+
+    @property
+    def where(self) -> str:
+        return f"attempt {self.attempt_epoch} of {self.instance_id}"
 
     @cached_property
     def entities(self) -> frozenset[Key]:
@@ -177,8 +181,8 @@ class Difference:
 
 @dataclass(frozen=True)
 class Comparison:
-    """Every difference between attempts ``a`` and ``b``, in lock-table order, and what couldn't be compared, as what
-    an attempt that didn't finish read."""
+    """Every difference between attempts ``a`` and ``b``, in lock-table order, and what couldn't be compared and why,
+    as what an attempt that didn't finish read."""
 
     a: Records
     b: Records
@@ -208,8 +212,8 @@ class Comparison:
 class _Row:
     """A lock-table row: the record ``fields`` it covers, as ``Class.field``, none for a row of part of a field another
     row covers, as how a verifier's grading went; its class; its values in an attempt's records by key, None when the
-    attempt didn't record them; and, for a row whose class or reach depends on the key, ``classify`` and
-    ``compared``."""
+    attempt didn't record them; and, for a row whose class or reach depends on the key, ``classify``, ``compared``, for
+    a key it leaves to another row, and ``unknown``, why a key can't be compared, which the comparison says."""
 
     name: str
     fields: tuple[str, ...]
@@ -218,17 +222,22 @@ class _Row:
     regrade: bool = False
     classify: Optional[Callable[[Key, Records, Records], Drift]] = None
     compared: Optional[Callable[[Key, Records, Records], bool]] = None
+    unknown: Optional[Callable[[Key, Records, Records], Optional[str]]] = None
 
 
 def compare(a: Records, b: Records) -> Comparison:
-    """Every difference between the records of attempts ``a`` and ``b``, each classed by its lock-table row."""
+    """Every difference between the records of attempts ``a`` and ``b``, each classed by its lock-table row, and each
+    key a row couldn't compare, by why."""
     differences: list[Difference] = []
-    unread = [records for records in (a, b) if records.lock.reads is None]
+    unknown: dict[tuple[str, str], list[Key]] = {}
     for row in ROWS:
         old, new = row.values(a), row.values(b)
         if old is None or new is None:
             continue
         for key in sorted(old.keys() | new.keys()):
+            if row.unknown is not None and (why := row.unknown(key, a, b)):
+                unknown.setdefault((row.name, why), []).append(key)
+                continue
             if row.compared is not None and not row.compared(key, a, b):
                 continue
             before, after = old.get(key), new.get(key)
@@ -236,46 +245,53 @@ def compare(a: Records, b: Records) -> Comparison:
                 continue
             drift = row.classify(key, a, b) if row.classify is not None else row.drift
             differences.append(Difference(row.name, key, before, after, drift, row.regrade and drift is Drift.HARD))
-    not_compared = [f"attempt {r.attempt_epoch} of {r.instance_id} didn't finish, so what it read and the types it "
-                    "used beyond its steps' aren't recorded" for r in unread]
-    if not unread and not _same_steps(a, b) and (only := _read(a) ^ _read(b)):
-        not_compared.append(f"the {len(only)} entit{'y' if len(only) == 1 else 'ies'} only one of them read, as they "
-                            f"didn't both run and complete the same steps: {_ran(a)}, and {_ran(b)}")
-    not_compared += [f"the trajectory formats attempt {r.attempt_epoch} of {r.instance_id} prescribed: it records "
-                     "neither them nor an override of them" for r in (a, b) if r.prescribed_formats is None]
-    graded_both = _graded(a).keys() & _graded(b).keys()
-    not_compared += [f"the trajectory formats verifier {step} read in attempt {r.attempt_epoch} of {r.instance_id}: "
-                     "its record keeps only a hash of them" for r in (a, b)
-                     for step in sorted(graded_both - r.formats_read.keys())]
+    not_compared = [f"{r.where} didn't finish, so what it read and the types it used beyond its steps' aren't recorded"
+                    for r in (a, b) if r.lock.reads is None]
+    not_compared += [f"{row}{_listed(keys)}: not compared, as {why}" for (row, why), keys in unknown.items()]
     return Comparison(a, b, differences, not_compared)
 
 
-def _read(records: Records) -> frozenset[Key]:
-    return records.entities
+def _listed(keys: list[Key]) -> str:
+    shown = [" ".join(key) for key in keys if key]
+    if not shown:
+        return ""
+    more = f" and {len(shown) - 3} more" if len(shown) > 3 else ""
+    return f" of {', '.join(shown[:3])}{more}"
 
 
 def _same_steps(a: Records, b: Records) -> bool:
     """Whether both attempts ran the same steps, and each completed them."""
-    return (a.lock.intent.steps_run is not None and a.lock.intent.steps_run == b.lock.intent.steps_run
+    return (a.lock.steps_run is not None and a.lock.steps_run == b.lock.steps_run
             and a.lock.completed is True and b.lock.completed is True)
 
 
-def _read_by_both(key: Key, a: Records, b: Records) -> bool:
-    return key in _read(a) and key in _read(b)
-
-
-def _read_by_both_or_same_steps(key: Key, a: Records, b: Records) -> bool:
-    return _same_steps(a, b) or _read_by_both(key, a, b)
-
-
 def _ran(records: Records) -> str:
-    steps, completed = records.lock.intent.steps_run, records.lock.completed
-    where = f"attempt {records.attempt_epoch} of {records.instance_id}"
+    steps = records.lock.steps_run
     if steps is None:
-        return f"{where} doesn't record which steps it ran"
-    ran = f"{where} ran {len(steps)} step{'s' * (len(steps) != 1)}"
-    return (f"{ran} and completed them" if completed is True else f"{ran} and didn't complete them"
-            if completed is False else f"{ran} and doesn't record whether it completed them")
+        return f"{records.where} doesn't record which steps it ran"
+    ran = f"{records.where} ran {len(steps)} step{'s' * (len(steps) != 1)}"
+    return f"{ran} and completed them" if records.lock.completed else f"{ran} and didn't complete them"
+
+
+def _one_sided(read: str) -> Callable[[Key, Records, Records], Optional[str]]:
+    """Why a key only one attempt has, as an entity it read, isn't compared: they didn't both run and complete the same
+    steps, so one may not have reached what read it."""
+    def why(key: Key, a: Records, b: Records) -> Optional[str]:
+        if (key in _has(read, a)) == (key in _has(read, b)) or _same_steps(a, b):
+            return None
+        return (f"only one of them {read} it, and they didn't both run and complete the same steps: {_ran(a)}, and "
+                f"{_ran(b)}")
+    return why
+
+
+def _has(read: str, records: Records) -> Any:
+    return records.entities if read == "read" else _types(records)
+
+
+def _read_by_both(key: Key, a: Records, b: Records) -> bool:
+    """Another row of what an attempt read than its version compares an entity both read; the version's row reports
+    one only one read."""
+    return key in a.entities and key in b.entities
 
 
 def _one(value: Any) -> dict[Key, Any]:
@@ -291,24 +307,30 @@ def _version_drift(key: Key, a: Records, b: Records) -> Drift:
     return Drift.NEVER if identities[0] and identities[0] == identities[1] else Drift.HARD
 
 
-def _types_recorded(key: Key, a: Records, b: Records) -> bool:
-    """A step type is recorded from an attempt's start, any other type once it finishes, from what it read: so one
-    only one attempt used is a difference only where an entity only one read is."""
-    if key[0] == _STEP_TYPES:
-        return True
-    return a.finished and b.finished and (_same_steps(a, b) or (key in _types(a) and key in _types(b)))
-
-
 def _types(records: Records) -> dict[Key, Any]:
     return {(group, name): found for group, types in records.runtime.types.items() for name, found in types.items()}
 
 
+def _types_recorded(key: Key, a: Records, b: Records) -> bool:
+    """A step type is recorded from an attempt's start, any other type once it finishes, which an attempt that didn't
+    finish says it hasn't."""
+    return key[0] == _STEP_TYPES or (a.finished and b.finished)
+
+
+def _types_one_sided(key: Key, a: Records, b: Records) -> Optional[str]:
+    return None if key[0] == _STEP_TYPES or not (a.finished and b.finished) else _one_sided("used")(key, a, b)
+
+
+def _both_recorded(of: Callable[[RunLock], Any]) -> Callable[[Key, Records, Records], bool]:
+    return lambda key, a, b: of(a.lock) is not None and of(b.lock) is not None
+
+
 def _overrides(records: Records) -> dict[Key, Any]:
     """The run's overrides by name, each of a step's ``step_params`` by the step's id and its name, but those another
-    row compares: each role's model and endpoint, and the trajectory formats."""
+    row compares as they resolve: an endpoint, by the role rows, and the trajectory formats."""
     values: dict[Key, Any] = {}
     for name, value in records.lock.intent.overrides.items():
-        if name == _TRAJECTORY_FORMATS or name in _ROLE_OVERRIDES:
+        if name == _TRAJECTORY_FORMATS or name in RUN_ENDPOINT_OVERRIDES:
             continue
         if name == _STEP_PARAMS and isinstance(value, Mapping):
             for step, params in value.items():
@@ -322,12 +344,12 @@ def _overrides(records: Records) -> dict[Key, Any]:
 
 
 def _override_drift(key: Key, a: Records, b: Records) -> Drift:
-    """A secret's reference is never drift, where a run's sandboxes run and the endpoint a step names are soft, and
+    """A secret's reference is never drift; where a run's sandboxes run, and an endpoint a step names, are soft; and
     anything else an override changes is hard."""
-    name = key[-1]
+    in_step, name = key[0] == _STEP_PARAMS and len(key) == 3, key[-1]
     if redacted_key(name):
         return Drift.NEVER
-    if (len(key) == 1 and name in SANDBOX_OVERRIDE_KEYS) or (len(key) == 3 and name in _ENDPOINT_OVERRIDES):
+    if (name in RUN_ENDPOINT_OVERRIDES) if in_step else (name in SANDBOX_OVERRIDE_KEYS):
         return Drift.SOFT
     return Drift.HARD
 
@@ -387,12 +409,20 @@ def _either_unread(key: Key, a: Records, b: Records) -> bool:
     return a.lock.reads is None or b.lock.reads is None
 
 
-def _formats_known(key: Key, a: Records, b: Records) -> bool:
-    return key[0] in a.formats_read and key[0] in b.formats_read
+def _prescription_unknown(key: Key, a: Records, b: Records) -> Optional[str]:
+    whys = [f"{r.where} " + ("names them by an override that isn't a list of formats"
+                             if r.lock.intent.overrides.get(_TRAJECTORY_FORMATS) is not None
+                             else "records neither them nor an override of them")
+            for r in (a, b) if r.prescribed_formats is None]
+    return "; ".join(whys) or None
 
 
-def _prescriptions_known(key: Key, a: Records, b: Records) -> bool:
-    return a.prescribed_formats is not None and b.prescribed_formats is not None
+def _formats_unknown(key: Key, a: Records, b: Records) -> Optional[str]:
+    step = key[0]
+    if step not in _graded(a) or step not in _graded(b):
+        return None
+    whys = [f"{r.where} keeps only a hash of them" for r in (a, b) if step not in r.formats_read]
+    return "; ".join(whys) or None
 
 
 ROWS: tuple[_Row, ...] = (
@@ -400,15 +430,16 @@ ROWS: tuple[_Row, ...] = (
     _Row("task version", ("RunIntent.task_version",), Drift.HARD, lambda r: _one(r.lock.intent.task_version)),
     _Row("task content", ("RunIntent.content_hash",), Drift.HARD, lambda r: _one(r.lock.intent.content_hash)),
     _Row("steps as run", ("RunIntent.steps_hash",), Drift.HARD, lambda r: _one(r.lock.intent.steps_hash)),
-    _Row("steps it ran", ("RunIntent.steps_run",), Drift.NEVER,
-         lambda r: _one(None if r.lock.intent.steps_run is None else tuple(r.lock.intent.steps_run))),
-    _Row("trajectory formats prescribed", ("RunIntent.trajectory_formats",), Drift.HARD,
-         lambda r: _one(r.prescribed_formats), compared=_prescriptions_known),
-    _Row("pins", ("RunIntent.pins",), Drift.HARD, _pins, compared=_either_unread),
+    _Row("steps it ran", ("RunLock.steps_run",), Drift.NEVER,
+         lambda r: _one(None if r.lock.steps_run is None else tuple(r.lock.steps_run)),
+         compared=_both_recorded(lambda lock: lock.steps_run)),
     _Row("completed its steps", ("RunLock.completed",), Drift.NEVER, lambda r: _one(r.lock.completed),
-         compared=lambda key, a, b: a.lock.completed is not None and b.lock.completed is not None),
+         compared=_both_recorded(lambda lock: lock.completed)),
+    _Row("trajectory formats prescribed", ("RunIntent.trajectory_formats",), Drift.HARD,
+         lambda r: _one(r.prescribed_formats), unknown=_prescription_unknown),
+    _Row("pins", ("RunIntent.pins",), Drift.HARD, _pins, compared=_either_unread),
     _Row("entity version", ("ReadRecord.kind", "ReadRecord.id", "ReadRecord.version"), Drift.HARD,
-         lambda r: _by_entity(r, "version"), classify=_version_drift, compared=_read_by_both_or_same_steps),
+         lambda r: _by_entity(r, "version"), classify=_version_drift, unknown=_one_sided("read")),
     _Row("entity type", ("ReadRecord.type",), Drift.HARD, lambda r: _by_entity(r, "type"), compared=_read_by_both),
     _Row("image identity", ("ReadRecord.image_identity",), Drift.HARD, lambda r: _by_entity(r, "image_identity"),
          compared=_read_by_both),
@@ -434,7 +465,8 @@ ROWS: tuple[_Row, ...] = (
          compared=_started_alike),
     _Row("where a verifier's judge ran", (), Drift.SOFT, _placement, compared=_in_both(_verifiers)),
     _Row("trajectory formats a judge read", (), Drift.SOFT,
-         lambda r: {(step,): formats for step, formats in r.formats_read.items()}, compared=_formats_known),
+         lambda r: {(step,): formats for step, formats in r.formats_read.items()},
+         compared=_in_both(lambda r: r.formats_read), unknown=_formats_unknown),
     _Row("judge endpoint host", (), Drift.SOFT,
          lambda r: {(step,): v.graded_settings.get(JUDGE_ENDPOINT_HOST_SETTING) for step, v in _graded(r).items()},
          compared=_in_both(_graded)),
@@ -453,7 +485,8 @@ ROWS: tuple[_Row, ...] = (
     _Row("plugin install", ("InstalledPlugin.origin",), Drift.SOFT,
          lambda r: {(name,): plugin.origin for name, plugin in r.runtime.plugins.items()},
          compared=_in_both(_plugins)),
-    _Row("type's package", ("RunRuntime.types",), Drift.SOFT, _types, compared=_types_recorded),
+    _Row("type's package", ("RunRuntime.types",), Drift.SOFT, _types, compared=_types_recorded,
+         unknown=_types_one_sided),
     _Row("config found by", ("RunRuntime.config_selected_by",), Drift.NEVER,
          lambda r: _one(r.runtime.config_selected_by)),
 )

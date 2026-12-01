@@ -28,6 +28,7 @@ import functools
 import hashlib
 import logging
 import platform
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Iterable, Optional, Sequence
 
 from agent_env.config import get_config
@@ -59,16 +60,46 @@ from agent_env.task.run_records import (
     registry_name,
 )
 from agent_env.task.store import record_run_records
-from agent_env.task_step.context import StepContextError, TaskStepContext
+from agent_env.task_step.context import StepContextError, TaskStepContext, VerifierNotPassingError
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.prompt_agent import prescribed_formats
-from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY, VerifierTaskStep
+from agent_env.task_step.task_steps.verifiers.judge_utils.judge_samples import JudgeDisagreementError
+from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY, VerifierStatus, VerifierTaskStep
 from agent_env.utils.canonical import canonical_json
 
 if TYPE_CHECKING:
     from agent_env.task import Task
 
 logger = logging.getLogger(__name__)
+
+# What a verifier raises once it has graded, for a verdict that fails its step: such a step ran to its end.
+VERDICTS = (VerifierNotPassingError, JudgeDisagreementError)
+
+
+@dataclass
+class StepsRan:
+    """The steps the attempt a ``run_recorded`` block records dispatched, and those whose latest dispatch reached its
+    end: it returned, or raised a verdict (``VERDICTS``)."""
+
+    dispatched: set[str] = field(default_factory=set)
+    ended: set[str] = field(default_factory=set)
+
+
+_STEPS_RAN: contextvars.ContextVar[Optional[StepsRan]] = contextvars.ContextVar("agentenv_steps_ran", default=None)
+
+
+def step_dispatched(step_id: str) -> None:
+    """Note that the attempt the running ``run_recorded`` block records dispatched ``step_id``, again for a retry. A
+    worker that runs a task's steps itself calls this and ``step_ended`` around each, as ``Task.run`` does."""
+    if (ran := _STEPS_RAN.get()) is not None:
+        ran.dispatched.add(step_id)
+        ran.ended.discard(step_id)
+
+
+def step_ended(step_id: str, raised: Optional[BaseException] = None) -> None:
+    """Note how ``step_id``'s dispatch ended: it reached its end unless it ``raised`` other than a verdict."""
+    if (ran := _STEPS_RAN.get()) is not None and (raised is None or isinstance(raised, VERDICTS)):
+        ran.ended.add(step_id)
 
 
 _READ_KINDS = {"env": registry_name(ENVS), "artifact": registry_name(ARTIFACTS)}
@@ -87,11 +118,9 @@ def started_runtime(attempt_epoch: int, steps: Sequence[TaskStep]) -> RunRuntime
     )
 
 
-def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepContext, attempt_epoch: int,
-                 start_step: int = 0, end_step: Optional[int] = None) -> RunLock:
+def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepContext, attempt_epoch: int) -> RunLock:
     """The lock of an attempt this process starts: its intent and its verifiers as they stand at the start. ``steps``
-    are the task's steps, its seed applied, of which the attempt runs ``start_step`` to ``end_step``; ``task`` the task
-    as stored, whose content its hash names."""
+    are the task's steps, its seed applied; ``task`` the task as stored, whose content its hash names."""
     user_overrides = context.metadata.get("user_overrides") or {}
     overrides = run_overrides(user_overrides, agent_model=context.agent_model,
                               agent_artifact_id=context.agent_artifact_id)
@@ -102,7 +131,6 @@ def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepConte
             task_version=task.version,
             content_hash=content_hash(task),
             steps_hash=steps_hash(steps),
-            steps_run=[step.id for step in steps[start_step:end_step]],
             trajectory_formats=_prescribed(context),
             pins=checked_pins(user_overrides.get(PINS_KEY)),
             roles=role_models(overrides),
@@ -132,11 +160,14 @@ def steps_hash(steps: Sequence[TaskStep]) -> str:
 
 
 def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], context: TaskStepContext,
-                     raised: bool = False) -> tuple[RunRuntime, RunLock]:
-    """The attempt's records once its run ends: in its lock, ``reads``, every entity version it read, and each verifier
-    it graded with the settings its grade records (``graded_settings``), which a judge completes as it calls, and
-    whether it completed the steps it was asked to run (``raised`` when the block ended by an exception or a cancel);
-    in its runtime, the types of the envs, artifacts and providers it used."""
+                     ran: Optional[StepsRan] = None, steps: Sequence[TaskStep] = (),
+                     stopped: bool = False) -> tuple[RunRuntime, RunLock]:
+    """The attempt's records once its run ends: in its lock, ``reads``, every entity version it read; each verifier
+    that graded, its grade not failed, with the settings its grade records (``graded_settings``), which a judge
+    completes as it calls; and, from ``ran``, the steps it ran in the order of ``steps`` and whether each reached its
+    end, which it didn't when the block was ``stopped`` (an exception other than a verdict, or a cancel), both left
+    None when no step was noted and the block wasn't stopped, as for a worker that doesn't note its steps. In its
+    runtime, the types of the envs, artifacts and providers it used."""
     reads = list(reads)
     types = {group: dict(found) for group, found in runtime.types.items()}
     for read in reads:
@@ -150,23 +181,21 @@ def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], 
     verifiers = {step_id: (dataclasses.replace(verifier, graded_settings=grades[step_id].get("verifier_settings"))
                            if _graded_in(grades.get(step_id), lock.attempt_epoch) else verifier)
                  for step_id, verifier in lock.verifiers.items()}
+    steps_run, completed = None, None
+    if ran is not None and (ran.dispatched or stopped):
+        steps_run = [step.id for step in steps if step.id in ran.dispatched]
+        completed = not stopped and ran.dispatched <= ran.ended
     return (dataclasses.replace(runtime, types=types, stage=Stage.FINISHED),
-            dataclasses.replace(lock, verifiers=verifiers, reads=read_records(reads),
-                                completed=not raised and not _failed_in(context, lock.intent.steps_run),
-                                stage=Stage.FINISHED))
-
-
-def _failed_in(context: TaskStepContext, steps_run: Optional[Sequence[str]]) -> bool:
-    """Whether a step the attempt ran failed and wasn't retried, as one whose failure the task tolerates."""
-    ran = set(steps_run or ())
-    return any(isinstance(failed, dict) and failed.get("step_id") in ran and not failed.get("retried")
-               for failed in context.metadata.get("failed_steps") or ())
+            dataclasses.replace(lock, verifiers=verifiers, reads=read_records(reads), steps_run=steps_run,
+                                completed=completed, stage=Stage.FINISHED))
 
 
 def _graded_in(grade: Any, attempt_epoch: int) -> bool:
     """Whether ``grade`` was written by the attempt that started under ``attempt_epoch`` or a retry within it, which
     runs under a later epoch; not one a resume restored from an earlier attempt, nor one that names no epoch."""
-    epoch = grade.get("attempt_epoch") if isinstance(grade, dict) else None
+    if not isinstance(grade, dict) or grade.get("verifier_status") == VerifierStatus.FAILED.value:
+        return False  # a failed grade records only the settings its calls had filled in by then
+    epoch = grade.get("attempt_epoch")
     return isinstance(epoch, int) and epoch >= attempt_epoch
 
 
@@ -180,26 +209,30 @@ def read_records(reads: Iterable[Read]) -> list[ReadRecord]:
 
 @contextlib.asynccontextmanager
 async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence[TaskStep],
-                       context: TaskStepContext, attempt_epoch: int, *, start_step: int = 0,
-                       end_step: Optional[int] = None) -> AsyncIterator[None]:
-    """Record the attempt's start on ``instance_id``, list every entity the block reads, and record that when the block
-    ends, however it ends. The block runs ``steps[start_step:end_step]``, which its lock names. Without an instance, as
-    when registering the run failed, the block runs unrecorded. Neither write is awaited, so the block's cancel and its
-    end are the run's own."""
-    started = _started(instance_id, task, steps, context, attempt_epoch, start_step, end_step) if instance_id else None
+                       context: TaskStepContext, attempt_epoch: int) -> AsyncIterator[None]:
+    """Record the attempt's start on ``instance_id``, list every entity the block reads and every step it notes
+    (``step_dispatched``, ``step_ended``), and record those when the block ends, however it ends. Without an instance,
+    as when registering the run failed, the block runs unrecorded. Neither write is awaited, so the block's cancel and
+    its end are the run's own."""
+    started = _started(instance_id, task, steps, context, attempt_epoch) if instance_id else None
     if started is None:
         yield
         return
     runtime, lock = started
     _write(instance_id, runtime, lock)
+    ran, stopped = StepsRan(), True
+    token = _STEPS_RAN.set(ran)
     with recording() as reads:
-        raised = True
         try:
             yield
-            raised = False
+            stopped = False
+        except VERDICTS:
+            stopped = False
+            raise
         finally:
+            _STEPS_RAN.reset(token)
             try:
-                runtime, lock = finished_records(runtime, lock, reads, context, raised)
+                runtime, lock = finished_records(runtime, lock, reads, context, ran, steps, stopped)
             except Exception:
                 logger.warning("The reads of attempt %s of %s couldn't be recorded", attempt_epoch, instance_id,
                                exc_info=True)
@@ -222,12 +255,11 @@ def _write(instance_id: str, runtime: RunRuntime, lock: RunLock) -> None:
 
 
 def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context: TaskStepContext,
-             attempt_epoch: int, start_step: int, end_step: Optional[int]) -> Optional[tuple[RunRuntime, RunLock]]:
+             attempt_epoch: int) -> Optional[tuple[RunRuntime, RunLock]]:
     """The attempt's started records, made on the event loop, which reads installed metadata and the context but no
     store; None, logged, when they can't be made, so the run goes on unrecorded."""
     try:
-        return (started_runtime(attempt_epoch, steps),
-                started_lock(task, steps, context, attempt_epoch, start_step, end_step))
+        return started_runtime(attempt_epoch, steps), started_lock(task, steps, context, attempt_epoch)
     except Exception:
         logger.warning("What attempt %s of %s runs couldn't be recorded", attempt_epoch, instance_id, exc_info=True)
         return None

@@ -493,28 +493,26 @@ orchestrators call it the same way. What callers rely on:
   `task/run_records.py` declares: `RunRuntime` (the core's and protocol's versions as `packages`, the Python version,
   each installed plugin's version and install kind, how the config file was found, and the distribution of each type the
   run used, from `agent_env.plugins`' `distribution_of`, its sandbox providers those of the deployments its context
-  records; never a path) and `RunLock` (its `intent`, the task's content hash, a hash of its steps as run and the ids of
-  those it was asked to run (`steps_run`), the trajectory formats it prescribes (`trajectory_formats`), its pins, each
-  role's model and endpoint host as this process resolves them, the overrides without secrets and the result rules
-  version, computed as the eval plan computes its own, `eval/intent.py`; each verifier's settings and version at the
-  start and as graded, by the grades whose `attempt_epoch` is this attempt's or a retry's within it; every entity
-  version the run read, each image with its `image_identity`, and whether it completed the steps it ran, none failing
-  and no cancel, `completed`). Each is written `started` and then `finished`, however the run ends, by writer threads of
-  their own (`task/record_writer.py`, never awaited; `flush_run_records` waits for them, and an exit waits 10 s at
-  most), under a counter of their own (`run_records_rev`) that the instance's other writes don't check, nor these theirs
-  (on DynamoDB, which conditions a write on the whole item, one still retries the other); the store keeps the finished
-  record whichever lands last, and a resume adds its own. An instance leaves out, with a warning, a record this version
-  can't read. A worker that runs a task's steps itself enters `run_recorded` around them, once per attempt in the
-  process that runs them all, as it sets `run_pins`. `task/drift.py` classes every difference between two attempts'
-  records by the lock table (`compare`, its rows `ROWS`, every record field in one or in `NOT_COMPARED`): `hard` when
-  they ran different things, `regrade` too for the result rules or a verifier's settings, `soft` for code meant to
-  change under a run, as an upgraded package, and `never`, as how a version was asked for; an image's identity, not its
-  artifact's version, says whether it changed, and an entity only one attempt read is a difference only when both ran
-  and completed the same steps; an override is compared by what it changes (a role's model and endpoint by the role
-  rows, a secret's reference never, where sandboxes run soft); what a verifier's settings record of how its grading went
-  (the formats its judge read, the host its calls reached, which settings overrides changed, where its judge ran;
-  `GRADING_EVIDENCE_SETTINGS` and `PLACEMENT_SETTINGS` in the verifier base) is compared apart from its settings.
-  `agent-env task diff` lists the differences, exiting 1 on hard drift.
+  records; never a path) and `RunLock` (its `intent`, the task's content hash, a hash of its steps as run, the
+  trajectory formats it prescribes, its pins, each role's model and endpoint host as this process resolves them, the
+  overrides without secrets and the result rules version, computed as the eval plan computes its own, `eval/intent.py`;
+  each verifier's settings and version at the start and as graded, by the grades, not failed, whose `attempt_epoch` is
+  this attempt's or a retry's within it; every entity version the run read, each image with its `image_identity`; and
+  the steps it ran, `steps_run`, and whether each reached its end, a verdict included, `completed`, from what `Task.run`
+  notes as it dispatches each step, `step_dispatched` and `step_ended`). Each is written `started` and then `finished`,
+  however the run ends, by writer threads of their own (`task/record_writer.py`, never awaited; `flush_run_records`
+  waits for them, and an exit waits 10 s at most), under a counter of their own (`run_records_rev`) that the instance's
+  other writes don't check, nor these theirs (on DynamoDB, which conditions a write on the whole item, one still retries
+  the other); the store keeps the finished record whichever lands last, and a resume adds its own. An instance leaves
+  out, with a warning, a record this version can't read. A worker that runs a task's steps itself enters `run_recorded`
+  around them, once per attempt in the process that runs them all, and notes each step as `Task.run` does, as it sets
+  `run_pins`.
+- `task/drift.py` (`compare`) classes every difference between two attempts' records by the lock table, its rows `ROWS`:
+  `hard` when they ran different things, `regrade` too for the result rules or a verifier's settings; `soft` for what's
+  meant to change under a run, as an upgraded package or where its sandboxes ran; `never`, recorded only. Every record
+  field is in a row or in `NOT_COMPARED`, and what a row can't compare it says why (`Comparison.not_compared`).
+  `agent-env task diff` lists them, exiting 0 when the two ran the same thing, 1 on hard drift and 2 when they can't be
+  compared.
 - A runner that must hear from a long step puts a zero-argument callable at
   `context.metadata[HEARTBEAT_KEY]` (`task_step/context.py`); a step that blocks for long calls
   `context.heartbeat()`, a no-op without one. The key is in `_REDACTED_KEYS`, so it is never persisted.

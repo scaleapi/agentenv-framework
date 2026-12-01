@@ -42,7 +42,7 @@ from agent_env.task.store import (
     find_task_instance,
     get_task_instance_store,
 )
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context import TaskStepContext, VerifierNotPassingError
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.verifiers.aggregate_verifiers import AggregateVerifiersTaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
@@ -81,13 +81,15 @@ class _Reads(TaskStep):
 
 
 class _Flaky(TaskStep):
-    """Fails ``fails`` times, then passes; it retries itself, as a step whose ``retry_config`` names it does."""
+    """Fails ``fails`` times, then passes; a failure retries from ``retry_from``, itself by default, as a step whose
+    ``retry_config`` names it does, or, without ``retries``, is the end of the run, or is tolerated by the task."""
 
     type = "run_lock_test_flaky"
     entity_refs = ()
 
-    def __init__(self, *, fails=0, **kwargs):
-        super().__init__(**kwargs, retry_config=RetryConfig(retry_from_step_id=kwargs["id"]))
+    def __init__(self, *, fails=0, retry_from=None, retries=True, **kwargs):
+        retry = RetryConfig(retry_from_step_id=retry_from or kwargs["id"]) if retries else None
+        super().__init__(**kwargs, retry_config=retry)
         self.fails = fails
 
     @classmethod
@@ -105,9 +107,9 @@ class _Score(VerifierTaskStep):
     type = "run_lock_test_score"
     entity_refs = ()
 
-    def __init__(self, *, threshold=0.5, note="", **kwargs):
+    def __init__(self, *, threshold=0.5, note="", verdict=False, **kwargs):
         super().__init__(**kwargs)
-        self.threshold, self.note = threshold, note
+        self.threshold, self.note, self.verdict = threshold, note, verdict
 
     def to_dict(self):
         return {**super().to_dict(), "threshold": self.threshold, "note": self.note}
@@ -117,6 +119,8 @@ class _Score(VerifierTaskStep):
         return cls(**cls._base_from_dict(data), threshold=data.get("threshold", 0.5), note=data.get("note", ""))
 
     async def verify(self, context):
+        if self.verdict:
+            return Verification(score=0.0, raise_after=VerifierNotPassingError(f"{self.id} didn't pass"))
         return Verification(score=1.0)
 
 
@@ -226,7 +230,7 @@ def test_a_resume_in_another_process_adds_its_own_records_and_keeps_the_first():
 
     assert [r.attempt_epoch for r in instance.runtimes] == [r.attempt_epoch for r in instance.run_locks] == [0, 1]
     assert instance.run_locks[0].reads and instance.run_locks[1].reads == []
-    assert [lock.intent.steps_run for lock in instance.run_locks] == [["reads", "score"], ["score"]]
+    assert [lock.steps_run for lock in instance.run_locks] == [["reads", "score"], ["score"]]
 
 
 def test_a_resume_names_the_settings_only_of_the_verifiers_it_graded_though_a_retry_rebuilds_its_context():
@@ -269,6 +273,60 @@ def test_a_cancelled_run_records_what_it_read_before_the_cancel():
     assert record_writer.flush_run_records(10)  # the record's write runs on past the cancel
     [lock] = find_task_instance(context.instance_id).run_locks
     assert {r.id for r in lock.reads} >= {"office", "solver", "data"}
+    assert (lock.steps_run, lock.completed) == (["reads"], False)
+
+
+def _completed(*steps, **kwargs):
+    """What the one attempt of a run of ``steps`` records of the steps it ran and whether it completed them."""
+    context = TaskStepContext()
+    try:
+        asyncio.run(_task(*steps).run(context=context, **kwargs))
+    except (RuntimeError, VerifierNotPassingError):
+        pass
+    assert record_writer.flush_run_records(10)
+    [lock] = find_task_instance(context.instance_id).run_locks
+    return lock.steps_run, lock.completed
+
+
+@pytest.mark.parametrize("steps, ran, completed", [
+    (lambda: [_Score(id="score", version=None, verifier_id="score")], ["score"], True),
+    (lambda: [_Flaky(id="flaky", version=None, fails=1, retries=False), _Score(id="score", version=None,
+                                                                               verifier_id="score")], ["flaky"], False),
+    (lambda: [_Flaky(id="flaky", version=None, fails=1, retries=False, fail_task_on_error=False),
+              _Score(id="score", version=None, verifier_id="score")], ["flaky", "score"], False),
+    (lambda: [_Flaky(id="flaky", version=None, fails=1), _Score(id="score", version=None, verifier_id="score")],
+     ["flaky", "score"], True),
+    (lambda: [_Score(id="score", version=None, verifier_id="score", verdict=True)], ["score"], True),
+], ids=["every step passing", "a step failing the run", "a step's failure tolerated", "a step retried, then passing",
+        "a verifier's verdict failing the run, as it graded"])
+def test_an_attempt_records_the_steps_it_ran_and_whether_each_reached_its_end(steps, ran, completed):
+    assert _completed(*steps()) == (ran, completed)
+
+
+def test_a_retry_within_a_resume_that_reruns_an_earlier_step_records_it_as_run():
+    flaky = _Flaky(id="flaky", version=None, retry_from="early")
+    task = _task(_Score(id="early", version=None, verifier_id="early"), flaky)
+    _, first = _run(task)
+    flaky.fails = 1
+    restored = TaskStepContext.from_dict(find_task_instance(first.instance_id).context)
+    asyncio.run(task.run(context=restored, instance_id=first.instance_id, start_step=1))
+    assert record_writer.flush_run_records(10)
+
+    resumed = find_task_instance(first.instance_id).run_locks[1]
+    assert (resumed.steps_run, resumed.completed) == (["early", "flaky"], True)
+
+
+def test_a_grade_that_failed_records_no_settings_it_graded_with(monkeypatch):
+    """Its calls hadn't filled in what they fill in, so its settings aren't those a grade that graded has."""
+    async def verify(self, context):
+        raise RuntimeError("the judge couldn't be reached")
+
+    monkeypatch.setattr(_Score, "verify", verify)
+    _, context = _run(_task(_Score(id="score", version=None, verifier_id="score", fail_task_on_error=False)))
+
+    [lock] = find_task_instance(context.instance_id).run_locks
+    assert context.metadata["grades"]["score"]["verifier_status"] == "failed"
+    assert lock.verifiers["score"].graded_settings is None
 
 
 def test_a_run_whose_records_cant_be_made_runs_unrecorded(monkeypatch):
@@ -394,15 +452,15 @@ def test_every_field_of_the_records_survives_a_round_trip():
                          plugins={"acme-steps": plugin}, config_selected_by="environment",
                          types={"task_steps": {"grade": "acme-steps"}}, stage=Stage.FINISHED, record_version=7)
     intent = RunIntent(task_id="t", task_version=3, content_hash="sha256:c", steps_hash="sha256:s",
-                       steps_run=["reads", "score"], trajectory_formats=["atif/1"], pins={"env": {"office": 2}},
+                       trajectory_formats=["atif/1"], pins={"env": {"office": 2}},
                        roles={"judge": RoleModel("j", "run", "models.example")},
                        overrides={"judge_model": "j"}, result_rules_version=4)
     verifier = VerifierRecord(type="score", distribution="acme-steps", version="1.2.0", settings={"a": 1},
                               graded_settings={"a": 2})
     read = ReadRecord(kind="env", id="office", version=2, type="multi", latest=True, alias=True,
                       image_identity="source:sha256:x")
-    lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read], completed=True,
-                   stage=Stage.FINISHED, record_version=7)
+    lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read],
+                   steps_run=["reads", "score"], completed=True, stage=Stage.FINISHED, record_version=7)
     for sample in (plugin, runtime, intent, verifier, read, lock):
         for f in dataclasses.fields(sample):
             default = f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default

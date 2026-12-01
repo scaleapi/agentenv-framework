@@ -357,7 +357,8 @@ def endpoint_host(url: object) -> Optional[str]:
         return None
 
 
-_ENDPOINT_KEYS = frozenset(key for keys in RUN_ENDPOINT_KEYS.values() for key in keys)
+# Every override that names an endpoint for some role's calls.
+RUN_ENDPOINT_OVERRIDES = frozenset(key for keys in RUN_ENDPOINT_KEYS.values() for key in keys)
 
 
 def without_credentials(value: Any, key: Optional[str] = None) -> Any:
@@ -370,7 +371,7 @@ def without_credentials(value: Any, key: Optional[str] = None) -> Any:
         return [without_credentials(v) for v in value]
     if not isinstance(value, str):
         return value
-    if key in _ENDPOINT_KEYS and (host := endpoint_host(value)):
+    if key in RUN_ENDPOINT_OVERRIDES and (host := endpoint_host(value)):
         return host
     try:
         parts = urlsplit(value)
