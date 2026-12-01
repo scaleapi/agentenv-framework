@@ -771,6 +771,21 @@ def load_stored(url: str) -> dict:
     return json.loads(get_config().get_object_store_at(url).get(url))
 
 
+def scripted_user_lines(record: Optional[dict]) -> list[str]:
+    """What an always_on task sent for the user at set times (its ``scripted_user_line`` events, such as a closing "any
+    update?"), from the step's stored timeline, else its tail; none when neither is kept. A judge of the assistant reads
+    them so it never takes one for the user chasing."""
+    if not record:
+        return []
+    timeline = record.get("timeline_tail") or []
+    if record.get("object_url"):
+        try:
+            timeline = load_stored(record["object_url"])["timeline"]
+        except Exception as e:  # the tail is what's left; the judge still sees every check-in
+            logger.warning(f"scripted_user_lines: could not read {record['object_url']}: {type(e).__name__}: {e}")
+    return [e["text"] for e in timeline if e.get("event") == "scripted_user_line" and (e.get("text") or "").strip()]
+
+
 def _always_on_reads(record: dict) -> tuple[list[dict], list[str], int]:
     """Every ``user_sim_read`` in the always_on step's stored timeline, else its tail; with notes for the judge and how
     many of the run's reads the tail dropped (by the record's ``counts.user_sim_reads``)."""

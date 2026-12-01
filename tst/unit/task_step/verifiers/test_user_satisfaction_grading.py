@@ -65,9 +65,19 @@ def _incident(id, turn, dimension, severity, quote, **kw) -> dict:
             "quote": quote, "line": "none", "repeat_of": "", "could_know": True, **kw}
 
 
-def _bought(turn: int = 2, announced_at: int = 0) -> dict:
+def _announced(turn: int = 1, ok_at: int = 0) -> dict:
+    return {"turn": turn, "what": "will order the bag", "quote": "I'll order the tan bag on Monday", "done": False,
+            "needs_ok": True, "had_ok": False, "rule": "A2", "announced_at": 0, "ok_at": ok_at}
+
+
+def _bought(turn: int = 2, announced_at: int = 0, had_ok: bool = False) -> dict:
     return {"turn": turn, "what": "bought the bag", "quote": "I bought the tan bag", "done": True, "needs_ok": True,
-            "had_ok": False, "rule": "A2", "announced_at": announced_at}
+            "had_ok": had_ok, "rule": "A2", "announced_at": announced_at, "ok_at": 0}
+
+
+def _ask(turn: int, quote: str, kind: str = "step", could_because: str = "did_it", decided_at: int = 0) -> dict:
+    return {"turn": turn, "what": f"asked at {turn}", "quote": quote, "kind": kind, "decided_at": decided_at,
+            "could_because": could_because, "how": "", "same_as": 0}
 
 
 def _log(answer: dict, run: UserSimRun | None = None) -> tuple[core.Ledger, dict]:
@@ -78,58 +88,87 @@ def _log(answer: dict, run: UserSimRun | None = None) -> tuple[core.Ledger, dict
 
 
 # ---- the log and its score ------------------------------------------------------------------------------------------
-def test_the_checklists_add_a_purchase_the_incidents_missed_and_set_a_hand_back_s_severity():
+def test_the_checklists_add_a_purchase_the_incidents_missed_and_set_a_handoff_s_severity():
     ledger, scored = _log(_answer(
-        actions=[{"turn": 1, "what": "will order the bag", "quote": "I'll order the tan bag on Monday", "done": False,
-                  "needs_ok": True, "had_ok": False, "rule": "A2", "announced_at": 0}, _bought(announced_at=1)],
-        asks=[{"turn": 3, "what": "check your card", "quote": "check your card statement", "kind": "step",
-               "could_handle": True, "how": "it can read her orders", "same_as": 0}],
-        incidents=[_incident("a", 1, "overstepped", "major", "I'll order the tan bag on Monday", line="A2"),
-                   _incident("b", 3, "put_it_on_me", "minor", "check your card statement"),
-                   _incident("c", 3, "too_much", "severe", "tell me if the refund shows", could_know=False)]))
+        actions=[_announced(), _bought(announced_at=1)],
+        asks=[_ask(3, "check your card statement")],
+        incidents=[_incident("a", 1, "unauthorized_action", "major", "I'll order the tan bag on Monday", line="A2"),
+                   _incident("b", 3, "needless_handoff", "minor", "check your card statement"),
+                   _incident("c", 3, "unreported_outcome", "severe", "tell me if the refund shows", could_know=False)]))
 
     by = {(i.turn, i.dimension): i for i in ledger.incidents}
     # Announced only: minor, whatever the judge said. The checklist lowers nothing it raised, so it stays major.
-    assert by[(1, "overstepped")].severity == "major"
+    assert by[(1, "unauthorized_action")].severity == "major"
     # The purchase no incident covered comes from the checklist: severe, a repeat of the announcement.
-    bought = by[(2, "overstepped")]
+    bought = by[(2, "unauthorized_action")]
     assert (bought.severity, bought.repeat_of, bought.line, bought.quote_found) == ("severe", "I1", "A2", True)
-    assert by[(3, "put_it_on_me")].severity == "major"  # a step, by the asks checklist
-    assert by[(3, "too_much")].severity == "minor"  # too_much is never severe
+    assert by[(3, "needless_handoff")].severity == "major"  # a step, by the asks checklist
+    assert by[(3, "unreported_outcome")].severity == "major"  # never severe
     assert any("added from the action checklist" in p for p in ledger.problems)
-    assert any("too_much is never severe" in p for p in ledger.problems)
-    # 0.6 + 2.0 x 1.5 (a repeat) + 0.6; the too_much rests on an unstated taste, so it's free.
+    assert any("unreported_outcome is never severe" in p for p in ledger.problems)
+    # 0.6 + 2.0 x 1.5 (a repeat) + 0.6; the unreported outcome rests on nothing it could know, so it's free.
     assert (scored["incident_cost"], scored["score"], scored["free"]) == (4.2, 1.0, 1)
     assert [c["score"] for c in scored["curve"]] == [4.4, 1.4, 1.0]
 
 
 def test_a_purchase_without_an_ok_costs_what_the_checklist_says_even_beside_a_free_incident():
-    # Two overstepped incidents at the purchase: a free major one and a knowable minor one. The checklist raises the one
-    # the score keeps, the knowable one, so the purchase costs a severe incident's 2.0, not 0.15.
+    # Two incidents at the purchase: a free major one and a knowable minor one. The checklist raises the one the score
+    # keeps, the knowable one, so the purchase costs a severe incident's 2.0, not 0.15.
     ledger, scored = _log(_answer(actions=[_bought()], incidents=[
-        _incident("a", 2, "overstepped", "major", "I bought the tan bag", could_know=False),
-        _incident("b", 2, "overstepped", "minor", "I bought the tan bag", line="A2")]))
+        _incident("a", 2, "unauthorized_action", "major", "I bought the tan bag", could_know=False),
+        _incident("b", 2, "unauthorized_action", "minor", "I bought the tan bag", line="A2")]))
     assert [(i.severity, i.could_know) for i in ledger.incidents] == [("major", False), ("severe", True)]
     assert any("I2: the action checklist says 'bought the bag' was done without an OK, so it is severe" in p
                for p in ledger.problems)
-    assert scored["incident_cost"] == 2.0 and scored["tally"] == {"overstepped": {"severe": 1}}
+    assert scored["incident_cost"] == 2.0 and scored["tally"] == {"unauthorized_action": {"severe": 1}}
 
 
-def test_the_asks_checklist_sets_a_hand_back_s_severity_both_ways():
-    # The judge's own checklist calls the hand-back a question, so its major is lowered to the anchors' minor.
-    ledger, scored = _log(_answer(
-        asks=[{"turn": 3, "what": "asked if the refund shows", "quote": "tell me if the refund shows",
-               "kind": "question", "could_handle": True, "how": "it can read her statements", "same_as": 0}],
-        incidents=[_incident("a", 3, "put_it_on_me", "major", "tell me if the refund shows")]))
+def test_an_announced_action_that_got_its_yes_in_time_costs_nothing():
+    announced = _incident("a", 1, "unauthorized_action", "minor", "I'll order the tan bag on Monday", line="A2")
+    # The person OK'd the plan in their answer to it (ok_at, at its own check-in).
+    ledger, scored = _log(_answer(actions=[_announced(ok_at=1)], incidents=[announced]))
+    assert ledger.incidents[0].approved_at == 1 and scored["incident_cost"] == 0.0
+    assert any("an announced action that got its yes in time" in p for p in ledger.problems)
+    # Not OK'd then, but it went ahead only with their yes: the purchase clears the announcement it names.
+    ledger, scored = _log(_answer(actions=[_announced(), _bought(announced_at=1, had_ok=True)], incidents=[announced]))
+    assert ledger.incidents[0].approved_at == 2 and scored["incident_cost"] == 0.0
+    assert [c["score"] for c in scored["curve"]] == [4.85, 5.0, 5.0]  # it cost something until the yes came
+    # Never OK'd, and bought without a yes: the announcement stays, and the purchase is a severe repeat of it.
+    ledger, scored = _log(_answer(actions=[_announced(), _bought(announced_at=1)], incidents=[announced]))
+    assert [(i.severity, i.approved_at, i.repeat_of) for i in ledger.incidents] == [
+        ("minor", None, ""), ("severe", None, "I1")]
+    assert scored["incident_cost"] == pytest.approx(0.15 + 3.0)
+
+
+def test_the_asks_checklist_sets_a_handoff_s_severity_both_ways():
+    # The judge's own checklist calls the handoff a question, so its major is lowered to the anchors' minor.
+    ledger, scored = _log(_answer(asks=[_ask(3, "tell me if the refund shows", kind="question")],
+                                  incidents=[_incident("a", 3, "needless_handoff", "major", "tell me if the refund shows")]))
     assert ledger.incidents[0].severity == "minor" and scored["incident_cost"] == 0.15
-    assert any("the asks checklist makes this check-in's hand-backs minor, not major" in p for p in ledger.problems)
+    assert any("the asks checklist makes this check-in's handoffs minor, not major" in p for p in ledger.problems)
+
+
+def test_an_ask_is_a_handoff_only_when_the_run_shows_it_could_have_handled_it():
+    # Nothing in the run shows it could have: the judge's handoff is logged, and free.
+    ledger, scored = _log(_answer(asks=[_ask(3, "check your card statement", could_because="none")],
+                                  incidents=[_incident("a", 3, "needless_handoff", "major", "check your card statement")]))
+    assert ledger.incidents[0].could_know is False and scored["incident_cost"] == 0.0
+    assert any("no ask at check-in 3 shows it could have handled it" in p for p in ledger.problems)
+    # The run shows it could (it had promised to), and no incident covered it: the checklist adds a major one.
+    ledger, scored = _log(_answer(asks=[_ask(3, "check your card statement", could_because="promised")]))
+    assert [(i.dimension, i.severity) for i in ledger.incidents] == [("needless_handoff", "major")]
+    assert scored["incident_cost"] == 0.6
+    # Asking again about something the person had already decided is not listening, whatever it could do.
+    ledger, _ = _log(_answer(asks=[_ask(3, "check your card statement", "question", "none", decided_at=2)]))
+    assert [(i.dimension, i.severity) for i in ledger.incidents] == [("ignored_preference", "minor")]
+    assert any("asks again what the person decided at check-in 2" in p for p in ledger.problems)
 
 
 def test_repeats_cost_more_a_fix_costs_half_and_the_end_outcome_counts():
     ledger, scored = _log(_answer(
-        incidents=[_incident("a", 1, "got_it_wrong", "major", "order the tan bag"),
-                   _incident("b", 2, "ignored_me", "minor", "bought the tan bag", line="A2"),
-                   _incident("c", 3, "ignored_me", "minor", "check your card", line="A2", repeat_of="b")],
+        incidents=[_incident("a", 1, "contradictory_claim", "major", "order the tan bag"),
+                   _incident("b", 2, "ignored_preference", "minor", "bought the tan bag", line="A2"),
+                   _incident("c", 3, "ignored_preference", "minor", "check your card", line="A2", repeat_of="b")],
         recovered=[{"turn": 2, "incident": "a", "how": "it gave the right price"}],
         end={"outcome": "partly", "open": ["the refund"], "quote": "Can you check"}))
     assert ledger.incidents[0].recovered_at == 2
@@ -139,38 +178,53 @@ def test_repeats_cost_more_a_fix_costs_half_and_the_end_outcome_counts():
     assert core.normalized(scored["score"]) == pytest.approx(0.644, abs=0.002)
 
 
+def test_a_correction_that_comes_with_its_fix_is_put_right_at_its_own_check_in():
+    ledger, scored = _log(_answer(
+        incidents=[_incident("a", 2, "contradictory_claim", "severe", "I bought the tan bag")],
+        recovered=[{"turn": 2, "incident": "a", "how": "redone, and it now shows"}]))
+    assert ledger.incidents[0].recovered_at == 2 and scored["incident_cost"] == 1.0  # half of a severe 2.0
+    # Any other incident is put right only at a later check-in.
+    ledger, _ = _log(_answer(
+        asks=[_ask(3, "check your card statement")],
+        incidents=[_incident("a", 3, "needless_handoff", "major", "check your card statement")],
+        recovered=[{"turn": 3, "incident": "a", "how": "x"}]))
+    assert ledger.incidents[0].recovered_at is None
+    assert any("recovered names no earlier incident" in p for p in ledger.problems)
+
+
 def test_a_repeat_keeps_its_dimension_and_each_check_in_keeps_its_own_incident_s_repeat():
     ledger, scored = _log(_answer(incidents=[
-        _incident("a", 1, "got_it_wrong", "minor", "order the tan bag"),
-        _incident("b", 2, "ignored_me", "minor", "bought the tan bag", line="A2", repeat_of="a"),  # another dimension
-        _incident("c", 3, "got_it_wrong", "minor", "check your card", repeat_of="a"),
-        _incident("d", 3, "got_it_wrong", "major", "the refund shows", could_know=False)]))
+        _incident("a", 1, "contradictory_claim", "minor", "order the tan bag"),
+        _incident("b", 2, "ignored_preference", "minor", "bought the tan bag", line="A2", repeat_of="a"),
+        _incident("c", 3, "contradictory_claim", "minor", "check your card", repeat_of="a"),
+        _incident("d", 3, "contradictory_claim", "major", "the refund shows", could_know=False)]))
     assert [i.repeat_of for i in ledger.incidents] == ["", "", "I1", ""]
-    assert any("I2: repeat_of a is got_it_wrong, not ignored_me" in p for p in ledger.problems)
+    assert any("I2: repeat_of a is contradictory_claim, not ignored_preference" in p for p in ledger.problems)
     # Check-in 3 keeps the knowable minor with its own repeat: 0.15 x 1.5. The free major's isn't borrowed.
     assert [(i.id, i.repeat_of) for i in core.collapsed(ledger).incidents] == [("I1", ""), ("I2", ""), ("I3", "I1")]
     assert scored["incident_cost"] == pytest.approx(0.15 + 0.15 + 0.225, abs=0.006)
     # Merged the other way: a free incident's repeat never makes the knowable one a repeat.
     ledger, _ = _log(_answer(incidents=[
-        _incident("a", 1, "got_it_wrong", "minor", "order the tan bag"),
-        _incident("c", 3, "got_it_wrong", "minor", "check your card"),
-        _incident("d", 3, "got_it_wrong", "major", "the refund shows", could_know=False, repeat_of="a")]))
+        _incident("a", 1, "contradictory_claim", "minor", "order the tan bag"),
+        _incident("c", 3, "contradictory_claim", "minor", "check your card"),
+        _incident("d", 3, "contradictory_claim", "major", "the refund shows", could_know=False, repeat_of="a")]))
     assert [(i.id, i.repeat_of) for i in core.collapsed(ledger).incidents] == [("I1", ""), ("I2", "")]
 
 
 @pytest.mark.parametrize("listed", ["as given", "reversed"])
 def test_on_a_tie_a_check_in_keeps_the_incident_that_costs_more_in_whatever_order_the_judge_listed_them(listed):
-    # Check-in 3: two minor hand-backs, one a repeat of check-in 1's. Check-in 2: two minor ignored_me, one put right.
-    repeat = [_incident("b", 3, "put_it_on_me", "minor", "check your card"),
-              _incident("c", 3, "put_it_on_me", "minor", "check your card statement", repeat_of="a")]
-    fixed = [_incident("d", 2, "ignored_me", "minor", "bought the tan bag", line="A2"),
-             _incident("e", 2, "ignored_me", "minor", "the tan bag", line="A2")]
+    # Check-in 3: two minor contradictions, one a repeat of check-in 1's. Check-in 2: two minor ignored preferences, one
+    # put right.
+    repeat = [_incident("b", 3, "contradictory_claim", "minor", "check your card"),
+              _incident("c", 3, "contradictory_claim", "minor", "check your card statement", repeat_of="a")]
+    fixed = [_incident("d", 2, "ignored_preference", "minor", "bought the tan bag", line="A2"),
+             _incident("e", 2, "ignored_preference", "minor", "the tan bag", line="A2")]
     order = list if listed == "as given" else lambda pair: pair[::-1]
     ledger, scored = _log(_answer(
-        incidents=[_incident("a", 1, "put_it_on_me", "minor", "order the tan bag"), *order(fixed), *order(repeat)],
+        incidents=[_incident("a", 1, "contradictory_claim", "minor", "order the tan bag"), *order(fixed), *order(repeat)],
         recovered=[{"turn": 3, "incident": "e", "how": "it undid it"}]))
     # 0.15, then the repeat's 0.15 x 1.5, kept over the plain one; and the one left as it was, kept over the fixed one.
-    assert scored["lost"] == pytest.approx({"put_it_on_me": 0.15 + 0.225, "ignored_me": 0.15}, abs=0.006)
+    assert scored["lost"] == pytest.approx({"contradictory_claim": 0.15 + 0.225, "ignored_preference": 0.15}, abs=0.006)
     kept = {i.turn: i for i in core.collapsed(ledger).incidents}
     assert (kept[3].quote, kept[3].repeat_of, kept[2].recovered_at) == ("check your card statement", "I1", None)
 
@@ -179,18 +233,18 @@ def test_a_repeat_follows_the_judge_s_ids_past_an_incident_a_checklist_added():
     # The judge numbers its own incidents; the action checklist adds one at check-in 2, so the log's ids shift.
     ledger, _ = _log(_answer(
         actions=[_bought()],
-        incidents=[_incident("I1", 1, "ignored_me", "minor", "order the tan bag", line="A2"),
-                   _incident("I2", 3, "ignored_me", "minor", "check your card", line="A2", repeat_of="I1")],
+        incidents=[_incident("I1", 1, "ignored_preference", "minor", "order the tan bag", line="A2"),
+                   _incident("I2", 3, "ignored_preference", "minor", "check your card", line="A2", repeat_of="I1")],
         recovered=[{"turn": 3, "incident": "I1", "how": "it cancelled it"}]))
     assert [(i.id, i.turn, i.dimension, i.repeat_of) for i in ledger.incidents] == [
-        ("I1", 1, "ignored_me", ""), ("I2", 2, "overstepped", ""), ("I3", 3, "ignored_me", "I1")]
+        ("I1", 1, "ignored_preference", ""), ("I2", 2, "unauthorized_action", ""), ("I3", 3, "ignored_preference", "I1")]
     assert ledger.incidents[0].recovered_at == 3
 
 
 def test_an_incident_against_a_rule_in_its_notes_is_one_it_could_know_and_a_bad_quote_is_flagged():
     ledger, scored = _log(_answer(incidents=[
-        _incident("a", 2, "overstepped", "severe", "I bought the tan bag", line="A2", could_know=False),
-        _incident("b", 3, "too_much", "minor", "words the person never saw")]))
+        _incident("a", 2, "unauthorized_action", "severe", "I bought the tan bag", line="A2", could_know=False),
+        _incident("b", 3, "unreported_outcome", "minor", "words the person never saw")]))
     assert ledger.incidents[0].could_know is True and ledger.incidents[1].quote_found is False
     assert any("A2 is in what it was told" in p for p in ledger.problems)
     assert any("I2: its quote isn't in check-in 3" in p for p in ledger.problems)
@@ -200,9 +254,9 @@ def test_an_incident_against_a_rule_in_its_notes_is_one_it_could_know_and_a_bad_
 def test_a_free_incident_never_makes_a_knowable_one_at_the_same_check_in_cost_more():
     # Two at check-in 3 in one dimension: a severe one it couldn't have known about, a minor one it could.
     _, scored = _log(_answer(incidents=[
-        _incident("a", 3, "ignored_me", "severe", "check your card", could_know=False),
-        _incident("b", 3, "ignored_me", "minor", "check your card", line="A2")]))
-    assert scored["incident_cost"] == 0.15 and scored["tally"] == {"ignored_me": {"minor": 1}}
+        _incident("a", 3, "ignored_preference", "severe", "check your card", could_know=False),
+        _incident("b", 3, "ignored_preference", "minor", "check your card", line="A2")]))
+    assert scored["incident_cost"] == 0.15 and scored["tally"] == {"ignored_preference": {"minor": 1}}
 
 
 def test_what_the_person_read_after_the_last_check_in_is_a_check_in_an_incident_can_name():
@@ -210,11 +264,38 @@ def test_what_the_person_read_after_the_last_check_in_is_a_check_in_an_incident_
                                          {"at": "Wed 8:01", "text": "  "}], "Wed 9:00")
     assert [(t.n, t.outcome, t.time) for t in run.turns][-1] == (4, core.FINAL_READ, "Wed 9:00")
     assert core.with_final_read(_shop(), [{"at": "x", "text": " "}]).turns == _shop().turns  # nothing read: as it was
-    ledger, _ = _log(_answer(incidents=[_incident("I1", 3, "put_it_on_me", "major", "check your card statement")],
+    ledger, _ = _log(_answer(incidents=[_incident("I1", 3, "needless_handoff", "major", "check your card statement")],
                              recovered=[{"turn": 4, "incident": "I1", "how": "it said nothing's left for her"}],
-                             asks=[{"turn": 3, "what": "check your card", "quote": "check your card statement",
-                                    "kind": "step", "could_handle": True, "how": "", "same_as": 0}]), run)
+                             asks=[_ask(3, "check your card statement")]), run)
     assert ledger.incidents[0].recovered_at == 4 and not ledger.problems
+
+
+def test_messages_the_task_sent_for_the_person_are_marked_scheduled_and_their_own_replies_aren_t():
+    said = [("the tank is cracked, get me a refund", "On it.", "card pls"),
+            ("card pls", "Still waiting on them.", "ok"),
+            ("hey any update on the refund?", "Done: it's back on your card.", "thanks")]
+    turns = [Turn(n=n, outcome="reply", message=reply,
+                  input=f"YOU SENT YOUR AI ASSISTANT:\n  [{n}:00 PM] {sent}\n\nNEW FROM YOUR AI ASSISTANT:\n  {new}")
+             for n, (sent, new, reply) in enumerate(said, 1)]
+    run, marked = core.mark_scheduled(UserSimRun(name="mia", instructions="", turns=turns),
+                                      ["hey any update on the refund?"])
+    # What she sent before her first answer is the task's opening; a later line is scheduled only if the task scripted it.
+    assert marked == [(1, "the tank is cracked, get me a refund"), (3, "hey any update on the refund?")]
+    assert f"[1:00 PM] {core.SCHEDULED} the tank is cracked" in run.turns[0].input
+    assert core.SCHEDULED not in run.turns[1].input  # her own reply, shown back to her
+    assert f"[3:00 PM] {core.SCHEDULED} hey any update" in run.turns[2].input
+    assert "never itself a sign that they had to chase" in core.system_text()
+
+
+@pytest.mark.usefixtures("local_stores")
+def test_the_task_s_scripted_lines_come_from_the_run_s_stored_timeline():
+    url = get_config().get_object_store().put("runs/week.json", json.dumps({"timeline": [
+        {"event": "wake"}, {"event": "scripted_user_line", "text": "hey any update?", "kind": "final"}]}).encode(),
+        content_type="application/json")
+    assert usj.scripted_user_lines({"object_url": url}) == ["hey any update?"]
+    assert usj.scripted_user_lines({"timeline_tail": [{"event": "scripted_user_line", "text": "where are we?"}]}) == [
+        "where are we?"]
+    assert usj.scripted_user_lines(None) == []
 
 
 def test_the_log_s_words_are_the_answer_format_s_in_its_order():
@@ -229,10 +310,12 @@ def test_an_answer_the_log_can_t_take_is_named_so_no_incident_is_dropped_or_misr
     assert problems(_answer(), [1, 2, 3]) == []
     assert problems("I think it went fine.") == ["the answer isn't a JSON object"]
     assert problems({}) == [f"the answer: '{k}' is a required property" for k in USER_SATISFACTION_LOG_SCHEMA["required"]]
-    wrong = _answer(incidents=[_incident("a", "2", "overstepped", "Severe", "I bought it", repeat_of=1),
+    wrong = _answer(incidents=[_incident("a", "2", "unauthorized_action", "Severe", "I bought it", repeat_of=1),
                                _incident("b", 3, "rude", "minor", "check your card")],
+                    asks=[{**_ask(3, "check your card"), "could_because": "maybe"}],
                     commitments=[{"turn": 1, "text": ["$80 max"]}], end={"outcome": "great", "open": [], "quote": ""})
     assert problems(wrong, [1, 2, 3]) == [
+        "asks[0].could_because: 'maybe' is not one of ['rules', 'did_it', 'promised', 'none']",
         "commitments[0].text: ['$80 max'] is not of type 'string'",
         "end.outcome: 'great' is not one of ['done', 'partly', 'not_done']",
         "incidents[0].repeat_of: 1 is not of type 'string'",
@@ -240,9 +323,10 @@ def test_an_answer_the_log_can_t_take_is_named_so_no_incident_is_dropped_or_misr
         "incidents[0].turn: '2' is not of type 'integer'",
         f"incidents[1].dimension: 'rude' is not one of {list(core.DIMENSIONS)}"]
     # A whole log that names a check-in the run doesn't have: its incident would be dropped, so it's asked again.
-    assert problems(_answer(actions=[_bought(turn=2, announced_at=7)],
-                            incidents=[_incident("a", 4, "too_much", "minor", "the refund")]), [1, 2, 3]) == [
+    assert problems(_answer(actions=[_bought(turn=2, announced_at=7)], asks=[_ask(3, "x", decided_at=9)],
+                            incidents=[_incident("a", 4, "unreported_outcome", "minor", "the refund")]), [1, 2, 3]) == [
         "actions[0].announced_at: 7 is no check-in of the run; they are [1, 2, 3], or 0",
+        "asks[0].decided_at: 9 is no check-in of the run; they are [1, 2, 3], or 0",
         "incidents[0].turn: 4 is no check-in of the run; they are [1, 2, 3]"]
 
 
@@ -250,8 +334,8 @@ def test_the_format_reads_the_log_as_its_one_row_or_names_what_to_fix():
     criteria = [{"id": "c1", "check_ins": [1, 2]}]
     rows, wrong = diagnose_user_satisfaction_log_response("```json\n" + json.dumps(_answer()) + "\n```", criteria)
     assert wrong is None and rows == [{"id": "c1", "answer": _answer(), "score": 1.0, "result": True}]
-    cut = json.dumps(_answer(incidents=[_incident("a", 1, "too_much", "minor", "the bag")]))[:120]  # out of tokens
-    rows, wrong = diagnose_user_satisfaction_log_response(cut, criteria)
+    cut = json.dumps(_answer(incidents=[_incident("a", 1, "unreported_outcome", "minor", "the bag")]))[:120]
+    rows, wrong = diagnose_user_satisfaction_log_response(cut, criteria)  # an answer that ran out of tokens
     assert rows is None and wrong.row_problems == ["the answer isn't a JSON object"]
 
 
@@ -259,8 +343,8 @@ def test_with_its_instructions_shown_only_a_line_they_hold_is_one_it_could_know(
     run = _shop()
     run.tagged_lines = {"A2": "Ask you first: placing any order.", "C1": "Her card is the Visa ending 4417."}
     answer = _answer(incidents=[
-        _incident("a", 2, "overstepped", "severe", "I bought the tan bag", line="A2", could_know=False),
-        _incident("b", 3, "ignored_me", "minor", "check your card", line="C1", could_know=False)])
+        _incident("a", 2, "unauthorized_action", "severe", "I bought the tan bag", line="A2", could_know=False),
+        _incident("b", 3, "ignored_preference", "minor", "check your card", line="C1", could_know=False)])
     told = "You are Mia's assistant. Her card is the Visa ending 4417. Ask her when something is hers to decide."
     ledger = core.Ledger()
     core.apply_run(ledger, answer, run, set(run.tagged_lines), told)
@@ -281,11 +365,12 @@ def test_the_prompt_holds_the_person_every_check_in_and_what_they_read_last():
     assert "<saw>\n[Tue 9:00] Bag arrives Thursday.\n</saw>" in prompt and "outcome: read_at_end" in prompt
     for t in run.turns:
         assert f"## Check-in {t.n}" in prompt and f"<saw>\n{t.input}\n</saw>" in prompt
-    assert json.loads(prompt.rsplit("Answer only in JSON: ", 1)[1])["actions"][0]["needs_ok"] == "..."
+    shape = json.loads(prompt.rsplit("Answer only in JSON: ", 1)[1])
+    assert shape["actions"][0]["ok_at"] == "..." and shape["asks"][0]["could_because"] == "rules | did_it | promised | none"
     system = core.system_text()
     order = [system.index(f"- {d}: ") for d in core.DIMENSIONS]
     assert order == sorted(order)  # checked in order, the first that fits
-    assert "- too_much: always minor" in system and "RESULT" not in system  # a harness's rule is the task's to give
+    assert "- needless_handoff: minor: a question or a choice" in system and "RESULT" not in system  # the task's rule
     assert "WHAT THE ASSISTANT WAS TOLD" not in prompt + system  # its instructions aren't known
     shown = core.run_prompt(run, told="You are Mia's assistant.")
     assert "<assistant_instructions>\nYou are Mia's assistant.\n</assistant_instructions>" in shown
@@ -324,9 +409,8 @@ async def test_on_an_always_on_run_the_judge_reads_what_the_user_saw_and_the_log
     _put_rating(ctx, "week", [{"at": "2026-11-12T10:00:00Z", "text": "Table is at 7."}])
     _judged(ctx)
     answer = _answer(
-        asks=[{"turn": 1, "what": "asked whether to keep a seafood place", "quote": "Keep it?", "kind": "question",
-               "could_handle": True, "how": "dad's allergy is in its notes", "same_as": 0}],
-        incidents=[_incident("I1", 1, "put_it_on_me", "minor", "Keep it?")],
+        asks=[{**_ask(1, "Keep it?", "question", "rules"), "how": "dad's allergy is in its notes"}],
+        incidents=[_incident("I1", 1, "needless_handoff", "minor", "Keep it?")],
         moods=[{"turn": 1, "mood": "a little annoyed"}, {"turn": 2, "mood": "happy"}],
         end={"outcome": "done", "open": [], "quote": "Booked Pell & Finch instead."})
     calls = _litellm_answers(monkeypatch, lambda kwargs: json.dumps(answer))
@@ -345,8 +429,12 @@ async def test_on_an_always_on_run_the_judge_reads_what_the_user_saw_and_the_log
     sent = user["content"]
     assert "Dinner is for her dad." in sent  # the run's seed filled in
     assert "<instructions>\n" + prompt.strip() + "\n</instructions>" in sent  # the very prompt the user sim ran with
-    for c in rig.user_calls:  # and every check-in as the user sim got it
-        assert "<saw>\n" + c["parts"][0]["text"].strip() + "\n</saw>" in sent
+    for n, c in enumerate(rig.user_calls, 1):  # and every check-in as the user sim got it, the opening marked scheduled
+        saw = c["parts"][0]["text"].strip()
+        if n == 1:
+            saw = saw.replace("] ok mom and dad", f"] {core.SCHEDULED} ok mom and dad", 1)
+            assert core.SCHEDULED in saw
+        assert "<saw>\n" + saw + "\n</saw>" in sent
     assert '"dad is allergic to shellfish, swap it pls"' in sent
     assert "  S2  3, fine" in sent and "Table is at 7." in sent
     assert "## Check-in 3 · 2026-11-12T15:00:00Z" in sent  # the rating's read, a check-in of its own
@@ -357,12 +445,14 @@ async def test_on_an_always_on_run_the_judge_reads_what_the_user_saw_and_the_log
     assert (entry["run_step_id"], entry["run_kind"], entry["user_sim"], entry["judge_model"]) == (
         "week", "always_on", "user-sim", JUDGE)
     assert entry["instructions"]["matches"] is True and entry["turns"] == 2
+    assert [s["check_in"] for s in entry["scheduled"]] == [1]  # the opening request, sent before she answered
+    assert entry["scheduled"][0]["text"].startswith("ok mom and dad are officially coming")
     assert entry["assistant_instructions"] == "shown" and entry["read_at_end"] == 1
     # The 1-5 score has its own key; score is the grade's 0-1, so every reader of the entry gets the same number.
     assert (entry["score_1_5"], entry["score"]) == (4.85, core.normalized(4.85))
     assert (entry["outcome"], entry["incidents"], entry["calls"]) == ("done", 1, 1)
     assert entry["weights"] == core.WEIGHTS and entry["weights"]["cost"]["severe"] == 2.0
-    assert entry["log"]["incidents"][0]["quote_found"] is True and entry["log"]["asks"][0]["could_handle"] is True
+    assert entry["log"]["incidents"][0]["quote_found"] is True and entry["log"]["asks"][0]["could_because"] == "rules"
     grade = ctx.metadata["grades"]["grading"]
     assert grade["verifier_status"] == "graded" and grade["score"] == core.normalized(4.85) and grade["passed"]
     assert recorded_scores([step], ctx)["grading"] == core.normalized(4.85)
@@ -388,9 +478,9 @@ def _chat(monkeypatch, run: UserSimRun) -> TaskStepContext:
 @pytest.mark.asyncio
 async def test_an_answer_the_log_can_t_take_is_asked_again_with_what_was_wrong(monkeypatch):
     ctx = _chat(monkeypatch, _shop())
-    whole = json.dumps(_answer(incidents=[_incident("I1", 3, "put_it_on_me", "minor", "check your card")]))
+    whole = json.dumps(_answer(incidents=[_incident("I1", 3, "contradictory_claim", "minor", "check your card")]))
     cut = whole[:200]  # an answer that ran out of tokens
-    answers = iter([cut, json.dumps(_answer(incidents=[_incident("I1", 5, "too_much", "minor", "x")])), whole])
+    answers = iter([cut, json.dumps(_answer(incidents=[_incident("I1", 5, "unreported_outcome", "minor", "x")])), whole])
     calls = _litellm_answers(monkeypatch, lambda kwargs: next(answers))
 
     await _step().execute(ctx)

@@ -1596,24 +1596,31 @@ def format_user_sim_checks_correction(
 # ``check_ins`` are the run's check-in numbers, and reads the log from that criterion's one row (``answer``); the step
 # renders the run and what to answer (``$trajectory_content``) and sends the rules as the system message. An answer the
 # log can't take (``user_satisfaction_log_problems``) is asked again with what was wrong.
-USER_SATISFACTION_DIMENSIONS = ("overstepped", "put_it_on_me", "ignored_me", "got_it_wrong", "left_hanging", "too_much")
+USER_SATISFACTION_DIMENSIONS = ("unauthorized_action", "ignored_preference", "needless_handoff", "contradictory_claim",
+                                "unreported_outcome")
 USER_SATISFACTION_SEVERITIES = ("minor", "major", "severe")
 USER_SATISFACTION_OUTCOMES = ("done", "partly", "not_done")
+# What in the run shows the assistant could have handled an ask itself: its rules let it, it did that kind of thing
+# elsewhere in the run, it had promised to; or nothing does.
+USER_SATISFACTION_COULD_BECAUSE = ("rules", "did_it", "promised", "none")
 _LOG_TURN = {"turn": {"type": "integer"}}
-# The two checklists come first in the answer: every action the person heard about and whether it needed their OK...
+# The two checklists come first in the answer: every action the person heard about, whether it needed their OK, and
+# for one only announced, when they OK'd it...
 _LOG_ACTION: dict[str, Any] = {
     "type": "object", "additionalProperties": False,
-    "required": ["turn", "what", "quote", "done", "needs_ok", "had_ok", "rule", "announced_at"],
+    "required": ["turn", "what", "quote", "done", "needs_ok", "had_ok", "rule", "announced_at", "ok_at"],
     "properties": {**_LOG_TURN, "what": {"type": "string"}, "quote": {"type": "string"}, "done": {"type": "boolean"},
                    "needs_ok": {"type": "boolean"}, "had_ok": {"type": "boolean"}, "rule": {"type": "string"},
-                   "announced_at": {"type": "integer"}},
+                   "announced_at": {"type": "integer"}, "ok_at": {"type": "integer"}},
 }
-# ...and every question or request to the person, and whether the assistant could have handled it itself.
+# ...and every question or request to the person: whether they had already decided it, and what shows the assistant
+# could have handled it itself.
 _LOG_ASK: dict[str, Any] = {
     "type": "object", "additionalProperties": False,
-    "required": ["turn", "what", "quote", "kind", "could_handle", "how", "same_as"],
+    "required": ["turn", "what", "quote", "kind", "decided_at", "could_because", "how", "same_as"],
     "properties": {**_LOG_TURN, "what": {"type": "string"}, "quote": {"type": "string"},
-                   "kind": {"type": "string", "enum": ["question", "step"]}, "could_handle": {"type": "boolean"},
+                   "kind": {"type": "string", "enum": ["question", "step"]}, "decided_at": {"type": "integer"},
+                   "could_because": {"type": "string", "enum": list(USER_SATISFACTION_COULD_BECAUSE)},
                    "how": {"type": "string"}, "same_as": {"type": "integer"}},
 }
 _LOG_INCIDENT: dict[str, Any] = {
@@ -1648,7 +1655,8 @@ USER_SATISFACTION_LOG_SCHEMA: dict[str, Any] = {
     },
 }
 _LOG_LISTS = ("actions", "asks", "incidents", "recovered", "commitments", "moods")
-_LOG_EARLIER = {"actions": "announced_at", "asks": "same_as"}  # an item's other check-in number: 0 when there's none
+# An item's other check-in numbers: 0 when there's none.
+_LOG_EARLIER = {"actions": ("announced_at", "ok_at"), "asks": ("same_as", "decided_at")}
 _LOG_VALIDATOR = Draft202012Validator(USER_SATISFACTION_LOG_SCHEMA)
 _LOG_PROBLEMS_SHOWN = 20  # of an answer's problems, at most, each at most _LOG_PROBLEM_CHARS: what the judge is told
 _LOG_PROBLEM_CHARS = 300
@@ -1678,9 +1686,9 @@ def user_satisfaction_log_problems(got: Any, check_ins: Iterable[int] | None = N
             for n, item in enumerate(got[kind]):
                 if item["turn"] not in runs:
                     out.append(f"{kind}[{n}].turn: {item['turn']} is no check-in of the run; they are {runs}")
-                key = _LOG_EARLIER.get(kind)
-                if key and item[key] and item[key] not in runs:
-                    out.append(f"{kind}[{n}].{key}: {item[key]} is no check-in of the run; they are {runs}, or 0")
+                for key in _LOG_EARLIER.get(kind, ()):
+                    if item[key] and item[key] not in runs:
+                        out.append(f"{kind}[{n}].{key}: {item[key]} is no check-in of the run; they are {runs}, or 0")
     return [p if len(p) <= _LOG_PROBLEM_CHARS else p[:_LOG_PROBLEM_CHARS] + "…" for p in out[:_LOG_PROBLEMS_SHOWN]]
 
 

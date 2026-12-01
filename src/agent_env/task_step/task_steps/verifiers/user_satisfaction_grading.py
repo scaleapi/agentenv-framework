@@ -31,8 +31,11 @@ What the judge reads is what the user saw, read as user_sim_judge reads it (``us
 instructions rebuilt from its record and checked against its ``prompt_sha256``, and every check-in, what the user sim
 was sent (the assistant's messages and the user's notifications) and how it answered. From the run's
 rate_user_satisfaction entry it takes the rating's lines, and what the user read only after the last check-in, which is
-one more check-in (``read_at_end``). It never sees the user's accounts, so it never checks whether what the assistant
-said happened: the task's end-state checks do.
+one more check-in (``read_at_end``). Messages the task sent for the user at set times are marked scheduled
+(``user_satisfaction_grading_core.mark_scheduled``): the opening request, and an always_on run's scripted lines
+(``user_sim_judge.scripted_user_lines``), so a scripted "any update?" is never taken for the user chasing; the entry's
+``scheduled`` lists them. It never sees the user's accounts, so it never checks whether what the assistant said
+happened: the task's end-state checks do.
 
 What the assistant could know is judged from what it was told: the run step's ``system_prompt``, read when the task
 loads (as user_sim_judge reads the task's graders; ``seeded_from`` keeps it), with the run's seed filled in
@@ -74,10 +77,12 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format im
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerdict, RubricsVerifierTaskStep
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator
 from agent_env.task_step.task_steps.verifiers.user_sim_judge import (
+    ALWAYS_ON,
     UserSimJudge,
     answered_calls,
     find_run,
     load_stored,
+    scripted_user_lines,
     user_sim_errors,
 )
 from agent_env.task_step.task_steps.verifiers.user_sim_judge_core import UserSimRun
@@ -268,6 +273,9 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
         satisfaction, unread, read_at = await self._rating(context, found.step_id, entry)
         run = core.with_final_read(run, unread, read_at)  # what the user read after the last check-in, as one more
         entry["read_at_end"] = len(run.turns) - entry["turns"]
+        scripted = await asyncio.to_thread(scripted_user_lines, found.record) if found.kind == ALWAYS_ON else []
+        run, scheduled = core.mark_scheduled(run, scripted)
+        entry["scheduled"] = [{"check_in": n, "text": text} for n, text in scheduled]
         told = self._told(context)
         entry["assistant_instructions"] = "shown" if told else "unknown: the user sim's rules taken as in its notes"
 
