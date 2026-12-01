@@ -390,14 +390,26 @@ class Task:
     @staticmethod
     def _imply_retries(steps: list[TaskStep]) -> None:
         """Give each step the task left without a ``retry_config`` the one its type implies
-        (``TaskStep.default_retry_config``). A step built without TaskStep, as some tests build one, has none."""
+        (``TaskStep.default_retry_config``), when its rollback covers everything the step depends on: each of the step's
+        ancestors comes before the step it resumes from or after it, none beside it, which a rollback would leave as the
+        failed attempt left it. A step built without TaskStep, as some tests build one, has none."""
         deps: dict[str, set[str]] | None = None
         for step in steps:
             if getattr(step, "retry_config", None) is not None or not hasattr(step, "default_retry_config"):
                 continue
             deps = deps if deps is not None else _dependency_ids(steps)
             ancestors = _ancestor_ids(step.id, deps)
-            step.retry_config = step.default_retry_config([s for s in steps if s.id in ancestors])
+            implied = step.default_retry_config([s for s in steps if s.id in ancestors])
+            if implied is None:
+                continue
+            start = implied.retry_from_step_id
+            before = _ancestor_ids(start, deps)
+            beside = [a for a in ancestors - before - {start} if start not in _ancestor_ids(a, deps)]
+            if beside:
+                logger.info("%s: no default retry from %s, which doesn't redo %s; give it a retry_config",
+                            step.id, start, ", ".join(sorted(beside)))
+                continue
+            step.retry_config = implied
 
     @staticmethod
     def _validate_headlines(headlines: list[str] | None, steps: list[TaskStep]) -> None:

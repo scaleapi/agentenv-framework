@@ -48,6 +48,24 @@ def test_an_always_on_step_with_no_env_deploy_before_it_takes_none():
     assert task.steps[0].retry_config is None
 
 
+def test_no_default_when_a_step_it_depends_on_runs_beside_the_deploy_a_rollback_would_not_redo():
+    steps = [DeployEnvTaskStep(id="env", version=None, env_id="mail", depends_on=[]),
+             DeployEnvTaskStep(id="env-b", version=None, env_id="shop", depends_on=[]),
+             ao.AlwaysOnTaskStep("week", None, depends_on=["env", "env-b"], user_sim="linda", prompt_id="ask",
+                                 agent_name="solver")]
+
+    assert Task(id="t", version=None, steps=steps).steps[2].retry_config is None
+
+
+def test_the_default_holds_when_every_step_it_depends_on_comes_after_the_deploy():
+    steps = [DeployEnvTaskStep(id="env", version=None, env_id="mail", depends_on=[]),
+             DeployEnvTaskStep(id="env-b", version=None, env_id="shop", depends_on=["env"]),
+             ao.AlwaysOnTaskStep("week", None, depends_on=["env", "env-b"], user_sim="linda", prompt_id="ask",
+                                 agent_name="solver")]
+
+    assert Task(id="t", version=None, steps=steps).steps[2].retry_config == RetryConfig("env", max_retries=1)
+
+
 def test_the_deploy_must_be_an_ancestor_not_just_an_earlier_step():
     steps = [DeployEnvTaskStep(id="env", version=None, env_id="mail"),
              ao.AlwaysOnTaskStep("week", None, depends_on=[], user_sim="linda", prompt_id="ask", agent_name="solver")]
