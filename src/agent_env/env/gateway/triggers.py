@@ -1828,14 +1828,18 @@ class TriggerEngine:
             status = result.get("status") or {}
             # Polled until the time limit, then once more: a reply that completed in the last poll's gap is kept.
             last = False
-            while status.get("state") not in _TERMINAL_A2A_STATES:
-                if last:
-                    handed_on = self._read_late(client, url, call, task_id=task_id)
-                    return None
-                last = asyncio.get_running_loop().time() >= deadline
-                if not last:
-                    await asyncio.sleep(2)
-                status = await _task_status(client, url, task_id)
+            try:
+                while status.get("state") not in _TERMINAL_A2A_STATES:
+                    if last:
+                        handed_on = self._read_late(client, url, call, task_id=task_id)
+                        return None
+                    last = asyncio.get_running_loop().time() >= deadline
+                    if not last:
+                        await asyncio.sleep(2)
+                    status = await _task_status(client, url, task_id)
+            except asyncio.CancelledError:  # a call its fire gave up on is spent too
+                handed_on = self._read_late(client, url, call, task_id=task_id)
+                raise
             return self._replied(status, call)
         finally:
             if not handed_on:

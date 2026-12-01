@@ -134,6 +134,30 @@ async def test_a_task_still_working_at_its_time_limit_is_none_and_still_polled_f
 
 
 @pytest.mark.asyncio
+async def test_a_call_cancelled_while_its_task_is_polled_is_still_read_for_its_usage(monkeypatch):
+    engine, polled, done = _engine(), asyncio.Event(), asyncio.Event()
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        if b"tasks/get" in request.content:
+            polled.set()
+            if done.is_set():
+                return _task("completed", {"kind": "text", "text": "ok"}, {"kind": "data", "data": {"usage": USAGE}})
+        return _task("working")
+
+    _executor_answers(monkeypatch, answers)
+    monkeypatch.setattr(triggers_mod.asyncio, "sleep", _no_wait)
+    call = asyncio.ensure_future(engine._call_executor(EXECUTOR, "Reply", context_id="trigger-t1"))
+    await polled.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    done.set()
+    await asyncio.gather(*engine._executor_reads)
+
+    assert (engine.usage()["version"], engine.usage()["calls"]) == (2, [{"role": "elias", "usage": USAGE}])
+
+
+@pytest.mark.asyncio
 async def test_a_cleared_engine_keeps_the_calls_made_and_its_boot(monkeypatch):
     engine = _engine()
     _executor_answers(monkeypatch, lambda request: _task(
