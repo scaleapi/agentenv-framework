@@ -15,6 +15,11 @@ plain rubrics_verifier, and this verifier only an always_on step's prompt: a tas
 A run that kept no timeline has its turns staged the same way by position, one wake file a turn, so the judge never
 reads a trajectory as stored.
 
+The staged wakes carry the assistant's thinking only when the run's trajectory filter shows it, by the rule the
+generic path's compaction reads (``keeps_thinking``): with no filter, as recorded; with one (a ``trajectory_filter``,
+or ``user_overrides.apply_trajectory_filter``), only when it sets ``include_thinking``. Thinking left out is counted in
+the entry (``trajectory_staging.thinking_left_out``), and the judge is told the files don't have it.
+
 With full_app_changes (opt-in, with use_trajectory), each staged app change also carries its changed fields in full, an
 UPDATE's old and new values, an INSERT's or DELETE's whole row, from the run's ``metadata["env_changes"]`` (what a
 snapshot_env step with include_env_changes records, which the task must run after the always_on step and before this
@@ -65,6 +70,7 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format im
 )
 from agent_env.task_step.task_steps.verifiers.judge_utils.atif_turns import AtifDocuments, TurnSource
 from agent_env.task_step.task_steps.verifiers.judge_utils.atif_turns import turns as turn_sources
+from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import keeps_thinking
 from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import (
     TrajectoryFormatError,
     TurnEvents,
@@ -99,10 +105,10 @@ action (tool and key arguments; how actions were told apart is at its top) and m
 `file:line` it is at, and errors.
 - {first} … {last}: one file per wake. First what woke the assistant ("woke", the user's own messages in full as \
 "user_message", the whole text it was sent as "wake_input"); then every tool call of its turn with input and result \
-("tool_call", numbered "call"), its own text ("assistant_text", which nobody saw) and its thinking when it was \
-recorded ("assistant_thinking": why it acted; what it did is in the tool calls and app changes); then the rest of the wake in time \
-order: every app change ("app_change", "by": "agent" for its own), its closing reply ("turn_end"; the user never saw \
-it), each message the user got ("message_to_user"), a nudge and its calls, and the user's reads of its messages.
+("tool_call", numbered "call"), its own text ("assistant_text", which nobody saw){thinking}; then the rest of the \
+wake in time order: every app change ("app_change", "by": "agent" for its own), its closing reply ("turn_end"; the \
+user never saw it), each message the user got ("message_to_user"), a nudge and its calls, and the user's reads of its \
+messages.
 - {results}/: what is too long for a line (a tool's input or result, a long message): the line names the file \
 ("<field>_file", such as "result_file" or "text_file") and shows its start ("<field>_preview"). Email bodies are \
 decoded (body.text). A line longer than 1,800 characters is split across lines there, nothing dropped.
@@ -123,6 +129,11 @@ texts included: grep -r {wakes}/ (the wake files and {results}/, where a text to
 from the user, the user simulator or contacts are never the assistant's. Order events by their pretend time ("at"), \
 not by where they sit in the files.
 - You have Bash and Read only: no web, no other agents, and nothing to change.{by_position}{changes}{gaps}{harness}"""
+# _FILES_NOTE's words for the assistant's thinking: staged when the judge's trajectory filter shows it
+# (``keeps_thinking``), else not in the files at all.
+_THINKING_STAGED = (' and its thinking when it was recorded ("assistant_thinking": why it acted; what it did is in the '
+                    'tool calls and app changes)')
+_THINKING_LEFT_OUT = " (the assistant's thinking is not in these files)"
 # Added to _FILES_NOTE for a run staged by position (it kept no timeline).
 _BY_POSITION_NOTE = """
 - This run kept no timeline, so each wake file is one turn of the assistant by its position, in the order the turns \
@@ -399,8 +410,9 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
                                container: Optional[str]) -> Optional[StagedTrajectory]:
         """The run as files (``stage_run``) in the judge's sandbox, each trajectory matched to its wake by the run's
         stored timeline. Without that timeline (not kept, or unreadable), the turns are staged the same way by
-        position (``turns_by_position``). A trajectory that breaks the harness labels it carries raises
-        ``UngradableRunError``."""
+        position (``turns_by_position``). The run's trajectory filter (``_run_values``, as the generic path resolves
+        it) decides whether the turns' thinking is staged (``keeps_thinking``). A trajectory that breaks the harness
+        labels it carries raises ``UngradableRunError``."""
         record = self._record(context, prompt_response)
         timeline: Optional[list[dict]] = None
         if not record.get("object_url"):
@@ -422,8 +434,10 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         run = run_context or await load_run_context(context, prompt_response)
         # A run staged by position has no app changes to fill in.
         values = await self._change_values(context) if self.full_app_changes and not by_position else None
+        trajectory_filter = self._run_values(context)["trajectory_filter"]
         staged = await asyncio.to_thread(stage_run, timeline, turns, firings=run.firings_read(),
-                                         unavailable=run.unavailable, by_position=by_position, change_values=values)
+                                         unavailable=run.unavailable, by_position=by_position, change_values=values,
+                                         trajectory_filter=trajectory_filter)
         asked = _harness_read(staged.record) and self.output_format in _CONTEXT_LOSS_FORMATS
         if (loss := _CONTEXT_LOSS_RUN.get()) is not None:
             loss.asked = asked
@@ -434,7 +448,8 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
             # Its turns carry no labels: each trajectory's format is the one its shape reads as.
             judge.read([{"format": fmt, "trajectories": count, "guessed": True}
                         for fmt, count in (staged.record.get("formats") or {}).items()])
-        return StagedTrajectory(path=path, prompt_note=_files_note(path, staged, context_loss=asked),
+        return StagedTrajectory(path=path, prompt_note=_files_note(path, staged, context_loss=asked,
+                                                                   thinking=keeps_thinking(trajectory_filter)),
                                 record=staged.record)
 
     async def _read_turns(self, urls: list[str], names: dict[str, str],
@@ -569,7 +584,7 @@ def _harness_read(record: dict) -> bool:
     return bool(record.get("agent_labeled_trajectories") or record.get("compaction_summaries_written_by"))
 
 
-def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False) -> str:
+def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False, thinking: bool = True) -> str:
     r = staged.record
     wakes = sorted(name for name in staged.files if name.startswith(f"{WAKES_DIR}/wake_"))
     gaps = sorted(set(r.get("missing_trajectories", [])) | set(r.get("unreadable_trajectories", [])))
@@ -587,7 +602,8 @@ def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False) -> 
                               last=f"{path}/{wakes[-1] if wakes else WAKES_DIR}", results=f"{path}/{RESULTS_DIR}",
                               events=f"{path}/{EVENTS_FILE}", triggers=f"{path}/{TRIGGERS_FILE}",
                               by_position=_BY_POSITION_NOTE if r.get("turns_by_position") else "", gaps=gap_note,
-                              changes=changes, harness=harness)
+                              changes=changes, harness=harness,
+                              thinking=_THINKING_STAGED if thinking else _THINKING_LEFT_OUT)
 
 
 def turns_by_position(prompt_response: PromptResponse) -> list[dict]:

@@ -18,6 +18,7 @@ from agent_env.task_step.task_steps.verifiers.always_on_staging import (
     judge_reads,
     stage_run,
 )
+from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import TrajectoryFilter
 from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import turn_events
 from agent_env.task_step.task_steps.verifiers.run_context import Firing
 
@@ -120,6 +121,38 @@ def test_the_agent_s_thinking_is_a_line_in_its_wake(run):
     kinds = [line["event"] for line in lines if line["event"] in ("assistant_thinking", "assistant_text")]
     assert kinds == ["assistant_thinking", "assistant_text"]
     assert next(line for line in lines if line["event"] == "assistant_thinking")["text"].startswith("Nina is allergic")
+
+
+@pytest.mark.parametrize("trajectory_filter, shown", [
+    (None, True),                                        # no filter: the trajectories as recorded, as before
+    (TrajectoryFilter(include_thinking=True), True),
+    (TrajectoryFilter(include_thinking=False), False),
+    (TrajectoryFilter(), False),                         # a filter's own default leaves thinking out
+])
+def test_the_agent_s_thinking_is_staged_only_when_the_judge_s_trajectory_filter_shows_it(run, trajectory_filter,
+                                                                                          shown):
+    """The generic path's rule (``keeps_thinking``), on both formats that record thinking: wake 2's Claude Code
+    thinking block and wake 4's PSI neutral harness reasoning parts, its save turn's and its own turn's."""
+    timeline, turns = run
+    turns[_url(timeline, 2)] = turn_events(json.dumps([{"type": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "Nina is allergic; ask before ordering.", "signature": "s"},
+        {"type": "text", "text": "Asking Nina."}]}}]))
+    thoughts = [e["text"] for t in turns.values() if t for e in t.events if e["type"] == "thinking"]
+    assert len(thoughts) == 5
+
+    staged = stage_run(timeline, turns, trajectory_filter=trajectory_filter)
+    as_recorded = stage_run(timeline, turns)
+
+    def lines(files: dict) -> list[dict]:
+        return [line for path in files if path.endswith(".jsonl") for line in _lines(files, path)]
+
+    # Each line is in its wake file and again in events.jsonl.
+    assert sum(line["event"] == "assistant_thinking" for line in lines(staged.files)) == (2 * 5 if shown else 0)
+    assert all(any(t in text for text in staged.files.values()) is shown for t in thoughts)
+    assert staged.record.get("thinking_left_out") == (None if shown else 5)
+    # Everything else is staged as it is without a filter.
+    assert [line for line in lines(staged.files) if line["event"] != "assistant_thinking"] == \
+        [line for line in lines(as_recorded.files) if line["event"] != "assistant_thinking"]
 
 
 def test_every_app_change_is_kept_with_its_whole_summary(run):

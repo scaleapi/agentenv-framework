@@ -191,6 +191,14 @@ class TrajectoryFilter:
             action_log_max_lines=data.get("action_log_max_lines", DEFAULT_ACTION_LOG_MAX_LINES),
         )
 
+
+def keeps_thinking(trajectory_filter: Optional[TrajectoryFilter]) -> bool:
+    """Whether a judge reading a trajectory through ``trajectory_filter`` is shown the model's thinking: with no filter
+    it reads the trajectory as recorded, thinking and all; with one, only when the filter sets ``include_thinking``.
+    Every reader that stages or renders a trajectory's thinking for a judge asks this, so they can't disagree."""
+    return trajectory_filter is None or trajectory_filter.include_thinking
+
+
 def compact_otel_trajectory(
     spans: list[dict], trajectory_filter: TrajectoryFilter, result_file_prefix: str = ""
 ) -> tuple[list[dict], list[tuple[str, str]]]:
@@ -209,7 +217,7 @@ def compact_otel_trajectory(
 
     events: list[dict] = []
     externalized_files: list[tuple[str, str]] = []
-    if trajectory_filter.include_thinking:
+    if keeps_thinking(trajectory_filter):
         events.extend(_extract_thinking_blocks(spans))
     if trajectory_filter.include_tool_calls or trajectory_filter.include_tool_call_results:
         tool_events, result_files = _extract_tool_events(

@@ -377,6 +377,41 @@ async def test_with_use_trajectory_the_agent_judge_searches_every_wake_staged_as
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trajectory_filter, overrides, shown", [
+    ({"include_thinking": False}, {}, False),
+    ({"include_thinking": True}, {}, True),
+    (None, {}, True),                                            # a task that sets no filter: as before
+    (None, {"apply_trajectory_filter": True}, False),            # the override's filter, include_thinking off
+    ({"include_thinking": False}, {"apply_trajectory_filter": False}, True),   # the override drops the filter
+])
+async def test_the_judge_s_files_carry_the_assistant_s_thinking_only_when_its_trajectory_filter_shows_it(
+        monkeypatch, trajectory_filter, overrides, shown):
+    """A task whose judge sets include_thinking false, on a model that thinks (wake 4's PSI neutral harness turn,
+    Claude's, records its reasoning): no file staged for the judge has an assistant_thinking line, nor any of that
+    thinking, and the judge is told the files don't have it. The filter is resolved as the generic path resolves it,
+    a run's apply_trajectory_filter included."""
+    ctx, sandbox, sources = _staged_run(monkeypatch)
+    ctx.metadata["user_overrides"] = overrides
+    verifier = _verifier(use_agent_judge=True, use_trajectory=True, agent_name="judge",
+                         **({"trajectory_filter": trajectory_filter} if trajectory_filter else {}))
+    captured = _agent_judge(monkeypatch, verifier, sources)
+
+    await verifier.execute(ctx)
+
+    lines = [json.loads(line) for path, text in sandbox.files.items() if path.endswith(".jsonl")
+             for line in text.splitlines()]
+    thinking = [line for line in lines if line["event"] == "assistant_thinking"]
+    assert len(thinking) == (2 * 4 if shown else 0)  # wake 4's four, in its wake file and in events.jsonl
+    assert any("Thinking about step 13." in text for text in sandbox.files.values()) is shown
+    staging = ctx.metadata["verifications"]["rubric"]["trajectory_staging"]
+    assert staging.get("thinking_left_out") == (None if shown else 4)
+    assert ('its thinking when it was recorded ("assistant_thinking"' in captured["prompt"]) is shown
+    assert ("the assistant's thinking is not in these files" in captured["prompt"]) is not shown
+    assert '"tool": "slow_search"' in next(text for path, text in sandbox.files.items()
+                                           if path.endswith("wakes/wake_004.jsonl"))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("timeline", ["not kept", "unreadable"])
 async def test_without_the_stored_timeline_the_turns_are_staged_by_position_the_same_way(monkeypatch, timeline):
     ctx, sandbox, sources = _staged_run(monkeypatch, object_url=False)

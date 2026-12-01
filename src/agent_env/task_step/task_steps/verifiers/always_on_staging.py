@@ -3,10 +3,11 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
 
 - ``wakes/wake_NNN.jsonl``: what woke the assistant (``woke``, the user's messages in full ``user_message``, the full
   text it was sent ``wake_input``), then its turn's tool calls with their inputs and results (``tool_call``), its
-  own text (``assistant_text``) and its thinking when the trajectory recorded it (``assistant_thinking``), what the
-  harness put in the turn (``harness_note``: a compaction summary, a message it sent the assistant), then the rest
-  of the wake in time order (``app_change`` for every change, ``turn_end`` with its closing reply,
-  ``message_to_user``, a ``nudge`` and its calls, the user's reads). A turn that ended at its time or tool-call limit
+  own text (``assistant_text``) and its thinking when the trajectory recorded it and the judge's trajectory filter
+  shows it (``assistant_thinking``; ``keeps_thinking``), what the harness put in the turn (``harness_note``: a
+  compaction summary, a message it sent the assistant), then the rest of the wake in time order (``app_change`` for
+  every change, ``turn_end`` with its closing reply, ``message_to_user``, a ``nudge`` and its calls, the user's
+  reads). A turn that ended at its time or tool-call limit
   while the run went on (the step's ``continue_after_wake_limit``) has ``cut_off`` on its ``turn_end`` (or ``nudge``)
   and a ``wake_cut_off`` line; the next wake's ``woke`` line has ``cut_off_notice``. A turn's
   trajectory is matched to its wake by the timeline's ``trajectory_url``; one that's missing is a line saying so. A
@@ -39,6 +40,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from agent_env.task_step.task_steps.always_on import BULKY_EVENT_FIELDS, LIMIT_WORDS, woke_by_text
 from agent_env.task_step.task_steps.notification_delivery import label_time
+from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import TrajectoryFilter, keeps_thinking
 from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import UNKNOWN, TurnEvents, compaction_words
 from agent_env.task_step.task_steps.verifiers.run_context import Firing
 
@@ -102,7 +104,8 @@ class _Wake:
 
 def stage_run(timeline: Sequence[dict], turns: Mapping[str, Optional[TurnEvents]], *,
               firings: Sequence[Firing] = (), unavailable: Optional[Mapping[str, str]] = None,
-              by_position: bool = False, change_values: Optional[Mapping[tuple[str, Any], Any]] = None) -> StagedRun:
+              by_position: bool = False, change_values: Optional[Mapping[tuple[str, Any], Any]] = None,
+              trajectory_filter: Optional[TrajectoryFilter] = None) -> StagedRun:
     """The run's files: ``turns`` holds each trajectory the timeline names, by its url (None for one that couldn't be
     read); ``firings`` and ``unavailable`` are the run context's trigger firings and the logs it couldn't read.
     ``by_position``: the timeline is the run's turns in order, one wake a turn (the run kept none of its own), which
@@ -110,8 +113,11 @@ def stage_run(timeline: Sequence[dict], turns: Mapping[str, Optional[TurnEvents]
     UPDATE's fields with their old and new values, an INSERT's or DELETE's whole row) by its env and changelog id, as
     the env's changes (urn:agentenv:changes/v1) record them. Given, each app_change line carries its own (one not there
     is counted in the record's ``app_change_values``) and is filed where it happened (the module's docstring); not
-    given, neither happens."""
+    given, neither happens. ``trajectory_filter``: the judge's, as the run resolves it; a turn's thinking is staged
+    only when it shows it (``keeps_thinking``: no filter, or ``include_thinking``), else left out and counted in the
+    record's ``thinking_left_out``."""
     stager = _Stager(turns, max((e.get("n") or 0 for e in timeline if e.get("event") == "wake"), default=0))
+    stager.thinking = keeps_thinking(trajectory_filter)
     stager.by_position = by_position
     stager.change_values = change_values
     for event in timeline:
@@ -186,6 +192,8 @@ class _Stager:
         self.change_values_found = self.change_values_missing = 0
         self.labelled = 0  # trajectories whose spans say which agent made each (``TurnEvents.agent_labels``)
         self.summary_writers: Counter = Counter()  # compactions by who wrote their summary (``written_by``)
+        self.thinking = True  # whether the judge's trajectory filter shows the turns' thinking (see stage_run)
+        self.thinking_left_out = 0
 
     def wake(self, n: Optional[int]) -> _Wake:
         n = n or self.current
@@ -293,6 +301,9 @@ class _Stager:
                 lines.append(_line("assistant_text", w.n, turn=which, step=e.get("step"), text=e["text"],
                                    subagent=e.get("subagent")))
             elif kind == "thinking":
+                if not self.thinking:
+                    self.thinking_left_out += 1
+                    continue
                 lines.append(_line("assistant_thinking", w.n, turn=which, step=e.get("step"), text=e["text"],
                                    subagent=e.get("subagent")))
             elif kind == "note":
@@ -384,6 +395,7 @@ class _Stager:
                            ("app_changes_not_recorded", self.unrecorded_changes),
                            ("agent_labeled_trajectories", self.labelled),
                            ("compaction_summaries_written_by", dict(sorted(self.summary_writers.items()))),
+                           ("thinking_left_out", self.thinking_left_out),
                            ("turns_by_position", self.by_position)):
             if value:
                 record[key] = value
