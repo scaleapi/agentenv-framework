@@ -151,6 +151,8 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
         seeded = attach_base_fields(type(step).from_dict(data), data)
         if (keep := getattr(seeded, "seeded_from", None)) is not None:  # a step that keeps something as written
             keep(step)
+        if seeded.retry_config is None and (implied := getattr(step, "retry_config", None)) is not None:
+            seeded.retry_config = implied  # its type's default, which to_dict leaves out
         out.append(seeded)
     return out
 
