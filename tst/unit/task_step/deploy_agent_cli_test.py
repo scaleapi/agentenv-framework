@@ -278,7 +278,7 @@ async def test_cli_and_mcp_registrations_keep_the_step_role(wiring):
     ("executor", {}, {}, "executor"),
     (None, {}, {}, "default"),
     ("executor", {}, {"AGENT_ENV_ROLE": "custom"}, "custom"),
-    ("executor", {"AGENT_ENV_ROLE": "agent-default"}, {}, "agent-default"),
+    ("executor", {"AGENT_ENV_ROLE": "agent-default"}, {}, "executor"),
     (None, {"AGENT_ENV_ROLE": "agent-default"}, {}, "agent-default"),
     ("executor", {"AGENT_ENV_ROLE": "agent-default"}, {"AGENT_ENV_ROLE": "custom"}, "custom"),
 ])
@@ -376,9 +376,12 @@ async def test_cli_only_agent_needs_no_mcp_config_and_env_skills_stay_available(
 
 
 @pytest.mark.asyncio
-async def test_mixed_env_requires_mcp_config_for_fallback_services(wiring):
+@pytest.mark.parametrize("shape", ["mixed", "no child CLIs", "only the multi env's own CLIs"])
+async def test_a_cli_selection_with_fallback_services_requires_mcp_config(wiring, shape):
     wiring.deployed.agent_card = {"capabilities": {"extensions": [_SKILL_CONFIG]}}
-    env = MultiEnv(id="office", version=4, mcp_server_envs=[_server("mail", {"id": "cli-mail", "version": 3}), _server("notes")])
+    mail = _server("mail", {"id": "cli-mail", "version": 3} if shape == "mixed" else None)
+    own = {"cli_artifacts": [{"id": "cli-notes", "version": 3}]} if shape == "only the multi env's own CLIs" else {}
+    env = MultiEnv(id="office", version=4, mcp_server_envs=[mail, _server("notes")], metadata=own)
     with pytest.raises(RuntimeError, match="needs MCP configuration.*fallback services"):
         await wiring.deploy(env)
     assert _bodies(wiring) == []

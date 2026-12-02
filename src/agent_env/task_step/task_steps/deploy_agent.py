@@ -477,9 +477,9 @@ class DeployAgentTaskStep(TaskStep):
         agent_disk_size_gb = max(requested_disk or 0, min_disk or 0) or None
         env_vars = {**(self.env_vars or {}), **self._model_endpoint(context)}
         default_env_vars = getattr(agent, "default_env_vars", {})
-        cli_role = (self.env_vars.get(ROLE_ENV_VAR)
-                    or (default_env_vars[ROLE_ENV_VAR] if ROLE_ENV_VAR in default_env_vars else None)
-                    or self.role or DEFAULT_ROLE)
+        # The step's own env_vars, then its role, then the agent's default: the order the agent's env gets them in.
+        cli_role = (self.env_vars.get(ROLE_ENV_VAR) or self.role or default_env_vars.get(ROLE_ENV_VAR)
+                    or DEFAULT_ROLE)
         if self.role is not None:
             env_vars.setdefault(ROLE_ENV_VAR, cli_role)
 
@@ -535,9 +535,9 @@ class DeployAgentTaskStep(TaskStep):
                     cli_refs, interfaces = self._cli_interfaces(deployed_env)
                     env_interfaces[env_id] = interfaces
                     cli_installations.extend((deployed_env, ref) for ref in cli_refs)
+                    if "mcp" in interfaces.values() and mcp_ext is None:
+                        raise StepContextError(f"Agent '{self.agent_name}' needs MCP configuration for env '{env_id}' fallback services")
                     if "cli" in interfaces.values() and mcp_ext is None:
-                        if "mcp" in interfaces.values():
-                            raise StepContextError(f"Agent '{self.agent_name}' needs MCP configuration for env '{env_id}' fallback services")
                         logger.info("Agent %s has no MCP configuration; env %s's gateway tools are not registered",
                                     self.agent_name, env_id)
                         endpoints = []
