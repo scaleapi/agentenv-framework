@@ -162,6 +162,39 @@ async def test_a_snapshot_carries_a_contexts_sessions_to_another_context_which_r
 
 
 @pytest.mark.asyncio
+async def test_a_snapshot_carries_the_contexts_memory_and_replaces_the_targets(grok_build, monkeypatch, tmp_path):
+    grok_build.agent.set_session_ref_for_context("ctx-a", "sess-1")
+    _session_folder("ctx-a", "sess-1", "hello")
+    home_a = grok_bridge.context_home("ctx-a")
+    (home_a / "memory-v2" / "global" / "topics").mkdir(parents=True)
+    (home_a / "memory-v2" / "global" / "topics" / "tess.md").write_text("learned")
+    (home_a / ".agentenv-memory-seeded").write_text("/app/memory")
+    home_b = grok_bridge.context_home("ctx-b")
+    (home_b / "memory-v2" / "global" / "topics").mkdir(parents=True)
+    (home_b / "memory-v2" / "global" / "topics" / "stale.md").write_text("old")
+    stored: dict[str, Path] = {}
+
+    async def fake_upload(target, path):
+        stored[str(target)] = tmp_path / "up.tgz"
+        stored[str(target)].write_bytes(Path(path).read_bytes())
+        return type("Uploaded", (), {"model_dump": lambda self, mode=None: {"ok": True}})()
+
+    async def fake_download(source, path):
+        Path(path).write_bytes(stored[str(source)].read_bytes())
+
+    monkeypatch.setattr(a2a_server, "upload", fake_upload)
+    monkeypatch.setattr(a2a_server, "download", fake_download)
+    objects = type("Objects", (), {"trajectory": "t", "workspace": None})()
+    await grok_build.agent.save_snapshot(type("Save", (), {"context_id": "ctx-a", "objects": objects})())
+    await grok_build.agent.load_snapshot(type("Load", (), {"target_context_id": "ctx-b", "objects": objects})())
+
+    topics = home_b / "memory-v2" / "global" / "topics"
+    assert [p.name for p in topics.iterdir()] == ["tess.md"]
+    assert (home_b / ".agentenv-memory-seeded").exists()
+    assert not (home_b / "sessions" / "memory-v2").exists()
+
+
+@pytest.mark.asyncio
 async def test_a_snapshot_of_a_context_with_no_session_is_refused(grok_build):
     objects = type("Objects", (), {"trajectory": "grant", "workspace": None})()
     with pytest.raises(a2a_server.HTTPException) as refused:

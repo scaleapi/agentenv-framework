@@ -215,6 +215,22 @@ def test_a_memory_folder_becomes_the_global_scopes_topics_once_per_context(tmp_p
         grok_bridge.seed_memory(tmp_path / "other", str(tmp_path / "nope"))
 
 
+def test_memory_files_that_would_share_a_topic_name_are_refused_and_nothing_is_seeded(tmp_path):
+    source = tmp_path / "src"
+    (source / "a").mkdir(parents=True)
+    (source / "a" / "b.md").write_text("one")
+    (source / "a-b.md").write_text("two")
+    home = tmp_path / "home"
+    with pytest.raises(ValueError, match="a-b.md"):
+        grok_bridge.seed_memory(home, str(source))
+    assert not (home / grok_bridge.MEMORY_STATE[1]).exists()
+    (source / "a-b.md").unlink()
+    (source / "MEMORY.md").write_text("index")
+    (source / "Memory-Index.md").write_text("clash")
+    with pytest.raises(ValueError, match="memory-index.md"):
+        grok_bridge.seed_memory(home, str(source))
+
+
 def test_sampling_comes_from_the_steps_model_params_and_other_keys_are_left_out():
     params = {"temperature": 0.7, "max_completion_tokens": 8000, "frequency_penalty": 0.1, "top_p": None}
     assert grok_bridge.sampling_from_params(params) == {"temperature": 0.7, "max_completion_tokens": 8000}
