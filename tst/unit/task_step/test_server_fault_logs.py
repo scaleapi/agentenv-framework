@@ -22,6 +22,7 @@ from agent_env.config import configure
 from agent_env.env.env import DeployedGatewayEnv, DeployedSandboxEnv
 from agent_env.env.gateway.constants import WELL_KNOWN_PATH
 from agent_env.env.gateway.gateway import Gateway
+from agent_env.env.legacy_protocol import BackingServer
 from agent_env.store.object_store import LocalFilesystemObjectStore
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps import server_fault_logs as sfl
@@ -469,6 +470,14 @@ async def test_a_multi_envs_app_named_like_its_gateways_server_keeps_its_own_log
     assert context.metadata["server_fault_logs"]["env-x"]["services"] == {
         "mail": {"entry_count": 1, "dropped": 0}, "mail#2": {"entry_count": 0, "dropped": 4}}
     assert load_server_fault_logs(context, "env-x")["mail"]["entries"][0]["tool"] == "mail_send"
+
+
+@pytest.mark.parametrize(("names", "keys"), [(["mail", "mail#2", "mail"], ["mail", "mail#2", "mail#3"]),
+                                             (["mail", "mail", "mail#2"], ["mail", "mail#3", "mail#2"])])
+def test_a_server_named_like_a_numbered_key_keeps_its_name_and_the_numbered_server_takes_the_next_free_one(names, keys):
+    servers = [*(BackingServer(name) for name in names), BackingServer("mail", mcp=False)]
+
+    assert sfl._keys(servers) == [*keys, "website:mail"]
 
 
 @pytest.mark.asyncio

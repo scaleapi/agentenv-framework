@@ -7,7 +7,6 @@ import asyncio
 import json
 import logging
 import uuid
-from collections import Counter
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -95,15 +94,17 @@ async def _capture(entry: dict[str, Any], context: TaskStepContext, deployed: De
 
 def _keys(servers: list[BackingServer]) -> list[str]:
     """Each server's key in ``services``: its name, ``website:<name>`` for a website an MCP server shares it with, and
-    ``#2``, ``#3`` after the key of each later server that shares it, so the one a named directive configures is bare."""
+    the first free ``#2``, ``#3`` after it for each later server sharing it, so a named directive's server is bare."""
     mcp = {s.environment_name for s in servers if s.mcp}
     bases = [s.environment_name if s.mcp or s.environment_name not in mcp else f"website:{s.environment_name}"
              for s in servers]
-    seen: Counter[str] = Counter()
-    keys = []
+    reserved, keys = set(bases), []
     for base in bases:
-        seen[base] += 1
-        keys.append(base if seen[base] == 1 else f"{base}#{seen[base]}")
+        key, n = base, 1
+        while key in keys or (key != base and key in reserved):
+            n += 1
+            key = f"{base}#{n}"
+        keys.append(key)
     return keys
 
 
