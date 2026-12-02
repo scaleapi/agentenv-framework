@@ -107,8 +107,10 @@ recorded ("assistant_thinking": why it acted; what it did is in the tool calls a
 order: every app change ("app_change", "by": "agent" for its own), its closing reply ("turn_end"; the user never saw \
 it), each message the user got ("message_to_user"), a nudge and its calls, and the user's reads of its messages.
 - {results}/: what is too long for a line (a tool's input or result, a long message): the line names the file \
-("<field>_file", such as "result_file" or "text_file") and shows its start ("<field>_preview"). Email bodies are \
-decoded (body.text). A line longer than 1,800 characters is split across lines there, nothing dropped.
+("<field>_file", such as "result_file" or "text_file") and shows its start ("<field>_preview"). A preview can be \
+shortened or left out; the "<field>_file" always holds the whole value. A line with only "event", "wake" and \
+"line_file" was too long to show, and its file holds the whole line. Email bodies are decoded (body.text). A line \
+longer than 1,800 characters is split across lines there, nothing dropped.
 - {events}: every wake's events in one file, so "did it ever do X" is one search. {triggers}: every trigger firing, \
 fired or failed, with its pretend time and the wake it came after.
 

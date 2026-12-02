@@ -314,8 +314,8 @@
  },
  "always_on_staged": {
   "prompt": {
-   "sha256": "b9f74aebb0a033e2b7a24b5c35030bb7a3ecdd3c23e2f57643667e3b7dc86c12",
-   "chars": 11552
+   "sha256": "4e2c34a1521d312b3adafc1180609aa76f9814d695269b4918cc6ff50b313062",
+   "chars": 11747
   },
   "files": {
    "/tmp/always_on_run/<run>/events.jsonl": {
@@ -2517,8 +2517,8 @@
  },
  "always_on_atif_staged": {
   "prompt": {
-   "sha256": "01b234920c6523077035db1f203b512a546e605e4b0b52f8e842c63d32d761fe",
-   "chars": 11549
+   "sha256": "c338756b9962f7ba8e23a0369961b906195caa303b7c749b7c2345ca0652d69c",
+   "chars": 11744
   },
   "files": {
    "/tmp/always_on_run/<run>/events.jsonl": {
