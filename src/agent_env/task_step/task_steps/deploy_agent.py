@@ -554,22 +554,26 @@ class DeployAgentTaskStep(TaskStep):
                         raise StepContextError(f"Agent '{self.agent_name}' cannot carry MCP CLI-services headers for env '{env_id}'")
                     registrations.append((env_id, body))
 
+        # One install per artifact, so every reference to it must agree on its version and gateway; and every CLI
+        # lands in /opt/cli/<command_name>/, so two artifacts can't share a command name.
         cli_targets: dict[str, tuple[CliArtifact, str]] = {}
-        command_gateways: dict[str, str] = {}
+        command_owners: dict[str, str] = {}
         for deployed_env, cli_ref in cli_installations:
             gateway_url = reachable_url(require_gateway_url(deployed_env, "Installing a CliArtifact"),
                                         from_sandbox_type=deployed_env.sandbox_type, to_sandbox_type=deployed.sandbox_type)
-            previous = cli_targets.get(cli_ref["id"])
+            artifact = await asyncio.to_thread(CliArtifact.get, cli_ref["id"], cli_ref.get("version"))
+            previous = cli_targets.get(artifact.id)
+            if previous is not None and previous[0].version != artifact.version:
+                raise StepContextError(f"CLI artifact '{artifact.id}' is needed at versions {previous[0].version} and "
+                                       f"{artifact.version}; one agent installs one version of it")
             if previous is not None and previous[1] != gateway_url:
-                raise StepContextError(f"CLI artifact '{cli_ref['id']}' is needed against different gateways "
+                raise StepContextError(f"CLI artifact '{artifact.id}' is needed against different gateways "
                                        f"('{previous[1]}' and '{gateway_url}'); one agent cannot install it for both envs")
-            artifact = previous[0] if previous is not None else CliArtifact.get(cli_ref["id"], cli_ref.get("version"))
-            command_gateway = command_gateways.get(artifact.command_name)
-            if command_gateway is not None and command_gateway != gateway_url:
-                raise StepContextError(f"CLI command '{artifact.command_name}' is needed against different gateways "
-                                       f"('{command_gateway}' and '{gateway_url}'); one agent cannot install it for both envs")
+            owner = command_owners.setdefault(artifact.command_name, artifact.id)
+            if owner != artifact.id:
+                raise StepContextError(f"CLI artifacts '{owner}' and '{artifact.id}' both install the command "
+                                       f"'{artifact.command_name}'; one would overwrite the other")
             cli_targets[artifact.id] = (artifact, gateway_url)
-            command_gateways[artifact.command_name] = gateway_url
 
         identity_payload: dict[str, str] = {"name": self.agent_name}
         if self.agent_description is not None:
@@ -744,7 +748,7 @@ class DeployAgentTaskStep(TaskStep):
             cli_env_vars["AGENT_ENV_USER_TIMEZONE"] = clock["timezone"]
         install_path = await A2AAgent.install_cli(agent, artifact, gateway_url, env_vars=cli_env_vars)
         entry = {"version": artifact.version, "install_path": install_path, "command_name": artifact.command_name}
-        await A2AAgent.add_skill(agent, _build_skill_for_installed_cli(artifact.id, entry))
+        await A2AAgent.add_skill(agent, await asyncio.to_thread(_build_skill_for_installed_cli, artifact.id, entry))
         installed[artifact.id] = entry
         logger.info("Installed CLI %s for agent %s", artifact.id, self.agent_name)
 

@@ -187,15 +187,22 @@ async def test_all_cli_services_are_listed_on_one_mcp_registration(wiring):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shared", ["artifact", "command"])
-async def test_cli_shared_across_different_gateways_is_refused_before_any_install(wiring, shared):
+@pytest.mark.parametrize("conflict", ["gateway", "command", "version"])
+async def test_conflicting_cli_installs_are_refused_before_any_install(wiring, conflict):
     first = _server("mail", {"id": "cli-mail", "version": 3})
-    second_ref = {"id": "cli-mail" if shared == "artifact" else "cli-notes", "version": 3}
+    second_ref = {"id": "cli-notes" if conflict == "command" else "cli-mail", "version": 2 if conflict == "version" else 3}
     second = _server("notes", second_ref)
-    if shared == "command":
+    if conflict == "command":
         wiring.artifacts["cli-notes"].command_name = "mail"
-    context = TaskStepContext(deployed_envs=[_deployment(first), _deployment(second, gateway="https://other-gateway.test")])
-    with pytest.raises(RuntimeError, match=f"CLI {shared} .*needed against different gateways"):
+    if conflict == "version":
+        older = _cli("mail").model_copy(update={"version": 2})
+        wiring.get_cli.side_effect = lambda artifact_id, version=None: older if version == 2 else wiring.artifacts[artifact_id]
+    gateway = "https://other-gateway.test" if conflict == "gateway" else "https://gateway.test/proxy"
+    context = TaskStepContext(deployed_envs=[_deployment(first), _deployment(second, gateway=gateway)])
+    message = {"gateway": "CLI artifact 'cli-mail' is needed against different gateways",
+               "command": "both install the command 'mail'",
+               "version": "'cli-mail' is needed at versions 3 and 2"}[conflict]
+    with pytest.raises(RuntimeError, match=message):
         await wiring.deploy([first, second], context=context)
     wiring.installed.assert_not_awaited()
     wiring.skill.assert_not_awaited()
