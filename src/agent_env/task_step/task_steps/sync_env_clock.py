@@ -265,7 +265,7 @@ class SyncEnvClockTaskStep(TaskStep):
                                                                 headers=deployed.control_headers)
 
             outcome = await declare_and_sync_follower(
-                gateway_env, method=method, name=f"svc-{service}", watch_url=watch_url, env_get_time_url=env_get_time_url,
+                gateway_env, method=method, name=f"{'svc' if mcp else 'site'}-{service}", watch_url=watch_url, env_get_time_url=env_get_time_url,
                 timezone=self.timezone, send_sync_time=send, timeout=self.timeout_seconds, subject=f"server '{service}'")
             if outcome.get("synced"):
                 record_server_follower(context, gateway_env, service, outcome["follower"])

@@ -45,7 +45,7 @@ RETIRE_TIMEOUT_S = 10
 #: ``metadata`` key of the env each agent follows: ``{slot: {"agent", "env_id", "follower"}}``, one slot per agent.
 FOLLOWING_KEY = "agent_clock_following"
 #: ``metadata`` key of the env each declared server follower follows: ``{slot: {"service", "env_id", "follower"}}``,
-#: one slot per (env, service), so steps that save the context at once never overwrite another's.
+#: one slot per (env, follower), so steps that save the context at once never overwrite another's.
 SERVER_FOLLOWING_KEY = "server_clock_following"
 
 
@@ -252,8 +252,8 @@ async def follow_armed_clocks(context: TaskStepContext, agent: DeployedAgent, *,
 
 def record_server_follower(context: TaskStepContext, env: DeployedEnv, service: str, follower: str) -> None:
     """Record that ``env``'s backing server ``service`` was declared the follower ``follower`` in this run, keyed per
-    (env, service) so steps saving the context at once never overwrite another's, so a teardown retires it."""
-    context.metadata.setdefault(SERVER_FOLLOWING_KEY, {})[_slot(f"{env.env_id}:{service}")] = {
+    (env, follower), as an MCP server and a website may share a name, so a teardown retires it."""
+    context.metadata.setdefault(SERVER_FOLLOWING_KEY, {})[_slot(f"{env.env_id}:{follower}")] = {
         "service": service, "env_id": env.env_id, "deploy_step_id": _deploy_step_of(env), "follower": follower}
 
 

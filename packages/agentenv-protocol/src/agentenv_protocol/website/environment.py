@@ -43,7 +43,6 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from ..a2a_agent import clock as agent_clock
 from ..agent_env_environment import (
     AgentEnvEnvironment,
     _RESOURCE_ATTR,
@@ -290,18 +289,9 @@ class WebsiteEnvironment(AgentEnvEnvironment):
         return served
 
     @extension(CLOCK_EXTENSION_URI, description="Sync this site to the gateway's virtual clock.")
-    async def sync_time(self, env_get_time_url: str, timezone: Optional[str] = None, **follower: object) -> dict:
+    async def sync_time(self, env_get_time_url: str, timezone: Optional[str] = None) -> dict:
         """Follow the gateway's virtual time at ``env_get_time_url`` from now on, in ``timezone`` when the task names
-        one; an empty ``env_get_time_url`` goes back to wall time. An image that runs the computer-base clock follower,
-        and is handed that follower's config (``watch_url``, ``name``, ``read_token``), follows the gateway's watch as
-        an agent does instead, so every program the site starts reads the env's time; the config fields are taken
-        through ``**follower`` so the base card keeps advertising only ``env_get_time_url`` and ``timezone`` and a site
-        whose image runs no follower is unaffected."""
-        watch_url, name, read_token = (follower.get("watch_url"), follower.get("name"), follower.get("read_token"))
-        if watch_url and name and read_token:
-            if agent_clock.follows():
-                return await agent_clock.sync_time(env_get_time_url, timezone=timezone, watch_url=watch_url,
-                                                   name=name, read_token=read_token)
+        one; an empty ``env_get_time_url`` goes back to wall time."""
         virtual = await self._clock().sync(env_get_time_url, timezone.strip() if timezone else None)
         return {"env_get_time_url": env_get_time_url, "gateway_virtual_time": iso(virtual),
                 **({"timezone": self.timezone} if self.timezone else {})}

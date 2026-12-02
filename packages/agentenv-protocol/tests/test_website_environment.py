@@ -21,7 +21,6 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-import agentenv_protocol.a2a_agent.clock as agent_clock
 from agentenv_protocol import DataPart, add_data, get_data, reset_data
 from agentenv_protocol.website import (
     SESSION_COOKIE,
@@ -777,56 +776,3 @@ def test_a_time_parses_whatever_its_fraction_of_a_second(value: str, microsecond
     moment = parse_time(value)
     assert moment.astimezone(datetime.timezone.utc).replace(microsecond=0) == datetime.datetime(
         2031, 1, 1, tzinfo=datetime.timezone.utc) and moment.microsecond == microseconds
-
-
-def test_the_clock_card_advertises_no_follower_fields(client: TestClient) -> None:
-    """The base site reads the clock itself (UniverseClock), so it must not advertise a follower's config fields: were
-    it to, sync_env_clock would declare every virtual-clock site a follower and hand it a watch its image can't run."""
-    card = client.get("/.well-known/agent-env.json").json()
-    schema = _extension(card, "urn:agentenv:clock/v1")["params"]["methods"]["sync_time"]["request"]
-    assert set(schema.get("properties", {})) == {"env_get_time_url", "timezone"}
-
-
-@pytest.mark.asyncio
-async def test_sync_time_follows_the_gateway_watch_when_the_image_runs_the_follower(shop, monkeypatch) -> None:
-    async def never_sync(self, url, timezone=None):
-        raise AssertionError("a follower-running site must not read the gateway clock itself")
-
-    calls = {}
-
-    async def fake_agent_sync(env_get_time_url, *, timezone=None, watch_url=None, name=None, read_token=None):
-        calls.update(env_get_time_url=env_get_time_url, timezone=timezone, watch_url=watch_url, name=name,
-                     read_token=read_token)
-        return {"synced": True, "follower": {"name": name}}
-
-    monkeypatch.setattr(agent_clock, "follows", lambda: True)
-    monkeypatch.setattr(agent_clock, "sync_time", fake_agent_sync)
-    monkeypatch.setattr(clock_module.UniverseClock, "sync", never_sync)
-
-    out = await shop.sync_time("http://gw/clock/time", timezone="America/Chicago",
-                               watch_url="http://gateway:18765/clock/watch", name="svc-shop", read_token="tok")
-
-    assert out == {"synced": True, "follower": {"name": "svc-shop"}}
-    assert calls == {"env_get_time_url": "http://gw/clock/time", "timezone": "America/Chicago",
-                     "watch_url": "http://gateway:18765/clock/watch", "name": "svc-shop", "read_token": "tok"}
-
-
-@pytest.mark.asyncio
-async def test_sync_time_ignores_follower_fields_when_the_image_runs_no_follower(shop, monkeypatch) -> None:
-    synced = {}
-
-    async def fake_sync(self, url, timezone=None):
-        synced.update(url=url, timezone=timezone)
-        return datetime.datetime(2031, 1, 1, tzinfo=datetime.timezone.utc)
-
-    async def fail(*a, **k):
-        raise AssertionError("a site whose image runs no follower must take the UniverseClock path")
-
-    monkeypatch.setattr(agent_clock, "follows", lambda: False)
-    monkeypatch.setattr(agent_clock, "sync_time", fail)
-    monkeypatch.setattr(clock_module.UniverseClock, "sync", fake_sync)
-
-    out = await shop.sync_time("http://gw/clock/time", watch_url="w", name="n", read_token="t")
-
-    assert synced == {"url": "http://gw/clock/time", "timezone": None}
-    assert out["env_get_time_url"] == "http://gw/clock/time" and "gateway_virtual_time" in out

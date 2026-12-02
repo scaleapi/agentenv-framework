@@ -271,7 +271,24 @@ async def test_execute_declares_and_syncs_a_server_that_advertises_follower_fiel
     assert [(s["service"], s["follower"]) for s in context.metadata["clock_configurations"][0]["synced"]] == [
         ("email", "svc-email")]
     assert context.metadata[agent_clock.SERVER_FOLLOWING_KEY] == {
-        "e1:email": {"service": "email", "env_id": "e1", "deploy_step_id": None, "follower": "svc-email"}}
+        "e1:svc-email": {"service": "email", "env_id": "e1", "deploy_step_id": None, "follower": "svc-email"}}
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_server_and_a_website_sharing_a_name_are_declared_distinct_followers(monkeypatch):
+    sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
+    monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: _COMPOSE_WATCH)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(
+        mcp_server_envs=[SimpleNamespace(environment_name="email")], website_envs=[SimpleNamespace(environment_name="email")]))
+    context = TaskStepContext(deployed_envs=[_carded(await _composed_card(
+        {"mcp-email": [_FOLLOWER_EXT], "email": [_FOLLOWER_EXT]}))])
+
+    await _step().execute(context)
+
+    declared = [json.loads(r.content) for r in sent if str(r.url) == f"{_CARD}/clock/followers"]
+    assert [d["name"] for d in declared] == ["svc-email", "site-email"]
+    assert declared[0]["read_token"] != declared[1]["read_token"]
+    assert sorted(context.metadata[agent_clock.SERVER_FOLLOWING_KEY]) == ["e1:site-email", "e1:svc-email"]
 
 
 @pytest.mark.asyncio
@@ -355,7 +372,7 @@ _ZONE_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_ti
     "type": "object", "properties": {"env_get_time_url": {"type": "string"}, "timezone": {"type": "string"}}, "required": ["env_get_time_url"]}}}}}
 _OLD_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_time", "methods": {"sync_time": {"method": "POST", "request": {
     "type": "object", "properties": {"env_get_time_url": {"type": "string"}}, "required": ["env_get_time_url"]}}}}}
-# A step-5 server image whose sync_time takes a follower's config, so the harness declares it a follower.
+# A server image whose sync_time takes a follower's config, so the harness declares it a follower.
 _FOLLOWER_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_time", "methods": {"sync_time": {"method": "POST", "request": {
     "type": "object", "properties": {"env_get_time_url": {"type": "string"}, "watch_url": {"type": "string"},
                                      "name": {"type": "string"}, "read_token": {"type": "string"}}, "required": ["env_get_time_url"]}}}}}
