@@ -9,7 +9,10 @@ skipped source is left out, and every source skipped, or a gate skipped, skips i
 
 ``verifier_ids``, the older form, names its sources by their ``verifier_id`` and pools the rows of their legacy
 ``verifications`` entries, as it always has: a source whose entry has no rows adds nothing. It takes none of the
-newer fields.
+newer fields. In a run of an always_on step, a skipped source is left out and named (``skipped_sources``), and every
+source skipped skips it, as the newer form does: an always_on run that ended on an infrastructure failure is left
+ungraded by its judges, and pooling no rows would score it 0 against the model. Any other run's aggregate pools as it
+always has, a source skipped or not.
 """
 from __future__ import annotations
 
@@ -206,6 +209,16 @@ class AggregateVerifiersTaskStep(VerifierTaskStep):
                 f"Available: {list(all_verifications.keys())}"
             )
 
+        output: dict[str, Any] = {"source_verifier_ids": list(self.verifier_ids)}
+        skipped = {vid: all_verifications[vid]["skipped"] for vid in dict.fromkeys(self.verifier_ids)
+                   if all_verifications[vid].get("skipped") is not None}
+        if skipped and _grades_always_on_run(context):
+            if len(skipped) == len(set(self.verifier_ids)):
+                reasons = "; ".join(f"{vid}: {reason}" for vid, reason in skipped.items())
+                logger.info(f"AggregateVerifiers '{self.verifier_id}': every source was skipped ({reasons})")
+                return Verification(skipped=f"every source it pools was skipped ({reasons})", output=output)
+            output["skipped_sources"] = list(skipped)
+
         merged_results: list[dict] = []
         for vid in self.verifier_ids:
             merged_results.extend(all_verifications[vid].get("results", []))
@@ -216,7 +229,14 @@ class AggregateVerifiersTaskStep(VerifierTaskStep):
             f"AggregateVerifiers '{self.verifier_id}': merged {len(self.verifier_ids)} verifier(s), "
             f"{len(non_skipped)}/{len(merged_results)} criteria evaluated, score={score}"
         )
-        return Verification(score=score, output={"source_verifier_ids": list(self.verifier_ids)})
+        return Verification(score=score, output=output)
+
+
+def _grades_always_on_run(context: TaskStepContext) -> bool:
+    """Whether the run's steps include an always_on step, whose record its judges read (``ALWAYS_ON_KEY``)."""
+    from agent_env.task_step.task_steps.always_on import ALWAYS_ON_KEY  # here: always_on imports the verifiers
+
+    return bool(context.metadata.get(ALWAYS_ON_KEY))
 
 
 def legacy_entry_writers(steps: Sequence[TaskStep]) -> dict[str, str]:
