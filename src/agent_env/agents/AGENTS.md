@@ -72,9 +72,9 @@ terminal state, `completed`, `failed` or `canceled`. Your `run()` is one turn.
   never sent. prompt_agent fails its step on either. always_on goes on past an `agent_error` turn, which ends only
   its wake (three in a row end the run), and judges the whole run, the failed turns counted against the agent: an
   `infra_error` turn ends the run and fails the step once the run is recorded (`AgentTurnInfraError`), so no verifier
-  grades it, and the run is redone once from its env deploy (always_on's default `retry_config`, which a task's own
-  replaces). So a failure that may be the model's (a limit it ran into, a refusal, a malformed call) is an
-  `agent_error`, not an `infra_error`.
+  grades it. always_on's default `retry_config`, which a task's own replaces, redoes a failed step once from its env
+  deploy, whatever failed it. So a failure that may be the model's (a limit it ran into, a refusal, a malformed call)
+  is an `agent_error`, not an `infra_error`.
 - **Context and sessions:** turns of one `context_id` run one at a time; different contexts run concurrently, and the
   validator relies on it, so don't serialize them. Return your runtime's conversation id as `session_ref` and the next
   turn in that context gets it back; bind it before the runtime starts, so a live trajectory read or a mid-turn

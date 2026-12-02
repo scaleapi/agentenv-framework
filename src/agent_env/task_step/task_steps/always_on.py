@@ -458,8 +458,9 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
         return cls(**cls._base_from_dict(data), retry_config=data.get("retry_config"), **fields, **own)
 
     def default_retry_config(self, ancestors: list[TaskStep]) -> Optional[RetryConfig]:
-        """A turn that failed for an infrastructure reason (``AgentTurnInfraError``), or an attempt a dead worker lost,
-        is redone once on a fresh world, from the first env deploy before this step; never in the world it changed."""
+        """A failed run is redone once on a fresh world, from the first env deploy before this step, never in the world
+        it changed: a turn that failed for an infrastructure reason (``AgentTurnInfraError``), an attempt a dead worker
+        lost, and any other failure but a verifier's, as a config error, which fails again and then fails the task."""
         deploy = next((s for s in ancestors if s.type == "deploy_env"), None)
         return RetryConfig(deploy.id, max_retries=1, implied=True) if deploy is not None else None
 

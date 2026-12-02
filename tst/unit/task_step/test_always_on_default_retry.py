@@ -1,13 +1,18 @@
-"""An always_on step the task gives no ``retry_config`` is redone once from the first env deploy before it, so a turn
-that failed for an infrastructure reason, or an attempt a dead worker lost, runs again on a fresh world. The default is
-the step type's, never written into the stored task; a task's own ``retry_config`` wins."""
+"""An always_on step the task gives no ``retry_config`` is redone once from the first env deploy before it, so a failed
+run, a turn that failed for an infrastructure reason or an attempt a dead worker lost, runs again on a fresh world. The
+default is the step type's, never written into the stored task; a task's own ``retry_config`` wins."""
 from __future__ import annotations
 
+import pytest
+
 from agent_env.task import Task
+from agent_env.task.store import set_task_instance_store
 from agent_env.task.task import substitute_seed_in_steps
+from agent_env.task_step.context import AgentTurnInfraError, TaskStepContext
 from agent_env.task_step.task_step import RetryConfig
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
+from tst.unit.task_step.retry_test import _FakeDeployEnv, _FlakyPrompt, _sqlite_store
 
 
 def _steps(**settings):
@@ -66,8 +71,89 @@ def test_the_default_holds_when_every_step_it_depends_on_comes_after_the_deploy(
     assert Task(id="t", version=None, steps=steps).steps[2].retry_config == RetryConfig("env", max_retries=1)
 
 
+def test_a_task_built_again_from_the_same_steps_reads_its_own_graph_not_the_last_tasks():
+    env, week = DeployEnvTaskStep(id="env", version=None, env_id="mail"), _steps()[1]
+    Task(id="t", version=None, steps=[env, week])
+    beside = DeployEnvTaskStep(id="env-b", version=None, env_id="shop", depends_on=[])
+
+    assert Task(id="t2", version=None, steps=[env, beside, week]).retry_config_of(week) is None
+
+
 def test_the_deploy_must_be_an_ancestor_not_just_an_earlier_step():
     steps = [DeployEnvTaskStep(id="env", version=None, env_id="mail"),
              ao.AlwaysOnTaskStep("week", None, depends_on=[], user_sim="linda", prompt_id="ask", agent_name="solver")]
 
     assert Task(id="t", version=None, steps=steps).steps[1].retry_config is None
+
+
+class _AlwaysOnLike(_FlakyPrompt):
+    """A step that takes always_on's default retry and fails its first attempts with ``error``."""
+
+    type = ao.AlwaysOnTaskStep.type
+    default_retry_config = ao.AlwaysOnTaskStep.default_retry_config
+
+    def __init__(self, id: str, error: BaseException, fail_times: int = 1):
+        super().__init__(id, fail_times=fail_times)
+        self._error = error
+
+    async def execute(self, context: TaskStepContext) -> TaskStepContext:
+        try:
+            return await super().execute(context)
+        except RuntimeError:
+            raise self._error from None
+
+
+@pytest.fixture
+def store(tmp_path):
+    set_task_instance_store(store := _sqlite_store(tmp_path))
+    try:
+        yield store
+    finally:
+        set_task_instance_store(None)
+
+
+@pytest.mark.asyncio
+async def test_an_infra_failed_run_is_redeployed_and_run_again_once(store):
+    deploy, week = _FakeDeployEnv("env"), _AlwaysOnLike("week", AgentTurnInfraError("gateway 502"))
+
+    result = await Task(id="t", version=1, steps=[deploy, week]).run(context=TaskStepContext())
+
+    assert deploy.deploy_calls == ["env", "env"]
+    assert week.attempts == 2
+    assert [p.response for p in result.prompt_responses] == ["attempt-2"]
+
+
+@pytest.mark.asyncio
+async def test_a_second_failure_fails_the_task(store):
+    deploy, week = _FakeDeployEnv("env"), _AlwaysOnLike("week", AgentTurnInfraError("gateway 502"), fail_times=2)
+
+    with pytest.raises(AgentTurnInfraError):
+        await Task(id="t", version=1, steps=[deploy, week]).run(context=(ctx := TaskStepContext()))
+
+    assert deploy.deploy_calls == ["env", "env"]
+    assert week.attempts == 2
+    assert store.get(ctx.instance_id).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_failure_that_isnt_infra_is_redone_once_too(store):
+    deploy, week = _FakeDeployEnv("env"), _AlwaysOnLike("week", TypeError("user sim plugin broke"), fail_times=2)
+
+    with pytest.raises(TypeError):
+        await Task(id="t", version=1, steps=[deploy, week]).run(context=(ctx := TaskStepContext()))
+
+    assert deploy.deploy_calls == ["env", "env"]
+    assert week.attempts == 2
+    assert store.get(ctx.instance_id).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_takes_no_default_retry_fails_without_redeploying(store):
+    deploy, week = _FakeDeployEnv("env"), _AlwaysOnLike("week", AgentTurnInfraError("gateway 502"))
+    Task(id="t", version=1, steps=[deploy, week])
+
+    with pytest.raises(AgentTurnInfraError):
+        await Task(id="t", version=1, steps=[deploy, week], implied_retries=False).run(context=TaskStepContext())
+
+    assert deploy.deploy_calls == ["env"]
+    assert week.attempts == 1
