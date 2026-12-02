@@ -42,6 +42,24 @@ def test_a_seeded_run_keeps_the_default():
     assert task.retry_config_of(seeded) == RetryConfig("env", max_retries=1)
 
 
+def test_a_seeded_run_works_its_defaults_out_from_its_seeded_steps():
+    task = Task(id="t", version=None, steps=[DeployEnvTaskStep(id="env-<week>", version=None, env_id="mail"),
+                                             ao.AlwaysOnTaskStep("week-<week>", None, user_sim="linda", prompt_id="ask",
+                                                                 agent_name="solver")])
+    seeded = substitute_seed_in_steps(task.steps, {"week": "3"})
+
+    assert task._run_implied_retries(seeded) == {"week-3": RetryConfig("env-3", max_retries=1)}
+    assert task._run_implied_retries(task.steps) == {"week-<week>": RetryConfig("env-<week>", max_retries=1)}
+
+
+def test_a_seeded_run_of_a_task_that_takes_no_default_takes_none():
+    steps = [DeployEnvTaskStep(id="env-<week>", version=None, env_id="mail"),
+             ao.AlwaysOnTaskStep("week-<week>", None, user_sim="linda", prompt_id="ask", agent_name="solver")]
+    task = Task(id="t", version=None, steps=steps, implied_retries=False)
+
+    assert task._run_implied_retries(substitute_seed_in_steps(task.steps, {"week": "3"})) == {}
+
+
 def test_a_tasks_own_retry_config_wins_and_is_stored():
     task = Task(id="t", version=None, steps=_steps(retry_config={"retry_from_step_id": "week", "max_retries": 0}))
 
