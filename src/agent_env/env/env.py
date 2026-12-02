@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import posixpath
@@ -20,7 +21,7 @@ from agent_env.utils.paths import validate_relative_filename
 
 from .gateway import GatewayMode
 from .gateway.console_session import LINK_DEFAULT_SECONDS, LINK_PARAM, ConsoleSession
-from .gateway.constants import WELL_KNOWN_PATH
+from .gateway.constants import EXT_TRIGGERS_URI, WELL_KNOWN_PATH
 from .store import get_env_store
 
 logger = logging.getLogger(__name__)
@@ -235,6 +236,23 @@ class DeployedSandboxEnv(DeployedEnv):
         }
 
 
+#: How long one read of a gateway's executor calls may take, in seconds.
+EXECUTOR_CALLS_READ_TIMEOUT_S = 15
+#: How often a wait for executor calls still being read reads the list again, in seconds.
+EXECUTOR_CALLS_POLL_S = 2
+
+
+@dataclass(frozen=True)
+class ExecutorCalls:
+    """The calls a gateway made to its triggers' executors (``GET /triggers/usage``): each call's executor ``role`` and
+    the ``usage`` its final message reported, as sent, None while it runs or when it reported none; under the gateway's
+    own ``boot`` id, which tells a restarted gateway's list apart, and a ``version`` every change to the list raises."""
+
+    boot: str
+    version: int
+    calls: tuple[dict, ...]
+
+
 @dataclass(kw_only=True)
 class DeployedGatewayEnv(DeployedSandboxEnv):
     """A deployed env fronted by a gateway: the gateway's URLs and mode, and the state store its deploy holds."""
@@ -288,6 +306,35 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
             "child_envs": data.get("child_envs") or {},
             "stack_layout": data.get("stack_layout"),
         }
+
+    @property
+    def lists_executor_calls(self) -> bool:
+        """Whether the gateway lists the calls it makes to its triggers' executors (``executor_calls``); one older than
+        the list doesn't."""
+        return self.supports(EXT_TRIGGERS_URI, "usage")
+
+    async def executor_calls(self, *, wait_seconds: float = 0) -> Optional[ExecutorCalls]:
+        """The calls the gateway has made to its triggers' executors so far. With ``wait_seconds``, a list with calls
+        still being read, a late reply's included, is read again until none is, for at most that long, and the last
+        list read stands when a later read fails. None when the gateway doesn't list them or its list couldn't be read;
+        a failed read is logged, never raised."""
+        if not self.lists_executor_calls:
+            return None
+        until = asyncio.get_running_loop().time() + wait_seconds
+        try:
+            report = await self.invoke(EXT_TRIGGERS_URI, "usage", timeout=EXECUTOR_CALLS_READ_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 - executor usage never fails a step or a teardown
+            logger.warning("env %s's executor calls weren't read: %s", self.env_id, e)
+            return None
+        while report.get("reading") and asyncio.get_running_loop().time() < until:
+            await asyncio.sleep(EXECUTOR_CALLS_POLL_S)
+            try:
+                report = await self.invoke(EXT_TRIGGERS_URI, "usage", timeout=EXECUTOR_CALLS_READ_TIMEOUT_S)
+            except Exception as e:  # noqa: BLE001 - the last list read stands
+                logger.warning("env %s's executor calls weren't read again, so its last read stands: %s", self.env_id, e)
+                break
+        return ExecutorCalls(boot=str(report.get("boot")), version=int(report.get("version") or 0),
+                             calls=tuple(report.get("calls") or ()))
 
     def pgweb_link(self, seconds: int = LINK_DEFAULT_SECONDS) -> Optional[str]:
         """A link that opens pgweb in a browser once, within ``seconds``, without the control token ever reaching the

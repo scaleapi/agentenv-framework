@@ -33,12 +33,15 @@ from agent_env.store.routing import run_scope
 from agent_env.task.interrupts import tearing_down
 from agent_env.task.store import get_task_instance_store, record_usage
 from agent_env.task_step.context import TaskStepContext
-from agent_env.task_step.executors import TEARDOWN_WAIT_SECONDS, record_executor_usage
+from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.task_steps.computer_recording import end_open_recordings, register_open_recordings
 from agent_env.task_step.task_steps.browser.recording import (end_open_browser_recordings,
                                                              register_open_browser_recordings)
 
 logger = logging.getLogger(__name__)
+
+#: How long the teardown waits for env trigger executors' calls still being read before it records them, in seconds.
+TEARDOWN_WAIT_SECONDS = 60
 
 PROVIDER_CLOSE_TIMEOUT_SECONDS = 5
 

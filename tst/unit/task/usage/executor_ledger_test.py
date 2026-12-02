@@ -13,11 +13,11 @@ from agent_env.task import teardown
 from agent_env.task.task import Task
 from agent_env.task.teardown import tear_down
 from agent_env.task.usage.ledger import merged
-from agent_env.task_step import executors
-from agent_env.task_step.executors import record_executor_usage
+from agent_env.env import env as env_module
+from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import RetryConfig, TaskStep
-from tst.unit.task_step.executors_test import _call, _Env
+from tst.unit.env.gateway_executor_calls_test import _call, _Gateway
 
 
 @pytest.fixture
@@ -80,7 +80,7 @@ def _executors(store, instance_id):
 
 @pytest.mark.asyncio
 async def test_the_executor_entry_joins_the_ledger_as_each_step_completes_and_counts_each_call_once(store):
-    env = _Env()
+    env = _Gateway()
     reads = _Reads("reads", store)
     steps = [_Registers("triggers", 1), _Asks("ask", env), reads, _Asks("follow-up", env)]
 
@@ -93,7 +93,7 @@ async def test_the_executor_entry_joins_the_ledger_as_each_step_completes_and_co
 
 @pytest.mark.asyncio
 async def test_a_retried_span_counts_each_executor_call_once(store):
-    env = _Env()
+    env = _Gateway()
     steps = [_Registers("triggers", 1), _Asks("ask", env),
              _Asks("follow-up", env, fail_on={1}, retry_config=RetryConfig(retry_from_step_id="ask"))]
 
@@ -105,8 +105,8 @@ async def test_a_retried_span_counts_each_executor_call_once(store):
 
 @pytest.mark.asyncio
 async def test_the_teardown_waits_for_a_reply_still_being_read(store, monkeypatch):
-    monkeypatch.setattr(executors, "WAIT_POLL_SECONDS", 0)
-    env = _Env()
+    monkeypatch.setattr(env_module, "EXECUTOR_CALLS_POLL_S", 0)
+    env = _Gateway()
     context = await Task(id="t", version=1, steps=[_Registers("triggers", 1), _Asks("ask", env)]).run(
         context=TaskStepContext())
     env.reads, env.reading, env.arriving = 0, 2, [_call()]
@@ -118,9 +118,9 @@ async def test_the_teardown_waits_for_a_reply_still_being_read(store, monkeypatc
 
 @pytest.mark.asyncio
 async def test_the_teardown_ends_the_recordings_while_it_waits_for_a_reply(store, monkeypatch):
-    monkeypatch.setattr(executors, "WAIT_POLL_SECONDS", 0)
+    monkeypatch.setattr(env_module, "EXECUTOR_CALLS_POLL_S", 0)
     monkeypatch.setattr(teardown, "TEARDOWN_WAIT_SECONDS", 5)
-    env = _Env()
+    env = _Gateway()
     context = await Task(id="t", version=1, steps=[_Registers("triggers", 1), _Asks("ask", env)]).run(
         context=TaskStepContext())
     env.reads, env.reading, env.arriving = 0, 10**9, [_call()]
@@ -136,7 +136,7 @@ async def test_the_teardown_ends_the_recordings_while_it_waits_for_a_reply(store
 
 @pytest.mark.asyncio
 async def test_the_teardown_writes_the_calls_that_came_after_the_last_step(store):
-    env = _Env()
+    env = _Gateway()
     context = await Task(id="t", version=1, steps=[_Registers("triggers", 1), _Asks("ask", env)]).run(
         context=TaskStepContext())
     env.calls.append(_call())

@@ -5,13 +5,14 @@ step that raises keeps its finished turns. An entry's counts have ``Usage``'s ke
 from __future__ import annotations
 
 import operator
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict
 
 from agentenv_protocol.a2a_agent import SERVICE_LEVEL_FIELDS, Usage, agreed_service_level, ttl_sum
 
+from agent_env.a2a_agent.protocol import read_usage
 from agent_env.config.model import ModelRole
 from agent_env.config.model_pricing import (
     Cost, CostStatus, PriceSource, ReportedBy, Tokens, configured_prices, price,
@@ -284,6 +285,26 @@ def older(entry: dict, than: dict) -> bool:
 def unreported() -> Usage:
     """A turn or call whose usage never came back."""
     return Usage(provider_details={"unreported": True})
+
+
+def executor_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_version: int, env_id: str,
+                   endpoint_host: Optional[str], prices: PriceSource) -> Optional[UsageEntry]:
+    """One env gateway's executor calls as one ``executor`` entry: each call's usage read as its executor reported it
+    (``read_usage``), one still running or that reported none counted as a call of unknown usage, which makes the entry
+    a lower bound, never $0; priced as any role's turns are, by model where the executors gave their counts by model.
+    It has no attempt, since it holds the gateway's calls whichever attempt made them, and it keeps the version of the
+    list it was read from (``older``). None when there were no calls."""
+    role = RoleUsage(EXECUTOR_ROLE, endpoint_host=endpoint_host, attempt=None)
+    for call in calls:
+        usage, unparsed = read_usage(call.get("usage"))
+        role.add(usage if usage is not None else unreported(), unparsed)
+    if not role.turns:
+        return None
+    entry = role.entry(prices)
+    entry["env_id"] = env_id
+    entry["gateway_boot"] = gateway_boot
+    entry["gateway_version"] = gateway_version
+    return entry
 
 
 def _unreported_calls(usage: Usage) -> int:
