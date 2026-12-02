@@ -246,9 +246,9 @@ async def _one_turn(monkeypatch, tmp_path, extension: dict, answer: Callable[[di
     sent and the store it wrote to."""
     store = LocalFilesystemObjectStore(str(tmp_path))
     configure(object_store=store)
-    for fn in ("create_conversation", "add_a2a_task", "complete_a2a_task",
+    for fn in ("reopen", "create_conversation", "add_a2a_task", "complete_a2a_task",
                "mark_closed", "get_conversation"):
-        monkeypatch.setattr(pa.conversation_store, fn, lambda *a, **kw: None)
+        monkeypatch.setattr(pa.conversation_store, fn, lambda *a, **kw: {})
     requests: list[dict] = []
 
     def trajectory(request: httpx.Request) -> httpx.Response:

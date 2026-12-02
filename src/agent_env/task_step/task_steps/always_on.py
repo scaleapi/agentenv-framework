@@ -375,7 +375,8 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
             "continue_after_wake_limit")
     _PROMPT_FIELDS = ("prompt", "parts", "prompt_id", "agent_name", "timeout_seconds", "trajectory_output_prefix",
                       "model", "model_params", "system_prompt", "max_turns", "output_format", "max_thinking_tokens",
-                      "max_output_tokens", "effort", "harness", "agentenv_tools", "poll_interval_seconds", "context_id")
+                      "max_output_tokens", "context_window", "effort", "harness", "agentenv_tools", "poll_interval_seconds",
+                      "context_id")
 
     def settle_cap_seconds(self, contact_seconds: float = CONTACT_TIMEOUT_DEFAULT_SECONDS) -> float:
         """The longest one settle waits, whatever is still at work (queued fires, nl actions in a row): the longest
@@ -745,10 +746,13 @@ class _Run:
                    "max_turns": overrides.get("agent_max_turns") or step.max_turns,
                    "max_thinking_tokens": overrides.get("agent_max_thinking_tokens") or step.max_thinking_tokens,
                    "max_output_tokens": overrides.get("agent_max_output_tokens") or step.max_output_tokens,
+                   "context_window": overrides.get("agent_context_window") or step.context_window,
                    "output_format": step.output_format, "timeout_seconds": step.timeout_seconds,
                    "task_id": ctx.metadata.get("task_id"), "agentenv_tools": step.agentenv_tools,
                    **A2AAgent.tool_settings(card)}
         desired = {k: v for k, v in desired.items() if v is not None}
+        if "context_window" not in desired and "context_window" in A2AAgent.nullable_config_fields(card):
+            desired["context_window"] = None
         self.max_turns = desired.get("max_turns")
         model_params = get_config().get_model_params(step.model_params)
         if model_params:
