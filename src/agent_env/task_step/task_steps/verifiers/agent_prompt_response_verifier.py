@@ -88,6 +88,11 @@ class AgentPromptResponseVerifierTaskStep(VerifierTaskStep):
         if prompt_response is None:
             raise StepContextError(f"PromptResponse with prompt_id='{self.prompt_id}' not found in context")
 
+        if _ended_on_infra_failure(context, prompt_response.step_id):
+            reason = (f"the run's turn failed for an infrastructure reason (error_code={prompt_response.error_code}), "
+                      "not the assistant's")
+            logger.warning(f"Not checking '{self.verifier_id}': {reason}")
+            return Verification(skipped=reason)
         if prompt_response.error_type and not _ended_on_agent_failure(context, prompt_response.step_id):
             logger.warning(
                 f"Skipping verification '{self.verifier_id}': prompt had error_type={prompt_response.error_type}"
@@ -191,3 +196,11 @@ def _ended_on_agent_failure(context: TaskStepContext, step_id: Optional[str]) ->
     from agent_env.task_step.task_steps.always_on import ended_on_agent_failure  # here: always_on imports our peers
 
     return ended_on_agent_failure(context.metadata, step_id)
+
+
+def _ended_on_infra_failure(context: TaskStepContext, step_id: Optional[str]) -> bool:
+    """An always_on run that ended on an infrastructure failure is left unchecked, never scored against the agent
+    (``ended_on_infra_failure``); any other failed prompt scores 0 unchecked, as above."""
+    from agent_env.task_step.task_steps.always_on import ended_on_infra_failure  # here: always_on imports our peers
+
+    return ended_on_infra_failure(context.metadata, step_id)

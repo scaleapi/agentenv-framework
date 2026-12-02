@@ -71,7 +71,9 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   ``reached_scheduled_end`` (``SCHEDULED_ENDS``). A turn that failed for an infrastructure reason, its agent's
   ``error_type`` being ``infra_error`` or the agent having stopped answering (its sandbox died), is not the agent's
   failure: the run is recorded the same way, with end reason agent_turn_infra_error and the turn's ``error_code``, and
-  then the step fails with ``AgentTurnInfraError``, so no verifier grades it and a ``retry_config`` can redo it.
+  then the step fails with ``AgentTurnInfraError``, so a ``retry_config`` can redo it. A verifier reaches such a run
+  only when the task goes on past the failed step (its ``fail_task_on_error`` off), and then leaves it ungraded, never
+  scored against the agent (``ended_on_infra_failure``).
 - With ``continue_after_wake_limit`` on, a turn (a wake's, or its nudge's) that reaches its time limit
   (``timeout_seconds``) or its tool-call limit (``max_turns``) ends only that wake: what it did stands, its messages to
   the user are taken as any wake's are, and the run goes on to its next event, still bounded by ``max_wakes`` and the
@@ -2209,6 +2211,14 @@ def ended_on_agent_failure(metadata: dict, step_id: Optional[str]) -> bool:
     any other end (an infrastructure failure, the user sim's, the step's own error)."""
     record = (metadata.get(ALWAYS_ON_KEY) or {}).get(step_id) if step_id else None
     return isinstance(record, dict) and record.get("end_reason") in AGENT_FAILURE_ENDS
+
+
+def ended_on_infra_failure(metadata: dict, step_id: Optional[str]) -> bool:
+    """Whether ``step_id`` is an always_on step whose run ended on an infrastructure failure (agent_turn_infra_error),
+    which failed the step: a verifier the task runs all the same (``fail_task_on_error`` off) leaves it ungraded, never
+    scored against the agent. False for any other step's prompt and any other end."""
+    record = (metadata.get(ALWAYS_ON_KEY) or {}).get(step_id) if step_id else None
+    return isinstance(record, dict) and record.get("end_reason") == AGENT_TURN_INFRA_ERROR
 
 
 def stored_timeline(record: dict) -> list[dict]:

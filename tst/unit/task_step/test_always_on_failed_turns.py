@@ -272,8 +272,33 @@ async def test_an_infra_error_turn_still_ends_the_run_and_fails_the_step_ungrade
     [failed] = record["failed_turns"]
     assert (failed["error_type"], failed["error_code"], failed["went_on"]) == ("infra_error", "psi.gateway", False)
     assert record["counts"]["failed_turn_kinds"] == {"psi.gateway": 1}
+    # A task that goes on past the failed step (fail_task_on_error off) reaches its verifiers: each leaves the run
+    # ungraded, never scored against the agent.
     entry, _ = await _judged(monkeypatch, ctx)
     assert (entry["score"], entry["results"]) == (None, []) and "psi.gateway" in entry["skipped"]
+    assert ctx.metadata["grades"]["judge"]["verifier_status"] == "skipped"
+    checked = await _checked(ctx, "update 1")
+    assert (checked["score"], checked["results"]) == (None, []) and "psi.gateway" in checked["skipped"]
+
+
+@pytest.mark.asyncio
+async def test_an_infra_failed_run_stays_ungraded_by_a_judge_that_fails_its_task_when_not_passing(
+        monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path, agent=_agent({1: Fail("502 Bad Gateway", error_type="infra_error",
+                                                           error_code="psi.gateway")}))
+    await rig.arm()
+    ctx = rig.context()
+    try:
+        with pytest.raises(AgentTurnInfraError):
+            await rig.run(rig.step(), ctx)
+    finally:
+        await rig.close()
+    verifier = _verifier(fail_task_when_not_passing=True)
+    _capture(monkeypatch, verifier)
+
+    await verifier.execute(ctx)  # a skip is not a verdict below the bar
+
+    assert ctx.metadata["verifications"]["rubric"]["score"] is None
 
 
 @pytest.mark.asyncio

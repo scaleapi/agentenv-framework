@@ -55,6 +55,7 @@ from agent_env.task_step.task_steps.always_on import (
     ALWAYS_ON_KEY,
     AlwaysOnTaskStep,
     ended_on_agent_failure,
+    ended_on_infra_failure,
     render_for_judge,
     stored_timeline,
 )
@@ -348,6 +349,15 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         if harness := await self._assistant_harness(context, staged="trajectory_staging" in output):
             output["assistant_harness"] = harness
         return dataclasses.replace(verdict, output=output)
+
+    def _not_graded_reason(self, context: TaskStepContext, prompt_response: PromptResponse) -> Optional[str]:
+        """A run that ended on an infrastructure failure (``ended_on_infra_failure``) is left ungraded, never scored
+        against the agent: its step failed so a retry could redo it, and this verifier reaches it only when the task goes
+        on past that failure."""
+        if not ended_on_infra_failure(context.metadata, prompt_response.step_id):
+            return None
+        return (f"the run's turn failed for an infrastructure reason (error_code={prompt_response.error_code}), not "
+                "the assistant's")
 
     def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
         """A run that ended on its agent's own failure (its turns failing too many times in a row, or one agent-env gave

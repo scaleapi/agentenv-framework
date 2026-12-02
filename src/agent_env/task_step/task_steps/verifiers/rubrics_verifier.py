@@ -813,6 +813,19 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     if self.writes_mistakes_entry else None)
         return RubricsVerdict(criteria=rows(), score=0, output=self._entry_format_fields(), mistakes_entry=mistakes)
 
+    def _not_graded(self, reason: str) -> RubricsVerdict:
+        """A true skip, no score and no rows: a run that says nothing about the agent, which an aggregate leaves out;
+        for rubric_evidence_with_mistakes the second entry is skipped too."""
+        mistakes = ({**self._mistakes_entry_fields(), "results": [], "score": None, "skipped": reason}
+                    if self.writes_mistakes_entry else None)
+        return RubricsVerdict(skipped=reason, output=self._entry_format_fields(), mistakes_entry=mistakes)
+
+    def _not_graded_reason(self, context: TaskStepContext, prompt_response: PromptResponse) -> Optional[str]:
+        """Why a run is left ungraded (``_not_graded``: no score, no rows), else None: never here, so a prompt_agent
+        turn that failed for an infrastructure reason scores 0 unjudged (a ``prompt_error`` row) as any failed prompt
+        does. always_on_agent_verifier leaves ungraded an always_on run that ended on an infrastructure failure."""
+        return None
+
     def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
         """Whether a prompt response whose agent failed (an ``error_type`` that isn't ``infra_error``) is judged as it
         stands rather than scored 0 unjudged (a ``prompt_error`` row): never here, since a prompt_agent turn that
@@ -1062,7 +1075,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         """``verdict``, failing its step once recorded when ``fail_task_when_not_passing`` and it scores under
         ``min_passing_score``, naming the rows that weren't met; one that failed already, as a judge whose samples
         split, keeps its own error."""
-        if verdict.error is not None or not self.fail_task_when_not_passing or verdict.score >= self.min_passing_score:
+        if (verdict.skipped is not None or verdict.error is not None or not self.fail_task_when_not_passing
+                or verdict.score >= self.min_passing_score):
             return verdict
         unmet = [str(row.get("id")) for row in verdict.criteria
                  if row.get("score", 1.0 if row.get("result") else 0.0) < 1]
@@ -1128,6 +1142,9 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             )
         stored_response, prompt_response = prompt_response, as_of
 
+        if (reason := self._not_graded_reason(context, stored_response)) is not None:
+            logger.warning(f"Not grading '{self.verifier_id}': {reason}")
+            return self._not_graded(reason)
         if prompt_response.error_type and not self._judges_failed_run(context, stored_response):
             logger.warning(f"Skipping verification '{self.verifier_id}': prompt had error_type={prompt_response.error_type}")
             return self._skipped("prompt_error", f"Skipped: prompt had error_type={prompt_response.error_type}")
