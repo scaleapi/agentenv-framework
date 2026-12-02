@@ -31,6 +31,10 @@ _MODEL_COUNTS = ("calls", "input_tokens", "output_tokens", "cache_read_tokens", 
 _UNPARSED_TURNS_KEPT = 5
 
 
+# The role an env trigger's executor's usage is recorded under. No ``[model.roles]`` key configures it: an executor's
+# model is its agent's own.
+EXECUTOR_ROLE = "executor"
+
 class CostFields(TypedDict):
     """A cost as an entry or a model's row keeps it (``Cost.fields``)."""
 

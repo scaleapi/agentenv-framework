@@ -16,9 +16,9 @@ from typing import TYPE_CHECKING, Callable, Optional, Self, TypeVar
 
 from agent_env.store.base import NotFoundError
 from agent_env.config import get_config
-from agent_env.config.model import UsageRole
 from agent_env.store.document_store import DocumentStore, DuplicateKeyError, Filter, Lte, Ne, Sort, SortKey, UnknownDocumentTypeError, UpdateSpec, VersionedEntityStore, VersionedEntityStoreCache, compare_and_swap
 from agent_env.store.query import QueryBuilder, to_document_query
+from agent_env.task_step.usage import EXECUTOR_ROLE
 from agent_env.task.step_journal import (
     _RESERVED_STEP_IDS,
     _SCHEDULER_STEP_ID,
@@ -386,7 +386,7 @@ def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[
     step_usage = _get_path(scratch, _STEP_USAGE_PATH)
     if not isinstance(step_usage, dict):
         return []
-    executors = [entry for entry in entries_of(step_usage) if entry.get("role") == UsageRole.EXECUTOR]
+    executors = [entry for entry in entries_of(step_usage) if entry.get("role") == EXECUTOR_ROLE]
     return [*entries_of({step_id: step_usage.get(step_id)}), *executors]
 
 

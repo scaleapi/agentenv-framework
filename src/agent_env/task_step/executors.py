@@ -17,10 +17,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Optional
 
 from agent_env.a2a_agent.protocol import read_usage
-from agent_env.config.model import UsageRole
 from agent_env.config.model_pricing import PriceSource, configured_prices
 from agent_env.env.gateway.constants import EXT_TRIGGERS_URI
-from agent_env.task_step.usage import STEP_USAGE_KEY, RoleUsage, UsageEntry, older, unreported
+from agent_env.task_step.usage import EXECUTOR_ROLE, STEP_USAGE_KEY, RoleUsage, UsageEntry, older, unreported
 
 if TYPE_CHECKING:
     from agent_env.env.env import DeployedEnv
@@ -48,7 +47,7 @@ def executor_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_versi
     a lower bound, never $0; priced as any role's turns are, by model where the executors gave their counts by model.
     It has no attempt, since it holds the gateway's calls whichever attempt made them, and it keeps the version of the
     list it was read from (``ledger.older``). None when there were no calls."""
-    role = RoleUsage(UsageRole.EXECUTOR.value, endpoint_host=endpoint_host, attempt=None)
+    role = RoleUsage(EXECUTOR_ROLE, endpoint_host=endpoint_host, attempt=None)
     for call in calls:
         usage, unparsed = read_usage(call.get("usage"))
         role.add(usage if usage is not None else unreported(), unparsed)
@@ -125,7 +124,7 @@ async def _listed(env: DeployedEnv, wait_seconds: float) -> Optional[dict]:
 
 def _kept(context: TaskStepContext, step_id: str, env_id: str) -> bool:
     """Whether ``context`` already holds ``env_id``'s executor entry under ``step_id``."""
-    return any(entry.get("role") == UsageRole.EXECUTOR and entry.get("env_id") == env_id
+    return any(entry.get("role") == EXECUTOR_ROLE and entry.get("env_id") == env_id
                for entry in context.metadata.get(STEP_USAGE_KEY, {}).get(step_id) or [])
 
 
