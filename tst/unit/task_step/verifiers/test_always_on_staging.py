@@ -18,7 +18,7 @@ from agent_env.task_step.task_steps.verifiers.always_on_staging import (
     judge_reads,
     stage_run,
 )
-from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import turn_events
+from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import TurnEvents, turn_events
 from agent_env.task_step.task_steps.verifiers.run_context import Firing
 
 RECORDED = Path(__file__).resolve().parent / "recorded"
@@ -607,3 +607,92 @@ def test_a_turn_staged_by_position_keeps_how_it_ended_failed_included():
     assert (ends[0]["state"], ends[0]["closing_reply"]) == ("completed", "Booked the 7pm table.")
     assert ends[1]["state"] == "failed" and "Quota exceeded" in ends[1]["closing_reply"]
     assert "- error: its turn ended failed" in staged.files[INDEX_FILE]
+
+
+# ---- no line over LINE_CHARS, whatever it holds ----------------------------------------------------------------------
+
+def _one_wake(events: list[dict], *after: dict):
+    """A run of one wake whose turn is ``events``, with ``after`` logged once the turn ended."""
+    url = "mem://wake1.json"
+    timeline = [{"event": "start", "virtual_time": "2026-12-02T09:00:00Z"},
+                {"event": "wake", "n": 1, "virtual_time": "2026-12-02T09:00:00Z", "woke_by": ["start"],
+                 "parts_text": "Rae: any late orders?"},
+                {"event": "agent_turn_end", "n": 1, "virtual_time": "2026-12-02T09:05:00Z", "state": "completed",
+                 "trajectory_url": url, "plain_reply": "", "tool_calls": len(events)},
+                *after,
+                {"event": "end", "reason": "finished_nothing_pending", "virtual_time": "2026-12-02T09:10:00Z"}]
+    return stage_run(timeline, {url: TurnEvents("otel", events, raw_bytes=1)})
+
+
+def _no_line_over_the_limit(files: dict) -> None:
+    for path, text in files.items():
+        if path.endswith(".jsonl") or path == INDEX_FILE:
+            too_long = [len(line) for line in text.splitlines() if len(line) > LINE_CHARS]
+            assert not too_long, f"{path} has lines of {too_long} characters, over {LINE_CHARS}"
+
+
+def _whole(files: dict, path: str) -> str:
+    """A side file's text as it was before it was split into lines of LINE_CHARS."""
+    return files[path].replace("\n", "")
+
+
+def test_a_made_up_tool_name_too_long_for_a_line_goes_to_a_file():
+    """A tool's name says what a call is, so it stays when the call's input and result go to files, but a model can
+    make one up of any length: one that still leaves the line too long goes to a file too, its start kept as a
+    preview, and index.md names the call by that start."""
+    name = ("lookup_" + "everything_about_the_late_orders_" * 70)[:2000]
+    staged = _one_wake([{"type": "tool_call", "tool": name, "id": "c1", "input": {"q": "late"},
+                         "result": "row " * 1000, "error": True}])
+
+    _no_line_over_the_limit(staged.files)
+    [call] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line["event"] == "tool_call"]
+    assert "tool" not in call and _whole(staged.files, call["tool_file"]) == name   # nothing dropped
+    assert call["tool_preview"].startswith("lookup_everything_about") and call["call"] == 1
+    assert _whole(staged.files, call["result_file"]) == "row " * 1000
+    assert "- error: lookup_everything_about_the_late_orders_" in staged.files[INDEX_FILE]
+
+
+def test_a_user_sim_plug_in_s_long_outcome_goes_to_a_file():
+    """A user sim read's outcome says what the read did, but a plug-in can return any outcome: one too long for its
+    line goes to a file, its start kept as a preview."""
+    outcome = ("reply, since the assistant asked a question the user would answer at once; " * 30)[:2000]
+    staged = _one_wake([], {"event": "user_sim_read", "virtual_time": "2026-12-02T09:06:00Z", "version": "v3",
+                            "outcome": outcome, "message": "Yes, refund it.", "mode": "scheduled",
+                            "real_seconds": 1.2})
+
+    _no_line_over_the_limit(staged.files)
+    [read] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line["event"] == "user_sim_read"]
+    assert "outcome" not in read and _whole(staged.files, read["outcome_file"]) == outcome
+    assert read["outcome_preview"].startswith("reply, since the assistant") and read["message"] == "Yes, refund it."
+
+
+def test_a_line_with_many_fields_in_files_cuts_their_previews_to_fit():
+    """Each field that goes to a file leaves a preview. A line with many of them (a user sim read's message, error,
+    gate record and the rest) would be too long with every preview whole, so they are cut, longest first: the files
+    have them whole."""
+    texts = {k: f"{k}: " + "word " * 700 for k in ("message", "first_message", "used", "user_sim_error")}
+    listed = {"schema_errors": [f"error {n}: the answer's field {n} is not text, it is a number" for n in range(40)],
+              "user_sim_gate": {"verdict": "rewrite", "first_message": "gate " * 300, "why": "too long " * 50}}
+    staged = _one_wake([], {"event": "user_sim_read", "virtual_time": "2026-12-02T09:06:00Z", "outcome": "reply",
+                            **texts, **listed})
+
+    _no_line_over_the_limit(staged.files)
+    [read] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line["event"] == "user_sim_read"]
+    assert read["outcome"] == "reply"
+    for key, value in texts.items():
+        assert key not in read and _whole(staged.files, read[f"{key}_file"]) == value, key
+    for key, value in listed.items():
+        assert key not in read and json.loads(staged.files[read[f"{key}_file"]]) == value, key
+
+
+def test_a_line_of_dozens_of_short_fields_goes_whole_to_a_file_of_its_own():
+    """No field of the line is long enough to gain from a file of its own, but together they are too long: the line
+    goes whole to a file, leaving its event, its wake and that file's name, nothing dropped."""
+    fields = {f"check_{n:02d}": f"trigger {n} was still at work when the world settled, its last run unsettled"
+              for n in range(40)}
+    staged = _one_wake([], {"event": "settle_timeout", "wake": 1, **fields})
+
+    _no_line_over_the_limit(staged.files)
+    [line] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line["event"] == "settle_timeout"]
+    assert set(line) == {"event", "wake", "line_file"}
+    assert json.loads(staged.files[line["line_file"]]) == fields
