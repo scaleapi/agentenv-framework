@@ -976,7 +976,7 @@ class TaskInstanceStore:
     def record_usage_sync(self, instance_id: str, entries: list[dict]) -> None:
         """Merge ``entries``, finished usage entries each naming its ``step_id``, into ``instance_id``'s ledger alone,
         by attempt, step and role (``ledger.merged``), so one sent again replaces itself: usage a run spent outside
-        its steps' own writes, as its executors' (``task_step.executors``) or an embedder's chat with its agent."""
+        its steps' own writes, as its executors' (``task_step.executors``) or usage an embedder records under a role of its own."""
         def _mutate(doc: dict) -> UpdateSpec | None:
             spent = ledger_fields(doc, entries)
             return UpdateSpec(set=spent) if spent else None

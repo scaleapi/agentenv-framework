@@ -451,9 +451,9 @@ orchestrators call it the same way. What callers rely on:
   by `gateway_boot` too, so each write is the whole list and replaces the last, a call counts once whichever step or
   attempt wrote it, and a gateway a retry redeployed is kept beside the first. A step's completion takes the context's
   executor entries with its own, and the teardown writes its own through `record_usage()`, which merges any finished
-  entries into the ledger alone, as an embedder's chat with a run's agent outside its steps (`playground`).
-  `validator` is the role for a step that checks a run without grading it. None of the three (`UsageRole`) is a
-  `[model.roles]` key; `summarize` lists them after the solver, user simulator and judge.
+  entries into the ledger alone, so an embedder can record usage of its own under a role it names. `executor`
+  (`UsageRole`) is no `[model.roles]` key; `summarize` lists it after the solver, user simulator and judge, and any
+  other role after that.
 - The runner writes its run identifier to `context.metadata["workflow_id"]` before calling `run()`;
   core stores it opaquely with the instance.
 - Each step runs under `protocol_v1.authorized` for the deployed envs in its context: a protocol-client
