@@ -370,7 +370,11 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         stored a trajectory: a turn agent-env gave up waiting on stores none, nor may a turn that failed, so a run that
         ended on its opening wake's, or on failed turns alone, can have none. Each such turn is staged from the run's
         record with a line saying its trajectory is missing, as any missing one is, and the judge is told. A run that
-        failed no turn and stored none is refused, as rubrics_verifier refuses it: nothing explains the gap."""
+        failed no turn and stored none is refused, as rubrics_verifier refuses it: nothing explains the gap. A run that
+        ended on its agent's own failure failed a turn whatever its record lists, so one recorded before the record
+        kept ``failed_turns`` is judged too when re-graded."""
+        if ended_on_agent_failure(context.metadata, prompt_response.step_id):
+            return True
         record = (context.metadata.get(ALWAYS_ON_KEY) or {}).get(prompt_response.step_id) or {}
         return any(f.get("error_type") != INFRA_ERROR for f in record.get("failed_turns") or [])
 

@@ -430,6 +430,21 @@ async def test_an_opening_wake_agent_env_gave_up_waiting_on_is_judged_with_use_t
 
 
 @pytest.mark.asyncio
+async def test_re_grading_a_run_recorded_before_failed_turns_existed_is_judged_with_use_trajectory(monkeypatch,
+                                                                                                   tmp_path):
+    """A run recorded before the record kept failed_turns (re-graded with ``agent-env task run --start-step``) that
+    ended on a turn agent-env gave up waiting on is judged from its end reason, never refused."""
+    rig, ctx = await _run(monkeypatch, tmp_path, {1: TimeoutError("no answer")})
+    record = rig.record(ctx)
+    del record["failed_turns"], record["reached_scheduled_end"]
+    assert record["end_reason"] == "agent_turn_timeout"
+
+    entry, prompt, files = await _judged_with_trajectories(monkeypatch, ctx)
+
+    _missing_said(entry, prompt, files, [1])
+
+
+@pytest.mark.asyncio
 async def test_a_run_its_failed_turns_in_a_row_ended_with_no_trajectory_stored_is_judged_with_use_trajectory(
         monkeypatch, tmp_path):
     dead = Fail("ContextWindowExceededError", error_type="agent_error", error_code="psi.context_full")
