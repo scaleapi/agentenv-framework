@@ -53,6 +53,7 @@ from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, labels_zone, next_message, take_due
 from agent_env.task_step.task_steps.post_turn_hooks import PostTurnHooks, run_post_turn_hooks, validate_hook_specs
+from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
 from agent_env.task_step.task_steps.user_sim_gate import UserSimGate, judge_call_config, run_gate
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.user_sim_common import iso, person_of, task_zone, utc
@@ -864,6 +865,7 @@ class PromptAgentTaskStep(TaskStep):
             per_turn_trajectory_urls[index] = url
 
         await self._persist_env_trigger_state(context)
+        await capture_server_fault_logs(context, self.id)
 
         final_conv = conversation_store.get_conversation(conversation_id)
         if final_conv and final_conv.get("status") == "active":
