@@ -6,7 +6,13 @@
  */
 import { isDeepStrictEqual } from 'node:util';
 
-import { perTurnTrajectoryUrls, runTrajectoryUrls, trajectorySections, trajectoryUrl } from './trajectory-url';
+import {
+  perTurnTrajectoryUrls,
+  runTrajectoryUrls,
+  sectionTurnLabel,
+  trajectorySections,
+  trajectoryUrl,
+} from './trajectory-url';
 
 let failures = 0;
 function assert(cond: unknown, msg: string): void {
@@ -211,6 +217,45 @@ function main(): void {
       })[0]?.wake === undefined,
       'a turn whose record names no wake has none',
     );
+  }
+
+  // The viewer names a section's turn as the bar does: an always_on run's turns by their wake, a nudge as a nudge (turn
+  // 2 is wake 1's nudge, not wake 2), and a step whose records name no wake by turn. A response of one section names
+  // no turn.
+  {
+    const wakeRun = {
+      agent_trajectory_object_url: 'obj://w/3.json',
+      target_agent_per_turn_trajectory_object_urls: ['obj://w/1.json', 'obj://w/1n.json', 'obj://w/2.json', 'obj://w/3.json'],
+      target_agent_per_turn_trajectories: [
+        { format: null, atif: null, wake: 1, nudge: false },
+        { format: null, atif: null, wake: 1, nudge: true },
+        { format: null, atif: null, wake: 2, nudge: false },
+        { format: null, atif: null, wake: 3, nudge: false },
+      ],
+    };
+    const sections = trajectorySections(wakeRun);
+    assert(
+      isDeepStrictEqual(sections.map(s => sectionTurnLabel(s, sections.length)), [
+        'wake 1 of 3',
+        'nudge after wake 1',
+        'wake 2 of 3',
+        'wake 3 of 3',
+      ]),
+      'the viewer labels an always_on run\'s sections by wake, the nudge as a nudge',
+    );
+    const chat = trajectorySections({
+      agent_trajectory_object_url: 'obj://c/2.json',
+      target_agent_per_turn_trajectory_object_urls: ['obj://c/1.json', 'obj://c/2.json'],
+    });
+    assert(
+      isDeepStrictEqual(chat.map(s => sectionTurnLabel(s, chat.length)), ['turn 1 of 2', 'turn 2 of 2']),
+      'the viewer labels a step whose turns name no wake by turn',
+    );
+    const [shared] = trajectorySections({
+      agent_trajectory_object_url: 'obj://atif/doc.json',
+      target_agent_per_turn_trajectory_object_urls: Array(3).fill('obj://atif/doc.json'),
+    });
+    assert(shared !== undefined && sectionTurnLabel(shared, 1) === undefined, 'a response of one section names no turn');
   }
 
   if (failures > 0) {

@@ -10,6 +10,7 @@ import {
   type TrajectoryUrlKeys,
   runTrajectoryUrls,
   trajectoryUrl,
+  turnLabel,
 } from './trajectory-url';
 
 /** The subset of a prompt-response the bar needs to label a trajectory. */
@@ -44,16 +45,6 @@ export interface BarDownloadTurnPicker {
 export interface BarDownload extends BarDownloadFile {
   /** Set only when the response's turns stored several distinct trajectories. */
   turnPicker?: BarDownloadTurnPicker;
-}
-
-/** Which turn a trajectory is: an always_on step's by its wake, "wake k of n" or "nudge after wake k" (its turns
- *  count nudges too, so turn k needn't be wake k); any other's "turn k of n"; "last available" for a response url the
- *  per-turn list lacks. */
-function turnLabel(run: RunTrajectory): string {
-  if (run.wake !== undefined) {
-    return run.nudge ? `nudge after wake ${run.wake}` : `wake ${run.wake} of ${run.wakes}`;
-  }
-  return run.turn !== undefined ? `turn ${run.turn} of ${run.turns}` : 'last available';
 }
 
 /** The picker's count: an always_on run's wakes, else its turns. Several runs means the per-turn list named at least

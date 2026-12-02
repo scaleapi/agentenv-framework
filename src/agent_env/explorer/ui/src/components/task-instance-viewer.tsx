@@ -86,6 +86,7 @@ import {
   type TrajectorySection,
   type TrajectoryUrlKeys,
   perTurnTrajectoryUrls,
+  sectionTurnLabel,
   trajectorySections,
   trajectoryUrl,
 } from '../lib/trajectory-url';
@@ -334,15 +335,10 @@ export function TaskInstanceViewer({
         const carryover = prevByUri.get(pr._entryObjectUrl);
         const initialStatus: TrajectoryState['status'] =
           carryover?.status ?? (ordered.length === 1 ? 'loading' : 'idle');
-        const { turn, turns, turnIndexes } = pr._section;
-        // Which turn, as the bar names it: only when the response has several distinct trajectories, so a
-        // document its turns share is not called its last turn's alone.
-        const turnSuffix =
-          pr._sectionCount <= 1
-            ? ''
-            : turn !== undefined
-            ? ` · Turn ${turn}/${turns}`
-            : ' · last available';
+        const { turnIndexes } = pr._section;
+        // Which turn, as the bar names it: an always_on run's by its wake, a nudge as a nudge.
+        const turnName = sectionTurnLabel(pr._section, pr._sectionCount);
+        const turnSuffix = turnName ? ` · ${turnName}` : '';
         const stepLabel = resolvedStepId ?? `Prompt ${i + 1}`;
         const modelSuffix = pr.model ? ` (${pr.model})` : '';
         const textOf = (turnIndex: number) =>

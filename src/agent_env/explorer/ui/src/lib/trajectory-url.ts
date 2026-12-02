@@ -66,6 +66,16 @@ function turnAt(
   return { turn: index + 1, turns: count, wake, wakes, nudge: record?.nudge === true };
 }
 
+/** Which turn a trajectory is: an always_on step's by its wake, "wake k of n" or "nudge after wake k" (its turns
+ *  count nudges too, so turn k needn't be wake k); any other's "turn k of n"; "last available" for a response url the
+ *  per-turn list lacks. The download bar and the trajectory viewer both name turns by it. */
+export function turnLabel(run: RunTrajectory): string {
+  if (run.wake !== undefined) {
+    return run.nudge ? `nudge after wake ${run.wake}` : `wake ${run.wake} of ${run.wakes}`;
+  }
+  return run.turn !== undefined ? `turn ${run.turn} of ${run.turns}` : 'last available';
+}
+
 /** Every distinct trajectory of the response, in turn order: the turns that stored none are skipped, a url several
  *  turns stored (an atif/1 run's turns share one document) is listed once, at the last such turn, since the document
  *  is rewritten each turn and so holds that turn's copy; then the last available trajectory's url, with no turn, when
@@ -92,6 +102,13 @@ export function runTrajectoryUrls(
  *  turn. A response url the per-turn list lacks is a section with no turns. */
 export interface TrajectorySection extends RunTrajectory {
   turnIndexes: number[];
+}
+
+/** The viewer's name for a section's turn, as the bar names it (`turnLabel`): an always_on run's by its wake, a nudge
+ *  as a nudge. Undefined when the response has one section, so a document its turns share isn't called its last
+ *  turn's alone. */
+export function sectionTurnLabel(section: RunTrajectory, sectionCount: number): string | undefined {
+  return sectionCount > 1 ? turnLabel(section) : undefined;
 }
 
 /** The viewer's sections of a response, in turn order. */
