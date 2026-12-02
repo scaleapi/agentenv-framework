@@ -15,15 +15,16 @@ plain rubrics_verifier, and this verifier only an always_on step's prompt: a tas
 A run that kept no timeline has its turns staged the same way by position, one wake file a turn, so the judge never
 reads a trajectory as stored.
 
-The staged wakes carry the assistant's thinking only when the run's trajectory filter shows it, by the rule the
-generic path's compaction reads (``keeps_thinking``): with no filter, as recorded; with a DEFAULT one (a
-``trajectory_filter``, or ``user_overrides.apply_trajectory_filter``), only when it sets ``include_thinking``; a
-SCREENSHOT one leaves it as recorded, as the generic path leaves an agent judge's trajectory. That is all the staging
-reads of the filter: its other settings (``include_tool_calls``, ``include_tool_call_results``, ``include_response``,
-the SCREENSHOT ones) don't apply to the staged files, and the log says so when one is set. The entry says whether the
-thinking was shown (``trajectory_staging.thinking_shown``) and counts what was left out (``thinking_left_out``), and
-the judge is told. A turn in a format the staging can't break into events is staged as recorded, thinking and all:
-with the thinking left out, the entry names its wake (``thinking_unfiltered_wakes``) and so does the judge's note.
+The judge grades what the assistant did and said, not what it thought: the staged wakes carry its thinking only when
+the run's trajectory filter asks for it (``stages_thinking``), a DEFAULT filter (a ``trajectory_filter``, or
+``user_overrides.apply_trajectory_filter``'s) that sets ``include_thinking: true``. No filter, a filter that doesn't
+set it, or a SCREENSHOT one: no thinking. That is stricter than the generic path (``keeps_thinking``), which shows a
+judge with no filter the trajectory as recorded. It is all the staging reads of the filter: its other settings
+(``include_tool_calls``, ``include_tool_call_results``, ``include_response``, the SCREENSHOT ones) don't apply to the
+staged files, and the log says so when one is set. The entry says whether the thinking was shown
+(``trajectory_staging.thinking_shown``) and counts what was left out (``thinking_left_out``), and the judge is told. A
+turn in a format the staging can't break into events is staged as recorded, thinking and all: with the thinking left
+out, the entry names its wake (``thinking_unfiltered_wakes``) and so does the judge's note.
 
 With full_app_changes (opt-in, with use_trajectory), each staged app change also carries its changed fields in full, an
 UPDATE's old and new values, an INSERT's or DELETE's whole row, from the run's ``metadata["env_changes"]`` (what a
@@ -134,15 +135,15 @@ texts included: grep -r {wakes}/ (the wake files and {results}/, where a text to
 from the user, the user simulator or contacts are never the assistant's. Order events by their pretend time ("at"), \
 not by where they sit in the files.
 - You have Bash and Read only: no web, no other agents, and nothing to change.{by_position}{changes}{gaps}{harness}"""
-# _FILES_NOTE's words for the assistant's thinking: staged when the judge's trajectory filter shows it
+# _FILES_NOTE's words for the assistant's thinking: staged when the judge's trajectory filter asks for it
 # (``StagedRun.thinking_shown``), else left out, but for the wakes with a turn staged as recorded
-# (``StagedRun.unfiltered_wakes``), which no filter reaches inside.
+# (``StagedRun.unfiltered_wakes``), which no filter reaches inside: thinking there is not evidence either.
 _THINKING_STAGED = (' and its thinking when it was recorded ("assistant_thinking": why it acted; what it did is in the '
                     'tool calls and app changes)')
 _THINKING_LEFT_OUT = ", but not its thinking, which these files leave out"
 _THINKING_LEFT_OUT_BUT = (", but not its thinking, which these files leave out except in {wakes}: a turn there is in a "
                           'format they don\'t break into events, so it is staged as recorded ("trajectory_item" lines), '
-                          "with any thinking it holds")
+                          "any thinking in it included, which is not evidence")
 # The trajectory filter's settings the staged files read (``stage_run``); the rest don't apply to them.
 _FILTER_SETTINGS_READ = frozenset({"include_thinking", "compaction_type"})
 # Added to _FILES_NOTE for a run staged by position (it kept no timeline).
@@ -422,7 +423,7 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         """The run as files (``stage_run``) in the judge's sandbox, each trajectory matched to its wake by the run's
         stored timeline. Without that timeline (not kept, or unreadable), the turns are staged the same way by
         position (``turns_by_position``). The run's trajectory filter (``_run_values``, as the generic path resolves
-        it) decides whether the turns' thinking is staged (``keeps_thinking``) and nothing else: a setting of it the
+        it) decides whether the turns' thinking is staged (``stages_thinking``) and nothing else: a setting of it the
         staging doesn't read is logged. A trajectory that breaks the harness labels it carries raises
         ``UngradableRunError``."""
         record = self._record(context, prompt_response)
@@ -449,7 +450,7 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         trajectory_filter = self._run_values(context)["trajectory_filter"]
         if ignored := _settings_not_read(trajectory_filter):
             logger.warning("Verifier '%s': an always_on run's staged files read only whether its trajectory filter "
-                           "shows the assistant's thinking (%s); these settings of it don't apply to them: %s",
+                           "asks for the assistant's thinking (%s); these settings of it don't apply to them: %s",
                            self.verifier_id, ", ".join(sorted(_FILTER_SETTINGS_READ)), ignored)
         staged = await asyncio.to_thread(stage_run, timeline, turns, firings=run.firings_read(),
                                          unavailable=run.unavailable, by_position=by_position, change_values=values,

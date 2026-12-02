@@ -193,16 +193,16 @@ class TrajectoryFilter:
 
 
 def keeps_thinking(trajectory_filter: Optional[TrajectoryFilter]) -> bool:
-    """Whether ``trajectory_filter`` lets a judge see the model's thinking: with no filter the judge reads the
-    trajectory as recorded, thinking and all; a DEFAULT filter keeps it only when it sets ``include_thinking``; a
-    SCREENSHOT filter's ``include_*`` flags don't apply (``TrajectoryFilter``), so it leaves the thinking as recorded
-    (what text a SCREENSHOT judge gets is its ``trajectory_text``'s).
+    """Whether ``trajectory_filter`` lets the generic path's judge see the model's thinking: with no filter the judge
+    reads the trajectory as recorded, thinking and all; a DEFAULT filter keeps it only when it sets
+    ``include_thinking``; a SCREENSHOT filter's ``include_*`` flags don't apply (``TrajectoryFilter``), so it leaves
+    the thinking as recorded (what text a SCREENSHOT judge gets is its ``trajectory_text``'s).
 
-    The readers that take a trajectory's thinking apart from the rest ask this: the DEFAULT compactions
-    (``compact_otel_trajectory``'s GenAI ``chat`` spans, ``compact_atif_trajectory``'s steps) and always_on staging.
-    What a reader can't take apart it passes through as recorded, thinking included whatever the filter says: spans
-    without GenAI attributes, which ``compact_otel_trajectory`` returns unfiltered, and a turn in a format always_on
-    staging can't read, staged as recorded."""
+    The generic path's DEFAULT compactions ask this (``compact_otel_trajectory``'s GenAI ``chat`` spans,
+    ``compact_atif_trajectory``'s steps). What one can't take apart it passes through as recorded, thinking included
+    whatever the filter says: spans without GenAI attributes, which ``compact_otel_trajectory`` returns unfiltered.
+    always_on staging doesn't use this rule: its judge sees thinking only when the filter asks for it
+    (``always_on_staging.stages_thinking``)."""
     return (trajectory_filter is None or trajectory_filter.compaction_type != CompactionType.DEFAULT
             or trajectory_filter.include_thinking)
 
