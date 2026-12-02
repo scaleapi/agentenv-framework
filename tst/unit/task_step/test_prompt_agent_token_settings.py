@@ -1,5 +1,5 @@
-"""prompt_agent's max_output_tokens: stored with the step, replaced by a run's agent_max_output_tokens, and sent in the
-agent config only to an agent whose card takes it."""
+"""prompt_agent's harness-neutral token settings, max_output_tokens and context_window: each stored with the step,
+replaced by a run's agent_<field>, and sent in the agent config only to an agent whose card takes it."""
 
 from unittest.mock import MagicMock
 
@@ -51,35 +51,49 @@ def _step(**fields) -> PromptAgentTaskStep:
     return PromptAgentTaskStep.from_dict({"id": "p", "version": 1, "prompt": "go", "agent_name": "solver", **fields})
 
 
-def test_max_output_tokens_round_trips():
-    assert PromptAgentTaskStep.from_dict(_step(max_output_tokens=64000).to_dict()).max_output_tokens == 64000
-    assert _step().max_output_tokens is None
+SETTINGS = pytest.mark.parametrize(("field", "step_value", "run_value"),
+                                   [("max_output_tokens", 64000, 96000), ("context_window", 50000, 200000)])
 
 
+@SETTINGS
+def test_the_setting_round_trips(field, step_value, run_value):
+    assert getattr(PromptAgentTaskStep.from_dict(_step(**{field: step_value}).to_dict()), field) == step_value
+    assert getattr(_step(), field) is None
+
+
+@SETTINGS
 @pytest.mark.asyncio
-async def test_the_steps_max_output_tokens_reaches_an_agent_that_takes_it(posted):
-    await _step(max_output_tokens=64000).execute(_context(["model", "max_output_tokens"]))
+async def test_the_steps_setting_reaches_an_agent_that_takes_it(posted, field, step_value, run_value):
+    await _step(**{field: step_value}).execute(_context(["model", field]))
 
-    assert [fields.get("max_output_tokens") for fields in posted] == [64000]
+    assert [fields.get(field) for fields in posted] == [step_value]
 
 
+@SETTINGS
 @pytest.mark.asyncio
-async def test_a_runs_override_replaces_the_steps_max_output_tokens(posted):
-    await _step(max_output_tokens=64000).execute(
-        _context(["model", "max_output_tokens"], {"agent_max_output_tokens": 96000}))
+async def test_a_runs_override_replaces_the_steps_setting(posted, field, step_value, run_value):
+    await _step(**{field: step_value}).execute(_context(["model", field], {f"agent_{field}": run_value}))
 
-    assert [fields.get("max_output_tokens") for fields in posted] == [96000]
+    assert [fields.get(field) for fields in posted] == [run_value]
 
 
+@SETTINGS
 @pytest.mark.asyncio
-async def test_an_agent_whose_card_does_not_take_it_is_not_sent_max_output_tokens(posted):
-    await _step(max_output_tokens=64000, model="m").execute(_context(["model"]))
+async def test_an_agent_whose_card_does_not_take_it_is_not_sent_the_setting(posted, field, step_value, run_value):
+    await _step(**{field: step_value}, model="m").execute(_context(["model"]))
 
-    assert posted and all("max_output_tokens" not in fields for fields in posted)
+    assert posted and all(field not in fields for fields in posted)
 
 
+@SETTINGS
 @pytest.mark.asyncio
-async def test_an_unset_max_output_tokens_is_not_sent(posted):
-    await _step(model="m").execute(_context(["model", "max_output_tokens"]))
+async def test_an_unset_setting_is_not_sent(posted, field, step_value, run_value):
+    await _step(model="m").execute(_context(["model", field]))
 
-    assert posted and all("max_output_tokens" not in fields for fields in posted)
+    assert posted and all(field not in fields for fields in posted)
+
+
+@pytest.mark.parametrize("value", [0, -1, "200000", 1.5, True])
+def test_a_context_window_that_is_not_a_positive_token_count_is_refused(value):
+    with pytest.raises(ValueError, match="context_window"):
+        _step(context_window=value)

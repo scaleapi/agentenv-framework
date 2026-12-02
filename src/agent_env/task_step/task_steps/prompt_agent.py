@@ -212,6 +212,7 @@ class PromptAgentTaskStep(TaskStep):
         output_format: Optional[dict[str, Any]] = None,
         max_thinking_tokens: Optional[int] = None,
         max_output_tokens: Optional[int] = None,
+        context_window: Optional[int] = None,
         effort: Optional[str] = None,
         harness: Optional[str] = None,
         agentenv_tools: Optional[list[str]] = None,
@@ -244,6 +245,9 @@ class PromptAgentTaskStep(TaskStep):
             self._validate_parts(parts)
         if max_conversation_turns < 1:
             raise ValueError("max_conversation_turns must be >= 1")
+        if context_window is not None and (isinstance(context_window, bool) or not isinstance(context_window, int)
+                                           or context_window <= 0):
+            raise ValueError(f"context_window must be a positive number of tokens, not {context_window!r}")
         if post_turn_hooks is not None:
             validate_hook_specs(post_turn_hooks)
         if model_params:
@@ -264,6 +268,7 @@ class PromptAgentTaskStep(TaskStep):
         self.output_format = output_format
         self.max_thinking_tokens = max_thinking_tokens
         self.max_output_tokens = max_output_tokens
+        self.context_window = context_window
         self.effort = effort
         self.harness = harness
         self.agentenv_tools = agentenv_tools
@@ -330,6 +335,7 @@ class PromptAgentTaskStep(TaskStep):
         base["output_format"] = self.output_format
         base["max_thinking_tokens"] = self.max_thinking_tokens
         base["max_output_tokens"] = self.max_output_tokens
+        base["context_window"] = self.context_window
         base["effort"] = self.effort
         base["harness"] = self.harness
         base["agentenv_tools"] = self.agentenv_tools
@@ -369,6 +375,7 @@ class PromptAgentTaskStep(TaskStep):
             output_format=data.get("output_format"),
             max_thinking_tokens=data.get("max_thinking_tokens"),
             max_output_tokens=data.get("max_output_tokens"),
+            context_window=data.get("context_window"),
             effort=data.get("effort"),
             harness=data.get("harness"),
             agentenv_tools=data.get("agentenv_tools"),
@@ -582,6 +589,7 @@ class PromptAgentTaskStep(TaskStep):
         overrides = context.metadata.get("user_overrides", {})
         max_thinking_tokens = overrides.get("agent_max_thinking_tokens") or self.max_thinking_tokens
         max_output_tokens = overrides.get("agent_max_output_tokens") or self.max_output_tokens
+        context_window = overrides.get("agent_context_window") or self.context_window
         max_turns = overrides.get("agent_max_turns") or self.max_turns
 
         card = agent.a2a_card or {}
@@ -589,6 +597,7 @@ class PromptAgentTaskStep(TaskStep):
             "model": model, "system_prompt": system_prompt, "effort": effort,
             "harness": harness, "max_turns": max_turns,
             "max_thinking_tokens": max_thinking_tokens, "max_output_tokens": max_output_tokens,
+            "context_window": context_window,
             "output_format": self.output_format, "timeout_seconds": self.timeout_seconds,
             "task_id": context.metadata.get("task_id"),
             "agentenv_tools": self.agentenv_tools,

@@ -137,3 +137,39 @@ def test_a_turn_ending_on_another_reason_keeps_the_generic_error():
     result = _parse_events(_jsonl(_step_finish("content-filter")), b"", 0)
 
     assert (result.error, result.error_code) == ("opencode exited with code 0 without completing", None)
+
+
+def _step(message: str, reason: str, text: str | None = None) -> list[dict]:
+    """A step's events as opencode-ai 1.17.18 prints them."""
+    part = {"sessionID": "ses_test", "messageID": message}
+    return [{"type": "step_start", "part": {**part, "type": "step-start"}},
+            *([{"type": "text", "part": {**part, "type": "text", "text": text}}] if text else []),
+            {"type": "step_finish", "part": {**part, "type": "step-finish", "reason": reason,
+                                             "tokens": {"input": 4, "output": 5, "cache": {"read": 900, "write": 0}}}}]
+
+
+_CONTINUE = {"type": "text", "part": {"sessionID": "ses_test", "messageID": "msg_continue", "type": "text",
+                                      "text": "Continue if you have next steps.", "synthetic": True,
+                                      "metadata": {"compaction_continue": True}}}
+
+
+def test_a_compactions_summary_and_prompt_are_not_the_turns_answer():
+    result = _parse_events(_jsonl(*_step("msg_1", "stop", "DONE"), *_step("msg_summary", "stop", "## Objective"),
+                                  _CONTINUE, *_step("msg_2", "stop", "DONE again")), b"", 0)
+
+    assert (result.error, result.response) == (None, "DONE again")
+
+
+def test_a_turn_answered_only_before_its_compaction_keeps_that_answer():
+    result = _parse_events(_jsonl(*_step("msg_1", "stop", "DONE"), *_step("msg_summary", "stop", "## Objective"),
+                                  _CONTINUE, *_step("msg_2", "stop")), b"", 0)
+
+    assert (result.error, result.response) == (None, "DONE")
+
+
+def test_a_turn_that_fails_after_its_compaction_is_not_completed_by_the_summary():
+    error = {"type": "error", "sessionID": "ses_test", "error": {"name": "APIError", "data": {"message": "overloaded"}}}
+
+    result = _parse_events(_jsonl(*_step("msg_summary", "stop", "## Objective"), _CONTINUE, error), b"", 1)
+
+    assert result.error == "APIError: overloaded"
