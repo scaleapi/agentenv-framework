@@ -375,9 +375,14 @@ class Task:
         requires: Sequence[str] | None = None,
         entity_ids: Mapping[str, str] | None = None,
         headline_verifiers: Sequence[str] | None = None,
+        *,
+        implied_retries: bool = True,
     ):
         self.id = id
         self.version = version
+        # False for a run that takes no step type's default retry (``retry_config_of``), as an episode's copy, whose
+        # steps a rollback could replay an outside player's turn in.
+        self.implied_retries = implied_retries
         self.steps: list[TaskStep] = steps or []
         self.requires: list[str] | None = list(requires) if requires is not None else None
         self.entity_ids: dict[str, str] | None = dict(entity_ids) if entity_ids else None
@@ -385,30 +390,39 @@ class Task:
         self._validate_dag(self.steps)
         self._validate_pairings(self.steps)
         self._validate_headlines(self.headline_verifiers, self.steps)
-        self._imply_retries(self.steps)
+        if implied_retries:
+            self._imply_retries(self.steps)
+
+    def retry_config_of(self, step: TaskStep) -> Optional[RetryConfig]:
+        """The retry this task runs ``step`` with: its own ``retry_config``, or its type's default unless this task
+        takes none (``implied_retries``)."""
+        retry_config = getattr(step, "retry_config", None)
+        if retry_config is not None and retry_config.implied and not self.implied_retries:
+            return None
+        return retry_config
 
     @staticmethod
     def _imply_retries(steps: list[TaskStep]) -> None:
         """Give each step the task left without a ``retry_config`` the one its type implies
         (``TaskStep.default_retry_config``), when its rollback covers everything the step depends on: each of the step's
         ancestors comes before the step it resumes from or after it, none beside it, which a rollback would leave as the
-        failed attempt left it. A step built without TaskStep, as some tests build one, has none."""
-        deps: dict[str, set[str]] | None = None
+        failed attempt left it. A default an earlier task put on the same step object is worked out again for this
+        task's steps. A step built without TaskStep, as some tests build one, has none."""
+        deps: dict[str, set[str]] | None = None  # built only for a task with such a step: it costs a pass per step
         for step in steps:
-            if getattr(step, "retry_config", None) is not None or not hasattr(step, "default_retry_config"):
+            current = getattr(step, "retry_config", None)
+            if (current is not None and not current.implied) or not hasattr(step, "default_retry_config"):
                 continue
             deps = deps if deps is not None else _dependency_ids(steps)
             ancestors = _ancestor_ids(step.id, deps)
             implied = step.default_retry_config([s for s in steps if s.id in ancestors])
-            if implied is None:
-                continue
-            start = implied.retry_from_step_id
-            before = _ancestor_ids(start, deps)
-            beside = [a for a in ancestors - before - {start} if start not in _ancestor_ids(a, deps)]
-            if beside:
-                logger.info("%s: no default retry from %s, which doesn't redo %s; give it a retry_config",
-                            step.id, start, ", ".join(sorted(beside)))
-                continue
+            if implied is not None:
+                start = implied.retry_from_step_id
+                before = _ancestor_ids(start, deps)
+                if beside := [a for a in ancestors - before - {start} if start not in _ancestor_ids(a, deps)]:
+                    logger.info("%s: no default retry from %s, which doesn't redo %s; give it a retry_config",
+                                step.id, start, ", ".join(sorted(beside)))
+                    implied = None
             step.retry_config = implied
 
     @staticmethod
@@ -815,7 +829,7 @@ class Task:
                         if first_error is None:
                             first_error, first_error_step_id = exc, step_id
                         continue
-                    retry_cfg = getattr(step_obj, "retry_config", None)
+                    retry_cfg = self.retry_config_of(step_obj)
                     if (retry_cfg is not None and retry_counts.get(step_id, 0) < retry_cfg.max_retries
                             and not isinstance(exc, VerifierNotPassingError)):
                         retryable.append((step_obj, retry_cfg, exc))
