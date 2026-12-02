@@ -13,7 +13,10 @@ from typing import ClassVar, Optional
 
 from agentenv_protocol import SKILL_EXTENSION_URI
 from agentenv_protocol.client import children, find_extension_method
+import yaml
 
+from agent_env.artifact.artifacts.cli import CliArtifact
+from agent_env.artifact.artifacts.skill import parse_skill_md
 from agent_env.config import get_config
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
@@ -38,7 +41,8 @@ class Skill:
     See https://agentskills.io/specification for the full spec.
 
     A skill can come from three mutually-exclusive sources, and names none when an import left its object_url out:
-    - **inline**: body + frontmatter fields, rendered into SKILL.md at send time
+    - **inline**: body + frontmatter fields, rendered into SKILL.md at send time; or ``skill_md``, a whole SKILL.md
+      sent as written (a CliArtifact's own; it is never stored in a task)
     - **object_url**: object-store prefix containing a skill directory with its own SKILL.md,
       sent as a bundle of read grants
     - **skill_artifact_id**: a SkillArtifact in the store; name/description/skill_object_url
@@ -54,11 +58,15 @@ class Skill:
     skill_artifact_id: Optional[str] = None
     skill_artifact_version: Optional[int] = None
     object_url: Optional[str] = None
+    skill_md: Optional[str] = None
 
     def __post_init__(self):
-        modes = [bool(self.body), bool(self.object_url), bool(self.skill_artifact_id)]
+        modes = [bool(self.body), bool(self.object_url), bool(self.skill_artifact_id), bool(self.skill_md)]
         if sum(modes) > 1:
-            raise ValueError("Skill must have at most one of: body (inline), object_url, skill_artifact_id")
+            raise ValueError("Skill must have at most one of: body (inline), object_url, skill_artifact_id, skill_md")
+        if self.skill_md and any([self.license, self.compatibility, self.metadata, self.allowed_tools]):
+            raise ValueError("Skill with skill_md must not have license/compatibility/metadata/allowed_tools — "
+                             "its SKILL.md has its own frontmatter")
         if self.skill_artifact_id is not None:
             if any([self.body, self.object_url, self.license, self.compatibility, self.metadata, self.allowed_tools]):
                 raise ValueError(
@@ -81,12 +89,12 @@ class Skill:
         if self.object_url is not None:
             SkillArtifact.validate(object_url=self.object_url, expected_name=self.name)
             return
-        if not self.body:
+        if not self.body and not self.skill_md:
             raise ValueError(self.no_source())
         SkillArtifact.validate(skill_md=self.to_skill_md().encode("utf-8"), expected_name=self.name)
 
     def names_a_source(self) -> bool:
-        return bool(self.body or self.object_url or self.skill_artifact_id)
+        return bool(self.body or self.object_url or self.skill_artifact_id or self.skill_md)
 
     def no_source(self) -> str:
         return (f"skill {self.name!r} names no source; set body, object_url or skill_artifact_id (object_url is user "
@@ -94,22 +102,18 @@ class Skill:
 
     def to_skill_md(self) -> str:
         """Render the full SKILL.md content with YAML frontmatter + body."""
-        lines = ["---", f"name: {self.name}", f"description: {self.description}"]
-        if self.license:
-            lines.append(f"license: {self.license}")
-        if self.compatibility:
-            lines.append(f"compatibility: {self.compatibility}")
-        if self.metadata:
-            lines.append("metadata:")
-            for k, v in self.metadata.items():
-                lines.append(f'  {k}: "{v}"')
-        if self.allowed_tools:
-            lines.append(f"allowed-tools: {self.allowed_tools}")
-        lines.append("---")
-        if self.body:
-            lines.append("")
-            lines.append(self.body)
-        return "\n".join(lines)
+        if self.skill_md:
+            return self.skill_md
+        # Metadata values are strings in SKILL.md, as the spec requires, whatever type a task gave them.
+        metadata = {str(k): str(v) for k, v in self.metadata.items()} if self.metadata else None
+        frontmatter = {"name": self.name, "description": self.description}
+        for key, value in (("license", self.license), ("compatibility", self.compatibility),
+                           ("metadata", metadata), ("allowed-tools", self.allowed_tools)):
+            if value:
+                frontmatter[key] = value
+        dumped = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True, width=float("inf"))
+        text = f"---\n{dumped}---"
+        return f"{text}\n\n{self.body}" if self.body else text
 
     def to_dict(self) -> dict:
         """Both spellings of ``object_url``: a worker on an older version reads only ``s3_url``."""
@@ -151,7 +155,20 @@ def _sanitize_skill_name(s: str) -> str:
     return s[:60].rstrip("-")
 
 
+def _authored_cli_skill(cli_artifact_id: str, version: int) -> Skill | None:
+    """The SKILL.md this CLI version ships, sent as written; None when it ships none."""
+    skill_md = CliArtifact.get(cli_artifact_id, version=version).get_skill_md()
+    if skill_md is None:
+        return None
+    frontmatter, _ = parse_skill_md(skill_md.encode("utf-8"))
+    return Skill(name=frontmatter["name"], description=frontmatter["description"], skill_md=skill_md)
+
+
 def _build_skill_for_installed_cli(cli_artifact_id: str, entry: dict) -> Skill:
+    # An entry without a version was installed before versions were recorded, so the latest version's SKILL.md may
+    # describe a different CLI from the one installed.
+    if entry.get("version") is not None and (skill := _authored_cli_skill(cli_artifact_id, entry["version"])):
+        return skill
     command_name = entry["command_name"]
     install_path = entry["install_path"]
     skill_name = f"{_sanitize_skill_name(command_name)}-cli"

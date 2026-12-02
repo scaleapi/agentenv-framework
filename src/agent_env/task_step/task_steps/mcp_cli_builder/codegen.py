@@ -15,9 +15,11 @@ from typing import Any
 from agentenv_protocol import MANIFEST_VERSION, manifest_compatible
 
 from agent_env.env.gateway import AGENT_ENV_ROLE_HEADER
+from agent_env.env.gateway.constants import AGENT_ENV_VIA_HEADER
 
 GATEWAY_URL_ENV_VAR = "AGENT_ENV_GATEWAY_URL"
 ROLE_ENV_VAR = "AGENT_ENV_ROLE"
+VIA_ENV_VAR = "AGENT_ENV_VIA"
 DEFAULT_CLI_ROLE = "cli"
 _COMMAND_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 _WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z]+|[0-9]+")
@@ -166,6 +168,8 @@ def generate_cli_script(
         role_env_var=ROLE_ENV_VAR,
         default_role=DEFAULT_CLI_ROLE,
         role_header=AGENT_ENV_ROLE_HEADER,
+        via_env_var=VIA_ENV_VAR,
+        via_header=AGENT_ENV_VIA_HEADER,
     )
 
 
@@ -186,6 +190,8 @@ GATEWAY_URL_ENV = "{gateway_env_var}"
 ROLE_ENV = "{role_env_var}"
 DEFAULT_ROLE = "{default_role}"
 ROLE_HEADER = "{role_header}"
+VIA_ENV = "{via_env_var}"
+VIA_HEADER = "{via_header}"
 SERVICE_NAME = {environment_name}
 INTERFACE_MANIFEST = {interface_manifest_literal}
 _CONFIG_FILE_NAME = ".env"
@@ -222,15 +228,18 @@ def _gateway_url():
     return url.rstrip("/")
 
 
-def _role():
-    return os.environ.get(ROLE_ENV, DEFAULT_ROLE)
+def _headers():
+    headers = {{ROLE_HEADER: os.environ.get(ROLE_ENV, DEFAULT_ROLE)}}
+    if via := os.environ.get(VIA_ENV):
+        headers[VIA_HEADER] = via
+    return headers
 
 
 def _post_step(payload):
     response = httpx.post(
         f"{{_gateway_url()}}/step",
         json=payload,
-        headers={{ROLE_HEADER: _role()}},
+        headers=_headers(),
         timeout=120,
     )
     response.raise_for_status()
@@ -248,7 +257,7 @@ def _list_tools():
     allowed_names = {{t.get("name") for t in (role_filtered.get("tools") or []) if t.get("name")}}
     state_resp = httpx.get(
         f"{{_gateway_url()}}/state",
-        headers={{ROLE_HEADER: _role()}},
+        headers=_headers(),
         timeout=120,
     )
     state_resp.raise_for_status()

@@ -640,6 +640,7 @@ class LoadArtifactTaskStep(TaskStep):
                 install_path = await A2AAgent.install_cli(deployed_agent, artifact, gateway_url, **_agent_files(agent))
                 agent_clis = context.metadata.setdefault("installed_clis", {}).setdefault(self.agent_name, {})
                 agent_clis[artifact.id] = {
+                    "version": artifact.version,
                     "install_path": install_path,
                     "command_name": artifact.command_name,
                 }

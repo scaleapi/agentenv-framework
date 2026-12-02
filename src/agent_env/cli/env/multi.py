@@ -3,9 +3,11 @@ import asyncio
 import click
 
 from agent_env.artifact import EnvironmentArtifact, EnvironmentUniverseArtifact
+from agent_env.cli.env._cli_artifact import cli_artifact_ref
 from agent_env.cli.utils import detect_base_metadata, env_provider_type_option
 from agent_env.env import Env, MultiEnv
 from agent_env.env.envs.computer import COMPUTER_ENV_TYPE
+from agent_env.store.base import ConcurrentModificationError, NotFoundError
 
 
 def parse_env_ref(ref: str) -> tuple[str, int | None]:
@@ -20,6 +22,26 @@ def parse_env_ref(ref: str) -> tuple[str, int | None]:
 def multi():
     """MultiEnv commands."""
     pass
+
+
+@multi.command(name="set-cli")
+@click.option("--id", "env_id", required=True, help="MultiEnv id")
+@click.option("--cli-artifact", "cli_artifacts", multiple=True, required=True,
+              help="Existing CliArtifact ID[@VERSION] (repeatable; default: latest)")
+def set_cli(env_id: str, cli_artifacts: tuple[str, ...]):
+    """Set the CLI artifacts belonging to the whole multi environment."""
+    try:
+        env = Env.get(env_id)
+    except NotFoundError:
+        raise click.ClickException(f"Env {env_id!r} not found")
+    if not isinstance(env, MultiEnv):
+        raise click.ClickException(f"Env {env_id!r} is type {env.type!r}, expected 'multi'")
+    refs = [cli_artifact_ref(ref) for ref in cli_artifacts]
+    try:
+        env.update_metadata({**env.metadata, "cli_artifacts": refs})
+    except ConcurrentModificationError:
+        raise click.ClickException(f"Env {env_id!r} metadata changed while setting its CLIs; run it again")
+    click.echo(f"Set CLI artifacts for {env.id}: " + ", ".join(f"{ref['id']}@{ref['version']}" for ref in refs))
 
 
 @multi.command()

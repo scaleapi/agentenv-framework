@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import os
 import py_compile
+import runpy
 import subprocess
 import tempfile
 import threading
@@ -18,8 +19,10 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import httpx
 
 from agent_env.artifact.store import ArtifactStore
+from agent_env.artifact.artifacts.cli import CliArtifact
 from agent_env.env.env import DeployedGatewayEnv
 from agent_env.task_step import AddSkillsTaskStep, BuildMcpCliTaskStep, LoadArtifactTaskStep
 from agent_env.task_step.context import TaskStepContext
@@ -88,6 +91,44 @@ def test_codegen_loads_sibling_env_file():
         assert "or write KEY=VALUE pairs" not in result.stderr
 
 
+@pytest.mark.parametrize("source,expected_role,expected_via", [
+    ("unset", "cli", None),
+    ("sibling", "executor", "cli"),
+    ("shell", "reviewer", "custom"),
+])
+def test_codegen_sends_role_and_optional_via_on_discovery_and_calls(tmp_path, monkeypatch, source, expected_role, expected_via):
+    script = tmp_path / "mail"
+    script.write_text(generate_cli_script("mail"))
+    for key in ("AGENT_ENV_GATEWAY_URL", "AGENT_ENV_ROLE", "AGENT_ENV_VIA"):
+        monkeypatch.delenv(key, raising=False)
+    config = "AGENT_ENV_GATEWAY_URL=https://gateway.test\n"
+    if source != "unset":
+        config += "AGENT_ENV_ROLE=executor\nAGENT_ENV_VIA=cli\n"
+    (tmp_path / ".env").write_text(config)
+    if source == "shell":
+        monkeypatch.setenv("AGENT_ENV_ROLE", "reviewer")
+        monkeypatch.setenv("AGENT_ENV_VIA", "custom")
+    requests = []
+    tool = {"name": "mail_read"}
+
+    def handle(request):
+        requests.append(request)
+        body = {"mcp_servers": [{"name": "mail", "tools": [tool]}]} if request.url.path == "/state" else {"tools": [tool]}
+        return httpx.Response(200, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(httpx, "get", client.get)
+        monkeypatch.setattr(httpx, "post", client.post)
+        cli = runpy.run_path(str(script))
+        assert cli["_list_tools"]() == (tool,)
+        cli["_post_step"]({"action": "call_tool", "tool_name": "mail_read", "arguments": {}})
+    assert [(request.method, request.url.path) for request in requests] == [("POST", "/step"), ("GET", "/state"), ("POST", "/step")]
+    for request in requests:
+        assert request.headers["AgentEnv-Role"] == expected_role
+        assert request.headers.get("AgentEnv-Via") == expected_via
+        assert "AgentEnv-CLI-Services" not in request.headers
+
+
 def test_build_mcp_cli_step_dict_roundtrip():
     step = BuildMcpCliTaskStep(id="s1", version=None, env_id="slack-mcp", command_name="slack")
     assert step.cli_artifact_id == "slack-mcp__cli"  # eager default
@@ -126,8 +167,10 @@ def test_add_skills_step_roundtrip_with_cli_artifact_ids():
     assert restored.to_dict() == payload
 
 
-def test_build_skill_for_installed_cli():
+def test_build_skill_for_installed_cli(local_stores, tmp_path):
     from agent_env.artifact.artifacts.skill import _validate_frontmatter, parse_skill_md
+    (tmp_path / "slack").write_text("#!/bin/sh\n")
+    CliArtifact.put("cli-slack-mcp", command_name="slack", entrypoint="slack", cli_dir=tmp_path)
     skill = _build_skill_for_installed_cli(
         "cli-slack-mcp",
         {"command_name": "slack", "install_path": "/opt/cli/slack/bin/slack"},
