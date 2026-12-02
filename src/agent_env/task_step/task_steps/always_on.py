@@ -256,10 +256,12 @@ CUT_OFF_TEXT = ("(Your last turn was cut off at its {limit} before you finished.
 FAILED_TURN_TEXT = ("(Your last turn ended with an error before you finished. What you did before then stands; anything "
                     "you were in the middle of did not finish.)")
 # A harness reports a turn it ended at the step's limits as a failed turn; no A2A field names the limit. At the
-# tool-call limit every harness says Claude Code's words. At its time limit a harness gives an error code ending in
-# ".timeout" (Pi, Pydantic AI, OpenHands, browser-use), or says "<harness> timed out after <n>s" first in its error
-# (the CLI harnesses).
-TOOL_CALL_LIMIT_PATTERN = re.compile(r"Reached maximum number of turns")
+# tool-call limit a harness says Claude Code's words, or the OpenAI Agents SDK's ("Max turns (N) exceeded", the PSI
+# neutral harness), which that harness from v14 also codes psi.turn_cap. At its time limit a harness gives an error
+# code ending in ".timeout" (Pi, Pydantic AI, OpenHands, browser-use), or says "<harness> timed out after <n>s" first in
+# its error (the CLI harnesses).
+TOOL_CALL_LIMIT_PATTERN = re.compile(r"Reached maximum number of turns|Max turns \(\d+\) exceeded")
+TOOL_CALL_LIMIT_CODES = frozenset({"psi.turn_cap"})
 TIME_LIMIT_PATTERN = re.compile(r"[\w .-]{1,40} timed out after \d")
 TIME_LIMIT_CODE_SUFFIX = ".timeout"
 # How long the step gives the agent to cancel a turn cut off at its time limit and report it ended.
@@ -907,7 +909,7 @@ class _Run:
         if not self.step.continue_after_wake_limit or _state_name(state) != "failed":
             return None
         text = term.error_message or term.response_text or ""
-        if TOOL_CALL_LIMIT_PATTERN.search(text):
+        if term.error_code in TOOL_CALL_LIMIT_CODES or TOOL_CALL_LIMIT_PATTERN.search(text):
             return TOOL_CALL_LIMIT
         if (term.error_code or "").endswith(TIME_LIMIT_CODE_SUFFIX) or TIME_LIMIT_PATTERN.match(text):
             return TIME_LIMIT

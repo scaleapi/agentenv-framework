@@ -213,6 +213,30 @@ async def test_a_turn_at_its_tool_call_limit_ends_only_its_wake(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    # harness v14 (the Agents SDK's MaxTurnsExceeded): its code and the SDK's words
+    Fail("MaxTurnsExceeded: Max turns (150) exceeded", error_type="agent_error", error_code="psi.turn_cap"),
+    Fail("the wake used up its turns", error_type="agent_error", error_code="psi.turn_cap"),  # the code alone
+    Fail("Max turns (150) exceeded", error_type="agent_error", error_code="psi.model"),  # an older harness's
+], ids=["v14 code and words", "v14 code", "Agents SDK words"])
+async def test_the_psi_harness_s_turn_cap_is_a_cut_off_at_the_tool_call_limit(monkeypatch, tmp_path, failure):
+    def agent(n, texts, rig):
+        if n == 1:
+            rig.message("found two houses under $900, checking the third")
+            return failure
+        rig.quiet()
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    ctx = await _run(rig, max_turns=150, continue_after_wake_limit=True)
+
+    assert rig.sent[1][0] == TOOL_CALL_NOTE and ao.FAILED_TURN_TEXT not in rig.sent[1]
+    record = rig.record(ctx)
+    assert [(c["wake"], c["limit"]) for c in record["cut_off_wakes"]] == [(1, ao.TOOL_CALL_LIMIT)]
+    assert record["failed_turns"] == [] and ctx.prompt_responses[0].error_type is None
+
+
+@pytest.mark.asyncio
 async def test_a_nudge_turn_at_its_tool_call_limit_ends_only_its_wake(monkeypatch, tmp_path):
     def agent(n, texts, rig):
         if n == 1:
