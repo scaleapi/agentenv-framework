@@ -16,8 +16,8 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
   for its messages). A call whose result the harness showed the assistant cut or as a stub says so
   (``shown_to_assistant``); the line keeps the whole result.
 - ``wakes/results/``: what is too long for a line to be read whole (a tool's input or result, a long message, a guard
-  note's lists of the results it hid or cut), named by wake and call (or line); the line keeps a preview. Lines longer
-  than LINE_CHARS are split there, nothing dropped.
+  note's lists of the results it hid or cut, a compaction's error), named by wake and call (or line); the line keeps a
+  preview. Lines longer than LINE_CHARS are split there, nothing dropped.
 - ``events.jsonl``: every line of every wake, and the run's start and end. ``triggers.jsonl``: every trigger firing.
 - ``index.md``: a block per wake with its time, what woke it, the user's message, its write actions (tool and key
   arguments) and messages with the ``file:line`` they're at, a
@@ -78,10 +78,11 @@ _BEFORE_WAKE_STEPS = frozenset({_SAVE_STEP, "after_compaction", "failed_wake"})
 # A line's fields that say what and where it is; ``fit`` moves only the others.
 _IDENTITY = frozenset({"event", "wake", "at", "call", "turn", "tool", "kind", "state", "outcome", "phase", "by",
                        "step", "subagent", "compaction", "guard", "internal", "cut_off", "cut_off_notice", "limit"})
-# The parts of an identity field that grow with what it lists, which ``fit`` moves like a field of the line's own while
-# the rest of the field stays: a guard note's comma-joined lists of the results one action hid or cut (their
-# result_read handles, and their tools), hundreds long for a mask or a refused call's retry.
-_LONG_PARTS = {"guard": ("handles", "tools")}
+# The parts of an identity field that can run long, which ``fit`` moves like a field of the line's own while the rest
+# of the field stays: a guard note's comma-joined lists of the results one action hid or cut (their result_read
+# handles, and their tools), hundreds long for a mask or a refused call's retry, and a compaction's or its save turn's
+# error, the provider's own text. The field's other parts are a few words or numbers each.
+_LONG_PARTS = {"guard": ("handles", "tools"), "compaction": ("error", "save_error")}
 
 
 @dataclass(frozen=True)
@@ -434,6 +435,15 @@ def _text(line: dict, key: str) -> Any:
     return line.get(key) if line.get(key) is not None else line.get(f"{key}_preview")
 
 
+def _index_facts(line: dict, field: str, chars: int) -> dict:
+    """A line's ``field`` (a note's ``guard`` or ``compaction``) as index.md words it: each of its long parts
+    (``_LONG_PARTS``) by its start, cut to ``chars``, from its preview when ``fit`` moved it to a file, so the words
+    still say what it did (a compaction's error that it failed). The wake file has them whole."""
+    facts = line[field]
+    return {**facts, **{part: _cut(_text(facts, part), chars) for part in _LONG_PARTS[field]
+                        if _text(facts, part) is not None}}
+
+
 def _changing_tools(lines: list[dict]) -> set[str]:
     """The tools whose calls made the assistant's app changes in a wake, as the changes' actors name them."""
     return {_short_tool(a["tool"]) for line in lines if line["event"] == "app_change" and line.get("by") == "agent"
@@ -503,12 +513,13 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
             out.append(f"- nudged after closing text; then {line.get('outcome')}{cut} ({path}:{i})")
         elif event == "harness_note" and line.get("compaction") is not None:
             during = acted or bool(line["compaction"].get("mid_wake"))
-            out.append(f"- {_compaction_line(line['compaction'], during=during)} ({path}:{i})")
+            # Its errors as much as index.md shows of a message.
+            facts = _index_facts(line, "compaction", INDEX_TEXT_CHARS)
+            out.append(f"- {_compaction_line(facts, during=during)} ({path}:{i})")
         elif event == "harness_note" and line.get("guard") is not None:
-            # Its lists (the results' handles and tools) cut as an argument is here: the wake file has them whole.
-            guard = line["guard"]
-            guard = {**guard, **{p: _cut(_text(guard, p), ARG_CHARS) for p in _LONG_PARTS["guard"] if _text(guard, p)}}
-            out.append(f"- context guard (the harness's): {guard_words(guard)} ({path}:{i})")
+            # Its lists (the results' handles and tools) as much as index.md shows of an argument.
+            out.append(f"- context guard (the harness's): {guard_words(_index_facts(line, 'guard', ARG_CHARS))} "
+                       f"({path}:{i})")
         elif event == "app_change":
             changes["by the assistant" if line.get("by") == "agent" else "by others" if line.get("by")
                     else "with no known actor"] += 1

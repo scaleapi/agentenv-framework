@@ -287,3 +287,36 @@ def test_a_guard_note_over_hundreds_of_results_stays_inside_the_line_limit_its_l
     assert staged.record["context_guard_actions"] == {action: 1}
     [entry] = [line for line in staged.files[INDEX_FILE].splitlines() if line.startswith("- context guard")]
     assert entry.startswith(f"- context guard (the harness's): {said}")
+
+
+@pytest.mark.parametrize("field,said", [
+    ("error", "it failed, so the history was left whole: BadRequestError: prompt is too long."),
+    ("save_error", "the save turn before it failed: BadRequestError: prompt is too long."),
+], ids=["compaction failed", "save turn failed"])
+def test_a_compaction_s_long_provider_error_goes_to_a_file_and_the_index_still_says_it_failed(field, said):
+    """A compaction's (or its save turn's) error is the provider's own text, which can run to thousands of characters.
+    Its note's line still fits LINE_CHARS: who wrote the summary stays inline in "compaction", the error goes to a file
+    it names with its start kept as a preview, and index.md still says the compaction (or its save turn) failed."""
+    error = ("BadRequestError: prompt is too long. " * 100)[:3000]
+    summary = [] if field == "error" else [{"type": "compaction", "content": "SUMMARY: three late orders."}]
+    compaction = _harness("harness.compaction", 2, {
+        "harness.compaction.written_by": "assistant", "harness.compaction.wakes_summarized": 2,
+        "harness.compaction.wakes_kept": 1, f"harness.compaction.{field}": error,
+        "gen_ai.output.messages": json.dumps([{"role": "assistant", "parts": summary}])})
+    spans = [compaction, _llm(3, "Three orders are late.")]
+    staged = stage_run(_timeline("mem://wake1.json"), {"mem://wake1.json": turn_events(json.dumps(spans))})
+
+    for path in (wake_file(1), EVENTS_FILE, INDEX_FILE):
+        too_long = [len(line) for line in staged.files[path].splitlines() if len(line) > LINE_CHARS]
+        assert not too_long, f"{path} has lines of {too_long} characters, over {LINE_CHARS}"
+    lines = [json.loads(line) for line in staged.files[wake_file(1)].splitlines()]
+    [note] = [line for line in lines if line["event"] == "harness_note"]
+    facts = note["compaction"]
+    assert facts["written_by"] == "assistant" and field not in facts
+    assert staged.files[facts[f"{field}_file"]].replace("\n", "") == error   # nothing dropped
+    assert facts[f"{field}_file"].startswith("wakes/results/wake_001_line_")
+    assert facts[f"{field}_preview"].startswith("BadRequestError: prompt is too long.")
+    assert staged.record["compaction_summaries_written_by"] == {"assistant": 1}
+    [entry] = [line for line in staged.files[INDEX_FILE].splitlines() if line.startswith("- compaction")]
+    assert entry.startswith("- compaction by the harness, before this wake's turn, its summary written by the "
+                            "assistant's own model: ") and said in entry
