@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from agentenv_protocol import client as protocol_v1
 
 from agent_env.config import get_config
+from agent_env.store.ids import key_segment
 
 if TYPE_CHECKING:
     from agent_env.env.env import DeployedEnv
@@ -26,6 +27,9 @@ GET_FAULT_LOG_URI = "urn:agentenv:get-fault-log/v1"
 SERVER_FAULT_LOGS_KEY = "server_fault_logs"
 READ_TIMEOUT_SECONDS: float = 15
 CAPTURE_BUDGET_SECONDS: float = 60
+ERROR_DETAIL_CHARS = 200
+ADHOC_INSTANCE_HEX_CHARS = 12
+FILE_SUFFIX_HEX_CHARS = 8
 
 
 def configured_env_ids(context: TaskStepContext) -> set[str]:
@@ -38,14 +42,21 @@ def configured_env_ids(context: TaskStepContext) -> set[str]:
 async def capture_server_fault_logs(context: TaskStepContext, step_id: str) -> None:
     """Record each configured env's server fault logs; never raises, and takes at most ``CAPTURE_BUDGET_SECONDS``."""
     env_ids = configured_env_ids(context)
-    envs: dict[str, DeployedEnv] = {}
+    deployments: dict[str, list[DeployedEnv]] = {}
     for deployed in context.deployed_envs:
         if deployed.env_id in env_ids:
-            envs.setdefault(deployed.env_id, deployed)
-    if not envs:
+            deployments.setdefault(deployed.env_id, []).append(deployed)
+    if not deployments:
         return
     now = datetime.now(timezone.utc).isoformat()
-    entries: dict[str, dict[str, Any]] = {env_id: {"captured_at_utc": now, "capture_step_id": step_id} for env_id in envs}
+    entries: dict[str, dict[str, Any]] = {env_id: {"captured_at_utc": now, "capture_step_id": step_id}
+                                          for env_id in deployments}
+    envs = {env_id: found[0] for env_id, found in deployments.items() if len(found) == 1}
+    for env_id, found in deployments.items():
+        if len(found) > 1:
+            steps = [(d.metadata or {}).get("deploy_step_id") for d in found]
+            entries[env_id]["error"] = (f"{len(found)} deployments of env {env_id!r} (deployed by: {steps}); the run "
+                                        "does not record which one it configured, so none is read")
     captures = asyncio.gather(*(_capture(entries[env_id], context, d) for env_id, d in envs.items()),
                               return_exceptions=True)
     try:
@@ -54,7 +65,7 @@ async def capture_server_fault_logs(context: TaskStepContext, step_id: str) -> N
         outcomes = [TimeoutError(f"capture budget of {CAPTURE_BUDGET_SECONDS}s exceeded")] * len(envs)
     for env_id, outcome in zip(envs, outcomes):
         if isinstance(outcome, Exception) and "services" not in entries[env_id]:
-            entries[env_id]["error"] = f"{type(outcome).__name__}: {str(outcome)[:200]}"
+            entries[env_id]["error"] = f"{type(outcome).__name__}: {str(outcome)[:ERROR_DETAIL_CHARS]}"
             logger.warning(f"server fault log capture for env {env_id!r} failed (continuing): {entries[env_id]['error']}")
     context.metadata.setdefault(SERVER_FAULT_LOGS_KEY, {}).update(entries)
 
@@ -75,9 +86,9 @@ async def _capture(entry: dict[str, Any], context: TaskStepContext, deployed: De
     object_url = None
     if logs:
         payload = {**entry, "env_id": deployed.env_id, "services": logs, "not_advertised": not_advertised}
-        instance_key = context.instance_id or f"adhoc-{uuid.uuid4().hex[:12]}"
-        key = (f"{get_config().get_artifact_key_prefix()}{SERVER_FAULT_LOGS_KEY}/"
-               f"instance_id={instance_key}/{deployed.env_id}-{uuid.uuid4().hex[:8]}.json")
+        instance_key = context.instance_id or f"adhoc-{uuid.uuid4().hex[:ADHOC_INSTANCE_HEX_CHARS]}"
+        key = (f"{get_config().get_artifact_key_prefix()}{SERVER_FAULT_LOGS_KEY}/instance_id={instance_key}/"
+               f"{key_segment(deployed.env_id)}-{uuid.uuid4().hex[:FILE_SUFFIX_HEX_CHARS]}.json")
         object_url = await asyncio.to_thread(get_config().get_object_store().put, key,
                                              json.dumps(payload, default=str).encode(), content_type="application/json")
     entry.update({"services": {name: _summary(log) for name, log in logs.items()}, "not_advertised": not_advertised,
@@ -97,12 +108,12 @@ async def _read(server: BackingServer, deployed: DeployedEnv, gateway_url: str |
                                                      headers=server.owner(deployed).control_headers)
     except Exception as e:
         detail = (f"read timed out after {READ_TIMEOUT_SECONDS}s" if isinstance(e, TimeoutError)
-                  else f"{type(e).__name__}: {str(e)[:200]}")
+                  else f"{type(e).__name__}: {str(e)[:ERROR_DETAIL_CHARS]}")
         logger.warning(f"fault log of {server.environment_name!r} on env {deployed.env_id!r} not read: {detail}")
         return {"error": detail}
     entries, dropped = (log.get("entries"), log.get("dropped")) if isinstance(log, dict) else (None, None)
     if not isinstance(entries, list) or isinstance(dropped, bool) or not isinstance(dropped, int) or dropped < 0:
-        return {"error": f"malformed fault log: {str(log)[:200]}"}
+        return {"error": f"malformed fault log: {str(log)[:ERROR_DETAIL_CHARS]}"}
     return {"entries": entries, "dropped": dropped}
 
 

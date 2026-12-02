@@ -385,6 +385,40 @@ async def test_an_env_whose_servers_cant_be_listed_records_the_env_as_failed(mon
 
 
 @pytest.mark.asyncio
+async def test_an_env_deployed_twice_is_recorded_as_ambiguous_and_neither_deployment_is_read(monkeypatch, tmp_path):
+    servers = mail_chat_docs()
+    servers["mcp-chat"].fired("chat_send")
+    env = Env(monkeypatch, tmp_path, servers)
+    first = dataclasses.replace(await env.record("env-x", ["mcp-mail"]), metadata={"deploy_step_id": "deploy-a"})
+    second = dataclasses.replace(await env.record("env-x", ["mcp-chat"]), metadata={"deploy_step_id": "deploy-b"})
+    context = TaskStepContext(instance_id="ti-1", deployed_envs=[first, second],
+                              metadata={"env_trigger_registrations": [{"env_id": "env-x", "trigger_id": "t-1"}]})
+
+    await capture_server_fault_logs(context, "solve")
+
+    entry = context.metadata["server_fault_logs"]["env-x"]
+    assert entry["error"].startswith("2 deployments of env 'env-x' (deployed by: ['deploy-a', 'deploy-b'])")
+    assert "services" not in entry and env.fault_log_reads() == []
+    with pytest.raises(LookupError, match="capture for env 'env-x' failed: 2 deployments"):
+        load_server_fault_logs(context, "env-x")
+
+
+@pytest.mark.asyncio
+async def test_an_env_id_too_long_for_a_file_name_still_has_its_log_stored(monkeypatch, tmp_path):
+    env_id = "env-" + "x" * 300
+    servers = mail_chat_docs()
+    servers["mcp-mail"].fired("mail_send")
+    env = Env(monkeypatch, tmp_path, servers)
+    context = TaskStepContext(instance_id="ti-1", deployed_envs=[await env.record(env_id, servers)],
+                              metadata={"server_config_changes": [{"env_id": env_id, "service": "mail"}]})
+
+    await capture_server_fault_logs(context, "solve")
+
+    assert "error" not in context.metadata["server_fault_logs"][env_id]
+    assert load_server_fault_logs(context, env_id)["mail"]["entries"][0]["tool"] == "mail_send"
+
+
+@pytest.mark.asyncio
 async def test_an_env_where_no_server_keeps_a_log_reads_back_as_no_logs(monkeypatch, tmp_path):
     env = Env(monkeypatch, tmp_path, {"mcp-docs": server("docs", ForcedErrorsMixin)}, calls=("docs",))
 
