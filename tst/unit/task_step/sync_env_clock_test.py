@@ -293,8 +293,6 @@ async def test_an_mcp_server_and_a_website_sharing_a_name_are_declared_distinct_
 
 @pytest.mark.asyncio
 async def test_execute_syncs_a_server_without_follower_fields_the_legacy_way(monkeypatch):
-    """Today's date-rewrite servers advertise no follower fields, so they keep being handed only the time URL and are
-    never declared followers, even where a server could be (the in-compose watch URL is available)."""
     sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
     monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: _COMPOSE_WATCH)
     monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(environment_name="email"))
@@ -310,8 +308,6 @@ async def test_execute_syncs_a_server_without_follower_fields_the_legacy_way(mon
 
 @pytest.mark.asyncio
 async def test_a_server_without_a_compose_watch_url_is_not_declared_a_follower(monkeypatch):
-    """A deployment that isn't a VM/compose one has no in-compose watch URL, so even a follower-capable server falls
-    back to today's behaviour rather than being handed a URL it can't reach."""
     sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
     monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: None)
     monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(environment_name="email"))
@@ -372,7 +368,6 @@ _ZONE_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_ti
     "type": "object", "properties": {"env_get_time_url": {"type": "string"}, "timezone": {"type": "string"}}, "required": ["env_get_time_url"]}}}}}
 _OLD_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_time", "methods": {"sync_time": {"method": "POST", "request": {
     "type": "object", "properties": {"env_get_time_url": {"type": "string"}}, "required": ["env_get_time_url"]}}}}}
-# A server image whose sync_time takes a follower's config, so the harness declares it a follower.
 _FOLLOWER_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_time", "methods": {"sync_time": {"method": "POST", "request": {
     "type": "object", "properties": {"env_get_time_url": {"type": "string"}, "watch_url": {"type": "string"},
                                      "name": {"type": "string"}, "read_token": {"type": "string"}}, "required": ["env_get_time_url"]}}}}}

@@ -72,11 +72,8 @@ def resolve_virtual_time(virtual_time: str, timezone: Optional[str]) -> str:
 
 
 def _server_watch_url(deployed) -> Optional[str]:
-    """The gateway's clock-watch URL as a sibling backing server reaches it, or None when the deployment isn't a
-    VM/compose one. On Modal VM and KubeVirt the gateway and its servers are siblings on the one env-network compose
-    bridge, so a server reaches the gateway by service name; ``watch_url_for``/``gateway_url_of`` give the external
-    tunnel URL, which a compose sibling can't use. Real-app multi envs run in VM mode, so a declared server follower
-    reaches its gateway here."""
+    """The gateway's clock-watch URL by compose service name, as a sibling server in the same VM reaches it; None
+    outside VM mode. ``gateway_url_of`` gives the external tunnel URL, which a compose sibling can't use."""
     provider = build_sandbox_provider(deployed.sandbox_type) if deployed.sandbox_type else get_env_sandbox_provider()
     if not EnvironmentGatewayProvider.in_vm(provider):
         return None
