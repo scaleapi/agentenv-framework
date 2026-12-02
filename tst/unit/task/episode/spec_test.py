@@ -351,12 +351,21 @@ def _always_on_beside_the_played_agent():
 def test_an_always_on_step_woken_on_an_agent_of_the_task_runs_without_the_retry_it_was_never_given():
     task = _always_on_beside_the_played_agent()
     loop = task.steps[-1]
-    assert loop.retry_config is not None and loop.retry_config.implied
+    assert task.retry_config_of(loop) is not None
 
     spec = EpisodeSpec.from_task(task, trainer_agents=["default-agent"])
 
     assert spec._copy.retry_config_of(spec._copy.steps[-1]) is None
-    assert task.retry_config_of(loop) == loop.retry_config
+    assert task.retry_config_of(loop) is not None
+
+
+def test_an_always_on_task_loaded_from_its_stored_form_runs_as_an_episode_too():
+    task = Task.from_dict(_always_on_beside_the_played_agent().to_dict())
+    assert task.steps[-1].retry_config is not None and task.steps[-1].retry_config.implied
+
+    spec = EpisodeSpec.from_task(task, trainer_agents=["default-agent"])
+
+    assert spec._copy.retry_config_of(spec._copy.steps[-1]) is None
 
 
 def test_a_retry_the_author_gave_an_always_on_step_is_still_refused():
