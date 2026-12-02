@@ -267,3 +267,30 @@ def test_sampling_memory_and_model_settings_come_from_model_params_and_the_deplo
                                         model_params={"temperature": 0.7}, model_settings={"context_window": 5})
     got = a2a_server.GrokBuildAgent._cli_settings(config)
     assert got["temperature"] == 0.2 and got["memory_dir"] == "/m" and got["model_settings"] == {"context_window": 5}
+
+
+@pytest.mark.asyncio
+async def test_restoring_a_snapshot_without_memory_clears_the_targets_memory(grok_build, monkeypatch, tmp_path):
+    grok_build.agent.set_session_ref_for_context("ctx-a", "sess-1")
+    _session_folder("ctx-a", "sess-1", "hello")
+    home_b = grok_bridge.context_home("ctx-b")
+    (home_b / "memory-v2" / "global" / "topics").mkdir(parents=True)
+    (home_b / "memory-v2" / "global" / "topics" / "stale.md").write_text("old")
+    (home_b / ".agentenv-memory-seeded").write_text("/app/memory")
+    stored: dict[str, Path] = {}
+
+    async def fake_upload(target, path):
+        stored[str(target)] = tmp_path / "up.tgz"
+        stored[str(target)].write_bytes(Path(path).read_bytes())
+        return type("Uploaded", (), {"model_dump": lambda self, mode=None: {"ok": True}})()
+
+    async def fake_download(source, path):
+        Path(path).write_bytes(stored[str(source)].read_bytes())
+
+    monkeypatch.setattr(a2a_server, "upload", fake_upload)
+    monkeypatch.setattr(a2a_server, "download", fake_download)
+    objects = type("Objects", (), {"trajectory": "t", "workspace": None})()
+    await grok_build.agent.save_snapshot(type("Save", (), {"context_id": "ctx-a", "objects": objects})())
+    await grok_build.agent.load_snapshot(type("Load", (), {"target_context_id": "ctx-b", "objects": objects})())
+
+    assert not (home_b / "memory-v2").exists() and not (home_b / ".agentenv-memory-seeded").exists()

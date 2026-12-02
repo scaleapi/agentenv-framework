@@ -565,7 +565,7 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
                 subprocess.run, ["tar", "-xzf", str(archive), "-C", str(staged_sessions)],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
-            # Memory comes out of the sessions' folder; an older snapshot has none, and leaves the target's alone.
+            # Memory comes out of the sessions' folder; an older snapshot has none.
             staged_memory = {name: staged_sessions / name for name in MEMORY_STATE if (staged_sessions / name).exists()}
             for name, path in staged_memory.items():
                 path.rename(Path(directory) / f"memory-{name}")
@@ -587,13 +587,14 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
                 await asyncio.to_thread(shutil.rmtree, target, True)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 await asyncio.to_thread(shutil.move, str(staged_sessions), str(target))
-                if staged_memory:
-                    home = context_home(target_context_id)
-                    for name in MEMORY_STATE:
-                        await asyncio.to_thread(shutil.rmtree, home / name, True)
-                        (home / name).unlink(missing_ok=True)
-                    for name in staged_memory:
-                        await asyncio.to_thread(shutil.move, str(Path(directory) / f"memory-{name}"), str(home / name))
+                # The target's memory is replaced by the snapshot's, or cleared when the snapshot (an older one, or a
+                # context that ran without memory) has none: the restored context is the saved one.
+                home = context_home(target_context_id)
+                for name in MEMORY_STATE:
+                    await asyncio.to_thread(shutil.rmtree, home / name, True)
+                    (home / name).unlink(missing_ok=True)
+                for name in staged_memory:
+                    await asyncio.to_thread(shutil.move, str(Path(directory) / f"memory-{name}"), str(home / name))
                 if staged is not None:
                     await asyncio.to_thread(_replace_workspace, staged)
                 self.set_session_ref_for_context(target_context_id, session_id)
