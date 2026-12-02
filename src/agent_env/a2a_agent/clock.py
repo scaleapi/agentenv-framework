@@ -44,6 +44,9 @@ LATE_FOLLOW_TIMEOUT_S = 60
 RETIRE_TIMEOUT_S = 10
 #: ``metadata`` key of the env each agent follows: ``{slot: {"agent", "env_id", "follower"}}``, one slot per agent.
 FOLLOWING_KEY = "agent_clock_following"
+#: ``metadata`` key of the env each declared server follower follows: ``{slot: {"service", "env_id", "follower"}}``,
+#: one slot per (env, service), so steps that save the context at once never overwrite another's.
+SERVER_FOLLOWING_KEY = "server_clock_following"
 
 
 def follower_name(agent: DeployedAgent) -> str:
@@ -58,6 +61,48 @@ def _sync_time(agent: DeployedAgent) -> tuple[Optional[dict], Optional[str]]:
 def _fields(method: dict) -> set[str]:
     request = method.get("request") or {}
     return {*request.get("required", ()), *request.get("optional", ()), *(request.get("properties") or {})}
+
+
+def advertises_follower_fields(method: Optional[dict]) -> bool:
+    """Whether a ``sync_time`` method takes a follower's config fields (``FOLLOWER_FIELDS``), so the server or agent
+    that serves it can be declared a follower rather than only handed the env's time URL."""
+    return method is not None and set(FOLLOWER_FIELDS) <= _fields(method)
+
+
+async def declare_and_sync_follower(env: DeployedEnv, *, method: Optional[dict], name: str, watch_url: str,
+                                    env_get_time_url: Optional[str], timezone: Optional[str], send_sync_time,
+                                    timeout: float, subject: str) -> dict:
+    """Declare a follower named ``name`` at ``env``'s gateway and hand its server or agent that follower's config: the
+    shared core of a follower's sync, for an agent (``follow``) and for an env's own server (``sync_env_clock``) alike.
+    ``method`` is the target's advertised ``clock/v1`` ``sync_time``. ``{"synced": False, "reason": ...}`` for a target
+    that can't follow: it serves no ``sync_time`` (``not_advertised``) or one without the follower's fields
+    (``no_follower_fields``), or the gateway takes no followers (``gateway_takes_no_followers``); raises for one that
+    serves it and fails, having retired the follower it declared, or can't take the task's zone. ``send_sync_time(body)``
+    sends the config and answers ``(True, result)`` once the target follows or ``(False, why)`` when it doesn't; a
+    transport error it raises is taken as a failure. ``subject`` names the target in the errors raised."""
+    if method is None:
+        return {"synced": False, "reason": "not_advertised"}
+    if not advertises_follower_fields(method):
+        return {"synced": False, "reason": "no_follower_fields"}
+    if timezone is not None and "timezone" not in _fields(method):
+        raise StepContextError(f"{subject} serves {EXT_CLOCK_URI} sync_time without a timezone; "
+                               f"rebuild its image or drop timezone={timezone!r} from the task")
+    token = secrets.token_urlsafe(READ_TOKEN_BYTES)
+    try:
+        await env.invoke(EXT_CLOCK_URI, "declare_follower", {"name": name, "read_token": token}, timeout=timeout)
+    except EnvCapabilityUnsupported:
+        return {"synced": False, "reason": "gateway_takes_no_followers"}
+    body = {"env_get_time_url": env_get_time_url or "", "watch_url": watch_url, "name": name,
+            "read_token": token, **({"timezone": timezone} if timezone is not None else {})}
+    try:
+        followed, detail = await send_sync_time(body)
+    except Exception as e:  # noqa: BLE001 - any send failure retires the declared follower, then fails the step
+        followed, detail = False, f"({type(e).__name__}): {e}"
+    if followed:
+        return {"synced": True, "follower": name, "result": detail}
+    # Declared and not following: the gateway would wait for it on every later write, and nothing records it to retire.
+    await _retire(env, name, timeout=RETIRE_TIMEOUT_S)
+    raise RuntimeError(f"{subject} doesn't follow the clock of env '{env.env_id}' {str(detail)[:ERROR_TEXT_CHARS]}")
 
 
 def watch_url_for(agent: DeployedAgent, env: DeployedEnv) -> str:
@@ -76,36 +121,20 @@ async def follow(agent: DeployedAgent, env: DeployedEnv, *, env_get_time_url: Op
     for one that serves it and fails, having retired the follower it declared, or can't take the task's zone, as for
     a server."""
     method, path = _sync_time(agent)
-    if method is None:
-        return {"synced": False, "reason": "not_advertised"}
-    fields = _fields(method)
-    if not set(FOLLOWER_FIELDS) <= fields:
-        return {"synced": False, "reason": "no_follower_fields"}
-    if timezone is not None and "timezone" not in fields:
-        raise StepContextError(f"agent '{agent.agent_name}' serves {EXT_CLOCK_URI} sync_time without a timezone; "
-                               f"rebuild its image or drop timezone={timezone!r} from the task")
-    name, token = follower_name(agent), secrets.token_urlsafe(READ_TOKEN_BYTES)
-    try:
-        await env.invoke(EXT_CLOCK_URI, "declare_follower", {"name": name, "read_token": token}, timeout=timeout)
-    except EnvCapabilityUnsupported:
-        return {"synced": False, "reason": "gateway_takes_no_followers"}
-    body = {"env_get_time_url": env_get_time_url or "", "watch_url": watch_url_for(agent, env), "name": name,
-            "read_token": token, **({"timezone": timezone} if timezone is not None else {})}
-    url = (agent.a2a_url or agent.api_url).rstrip("/") + path
-    try:
+
+    async def send(body: dict) -> tuple[bool, object]:
+        url = (agent.a2a_url or agent.api_url).rstrip("/") + path
         async with httpx.AsyncClient() as client:
             answer = await client.post(url, json=body, timeout=timeout,
                                        headers={**sandbox_request_headers_for_url(url), **agent.control_headers})
-    except httpx.HTTPError as e:
-        why = f"({type(e).__name__}): {e}"
-    else:
         if answer.status_code < 400:
-            return {"synced": True, "follower": name, "result": answer.json()}
-        why = f"(HTTP {answer.status_code}): {answer.text}"
-    # Declared and not following: the gateway would wait for it on every later write, and nothing records it to retire.
-    await _retire(env, name, timeout=RETIRE_TIMEOUT_S)
-    raise RuntimeError(f"agent '{agent.agent_name}' doesn't follow the clock of env '{env.env_id}' "
-                       f"{why[:ERROR_TEXT_CHARS]}")
+            return True, answer.json()
+        return False, f"(HTTP {answer.status_code}): {answer.text}"
+
+    return await declare_and_sync_follower(
+        env, method=method, name=follower_name(agent), watch_url=watch_url_for(agent, env),
+        env_get_time_url=env_get_time_url, timezone=timezone, send_sync_time=send, timeout=timeout,
+        subject=f"agent '{agent.agent_name}'")
 
 
 async def _retire(env: DeployedEnv, follower: str, *, timeout: float) -> bool:
@@ -221,21 +250,41 @@ async def follow_armed_clocks(context: TaskStepContext, agent: DeployedAgent, *,
     return outcomes
 
 
+def record_server_follower(context: TaskStepContext, env: DeployedEnv, service: str, follower: str) -> None:
+    """Record that ``env``'s backing server ``service`` was declared the follower ``follower`` in this run, keyed per
+    (env, service) so steps saving the context at once never overwrite another's, so a teardown retires it."""
+    context.metadata.setdefault(SERVER_FOLLOWING_KEY, {})[_slot(f"{env.env_id}:{service}")] = {
+        "service": service, "env_id": env.env_id, "deploy_step_id": _deploy_step_of(env), "follower": follower}
+
+
+async def _retire_recorded(context: TaskStepContext, key: str, slots, *, timeout: float) -> list[str]:
+    """Retire the followers recorded under ``metadata[key]`` for ``slots``, forgetting each the gateway stops waiting
+    for. Best-effort, as a teardown is: a gateway that's gone or takes no retirement is logged and its record kept. The
+    followers retired."""
+    recorded, retired = context.metadata.get(key) or {}, []
+    for slot in dict.fromkeys(slots):
+        if (record := recorded.get(slot)) is None:
+            continue
+        env = next((d for d in context.deployed_envs if d.env_id == record["env_id"]
+                    and record.get("deploy_step_id", _deploy_step_of(d)) == _deploy_step_of(d)), None)
+        if env is None or not await _retire(env, record["follower"], timeout=timeout):
+            continue
+        del recorded[slot]
+        retired.append(record["follower"])
+    return retired
+
+
 async def retire_followers(context: TaskStepContext, agent_names, *, timeout: float = RETIRE_TIMEOUT_S) -> list[str]:
     """Have the gateway whose clock each of ``agent_names`` follows in this run stop waiting for it, as its agent is
     torn down, so later writes that wait for followers don't wait for it or answer 504 naming it. Best-effort, as a
     teardown is: a gateway that's gone or takes no retirement is logged and its agent left recorded. The followers
     retired."""
-    following, retired = context.metadata.get(FOLLOWING_KEY) or {}, []
-    for name in dict.fromkeys(agent_names):
-        if (record := following.get(_slot(name))) is None:
-            continue
-        env = next((d for d in context.deployed_envs if d.env_id == record["env_id"]
-                    and record.get("deploy_step_id", _deploy_step_of(d)) == _deploy_step_of(d)), None)
-        if env is None:
-            continue
-        if not await _retire(env, record["follower"], timeout=timeout):
-            continue
-        del following[_slot(name)]
-        retired.append(record["follower"])
-    return retired
+    return await _retire_recorded(context, FOLLOWING_KEY, [_slot(name) for name in agent_names], timeout=timeout)
+
+
+async def retire_server_followers(context: TaskStepContext, env_ids, *, timeout: float = RETIRE_TIMEOUT_S) -> list[str]:
+    """Have each env in ``env_ids`` being torn down stop waiting for the backing-server followers it declared this run,
+    as ``retire_followers`` does for agents. Best-effort. The followers retired."""
+    wanted, recorded = set(env_ids), context.metadata.get(SERVER_FOLLOWING_KEY) or {}
+    return await _retire_recorded(context, SERVER_FOLLOWING_KEY,
+                                  [slot for slot, rec in recorded.items() if rec["env_id"] in wanted], timeout=timeout)

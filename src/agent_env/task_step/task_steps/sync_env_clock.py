@@ -26,9 +26,14 @@ import httpx
 import tzdata  # noqa: F401
 from agentenv_protocol import client as protocol_v1
 
-from agent_env.a2a_agent.clock import follow_agents, on_deployment, torn_down
+from agent_env.a2a_agent.clock import (advertises_follower_fields, declare_and_sync_follower, follow_agents,
+                                        on_deployment, record_server_follower, torn_down)
 from agent_env.env.env import Env, EnvCapabilityUnsupported, gateway_url_of
-from agent_env.env.gateway.constants import EXT_CLOCK_URI
+from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT
+from agent_env.env.gateway.constants import CLOCK_WATCH_PATH, EXT_CLOCK_URI
+from agent_env.providers.env_providers.constants import GATEWAY_SERVICE_NAME
+from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
+from agent_env.providers.sandbox_providers.sandbox_provider import build_sandbox_provider, get_env_sandbox_provider
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
@@ -64,6 +69,18 @@ def resolve_virtual_time(virtual_time: str, timezone: Optional[str]) -> str:
         raise ValueError(f"virtual_time {virtual_time!r} carries offset {parsed.utcoffset()} but {zone.key} is at "
                          f"{parsed.astimezone(zone).utcoffset()} at that instant; drop the offset or fix the timezone")
     return parsed.astimezone(_utc_tz.utc).isoformat().replace("+00:00", "Z")
+
+
+def _server_watch_url(deployed) -> Optional[str]:
+    """The gateway's clock-watch URL as a sibling backing server reaches it, or None when the deployment isn't a
+    VM/compose one. On Modal VM and KubeVirt the gateway and its servers are siblings on the one env-network compose
+    bridge, so a server reaches the gateway by service name; ``watch_url_for``/``gateway_url_of`` give the external
+    tunnel URL, which a compose sibling can't use. Real-app multi envs run in VM mode, so a declared server follower
+    reaches its gateway here."""
+    provider = build_sandbox_provider(deployed.sandbox_type) if deployed.sandbox_type else get_env_sandbox_provider()
+    if not EnvironmentGatewayProvider.in_vm(provider):
+        return None
+    return f"http://{GATEWAY_SERVICE_NAME}:{AGENT_ENV_GATEWAY_MCP_PORT}{CLOCK_WATCH_PATH}"
 
 
 class SyncEnvClockTaskStep(TaskStep):
@@ -182,7 +199,7 @@ class SyncEnvClockTaskStep(TaskStep):
             service = server.environment_name
             outcome = await self._sync_one(server.owner(deployed), gateway_url_of(deployed), service, env_get_time_url,
                                            mcp=server.mcp, tolerate=self.tolerate_missing_sync_time or not server.mcp,
-                                           server=server)
+                                           server=server, gateway_env=deployed, context=context)
             entry = {"service": service, "environment": service, **({} if server.mcp else {"website": True}), **outcome}
             (synced if outcome.get("synced") else skipped).append(entry)
 
@@ -212,7 +229,8 @@ class SyncEnvClockTaskStep(TaskStep):
         return context
 
     async def _sync_one(self, deployed, gateway_url: str, service: str, env_get_time_url: Optional[str], mcp: bool = True,
-                        tolerate: Optional[bool] = None, server: Optional[BackingServer] = None) -> dict:
+                        tolerate: Optional[bool] = None, server: Optional[BackingServer] = None,
+                        gateway_env=None, context: Optional[TaskStepContext] = None) -> dict:
         """Invoke sync_time on one server, an MCP server or with ``mcp=False`` a website, if its card advertises
         clock/v1; skip a server with no card or no clock/v1 when ``tolerate`` (tolerate_missing_sync_time by default),
         else raise. ``execute`` tolerates every website, so one that doesn't follow the clock never fails the step; one
@@ -237,10 +255,24 @@ class SyncEnvClockTaskStep(TaskStep):
             raise StepContextError(f"{service} does not advertise {EXT_CLOCK_URI}")
         if not env_get_time_url:
             raise RuntimeError(f"gateway did not expose env_get_time_url; cannot sync {service}")
+        method = protocol_v1.find_extension_method(card, EXT_CLOCK_URI, "sync_time")
+        follows = context is not None and gateway_env is not None and advertises_follower_fields(method)
+        watch_url = _server_watch_url(gateway_env) if follows else None
+        if watch_url is not None:
+            async def send(body: dict) -> tuple[bool, object]:
+                return True, await protocol_v1.invoke_extension(base_url, card, EXT_CLOCK_URI, params=body,
+                                                                timeout=self.timeout_seconds,
+                                                                headers=deployed.control_headers)
+
+            outcome = await declare_and_sync_follower(
+                gateway_env, method=method, name=f"svc-{service}", watch_url=watch_url, env_get_time_url=env_get_time_url,
+                timezone=self.timezone, send_sync_time=send, timeout=self.timeout_seconds, subject=f"server '{service}'")
+            if outcome.get("synced"):
+                record_server_follower(context, gateway_env, service, outcome["follower"])
+            return outcome
         params = {"env_get_time_url": env_get_time_url}
         if self.timezone is not None:
-            method = protocol_v1.find_extension_method(card, EXT_CLOCK_URI, "sync_time") or {}
-            if "timezone" not in ((method.get("request") or {}).get("properties") or {}):
+            if "timezone" not in (((method or {}).get("request") or {}).get("properties") or {}):
                 raise StepContextError(f"{service} advertises {EXT_CLOCK_URI} but its sync_time takes no timezone; "
                                    f"rebuild its image or drop timezone={self.timezone!r} from the task")
             params["timezone"] = self.timezone
