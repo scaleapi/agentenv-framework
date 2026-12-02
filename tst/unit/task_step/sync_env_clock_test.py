@@ -320,6 +320,25 @@ async def test_a_server_without_a_compose_watch_url_is_not_declared_a_follower(m
 
 
 @pytest.mark.asyncio
+async def test_a_follower_capable_server_on_a_gateway_that_takes_no_followers_is_synced_by_its_time_url(monkeypatch):
+    sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
+    monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: _COMPOSE_WATCH)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(environment_name="email"))
+    card = await _composed_card({"mcp-email": [_FOLLOWER_EXT]})
+    [clock] = [e for e in card["capabilities"]["extensions"] if e["uri"] == EXT_CLOCK_URI]
+    del clock["params"]["methods"]["declare_follower"]
+    context = TaskStepContext(deployed_envs=[_carded(card)])
+
+    await _step(tolerate_missing_sync_time=False).execute(context)
+
+    assert not any(str(r.url).endswith("/clock/followers") for r in sent)
+    sync = [r for r in sent if str(r.url).endswith("/svc/mcp-email/agentenv/ext/sync_time")]
+    assert len(sync) == 1 and json.loads(sync[0].content) == {"env_get_time_url": CLOCK_URL}
+    assert [s["service"] for s in context.metadata["clock_configurations"][0]["synced"]] == ["email"]
+    assert agent_clock.SERVER_FOLLOWING_KEY not in context.metadata
+
+
+@pytest.mark.asyncio
 async def test_a_server_follower_that_fails_after_declaring_is_retired_and_the_step_raises(monkeypatch):
     real, sent = httpx.AsyncClient, []
 

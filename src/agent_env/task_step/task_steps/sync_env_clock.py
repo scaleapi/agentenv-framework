@@ -266,7 +266,8 @@ class SyncEnvClockTaskStep(TaskStep):
                 timezone=self.timezone, send_sync_time=send, timeout=self.timeout_seconds, subject=f"server '{service}'")
             if outcome.get("synced"):
                 record_server_follower(context, gateway_env, service, outcome["follower"])
-            return outcome
+            if outcome.get("reason") != "gateway_takes_no_followers":
+                return outcome
         params = {"env_get_time_url": env_get_time_url}
         if self.timezone is not None:
             if "timezone" not in (((method or {}).get("request") or {}).get("properties") or {}):
