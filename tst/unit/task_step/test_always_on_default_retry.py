@@ -23,8 +23,9 @@ def _steps(**settings):
 def test_an_always_on_step_without_one_is_redone_once_from_the_env_deploy():
     task = Task(id="t", version=None, steps=_steps())
 
-    assert task.steps[1].retry_config == RetryConfig("env", max_retries=1)
-    assert task.steps[1].retry_config.implied
+    assert task.retry_config_of(task.steps[1]) == RetryConfig("env", max_retries=1)
+    assert task.retry_config_of(task.steps[1]).implied
+    assert task.steps[1].retry_config is None
 
 
 def test_the_default_is_not_written_into_the_stored_task_and_comes_back_on_load():
@@ -35,9 +36,10 @@ def test_the_default_is_not_written_into_the_stored_task_and_comes_back_on_load(
 
 
 def test_a_seeded_run_keeps_the_default():
-    [_, seeded] = substitute_seed_in_steps(Task(id="t", version=None, steps=_steps()).steps, {"name": "Linda"})
+    task = Task(id="t", version=None, steps=_steps())
+    [_, seeded] = substitute_seed_in_steps(task.steps, {"name": "Linda"})
 
-    assert seeded.retry_config == RetryConfig("env", max_retries=1) and seeded.retry_config.implied
+    assert task.retry_config_of(seeded) == RetryConfig("env", max_retries=1)
 
 
 def test_a_tasks_own_retry_config_wins_and_is_stored():
@@ -50,7 +52,7 @@ def test_a_tasks_own_retry_config_wins_and_is_stored():
 def test_an_always_on_step_with_no_env_deploy_before_it_takes_none():
     task = Task(id="t", version=None, steps=_steps()[1:])
 
-    assert task.steps[0].retry_config is None
+    assert task.retry_config_of(task.steps[0]) is None
 
 
 def test_no_default_when_a_step_it_depends_on_runs_beside_the_deploy_a_rollback_would_not_redo():
@@ -59,7 +61,7 @@ def test_no_default_when_a_step_it_depends_on_runs_beside_the_deploy_a_rollback_
              ao.AlwaysOnTaskStep("week", None, depends_on=["env", "env-b"], user_sim="linda", prompt_id="ask",
                                  agent_name="solver")]
 
-    assert Task(id="t", version=None, steps=steps).steps[2].retry_config is None
+    assert (task := Task(id="t", version=None, steps=steps)).retry_config_of(task.steps[2]) is None
 
 
 def test_the_default_holds_when_every_step_it_depends_on_comes_after_the_deploy():
@@ -68,7 +70,7 @@ def test_the_default_holds_when_every_step_it_depends_on_comes_after_the_deploy(
              ao.AlwaysOnTaskStep("week", None, depends_on=["env", "env-b"], user_sim="linda", prompt_id="ask",
                                  agent_name="solver")]
 
-    assert Task(id="t", version=None, steps=steps).steps[2].retry_config == RetryConfig("env", max_retries=1)
+    assert (task := Task(id="t", version=None, steps=steps)).retry_config_of(task.steps[2]) == RetryConfig("env")
 
 
 def test_a_task_built_again_from_the_same_steps_reads_its_own_graph_not_the_last_tasks():
@@ -79,11 +81,20 @@ def test_a_task_built_again_from_the_same_steps_reads_its_own_graph_not_the_last
     assert Task(id="t2", version=None, steps=[env, beside, week]).retry_config_of(week) is None
 
 
+def test_a_task_built_from_the_same_steps_leaves_the_first_tasks_default_alone():
+    env, week = DeployEnvTaskStep(id="env", version=None, env_id="mail"), _steps()[1]
+    first = Task(id="t", version=None, steps=[env, week])
+    Task(id="t2", version=None, steps=[env, DeployEnvTaskStep(id="env-b", version=None, env_id="shop", depends_on=[]),
+                                        week])
+
+    assert first.retry_config_of(week) == RetryConfig("env", max_retries=1)
+
+
 def test_the_deploy_must_be_an_ancestor_not_just_an_earlier_step():
     steps = [DeployEnvTaskStep(id="env", version=None, env_id="mail"),
              ao.AlwaysOnTaskStep("week", None, depends_on=[], user_sim="linda", prompt_id="ask", agent_name="solver")]
 
-    assert Task(id="t", version=None, steps=steps).steps[1].retry_config is None
+    assert (task := Task(id="t", version=None, steps=steps)).retry_config_of(task.steps[1]) is None
 
 
 class _AlwaysOnLike(_FlakyPrompt):

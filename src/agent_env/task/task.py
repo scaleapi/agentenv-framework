@@ -151,8 +151,6 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
         seeded = attach_base_fields(type(step).from_dict(data), data)
         if (keep := getattr(seeded, "seeded_from", None)) is not None:  # a step that keeps something as written
             keep(step)
-        if seeded.retry_config is None and (implied := getattr(step, "retry_config", None)) is not None:
-            seeded.retry_config = implied  # its type's default, which to_dict leaves out
         out.append(seeded)
     return out
 
@@ -390,25 +388,25 @@ class Task:
         self._validate_dag(self.steps)
         self._validate_pairings(self.steps)
         self._validate_headlines(self.headline_verifiers, self.steps)
-        if implied_retries:
-            self._imply_retries(self.steps)
+        # Each step's type default, by step id: this task's own, so steps it shares with another task are never changed.
+        self._implied: dict[str, RetryConfig] = self._implied_retry_configs(self.steps) if implied_retries else {}
 
     def retry_config_of(self, step: TaskStep) -> Optional[RetryConfig]:
-        """The retry this task runs ``step`` with: its own ``retry_config``, or its type's default unless this task
+        """The retry this task runs ``step`` with: its own ``retry_config``, else its type's default unless this task
         takes none (``implied_retries``)."""
         retry_config = getattr(step, "retry_config", None)
-        if retry_config is not None and retry_config.implied and not self.implied_retries:
-            return None
-        return retry_config
+        if retry_config is not None and not retry_config.implied:
+            return retry_config
+        return self._implied.get(step.id)
 
     @staticmethod
-    def _imply_retries(steps: list[TaskStep]) -> None:
-        """Give each step the task left without a ``retry_config`` the one its type implies
+    def _implied_retry_configs(steps: list[TaskStep]) -> dict[str, RetryConfig]:
+        """For each step the task left without a ``retry_config``, the one its type implies
         (``TaskStep.default_retry_config``), when its rollback covers everything the step depends on: each of the step's
         ancestors comes before the step it resumes from or after it, none beside it, which a rollback would leave as the
-        failed attempt left it. A default an earlier task put on the same step object is worked out again for this
-        task's steps. A step built without TaskStep, as some tests build one, has none."""
+        failed attempt left it. A step built without TaskStep, as some tests build one, has none."""
         deps: dict[str, set[str]] | None = None  # built only for a task with such a step: it costs a pass per step
+        implied_by_id: dict[str, RetryConfig] = {}
         for step in steps:
             current = getattr(step, "retry_config", None)
             if (current is not None and not current.implied) or not hasattr(step, "default_retry_config"):
@@ -416,14 +414,16 @@ class Task:
             deps = deps if deps is not None else _dependency_ids(steps)
             ancestors = _ancestor_ids(step.id, deps)
             implied = step.default_retry_config([s for s in steps if s.id in ancestors])
-            if implied is not None:
-                start = implied.retry_from_step_id
-                before = _ancestor_ids(start, deps)
-                if beside := [a for a in ancestors - before - {start} if start not in _ancestor_ids(a, deps)]:
-                    logger.info("%s: no default retry from %s, which doesn't redo %s; give it a retry_config",
-                                step.id, start, ", ".join(sorted(beside)))
-                    implied = None
-            step.retry_config = implied
+            if implied is None:
+                continue
+            start = implied.retry_from_step_id
+            before = _ancestor_ids(start, deps)
+            if beside := [a for a in ancestors - before - {start} if start not in _ancestor_ids(a, deps)]:
+                logger.info("%s: no default retry from %s, which doesn't redo %s; give it a retry_config",
+                            step.id, start, ", ".join(sorted(beside)))
+                continue
+            implied_by_id[step.id] = implied
+        return implied_by_id
 
     @staticmethod
     def _validate_headlines(headlines: list[str] | None, steps: list[TaskStep]) -> None:
@@ -533,7 +533,7 @@ class Task:
             from agent_env.task_step.task_step import attach_base_fields
 
             steps.append(attach_base_fields(step_cls.from_dict(step_dict), step_dict))
-        return cls(
+        task = cls(
             id=data["id"],
             version=data.get("version"),
             steps=steps,
@@ -541,6 +541,12 @@ class Task:
             entity_ids=data["entity_ids"] if isinstance(data.get("entity_ids"), dict) else None,
             headline_verifiers=data["headline_verifiers"] if isinstance(data.get("headline_verifiers"), list) else None,
         )
+        # These steps are this task's alone, so each carries its default too, for a runner that reads a step's
+        # retry_config rather than asking the task (a hub worker reads them off Task.get).
+        for step in steps:
+            if step.retry_config is None and (implied := task._implied.get(step.id)) is not None:
+                step.retry_config = implied
+        return task
 
     async def run(
         self,
