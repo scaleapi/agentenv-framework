@@ -179,6 +179,12 @@ class _ModalStreamAdapter:
     async def read(self) -> bytes:
         return await self._stream.read.aio()
 
+    async def __aiter__(self):
+        # Chunks as Modal delivers them, so a caller can stream a large output (collect_artifacts
+        # decoding a multi-GB file) instead of holding all of it in worker memory.
+        async for chunk in self._stream:
+            yield chunk
+
 
 class _ModalProcessAdapter:
     def __init__(self, process):
