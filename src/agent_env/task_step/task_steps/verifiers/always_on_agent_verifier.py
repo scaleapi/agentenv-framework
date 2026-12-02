@@ -120,7 +120,7 @@ How to read them:
 follow-ups before you decide.
 - Before you conclude that something never happened, or was never said or done, search every wake for it, long \
 texts included: grep -r {wakes}/ (the wake files and {results}/, where a text too long for a line is kept whole; \
-{events} has only its first 300 characters), and name that search in your reason.
+{events} has at most the first 300 characters), and name that search in your reason.
 - The user's messages are the "user_message" lines (and the first wake's "wake_input"); the user saw only the \
 "message_to_user" lines.
 - Cite the wake (and call) number of every piece of evidence, and quote it.

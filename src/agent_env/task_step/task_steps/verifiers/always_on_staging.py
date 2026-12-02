@@ -637,8 +637,10 @@ def _index(stager: _Stager, blocks: list[str], start: list[dict], end: list[dict
              f"Each wake's events are in {wake_file(1, width)} … {wake_file(max(stager.wakes or [1]), width)}, one JSON "
              "object a line; `file:line` below points into them. Long tool results and inputs are in "
              f"{RESULTS_DIR}/ (the tool_call line names its file). {EVENTS_FILE} has every wake's lines in one file; "
-             f"{TRIGGERS_FILE} has every trigger firing. A line too long to read whole keeps a preview of its longest "
-             f"fields and names the file in {RESULTS_DIR}/ that holds them (\"<field>_file\").",
+             f"{TRIGGERS_FILE} has every trigger firing. A line too long to read whole names the file in {RESULTS_DIR}/ "
+             "that holds each of its longest fields (\"<field>_file\") and keeps a preview of each, shortened or left "
+             "out when the line needs it; a line that is only \"event\", \"wake\" and \"line_file\" was too long to "
+             "show, and its file holds the whole line.",
              "",
              "Actions below are the assistant's tool calls of a tool that changed the apps' data in that wake (from the "
              "apps' change logs). A \"possible action\" is a call of a tool no app change in the run names whose name "

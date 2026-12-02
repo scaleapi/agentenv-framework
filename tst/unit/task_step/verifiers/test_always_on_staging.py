@@ -696,3 +696,6 @@ def test_a_line_of_dozens_of_short_fields_goes_whole_to_a_file_of_its_own():
     [line] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line["event"] == "settle_timeout"]
     assert set(line) == {"event", "wake", "line_file"}
     assert json.loads(staged.files[line["line_file"]]) == fields
+    assert ('keeps a preview of each, shortened or left out when the line needs it; a line that is only "event", '
+            '"wake" and "line_file" was too long to show, and its file holds the whole line.') in (
+        staged.files[INDEX_FILE])   # index.md says how to read it
