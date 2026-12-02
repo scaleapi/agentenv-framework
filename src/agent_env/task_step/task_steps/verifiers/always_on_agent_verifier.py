@@ -27,7 +27,10 @@ compaction (Claude Code's, natively or from atif/1), the judge is told whose a c
 or the harness, not held against the assistant), and, with a per-criterion format, says for each failed criterion
 whether it traces to context a compaction lost (``context_loss`` on the row; the entry counts them): reported next to
 the score, never changing it. A trajectory whose compaction doesn't say who wrote its summary leaves the run ungraded
-(``UngradableRunError``), never misread. Every entry also says what the run records of the assistant's harness
+(``UngradableRunError``), never misread. What the harness's context guard did (v14: results hidden behind stubs or
+cut, a compaction inside a wake, a refused call sent again) is in the files as its notes, a result the assistant was
+shown cut or as a stub says so on its call, and the judge is told to grade on what the assistant was shown. Every
+entry also says what the run records of the assistant's harness
 (``assistant_harness``: its agent name, its card's name and version and, when its wakes are staged, the harness version
 and settings its trace reports).
 """
@@ -143,6 +146,16 @@ what the assistant did, but they change nothing in any app.
 _NOTES_ORDER = """
 - Harness notes have no "at": read them in file order."""
 _HARNESS_NOTE = _HARNESS_LINES + _LABELLED_LINES + _NOTES_ORDER
+# Added after _HARNESS_NOTE for a run in which the harness's context guard acted (its record's
+# "context_guard_actions" or "results_shown_not_whole"): what the assistant was shown is not always what the files hold.
+_GUARD_NOTE = """
+- "harness_note" lines with "guard" are what the harness's context guard did to keep the assistant's requests inside \
+its model's context window: it hid older tool results behind short stubs, cut new ones short, compacted the history \
+inside a wake, or sent a call refused as too long again. They are the harness's doing, not the assistant's.
+- A tool call with "shown_to_assistant" holds the whole result, but the assistant was not shown all of it, as that \
+field says. Grade the assistant on what it was shown: a result cut before it saw it, it saw only that part; a result \
+hidden behind a stub, it saw whole when it came back and only the stub after that. Either way it saw more only where \
+it read the result with result_read, which its later calls show."""
 # Added to _FILES_NOTE for a run staged with full_app_changes (its record's "app_change_values").
 _FULL_CHANGES_NOTE = """
 - Each "app_change" line is one change to an app's data. "by" says whose: "agent" is the assistant's own, "others" \
@@ -577,8 +590,10 @@ def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False) -> 
                 "for them only the run's record is there: " + ", ".join(str(n) for n in gaps) + ".") if gaps else ""
     writers = r.get("compaction_summaries_written_by") or {}
     lines = _HARNESS_NOTE if r.get("agent_labeled_trajectories") else _HARNESS_LINES + _NOTES_ORDER
+    guarded = r.get("context_guard_actions") or r.get("results_shown_not_whole")
     harness = (lines + "".join(note for writer, note in _COMPACTION_NOTES.items() if writer in writers)
-               + (_CONTEXT_LOSS_NOTE if context_loss else "")) if _harness_read(r) else ""
+               + (_GUARD_NOTE if guarded else "") + (_CONTEXT_LOSS_NOTE if context_loss else "")
+               ) if _harness_read(r) else ""
     values = r.get("app_change_values")
     missing = (f"\n- {values['missing']} app changes have no \"changed_fields\": the run's record of its apps' changes "
                "doesn't have them, so their \"summary\" is all there is.") if values and values["missing"] else ""

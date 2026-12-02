@@ -4,7 +4,8 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
 - ``wakes/wake_NNN.jsonl``: what woke the assistant (``woke``, the user's messages in full ``user_message``, the full
   text it was sent ``wake_input``), then its turn's tool calls with their inputs and results (``tool_call``), its
   own text (``assistant_text``) and its thinking when the trajectory recorded it (``assistant_thinking``), what the
-  harness put in the turn (``harness_note``: a compaction summary, a message it sent the assistant), then the rest
+  harness put in the turn (``harness_note``: a compaction summary, a message it sent the assistant, what its context
+  guard did, with ``guard``), then the rest
   of the wake in time order (``app_change`` for every change, ``turn_end`` with its closing reply,
   ``message_to_user``, a ``nudge`` and its calls, the user's reads). A turn that ended at its time or tool-call limit
   while the run went on (the step's ``continue_after_wake_limit``) has ``cut_off`` on its ``turn_end`` (or ``nudge``)
@@ -12,7 +13,8 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
   trajectory is matched to its wake by the timeline's ``trajectory_url``; one that's missing is a line saying so. A
   helper agent's lines carry ``subagent``; those of a turn the harness asked for carry ``step`` (the PSI harness's
   ``pre_compaction_save``, where only its memory and history tools work; ``after_compaction`` and ``failed_wake``
-  for its messages).
+  for its messages). A call whose result the harness showed the assistant cut or as a stub says so
+  (``shown_to_assistant``); the line keeps the whole result.
 - ``wakes/results/``: what is too long for a line to be read whole (a tool's input or result, a long message), named
   by wake and call (or line); the line keeps a preview. Lines longer than LINE_CHARS are split there, nothing dropped.
 - ``events.jsonl``: every line of every wake, and the run's start and end. ``triggers.jsonl``: every trigger firing.
@@ -39,7 +41,13 @@ from typing import Any, Mapping, Optional, Sequence
 
 from agent_env.task_step.task_steps.always_on import BULKY_EVENT_FIELDS, LIMIT_WORDS, woke_by_text
 from agent_env.task_step.task_steps.notification_delivery import label_time
-from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import UNKNOWN, TurnEvents, compaction_words
+from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import (
+    UNKNOWN,
+    TurnEvents,
+    compaction_words,
+    guard_words,
+    shown_words,
+)
 from agent_env.task_step.task_steps.verifiers.run_context import Firing
 
 WAKES_DIR = "wakes"
@@ -68,7 +76,7 @@ _SAVE_STEP = "pre_compaction_save"
 _BEFORE_WAKE_STEPS = frozenset({_SAVE_STEP, "after_compaction", "failed_wake"})
 # A line's fields that say what and where it is; ``fit`` moves only the others.
 _IDENTITY = frozenset({"event", "wake", "at", "call", "turn", "tool", "kind", "state", "outcome", "phase", "by",
-                       "step", "subagent", "compaction", "internal", "cut_off", "cut_off_notice", "limit"})
+                       "step", "subagent", "compaction", "guard", "internal", "cut_off", "cut_off_notice", "limit"})
 
 
 @dataclass(frozen=True)
@@ -186,6 +194,8 @@ class _Stager:
         self.change_values_found = self.change_values_missing = 0
         self.labelled = 0  # trajectories whose spans say which agent made each (``TurnEvents.agent_labels``)
         self.summary_writers: Counter = Counter()  # compactions by who wrote their summary (``written_by``)
+        self.guard_actions: Counter = Counter()  # the harness's context guard's actions, by ``action``
+        self.shown: Counter = Counter()  # results the harness showed the assistant not whole, by how (``shown.as``)
 
     def wake(self, n: Optional[int]) -> _Wake:
         n = n or self.current
@@ -298,8 +308,10 @@ class _Stager:
             elif kind == "note":
                 if e.get("compaction"):
                     self.summary_writers[e["compaction"]["written_by"]] += 1
+                if e.get("guard"):
+                    self.guard_actions[str(e["guard"].get("action"))] += 1
                 lines.append(_line("harness_note", w.n, turn=which, step=e.get("step"), compaction=e.get("compaction"),
-                                   text=e["text"]))
+                                   guard=e.get("guard"), text=e["text"]))
             elif kind == "raw":
                 lines.append(_line("trajectory_item", w.n, turn=which, item=e["event"]))
         staged = sum(len(_dumps(line).encode()) for line in lines) + side
@@ -314,9 +326,11 @@ class _Stager:
         """The call's line; while it is longer than LINE_CHARS its longer of input and result goes to a file."""
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", _short_tool(e["tool"]))[:60]
         stem = f"{RESULTS_DIR}/wake_{w.n:0{self.width}d}_call_{w.call_count:03d}_{name}"
+        if e.get("shown"):
+            self.shown[e["shown"]["as"]] += 1
         line = _line("tool_call", w.n, call=w.call_count, turn=which, step=e.get("step"), tool=e["tool"],
                      subagent=e.get("subagent"), internal=e.get("internal"), input=e.get("input"),
-                     error=e.get("error"))
+                     error=e.get("error"), shown_to_assistant=shown_words(e["shown"]) if e.get("shown") else None)
         if "result" in e:
             line["result"] = e["result"]
         else:
@@ -384,6 +398,8 @@ class _Stager:
                            ("app_changes_not_recorded", self.unrecorded_changes),
                            ("agent_labeled_trajectories", self.labelled),
                            ("compaction_summaries_written_by", dict(sorted(self.summary_writers.items()))),
+                           ("context_guard_actions", dict(sorted(self.guard_actions.items()))),
+                           ("results_shown_not_whole", dict(sorted(self.shown.items()))),
                            ("turns_by_position", self.by_position)):
             if value:
                 record[key] = value
@@ -465,7 +481,10 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
                    if line.get("cut_off") else "")
             out.append(f"- nudged after closing text; then {line.get('outcome')}{cut} ({path}:{i})")
         elif event == "harness_note" and line.get("compaction") is not None:
-            out.append(f"- {_compaction_line(line['compaction'], during=acted)} ({path}:{i})")
+            during = acted or bool(line["compaction"].get("mid_wake"))
+            out.append(f"- {_compaction_line(line['compaction'], during=during)} ({path}:{i})")
+        elif event == "harness_note" and line.get("guard") is not None:
+            out.append(f"- context guard (the harness's): {guard_words(line['guard'])} ({path}:{i})")
         elif event == "app_change":
             changes["by the assistant" if line.get("by") == "agent" else "by others" if line.get("by")
                     else "with no known actor"] += 1
