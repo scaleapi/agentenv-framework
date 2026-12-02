@@ -10,7 +10,14 @@ import json
 
 import pytest
 
-from agent_env.task_step.task_steps.verifiers.always_on_staging import INDEX_FILE, StagedRun, stage_run, wake_file
+from agent_env.task_step.task_steps.verifiers.always_on_staging import (
+    EVENTS_FILE,
+    INDEX_FILE,
+    LINE_CHARS,
+    StagedRun,
+    stage_run,
+    wake_file,
+)
 from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import guard_note, shown_words, turn_events
 
 MAIN = "Orchestrator"
@@ -238,3 +245,45 @@ def test_the_judge_s_files_carry_the_guard_s_notes_and_the_results_shown_not_who
     plain = StagedRun(staged.files, {k: v for k, v in staged.record.items()
                                      if k not in ("context_guard_actions", "results_shown_not_whole")})
     assert _GUARD_NOTE not in _files_note("/s", plain)  # a run the guard never acted in isn't told about it
+
+
+@pytest.mark.parametrize("action,extra,said", [
+    ("mask", {}, "before the assistant's next model call it hid 400 tool results (mcp__app_00__"),
+    ("retry", {"retried": True, "exhausted": False, "outcome": "answered", "hidden": 400, "cut": 0,
+               "refused_tokens": 270_000},
+     "a model call was refused as too long for the model's context window (270,000 tokens); it hid 400 and cut 0 tool "
+     "results and sent the call again"),
+], ids=["mask", "retry"])
+def test_a_guard_note_over_hundreds_of_results_stays_inside_the_line_limit_its_lists_in_a_file(action, extra, said):
+    """One guard action can hide hundreds of results (a mask down to its low-water mark, a refused call's retry that
+    hides every one it may), and its span lists each one's result_read handle and every tool among them. Its note's
+    line still fits LINE_CHARS, and so does its index.md entry: the guard's own facts (its action, the wake and call it
+    ran before, its counts) stay inline in "guard", its long lists go to a file it names, nothing dropped, and a result
+    shown as a stub still says so on its call."""
+    handles = ",".join(f"h{n}" for n in range(1, 401))
+    tools = ",".join(f"mcp__app_{n:02d}__records_list_everything" for n in range(40))
+    spans = [_llm(1, "Looking up the orders."),
+             _tool(2, "orders_list", "row " * 5000, **{"harness.guard.shown_as": "stub",
+                                                       "harness.guard.shown_chars": 640}),
+             _guard(action, 3, results=400, handles=handles, tools=tools, **extra),
+             _llm(4, "Three orders are late.")]
+    staged = stage_run(_timeline("mem://wake1.json"), {"mem://wake1.json": turn_events(json.dumps(spans))})
+
+    for path in (wake_file(1), EVENTS_FILE, INDEX_FILE):
+        too_long = [len(line) for line in staged.files[path].splitlines() if len(line) > LINE_CHARS]
+        assert not too_long, f"{path} has lines of {too_long} characters, over {LINE_CHARS}"
+    lines = [json.loads(line) for line in staged.files[wake_file(1)].splitlines()]
+    [note] = [line for line in lines if line["event"] == "harness_note"]
+    guard = note["guard"]
+    assert {k: guard.get(k) for k in ("action", "wake", "call", "results", *extra)} == {
+        "action": action, "wake": 2, "call": 7, "results": 400, **extra}
+    for part, whole in (("handles", handles), ("tools", tools)):
+        kept = guard.get(part) or staged.files[guard[f"{part}_file"]].replace("\n", "")
+        assert kept == whole, part   # nothing dropped
+    assert guard["handles_file"].startswith("wakes/results/wake_001_line_") and guard["handles_preview"].startswith(
+        "h1,h2,h3,")
+    [call] = [line for line in lines if line["event"] == "tool_call"]
+    assert call["shown_to_assistant"].startswith("the harness's context guard hid this result")
+    assert staged.record["context_guard_actions"] == {action: 1}
+    [entry] = [line for line in staged.files[INDEX_FILE].splitlines() if line.startswith("- context guard")]
+    assert entry.startswith(f"- context guard (the harness's): {said}")

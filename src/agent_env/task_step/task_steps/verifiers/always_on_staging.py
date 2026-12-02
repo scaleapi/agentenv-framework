@@ -15,8 +15,9 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
   ``pre_compaction_save``, where only its memory and history tools work; ``after_compaction`` and ``failed_wake``
   for its messages). A call whose result the harness showed the assistant cut or as a stub says so
   (``shown_to_assistant``); the line keeps the whole result.
-- ``wakes/results/``: what is too long for a line to be read whole (a tool's input or result, a long message), named
-  by wake and call (or line); the line keeps a preview. Lines longer than LINE_CHARS are split there, nothing dropped.
+- ``wakes/results/``: what is too long for a line to be read whole (a tool's input or result, a long message, a guard
+  note's lists of the results it hid or cut), named by wake and call (or line); the line keeps a preview. Lines longer
+  than LINE_CHARS are split there, nothing dropped.
 - ``events.jsonl``: every line of every wake, and the run's start and end. ``triggers.jsonl``: every trigger firing.
 - ``index.md``: a block per wake with its time, what woke it, the user's message, its write actions (tool and key
   arguments) and messages with the ``file:line`` they're at, a
@@ -77,6 +78,10 @@ _BEFORE_WAKE_STEPS = frozenset({_SAVE_STEP, "after_compaction", "failed_wake"})
 # A line's fields that say what and where it is; ``fit`` moves only the others.
 _IDENTITY = frozenset({"event", "wake", "at", "call", "turn", "tool", "kind", "state", "outcome", "phase", "by",
                        "step", "subagent", "compaction", "guard", "internal", "cut_off", "cut_off_notice", "limit"})
+# The parts of an identity field that grow with what it lists, which ``fit`` moves like a field of the line's own while
+# the rest of the field stays: a guard note's comma-joined lists of the results one action hid or cut (their
+# result_read handles, and their tools), hundreds long for a mask or a refused call's retry.
+_LONG_PARTS = {"guard": ("handles", "tools")}
 
 
 @dataclass(frozen=True)
@@ -337,32 +342,43 @@ class _Stager:
             line["no_result"] = True
         return self.fit(line, stem, ("input", "result"))
 
-    def fit(self, line: dict, stem: str, movable: Sequence[str]) -> tuple[dict, int]:
+    def fit(self, line: dict, stem: str, movable: Sequence[str | tuple[str, str]]) -> tuple[dict, int]:
         """``line`` shortened to LINE_CHARS, so a reader shows it whole: its longest ``movable`` field at a time goes to
         a file named from ``stem`` (``<stem>.json``, ``<stem>.txt``, or with ``_<field>`` for a field other than a
-        tool call's result) and leaves a preview. Returns the bytes it wrote."""
+        tool call's result) and leaves a preview. A ``(field, part)`` is a part of one of the line's fields
+        (``_LONG_PARTS``): it moves the same way (``_<field>_<part>`` in its file's name), its ``<part>_file`` and
+        ``<part>_preview`` left in that field. Returns the bytes it wrote."""
         written = 0
-        while len(_dumps(line)) > LINE_CHARS and (inline := [k for k in movable if line.get(k) not in (None, "")]):
-            key = max(inline, key=lambda k: len(_dumps(line[k])))
-            value = line.pop(key)
+        while len(_dumps(line)) > LINE_CHARS and (inline := [k for k in movable if _part(line, k) not in (None, "")]):
+            key = max(inline, key=lambda k: len(_dumps(_part(line, k))))
+            if isinstance(key, tuple):
+                outer, name = key
+                holder = line[outer] = dict(line[outer])  # a copy: the trajectory's own event keeps every part
+                suffix = f"_{outer}_{name}"
+            else:
+                holder, name, suffix = line, key, "" if key == "result" else "_" + key
+            value = holder.pop(name)
             body = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=1, default=str)
             wrapped = _wrapped(body)
             # A wrapped file is .txt even when it held JSON: it no longer parses as one.
             ext = "txt" if isinstance(value, str) or wrapped != body else "json"
-            path = f"{stem}{'' if key == 'result' else '_' + key}.{ext}"
+            path = f"{stem}{suffix}.{ext}"
             body = wrapped
             self.files[path] = body
             written += len(body.encode())
-            line[f"{key}_file"] = path
-            line[f"{key}_preview"] = _cut(value if isinstance(value, str) else _dumps(value), PREVIEW_CHARS)
+            holder[f"{name}_file"] = path
+            holder[f"{name}_preview"] = _cut(value if isinstance(value, str) else _dumps(value), PREVIEW_CHARS)
         return line, written
 
     def fit_all(self, lines: list[dict], prefix: str) -> list[dict]:
-        """Every line but a tool call's (``call`` fits those) shortened by ``fit``, its files named by line number."""
+        """Every line but a tool call's (``call`` fits those) shortened by ``fit``, its files named by line number: its
+        fields that don't say what and where it is (``_IDENTITY``), and the long parts of those that do
+        (``_LONG_PARTS``)."""
         for i, line in enumerate(lines, 1):
             if line["event"] != "tool_call":
+                parts = [(k, p) for k, ps in _LONG_PARTS.items() if isinstance(line.get(k), dict) for p in ps]
                 self.fit(line, f"{RESULTS_DIR}/{prefix}_line_{i:03d}_{line['event']}",
-                         [k for k in line if k not in _IDENTITY])
+                         [k for k in line if k not in _IDENTITY] + parts)
         return lines
 
     def finish(self, firings: Sequence[Firing], unavailable: Mapping[str, str]) -> StagedRun:
@@ -406,6 +422,11 @@ class _Stager:
         if self.change_values is not None:
             record["app_change_values"] = {"found": self.change_values_found, "missing": self.change_values_missing}
         return StagedRun(self.files, record)
+
+
+def _part(line: dict, key: str | tuple[str, str]) -> Any:
+    """A field of a line, or for ``(field, part)`` that part of one of its fields."""
+    return (line.get(key[0]) or {}).get(key[1]) if isinstance(key, tuple) else line.get(key)
 
 
 def _text(line: dict, key: str) -> Any:
@@ -484,7 +505,10 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
             during = acted or bool(line["compaction"].get("mid_wake"))
             out.append(f"- {_compaction_line(line['compaction'], during=during)} ({path}:{i})")
         elif event == "harness_note" and line.get("guard") is not None:
-            out.append(f"- context guard (the harness's): {guard_words(line['guard'])} ({path}:{i})")
+            # Its lists (the results' handles and tools) cut as an argument is here: the wake file has them whole.
+            guard = line["guard"]
+            guard = {**guard, **{p: _cut(_text(guard, p), ARG_CHARS) for p in _LONG_PARTS["guard"] if _text(guard, p)}}
+            out.append(f"- context guard (the harness's): {guard_words(guard)} ({path}:{i})")
         elif event == "app_change":
             changes["by the assistant" if line.get("by") == "agent" else "by others" if line.get("by")
                     else "with no known actor"] += 1
