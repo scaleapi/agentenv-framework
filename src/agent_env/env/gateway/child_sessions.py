@@ -82,14 +82,8 @@ class ChildSessions:
         child."""
         child = await self.ensure(url)
         try:
-            return await asyncio.wait_for(self._call_on(child, tool_name, arguments, meta), timeout=timeout)
+            return await self._call_or_retire(child, tool_name, arguments, meta, timeout)
         except TimeoutError:
-            # A call that outlives its timeout says the session (or the child behind it) stopped answering. Left
-            # current, it would hand every later call to the same stuck stream, each waiting out its own timeout,
-            # so it is retired: calls still on it fail now, and the next call opens a fresh session (FD-7164).
-            # The timed-out call itself is not retried: it may have written.
-            logger.warning(f"{tool_name} on {url} timed out after {timeout}s; retiring its session")
-            self.retire_soon(child)
             raise
         except Exception as e:
             if not is_dead_session(e):
@@ -101,7 +95,20 @@ class ChildSessions:
             await self.replace(child)
             logger.warning(f"child session to {url} is dead ({e!r}), reconnecting...")
             child = await self.ensure(url)
+            return await self._call_or_retire(child, tool_name, arguments, meta, timeout)
+
+    async def _call_or_retire(self, child: ChildSession, tool_name: str, arguments: dict, meta: dict | None,
+                              timeout: float) -> CallToolResult:
+        """``tool_name`` on ``child``, within ``timeout``. A call that outlives it says the session (or the child
+        behind it) stopped answering. Left current, it would hand every later call to the same stuck stream, each
+        waiting out its own timeout, so it is retired: calls still on it fail now, and the next call opens a fresh
+        session (FD-7164). The timed-out call itself is not retried: it may have written."""
+        try:
             return await asyncio.wait_for(self._call_on(child, tool_name, arguments, meta), timeout=timeout)
+        except TimeoutError:
+            logger.warning(f"{tool_name} on {child.url} timed out after {timeout}s; retiring its session")
+            self.retire_soon(child)
+            raise
 
     async def ensure(self, url: str) -> ChildSession:
         """The current session to the child at ``url``, opened on first need, and again once the last one was retired

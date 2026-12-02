@@ -622,6 +622,29 @@ async def test_a_call_that_times_out_retires_its_session_and_the_next_call_reope
 
 
 @pytest.mark.asyncio
+async def test_a_retry_that_times_out_on_the_replacement_session_retires_that_session_too(monkeypatch):
+    # The first session is dead before the call reaches the child, so the call is retried on a replacement; when
+    # that one hangs, it is retired as well, not left current for the next call to wait on.
+    dead, hanging, good = _FakeSession(), _HangingSession(), _FakeSession()
+    dead.failures.append(anyio.ClosedResourceError())
+    opener = _Opener(dead)
+    gw = _gateway(opener)
+    monkeypatch.setattr(gw, "TOOL_CALL_TIMEOUT_S", 0.05)
+    try:
+        await gw._ensure_child_sessions()
+        opener.session = hanging
+        with pytest.raises(TimeoutError):
+            await gw._call_child_tool(URL, "svc_thing", {}, report=True)
+        await asyncio.gather(*gw._sessions.retirements)
+        assert URL not in gw._sessions.current
+        opener.session = good
+        assert not (await gw._call_child_tool(URL, "svc_thing", {}, report=True)).isError
+        assert opener.opened == 3 and hanging.calls == ["svc_thing"] and good.calls == ["svc_thing"]
+    finally:
+        await gw._close_child_sessions()
+
+
+@pytest.mark.asyncio
 async def test_a_timed_out_call_fails_the_calls_waiting_on_the_same_session_at_once(monkeypatch):
     session = _HangingSession()
     gate = asyncio.Event()
