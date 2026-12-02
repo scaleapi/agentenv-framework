@@ -79,20 +79,6 @@ class RetryConfig:
     max_retries: int = 1
     # A step type's own default (``TaskStep.default_retry_config``), never written into the stored task.
     implied: bool = dataclasses.field(default=False, compare=False)
-    # The failures it redoes, each raised as or from one of these types; None, a task's own, redoes any. A default
-    # names the failures it was made for, so one that would happen again isn't paid for twice.
-    retry_on: tuple[type[BaseException], ...] | None = dataclasses.field(default=None, compare=False)
-
-    def redoes(self, exc: BaseException) -> bool:
-        """Whether a step that failed with ``exc`` is retried: any failure, or one ``retry_on`` names."""
-        if self.retry_on is None:
-            return True
-        cause: BaseException | None = exc
-        while cause is not None:
-            if isinstance(cause, self.retry_on):
-                return True
-            cause = cause.__cause__
-        return False
 
     def to_dict(self) -> dict[str, Any]:
         return {"retry_from_step_id": self.retry_from_step_id, "max_retries": self.max_retries}

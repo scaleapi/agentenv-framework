@@ -425,12 +425,9 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
 
     def default_retry_config(self, ancestors: list[TaskStep]) -> Optional[RetryConfig]:
         """A turn that failed for an infrastructure reason (``AgentTurnInfraError``), or an attempt a dead worker lost,
-        is redone once on a fresh world, from the first env deploy before this step; never in the world it changed. Any
-        other failure, as a config error or a broken user sim, would fail again, so it isn't redone."""
+        is redone once on a fresh world, from the first env deploy before this step; never in the world it changed."""
         deploy = next((s for s in ancestors if s.type == "deploy_env"), None)
-        if deploy is None:
-            return None
-        return RetryConfig(deploy.id, max_retries=1, implied=True, retry_on=(AgentTurnInfraError,))
+        return RetryConfig(deploy.id, max_retries=1, implied=True) if deploy is not None else None
 
     def task_problems(self, steps: list[TaskStep]) -> list[str]:
         """Its prompt is graded by always_on_agent_verifier: a plain rubrics_verifier, which would grade it from every

@@ -817,7 +817,7 @@ class Task:
                         continue
                     retry_cfg = getattr(step_obj, "retry_config", None)
                     if (retry_cfg is not None and retry_counts.get(step_id, 0) < retry_cfg.max_retries
-                            and not isinstance(exc, VerifierNotPassingError) and retry_cfg.redoes(exc)):
+                            and not isinstance(exc, VerifierNotPassingError)):
                         retryable.append((step_obj, retry_cfg, exc))
                         continue
                     if not getattr(step_obj, "fail_task_on_error", True):
