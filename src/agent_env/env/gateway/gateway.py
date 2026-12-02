@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import socket
 import subprocess
 import time
@@ -40,11 +41,13 @@ if TYPE_CHECKING:
 
 # Relative import — gateway runs as a standalone container with no agent_env.*
 from .constants import (
+    AGENT_ENV_CLI_SERVICES_HEADER,
     AGENT_ENV_COMPUTER_HEADER,
     AGENT_ENV_HIDDEN_BY_DEFAULT_META_KEY,
     AGENT_ENV_ROLE_HEADER,
     AGENT_ENV_ROLE_META_KEY,  # noqa: F401  (the server module serves the whole vocabulary, used in this file or not)
     AGENT_ENV_SESSION_META_KEY,  # noqa: F401
+    AGENT_ENV_VIA_HEADER,
     CARD_FETCH_TIMEOUT_S,
     CHANGES_PAGE_DEFAULT,
     CLOCK_FOLLOWERS_PATH,
@@ -128,6 +131,13 @@ BROWSER_ROUTE = "/browser/{key}/cdp/{token}/{path:path}"
 # and httpx's, for each request the gateway forwards.
 _TOKEN_LOGGERS = ("uvicorn.access", "uvicorn.error", "httpx")
 _STEP_API = {"source": "step_api"}
+_CLI_SERVICES_HEADER_BYTES = AGENT_ENV_CLI_SERVICES_HEADER.lower().encode()
+# A via label is a short lowercase word (`cli`); anything else stays off the trajectory.
+_VIA_LABEL = re.compile(r"[a-z][a-z0-9-]{0,31}")
+
+
+def _cli_services(value: str) -> frozenset[str]:
+    return frozenset(name for part in value.split(",") if (name := part.strip()))
 
 
 class SiteCard(NamedTuple):
@@ -254,6 +264,7 @@ class Gateway:
         self._tools_discovered = False
         self._tool_name_clashes: dict[str, list[str]] = {}  # found once, by a discovery that then registered nothing
         self._tool_server_urls: dict[str, str] = {}
+        self._tool_server_names: dict[str, str] = {}
         self._tool_call_lock: asyncio.Lock | None = asyncio.Lock() if self.gateway_mode == GatewayMode.CONSISTENT else None
         self._role_rules: dict[str, dict[str, bool]] = {}
         self._hidden_by_default: set[str] = set()  # tools a server listed hidden: only rules naming them apply
@@ -671,12 +682,13 @@ class Gateway:
             if scope["type"] != "http":
                 await inner(scope, receive, send)
                 return
-            role = DEFAULT_ROLE
-            for name, value in scope.get("headers", ()):
+            role, cli_services = DEFAULT_ROLE, frozenset()
+            for name, value in reversed(scope.get("headers", ())):
                 if name == ROLE_HEADER_BYTES:
                     role = value.decode(errors="ignore").strip() or DEFAULT_ROLE
-                    break
-            token = Caller(role=role, session=Caller.current().session).bind()
+                elif name == _CLI_SERVICES_HEADER_BYTES:
+                    cli_services = _cli_services(value.decode(errors="ignore"))
+            token = Caller(role=role, session=Caller.current().session, cli_services=cli_services).bind()
             try:
                 await inner(scope, receive, send)
             finally:
@@ -728,7 +740,8 @@ class Gateway:
     async def _session_lifespan(self, mcp: FastMCP):
         """Once per inbound MCP session: the session's key joins the caller, and a connect gets to heal a failed
         startup discovery (tools/list is synchronous and cannot). Nothing process-scoped lives here."""
-        Caller(role=Caller.current().role, session=uuid4().hex).bind()
+        caller = Caller.current()
+        Caller(role=caller.role, session=uuid4().hex, cli_services=caller.cli_services).bind()
         try:
             await self._ensure_tools_discovered()
         except ToolNameClash as e:
@@ -774,10 +787,13 @@ class Gateway:
 
     def _is_disabled(self, role: str, name: str) -> bool:
         """Walk the rule chain (role first, then WILDCARD) returning the first concrete True/False; default False.
+        A tool of a service the current caller reaches through a CLI (``Caller.cli_services``) is hidden first.
         A tool listed hidden by default skips "*"-tool rules: only rules naming it apply, and with none it is hidden.
         The scheduled-check tools exist only for the roles the notifications config names, whatever the rules say.
         A role the user-chat config names always has message_user, get_time and the scheduled-check tools the
         notifications config gives it, whatever the rules say."""
+        if self._tool_server_names.get(name) in Caller.current().cli_services:
+            return True
         if name in CHECK_TOOL_NAMES and name not in self._tool_server_urls and role not in self._notifications.roles:
             return True
         if name == MESSAGE_USER_TOOL_NAME and name not in self._tool_server_urls:
@@ -1328,6 +1344,7 @@ class Gateway:
         for server, tool, proxy in proxies:
             self._mcp._tool_manager._tools[tool.name] = proxy
             self._tool_server_urls[tool.name] = server.mcp_url
+            self._tool_server_names[tool.name] = server.name
             logger.debug(f"Registered proxy tool: {tool.name}")
         for server, tools in listed:
             self._server_tools[server.name] = tools
@@ -1408,6 +1425,8 @@ class Gateway:
         if source is None:
             return self._json_response({"error": f"'source' may only be '{STEP_SOURCE_POST_TURN_HOOK}', with a "
                                                  "non-empty 'hook_artifact_id' naming the hook"}, 400)
+        if _VIA_LABEL.fullmatch(via := request.headers.get(AGENT_ENV_VIA_HEADER, "")):
+            source = {**source, "via": via}
         if action == "list_tools":
             return self._step_list_tools(role)
         elif action == "call_tool":
@@ -1498,7 +1517,8 @@ class Gateway:
         try:
             async with self._tool_call_guard():
                 # bound as the MCP path binds it, so a tool that acts for its caller (schedule_check) reads the role
-                token = Caller(role=role, session=Caller.current().session).bind()
+                caller = Caller.current()
+                token = Caller(role=role, session=caller.session, cli_services=caller.cli_services).bind()
                 try:
                     result = await tool.run(arguments)
                 finally:
