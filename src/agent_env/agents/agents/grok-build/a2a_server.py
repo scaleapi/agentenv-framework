@@ -172,6 +172,24 @@ class GrokBuildConfig(AgentConfig):
     builtin_tools: GrokTools | None = None
     # False: the CLI's own web tools, web_search and x_search, are off whatever builtin_tools selects.
     web_tools: bool = True
+    # Sampling for the task's model, as the CLI's ``[model."<key>"]`` temperature and top_p.
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    top_p: float | None = Field(default=None, gt=0, le=1)
+    # Laid over the model's ``[model."<key>"]`` table, for a model the CLI doesn't know (context_window,
+    # reasoning_efforts, system_prompt_label, auto_compact_threshold_percent...). Routing keys can't be overridden.
+    model_settings: dict[str, Any] | None = None
+    # Cross-session memory, off unless asked for. ``memory_dir`` is a folder on this machine (an artifact the task loads
+    # to a path) whose Markdown files become the global scope's topics, which turns memory on; ``memory`` alone turns
+    # it on with none.
+    memory: bool = False
+    memory_dir: str | None = None
+
+    @field_validator("model_settings")
+    @classmethod
+    def check_model_settings(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None and (reserved := sorted(set(value) & {"model", "base_url", "env_key", "env_http_headers"})):
+            raise ValueError(f"model_settings can't set {reserved}: the agent routes the model")
+        return value
 
     @field_validator("output_format")
     @classmethod
@@ -434,6 +452,11 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
                         aux_callback=request.trajectory.aux if request.trajectory.builds_atif else None,
                         workspace=str(WORKSPACE_DIR),
                         max_turns=request.config.max_turns,
+                        temperature=request.config.temperature,
+                        top_p=request.config.top_p,
+                        model_settings=request.config.model_settings,
+                        memory=request.config.memory,
+                        memory_dir=request.config.memory_dir,
                     )
             except Exception:
                 logger.exception("Grok Build invocation failed")

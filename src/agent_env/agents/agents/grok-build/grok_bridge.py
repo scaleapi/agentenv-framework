@@ -14,6 +14,7 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
 import signal
 import threading
 import time
@@ -66,6 +67,14 @@ _GROK_VERSION = re.compile(r"grok-(?P<version>\d+(?:\.\d+)*)(?![\d.])")
 # How much of an MCP tool's result the CLI hands the model inline, its default 20,000 bytes raised to what Claude Code
 # allows (25,000 tokens); a longer one is cut and the whole written under the session.
 MCP_MAX_OUTPUT_BYTES = 100_000
+# Where the pinned CLI keeps its global memory scope's curated notes, under GROK_HOME (its built-in docs, 13-memory.md:
+# `memory-v2/global/` and `memory-v2/workspaces/<project>-<hash>/`, each with `topics/`, `observations/_inbox/` and a
+# generated `MEMORY.md`). Topic files sit directly under `topics/`; the CLI regenerates each scope's MEMORY.md and
+# injects it, up to 8 KiB, at a session's start. The global scope needs no workspace hash, which xAI doesn't document.
+MEMORY_TOPICS = Path("memory-v2") / "global" / "topics"
+# A task folder's own index, which may not go in as MEMORY.md (the CLI's generated file), kept as a topic of this name.
+_MEMORY_INDEX_TOPIC = "memory-index.md"
+_MEMORY_SEEDED = ".agentenv-memory-seeded"
 
 # The pinned CLI's own tools, by the internal ids `--tools` and `--disallowed-tools` take. `search_tool` and `use_tool`,
 # through which the model reaches every MCP tool, stay with any selection, and `ask_user_question` is off on every
@@ -205,7 +214,9 @@ def _mcp_headers(headers: Mapping[str, str] | None, role: str | None) -> dict[st
 
 
 def build_config(model: str, relay: str, mcp_servers: Mapping[str, Mapping[str, Any]] | None,
-                 model_header_values: Mapping[str, str], role: str | None) -> tuple[dict[str, Any], dict[str, str]]:
+                 model_header_values: Mapping[str, str], role: str | None, *, temperature: float | None = None,
+                 top_p: float | None = None, model_settings: Mapping[str, Any] | None = None,
+                 memory: bool = False) -> tuple[dict[str, Any], dict[str, str]]:
     """The turn's config.toml and the environment its values name. Header values reach the CLI as environment that
     the file names (``env_http_headers``, and ``${VAR}`` in an MCP server's headers), so no credential is written to
     disk. Only the turn's model is routed to the relay; the other built-in keys are disabled, so nothing the model or
@@ -221,7 +232,16 @@ def build_config(model: str, relay: str, mcp_servers: Mapping[str, Mapping[str, 
             named[name] = variable
         return named
 
-    entry: dict[str, Any] = {"model": model, "base_url": f"{relay}/v1", "env_key": "LITELLM_API_KEY", **settings}
+    # ``model_settings`` is the task's own word on the model's ``[model."<key>"]`` table (``context_window``,
+    # ``reasoning_efforts``, ``system_prompt_label``, ``auto_compact_threshold_percent``...), laid over the catalog's, so
+    # a model the CLI doesn't know, Claude say, needn't run on its fallback (200k context, no effort menu, the label
+    # "Grok"). Routing (model, base_url, key) stays the agent's.
+    entry: dict[str, Any] = {**settings, **(model_settings or {}), "model": model, "base_url": f"{relay}/v1",
+                             "env_key": "LITELLM_API_KEY"}
+    if temperature is not None:
+        entry["temperature"] = temperature
+    if top_p is not None:
+        entry["top_p"] = top_p
     if model_header_values:
         entry["env_http_headers"] = by_env("AGENTENV_MODEL_HEADER", model_header_values)
     config: dict[str, Any] = {
@@ -235,6 +255,8 @@ def build_config(model: str, relay: str, mcp_servers: Mapping[str, Mapping[str, 
         "claude_compat": {"imported": True},
         "compat": {"claude": {"hooks": False, "mcps": False}, "cursor": {"hooks": False, "mcps": False}},
     }
+    if memory:
+        config["memory"] = {"enabled": True}
     servers: dict[str, Any] = {}
     for index, (name, info) in enumerate((mcp_servers or {}).items()):
         headers = _mcp_headers(info.get("headers"), role)
@@ -244,6 +266,36 @@ def build_config(model: str, relay: str, mcp_servers: Mapping[str, Mapping[str, 
     if servers:
         config["mcp_servers"] = servers
     return config, secrets
+
+
+def seed_memory(home: Path, source: str) -> Path:
+    """Put the memory folder ``source`` (a folder on this machine, as an artifact loaded to a path is) where the CLI
+    reads its memory: each Markdown file as a topic of the context's global scope, ``topics/<name>.md``, a nested one
+    named by its path (``a/b.md`` as ``a-b.md``) since topics sit directly under ``topics/``, and the folder's own
+    ``MEMORY.md`` as ``memory-index.md``, since the CLI writes the scope's MEMORY.md itself. Done once per context: the
+    CLI edits its topics as it runs, which a later turn's copy would undo."""
+    src = Path(source)
+    if not src.is_dir():
+        raise FileNotFoundError(f"memory_dir {source!r} is not a folder")
+    topics = home / MEMORY_TOPICS
+    marker = home / _MEMORY_SEEDED
+    if marker.exists():
+        return topics
+    topics.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for path in sorted(src.rglob("*.md")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(src)
+        name = _MEMORY_INDEX_TOPIC if relative == Path("MEMORY.md") else "-".join(relative.parts)
+        name = re.sub(r"[^a-z0-9._-]+", "-", name.lower())
+        shutil.copyfile(path, topics / name)
+        copied += 1
+    if not copied:
+        raise FileNotFoundError(f"memory_dir {source!r} holds no Markdown files")
+    marker.write_text(str(src))
+    logger.info(f"Seeded {copied} memory topic(s) from {src} into {topics}")
+    return topics
 
 
 def write_config(home: Path, config: Mapping[str, Any]) -> None:
@@ -279,7 +331,8 @@ _DROPPED_ENV = ("XAI_API_KEY", "GROK_API_KEY", "GROK_XAI_API_BASE_URL", "GROK_CO
 
 
 def cli_env(context_id: str, environ: Mapping[str, str] = os.environ, *, secrets: Mapping[str, str] | None = None,
-            urls: list[str] | None = None, armed: bool = False, web_tools: bool = True) -> dict[str, str]:
+            urls: list[str] | None = None, armed: bool = False, web_tools: bool = True,
+            memory: bool = False) -> dict[str, str]:
     """The CLI's environment for ``context_id``: this process's, with the context's GROK_HOME, ``_CLI_ENV``, the
     config's header values (``secrets``), and on an armed clock the egress proxy (``egress_env``) for what the CLI's
     commands and MCP clients reach, the env's MCP servers (``urls``) among them; its model calls go to the turn's relay
@@ -287,6 +340,9 @@ def cli_env(context_id: str, environ: Mapping[str, str] = os.environ, *, secrets
     starts reads the env's clock."""
     env = {name: value for name, value in environ.items() if name not in _DROPPED_ENV}
     env.update(_CLI_ENV, GROK_HOME=str(context_home(context_id)), **(secrets or {}))
+    if memory:
+        # Applied after _CLI_ENV, whose default is memory off: a task that asks for memory gets it.
+        env["GROK_MEMORY"] = "1"
     if not web_tools:
         env["GROK_BACKEND_SEARCH"] = "0"
     no_proxy = ",".join(dict.fromkeys(filter(None, ["127.0.0.1", "localhost", *(env.get("NO_PROXY") or "").split(",")])))
@@ -591,6 +647,11 @@ async def _run_grok(
     event_callback: Callable[[dict], None] | None = None,
     workspace: str = WORKSPACE_DIR,
     max_turns: int | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    model_settings: Mapping[str, Any] | None = None,
+    memory: bool = False,
+    memory_dir: str | None = None,
 ) -> GrokResult:
     """Run one ``grok`` headless run in ``workspace``: ``session_id``'s session, resumed (``-r``) once it exists and
     created under that id (``-s``) until then, or a new one. ``event_callback`` gets each event as the CLI
@@ -601,8 +662,12 @@ async def _run_grok(
         _record_attribution(project_id, task_id)
     schema = validate_output_format(output_format) if output_format is not None else None
     home = context_home(context_id)
-    config, secrets = build_config(model, relay, mcp_servers, provider_headers(os.environ, attribution), role)
+    memory = memory or memory_dir is not None
+    config, secrets = build_config(model, relay, mcp_servers, provider_headers(os.environ, attribution), role,
+                                   temperature=temperature, top_p=top_p, model_settings=model_settings, memory=memory)
     write_config(home, config)
+    if memory_dir is not None:
+        seed_memory(home, memory_dir)
     key = config["models"]["default"]
     turn_dir = home / "turns"
     turn_dir.mkdir(parents=True, exist_ok=True)
@@ -627,9 +692,9 @@ async def _run_grok(
         cmd += ["--json-schema", json.dumps(schema, separators=(",", ":"))]
     armed = clock_armed()
     env = cli_env(context_id, secrets=secrets, urls=[info["url"] for info in (mcp_servers or {}).values()],
-                  armed=armed, web_tools=web_tools)
+                  armed=armed, web_tools=web_tools, memory=memory)
     logger.info(f"Running grok (session={session}, resume={resume}, model={model}, key={key}, "
-                f"effort={effort}, ctx={context_id[:12]}, mcp={list((mcp_servers or {}).keys())})")
+                f"effort={effort}, temperature={temperature}, memory={memory}, ctx={context_id[:12]}, mcp={list((mcp_servers or {}).keys())})")
     parser = EventParser(event_callback, session)
     proc = await _started(asyncio.create_subprocess_exec(
         *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
