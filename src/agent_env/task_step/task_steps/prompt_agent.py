@@ -113,6 +113,10 @@ def _parse_structured_output(text: str) -> Optional[dict]:
     return last
 
 
+class _ConversationClosed(Exception):
+    """The store refused the turn because someone closed the conversation, so the message is not sent."""
+
+
 def _duplicates_prompt_text(parts: list[dict], prompt_text: Optional[str]) -> bool:
     """True when ``parts`` is exactly the single text part already persisted as
     ``PromptResponse.prompt_text`` — i.e. the first conversation turn of a
@@ -212,6 +216,7 @@ class PromptAgentTaskStep(TaskStep):
         output_format: Optional[dict[str, Any]] = None,
         max_thinking_tokens: Optional[int] = None,
         max_output_tokens: Optional[int] = None,
+        context_window: Optional[int] = None,
         effort: Optional[str] = None,
         harness: Optional[str] = None,
         agentenv_tools: Optional[list[str]] = None,
@@ -244,6 +249,9 @@ class PromptAgentTaskStep(TaskStep):
             self._validate_parts(parts)
         if max_conversation_turns < 1:
             raise ValueError("max_conversation_turns must be >= 1")
+        if context_window is not None and (isinstance(context_window, bool) or not isinstance(context_window, int)
+                                           or context_window <= 0):
+            raise ValueError(f"context_window must be a positive number of tokens, not {context_window!r}")
         if post_turn_hooks is not None:
             validate_hook_specs(post_turn_hooks)
         if model_params:
@@ -264,6 +272,7 @@ class PromptAgentTaskStep(TaskStep):
         self.output_format = output_format
         self.max_thinking_tokens = max_thinking_tokens
         self.max_output_tokens = max_output_tokens
+        self.context_window = context_window
         self.effort = effort
         self.harness = harness
         self.agentenv_tools = agentenv_tools
@@ -330,6 +339,7 @@ class PromptAgentTaskStep(TaskStep):
         base["output_format"] = self.output_format
         base["max_thinking_tokens"] = self.max_thinking_tokens
         base["max_output_tokens"] = self.max_output_tokens
+        base["context_window"] = self.context_window
         base["effort"] = self.effort
         base["harness"] = self.harness
         base["agentenv_tools"] = self.agentenv_tools
@@ -369,6 +379,7 @@ class PromptAgentTaskStep(TaskStep):
             output_format=data.get("output_format"),
             max_thinking_tokens=data.get("max_thinking_tokens"),
             max_output_tokens=data.get("max_output_tokens"),
+            context_window=data.get("context_window"),
             effort=data.get("effort"),
             harness=data.get("harness"),
             agentenv_tools=data.get("agentenv_tools"),
@@ -582,6 +593,7 @@ class PromptAgentTaskStep(TaskStep):
         overrides = context.metadata.get("user_overrides", {})
         max_thinking_tokens = overrides.get("agent_max_thinking_tokens") or self.max_thinking_tokens
         max_output_tokens = overrides.get("agent_max_output_tokens") or self.max_output_tokens
+        context_window = overrides.get("agent_context_window") or self.context_window
         max_turns = overrides.get("agent_max_turns") or self.max_turns
 
         card = agent.a2a_card or {}
@@ -589,6 +601,7 @@ class PromptAgentTaskStep(TaskStep):
             "model": model, "system_prompt": system_prompt, "effort": effort,
             "harness": harness, "max_turns": max_turns,
             "max_thinking_tokens": max_thinking_tokens, "max_output_tokens": max_output_tokens,
+            "context_window": context_window,
             "output_format": self.output_format, "timeout_seconds": self.timeout_seconds,
             "task_id": context.metadata.get("task_id"),
             "agentenv_tools": self.agentenv_tools,
@@ -596,6 +609,8 @@ class PromptAgentTaskStep(TaskStep):
             **A2AAgent.tool_settings(card),
         }
         desired_config = {k: v for k, v in desired_config.items() if v is not None}
+        if context_window is None and "context_window" in A2AAgent.nullable_config_fields(card):
+            desired_config["context_window"] = None
         model_params = get_config().get_model_params(self.model_params)
         if model_params:
             desired_config["model_params"] = model_params
@@ -653,22 +668,6 @@ class PromptAgentTaskStep(TaskStep):
             conversation_id = f"{self.context_id}-{run_component}-{len(run_component)}"
         else:
             conversation_id = solver_context_id
-        try:
-            conversation_store.create_conversation(
-                conversation_id=conversation_id,
-                task_instance_id=context.instance_id or "",
-                source_agent_name=self.user_agent_name,
-                target_agent_name=self.agent_name,
-            )
-        except DuplicateKeyError:
-            # reuse a pre-existing conversation on retry/resume (store raises agent_env.store.DuplicateKeyError, not pymongo's)
-            logger.info(f"Reusing existing conversation {conversation_id} on re-run")
-        context.metadata.setdefault("a2a_conversations", {})[self.id] = conversation_id
-        logger.info(
-            f"Started multi-turn conversation {conversation_id} (max {self.max_conversation_turns} turns) "
-            f"between {self.user_agent_name} and {self.agent_name}"
-        )
-
         current_user_parts = initial_parts
         clock_envs = [d for d in context.deployed_envs if d.supports(EXT_CLOCK_URI, "state")]
         # What comes due for the agent's role on these envs (notifications/v1) opens its next message.
@@ -715,6 +714,25 @@ class PromptAgentTaskStep(TaskStep):
         # Set by a user's done with a message: the agent answers it, then the conversation ends for this reason.
         end_after: Optional[str] = None
 
+        # A re-run under the same instance id (a retry) takes back the conversation its earlier run closed.
+        if conversation_store.reopen(conversation_id) is not None:
+            logger.info(f"Reusing existing conversation {conversation_id} on re-run")
+        else:
+            try:
+                conversation_store.create_conversation(
+                    conversation_id=conversation_id,
+                    task_instance_id=context.instance_id or "",
+                    source_agent_name=self.user_agent_name,
+                    target_agent_name=self.agent_name,
+                )
+            except DuplicateKeyError:  # another run created it after our reopen found none
+                conversation_store.reopen(conversation_id)
+        context.metadata.setdefault("a2a_conversations", {})[self.id] = conversation_id
+        logger.info(
+            f"Started multi-turn conversation {conversation_id} (max {self.max_conversation_turns} turns) "
+            f"between {self.user_agent_name} and {self.agent_name}"
+        )
+
         try:
             for turn in range(self.max_conversation_turns):
                 # `target_a2a_task_id` is the client A2A message id sent to the target
@@ -726,14 +744,16 @@ class PromptAgentTaskStep(TaskStep):
                 # The turn records the objects' own URLs, and only once the parts are ready to send, so an
                 # object the agent can't be sent leaves no turn waiting.
                 def record_turn() -> None:
-                    sent_to_target.update(_file_uris(current_user_parts))
-                    conversation_store.add_a2a_task(
+                    recorded = conversation_store.add_a2a_task(
                         conversation_id=conversation_id,
                         parts=current_user_parts,
                         a2a_task_id=target_a2a_task_id,
                         role="user",
                         **sent_clock,
                     )
+                    if recorded is None:
+                        raise _ConversationClosed()
+                    sent_to_target.update(_file_uris(current_user_parts))
                     # Turn 0 of a prompt-mode step re-sends exactly the text already
                     # persisted as PromptResponse.prompt_text; store a None placeholder
                     # instead of a second copy so the doc doesn't carry the prompt twice.
@@ -753,6 +773,13 @@ class PromptAgentTaskStep(TaskStep):
                             poll_interval_seconds=self.poll_interval_seconds, before_send=record_turn,
                             on_sent=live_turn.follow if live_turn else None,
                         )
+                    except _ConversationClosed:
+                        if turn == 0:
+                            raise RuntimeError(
+                                f"conversation {conversation_id} was closed before the first turn; "
+                                "nothing was sent to the agent") from None
+                        logger.info(f"Conversation {conversation_id} was closed before turn {turn+1}; ending multi-turn")
+                        break
                     except (TimeoutError, asyncio.CancelledError):
                         usage.cut_off(ModelRole.SOLVER)
                         raise
@@ -769,6 +796,7 @@ class PromptAgentTaskStep(TaskStep):
                     conversation_id=conversation_id,
                     parts=agent_response_parts,
                     role="agent",
+                    state=target_state,
                     **(await self._env_clock(clock_envs)),
                 )
 
@@ -857,6 +885,13 @@ class PromptAgentTaskStep(TaskStep):
             atif_copies.cancel()
             raise
         finally:
+            # Before any await, so a cancellation landing in this cleanup can't skip it.
+            try:
+                final_conv = conversation_store.get_conversation(conversation_id)
+                if final_conv and final_conv.get("status") == "active":
+                    conversation_store.mark_closed(conversation_id)
+            except Exception:
+                logger.warning(f"Could not close conversation {conversation_id}", exc_info=True)
             # On failure too, so a reader of the last turn knows no other follows.
             if live_turns is not None:
                 await live_turns.end()
@@ -864,10 +899,6 @@ class PromptAgentTaskStep(TaskStep):
             per_turn_trajectory_urls[index] = url
 
         await self._persist_env_trigger_state(context)
-
-        final_conv = conversation_store.get_conversation(conversation_id)
-        if final_conv and final_conv.get("status") == "active":
-            conversation_store.mark_closed(conversation_id)
 
         if trig_ext and triggers_registered:  # best-effort firing-log readback (provenance only; never fails the run)
             try:

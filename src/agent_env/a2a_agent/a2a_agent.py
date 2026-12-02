@@ -224,6 +224,21 @@ class A2AAgent:
         return {k: card[k] for k in ("builtin_tools", "peer_tools", "web_tools") if card.get(k) is not None}
 
     @staticmethod
+    def nullable_config_fields(card: dict) -> frozenset[str]:
+        """The agent-config fields whose schema on the card takes null, the unset value of such a field: a step that
+        leaves one unset sends null, so a value an earlier step set doesn't stay set on the agent."""
+        ext = A2AAgent.find_extension(card, A2AAgent.EXT_AGENT_CONFIG) or {}
+        request = (ext.get("params") or {}).get("methods", {}).get("set", {}).get("request", {})
+        properties = (request.get("schema") or {}).get("properties") or {}
+        return frozenset(name for name, schema in properties.items() if A2AAgent._takes_null(schema))
+
+    @staticmethod
+    def _takes_null(schema: dict) -> bool:
+        kind = schema.get("type")
+        return (kind == "null" or (isinstance(kind, list) and "null" in kind)
+                or any(isinstance(option, dict) and A2AAgent._takes_null(option) for option in schema.get("anyOf") or ()))
+
+    @staticmethod
     def negotiate_agent_config(card: dict, desired: dict) -> Optional[NegotiatedAgentConfig]:
         """Filter ``desired`` to the fields the card's agent-config extension accepts (capability negotiation)."""
         ext = A2AAgent.find_extension(card, A2AAgent.EXT_AGENT_CONFIG)

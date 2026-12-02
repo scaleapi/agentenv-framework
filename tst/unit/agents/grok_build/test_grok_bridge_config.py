@@ -168,3 +168,86 @@ def test_the_tool_ids_catalog_and_date_are_those_of_the_cli_the_image_pins():
     dockerfile = (Path(grok_bridge.__file__).parent / "Dockerfile").read_text()
 
     assert re.search(r"^ARG GROK_VERSION=(\S+)$", dockerfile, re.M).group(1) == grok_bridge.TOOLS_CLI_VERSION
+
+
+def test_temperature_and_top_p_go_on_the_models_table():
+    config, _ = grok_bridge.build_config("xai/grok-4.6", RELAY, None, {}, None, temperature=0.7, top_p=0.9)
+    assert config["model"]["grok-4.6"]["temperature"] == 0.7
+    assert config["model"]["grok-4.6"]["top_p"] == 0.9
+    config, _ = grok_bridge.build_config("xai/grok-4.6", RELAY, None, {}, None)
+    assert "temperature" not in config["model"]["grok-4.6"]
+
+
+def test_model_settings_replace_the_fallback_of_a_model_the_cli_doesnt_know_but_never_its_routing():
+    settings = {"context_window": 1_000_000, "system_prompt_label": "Claude Opus 5.5",
+                "reasoning_efforts": [{"value": "high", "default": True}], "base_url": "http://elsewhere"}
+    config, _ = grok_bridge.build_config("claude-opus-5-5", RELAY, None, {}, None, model_settings=settings)
+    entry = config["model"]["claude-opus-5-5"]
+    assert entry["context_window"] == 1_000_000 and entry["system_prompt_label"] == "Claude Opus 5.5"
+    assert entry["base_url"] == f"{RELAY}/v1" and entry["model"] == "claude-opus-5-5"
+    assert grok_bridge.effort_for("claude-opus-5-5", entry, "max") == "high"
+
+
+def test_memory_is_off_unless_asked_for(monkeypatch):
+    monkeypatch.setenv("GROK_MEMORY", "1")
+    assert grok_bridge.cli_env("c")["GROK_MEMORY"] == "0"
+    assert grok_bridge.cli_env("c", memory=True)["GROK_MEMORY"] == "1"
+    assert "memory" not in grok_bridge.build_config("xai/grok-4.6", RELAY, None, {}, None)[0]
+    assert grok_bridge.build_config("xai/grok-4.6", RELAY, None, {}, None, memory=True)[0]["memory"] == {"enabled": True}
+
+
+def test_a_memory_folder_becomes_the_global_scopes_topics_once_per_context(tmp_path):
+    source = tmp_path / "src"
+    (source / "notes").mkdir(parents=True)
+    (source / "MEMORY.md").write_text("index")
+    (source / "Pour Days.md").write_text("pours")
+    (source / "notes" / "old.md").write_text("old")
+    (source / "artifact.toml").write_text("not memory")
+    home = tmp_path / "home"
+    topics = grok_bridge.seed_memory(home, str(source))
+    assert topics == home / "memory-v2" / "global" / "topics"
+    assert sorted(path.name for path in topics.iterdir()) == ["memory-index.md", "notes-old.md", "pour-days.md"]
+    assert not (topics / "MEMORY.md").exists() and (topics / "memory-index.md").read_text() == "index"
+    (topics / "pour-days.md").write_text("the CLI's own edit")
+    grok_bridge.seed_memory(home, str(source))
+    assert (topics / "pour-days.md").read_text() == "the CLI's own edit"
+    with pytest.raises(FileNotFoundError):
+        grok_bridge.seed_memory(tmp_path / "other", str(tmp_path / "nope"))
+
+
+def test_memory_files_that_would_share_a_topic_name_are_refused_and_nothing_is_seeded(tmp_path):
+    source = tmp_path / "src"
+    (source / "a").mkdir(parents=True)
+    (source / "a" / "b.md").write_text("one")
+    (source / "a-b.md").write_text("two")
+    home = tmp_path / "home"
+    with pytest.raises(ValueError, match="a-b.md"):
+        grok_bridge.seed_memory(home, str(source))
+    assert not (home / grok_bridge.MEMORY_STATE[1]).exists()
+    (source / "a-b.md").unlink()
+    (source / "MEMORY.md").write_text("index")
+    (source / "Memory-Index.md").write_text("clash")
+    with pytest.raises(ValueError, match="memory-index.md"):
+        grok_bridge.seed_memory(home, str(source))
+
+
+def test_sampling_comes_from_the_steps_model_params_and_other_keys_are_left_out():
+    params = {"temperature": 0.7, "max_completion_tokens": 8000, "frequency_penalty": 0.1, "top_p": None}
+    assert grok_bridge.sampling_from_params(params) == {"temperature": 0.7, "max_completion_tokens": 8000}
+    assert grok_bridge.sampling_from_params(None) == {}
+
+
+def test_the_deploys_environment_gives_model_settings_by_model_and_a_memory_folder():
+    env = {"GROK_BUILD_MODEL_SETTINGS": '{"claude-opus-5-5": {"context_window": 1000000}}',
+           "GROK_BUILD_MEMORY_DIR": " /app/memory "}
+    assert grok_bridge.env_model_settings("claude-opus-5-5", env) == {"context_window": 1000000}
+    assert grok_bridge.env_model_settings("anthropic/claude-opus-5-5", env) == {"context_window": 1000000}
+    assert grok_bridge.env_model_settings("xai/grok-4.6", env) == {}
+    assert grok_bridge.env_model_settings("xai/grok-4.6", {}) == {}
+    assert grok_bridge.env_memory_dir(env) == "/app/memory" and grok_bridge.env_memory_dir({}) is None
+
+
+@pytest.mark.parametrize("raw", ["not json", "[1]", '{"m": 1}', '{"m": {"base_url": "x"}}'])
+def test_bad_environment_model_settings_are_refused(raw):
+    with pytest.raises(ValueError):
+        grok_bridge.env_model_settings("m", {"GROK_BUILD_MODEL_SETTINGS": raw})
