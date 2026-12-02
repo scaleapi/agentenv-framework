@@ -38,9 +38,10 @@ def posted(monkeypatch):
     return configs
 
 
-def _context(supported: list[str], overrides: dict | None = None) -> TaskStepContext:
+def _context(supported: list[str], overrides: dict | None = None, schema: dict | None = None) -> TaskStepContext:
+    request = {"supported": supported, **({"schema": schema} if schema else {})}
     card = {"capabilities": {"extensions": [{"uri": A2AAgent.EXT_AGENT_CONFIG, "params": {
-        "endpoint": "/ext/agent-config", "methods": {"set": {"request": {"supported": supported}}}}}]}}
+        "endpoint": "/ext/agent-config", "methods": {"set": {"request": request}}}}]}}
     context = TaskStepContext(instance_id="ti-1", metadata={"user_overrides": overrides} if overrides else {})
     context.deployed_agents.append(DeployedAgent(agent_name="solver", api_url="http://solver", a2a_url="http://solver",
                                                  a2a_card=card))
@@ -97,3 +98,15 @@ async def test_an_unset_setting_is_not_sent(posted, field, step_value, run_value
 def test_a_context_window_that_is_not_a_positive_token_count_is_refused(value):
     with pytest.raises(ValueError, match="context_window"):
         _step(context_window=value)
+
+
+@pytest.mark.parametrize(("window_schema", "sent"), [
+    ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, [50000, None]), ({"type": "integer"}, [50000, "unsent"])])
+@pytest.mark.asyncio
+async def test_a_later_step_that_leaves_the_window_unset_clears_it_where_the_card_takes_null(posted, window_schema,
+                                                                                             sent):
+    context = _context(["model", "context_window"], schema={"properties": {"context_window": window_schema}})
+    await _step(context_window=50000).execute(context)
+    await _step(id="q", model="m").execute(context)
+
+    assert [fields.get("context_window", "unsent") for fields in posted] == sent

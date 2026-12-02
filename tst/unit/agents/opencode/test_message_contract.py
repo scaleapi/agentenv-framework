@@ -9,6 +9,8 @@ import asyncio
 import pytest
 from agentenv_protocol.a2a_agent import Uploaded
 
+from agent_env.a2a_agent import A2AAgent
+
 from tst.unit.agents.opencode.agent import a2a_server, opencode_kit
 from tst.unit.agents.opencode.conftest import Harness, result
 
@@ -300,3 +302,15 @@ async def test_a_first_turn_cancelled_after_the_cli_named_its_session_keeps_it_f
         await oc.send(client, "two")
 
     assert [call["session_id"] for call in calls] == [None, "ses_started"]
+
+
+@pytest.mark.asyncio
+async def test_a_null_context_window_turns_off_the_window_an_earlier_config_set(oc, turns):
+    async with oc.client() as client:
+        assert (await client.post("/ext/agent-config", json={"context_window": 50000})).status_code == 200
+        await oc.send(client, "first", "ctx-1")
+        assert (await client.post("/ext/agent-config", json={"context_window": None})).status_code == 200
+        await oc.send(client, "second", "ctx-2")
+
+    assert "context_window" in A2AAgent.nullable_config_fields(oc.card)
+    assert [call["context_window"] for call in turns.calls] == [50000, None]

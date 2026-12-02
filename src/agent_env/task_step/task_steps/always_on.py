@@ -685,6 +685,8 @@ class _Run:
                    "task_id": ctx.metadata.get("task_id"), "agentenv_tools": step.agentenv_tools,
                    **A2AAgent.tool_settings(card)}
         desired = {k: v for k, v in desired.items() if v is not None}
+        if "context_window" not in desired and "context_window" in A2AAgent.nullable_config_fields(card):
+            desired["context_window"] = None
         self.max_turns = desired.get("max_turns")
         model_params = get_config().get_model_params(step.model_params)
         if model_params:

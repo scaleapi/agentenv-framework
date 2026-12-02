@@ -605,6 +605,8 @@ class PromptAgentTaskStep(TaskStep):
             **A2AAgent.tool_settings(card),
         }
         desired_config = {k: v for k, v in desired_config.items() if v is not None}
+        if context_window is None and "context_window" in A2AAgent.nullable_config_fields(card):
+            desired_config["context_window"] = None
         model_params = get_config().get_model_params(self.model_params)
         if model_params:
             desired_config["model_params"] = model_params
