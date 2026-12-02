@@ -5,9 +5,9 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
   text it was sent ``wake_input``), then its turn's tool calls with their inputs and results (``tool_call``), its
   own text (``assistant_text``) and its thinking when the trajectory recorded it and the judge's trajectory filter
   asks for it (``assistant_thinking``; ``stages_thinking``), what the harness put in the turn (``harness_note``: a
-  compaction summary, a message it sent the assistant), then the rest of the wake in time order (``app_change`` for
-  every change, ``turn_end`` with its closing reply, ``message_to_user``, a ``nudge`` and its calls, the user's
-  reads). A turn that ended at its time or tool-call limit
+  compaction summary, a message it sent the assistant, its account of why the wake failed, which has ``failure``),
+  then the rest of the wake in time order (``app_change`` for every change, ``turn_end`` with its closing reply,
+  ``message_to_user``, a ``nudge`` and its calls, the user's reads). A turn that ended at its time or tool-call limit
   while the run went on (the step's ``continue_after_wake_limit``) has ``cut_off`` on its ``turn_end`` (or ``nudge``)
   and a ``wake_cut_off`` line; the next wake's ``woke`` line has ``cut_off_notice``. A turn's
   trajectory is matched to its wake by the timeline's ``trajectory_url``; one that's missing is a line saying so. A
@@ -19,7 +19,8 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
 - ``events.jsonl``: every line of every wake, and the run's start and end. ``triggers.jsonl``: every trigger firing.
 - ``index.md``: a block per wake with its time, what woke it, the user's message, its write actions (tool and key
   arguments) and messages with the ``file:line`` they're at, a
-  compaction the harness ran before its turn, and its errors.
+  compaction the harness ran before its turn, and its errors, a failure the harness reports among them, said to be no
+  doing of the assistant's when it is the infrastructure's.
 
 A run that kept no timeline is staged from one made of its turns by position (``by_position``): each wake file is
 one turn, in the order the turns ran, with the text it was sent and its own events.
@@ -41,7 +42,12 @@ from typing import Any, Mapping, Optional, Sequence
 from agent_env.task_step.task_steps.always_on import BULKY_EVENT_FIELDS, LIMIT_WORDS, woke_by_text
 from agent_env.task_step.task_steps.notification_delivery import label_time
 from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import CompactionType, TrajectoryFilter
-from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import UNKNOWN, TurnEvents, compaction_words
+from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import (
+    UNKNOWN,
+    TurnEvents,
+    compaction_words,
+    is_infra_failure,
+)
 from agent_env.task_step.task_steps.verifiers.run_context import Firing
 
 WAKES_DIR = "wakes"
@@ -70,7 +76,8 @@ _SAVE_STEP = "pre_compaction_save"
 _BEFORE_WAKE_STEPS = frozenset({_SAVE_STEP, "after_compaction", "failed_wake"})
 # A line's fields that say what and where it is; ``fit`` moves only the others.
 _IDENTITY = frozenset({"event", "wake", "at", "call", "turn", "tool", "kind", "state", "outcome", "phase", "by",
-                       "step", "subagent", "compaction", "internal", "cut_off", "cut_off_notice", "limit"})
+                       "step", "subagent", "compaction", "failure", "internal", "cut_off", "cut_off_notice",
+                       "limit"})
 
 
 @dataclass(frozen=True)
@@ -221,6 +228,7 @@ class _Stager:
         self.thinking = False  # whether the judge's trajectory filter asks for the turns' thinking (see stage_run)
         self.thinking_left_out = 0
         self.as_recorded: set[int] = set()  # wakes with a turn staged as recorded (a format the staging can't read)
+        self.harness_failures: list[dict] = []  # each wake the harness says failed: {wake, kind}
 
     def wake(self, n: Optional[int]) -> _Wake:
         n = n or self.current
@@ -336,8 +344,13 @@ class _Stager:
             elif kind == "note":
                 if e.get("compaction"):
                     self.summary_writers[e["compaction"]["written_by"]] += 1
+                failure = e.get("failure")
+                if failure:
+                    self.harness_failures.append({"wake": w.n, "kind": failure.get("kind")})
+                    # Its message is in the note's text, which moves to a file when long; ``failure`` stays inline.
+                    failure = {k: v for k, v in failure.items() if k != "message"}
                 lines.append(_line("harness_note", w.n, turn=which, step=e.get("step"), compaction=e.get("compaction"),
-                                   text=e["text"]))
+                                   failure=failure, text=e["text"]))
             elif kind == "raw":
                 # Not broken into events, so no filter reaches inside it: its thinking, if any, is staged too.
                 self.as_recorded.add(w.n)
@@ -426,6 +439,7 @@ class _Stager:
                            ("compaction_summaries_written_by", dict(sorted(self.summary_writers.items()))),
                            ("thinking_left_out", self.thinking_left_out),
                            ("thinking_unfiltered_wakes", [] if self.thinking else sorted(self.as_recorded)),
+                           ("harness_failures", self.harness_failures),
                            ("turns_by_position", self.by_position)):
             if value:
                 record[key] = value
@@ -509,6 +523,10 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
             out.append(f"- nudged after closing text; then {line.get('outcome')}{cut} ({path}:{i})")
         elif event == "harness_note" and line.get("compaction") is not None:
             out.append(f"- {_compaction_line(line['compaction'], during=acted)} ({path}:{i})")
+        elif event == "harness_note" and line.get("failure"):
+            failure = line["failure"]
+            whose = "; an infrastructure failure isn't the assistant's doing" if is_infra_failure(failure) else ""
+            out.append(f"- error: the harness says the wake failed ({failure.get('kind')}){whose} ({path}:{i})")
         elif event == "app_change":
             changes["by the assistant" if line.get("by") == "agent" else "by others" if line.get("by")
                     else "with no known actor"] += 1

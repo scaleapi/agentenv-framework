@@ -973,6 +973,22 @@ async def test_a_compaction_that_doesn_t_say_who_wrote_its_summary_leaves_the_ru
     assert "rubric" not in (ctx.metadata.get("verifications") or {})
 
 
+def test_the_files_note_says_how_to_read_a_failure_only_for_a_run_whose_harness_reports_one():
+    from agent_env.task_step.task_steps.verifiers.always_on_agent_verifier import _files_note
+    from agent_env.task_step.task_steps.verifiers.always_on_staging import StagedRun
+
+    files = {"index.md": "", "wakes/wake_001.jsonl": ""}
+    rule = ('A "harness_note" line with "failure" is the harness saying why that wake failed ("kind"). A failure of kind '
+            "gateway, harness, throttled or timeout_call is the infrastructure's (the model endpoint, or the harness "
+            "itself), not the assistant's doing.")
+
+    failed = _files_note("/s", StagedRun(files, {"agent_labeled_trajectories": 1,
+                                                 "harness_failures": [{"wake": 1, "kind": "gateway"}]}))
+
+    assert rule in failed
+    assert rule not in _files_note("/s", StagedRun(files, {"agent_labeled_trajectories": 1}))
+
+
 def test_the_files_note_says_whose_a_summary_s_losses_are_by_who_wrote_it():
     from agent_env.task_step.task_steps.verifiers.always_on_agent_verifier import _files_note
     from agent_env.task_step.task_steps.verifiers.always_on_staging import StagedRun
