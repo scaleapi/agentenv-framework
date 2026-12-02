@@ -176,7 +176,10 @@ def _leaf(ref: EntityRef, holder: dict, leaf: str, trail: tuple[str, ...], inlin
     elif isinstance(value, list):
         for i, item in enumerate(value):
             if item is not None:
-                yield _site(ref, f"{path}[{i}]", value, i, None, inline_pins)
+                if ref.kind is EntityKind.ENV and isinstance(item, dict) and "id" in item:
+                    yield _site(ref, f"{path}[{i}].id", item, "id", None, inline_pins)
+                else:
+                    yield _site(ref, f"{path}[{i}]", value, i, None, inline_pins)
 
 
 def _site(ref: EntityRef, path: str, owner: dict | list, key: str | int, version_key: str | None,

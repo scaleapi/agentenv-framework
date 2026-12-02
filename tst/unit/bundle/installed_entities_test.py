@@ -408,13 +408,16 @@ CRM_STEPS = [{"id": "env", "type": "deploy_env", "env_id": "crm-x"},
               "depends_on": ["env"]}]
 
 
-def test_an_env_named_by_an_installed_alias_is_pulled_in_and_the_task_names_it_by_id(bundle_dir, tmp_path):
+@pytest.mark.parametrize("selection", ["crm-x", {"id": "crm-x", "interface": "cli"}])
+def test_an_env_named_by_an_installed_alias_is_pulled_in_and_the_task_names_it_by_id(bundle_dir, tmp_path, selection):
     kit = _kit(tmp_path, ENV_ALIASED)
 
-    plan = _plan(_task(bundle_dir, CRM_STEPS), kit)
+    steps = [CRM_STEPS[0], {**CRM_STEPS[1], "env_ids": [selection]}]
+    plan = _plan(_task(bundle_dir, steps), kit)
 
     assert (BundleKind.ENV, CRM) in _writes(plan)
-    assert _step(plan, "env")["env_id"] == CRM and _step(plan, "agent")["env_ids"] == [CRM]
+    expected = CRM if isinstance(selection, str) else {**selection, "id": CRM}
+    assert _step(plan, "env")["env_id"] == CRM and _step(plan, "agent")["env_ids"] == [expected]
     envs = plan.alias_uses[EntityKind.ENV]
     assert envs == {"crm-x": AliasUse("crm-x", CRM, "demo-dist's kit bundle", kind=EntityKind.ENV)}
     assert plan.alias_uses[EntityKind.AGENT] == {} and plan.store_refs == ()
