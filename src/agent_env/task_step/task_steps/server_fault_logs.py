@@ -93,17 +93,23 @@ async def _capture(entry: dict[str, Any], context: TaskStepContext, deployed: De
 
 
 def _keys(servers: list[BackingServer]) -> list[str]:
-    """Each server's key in ``services``: its name, ``website:<name>`` for a website an MCP server shares it with, and
-    the first free ``#2``, ``#3`` after it for each later server sharing it, so a named directive's server is bare."""
-    mcp = {s.environment_name for s in servers if s.mcp}
-    bases = [s.environment_name if s.mcp or s.environment_name not in mcp else f"website:{s.environment_name}"
-             for s in servers]
-    reserved, keys = set(bases), []
-    for base in bases:
+    """Each server's key in ``services``: its name if a named directive targets it (a name's first MCP server, else
+    its first server), else ``website:<name>`` (a website) or ``<name>``, numbered from ``#2`` until it is unused."""
+    targets: dict[str, BackingServer] = {}
+    for s in servers:
+        if s.environment_name not in targets or (s.mcp and not targets[s.environment_name].mcp):
+            targets[s.environment_name] = s
+    taken, keys = set(targets), []
+    for s in servers:
+        if targets[s.environment_name] is s:
+            keys.append(s.environment_name)
+            continue
+        base = s.environment_name if s.mcp else f"website:{s.environment_name}"
         key, n = base, 1
-        while key in keys or (key != base and key in reserved):
+        while key in taken:
             n += 1
             key = f"{base}#{n}"
+        taken.add(key)
         keys.append(key)
     return keys
 

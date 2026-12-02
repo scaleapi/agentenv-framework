@@ -451,9 +451,10 @@ async def test_a_website_keeps_its_name_unless_an_mcp_server_shares_it(monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key", ["mcp-mail", "mail"], ids=["mcp_servers", "websites"])
+@pytest.mark.parametrize(("key", "other"), [("mcp-mail", "mail#2"), ("mail", "website:mail")],
+                         ids=["mcp_servers", "websites"])
 async def test_a_multi_envs_app_named_like_its_gateways_server_keeps_its_own_log_beside_that_servers(
-        monkeypatch, tmp_path, key):
+        monkeypatch, tmp_path, key, other):
     env = Env(monkeypatch, tmp_path, {key: server("mail", FaultLogMixin, ForcedErrorsMixin)})
     env.servers[key].fired("mail_send")
     desk_mail = server("mail", FaultLogMixin, ForcedErrorsMixin)
@@ -468,16 +469,40 @@ async def test_a_multi_envs_app_named_like_its_gateways_server_keeps_its_own_log
     await capture_server_fault_logs(context, "solve")
 
     assert context.metadata["server_fault_logs"]["env-x"]["services"] == {
-        "mail": {"entry_count": 1, "dropped": 0}, "mail#2": {"entry_count": 0, "dropped": 4}}
+        "mail": {"entry_count": 1, "dropped": 0}, other: {"entry_count": 0, "dropped": 4}}
     assert load_server_fault_logs(context, "env-x")["mail"]["entries"][0]["tool"] == "mail_send"
 
 
-@pytest.mark.parametrize(("names", "keys"), [(["mail", "mail#2", "mail"], ["mail", "mail#2", "mail#3"]),
-                                             (["mail", "mail", "mail#2"], ["mail", "mail#3", "mail#2"])])
-def test_a_server_named_like_a_numbered_key_keeps_its_name_and_the_numbered_server_takes_the_next_free_one(names, keys):
-    servers = [*(BackingServer(name) for name in names), BackingServer("mail", mcp=False)]
+WEBSITE, MCP = False, True
 
-    assert sfl._keys(servers) == [*keys, "website:mail"]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("servers", "keys"), [
+    ([("mail", WEBSITE), ("website:mail", MCP), ("mail", MCP)], ["website:mail#2", "website:mail", "mail"]),
+    ([("mail", MCP), ("mail#2", MCP), ("mail", MCP)], ["mail", "mail#2", "mail#3"]),
+    ([("mail", MCP), ("mail", MCP), ("mail#2", MCP)], ["mail", "mail#3", "mail#2"]),
+    ([("mail", WEBSITE), ("mail", MCP), ("mail", WEBSITE)], ["website:mail", "mail", "website:mail#2"]),
+    ([("mail", WEBSITE), ("mail", WEBSITE), ("shop", WEBSITE)], ["mail", "website:mail", "shop"]),
+], ids=["a_name_like_a_website_key", "a_name_like_a_numbered_key_first", "a_name_like_a_numbered_key_last",
+        "websites_around_an_mcp_server", "two_websites"])
+async def test_each_server_has_its_own_key_and_a_names_key_is_the_server_its_named_directive_configures(
+        monkeypatch, servers, keys):
+    listed = [BackingServer(name, mcp=mcp) for name, mcp in servers]
+    names = list(dict.fromkeys(name for name, _ in servers))
+
+    async def backing_servers(*args: Any, **kwargs: Any) -> list[BackingServer]:
+        return listed
+
+    monkeypatch.setattr("agent_env.env.legacy_protocol.backing_servers", backing_servers)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *args, **kwargs: object())
+    step = ApplyServerConfigStep(id="arm", version=None, env_id="env-x", directives=[
+        {"service": name, "uri": SET_ERRORS_URI, "args": {}} for name in [*names, "*"]])
+    expanded = await step._expand_directives(DeployedGatewayEnv(env_id="env-x", env_version=1, gateway_url="http://gw",
+                                                                mcp_url="", sandbox_id="sb-env"))
+    targeted = {d.service: next(i for i, s in enumerate(listed) if s is target) for d, target, _ in expanded[:len(names)]}
+
+    assert sfl._keys(listed) == keys
+    assert targeted == {name: keys.index(name) for name in names}
 
 
 @pytest.mark.asyncio
