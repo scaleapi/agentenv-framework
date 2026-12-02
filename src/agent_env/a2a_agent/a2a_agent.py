@@ -320,6 +320,9 @@ class A2AAgent:
                 raise ValueError(f"Invalid environment variable name: {key!r}")
             if "\n" in value or "\r" in value:
                 raise ValueError(f"Environment variable {key!r} must not contain newlines")
+            # The CLIs' .env reader strips surrounding whitespace and quotes, so such a value wouldn't arrive as written.
+            if value != value.strip().strip('"').strip("'"):
+                raise ValueError(f"Environment variable {key!r} must not start or end with whitespace or quotes")
             env_text += f"{key}={value}\n"
         provider = build_sandbox_provider(deployed.sandbox_type) if deployed.sandbox_type else get_agent_sandbox_provider()
         sandbox = await provider.get_sandbox(deployed.sandbox_id)

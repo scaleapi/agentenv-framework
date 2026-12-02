@@ -292,7 +292,7 @@ class AddSkillsTaskStep(TaskStep):
                     f"CliArtifact '{cli_artifact_id}' not in context.installed_clis['{self.agent_name}']; "
                     f"ensure LoadArtifactTaskStep ran first with agent_name='{self.agent_name}'"
                 )
-            skills_to_add.append(_build_skill_for_installed_cli(cli_artifact_id, entry))
+            skills_to_add.append(await asyncio.to_thread(_build_skill_for_installed_cli, cli_artifact_id, entry))
 
         loaded_universes_by_id: dict[str, dict] = {
             e["id"]: e
