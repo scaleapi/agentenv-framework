@@ -2586,6 +2586,7 @@
      "compaction_summaries_written_by": {
       "assistant": 1
      },
+     "thinking_shown": true,
      "judge_reads": [
       {
        "batch": 1,
@@ -2677,6 +2678,7 @@
      "compaction_summaries_written_by": {
       "assistant": 1
      },
+     "thinking_shown": true,
      "judge_reads": [
       {
        "batch": 1,

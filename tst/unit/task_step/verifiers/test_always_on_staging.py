@@ -128,11 +128,16 @@ def test_the_agent_s_thinking_is_a_line_in_its_wake(run):
     (TrajectoryFilter(include_thinking=True), True),
     (TrajectoryFilter(include_thinking=False), False),
     (TrajectoryFilter(), False),                         # a filter's own default leaves thinking out
+    # A SCREENSHOT filter's include_* flags don't apply: the generic path hands an agent judge the trajectory as
+    # recorded, thinking and all, and so does this.
+    (TrajectoryFilter(compaction_type="screenshot"), True),
+    (TrajectoryFilter(compaction_type="screenshot", frame_strategy="per_criterion"), True),
 ])
 def test_the_agent_s_thinking_is_staged_only_when_the_judge_s_trajectory_filter_shows_it(run, trajectory_filter,
                                                                                           shown):
     """The generic path's rule (``keeps_thinking``), on both formats that record thinking: wake 2's Claude Code
-    thinking block and wake 4's PSI neutral harness reasoning parts, its save turn's and its own turn's."""
+    thinking block and wake 4's PSI neutral harness reasoning parts, its save turn's and its own turn's. The record
+    says which, filter or none."""
     timeline, turns = run
     turns[_url(timeline, 2)] = turn_events(json.dumps([{"type": "assistant", "message": {"content": [
         {"type": "thinking", "thinking": "Nina is allergic; ask before ordering.", "signature": "s"},
@@ -150,9 +155,40 @@ def test_the_agent_s_thinking_is_staged_only_when_the_judge_s_trajectory_filter_
     assert sum(line["event"] == "assistant_thinking" for line in lines(staged.files)) == (2 * 5 if shown else 0)
     assert all(any(t in text for text in staged.files.values()) is shown for t in thoughts)
     assert staged.record.get("thinking_left_out") == (None if shown else 5)
+    assert staged.record["thinking_shown"] is staged.thinking_shown is shown
+    assert as_recorded.record["thinking_shown"] is True
+    assert staged.unfiltered_wakes == [] and "thinking_unfiltered_wakes" not in staged.record
     # Everything else is staged as it is without a filter.
     assert [line for line in lines(staged.files) if line["event"] != "assistant_thinking"] == \
         [line for line in lines(as_recorded.files) if line["event"] != "assistant_thinking"]
+
+
+@pytest.mark.parametrize("trajectory_filter, unfiltered", [
+    (TrajectoryFilter(include_thinking=False), [2]),
+    (TrajectoryFilter(include_thinking=True), []),
+    (None, []),
+])
+def test_a_turn_staged_as_recorded_keeps_its_thinking_and_the_record_names_its_wake(run, trajectory_filter,
+                                                                                     unfiltered):
+    """A turn in a format the staging can't break into events (native OpenCode's here) is staged item by item as
+    recorded, its reasoning with it, whatever the filter says. With the thinking left out, the record names its wake,
+    so neither the entry nor the judge's note can claim the files hold none."""
+    timeline, turns = run
+    opencode = [{"type": "step_start", "part": {"id": "p1"}},
+                {"type": "reasoning", "part": {"text": "Nina is allergic; ask before ordering."}},
+                {"type": "text", "part": {"text": "Asking Nina."}}]
+    turns[_url(timeline, 2)] = turn_events(json.dumps(opencode))
+    assert turns[_url(timeline, 2)].format == "unknown"
+
+    staged = stage_run(timeline, turns, trajectory_filter=trajectory_filter)
+
+    wake2 = _lines(staged.files, "wakes/wake_002.jsonl")
+    assert [line["item"] for line in wake2 if line["event"] == "trajectory_item"] == opencode
+    assert staged.unfiltered_wakes == unfiltered
+    assert staged.record.get("thinking_unfiltered_wakes") == (unfiltered or None)
+    # Wake 4's PSI harness reasoning is still taken out when the filter leaves thinking out.
+    assert any(line["event"] == "assistant_thinking" for line in _lines(staged.files, "wakes/wake_004.jsonl")) \
+        is staged.thinking_shown
 
 
 def test_every_app_change_is_kept_with_its_whole_summary(run):

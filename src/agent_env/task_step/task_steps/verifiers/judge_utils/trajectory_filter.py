@@ -193,10 +193,18 @@ class TrajectoryFilter:
 
 
 def keeps_thinking(trajectory_filter: Optional[TrajectoryFilter]) -> bool:
-    """Whether a judge reading a trajectory through ``trajectory_filter`` is shown the model's thinking: with no filter
-    it reads the trajectory as recorded, thinking and all; with one, only when the filter sets ``include_thinking``.
-    Every reader that stages or renders a trajectory's thinking for a judge asks this, so they can't disagree."""
-    return trajectory_filter is None or trajectory_filter.include_thinking
+    """Whether ``trajectory_filter`` lets a judge see the model's thinking: with no filter the judge reads the
+    trajectory as recorded, thinking and all; a DEFAULT filter keeps it only when it sets ``include_thinking``; a
+    SCREENSHOT filter's ``include_*`` flags don't apply (``TrajectoryFilter``), so it leaves the thinking as recorded
+    (what text a SCREENSHOT judge gets is its ``trajectory_text``'s).
+
+    The readers that take a trajectory's thinking apart from the rest ask this: the DEFAULT compactions
+    (``compact_otel_trajectory``'s GenAI ``chat`` spans, ``compact_atif_trajectory``'s steps) and always_on staging.
+    What a reader can't take apart it passes through as recorded, thinking included whatever the filter says: spans
+    without GenAI attributes, which ``compact_otel_trajectory`` returns unfiltered, and a turn in a format always_on
+    staging can't read, staged as recorded."""
+    return (trajectory_filter is None or trajectory_filter.compaction_type != CompactionType.DEFAULT
+            or trajectory_filter.include_thinking)
 
 
 def compact_otel_trajectory(

@@ -406,7 +406,73 @@ async def test_the_judge_s_files_carry_the_assistant_s_thinking_only_when_its_tr
     staging = ctx.metadata["verifications"]["rubric"]["trajectory_staging"]
     assert staging.get("thinking_left_out") == (None if shown else 4)
     assert ('its thinking when it was recorded ("assistant_thinking"' in captured["prompt"]) is shown
-    assert ("the assistant's thinking is not in these files" in captured["prompt"]) is not shown
+    # One clause, not a second parenthetical after "which nobody saw)".
+    assert ('its own text ("assistant_text", which nobody saw), but not its thinking, which these files leave out; '
+            "then the rest of the wake" in captured["prompt"]) is not shown
+    assert staging["thinking_shown"] is shown
+    assert '"tool": "slow_search"' in next(text for path, text in sandbox.files.items()
+                                           if path.endswith("wakes/wake_004.jsonl"))
+
+
+@pytest.mark.asyncio
+async def test_with_thinking_left_out_the_judge_is_told_which_wakes_are_staged_as_recorded_thinking_and_all(
+        monkeypatch):
+    """Wake 2's turn is a native OpenCode trace, a format the staging can't break into events, so it is staged as
+    recorded, its reasoning with it. A filter that leaves thinking out takes wake 4's out, but the judge's note must
+    not tell it the files hold none: it names wake 2, and so does the entry."""
+    ctx, sandbox, sources = _staged_run(monkeypatch)
+    ends = [e for e in json.loads((RECORDED / "always_on_timeline.json").read_text())["timeline"]
+            if e["event"] == "agent_turn_end"]
+    sources[ends[1]["trajectory_url"]] = json.dumps([
+        {"type": "step_start", "part": {"id": "p1"}},
+        {"type": "reasoning", "part": {"text": "Nina is allergic, so I'll ask before ordering."}},
+        {"type": "text", "part": {"text": "Asking Nina."}}])
+    verifier = _verifier(use_agent_judge=True, use_trajectory=True, agent_name="judge",
+                         trajectory_filter={"include_thinking": False})
+    captured = _agent_judge(monkeypatch, verifier, sources)
+
+    await verifier.execute(ctx)
+
+    assert any("Nina is allergic, so I'll ask before ordering." in text for text in sandbox.files.values())
+    assert not any("Thinking about step 13." in text for text in sandbox.files.values())
+    prompt = captured["prompt"]
+    assert "but not its thinking, which these files leave out except in wake 2: a turn there is in a format they " \
+           "don't break into events, so it is staged as recorded (\"trajectory_item\" lines), with any thinking it " \
+           "holds; then the rest of the wake" in prompt
+    assert "which these files leave out;" not in prompt
+    staging = ctx.metadata["verifications"]["rubric"]["trajectory_staging"]
+    assert staging["thinking_shown"] is False and staging["thinking_unfiltered_wakes"] == [2]
+    assert staging["not_compacted"][0]["wake"] == 2 and staging["not_compacted"][0]["format"] == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trajectory_filter, ignored", [
+    # What PSI always_on tasks store: a filter's defaults, but for a SCREENSHOT-only knob.
+    ({"include_thinking": False, "action_log_max_lines": 200}, "{'action_log_max_lines': 200}"),
+    ({"include_thinking": True, "include_tool_call_results": False, "include_response": False},
+     "{'include_tool_call_results': False, 'include_response': False}"),
+    ({"include_thinking": False}, None),
+    (None, None),
+])
+async def test_a_trajectory_filter_setting_the_staged_files_dont_read_is_logged(monkeypatch, caplog,
+                                                                              trajectory_filter, ignored):
+    """The staged files read only whether the filter shows the thinking; a setting set away from its default that
+    they don't read is named in the log, never silently dropped, and stages nothing differently."""
+    ctx, sandbox, sources = _staged_run(monkeypatch)
+    verifier = _verifier(use_agent_judge=True, use_trajectory=True, agent_name="judge",
+                         **({"trajectory_filter": trajectory_filter} if trajectory_filter else {}))
+    _agent_judge(monkeypatch, verifier, sources)
+
+    with caplog.at_level("WARNING", logger="agent_env.task_step.task_steps.verifiers.always_on_agent_verifier"):
+        await verifier.execute(ctx)
+
+    warned = [r.getMessage() for r in caplog.records if "don't apply to them" in r.getMessage()]
+    if ignored is None:
+        assert warned == []
+    else:
+        assert warned == [f"Verifier 'rubric': an always_on run's staged files read only whether its trajectory "
+                          f"filter shows the assistant's thinking (compaction_type, include_thinking); these "
+                          f"settings of it don't apply to them: {ignored}"]
     assert '"tool": "slow_search"' in next(text for path, text in sandbox.files.items()
                                            if path.endswith("wakes/wake_004.jsonl"))
 

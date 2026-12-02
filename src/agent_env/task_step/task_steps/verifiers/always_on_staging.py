@@ -80,6 +80,19 @@ class StagedRun:
     files: dict[str, str]
     record: dict
 
+    @property
+    def thinking_shown(self) -> bool:
+        """Whether the judge's trajectory filter shows the turns' thinking (``keeps_thinking``): staged as
+        ``assistant_thinking`` lines when it does, else left out (the record's ``thinking_left_out`` counts it). A
+        record without it was staged before the filter was read, thinking and all."""
+        return self.record.get("thinking_shown", True)
+
+    @property
+    def unfiltered_wakes(self) -> list[int]:
+        """With the thinking left out, the wakes with a turn staged as recorded (``trajectory_item`` lines: a format
+        the staging can't break into events), whose thinking, if they hold any, is still in the files."""
+        return self.record.get("thinking_unfiltered_wakes", [])
+
 
 @dataclass
 class _Wake:
@@ -114,8 +127,10 @@ def stage_run(timeline: Sequence[dict], turns: Mapping[str, Optional[TurnEvents]
     the env's changes (urn:agentenv:changes/v1) record them. Given, each app_change line carries its own (one not there
     is counted in the record's ``app_change_values``) and is filed where it happened (the module's docstring); not
     given, neither happens. ``trajectory_filter``: the judge's, as the run resolves it; a turn's thinking is staged
-    only when it shows it (``keeps_thinking``: no filter, or ``include_thinking``), else left out and counted in the
-    record's ``thinking_left_out``."""
+    only when it shows it (``keeps_thinking``), which the record's ``thinking_shown`` says, else left out and counted
+    in its ``thinking_left_out``. A turn in a format the staging can't read is staged as recorded whatever the filter
+    says; with the thinking left out, the record names its wake (``thinking_unfiltered_wakes``). That is all the
+    staging reads of the filter: its other settings don't apply to these files."""
     stager = _Stager(turns, max((e.get("n") or 0 for e in timeline if e.get("event") == "wake"), default=0))
     stager.thinking = keeps_thinking(trajectory_filter)
     stager.by_position = by_position
@@ -194,6 +209,7 @@ class _Stager:
         self.summary_writers: Counter = Counter()  # compactions by who wrote their summary (``written_by``)
         self.thinking = True  # whether the judge's trajectory filter shows the turns' thinking (see stage_run)
         self.thinking_left_out = 0
+        self.as_recorded: set[int] = set()  # wakes with a turn staged as recorded (a format the staging can't read)
 
     def wake(self, n: Optional[int]) -> _Wake:
         n = n or self.current
@@ -312,6 +328,8 @@ class _Stager:
                 lines.append(_line("harness_note", w.n, turn=which, step=e.get("step"), compaction=e.get("compaction"),
                                    text=e["text"]))
             elif kind == "raw":
+                # Not broken into events, so no filter reaches inside it: its thinking, if any, is staged too.
+                self.as_recorded.add(w.n)
                 lines.append(_line("trajectory_item", w.n, turn=which, item=e["event"]))
         staged = sum(len(_dumps(line).encode()) for line in lines) + side
         self.raw_bytes += events.raw_bytes
@@ -396,9 +414,11 @@ class _Stager:
                            ("agent_labeled_trajectories", self.labelled),
                            ("compaction_summaries_written_by", dict(sorted(self.summary_writers.items()))),
                            ("thinking_left_out", self.thinking_left_out),
+                           ("thinking_unfiltered_wakes", [] if self.thinking else sorted(self.as_recorded)),
                            ("turns_by_position", self.by_position)):
             if value:
                 record[key] = value
+        record["thinking_shown"] = self.thinking
         if self.change_values is not None:
             record["app_change_values"] = {"found": self.change_values_found, "missing": self.change_values_missing}
         return StagedRun(self.files, record)
