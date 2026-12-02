@@ -190,11 +190,38 @@ class _Runner(Runner):
 def test_an_error_following_the_runs_still_stops_the_runner(monkeypatch, local_stores):
     runner = _Runner(status_error=RuntimeError("run index unreachable"))
     local_stores.set_runner(runner)
+    monkeypatch.setattr(submitted_runs, "OUTAGE_SECONDS", 0)
 
     result = _invoke(monkeypatch, _Task(), "task", "run", "--id", "t")
 
     assert isinstance(result.exception, RuntimeError)
     assert runner.stopped
+
+
+class _Blips(_Runner):
+    """Its run index can't be read for the first ``blips`` polls, as when the network drops for a moment."""
+
+    def __init__(self, blips, **kwargs):
+        super().__init__(**kwargs)
+        self.blips, self.polls = blips, 0
+
+    async def status(self, run_id):
+        self.polls += 1
+        if self.polls <= self.blips:
+            raise ConnectionError("nodename nor servname provided, or not known")
+        return self.records[run_id]
+
+
+def test_a_network_blip_reading_the_runs_doesnt_end_them(monkeypatch, local_stores):
+    runner = _Blips(blips=3)
+    local_stores.set_runner(runner)
+    monkeypatch.setattr(submitted_runs, "POLL_SECONDS", 0.01)
+
+    result = _invoke(monkeypatch, _Task(), "task", "run", "--id", "t")
+
+    assert result.exit_code == 0, result.output
+    assert "retrying for up to" in result.output and "Reading the runs again" in result.output
+    assert runner.polls > 3 and runner.stopped
 
 
 def test_a_first_ctrl_c_lets_the_runner_finish_stopping(monkeypatch, local_stores):

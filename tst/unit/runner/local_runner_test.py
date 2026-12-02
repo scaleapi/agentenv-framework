@@ -694,3 +694,60 @@ async def test_conformance(case, local_stores, monkeypatch):
         await case(runner)
     finally:
         await runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_the_network_kept_up_is_terminated_on_a_retry(monkeypatch, caplog):
+    """A network drop that ended the run often fails its teardown too: the sandbox is tried again until it goes."""
+    from agent_env.runner import local_runner
+    from agent_env.task.teardown import TORN_DOWN_KEY, RecordedSandbox, TeardownReport
+    from agent_env.task_step.context import TaskStepContext
+
+    vm = RecordedSandbox("sb-vm", "modal_vm", "env")
+    tries = []
+
+    async def teardown_run(context):
+        return TeardownReport(failed=((vm, "ConnectError: nodename nor servname provided"),))
+
+    async def terminate(sandbox):
+        tries.append(sandbox.sandbox_id)
+        if len(tries) < 2:
+            raise ConnectionError("nodename nor servname provided")
+        return False
+
+    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(local_runner, "terminate", terminate)
+    monkeypatch.setattr(LocalRunner, "RETRY_WAITS_SECONDS", (0, 0, 0))
+    context = TaskStepContext(metadata={"instance_id": "inst-1"})
+
+    with caplog.at_level("WARNING"):
+        await LocalRunner._tear_down("run-1", context)
+
+    assert tries == ["sb-vm", "sb-vm"]
+    assert context.metadata[TORN_DOWN_KEY] == ["sb-vm"]
+    assert "may still be up" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_what_a_teardown_couldnt_close_is_named_with_the_command_that_does(monkeypatch, caplog):
+    from agent_env.runner import local_runner
+    from agent_env.task.teardown import RecordedSandbox, TeardownReport
+    from agent_env.task_step.context import TaskStepContext
+
+    vm, judge = RecordedSandbox("sb-vm", "modal_vm", "env"), RecordedSandbox("sb-judge", "modal", "agent")
+
+    async def teardown_run(context):
+        return TeardownReport(failed=((vm, "ConnectError"),), left=(judge,))
+
+    async def terminate(sandbox):
+        raise ConnectionError("still offline")
+
+    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(local_runner, "terminate", terminate)
+    monkeypatch.setattr(LocalRunner, "RETRY_WAITS_SECONDS", (0, 0))
+
+    with caplog.at_level("WARNING"):
+        await LocalRunner._tear_down("run-1", TaskStepContext(metadata={"instance_id": "inst-1"}))
+
+    assert "2 sandbox(es) may still be up: sb-vm, sb-judge" in caplog.text
+    assert "agent-env task teardown --instance inst-1 --force" in caplog.text
