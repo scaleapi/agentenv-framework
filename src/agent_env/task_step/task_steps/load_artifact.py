@@ -24,7 +24,7 @@ from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.store.base import NotFoundError
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
-from agent_env.task_step.task_steps.deploy_agent import bound_deployment
+from agent_env.task_step.task_steps import deploy_agent
 from agent_env.utils.paths import validate_relative_filename
 
 #: What each load records in ``context.metadata``, one entry per load naming its target (``agent_name``, ``env_id``, ...).
@@ -434,7 +434,7 @@ class LoadArtifactTaskStep(TaskStep):
 
         deployed = None
         if self.env_id is not None:
-            deployed = bound_deployment(context, self.env_id, env_step_id=self.env_step_id, step_id=self.id)
+            deployed = deploy_agent.bound_deployment(context, self.env_id, env_step_id=self.env_step_id, step_id=self.id)
             if deployed is None:
                 raise StepContextError(f"Env '{self.env_id}' not found in context.deployed_envs")
 

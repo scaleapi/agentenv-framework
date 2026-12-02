@@ -7,6 +7,8 @@ from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar, Optional
 
 import httpx
+from agentenv_protocol import client as protocol_v1
+from agentenv_protocol.computer.card import COMPUTER
 from agentenv_protocol.a2a_agent import (
     AGENT_CONFIG_V1,
     BuiltinTools,
@@ -19,6 +21,8 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
 from agent_env.a2a_agent import protocol
+from agent_env.a2a_agent.a2a_agent import A2AAgent, DEFAULT_A2A_PORT, unwritten_local_agent
+from agent_env.artifact.artifacts.cli import CliArtifact
 from agent_env.a2a_agent.object_transfer import (
     REPLY_TIMEOUT_SECONDS,
     TRANSFER_TIMEOUT_SECONDS,
@@ -31,10 +35,16 @@ from agent_env.a2a_agent.object_transfer import (
 from agent_env.a2a_agent.staging import StagedObjectStore, transfer_store
 from agent_env.config import ConfigError, get_config
 from agent_env.config.model import ModelRole, endpoint_host, run_api_key, run_endpoint
-from agent_env.env.env import DeployedEnv, DeployedSandboxEnv, Env
+from agent_env.env.env import DeployedEnv, DeployedSandboxEnv, Env, require_gateway_url, website_child
+from agent_env.env.envs.mcp_server import MCPServerEnv
+from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.gateway import AGENT_ENV_ROLE_HEADER
+from agent_env.env.gateway.constants import (
+    AGENT_ENV_CLI_SERVICES_HEADER,
+    DEFAULT_ROLE,
+    EXT_CLI_INTERFACE_URI,
+)
 from agent_env.providers.sandbox_providers.local_docker.provider import host_url_for
-from agent_env.a2a_agent.a2a_agent import DEFAULT_A2A_PORT, unwritten_local_agent
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
     reachable_url,
@@ -45,7 +55,8 @@ from agent_env.task_step.context import DeployedAgent, StepContextError, TaskSte
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
-from agent_env.task_step.task_steps.mcp_cli_builder.codegen import ROLE_ENV_VAR
+from agent_env.task_step.task_steps.mcp_cli_builder.codegen import ROLE_ENV_VAR, VIA_ENV_VAR
+from agent_env.task_step.task_steps.add_skills import _build_skill_for_installed_cli
 from agent_env.attribution import deploy_attribution
 from agent_env.store.base import NotFoundError
 from agent_env.store.ids import is_local_id
@@ -88,9 +99,15 @@ def _mcp_add_body(mcp_ext: dict, url: str, headers: dict | None, card_name: str 
 def _choose_mcp_url(agent, env) -> str:
     """The env's MCP URL, as reachable from wherever the agent runs. An env outside our sandboxes is at a URL this
     machine reaches."""
+    url = env.mcp_url
     if not isinstance(env, DeployedSandboxEnv):
-        return host_url_for(env.mcp_url, agent.sandbox_type)
-    return reachable_url(env.mcp_url, from_sandbox_type=env.sandbox_type, to_sandbox_type=agent.sandbox_type)
+        return host_url_for(url, agent.sandbox_type)
+    return reachable_url(url, from_sandbox_type=env.sandbox_type, to_sandbox_type=agent.sandbox_type)
+
+
+def _mcp_children(env: DeployedEnv) -> list[protocol_v1.ChildEnv]:
+    return [child for child in protocol_v1.children(env.environment_card or {})
+            if not website_child(child) or child.find_extension(COMPUTER) is not None]
 
 
 def live_mcp_url(env_id: str) -> str:
@@ -206,7 +223,7 @@ class DeployAgentTaskStep(TaskStep):
         self,
         id: str,
         version: Optional[int],
-        env_ids: Optional[list[str]] = None,
+        env_ids: Optional[list[str | dict[str, str]]] = None,
         env_step_id: Optional[str] = None,
         a2a_agent_id: Optional[str] = None,
         a2a_agent_version: Optional[int] = None,
@@ -239,7 +256,19 @@ class DeployAgentTaskStep(TaskStep):
         agent_changelog_object_url: Optional[str] = None,
     ):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
-        self.env_ids = env_ids or []
+        self.env_ids: list[str] = []
+        self._env_interfaces: list[str | None] = []
+        for entry in env_ids or []:
+            if isinstance(entry, str):
+                self.env_ids.append(entry)
+                self._env_interfaces.append(None)
+            elif (isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
+                  and entry.get("interface") in ("mcp", "cli")):
+                self.env_ids.append(entry["id"])
+                self._env_interfaces.append(entry["interface"])
+            else:
+                raise ValueError(f'env_ids entries must be an id or {{"id": "<id>", "interface": "mcp"|"cli"}}, '
+                                 f"not {entry!r}")
         self.env_step_id = env_step_id
         self.a2a_agent_id = a2a_agent_id
         self.a2a_agent_version = a2a_agent_version
@@ -286,7 +315,8 @@ class DeployAgentTaskStep(TaskStep):
 
     def to_dict(self) -> dict:
         base = super().to_dict()
-        base["env_ids"] = self.env_ids
+        base["env_ids"] = [env_id if interface is None else {"id": env_id, "interface": interface}
+                           for env_id, interface in zip(self.env_ids, self._env_interfaces)]
         base["env_step_id"] = self.env_step_id
         base["a2a_agent_id"] = self.a2a_agent_id
         base["a2a_agent_version"] = self.a2a_agent_version
@@ -446,8 +476,12 @@ class DeployAgentTaskStep(TaskStep):
         min_disk = agent.metadata.get("min_disk_size_gb")
         agent_disk_size_gb = max(requested_disk or 0, min_disk or 0) or None
         env_vars = {**(self.env_vars or {}), **self._model_endpoint(context)}
+        default_env_vars = getattr(agent, "default_env_vars", {})
+        # The step's own env_vars, then its role, then the agent's default: the order the agent's env gets them in.
+        cli_role = (self.env_vars.get(ROLE_ENV_VAR) or self.role or default_env_vars.get(ROLE_ENV_VAR)
+                    or DEFAULT_ROLE)
         if self.role is not None:
-            env_vars.setdefault(ROLE_ENV_VAR, self.role)  # the generated MCP CLI sends its role from here
+            env_vars.setdefault(ROLE_ENV_VAR, cli_role)
 
         resolved_sandbox_type = user_overrides.get("agent_sandbox") or self.sandbox_type
         deploy_kwargs = {"env_vars": env_vars if env_vars else None}
@@ -478,7 +512,9 @@ class DeployAgentTaskStep(TaskStep):
 
         mcp_ext = A2AAgent.find_extension(card, A2AAgent.EXT_MCP_CONFIG)
         registrations: list[tuple[str, dict]] = []
-        for env_id in self.env_ids:
+        cli_installations: list[tuple[DeployedEnv, dict]] = []
+        env_interfaces: dict[str, dict[str, str]] = {}
+        for env_id, interface in zip(self.env_ids, self._env_interfaces):
             deployed_env = env_deployments[env_id]
             if deployed_env is not None:
                 url = _choose_mcp_url(deployed, deployed_env)
@@ -488,9 +524,56 @@ class DeployAgentTaskStep(TaskStep):
             else:
                 url = host_url_for(live_mcp_url(env_id), deployed.sandbox_type)
                 card_name = None
+            endpoints = [(url, card_name, sandbox_request_headers_for_url(url))]
+            cli_services = []
+            names = [child.known_as for child in _mcp_children(deployed_env)] if deployed_env is not None else []
+            env_interfaces[env_id] = {name: "mcp" for name in names or [card_name or env_id]}
+            if interface == "cli":
+                if deployed_env is None:
+                    logger.info("Env %s has no deployment for CLI installation; falling back to MCP", env_id)
+                else:
+                    cli_refs, interfaces = self._cli_interfaces(deployed_env)
+                    env_interfaces[env_id] = interfaces
+                    cli_installations.extend((deployed_env, ref) for ref in cli_refs)
+                    if "mcp" in interfaces.values() and mcp_ext is None:
+                        raise StepContextError(f"Agent '{self.agent_name}' needs MCP configuration for env '{env_id}' fallback services")
+                    if "cli" in interfaces.values() and mcp_ext is None:
+                        logger.info("Agent %s has no MCP configuration; env %s's gateway tools are not registered",
+                                    self.agent_name, env_id)
+                        endpoints = []
+                    elif "cli" in interfaces.values():
+                        if protocol_v1.find_extension(deployed_env.environment_card or {}, EXT_CLI_INTERFACE_URI) is None:
+                            raise StepContextError(f"Env '{env_id}' gateway does not support CLI interfaces; deploy an updated gateway")
+                        cli_services = [name for name, selected in interfaces.items() if selected == "cli"]
             if mcp_ext:
-                body = _mcp_add_body(mcp_ext, url, sandbox_request_headers_for_url(url), card_name, self.role)
-                registrations.append((env_id, body))
+                for url, name, headers in endpoints:
+                    if cli_services:
+                        headers = {**headers, AGENT_ENV_CLI_SERVICES_HEADER: ",".join(cli_services)}
+                    body = _mcp_add_body(mcp_ext, url, headers, name, self.role)
+                    if cli_services and not card_request_accepts(_mcp_add_request(mcp_ext), body):
+                        raise StepContextError(f"Agent '{self.agent_name}' cannot carry MCP CLI-services headers for env '{env_id}'")
+                    registrations.append((env_id, body))
+
+        # One install per artifact, so every reference to it must agree on its version and gateway; and every CLI
+        # lands in /opt/cli/<command_name>/, so two artifacts can't share a command name.
+        cli_targets: dict[str, tuple[CliArtifact, str]] = {}
+        command_owners: dict[str, str] = {}
+        for deployed_env, cli_ref in cli_installations:
+            gateway_url = reachable_url(require_gateway_url(deployed_env, "Installing a CliArtifact"),
+                                        from_sandbox_type=deployed_env.sandbox_type, to_sandbox_type=deployed.sandbox_type)
+            artifact = await asyncio.to_thread(CliArtifact.get, cli_ref["id"], cli_ref.get("version"))
+            previous = cli_targets.get(artifact.id)
+            if previous is not None and previous[0].version != artifact.version:
+                raise StepContextError(f"CLI artifact '{artifact.id}' is needed at versions {previous[0].version} and "
+                                       f"{artifact.version}; one agent installs one version of it")
+            if previous is not None and previous[1] != gateway_url:
+                raise StepContextError(f"CLI artifact '{artifact.id}' is needed against different gateways "
+                                       f"('{previous[1]}' and '{gateway_url}'); one agent cannot install it for both envs")
+            owner = command_owners.setdefault(artifact.command_name, artifact.id)
+            if owner != artifact.id:
+                raise StepContextError(f"CLI artifacts '{owner}' and '{artifact.id}' both install the command "
+                                       f"'{artifact.command_name}'; one would overwrite the other")
+            cli_targets[artifact.id] = (artifact, gateway_url)
 
         identity_payload: dict[str, str] = {"name": self.agent_name}
         if self.agent_description is not None:
@@ -528,9 +611,11 @@ class DeployAgentTaskStep(TaskStep):
         identity = A2AAgent.negotiate_agent_config(card, identity_payload)
         if self.role is not None:
             carried_by = [via for via, carried in (
-                (f"{AGENT_ENV_ROLE_HEADER} on the MCP registrations",
-                 any(AGENT_ENV_ROLE_HEADER in body.get("headers", {}) for _, body in registrations)),
+                ("role headers on the MCP registrations",
+                 any(body.get("headers", {}).get(AGENT_ENV_ROLE_HEADER) == self.role
+                     for _, body in registrations)),
                 (A2AAgent.EXT_AGENT_CONFIG, identity is not None and "role" in identity.fields),
+                (ROLE_ENV_VAR + " on the installed CLIs", bool(cli_installations) and cli_role == self.role),
             ) if carried]
             if not carried_by:
                 # Before the first request to the agent, so a role that cannot reach the env is never registered or recorded.
@@ -595,6 +680,11 @@ class DeployAgentTaskStep(TaskStep):
             await self._apply_agent_changelog(a2a_url, card, context, sandbox_type=deployed.sandbox_type,
                                               headers=deployed.control_headers)
 
+        installed_clis = dict((context.metadata.get("installed_clis") or {}).get(self.agent_name) or {})
+        for deployed_env, cli_ref in cli_installations:
+            artifact, gateway_url = cli_targets[cli_ref["id"]]
+            await self._install_env_cli(context, deployed, deployed_env, artifact, gateway_url, installed_clis, cli_role)
+
         if self.enable_agent_changelog:
             await self._configure_agent_changelog(
                 a2a_url, card, context, expires_in=resolved_ttl, sandbox_type=deployed.sandbox_type,
@@ -620,7 +710,47 @@ class DeployAgentTaskStep(TaskStep):
         # An agent deployed while a clock is armed follows it, as sync_env_clock had every agent then.
         from agent_env.a2a_agent.clock import follow_armed_clocks
         await follow_armed_clocks(context, context.deployed_agents[-1])
+        if cli_installations:
+            context.metadata.setdefault("installed_clis", {}).setdefault(self.agent_name, {}).update(installed_clis)
+        context.metadata.setdefault("env_interfaces", {}).setdefault(self.agent_name, {}).update(env_interfaces)
         return context
+
+    def _cli_interfaces(self, deployed_env: DeployedEnv) -> tuple[list[dict], dict[str, str]]:
+        env = Env.get(deployed_env.env_id, deployed_env.env_version)
+        servers = env.mcp_server_envs if isinstance(env, MultiEnv) else [env]
+        cli_refs = list(env.metadata.get("cli_artifacts") or []) if isinstance(env, MultiEnv) else []
+        interfaces = {}
+        for server in servers:
+            name = getattr(server, "environment_name", None) or (deployed_env.environment_card or {}).get("name") or env.id
+            cli_ref = server.metadata.get("cli_artifact") if isinstance(server, MCPServerEnv) else None
+            interfaces[name] = "cli" if cli_ref else "mcp"
+            if cli_ref:
+                cli_refs.append(cli_ref)
+            else:
+                logger.info("Env %s service %s has no CLI artifact; falling back to MCP", env.id, name)
+        children = _mcp_children(deployed_env) if isinstance(env, MultiEnv) else []
+        extra_children = [child for child in children if child.known_as not in interfaces]
+        for child in extra_children:
+            interfaces[child.known_as] = "mcp"
+            logger.info("Env %s service %s has no CLI artifact; falling back to MCP", env.id, child.known_as)
+        return cli_refs, interfaces
+
+    async def _install_env_cli(self, context: TaskStepContext, agent, env: DeployedEnv, artifact: CliArtifact, gateway_url: str,
+                               installed: dict[str, dict], role: str) -> None:
+        if artifact.id in installed:
+            return
+        clock = next((c for c in reversed(context.metadata.get("clock_configurations") or [])
+                      if c.get("env_id") == env.env_id and "env_get_time_url" in c
+                      and c.get("deploy_step_id", (env.metadata or {}).get("deploy_step_id"))
+                      == (env.metadata or {}).get("deploy_step_id")), {})
+        cli_env_vars = {ROLE_ENV_VAR: role, VIA_ENV_VAR: "cli"}
+        if clock.get("timezone"):
+            cli_env_vars["AGENT_ENV_USER_TIMEZONE"] = clock["timezone"]
+        install_path = await A2AAgent.install_cli(agent, artifact, gateway_url, env_vars=cli_env_vars)
+        entry = {"version": artifact.version, "install_path": install_path, "command_name": artifact.command_name}
+        await A2AAgent.add_skill(agent, await asyncio.to_thread(_build_skill_for_installed_cli, artifact.id, entry))
+        installed[artifact.id] = entry
+        logger.info("Installed CLI %s for agent %s", artifact.id, self.agent_name)
 
     def _model_endpoint(self, context: TaskStepContext) -> dict[str, str]:
         """The agent's ``LITELLM_API_KEY`` and ``LITELLM_BASE_URL`` in this run: this step's ``step_params`` over the
