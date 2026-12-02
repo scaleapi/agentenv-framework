@@ -106,6 +106,7 @@ class Env(httpx.AsyncBaseTransport):
         quiet_conversations(monkeypatch)
         self.agent = httpx.ASGITransport(app=self._agent_app(calls, agent_fails))
         self.requests: list[str] = []
+        self.gateways: dict[str, dict[str, httpx.AsyncBaseTransport]] = {}
         route_clients(monkeypatch, self)
         monkeypatch.setattr("agent_env.env.env.Env.get", lambda *args, **kwargs: object())
 
@@ -131,12 +132,13 @@ class Env(httpx.AsyncBaseTransport):
         if request.url.host in self.apps:
             return await self.apps[request.url.host].handle_async_request(request)
         self.requests.append(f"{request.method} {request.url.path}")
+        apps = self.gateways.get(request.url.host, self.apps)
         key, _, rest = request.url.path.removeprefix("/svc/").partition("/")
-        if not request.url.path.startswith("/svc/") or key not in self.apps:
+        if not request.url.path.startswith("/svc/") or key not in apps:
             return httpx.Response(404, request=request)
         forwarded = httpx.Request(request.method, request.url.copy_with(path=f"/{rest}"), headers=request.headers,
                                   content=await request.aread())
-        return await self.apps[key].handle_async_request(forwarded)
+        return await apps[key].handle_async_request(forwarded)
 
     async def context(self, **metadata: Any) -> TaskStepContext:
         return TaskStepContext(instance_id="ti-1", deployed_envs=[await self.record("env-x", self.servers)],
@@ -445,6 +447,28 @@ async def test_a_website_keeps_its_name_unless_an_mcp_server_shares_it(monkeypat
     assert context.metadata["server_fault_logs"]["env-x"]["services"] == {
         "mail": {"entry_count": 0, "dropped": 0}, "website:mail": {"entry_count": 0, "dropped": 3},
         "shop": {"entry_count": 0, "dropped": 5}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["mcp-mail", "mail"], ids=["mcp_servers", "websites"])
+async def test_a_multi_envs_app_named_like_its_gateways_server_keeps_its_own_log_beside_that_servers(
+        monkeypatch, tmp_path, key):
+    env = Env(monkeypatch, tmp_path, {key: server("mail", FaultLogMixin, ForcedErrorsMixin)})
+    env.servers[key].fired("mail_send")
+    desk_mail = server("mail", FaultLogMixin, ForcedErrorsMixin)
+    desk_mail.dropped = 4
+    env.gateways["desk.test"] = {key: httpx.ASGITransport(app=desk_mail.create_app().streamable_http_app())}
+    desktop = dataclasses.replace(await env.record("desk", [key]), gateway_url="http://desk.test",
+                                  environment_card_url=f"http://desk.test{WELL_KNOWN_PATH}")
+    context = await env.context(server_config_changes=[{"env_id": "env-x", "service": "mail"}])
+    context.deployed_envs[0] = dataclasses.replace(context.deployed_envs[0],
+                                                   child_envs={"desktop": dataclasses.asdict(desktop)})
+
+    await capture_server_fault_logs(context, "solve")
+
+    assert context.metadata["server_fault_logs"]["env-x"]["services"] == {
+        "mail": {"entry_count": 1, "dropped": 0}, "mail#2": {"entry_count": 0, "dropped": 4}}
+    assert load_server_fault_logs(context, "env-x")["mail"]["entries"][0]["tool"] == "mail_send"
 
 
 @pytest.mark.asyncio
