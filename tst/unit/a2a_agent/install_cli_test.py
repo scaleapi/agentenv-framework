@@ -48,11 +48,13 @@ async def test_extra_env_vars_share_the_gateway_env_file(monkeypatch, cli, targe
 @pytest.mark.parametrize("env_vars", [
     {"": "x"}, {"1NAME": "x"}, {"A-B": "x"}, {"A=B": "x"}, {"A B": "x"}, {"Å": "x"},
     {"NAME\n": "x"}, {"NAME": "x\ny"}, {"NAME": "x\ry"}, {"NAME": "x\r\ny"},
+    {"NAME": " x"}, {"NAME": "x\t"}, {"NAME": "'secret'"}, {"NAME": '"secret"'}, {"NAME": "secret'"},
 ])
 async def test_invalid_env_vars_are_refused_before_sandbox_access(monkeypatch, cli, env_vars):
     provider = AsyncMock()
     monkeypatch.setattr(sandbox_provider, "get_agent_sandbox_provider", provider)
-    with pytest.raises(ValueError, match="Invalid environment variable name|must not contain newlines"):
+    with pytest.raises(ValueError, match="Invalid environment variable name|must not contain newlines|"
+                                         "must not start or end with whitespace or quotes"):
         await A2AAgent.install_cli(SimpleNamespace(), cli, "https://gateway", env_vars=env_vars)
 
     provider.assert_not_called()
