@@ -124,6 +124,12 @@ def _overlapping_survivors(
     )
 
 
+def _own_retry(step: "TaskStep") -> Optional[RetryConfig]:
+    """The ``retry_config`` a task gave ``step``, not a type default a task put on it."""
+    retry_config = getattr(step, "retry_config", None)
+    return retry_config if retry_config is not None and not retry_config.implied else None
+
+
 def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskStep"]:
     """Round-trip each step through its own to_dict/from_dict with ``<key>``
     seed placeholders replaced in every string leaf, in one left-to-right pass
@@ -393,11 +399,16 @@ class Task:
 
     def retry_config_of(self, step: TaskStep) -> Optional[RetryConfig]:
         """The retry this task runs ``step`` with: its own ``retry_config``, else its type's default unless this task
-        takes none (``implied_retries``)."""
-        retry_config = getattr(step, "retry_config", None)
-        if retry_config is not None and not retry_config.implied:
-            return retry_config
-        return self._implied.get(step.id)
+        takes none (``implied_retries``). A seeded run works its defaults out from its seeded steps."""
+        return _own_retry(step) or self._implied.get(step.id)
+
+    def _run_implied_retries(self, steps: list[TaskStep]) -> dict[str, RetryConfig]:
+        """The defaults a run of ``steps`` takes: this task's own, or, for a run whose seed rebuilt its steps (ids and
+        resume points with their placeholders filled in), those the seeded steps imply. Kept per run, never on the task,
+        so concurrent runs with different seeds don't share them."""
+        if steps is self.steps or not self.implied_retries:
+            return self._implied
+        return self._implied_retry_configs(steps)
 
     @staticmethod
     def _implied_retry_configs(steps: list[TaskStep]) -> dict[str, RetryConfig]:
@@ -700,6 +711,7 @@ class Task:
         """
         from agent_env.task import store as _store
 
+        implied = self._run_implied_retries(steps)
         index_of = {s.id: i for i, s in enumerate(steps)}
         active_ids = set(state.step_by_id)
 
@@ -835,7 +847,7 @@ class Task:
                         if first_error is None:
                             first_error, first_error_step_id = exc, step_id
                         continue
-                    retry_cfg = self.retry_config_of(step_obj)
+                    retry_cfg = _own_retry(step_obj) or implied.get(step_obj.id)
                     if (retry_cfg is not None and retry_counts.get(step_id, 0) < retry_cfg.max_retries
                             and not isinstance(exc, VerifierNotPassingError)):
                         retryable.append((step_obj, retry_cfg, exc))
