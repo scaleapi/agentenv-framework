@@ -127,6 +127,34 @@ function main(): void {
     );
   }
 
+  // An always_on step's turns name their wake: a nudge sits beside the wakes in the per-turn list, so turn 2 is wake
+  // 1's nudge; a turn whose upload failed still counts its wake. A run recorded before turns named their wake reads
+  // by turn alone.
+  {
+    const run = runTrajectoryUrls({
+      agent_trajectory_object_url: 'obj://w/2.json',
+      target_agent_per_turn_trajectory_object_urls: ['obj://w/1.json', 'obj://w/1n.json', null, 'obj://w/2.json'],
+      target_agent_per_turn_trajectories: [
+        { format: null, atif: null, wake: 1, nudge: false },
+        { format: null, atif: null, wake: 1, nudge: true },
+        { format: null, atif: null, wake: 2, nudge: false },
+        { format: null, atif: null, wake: 3, nudge: false },
+      ],
+    });
+    assert(
+      run.map(r => `${r.turn}:${r.wake}/${r.wakes}${r.nudge ? ' nudge' : ''}`).join('|') ===
+        '1:1/3|2:1/3 nudge|4:3/3',
+      'each turn carries its wake and the run\'s wake count, a nudge marked',
+    );
+    assert(
+      runTrajectoryUrls({
+        target_agent_per_turn_trajectory_object_urls: ['obj://w/1.json'],
+        target_agent_per_turn_trajectories: [{ format: null, atif: null }],
+      })[0]?.wake === undefined,
+      'a turn whose record names no wake has none',
+    );
+  }
+
   if (failures > 0) {
     console.error(`\n${failures} assertion(s) failed`);
     process.exit(1);

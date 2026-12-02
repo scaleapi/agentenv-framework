@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional, TypedDict
+from typing import Any, Literal, NotRequired, Optional, TypedDict
 
 from agentenv_protocol import client as protocol_v1
 
@@ -277,17 +277,23 @@ class TurnTrajectory(TypedDict):
     that url, as its answer named it (None from an agent that names none), and its atif/1 copy, None when the run
     doesn't prescribe atif/1. In a run that prescribes atif/1 to an agent that offers it, the url is the copy's
     document and the format ``atif/1``; a turn whose copy couldn't be had, or whose copy's media didn't all arrive, has
-    its native trajectory there instead."""
+    its native trajectory there instead. An always_on step's turn also says which it is, since its per-turn lists hold
+    a wake's nudge turn beside the wakes and turn k need not be wake k: ``wake``, the wake it is part of, and ``nudge``,
+    True for the short turn the step gives a wake that ended on closing text alone. Other steps' turns have neither."""
 
     format: Optional[str]
     atif: Optional[AtifRecord]
+    wake: NotRequired[int]
+    nudge: NotRequired[bool]
 
 
 def turn_trajectories(records: Optional[list[dict[str, Any]]]) -> Optional[list[TurnTrajectory]]:
-    """Stored per-turn records as TurnTrajectory, an older record's ``native_format`` read as its format."""
+    """Stored per-turn records as TurnTrajectory, an older record's ``native_format`` read as its format, and an
+    always_on turn's ``wake`` and ``nudge`` kept when it has them."""
     if records is None:
         return None
-    return [TurnTrajectory(format=record.get("format", record.get("native_format")), atif=record.get("atif"))
+    return [TurnTrajectory(format=record.get("format", record.get("native_format")), atif=record.get("atif"),
+                           **{key: record[key] for key in ("wake", "nudge") if key in record})
             for record in records]
 
 

@@ -216,7 +216,8 @@ async def test_a_run_that_prescribes_nothing_reads_native_and_names_no_turn_in_t
     assert seen["copies"] == [] and seen["native"]
     assert response.target_agent_per_turn_trajectory_object_urls == [
         f"file:///store/native-{task_id}.json" for task_id in seen["native"]]
-    assert response.target_agent_per_turn_trajectories == [{"format": "shots/1", "atif": None}] * len(seen["native"])
+    assert [{k: r[k] for k in ("format", "atif")} for r in response.target_agent_per_turn_trajectories] == [
+        {"format": "shots/1", "atif": None}] * len(seen["native"])
     ends = [e for e in rig.stored(context)["timeline"] if e["event"] in ("agent_turn_end", "nudge")]
     assert ends and all("turn" not in e and "trajectory_format" not in e for e in ends)
 
@@ -246,3 +247,22 @@ async def test_the_prompt_response_holds_every_wakes_trajectory_in_wake_order_no
     assert stored["agent_trajectory_s3_uri"] == wakes[-1]
     legacy_only = {k: v for k, v in stored.items() if not k.endswith(("_object_url", "_object_urls"))}
     assert PromptResponse.from_dict(legacy_only).trajectory_object_urls() == wakes
+
+
+@pytest.mark.asyncio
+async def test_each_turn_says_which_wake_it_is_and_a_nudge_is_marked_so_turn_k_is_not_read_as_wake_k(monkeypatch,
+                                                                                                       tmp_path):
+    """The per-turn lists hold a wake's nudge turn beside the wakes, so the second turn here is wake 1's nudge, not
+    wake 2: each turn's record names its wake, and marks a nudge, through a stored round trip."""
+    _reads(monkeypatch)
+    rig = Rig(monkeypatch, tmp_path, agent=_nudged)
+    await rig.arm()
+    rig.triggers(rig.notify_at("alert-10", "2026-11-10T14:00:00Z", "Sam: any news?"))
+    context = await rig.run(rig.step(max_wakes=2), _offering(rig, prescribed=False))
+
+    [response] = context.prompt_responses
+    turns = [(r["wake"], r["nudge"]) for r in response.target_agent_per_turn_trajectories]
+    assert turns == [(1, False), (1, True), (2, False)]
+    assert len(response.target_agent_per_turn_trajectory_object_urls) == 3
+    stored = PromptResponse.from_dict(response.to_dict()).target_agent_per_turn_trajectories
+    assert [(r["wake"], r["nudge"]) for r in stored] == turns

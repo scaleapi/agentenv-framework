@@ -7,6 +7,8 @@ export interface TrajectoryUrlKeys {
   agent_trajectory_object_url?: unknown;
   target_agent_per_turn_trajectory_s3_uris?: unknown;
   target_agent_per_turn_trajectory_object_urls?: unknown;
+  /** Each turn's record, beside the per-turn urls; an always_on step's says which wake the turn is part of. */
+  target_agent_per_turn_trajectories?: unknown;
 }
 
 /** The response's last available trajectory, if it has one: its last turn's, or the latest earlier turn's when the
@@ -31,11 +33,37 @@ export function perTurnTrajectoryUrls(
 }
 
 /** One of a run's trajectories: its url, and the 1-based turn it is the trajectory of among `turns` turns (both
- *  undefined for a response that keeps no per-turn list). */
+ *  undefined for a response that keeps no per-turn list). An always_on step's turn also has `wake`, the wake it is
+ *  part of, among `wakes` (the run's last wake that recorded a turn), and `nudge` for the short turn the step gives a
+ *  wake that ended on closing text alone: its per-turn list holds nudges beside the wakes, so turn k needn't be wake k.
+ *  A run recorded before turns named their wake has none of the three. */
 export interface RunTrajectory {
   url: string;
   turn?: number;
   turns?: number;
+  wake?: number;
+  wakes?: number;
+  nudge?: boolean;
+}
+
+/** Turn `index` (0-based) of a per-turn list of `count`: its 1-based turn, and its wake when its record names one. */
+export function turnAt(
+  pr: TrajectoryUrlKeys | null | undefined,
+  index: number,
+  count: number,
+): Omit<RunTrajectory, 'url'> {
+  const records = Array.isArray(pr?.target_agent_per_turn_trajectories)
+    ? (pr.target_agent_per_turn_trajectories as unknown[])
+    : [];
+  const wakeOf = (record: unknown): number | undefined => {
+    const wake = (record as { wake?: unknown } | null)?.wake;
+    return typeof wake === 'number' ? wake : undefined;
+  };
+  const record = records[index] as { nudge?: unknown } | null | undefined;
+  const wake = wakeOf(record);
+  if (wake === undefined) return { turn: index + 1, turns: count };
+  const wakes = Math.max(...records.map(r => wakeOf(r) ?? 0));
+  return { turn: index + 1, turns: count, wake, wakes, nudge: record?.nudge === true };
 }
 
 /** Every trajectory of the response, in turn order: each turn's, skipping the turns that stored none and repeats (an
@@ -50,7 +78,7 @@ export function runTrajectoryUrls(
   perTurn.forEach((url, index) => {
     if (url && !seen.has(url)) {
       seen.add(url);
-      out.push({ url, turn: index + 1, turns: perTurn.length });
+      out.push({ url, ...turnAt(pr, index, perTurn.length) });
     }
   });
   const last = trajectoryUrl(pr);

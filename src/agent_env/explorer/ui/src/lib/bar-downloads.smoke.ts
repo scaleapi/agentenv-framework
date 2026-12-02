@@ -195,6 +195,53 @@ function main(): void {
     assert(run?.turnPicker?.label === 'Trajectory (3 turns)', 'the picker counts the run\'s turns');
   }
 
+  // An always_on run whose turns name their wake: its per-turn list holds wake 1's nudge beside the wakes, so its
+  // second turn is that nudge, not wake 2. Each wake is labelled by its wake, the nudge as a nudge.
+  {
+    const records = [
+      { format: 'shots/1', atif: null, wake: 1, nudge: false },
+      { format: 'shots/1', atif: null, wake: 1, nudge: true },
+      { format: 'shots/1', atif: null, wake: 2, nudge: false },
+      { format: 'shots/1', atif: null, wake: 3, nudge: false },
+    ];
+    const [run] = buildBarDownloads(
+      [
+        {
+          agent_trajectory_s3_uri: 'obj://w/3',
+          target_agent_per_turn_trajectory_s3_uris: ['obj://w/1', 'obj://w/1n', 'obj://w/2', 'obj://w/3'],
+          target_agent_per_turn_trajectories: records,
+          step_id: 'week',
+          model: 'm',
+        },
+      ],
+    );
+    assert(
+      run?.label === 'Trajectory (wake 3 of 3)' && run.title === 'Download Trajectory, wake 3 of 3 (m)',
+      'an always_on run\'s button names its last wake, not its fourth turn',
+    );
+    assert(
+      run?.turnPicker?.turns.map(t => `${t.label}=${t.objectUrl}`).join('|') ===
+        'wake 1 of 3=obj://w/1|nudge after wake 1=obj://w/1n|wake 2 of 3=obj://w/2|wake 3 of 3=obj://w/3',
+      'the picker labels each wake by its wake and the nudge as a nudge, so turn 2 is not read as wake 2',
+    );
+    assert(run?.turnPicker?.label === 'Trajectory (3 wakes)', 'the picker counts the run\'s wakes, not its turns');
+
+    const [nudgedLast] = buildBarDownloads(
+      [
+        {
+          agent_trajectory_s3_uri: 'obj://w/1n',
+          target_agent_per_turn_trajectory_s3_uris: ['obj://w/1', 'obj://w/1n'],
+          target_agent_per_turn_trajectories: records.slice(0, 2),
+          step_id: 'week',
+        },
+      ],
+    );
+    assert(
+      nudgedLast?.label === 'Trajectory (nudge after wake 1)',
+      'a run whose last turn was a nudge names it as one',
+    );
+  }
+
   // A multi-turn prompt_agent step (a user-sim conversation of 20 turns) beside a single-turn step: two entries, not 21.
   {
     const turns = Array.from({ length: 20 }, (_, i) => `obj://chat/${i + 1}`);

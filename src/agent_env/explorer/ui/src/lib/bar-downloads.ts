@@ -11,6 +11,7 @@ import {
   perTurnTrajectoryUrls,
   runTrajectoryUrls,
   trajectoryUrl,
+  turnAt,
 } from './trajectory-url';
 
 /** The subset of a prompt-response the bar needs to label a trajectory. */
@@ -47,9 +48,21 @@ export interface BarDownload extends BarDownloadFile {
   turnPicker?: BarDownloadTurnPicker;
 }
 
-/** Which turn a trajectory is: "turn k of n", or "last available" for a response url the per-turn list lacks. */
+/** Which turn a trajectory is: an always_on step's by its wake, "wake k of n" or "nudge after wake k" (its turns
+ *  count nudges too, so turn k needn't be wake k); any other's "turn k of n"; "last available" for a response url the
+ *  per-turn list lacks. */
 function turnLabel(run: RunTrajectory): string {
+  if (run.wake !== undefined) {
+    return run.nudge ? `nudge after wake ${run.wake}` : `wake ${run.wake} of ${run.wakes}`;
+  }
   return run.turn !== undefined ? `turn ${run.turn} of ${run.turns}` : 'last available';
+}
+
+/** The picker's count: an always_on run's wakes, else its turns. Several runs means the per-turn list named at least
+ *  one, so the first run has the counts. */
+function turnCount(run: RunTrajectory): string {
+  const [n, noun] = run.wakes !== undefined ? [run.wakes, 'wake'] : [run.turns, 'turn'];
+  return `${n} ${noun}${n === 1 ? '' : 's'}`;
 }
 
 /** The trajectory a response's own download gets: its `agent_trajectory` url (the last available one), placed at the
@@ -60,14 +73,14 @@ function mainTrajectory(pr: TrajectoryUrlKeys, runs: RunTrajectory[]): RunTrajec
   if (!url) return runs[runs.length - 1]!;
   const perTurn = perTurnTrajectoryUrls(pr) ?? [];
   const index = perTurn.lastIndexOf(url);
-  return index >= 0 ? { url, turn: index + 1, turns: perTurn.length } : { url };
+  return index >= 0 ? { url, ...turnAt(pr, index, perTurn.length) } : { url };
 }
 
 /** Build the bar's download list from a run's prompt responses: one entry per response that has a trajectory.
  *  Trajectories are labelled by step_id, else prompt_id, else "Trajectory N"; a single response gets the bare
  *  "Trajectory". A response whose turns stored several distinct trajectories (a multi-turn prompt_agent step, an
  *  always_on step's wakes) downloads its last available trajectory, its label naming that turn, e.g. "Trajectory
- *  (turn 7 of 7)", and carries a turn picker with every turn's. Turns that share one document (an atif/1 run) are one
+ *  (turn 7 of 7)", or for an always_on step "Trajectory (wake 7 of 7)", and carries a turn picker with every turn's. Turns that share one document (an atif/1 run) are one
  *  trajectory, so that response gets a plain entry. Responses with no URI are dropped. */
 export function buildBarDownloads(
   promptResponses: BarDownloadTrajectory[],
@@ -103,8 +116,7 @@ export function buildBarDownloads(
       title: `Download ${name}, ${turnLabel(main)}${model}`,
       objectUrl: main.url,
       turnPicker: {
-        // Several runs means the per-turn list named at least one, so the first run has its turn count.
-        label: `${name} (${runs[0]!.turns} ${runs[0]!.turns === 1 ? 'turn' : 'turns'})`,
+        label: `${name} (${turnCount(runs[0]!)})`,
         title: `Download one turn of ${name}`,
         turns,
       },
