@@ -53,3 +53,40 @@ def test_a_put_that_fails_after_uploading_its_files_can_be_retried(local_stores,
         CliArtifact.put("hello-cli", command_name="hello", entrypoint="bin/hello", files=cli_files)
 
     assert CliArtifact.put("hello-cli", command_name="hello", entrypoint="bin/hello", files=cli_files).version == 1
+
+
+@pytest.mark.parametrize("source", ["folder", "listing"])
+def test_a_cli_exposes_its_own_versions_root_skill(local_stores, cli_files, tmp_path, source):
+    skill_md = "---\nname: greeting-workflow\ndescription: Use the greeting CLI.\n---\nRun hello.\n"
+    (tmp_path / "SKILL.md").write_text(skill_md)
+    cli_files["SKILL.md"] = tmp_path / "SKILL.md"
+    kwargs = {"cli_dir": tmp_path} if source == "folder" else {"files": cli_files}
+    first = CliArtifact.put("hello-cli", command_name="hello", entrypoint="bin/hello", **kwargs)
+    (tmp_path / "SKILL.md").write_text(skill_md.replace("Run hello.", "Run hello twice."))
+    second = CliArtifact.put("hello-cli", command_name="hello", entrypoint="bin/hello", **kwargs)
+
+    assert CliArtifact.get(first.id, first.version).get_skill_md() == skill_md
+    assert CliArtifact.get(second.id, second.version).get_skill_md() == skill_md.replace("Run hello.", "Run hello twice.")
+
+
+def test_a_cli_without_a_root_skill_returns_none(local_stores, cli_files, tmp_path):
+    (tmp_path / "lib/SKILL.md").write_text("not the CLI skill")
+    cli = CliArtifact.put("hello-cli", command_name="hello", entrypoint="bin/hello", cli_dir=tmp_path)
+
+    assert cli.get_skill_md() is None
+
+
+@pytest.mark.parametrize("skill_md, problem", [
+    ("# Instructions", "must begin with a YAML frontmatter"),
+    ("---\nname: greeting\n---\nBody", "'description' is required"),
+    ("---\ndescription: Greeting\n---\nBody", "'name' is required"),
+    ("---\nname: Greeting\ndescription: Greeting\n---\nBody", "does not match the spec"),
+    ("---\nname: greeting\ndescription: 42\n---\nBody", "'description' is required"),
+    ("---\n- greeting\n---\nBody", "must be a YAML mapping"),
+])
+def test_an_invalid_cli_skill_is_refused_before_upload(local_stores, cli_files, tmp_path, skill_md, problem):
+    (tmp_path / "SKILL.md").write_text(skill_md)
+    with pytest.raises(ValueError, match=problem):
+        CliArtifact.put("hello-cli", command_name="hello", entrypoint="bin/hello", cli_dir=tmp_path)
+
+    assert list(local_stores.get_object_store().list_at(local_stores.get_object_store().object_url(""))) == []

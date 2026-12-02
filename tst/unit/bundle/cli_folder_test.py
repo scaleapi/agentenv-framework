@@ -5,10 +5,12 @@ refused before any write when it couldn't be installed as written."""
 import json
 
 import pytest
+import tomli_w
 
 from agent_env.artifact import CliArtifact
 from agent_env.bundle import BundleError
 from agent_env.bundle.materialize import materialize
+from agent_env.entity.export import FolderExport
 from agent_env.store.routing import namespace_routing
 from tst.unit.bundle._support import layout, local_store, plan_of
 
@@ -150,4 +152,40 @@ def test_a_cli_folder_that_couldnt_be_installed_as_written_is_refused_before_any
     layout(bundle_dir, {**FILES, "artifacts/hello/artifact.toml": toml, **extra})
 
     assert problem in _problems(bundle_dir)
+    assert not local_store().path.exists()
+
+
+def test_a_cli_skill_roundtrips_through_a_bundle_folder(bundle_dir):
+    skill_md = '---\nname: greeting-workflow\ndescription: "Greeting: use hello."\n---\nRun hello.\n'
+    layout(bundle_dir, {**FILES, "artifacts/hello/SKILL.md": skill_md})
+    _run(bundle_dir)
+    with namespace_routing():
+        cli = CliArtifact.get(CLI)
+        assert cli.get_skill_md() == skill_md
+        exported = bundle_dir.parent / "roundtrip"
+        toml = cli.to_toml(FolderExport(exported / "artifacts/hello"))
+    layout(exported, {"artifacts/hello/artifact.toml": tomli_w.dumps(toml),
+                      "tasks/t.json": FILES["tasks/t.json"]})
+    _run(exported)
+    with namespace_routing():
+        restored = CliArtifact.get("@local/~/roundtrip/hello")
+        assert restored.get_skill_md() == skill_md
+        assert restored.command_name == cli.command_name
+        assert restored.entrypoint == cli.entrypoint
+
+    assert _summary(_run(bundle_dir))[CLI][:2] == (1, True)
+    (bundle_dir / "artifacts/hello/SKILL.md").write_text(skill_md.replace("Run hello.", "Run hello twice."))
+    assert _summary(_run(bundle_dir))[CLI][:2] == (2, False)
+
+
+@pytest.mark.parametrize("skill_md, problem", [
+    ("# Instructions", "must begin with a YAML frontmatter"),
+    ("---\nname: greeting\n---\nBody", "'description' is required"),
+    ("---\nname: Greeting\ndescription: Greeting\n---\nBody", "does not match the spec"),
+    ("---\nname: greeting\ndescription: Greeting\n", "frontmatter is not closed"),
+])
+def test_a_bundle_lints_its_cli_skill_before_writing(bundle_dir, skill_md, problem):
+    layout(bundle_dir, {**FILES, "artifacts/hello/SKILL.md": skill_md})
+
+    assert any(problem in message for message in _problems(bundle_dir))
     assert not local_store().path.exists()

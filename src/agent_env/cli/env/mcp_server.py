@@ -6,6 +6,7 @@ from pathlib import Path
 import click
 
 from agent_env.artifact import DockerImageArtifact, EnvironmentArtifact
+from agent_env.cli.env._cli_artifact import cli_artifact_ref
 from agent_env.cli.utils import (
     deployed_env_from_instance,
     build_platform_option,
@@ -19,12 +20,32 @@ from agent_env.utils.card_naming import card_name_from_github, card_name_from_so
 from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM, build_image
 from agent_env.env import Env, MCPServerEnv
 from agent_env.store.ids import derive_id, image_repository
+from agent_env.store.base import ConcurrentModificationError, NotFoundError
 
 
 @click.group(name="mcp-server")
 def mcp_server():
     """MCP server environment commands."""
     pass
+
+
+@mcp_server.command(name="set-cli")
+@click.option("--id", "env_id", required=True, help="MCPServerEnv id")
+@click.option("--cli-artifact", required=True, help="Existing CliArtifact ID[@VERSION] (default: latest)")
+def set_cli(env_id: str, cli_artifact: str):
+    """Attach an existing CLI artifact to an MCP server environment."""
+    try:
+        env = Env.get(env_id)
+    except NotFoundError:
+        raise click.ClickException(f"Env {env_id!r} not found")
+    if not isinstance(env, MCPServerEnv):
+        raise click.ClickException(f"Env {env_id!r} is type {env.type!r}, expected 'mcp_server'")
+    ref = cli_artifact_ref(cli_artifact)
+    try:
+        env.update_metadata({**env.metadata, "cli_artifact": ref})
+    except ConcurrentModificationError:
+        raise click.ClickException(f"Env {env_id!r} metadata changed while setting its CLI; run it again")
+    click.echo(f"Set CLI artifact for {env.id}: {ref['id']}@{ref['version']}")
 
 
 def _read_validation_report(search_dirs) -> dict | None:

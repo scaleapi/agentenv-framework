@@ -16,6 +16,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Mapping, Optional
 from pydantic import ConfigDict, Field, model_serializer
 
 from agent_env.artifact.artifact import Artifact, _write_twin
+from agent_env.artifact.artifacts.skill import SkillArtifact, parse_skill_md
+from agent_env.config import get_config
+from agent_env.store.base import ObjectNotFoundError
 from agent_env.store.ids import derive_id
 
 if TYPE_CHECKING:
@@ -27,6 +30,11 @@ if TYPE_CHECKING:
 _COMMAND_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 # The file installing a CLI writes the gateway URL to, beside its entrypoint.
 GATEWAY_ENV_FILE = ".env"
+
+
+def _validate_skill_md(data: bytes) -> None:
+    frontmatter, _ = parse_skill_md(data)
+    SkillArtifact.validate(skill_md=data, expected_name=frontmatter.get("name", ""))
 
 
 class CliArtifact(Artifact):
@@ -79,6 +87,9 @@ class CliArtifact(Artifact):
         elif entrypoint not in files:
             raise ValueError(f"entrypoint {entrypoint!r} isn't among the CLI's files")
 
+        if "SKILL.md" in files:
+            _validate_skill_md(files["SKILL.md"].read_bytes())
+
         store = get_artifact_store()
         cli_object_url = store.attempt_prefix(cls.model_fields["type"].default, id)
 
@@ -119,6 +130,11 @@ class CliArtifact(Artifact):
             elif any(name == gateway_env or name.startswith(f"{gateway_env}/") for name in files):
                 problems.append(f"{gateway_env}: installing the CLI writes the gateway URL to this file, beside its "
                                 "entrypoint; rename or remove the folder's own")
+        if files and "SKILL.md" in files:
+            try:
+                _validate_skill_md(files["SKILL.md"].read_bytes())
+            except ValueError as e:
+                problems.append(str(e))
         if problems:
             ctx.refuse(problems)
         return fields
@@ -138,3 +154,11 @@ class CliArtifact(Artifact):
     def get_cli_files(self) -> "FileArtifactUniverse":
         from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
         return FileArtifactUniverse.get(self.cli_files_id)
+
+    def get_skill_md(self) -> str | None:
+        """The root SKILL.md this version ships, or None when it ships none."""
+        url = f"{self.cli_object_url.rstrip('/')}/SKILL.md"
+        try:
+            return get_config().get_object_store_at(url).get(url).decode("utf-8")
+        except ObjectNotFoundError:
+            return None

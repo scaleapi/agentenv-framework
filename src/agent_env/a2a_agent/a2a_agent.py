@@ -6,6 +6,7 @@ import functools
 import json
 import logging
 import posixpath
+import re
 import shlex
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
@@ -305,13 +306,24 @@ class A2AAgent:
     @staticmethod
     async def install_cli(
         deployed: "DeployedA2AAgent", cli_artifact: "CliArtifact", gateway_url: str, container: str | None = None,
-        on_host: bool = False,
+        on_host: bool = False, *, env_vars: dict[str, str] | None = None,
     ) -> str:
         """Install a CliArtifact bundle into the agent's filesystem at /opt/cli/<command>/, in ``container`` when
         install_agent put the agent in one, or on the VM host, ``on_host``, when it put it there. Writes a sidecar
-        bin/.env with the gateway URL and chmod +x's the entrypoint. Idempotent. Returns the path to the entrypoint."""
+        .env beside the entrypoint with the gateway URL and extra env_vars, and chmod +x's the entrypoint.
+        Idempotent. Returns the path to the entrypoint."""
         from agent_env.providers.sandbox_providers.sandbox import VmSandbox, into_container, stage_files_into_container
         from agent_env.providers.sandbox_providers.sandbox_provider import build_sandbox_provider, get_agent_sandbox_provider
+        env_text = f"AGENT_ENV_GATEWAY_URL={gateway_url}\n"
+        for key, value in (env_vars or {}).items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise ValueError(f"Invalid environment variable name: {key!r}")
+            if "\n" in value or "\r" in value:
+                raise ValueError(f"Environment variable {key!r} must not contain newlines")
+            # The CLIs' .env reader strips surrounding whitespace and quotes, so such a value wouldn't arrive as written.
+            if value != value.strip().strip('"').strip("'"):
+                raise ValueError(f"Environment variable {key!r} must not start or end with whitespace or quotes")
+            env_text += f"{key}={value}\n"
         provider = build_sandbox_provider(deployed.sandbox_type) if deployed.sandbox_type else get_agent_sandbox_provider()
         sandbox = await provider.get_sandbox(deployed.sandbox_id)
         target_root = f"/opt/cli/{cli_artifact.command_name}"
@@ -319,7 +331,7 @@ class A2AAgent:
         env_dir = posixpath.dirname(entrypoint_path)
 
         if on_host:
-            await sandbox.write_host_file(f"AGENT_ENV_GATEWAY_URL={gateway_url}\n".encode(), f"{env_dir}/{GATEWAY_ENV_FILE}")
+            await sandbox.write_host_file(env_text.encode(), f"{env_dir}/{GATEWAY_ENV_FILE}")
             await stage_files_into_container(
                 sandbox, cli_artifact.get_cli_files().get_file_artifacts(), target_root, on_host=True)
             await sandbox.exec_script(f"chmod +x {shlex.quote(entrypoint_path)}")
@@ -327,7 +339,7 @@ class A2AAgent:
             return entrypoint_path
 
         # write .env first — write_file_from_text creates the parent dir; write_file_from_object does not.
-        await sandbox.write_file_from_text(f"AGENT_ENV_GATEWAY_URL={gateway_url}\n", f"{env_dir}/{GATEWAY_ENV_FILE}",
+        await sandbox.write_file_from_text(env_text, f"{env_dir}/{GATEWAY_ENV_FILE}",
                                            **into_container(container))
 
         for rel_path, file_artifact in cli_artifact.get_cli_files().get_file_artifacts().items():

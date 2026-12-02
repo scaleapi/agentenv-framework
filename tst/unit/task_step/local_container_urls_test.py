@@ -351,3 +351,5 @@ async def test_a_cli_gets_the_gateway_url_its_agent_reaches(
                                artifact_version=cli.version, agent_name="solver").execute(context)
 
     assert installed == [(expected, {"on_host": True} if on_host else {})]
+    assert context.metadata["installed_clis"]["solver"][cli.id] == {
+        "version": cli.version, "install_path": "/opt/cli/slack/run.sh", "command_name": "slack"}
