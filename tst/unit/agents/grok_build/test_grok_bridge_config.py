@@ -213,3 +213,25 @@ def test_a_memory_folder_becomes_the_global_scopes_topics_once_per_context(tmp_p
     assert (topics / "pour-days.md").read_text() == "the CLI's own edit"
     with pytest.raises(FileNotFoundError):
         grok_bridge.seed_memory(tmp_path / "other", str(tmp_path / "nope"))
+
+
+def test_sampling_comes_from_the_steps_model_params_and_other_keys_are_left_out():
+    params = {"temperature": 0.7, "max_completion_tokens": 8000, "frequency_penalty": 0.1, "top_p": None}
+    assert grok_bridge.sampling_from_params(params) == {"temperature": 0.7, "max_completion_tokens": 8000}
+    assert grok_bridge.sampling_from_params(None) == {}
+
+
+def test_the_deploys_environment_gives_model_settings_by_model_and_a_memory_folder():
+    env = {"GROK_BUILD_MODEL_SETTINGS": '{"claude-opus-5-5": {"context_window": 1000000}}',
+           "GROK_BUILD_MEMORY_DIR": " /app/memory "}
+    assert grok_bridge.env_model_settings("claude-opus-5-5", env) == {"context_window": 1000000}
+    assert grok_bridge.env_model_settings("anthropic/claude-opus-5-5", env) == {"context_window": 1000000}
+    assert grok_bridge.env_model_settings("xai/grok-4.6", env) == {}
+    assert grok_bridge.env_model_settings("xai/grok-4.6", {}) == {}
+    assert grok_bridge.env_memory_dir(env) == "/app/memory" and grok_bridge.env_memory_dir({}) is None
+
+
+@pytest.mark.parametrize("raw", ["not json", "[1]", '{"m": 1}', '{"m": {"base_url": "x"}}'])
+def test_bad_environment_model_settings_are_refused(raw):
+    with pytest.raises(ValueError):
+        grok_bridge.env_model_settings("m", {"GROK_BUILD_MODEL_SETTINGS": raw})

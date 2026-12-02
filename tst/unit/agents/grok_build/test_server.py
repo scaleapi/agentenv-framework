@@ -218,3 +218,19 @@ def test_a_downloads_url_is_logged_by_its_origin_alone(caplog):
     logger.info("after %s", "https://plain.example/a?b=c")
 
     assert "secret" not in caplog.text and "https://bucket.example/<redacted>" in caplog.text
+
+
+def test_sampling_memory_and_model_settings_come_from_model_params_and_the_deploys_environment(monkeypatch):
+    monkeypatch.setenv("GROK_BUILD_MEMORY_DIR", "/app/memory")
+    monkeypatch.setenv("GROK_BUILD_MODEL_SETTINGS", '{"claude-opus-5-5": {"context_window": 1000000}}')
+    config = a2a_server.GrokBuildConfig(model="claude-opus-5-5",
+                                        model_params={"temperature": 0.7, "max_completion_tokens": 9})
+
+    assert a2a_server.GrokBuildAgent._cli_settings(config) == {
+        "temperature": 0.7, "top_p": None, "memory": False, "memory_dir": "/app/memory",
+        "model_settings": {"context_window": 1000000, "max_completion_tokens": 9}}
+    # The config's own fields win over the environment and model_params.
+    config = a2a_server.GrokBuildConfig(model="claude-opus-5-5", temperature=0.2, memory_dir="/m",
+                                        model_params={"temperature": 0.7}, model_settings={"context_window": 5})
+    got = a2a_server.GrokBuildAgent._cli_settings(config)
+    assert got["temperature"] == 0.2 and got["memory_dir"] == "/m" and got["model_settings"] == {"context_window": 5}

@@ -75,6 +75,8 @@ MEMORY_TOPICS = Path("memory-v2") / "global" / "topics"
 # A task folder's own index, which may not go in as MEMORY.md (the CLI's generated file), kept as a topic of this name.
 _MEMORY_INDEX_TOPIC = "memory-index.md"
 _MEMORY_SEEDED = ".agentenv-memory-seeded"
+# What a context's memory is on disk, under its GROK_HOME: the CLI's memory folder and the seed marker.
+MEMORY_STATE = ("memory-v2", _MEMORY_SEEDED)
 
 # The pinned CLI's own tools, by the internal ids `--tools` and `--disallowed-tools` take. `search_tool` and `use_tool`,
 # through which the model reaches every MCP tool, stay with any selection, and `ask_user_question` is off on every
@@ -153,7 +155,8 @@ def effort_for(key: str, settings: Mapping[str, Any], effort: str | None) -> str
     """The level to ask the CLI for when a run asks for ``effort`` on the catalog key ``key``: the level itself when the
     model's menu has it, its highest for one above the menu (``max``, or ``xhigh`` on a model without it), its lowest
     for ``none`` or ``minimal``. A model with no menu takes the level as asked, which the CLI then ignores."""
-    menu = _EFFORT_MENUS.get(key) or tuple(entry["value"] for entry in settings.get("reasoning_efforts") or ())
+    # A menu the task's model_settings spell out wins over the pinned CLI's built-in one.
+    menu = tuple(entry["value"] for entry in settings.get("reasoning_efforts") or ()) or _EFFORT_MENUS.get(key, ())
     if effort is None or not menu or effort in menu:
         return effort
     if effort in _LOWEST_EFFORTS:
@@ -268,6 +271,50 @@ def build_config(model: str, relay: str, mcp_servers: Mapping[str, Mapping[str, 
     return config, secrets
 
 
+# What a task can't reach per turn: the runner sends the agent only the fields its card advertises, so a deploy's
+# environment carries the memory folder and the per-model CLI settings, and the step's model_params carry sampling.
+MEMORY_DIR_ENV = "GROK_BUILD_MEMORY_DIR"
+MODEL_SETTINGS_ENV = "GROK_BUILD_MODEL_SETTINGS"
+# The routing keys no model_settings may set.
+RESERVED_MODEL_KEYS = frozenset({"model", "base_url", "env_key", "env_http_headers"})
+# The model_params the CLI's model table takes, by name.
+SAMPLING_PARAMS = ("temperature", "top_p", "max_completion_tokens")
+
+
+def env_memory_dir(environ: Mapping[str, str] = os.environ) -> str | None:
+    return (environ.get(MEMORY_DIR_ENV) or "").strip() or None
+
+
+def env_model_settings(model: str | None, environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
+    """The CLI table settings the deploy's GROK_BUILD_MODEL_SETTINGS (a JSON object keyed by model name, as the task
+    names it or without its provider prefix) gives ``model``; {} for a model it doesn't name."""
+    raw = (environ.get(MODEL_SETTINGS_ENV) or "").strip()
+    if not raw:
+        return {}
+    try:
+        by_model = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{MODEL_SETTINGS_ENV} isn't JSON: {exc}") from exc
+    if not isinstance(by_model, dict) or not all(isinstance(v, dict) for v in by_model.values()):
+        raise ValueError(f"{MODEL_SETTINGS_ENV} must be a JSON object of model name to settings object")
+    name = model or DEFAULT_MODEL
+    settings = by_model.get(name) or by_model.get(name.rsplit("/", 1)[-1]) or {}
+    if reserved := sorted(RESERVED_MODEL_KEYS & settings.keys()):
+        raise ValueError(f"{MODEL_SETTINGS_ENV} can't set {reserved}: the agent routes the model")
+    return settings
+
+
+def sampling_from_params(model_params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The step's model_params the CLI's model table takes (temperature, top_p, max_completion_tokens); any other
+    key is logged and left out."""
+    params = dict(model_params or {})
+    taken = {k: params.pop(k) for k in SAMPLING_PARAMS if params.get(k) is not None}
+    params = {k: v for k, v in params.items() if v is not None}
+    if params:
+        logger.warning(f"Ignoring model_params the Grok Build CLI has no setting for: {sorted(params)}")
+    return taken
+
+
 def seed_memory(home: Path, source: str) -> Path:
     """Put the memory folder ``source`` (a folder on this machine, as an artifact loaded to a path is) where the CLI
     reads its memory: each Markdown file as a topic of the context's global scope, ``topics/<name>.md``, a nested one
@@ -281,18 +328,23 @@ def seed_memory(home: Path, source: str) -> Path:
     marker = home / _MEMORY_SEEDED
     if marker.exists():
         return topics
-    topics.mkdir(parents=True, exist_ok=True)
-    copied = 0
+    planned: dict[str, Path] = {}
     for path in sorted(src.rglob("*.md")):
         if not path.is_file():
             continue
         relative = path.relative_to(src)
         name = _MEMORY_INDEX_TOPIC if relative == Path("MEMORY.md") else "-".join(relative.parts)
         name = re.sub(r"[^a-z0-9._-]+", "-", name.lower())
-        shutil.copyfile(path, topics / name)
-        copied += 1
-    if not copied:
+        if name in planned:
+            raise ValueError(f"memory_dir {source!r}: {planned[name].relative_to(src)} and {relative} would both "
+                             f"become the topic {name}")
+        planned[name] = path
+    if not planned:
         raise FileNotFoundError(f"memory_dir {source!r} holds no Markdown files")
+    topics.mkdir(parents=True, exist_ok=True)
+    for name, path in planned.items():
+        shutil.copyfile(path, topics / name)
+    copied = len(planned)
     marker.write_text(str(src))
     logger.info(f"Seeded {copied} memory topic(s) from {src} into {topics}")
     return topics
@@ -680,7 +732,7 @@ async def _run_grok(
     cmd = ["grok", "--prompt-file", str(prompt_file), "--output-format", "streaming-json", "--always-approve",
            *(["-r", session] if resume else ["-s", session]), "-m", key, "--cwd", workspace,
            *tool_flags(builtin_tools, web_tools=web_tools, mcp=bool(mcp_servers))]
-    if asked := effort_for(key, catalog_entry(model)[1], effort):
+    if asked := effort_for(key, {**catalog_entry(model)[1], **(model_settings or {})}, effort):
         if asked != effort:
             logger.info(f"effort {effort!r} isn't on {key}'s menu; asking for {asked!r}")
         cmd += ["--reasoning-effort", asked]
