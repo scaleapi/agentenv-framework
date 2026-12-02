@@ -22,7 +22,7 @@ from agent_env.config import configure
 from agent_env.env.env import DeployedGatewayEnv, DeployedSandboxEnv
 from agent_env.env.gateway.constants import WELL_KNOWN_PATH
 from agent_env.env.gateway.gateway import Gateway
-from agent_env.env.legacy_protocol import BackingServer
+from agent_env.env.legacy_protocol import BackingServer, card_servers
 from agent_env.store.object_store import LocalFilesystemObjectStore
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps import server_fault_logs as sfl
@@ -497,12 +497,65 @@ async def test_each_server_has_its_own_key_and_a_names_key_is_the_server_its_nam
     monkeypatch.setattr("agent_env.env.env.Env.get", lambda *args, **kwargs: object())
     step = ApplyServerConfigStep(id="arm", version=None, env_id="env-x", directives=[
         {"service": name, "uri": SET_ERRORS_URI, "args": {}} for name in [*names, "*"]])
-    expanded = await step._expand_directives(DeployedGatewayEnv(env_id="env-x", env_version=1, gateway_url="http://gw",
-                                                                mcp_url="", sandbox_id="sb-env"))
+    record = DeployedGatewayEnv(env_id="env-x", env_version=1, gateway_url="http://gw", mcp_url="", sandbox_id="sb-env")
+    expanded = await step._expand_directives(record)
     targeted = {d.service: next(i for i, s in enumerate(listed) if s is target) for d, target, _ in expanded[:len(names)]}
 
-    assert sfl._keys(listed) == keys
+    assert sfl._keys(listed, await sfl._targets(listed, record, "http://gw")) == keys
     assert targeted == {name: keys.index(name) for name in names}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("keys", "on_computer", "defined", "broadcast", "configured"), [
+    (["mail"], [], ["mail"], False, "mail"),
+    (["mcp-mail", "mail"], [], ["mail"], False, "mcp-mail"),
+    (["mcp-mail", "mail"], [], ["mail"], True, "mcp-mail"),
+    (["mail"], ["mcp-mail"], [], False, "desk/mcp-mail"),
+], ids=["a_website_whose_mcp_twin_serves_no_card", "a_website_and_its_mcp_twin",
+        "a_website_and_its_mcp_twin_with_a_broadcast", "a_website_and_its_mcp_twin_on_a_computer"])
+async def test_the_server_a_named_directive_configures_keeps_its_log_under_the_name_its_change_records(
+        monkeypatch, tmp_path, keys, on_computer, defined, broadcast, configured):
+    servers = {key: server("mail", FaultLogMixin, ForcedErrorsMixin) for key in keys}
+    env = Env(monkeypatch, tmp_path, servers)
+    definition = SimpleNamespace(mcp_server_envs=[SimpleNamespace(environment_name=name) for name in defined],
+                                 website_envs=[SimpleNamespace(environment_name="mail")])
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *args, **kwargs: definition)
+    context = await env.context()
+    if on_computer:
+        desk = {key: server("mail", FaultLogMixin, ForcedErrorsMixin) for key in on_computer}
+        servers |= {f"desk/{key}": s for key, s in desk.items()}
+        env.gateways["desk.test"] = {key: httpx.ASGITransport(app=s.create_app().streamable_http_app())
+                                     for key, s in desk.items()}
+        env.apps |= env.gateways["desk.test"]
+        desktop = dataclasses.replace(await env.record("desk", list(desk)), gateway_url="http://desk.test",
+                                      environment_card_url=f"http://desk.test{WELL_KNOWN_PATH}")
+        context.deployed_envs[0] = dataclasses.replace(context.deployed_envs[0],
+                                                       child_envs={"desktop": dataclasses.asdict(desktop)})
+    directives = [{"service": "mail", "uri": SET_ERRORS_URI, "args": {"tool_name": "mail_send"}}]
+    step = ApplyServerConfigStep(id="arm", version=None, env_id="env-x", tolerate_unadvertised=broadcast, directives=[
+        *directives, *([{"service": "*", "uri": "urn:agentenv:unadvertised/v1", "args": {}}] if broadcast else [])])
+    context = await step.execute(context)
+    for s in servers.values():
+        with contextlib.suppress(RuntimeError):
+            s.admit("mail_send")
+
+    await capture_server_fault_logs(context, "solve")
+
+    assert [key for key, s in servers.items() if s.armed] == [configured]
+    [change] = context.metadata["server_config_changes"]
+    assert context.metadata["server_fault_logs"]["env-x"]["services"][change["service"]] == {"entry_count": 1,
+                                                                                          "dropped": 0}
+
+
+@pytest.mark.asyncio
+async def test_a_name_two_mcp_servers_on_an_envs_card_share_keys_the_first_and_numbers_the_other():
+    card = {"name": "env1234", "children_environments": [{"name": "mail", "url": "/svc/mcp-mail"},
+                                                         {"name": "mail", "url": "/svc/mcp-mail-2"}]}
+    record = DeployedGatewayEnv(env_id="env-x", env_version=1, gateway_url="http://gw", mcp_url="",
+                                sandbox_id="sb-env", environment_card=card)
+    listed = card_servers(card, ENV_URL)
+
+    assert sfl._keys(listed, await sfl._targets(listed, record, "http://gw")) == ["mail", "mail#2"]
 
 
 @pytest.mark.asyncio

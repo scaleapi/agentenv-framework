@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
@@ -76,7 +77,7 @@ async def _capture(entry: dict[str, Any], context: TaskStepContext, deployed: De
     gateway_url = gateway_url_of(deployed)
     env = await asyncio.to_thread(Env.get, deployed.env_id, deployed.env_version)
     servers = await legacy_protocol.backing_servers(deployed, gateway_url, env, timeout=READ_TIMEOUT_SECONDS)
-    names = _keys(servers)
+    names = _keys(servers, await _targets(servers, deployed, gateway_url))
     reads = await asyncio.gather(*(_read(server, deployed, gateway_url) for server in servers))
     logs = {name: log for name, log in zip(names, reads) if log is not None}
     not_advertised = [name for name, log in zip(names, reads) if log is None]
@@ -92,13 +93,27 @@ async def _capture(entry: dict[str, Any], context: TaskStepContext, deployed: De
                   **({"object_url": object_url} if object_url else {})})
 
 
-def _keys(servers: list[BackingServer]) -> list[str]:
-    """Each server's key in ``services``: its name if a named directive targets it (a name's first MCP server, else
-    its first server), else ``website:<name>`` (a website) or ``<name>``, numbered from ``#2`` until it is unused."""
-    targets: dict[str, BackingServer] = {}
-    for s in servers:
-        if s.environment_name not in targets or (s.mcp and not targets[s.environment_name].mcp):
-            targets[s.environment_name] = s
+async def _targets(servers: list[BackingServer], deployed: DeployedEnv,
+                   gateway_url: str | None) -> dict[str, BackingServer | None]:
+    """Per name, the server a named ``apply_server_config`` directive of that name configures, by the step's lookups:
+    on the stored card (``child_env_card``) for an env that runs no computers, else, or when that finds none of
+    ``servers``, as its broadcast picks (``named_server``); both agree on every directive that configures a server."""
+    from agent_env.env import legacy_protocol
+
+    targets: dict[str, BackingServer | None] = {}
+    for name in dict.fromkeys(s.environment_name for s in servers):
+        card = None
+        if deployed.environment_card and not getattr(deployed, "child_envs", None):
+            with contextlib.suppress(protocol_v1.AmbiguousChildError):
+                _, card = await legacy_protocol.child_env_card(deployed, gateway_url, name)
+        found = next((s for s in servers if card is not None and s.card is card), None)
+        targets[name] = found or legacy_protocol.named_server(servers, name)
+    return targets
+
+
+def _keys(servers: list[BackingServer], targets: dict[str, BackingServer | None]) -> list[str]:
+    """Each server's key in ``services``: its name if it is its name's target (``_targets``), else ``website:<name>``
+    (a website) or ``<name>``, numbered from ``#2`` until it is unused."""
     taken, keys = set(targets), []
     for s in servers:
         if targets[s.environment_name] is s:
