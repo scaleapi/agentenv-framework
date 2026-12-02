@@ -8,10 +8,8 @@ export const MAX_INLINE_BAR_DOWNLOADS = 2;
 import {
   type RunTrajectory,
   type TrajectoryUrlKeys,
-  perTurnTrajectoryUrls,
   runTrajectoryUrls,
   trajectoryUrl,
-  turnAt,
 } from './trajectory-url';
 
 /** The subset of a prompt-response the bar needs to label a trajectory. */
@@ -65,15 +63,17 @@ function turnCount(run: RunTrajectory): string {
   return `${n} ${noun}${n === 1 ? '' : 's'}`;
 }
 
-/** The trajectory a response's own download gets: its `agent_trajectory` url (the last available one), placed at the
- *  last turn that stored it; with no such url, the run's last trajectory. Not `runs`' last entry: an atif/1 run whose
- *  middle turn's copy failed stores [A, B, A], which `runs` reads as [A, B], while the response's url is A. */
+/** The trajectory a response's own download gets: its `agent_trajectory` url (the last available one), as `runs`
+ *  places and labels it, so the button and the picker name it alike; with no such url, the run's last trajectory.
+ *  `runs` always holds that url: it appends it, with no turn, when the per-turn list lacks it. */
 function mainTrajectory(pr: TrajectoryUrlKeys, runs: RunTrajectory[]): RunTrajectory {
   const url = trajectoryUrl(pr);
-  if (!url) return runs[runs.length - 1]!;
-  const perTurn = perTurnTrajectoryUrls(pr) ?? [];
-  const index = perTurn.lastIndexOf(url);
-  return index >= 0 ? { url, ...turnAt(pr, index, perTurn.length) } : { url };
+  return runs.find(run => run.url === url) ?? runs[runs.length - 1]!;
+}
+
+/** How many files the bar offers: a response with a turn picker is one entry of several. */
+export function barDownloadFileCount(downloads: BarDownload[]): number {
+  return downloads.reduce((n, download) => n + (download.turnPicker?.turns.length ?? 1), 0);
 }
 
 /** Build the bar's download list from a run's prompt responses: one entry per response that has a trajectory.

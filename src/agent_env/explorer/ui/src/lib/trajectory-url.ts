@@ -47,7 +47,7 @@ export interface RunTrajectory {
 }
 
 /** Turn `index` (0-based) of a per-turn list of `count`: its 1-based turn, and its wake when its record names one. */
-export function turnAt(
+function turnAt(
   pr: TrajectoryUrlKeys | null | undefined,
   index: number,
   count: number,
@@ -66,22 +66,41 @@ export function turnAt(
   return { turn: index + 1, turns: count, wake, wakes, nudge: record?.nudge === true };
 }
 
-/** Every trajectory of the response, in turn order: each turn's, skipping the turns that stored none and repeats (an
- *  atif/1 run's turns share one document), then the last available trajectory's url when the list lacks it. Core's
- *  `PromptResponse.trajectory_object_urls` reads the same. */
+/** Every distinct trajectory of the response, in turn order: the turns that stored none are skipped, a url several
+ *  turns stored (an atif/1 run's turns share one document) is listed once, at the last such turn, since the document
+ *  is rewritten each turn and so holds that turn's copy; then the last available trajectory's url, with no turn, when
+ *  the list lacks it. Core's `PromptResponse.distinct_trajectory_object_urls` reads the same. */
 export function runTrajectoryUrls(
   pr: TrajectoryUrlKeys | null | undefined,
 ): RunTrajectory[] {
   const perTurn = perTurnTrajectoryUrls(pr) ?? [];
-  const out: RunTrajectory[] = [];
-  const seen = new Set<string>();
+  const lastIndex = new Map<string, number>();
   perTurn.forEach((url, index) => {
-    if (url && !seen.has(url)) {
-      seen.add(url);
-      out.push({ url, ...turnAt(pr, index, perTurn.length) });
-    }
+    if (url) lastIndex.set(url, index);
   });
+  const out: RunTrajectory[] = [...lastIndex]
+    .sort(([, a], [, b]) => a - b)
+    .map(([url, index]) => ({ url, ...turnAt(pr, index, perTurn.length) }));
   const last = trajectoryUrl(pr);
-  if (last && !seen.has(last)) out.push({ url: last });
+  if (last && !lastIndex.has(last)) out.push({ url: last });
   return out;
+}
+
+/** One section of the explorer's trajectory viewer: one of the response's distinct trajectories (`runTrajectoryUrls`)
+ *  and `turnIndexes`, the 0-based turns that stored it, in order, whose prompt and trigger strip the section shows.
+ *  Turns that share one document are one section holding all of them, so the document is shown once, not once per
+ *  turn. A response url the per-turn list lacks is a section with no turns. */
+export interface TrajectorySection extends RunTrajectory {
+  turnIndexes: number[];
+}
+
+/** The viewer's sections of a response, in turn order. */
+export function trajectorySections(
+  pr: TrajectoryUrlKeys | null | undefined,
+): TrajectorySection[] {
+  const perTurn = perTurnTrajectoryUrls(pr) ?? [];
+  return runTrajectoryUrls(pr).map(run => ({
+    ...run,
+    turnIndexes: perTurn.flatMap((url, index) => (url === run.url ? [index] : [])),
+  }));
 }

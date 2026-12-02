@@ -107,6 +107,19 @@ def _format_server_config_changes(changes: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _trajectory_turn_label(pr, turn: int | None) -> str:
+    """Which turn a listed trajectory is, since the list skips turns that stored none: "turn k of n", with the wake on
+    an always_on step, whose turns count its nudges too, so turn k needn't be wake k; "last available" for a response
+    url the per-turn list lacks."""
+    if turn is None:
+        return "last available"
+    label = f"turn {turn} of {len(pr.target_agent_per_turn_trajectory_object_urls or [])}"
+    record = next(iter((pr.target_agent_per_turn_trajectories or [])[turn - 1:turn]), None)
+    if record is None or record.get("wake") is None:
+        return label
+    return f"{label} ({'nudge after wake' if record.get('nudge') else 'wake'} {record['wake']})"
+
+
 def _format_prompt_response(pr) -> str:
     indented_response = _indent(pr.response, "    ")
     lines = [
@@ -117,9 +130,9 @@ def _format_prompt_response(pr) -> str:
     ]
     if pr.agent_trajectory_object_url:
         lines.append(f"  agent_trajectory_object_url: {pr.agent_trajectory_object_url}")
-    if len(urls := pr.trajectory_object_urls()) > 1:
-        lines.append(f"  trajectory_object_urls ({len(urls)}, in turn order):")
-        lines.extend(f"    - {url}" for url in urls)
+    if len(trajectories := pr.distinct_trajectory_object_urls()) > 1:
+        lines.append(f"  trajectory_object_urls ({len(trajectories)}, in turn order):")
+        lines.extend(f"    - {_trajectory_turn_label(pr, turn)}: {url}" for turn, url in trajectories)
     if pr.agent_trajectory_object_prefix:
         lines.append(f"  agent_trajectory_object_prefix: {pr.agent_trajectory_object_prefix}")
     if pr.agent_trajectory_file_path:

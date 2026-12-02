@@ -8,8 +8,11 @@
  * directory. The package has no Jest config and `test` is a no-op, so there is
  * no runner a `.test.ts` file would be picked up by.
  */
+import { isDeepStrictEqual } from 'node:util';
+
 import {
   MAX_INLINE_BAR_DOWNLOADS,
+  barDownloadFileCount,
   buildBarDownloads,
   shouldCollapseBarDownloads,
 } from './bar-downloads';
@@ -162,8 +165,12 @@ function main(): void {
       [{ agent_trajectory_s3_uri: 'obj://t/one', target_agent_per_turn_trajectory_s3_uris: ['obj://t/one'], model: 'm' }],
     );
     assert(
-      JSON.stringify(only) ===
-        JSON.stringify({ key: 'obj://t/one', label: 'Trajectory', title: 'Download Trajectory (m)', objectUrl: 'obj://t/one' }),
+      isDeepStrictEqual(only, {
+        key: 'obj://t/one',
+        label: 'Trajectory',
+        title: 'Download Trajectory (m)',
+        objectUrl: 'obj://t/one',
+      }),
       'a one-turn response is the same entry as a response with no per-turn list',
     );
   }
@@ -261,7 +268,7 @@ function main(): void {
     );
     assert(downloads[0]?.turnPicker === undefined, 'the single-turn step has no turn picker');
     assert(
-      JSON.stringify(downloads[1]?.turnPicker?.turns.map(t => t.objectUrl)) === JSON.stringify(turns) &&
+      isDeepStrictEqual(downloads[1]?.turnPicker?.turns.map(t => t.objectUrl), turns) &&
         downloads[1]?.turnPicker?.turns[0]?.label === 'turn 1 of 20' &&
         downloads[1]?.turnPicker?.turns[0]?.title === 'Download converse, turn 1 of 20',
       'the conversation\'s picker offers every turn, labelled "turn k of n"',
@@ -315,8 +322,9 @@ function main(): void {
       'its label names the last turn that stored A',
     );
     assert(
-      run?.turnPicker?.turns.map(t => t.objectUrl).join('|') === 'obj://atif/doc|obj://native/2',
-      'its picker still lists every distinct trajectory',
+      run?.turnPicker?.turns.map(t => `${t.label}=${t.objectUrl}`).join('|') ===
+        'turn 2 of 3=obj://native/2|turn 3 of 3=obj://atif/doc',
+      'its picker lists every distinct trajectory, A at the same turn as the button names it',
     );
   }
 
@@ -345,6 +353,31 @@ function main(): void {
       run?.objectUrl === 'obj://x/final' && run.label === 'Trajectory (last available)',
       'a url outside the per-turn list is labelled "last available"',
     );
+  }
+
+  // The collapsed bar's button counts files, not responses: a response with a turn picker is one row of several files.
+  {
+    const downloads = buildBarDownloads(
+      [
+        { agent_trajectory_object_url: 'obj://a', step_id: 'a' },
+        { agent_trajectory_object_url: 'obj://b', step_id: 'b' },
+        {
+          agent_trajectory_object_url: 'obj://c/7',
+          target_agent_per_turn_trajectory_object_urls: Array.from({ length: 7 }, (_, i) => `obj://c/${i + 1}`),
+          step_id: 'c',
+        },
+        {
+          agent_trajectory_object_url: 'obj://atif/doc',
+          target_agent_per_turn_trajectory_object_urls: ['obj://atif/doc', 'obj://atif/doc'],
+          step_id: 'd',
+        },
+      ],
+    );
+    assert(
+      downloads.length === 4 && barDownloadFileCount(downloads) === 10,
+      'four responses, one of seven turns and one of a shared document, are ten files',
+    );
+    assert(barDownloadFileCount([]) === 0, 'no downloads, no files');
   }
 
   if (failures > 0) {

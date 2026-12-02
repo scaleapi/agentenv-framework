@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, NotRequired, Optional, TypedDict
+from typing import Any, Literal, NamedTuple, NotRequired, Optional, TypedDict
 
 from agentenv_protocol import client as protocol_v1
 
@@ -297,6 +297,15 @@ def turn_trajectories(records: Optional[list[dict[str, Any]]]) -> Optional[list[
             for record in records]
 
 
+class TurnTrajectoryUrl(NamedTuple):
+    """One of a response's distinct trajectories: the 1-based turn of its per-turn list it is the trajectory of, and
+    its url. A url several turns stored is the last such turn's, since an atif/1 document is rewritten each turn and so
+    holds that turn's copy. ``turn`` is None for a response url the list lacks."""
+
+    turn: Optional[int]
+    url: str
+
+
 @dataclass
 class PromptResponse:
     prompt_id: str
@@ -316,25 +325,30 @@ class PromptResponse:
     agent_name: str | None = None
     step_id: str | None = None
     structured_output: Any = None
-    # The last AVAILABLE trajectory only: the last turn's (an always_on step's last wake) unless its upload failed, then
-    # the latest earlier turn's that stored one. Each turn's is in ``target_agent_per_turn_trajectory_object_urls``;
-    # ``trajectory_object_urls()`` reads the whole run.
+    # The last AVAILABLE trajectory only: the last turn's unless its upload failed, then the latest earlier turn's that
+    # stored one. On a step of several turns (a multi-turn prompt_agent step, an always_on step) that is one turn's
+    # alone: each turn's is in ``target_agent_per_turn_trajectory_object_urls``, and
+    # ``distinct_trajectory_object_urls()`` reads the whole run.
     agent_trajectory_object_url: str | None = None
     agent_trajectory_object_prefix: str | None = None
-    # One trajectory per turn, in turn order (an always_on step's wakes and nudges), None for a turn that stored none.
+    # One trajectory per turn, in turn order, None for a turn that stored none: a prompt_agent step's turns, or an
+    # always_on step's wakes with their nudges.
     target_agent_per_turn_trajectory_object_urls: list[str | None] | None = None
     # The step's usage, one entry per role that ran turns in it (``task_step.usage``); None before it was recorded.
     usage: list[dict] | None = None
     # Each turn's ``TurnTrajectory``, beside ``target_agent_per_turn_trajectory_object_urls``.
     target_agent_per_turn_trajectories: list[TurnTrajectory] | None = None
 
-    def trajectory_object_urls(self) -> list[str]:
-        """The whole run's trajectories, in turn order: each turn's, skipping turns that stored none and repeats (an
-        atif/1 run's turns share one document), then ``agent_trajectory_object_url`` (the last available trajectory
-        alone) when the list lacks it; a response with no per-turn list has just that one."""
-        urls = list(dict.fromkeys(url for url in self.target_agent_per_turn_trajectory_object_urls or [] if url))
-        if self.agent_trajectory_object_url and self.agent_trajectory_object_url not in urls:
-            urls.append(self.agent_trajectory_object_url)
+    def distinct_trajectory_object_urls(self) -> list[TurnTrajectoryUrl]:
+        """The whole run's distinct trajectories in turn order, each with its turn: turns that stored none are skipped,
+        a url several turns stored (an atif/1 run's turns share one document) is listed once, at the last such turn,
+        then ``agent_trajectory_object_url`` (the last available trajectory alone), with no turn, when the list lacks
+        it. A response with no per-turn list has just that one. The explorer's ``runTrajectoryUrls`` reads the same."""
+        last_turn = {url: turn for turn, url in enumerate(self.target_agent_per_turn_trajectory_object_urls or [], 1)
+                     if url}
+        urls = [TurnTrajectoryUrl(turn, url) for url, turn in sorted(last_turn.items(), key=lambda item: item[1])]
+        if self.agent_trajectory_object_url and self.agent_trajectory_object_url not in last_turn:
+            urls.append(TurnTrajectoryUrl(None, self.agent_trajectory_object_url))
         return urls
 
     def to_dict(self) -> dict[str, Any]:

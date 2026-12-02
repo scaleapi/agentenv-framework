@@ -238,7 +238,7 @@ async def test_the_prompt_response_holds_every_wakes_trajectory_in_wake_order_no
     assert len(wakes) == len(set(wakes)) == 3
     assert response.target_agent_per_turn_trajectory_object_urls == wakes
     assert response.agent_trajectory_object_url == wakes[-1]
-    assert response.trajectory_object_urls() == wakes
+    assert [url for _, url in response.distinct_trajectory_object_urls()] == wakes
     ends = [e["trajectory_url"] for e in rig.stored(context)["timeline"] if e["event"] == "agent_turn_end"]
     assert ends == wakes
     stored = response.to_dict()
@@ -246,7 +246,7 @@ async def test_the_prompt_response_holds_every_wakes_trajectory_in_wake_order_no
         "target_agent_per_turn_trajectory_object_urls"] == wakes
     assert stored["agent_trajectory_s3_uri"] == wakes[-1]
     legacy_only = {k: v for k, v in stored.items() if not k.endswith(("_object_url", "_object_urls"))}
-    assert PromptResponse.from_dict(legacy_only).trajectory_object_urls() == wakes
+    assert [url for _, url in PromptResponse.from_dict(legacy_only).distinct_trajectory_object_urls()] == wakes
 
 
 @pytest.mark.asyncio
