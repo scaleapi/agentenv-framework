@@ -445,6 +445,8 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
         out.append(f"- input: \"{_cut(_text(line, 'text'), INDEX_TEXT_CHARS)}\" ({path}:{i})")
     changes = Counter()
     acted = False   # whether the assistant's own turn has begun: a harness's step (a save turn) isn't it
+    # A wake turn the run recorded as failed has its own error line (``turn_failed``), so its end adds none.
+    failed_turn = any(line["event"] == "turn_failed" and line.get("turn") != "nudge" for line in lines)
     for i, line in enumerate(lines, 1):
         event = line["event"]
         acted = acted or (event in ("assistant_text", "assistant_thinking", "tool_call") and not line.get("step"))
@@ -478,7 +480,7 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
             if line.get("cut_off"):
                 out.append(f"- cut off: its turn reached its {_limit_words(line['cut_off'])}; the wake ended there "
                            f"and the run went on ({path}:{i})")
-            elif line.get("state") not in (None, "completed", "TaskState.completed"):
+            elif line.get("state") not in (None, "completed", "TaskState.completed") and not failed_turn:
                 out.append(f"- error: its turn ended {line.get('state')} ({path}:{i})")
         elif event == "turn_failed":
             which = "nudge turn" if line.get("turn") == "nudge" else "turn"

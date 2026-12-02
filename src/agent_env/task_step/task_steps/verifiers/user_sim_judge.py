@@ -173,6 +173,7 @@ from typing import Any, ClassVar, Optional
 from agent_env.config import model_call
 from agent_env.task_step.context import PromptResponse, StepContextError, TaskStepContext, VerifierNotPassingError
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, ended_on_agent_failure
 from agent_env.task_step.task_steps.verifiers import user_sim_judge_core as core
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import JudgeOutputFormat
 from agent_env.task_step.task_steps.verifiers.judge_utils import judge_usage
@@ -182,8 +183,7 @@ from agent_env.task_step.task_steps.verifiers.verifier import Verification
 
 logger = logging.getLogger(__name__)
 
-# Not imported: always_on and prompt_agent import the verifiers' peers. Each is the key its module names.
-ALWAYS_ON_KEY = "always_on"  # always_on.ALWAYS_ON_KEY
+# Not imported: prompt_agent imports the verifiers' peers. Each is the key its module names.
 READS_KEY = "user_sim_reads"  # prompt_agent's _BuiltInUserSim
 USER_SIMS_KEY = "user_sims"  # deploy_user_sim_agent.USER_SIMS_KEY
 ALWAYS_ON, CHAT = "always_on", "prompt_agent"
@@ -359,7 +359,7 @@ class UserSimJudge(RubricsVerifierTaskStep):
     def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
         """A run ``verify`` didn't skip for its error is judged, as rubrics_verifier's call would otherwise score it 0
         unjudged: an always_on run its agent's own failure ended."""
-        return _ended_on_agent_failure(context, prompt_response.step_id)
+        return ended_on_agent_failure(context.metadata, prompt_response.step_id)
 
     def _recorded_values(self, context: TaskStepContext) -> dict[str, Any]:
         """rubrics_verifier's, but the criteria, which each run's plan replaces, and the trajectory filter: its judge
@@ -379,7 +379,7 @@ class UserSimJudge(RubricsVerifierTaskStep):
         record = (context.metadata.get(ALWAYS_ON_KEY) or {}).get(step_id) if kind == ALWAYS_ON else None
         error_type = (record or {}).get("error_type") or (response.error_type if response else None)
         skipped = None
-        if error_type and not _ended_on_agent_failure(context, step_id):
+        if error_type and not ended_on_agent_failure(context.metadata, step_id):
             skipped = f"the run ended with error_type={error_type}"
         elif kind == CHAT and not (context.metadata.get(READS_KEY) or {}).get(step_id):
             skipped = "the user sim never read: the run has no user_sim_reads"
@@ -683,13 +683,6 @@ def _grading_entry(grading: Optional[core.Grading]) -> dict:
         return {"source": "none", "note": GRADING_NONE}
     return {"source": "task_steps", "criteria": len(grading.criteria), "criteria_from": list(grading.source),
             "end_state_steps": list(grading.end_state_steps)}
-
-
-def _ended_on_agent_failure(context: TaskStepContext, step_id: str) -> bool:
-    """An always_on run that ended on its agent's own failure is judged as any run is (``ended_on_agent_failure``)."""
-    from agent_env.task_step.task_steps.always_on import ended_on_agent_failure  # here: always_on imports our peers
-
-    return ended_on_agent_failure(context.metadata, step_id)
 
 
 def _prompt_response(context: TaskStepContext, step_id: str) -> Optional[PromptResponse]:

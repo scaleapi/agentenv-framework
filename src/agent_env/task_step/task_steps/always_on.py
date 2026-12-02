@@ -182,10 +182,10 @@ from agent_env.task_step.task_steps.prompt_agent import (
 from agent_env.task_step.task_steps.user_sim_gate import judge_call_config, run_gate
 from agent_env.task_step.task_steps.agent.user_sim_common import iso as _iso, person_of, task_zone, utc as _utc
 from agent_env.task_step.task_steps.agent.user_sim_common import attached, file_name, for_agent, recorded_opening
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY
 
 logger = logging.getLogger(__name__)
 
-ALWAYS_ON_KEY = "always_on"
 USER_SAYS = "user_says"
 USER_PHONE = "user_phone"
 IN_FLIGHT = ("firing", "queued")
@@ -230,9 +230,6 @@ NOTHING_CAN_WAKE = "nothing_can_wake_the_agent"  # until finish() tells finished
 AGENT_TURN_INFRA_ERROR = "agent_turn_infra_error"
 AGENT_UNREACHABLE_CODE = "agent_env.agent_unreachable"
 ERROR_ENDS = ("agent_turn_failed", "agent_turn_timeout", AGENT_TURN_INFRA_ERROR, "user_sim_error", "step_error")
-# The error ends that are the agent's own doing: its turns failing FAILED_TURNS_IN_A_ROW_MAX times in a row, or a turn
-# agent-env gave up waiting on. A run that ends on one is judged as a whole (ended_on_agent_failure).
-AGENT_FAILURE_ENDS = ("agent_turn_failed", "agent_turn_timeout")
 # A turn that fails as the agent's own failure ends only its wake; this many in a row end the run. One failure is the
 # case the run should survive: a turn cap, a full context, a wake's time limit, a provider error past its retries, after
 # which the harness can recover (the PSI neutral harness writes the next wake a note of what the failed wake did, and
@@ -244,8 +241,8 @@ FAILED_TURNS_IN_A_ROW_MAX = 3
 # How a run ends when it reaches its scheduled end: its end_time's final check-in, the user signing off a one-sitting
 # run, or (with no end_time) nothing left to happen. Any other end is early (the record's reached_scheduled_end).
 SCHEDULED_ENDS = ("end_time", "user_done", "finished_nothing_pending")
-# What the record keeps of a failed turn's error message.
-FAILED_TURN_ERROR_CHARS = 300
+# What the record keeps of a failed or cut-off turn's error message.
+TURN_ERROR_CHARS = 300
 # A turn's limits, which continue_after_wake_limit lets end only the wake, and how the agent and the judge are told.
 TIME_LIMIT, TOOL_CALL_LIMIT = "time_limit", "tool_call_limit"
 LIMIT_WORDS = {TIME_LIMIT: "time limit", TOOL_CALL_LIMIT: "tool-call limit"}
@@ -895,7 +892,8 @@ class _Run:
         """The turn a time-limit cut-off left once stopped, and the state it stopped in when that state is what the
         time limit made it. One the agent canceled, or that completed just then, stands for the time limit
         (``_timed_out``). One that failed (or was rejected) meanwhile is taken as it ended, with no stopped state, so
-        its own error says whether a limit ended it (``_limit_reached``); any other failure still ends the run."""
+        its own error says whether a limit ended it (``_limit_reached``); any other failure is a failed turn
+        (``_turn_failed``)."""
         state = _state_name((ended.get("status") or {}).get("state"))
         if state in ("canceled", "completed"):
             return _timed_out(self.turn_task_id, error), state
@@ -918,7 +916,7 @@ class _Run:
     def _cut_off(self, limit: str, turn: str, error: str, stopped: Optional[str] = None) -> dict:
         """A turn (``turn``: "wake" or "nudge") ended at ``limit``: the wake ends there and the run goes on; the next
         wake tells the agent (``cut_off_notice``)."""
-        entry = {"wake": self.wakes, "turn": turn, "limit": limit, "error": (error or "")[:300],
+        entry = {"wake": self.wakes, "turn": turn, "limit": limit, "error": (error or "")[:TURN_ERROR_CHARS],
                  **({"stopped": stopped} if stopped else {})}
         self.log("wake_cut_off", **entry)
         self.cut_offs.append(entry)
@@ -1782,21 +1780,22 @@ class _Run:
         """An agent turn (``turn``: "wake" or "nudge") that ended failed, canceled or rejected. One that failed for an
         infrastructure reason ends the run (``_failed``). Any other is the agent's own failure, which ends only its wake,
         the run going on to its next event, unless it is the FAILED_TURNS_IN_A_ROW_MAXth in a row, which ends the run
-        too (agent_turn_failed). Either way it is recorded (``_failure``). Whether the run ends."""
+        too (agent_turn_failed). Either way it is recorded (``_record_failed_turn``). Whether the run ends."""
         if error_type != INFRA_ERROR:
             self.failed_in_a_row += 1
         went_on = error_type != INFRA_ERROR and self.failed_in_a_row < FAILED_TURNS_IN_A_ROW_MAX
-        self._failure(turn, error_type, error, error_code, went_on=went_on)
+        self._record_failed_turn(turn, error_type, error, error_code, went_on=went_on)
         if not went_on:
             self._failed(error_type, error, error_code)
         return not went_on
 
-    def _failure(self, turn: str, error_type: str, error: str, error_code: Optional[str], *, went_on: bool) -> None:
+    def _record_failed_turn(self, turn: str, error_type: str, error: str, error_code: Optional[str], *,
+                            went_on: bool) -> None:
         """A failed agent turn, in the timeline (``turn_failed``) and the run's record (``failed_turns``): its wake,
         which turn, its error_type, error_code and message, and whether the run went on after it; one it went on from
         is told at the next wake (``failed_turn_notice``), which its entry then names (``told_in_wake``)."""
         entry = {"wake": self.wakes, "turn": turn, "error_type": error_type, "error_code": error_code,
-                 "error": (error or "")[:FAILED_TURN_ERROR_CHARS], "went_on": went_on}
+                 "error": (error or "")[:TURN_ERROR_CHARS], "went_on": went_on}
         self.log("turn_failed", **entry, **({"in_a_row": self.failed_in_a_row} if error_type != INFRA_ERROR else {}))
         self.failed_turns.append(entry)
         if went_on:
@@ -1823,12 +1822,12 @@ class _Run:
         label = "agent nudge turn" if turn == "nudge" else "agent turn"
         if isinstance(error, protocol.AgentUnreachableError):
             message = f"{label}: {error}"
-            self._failure(turn, INFRA_ERROR, message, AGENT_UNREACHABLE_CODE, went_on=False)
+            self._record_failed_turn(turn, INFRA_ERROR, message, AGENT_UNREACHABLE_CODE, went_on=False)
             self._failed(INFRA_ERROR, message, AGENT_UNREACHABLE_CODE)
             return "unreachable"
         message = f"{label} timed out after {self.step.timeout_seconds}s: {error}"
         self.failed_in_a_row += 1
-        self._failure(turn, "agent_turn_timeout", message, None, went_on=False)
+        self._record_failed_turn(turn, "agent_turn_timeout", message, None, went_on=False)
         self._failed("agent_turn_timeout", message)
         return "timeout"
 
@@ -2204,15 +2203,6 @@ JUDGE_WAKES = 300
 JUDGE_SUMMARY_CHARS = 200  # of an app change's summary in the wake-by-wake text; the stored timeline has it whole
 _WOKE_BY = {"user_request": "the user's request", "user_reply": "the user's reply", "user_says": "a user message",
             "final": "the user's final line", "step:final": "the end of the job"}
-
-
-def ended_on_agent_failure(metadata: dict, step_id: Optional[str]) -> bool:
-    """Whether ``step_id`` is an always_on step whose run ended on its agent's own failure (``AGENT_FAILURE_ENDS``),
-    its prompt response's ``error_type`` set: such a run is judged as a whole, wakes that ran and turns that failed
-    alike, each failure counted against the agent, never left unjudged for them. False for any other step's prompt and
-    any other end (an infrastructure failure, the user sim's, the step's own error)."""
-    record = (metadata.get(ALWAYS_ON_KEY) or {}).get(step_id) if step_id else None
-    return isinstance(record, dict) and record.get("end_reason") in AGENT_FAILURE_ENDS
 
 
 def ended_on_infra_failure(metadata: dict, step_id: Optional[str]) -> bool:

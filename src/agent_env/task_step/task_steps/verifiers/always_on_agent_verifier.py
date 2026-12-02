@@ -17,8 +17,8 @@ reads a trajectory as stored.
 
 A wake whose turn stored no trajectory (a turn agent-env gave up waiting on stores none, nor may a turn that failed) is
 staged from the run's record with a line saying its trajectory is missing, which the judge's prompt names too. A run
-with failed turns is judged so even when no turn stored one (``_judges_without_trajectory``); a run that failed no turn
-and stored none is refused, as rubrics_verifier refuses it.
+whose every turn failed is judged so even when no turn stored one (``_judges_without_trajectory``); any other run that
+stored none is refused, as rubrics_verifier refuses it.
 
 With full_app_changes (opt-in, with use_trajectory), each staged app change also carries its changed fields in full, an
 UPDATE's old and new values, an INSERT's or DELETE's whole row, from the run's ``metadata["env_changes"]`` (what a
@@ -52,13 +52,12 @@ from agent_env.providers.sandbox_providers.sandbox import into_container
 from agent_env.task_step.context import INFRA_ERROR, PromptResponse, TaskStepContext
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.always_on import (
-    ALWAYS_ON_KEY,
     AlwaysOnTaskStep,
-    ended_on_agent_failure,
     ended_on_infra_failure,
     render_for_judge,
     stored_timeline,
 )
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, ended_on_agent_failure
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.task_steps.verifiers.always_on_staging import (
     EVENTS_FILE,
@@ -366,17 +365,24 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         return ended_on_agent_failure(context.metadata, prompt_response.step_id)
 
     def _judges_without_trajectory(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
-        """A run with a turn that failed as its agent's own failure is judged with use_trajectory even when no turn
-        stored a trajectory: a turn agent-env gave up waiting on stores none, nor may a turn that failed, so a run that
-        ended on its opening wake's, or on failed turns alone, can have none. Each such turn is staged from the run's
-        record with a line saying its trajectory is missing, as any missing one is, and the judge is told. A run that
-        failed no turn and stored none is refused, as rubrics_verifier refuses it: nothing explains the gap. A run that
-        ended on its agent's own failure failed a turn whatever its record lists, so one recorded before the record
-        kept ``failed_turns`` is judged too when re-graded."""
-        if ended_on_agent_failure(context.metadata, prompt_response.step_id):
-            return True
-        record = (context.metadata.get(ALWAYS_ON_KEY) or {}).get(prompt_response.step_id) or {}
-        return any(f.get("error_type") != INFRA_ERROR for f in record.get("failed_turns") or [])
+        """A run whose every turn, each wake's and each nudge's, failed as its agent's own failure is judged with
+        use_trajectory even when no turn stored a trajectory: a turn agent-env gave up waiting on stores none, nor may
+        a turn that failed, so a run that ended on its opening wake's, or ran failed turns alone, can have none. Each is
+        staged from the run's record with a line saying its trajectory is missing, as any missing one is, and the judge
+        is told. A run with any other turn is refused, as rubrics_verifier refuses it: a turn that ran stores its
+        trajectory, so one that has none lost it to something no failed turn explains (the agent's config, its
+        trajectory extension), and the run is redone rather than judged without its tool calls. A run recorded before
+        the record kept ``failed_turns`` that ended on its agent's own failure failed only the turn that ended it, so
+        it is judged so only when that was its one turn."""
+        record = self._record(context, prompt_response)
+        counts = record.get("counts") or {}
+        turns = (counts.get("wakes") or 0) + (counts.get("nudges") or 0)
+        if "failed_turns" in record:
+            failed = len({(f.get("wake"), f.get("turn")) for f in record["failed_turns"] or []
+                          if f.get("error_type") != INFRA_ERROR})
+        else:
+            failed = 1 if ended_on_agent_failure(context.metadata, prompt_response.step_id) else 0
+        return 0 < turns <= failed
 
     def _spec(self) -> JudgeOutputFormatSpec:
         """rubrics_verifier's format; for a run with agent labels or a compaction (``_CONTEXT_LOSS_RUN``), its rows also

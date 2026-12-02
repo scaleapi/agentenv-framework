@@ -482,6 +482,44 @@ async def test_a_run_that_failed_no_turn_and_stored_no_trajectory_is_still_refus
         await _judged_with_trajectories(monkeypatch, ctx)
 
 
+@pytest.mark.parametrize("fails,recorded_before_failed_turns", [
+    ({3: Fail("claude CLI exited with code 1")}, False),
+    ({2: TimeoutError("no answer")}, False),
+    ({2: TimeoutError("no answer")}, True),
+], ids=["a failed turn the run went on from", "a turn agent-env gave up waiting on",
+        "re-graded, recorded before failed_turns existed"])
+@pytest.mark.asyncio
+async def test_a_run_with_a_turn_that_ran_and_no_trajectory_stored_is_refused_though_another_turn_failed(
+        monkeypatch, tmp_path, fails, recorded_before_failed_turns):
+    """A turn that ran stores its trajectory: one with none lost it to something no failed turn explains (the agent's
+    config, its trajectory extension), so the run is refused, to be redone, never judged with its every wake's tool
+    calls missing."""
+    rig, ctx = await _run(monkeypatch, tmp_path, fails)
+    if recorded_before_failed_turns:
+        record = rig.record(ctx)
+        del record["failed_turns"], record["reached_scheduled_end"]
+    assert not any(ctx.prompt_responses[0].target_agent_per_turn_trajectory_object_urls or [])
+
+    with pytest.raises(RuntimeError, match="No trajectory available for prompt_id='ask'"):
+        await _judged_with_trajectories(monkeypatch, ctx)
+
+
+@pytest.mark.parametrize("failure,said", [
+    (Fail("bad tool call", error_type="agent_error", error_code="psi.model"),
+     "- error: its turn failed (psi.model); the wake ended there and the run went on"),
+    (TimeoutError("no answer"), "- error: its turn failed (agent_turn_timeout); the run ended there"),
+], ids=["the run went on", "agent-env gave up waiting"])
+@pytest.mark.asyncio
+async def test_the_index_says_once_that_a_wake_s_turn_failed(monkeypatch, tmp_path, failure, said):
+    rig, ctx = await _run(monkeypatch, tmp_path, {2: failure})
+
+    staged = stage_run(rig.timeline(ctx), {})
+
+    [block] = [b for b in staged.files[INDEX_FILE].split("\n## ") if f"· {wake_file(2)} (" in b.split("\n")[0]]
+    errors = [line for line in block.split("\n") if line.startswith("- error: its ")]
+    assert len(errors) == 1 and errors[0].startswith(said), errors
+
+
 @pytest.mark.asyncio
 async def test_by_position_a_last_turn_agent_env_gave_up_waiting_on_is_a_turn_whose_trajectory_is_missing(
         monkeypatch, tmp_path):

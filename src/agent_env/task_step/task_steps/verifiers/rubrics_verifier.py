@@ -837,7 +837,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         """Whether a run graded with use_trajectory that stored no trajectory at all is judged all the same, from what
         else it recorded, its ``stage_trajectory`` staging the run and saying which turns have none, rather than
         refused ("No trajectory available"): never here. always_on_agent_verifier judges so an always_on run whose
-        turns failed, which can leave it none (a turn agent-env gave up waiting on stores none)."""
+        every turn failed, which can leave it none (a turn agent-env gave up waiting on stores none)."""
         return False
 
     def _judge_model(self, context: TaskStepContext) -> str:

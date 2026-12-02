@@ -23,6 +23,7 @@ from typing import Any, ClassVar, Optional, Sequence
 
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep, trajectory_mistakes_key
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, aggregate_score
 from agent_env.task_step.task_steps.verifiers.verifier import (
@@ -234,8 +235,6 @@ class AggregateVerifiersTaskStep(VerifierTaskStep):
 
 def _grades_always_on_run(context: TaskStepContext) -> bool:
     """Whether the run's steps include an always_on step, whose record its judges read (``ALWAYS_ON_KEY``)."""
-    from agent_env.task_step.task_steps.always_on import ALWAYS_ON_KEY  # here: always_on imports the verifiers
-
     return bool(context.metadata.get(ALWAYS_ON_KEY))
 
 

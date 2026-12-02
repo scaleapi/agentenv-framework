@@ -61,14 +61,13 @@ from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS
 from agent_env.task_step.task_steps.agent.user_sim_common import SATISFACTION_KEY, iso, person_of, task_zone, utc
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
 from agent_env.task_step.task_steps.always_on import (
-    AGENT_FAILURE_ENDS,
-    ALWAYS_ON_KEY,
     ERROR_ENDS,
     READ_ASKS,
     TRAJECTORY_FETCH_SECONDS,
     TURN_GRACE_SECONDS,
     AlwaysOnTaskStep,
 )
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, record_ended_on_agent_failure
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep, fetch_native_trajectory, is_prompt_step
 from agent_env.task_step.usage import StepUsage
 
@@ -350,7 +349,7 @@ def _always_on_session(record: dict) -> _Session:
     sim = record.get("user_sim") or {}
     session = _Session("always_on record", user_sim=sim.get("name"), context_id=sim.get("context_id"),
                        time_zone=record.get("time_zone"))
-    if record.get("end_reason") in ERROR_ENDS and record["end_reason"] not in AGENT_FAILURE_ENDS:
+    if record.get("end_reason") in ERROR_ENDS and not record_ended_on_agent_failure(record):
         # A run its agent's own failure ended is rated as any run is: she rates the job it did.
         session.skipped = f"the run ended on {record['end_reason']}"
         return session
