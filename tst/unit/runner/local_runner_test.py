@@ -899,3 +899,37 @@ async def test_an_instance_an_episode_from_a_version_that_never_renews_is_in_fli
 
     assert run_store.get_run("dead").status is RunStatus.RUNNING
     assert find_task_instance("t-shared").status == "running"
+
+
+@pytest.mark.asyncio
+async def test_a_retry_round_tries_every_sandbox_at_once_and_removes_a_local_ones_folder(monkeypatch):
+    from agent_env.runner import local_runner
+    from agent_env.task.teardown import TORN_DOWN_KEY, RecordedSandbox, TeardownReport
+    from agent_env.task_step.context import TaskStepContext
+
+    local, remote = RecordedSandbox("sb-local", "local", "agent"), RecordedSandbox("sb-remote", "modal", "agent")
+    started, removed = [], []
+
+    async def teardown_run(context):
+        return TeardownReport(failed=((local, "ConnectError"), (remote, "ConnectError")))
+
+    async def terminate(sandbox):
+        started.append(sandbox.sandbox_id)
+        await asyncio.sleep(0.05)
+        return sandbox is local
+
+    async def remove_folder(sandbox):
+        removed.append(sandbox.sandbox_id)
+
+    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(local_runner, "terminate", terminate)
+    monkeypatch.setattr(local_runner, "_remove_folder", remove_folder)
+    monkeypatch.setattr(LocalRunner, "RETRY_WAITS_SECONDS", (0,))
+    context = TaskStepContext(metadata={"instance_id": "inst-1"})
+
+    t0 = asyncio.get_running_loop().time()
+    await LocalRunner._tear_down("run-1", context)
+
+    assert asyncio.get_running_loop().time() - t0 < 0.09
+    assert sorted(started) == ["sb-local", "sb-remote"] and removed == ["sb-local"]
+    assert sorted(context.metadata[TORN_DOWN_KEY]) == ["sb-local", "sb-remote"]

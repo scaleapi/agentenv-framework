@@ -24,7 +24,7 @@ from typing import Optional
 from agent_env.runner import store as run_store
 from agent_env.runner.runner import KEEP_KEY, RunHandle, RunRecord, Runner, RunStatus, run_outcome
 from agent_env.task.store import get_task_instance_store, new_instance_id
-from agent_env.task.teardown import TERMINATE_TIMEOUT_SECONDS, TORN_DOWN_KEY, teardown_run, terminate
+from agent_env.task.teardown import TERMINATE_TIMEOUT_SECONDS, TORN_DOWN_KEY, _remove_folder, teardown_run, terminate
 
 logger = logging.getLogger(__name__)
 ORPHANED_ERROR = "the process running it is gone, as after a restart"
@@ -289,22 +289,25 @@ class LocalRunner(Runner):
             logger.warning("Run %s: couldn't tear down %s: %s", run_id, sandbox.sandbox_id, why)
         torn = set(context.metadata.get(TORN_DOWN_KEY) or [])
         retry = [sandbox for sandbox, _ in report.failed if sandbox.sandbox_id not in torn]
+        async def retry_one(sandbox) -> bool:
+            try:
+                async with asyncio.timeout(cls.RETRY_TERMINATE_SECONDS):
+                    on_this_machine = await terminate(sandbox)
+            except Exception as e:  # noqa: BLE001 - try it again after the next wait
+                logger.debug("Run %s: %s still not terminated: %s", run_id, sandbox.sandbox_id, e)
+                return False
+            if on_this_machine and (why := await _remove_folder(sandbox)):
+                logger.warning("Run %s: couldn't remove %s's folder: %s", run_id, sandbox.sandbox_id, why)
+            context.metadata[TORN_DOWN_KEY] = [*context.metadata.get(TORN_DOWN_KEY, []), sandbox.sandbox_id]
+            logger.info("Run %s: terminated %s on a retry", run_id, sandbox.sandbox_id)
+            return True
+
         for wait in cls.RETRY_WAITS_SECONDS:
             if not retry:
                 break
             await asyncio.sleep(wait)
-            still = []
-            for sandbox in retry:
-                try:
-                    async with asyncio.timeout(cls.RETRY_TERMINATE_SECONDS):
-                        await terminate(sandbox)
-                except Exception as e:  # noqa: BLE001 - try it again after the next wait
-                    logger.debug("Run %s: %s still not terminated: %s", run_id, sandbox.sandbox_id, e)
-                    still.append(sandbox)
-                    continue
-                context.metadata[TORN_DOWN_KEY] = [*context.metadata.get(TORN_DOWN_KEY, []), sandbox.sandbox_id]
-                logger.info("Run %s: terminated %s on a retry", run_id, sandbox.sandbox_id)
-            retry = still
+            done = await asyncio.gather(*(retry_one(sandbox) for sandbox in retry))
+            retry = [sandbox for sandbox, ok in zip(retry, done) if not ok]
         up = [sandbox.sandbox_id for sandbox in (*retry, *report.left)]
         if up:
             logger.warning("Run %s: %d sandbox(es) may still be up: %s. %s", run_id, len(up), ", ".join(up),
