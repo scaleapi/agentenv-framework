@@ -32,7 +32,15 @@ turn off becomes `--disallowedTools`, which keeps the CLI's defaults for the res
 `--strict-mcp-config`, so its MCP servers are only the task env's. A `deploy_agent` `peer_tools: false` also leaves out the peer_agents MCP
 server, so the agent can't message the task's other agents; an agent whose agent-config takes no `peer_tools` fails
 the deploy. A `deploy_agent` `web_tools: false` adds `WebSearch` and `WebFetch` to `--disallowedTools`, whatever
-`builtin_tools` selects. Tool search is off unless the agent's environment sets
+`builtin_tools` selects. A `deploy_agent` `egress_proxy` (`sandbox_name` and `port` of a `deploy_sandbox` step that
+serves an explicit HTTP proxy, optionally `container_name` and `ca_cert_path`) sends the agent's web traffic through
+that proxy: the step needs an allowlist `network_policy`, adds the proxy's exact tunnel host to it, and sets the
+`HTTP(S)_PROXY` and `ALL_PROXY` variables (with `NO_PROXY` for loopback and the model endpoint), which the CLI and the
+commands it runs read. With `ca_cert_path`, for a proxy that intercepts TLS, the step reads that one public
+certificate from the proxy's sandbox, refuses anything but a single CA certificate with no key, appends it to the
+agent's `/etc/agentenv/ca.pem` and `ca-bundle.pem` before the agent's first prompt, and records its SHA-256 on the
+deployed agent; nothing is stored. While an agent clock is armed the image's own clock proxy takes the CLI's proxy
+variables, so an agent behind `egress_proxy` should not be armed. Tool search is off unless the agent's environment sets
 `ENABLE_TOOL_SEARCH`, so the CLI sends the env's tools and its own up front. The names are `ClaudeCodeTool`'s in
 `claude_bridge.py`: every tool the pinned CLI has, though which it offers by default depends on the model. A test fails
 when the Dockerfile's `CLAUDE_CODE_VERSION` moves, until `ClaudeCodeTool` and `TOOLS_CLI_VERSION` move with it.
