@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from agent_env.a2a_agent.a2a_agent import A2AAgent, DeployedA2AAgent
+from agent_env.env.env import DeployedGatewayEnv
 from agent_env.task_step.context import DeployedAgent, DeployedSandbox, StepContextError, TaskStepContext
 from agent_env.task_step.task_steps import egress_proxy as proxying
 from agent_env.task_step.task_steps.deploy_agent import DeployAgentTaskStep
@@ -79,8 +80,10 @@ class _Run:
         return SimpleNamespace(get_sandbox=AsyncMock(
             side_effect=lambda sid: {"sb-proxy": self.proxy, "sb-agent": self.agent_box}[sid]))
 
-    async def deploy(self, **step) -> TaskStepContext:
-        step = DeployAgentTaskStep(id="ag", version=None, env_ids=[], agent_name="writer", **step)
+    async def deploy(self, overrides: dict | None = None, **step) -> TaskStepContext:
+        step = DeployAgentTaskStep(id="ag", version=None, env_ids=step.pop("env_ids", []), agent_name="writer", **step)
+        if overrides:
+            self.context.metadata["user_overrides"] = overrides
         provider = self.provider()
         with (
             patch.object(A2AAgent, "get", return_value=self.agent),
@@ -106,7 +109,8 @@ async def test_the_agent_is_allowlisted_to_the_proxys_exact_host_and_sent_throug
     assert not any("*" in h for h in policy.allow_hosts)
     env = run.kwargs["env_vars"]
     assert {env[k] for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy")} == {PROXY_URL}
-    assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1,models.example"
+    assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1,models.example,pypi.org"
+    assert env["NODE_USE_ENV_PROXY"] == "1"
     assert context.deployed_agents[0].egress_proxy == {"host": "px-8080.tunnel.example", "ca_sha256": None}
     assert run.proxy.calls == [] and run.agent_box.calls == []
 
@@ -201,3 +205,65 @@ def test_the_step_and_the_deployed_agent_keep_the_egress_proxy_through_a_round_t
     assert DeployAgentTaskStep.from_dict(step.to_dict()).to_dict()["egress_proxy"] == SPEC
     agent = DeployedAgent(agent_name="w", api_url="u", egress_proxy={"host": "h", "ca_sha256": "ab"})
     assert DeployedAgent.from_dict(asdict(agent)).egress_proxy == {"host": "h", "ca_sha256": "ab"}
+
+
+@pytest.mark.asyncio
+async def test_a_run_override_that_lets_everything_out_is_refused_over_a_step_allowlist():
+    run = _Run()
+    with pytest.raises(ValueError, match="egress_proxy needs an allowlist network_policy"):
+        await run.deploy(overrides={"network_policy": {"mode": "allow_all"}}, network_policy=ALLOW, egress_proxy=SPEC)
+    run.agent.deploy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_agent_whose_trust_files_cannot_take_the_ca_is_closed_and_the_step_fails():
+    run = _Run()
+    run.agent_box.answers["sh"] = (3, "", "no /etc/agentenv/ca-bundle.pem")
+    with pytest.raises(RuntimeError, match="could not add the proxy's CA"):
+        await run.deploy(network_policy=ALLOW, egress_proxy=SPEC)
+    run.agent.close.assert_awaited()
+    assert run.context.deployed_agents == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, read", [("vm", ("sudo", "cat", "/app/ca/cert.pem")),
+                                        ("container", ("cat", "/app/ca/cert.pem"))])
+async def test_a_proxy_without_a_container_has_its_ca_read_from_the_sandbox_itself(mode, read):
+    run = _Run()
+    run.context.deployed_sandboxes[0].sandbox_mode = mode
+    await run.deploy(network_policy=ALLOW, egress_proxy={**SPEC, "container_name": None})
+    assert run.proxy.calls == [read]
+
+
+def test_a_ca_file_over_the_size_cap_is_refused():
+    with pytest.raises(ValueError, match="exactly one PEM certificate"):
+        proxying.checked_ca(CA_PEM + b"\n" * proxying.CA_MAX_BYTES)
+
+
+def test_the_allowlisted_hosts_the_envs_and_the_steps_own_no_proxy_stay_direct_and_the_proxy_does_not():
+    policy = proxying.restricted_to(proxying.NetworkPolicy.from_dict(
+        {"mode": "allowlist", "allow_hosts": ["*.docs.example", "models.example"]}), PROXY_URL)
+    direct = proxying.direct_hosts(policy, [MODEL_URL, "https://8000-env.tunnel.example/mcp"], PROXY_URL)
+    env = proxying.proxy_env(PROXY_URL, direct, {"NO_PROXY": "internal.example, ", "TZ": "UTC"})
+    assert env["NO_PROXY"].split(",") == ["localhost", "127.0.0.1", "::1", ".docs.example", "models.example",
+                                          "8000-env.tunnel.example", "internal.example"]
+    assert "px-8080.tunnel.example" not in env["NO_PROXY"]
+
+
+@pytest.mark.asyncio
+async def test_the_envs_the_agent_is_registered_with_are_reached_without_the_proxy():
+    run = _Run()
+    run.context.deployed_envs.append(DeployedGatewayEnv(
+        env_id="crm", env_version=1, gateway_url="https://8000-env.tunnel.example",
+        mcp_url="https://8000-env.tunnel.example/mcp", sandbox_id="sb-env",
+        environment_card_url="https://8000-env.tunnel.example/.well-known/agent-env.json", environment_card={}))
+    await run.deploy(network_policy=ALLOW, egress_proxy={"sandbox_name": "proxy", "port": 8080}, env_ids=["crm"])
+    assert "8000-env.tunnel.example" in run.kwargs["env_vars"]["NO_PROXY"].split(",")
+
+
+@pytest.mark.asyncio
+async def test_a_step_that_sets_its_own_proxy_is_refused_before_anything_is_deployed():
+    run = _Run()
+    with pytest.raises(ValueError, match=r"must not set \['HTTPS_PROXY'\]"):
+        await run.deploy(network_policy=ALLOW, egress_proxy=SPEC, env_vars={"HTTPS_PROXY": "http://other:3128"})
+    run.agent.deploy.assert_not_awaited()

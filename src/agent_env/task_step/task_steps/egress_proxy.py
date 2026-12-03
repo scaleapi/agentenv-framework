@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import shlex
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit
@@ -75,9 +76,20 @@ def restricted_to(policy: Optional[NetworkPolicy], url: str) -> NetworkPolicy:
     return policy.with_hosts([urlsplit(url).hostname])
 
 
-def proxy_env(url: str, direct: list[str]) -> dict[str, str]:
-    """The variables that send the agent's HTTP clients through the proxy, but for loopback and ``direct`` hosts."""
-    hosts = ",".join(dict.fromkeys([*DIRECT_HOSTS, *filter(None, direct)]))
+def direct_hosts(policy: NetworkPolicy, urls: list[str], proxy: str) -> list[str]:
+    """The hosts the agent reaches without the proxy: those its allowlist already admits (``*.x`` as ``.x``, as
+    NO_PROXY spells a suffix) and those of ``urls``, its model endpoint and envs among them; never the proxy's own."""
+    named = [h[1:] if h.startswith("*.") else h for h in policy.allow_hosts]
+    own = urlsplit(proxy).hostname
+    return [h for h in dict.fromkeys([*named, *(urlsplit(u).hostname for u in urls)]) if h and h != own]
+
+
+def proxy_env(url: str, direct: list[str], env_vars: Mapping[str, str]) -> dict[str, str]:
+    """Proxy variables for the agent, ``direct`` and the step's own NO_PROXY hosts excepted; refuses a step's proxy."""
+    if set_by_step := sorted(n for b in PROXY_VARS for n in (b, b.lower()) if n in env_vars):
+        raise ValueError(f"egress_proxy sets the agent's proxy; the step's env_vars must not set {set_by_step}")
+    own = [h.strip() for n in ("NO_PROXY", "no_proxy") for h in (env_vars.get(n) or "").split(",")]
+    hosts = ",".join(dict.fromkeys(filter(None, [*DIRECT_HOSTS, *direct, *own])))
     return {**{name: url for base in PROXY_VARS for name in (base, base.lower())},
             "NO_PROXY": hosts, "no_proxy": hosts, "NODE_USE_ENV_PROXY": "1"}
 

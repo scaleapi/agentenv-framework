@@ -35,8 +35,12 @@ the deploy. A `deploy_agent` `web_tools: false` adds `WebSearch` and `WebFetch` 
 `builtin_tools` selects. A `deploy_agent` `egress_proxy` (`sandbox_name` and `port` of a `deploy_sandbox` step that
 serves an explicit HTTP proxy, optionally `container_name` and `ca_cert_path`) sends the agent's web traffic through
 that proxy: the step needs an allowlist `network_policy`, adds the proxy's exact tunnel host to it, and sets the
-`HTTP(S)_PROXY` and `ALL_PROXY` variables (with `NO_PROXY` for loopback and the model endpoint), which the CLI and the
-commands it runs read. With `ca_cert_path`, for a proxy that intercepts TLS, the step reads that one public
+`HTTP(S)_PROXY` and `ALL_PROXY` variables, which the CLI and the commands it runs read. `NO_PROXY` keeps direct what
+the agent reaches anyway: loopback, the model endpoint, the envs it is registered with, every host the allowlist names
+(`*.x` as `.x`) and any host the step's own `NO_PROXY` names; a step that sets its own proxy variables is refused. As
+under any restricting policy, the agent's own web tools are off unless the step sets `web_tools: true`, which also
+turns on hosted search, a path that doesn't go through the proxy. The proxy must take forward requests and `CONNECT`
+through the provider's tunnel, which is up to the provider. With `ca_cert_path`, for a proxy that intercepts TLS, the step reads that one public
 certificate from the proxy's sandbox, refuses anything but a single CA certificate with no key, appends it to the
 agent's `/etc/agentenv/ca.pem` and `ca-bundle.pem` before the agent's first prompt, and records its SHA-256 on the
 deployed agent; nothing is stored. While an agent clock is armed the image's own clock proxy takes the CLI's proxy

@@ -461,10 +461,13 @@ class DeployAgentTaskStep(TaskStep):
         proxied = None
         if self.egress_proxy is not None:
             proxy_url = proxying.proxy_url(context, self.egress_proxy)
-            resolved_policy = proxying.restricted_to(
-                NetworkPolicy.from_dict(resolved_policy) if resolved_policy is not None else None, proxy_url).to_dict()
-            model_url = agent.model_base_url(env_vars, config)
-            env_vars = {**env_vars, **proxying.proxy_env(proxy_url, [urlsplit(model_url).hostname] if model_url else [])}
+            policy = proxying.restricted_to(
+                NetworkPolicy.from_dict(resolved_policy) if resolved_policy is not None else None, proxy_url)
+            resolved_policy = policy.to_dict()
+            reached = [agent.model_base_url(env_vars, config) or "",
+                       *(d.mcp_url for d in env_deployments.values() if d is not None and getattr(d, "mcp_url", None))]
+            env_vars = {**env_vars, **proxying.proxy_env(
+                proxy_url, proxying.direct_hosts(policy, reached, proxy_url), env_vars)}
             ca = await proxying.read_ca(context, self.egress_proxy) if self.egress_proxy.ca_cert_path else None
             proxied = {"host": urlsplit(proxy_url).hostname, "ca_sha256": ca[1] if ca else None}
 
