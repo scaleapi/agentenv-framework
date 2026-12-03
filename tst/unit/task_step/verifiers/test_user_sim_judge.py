@@ -38,7 +38,7 @@ from agent_env.task_step.task_steps.verifiers.rubrics_verifier import (
     RubricsVerifierTaskStep,
     is_rubrics_verifier,
 )
-from tst.unit.task_step.always_on_harness import Rig
+from tst.unit.task_step.always_on_harness import Fail, Rig
 from tst.unit.task_step.test_deploy_user_sim_agent import HANNAH, _Deploy
 from tst.unit.task_step.test_deploy_user_sim_agent import _step as _deploy_step
 from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _context as _chat_context
@@ -515,10 +515,10 @@ ALWAYS_ON_ANSWERS = ['{"outcome": "reply", "message": "dad is allergic to shellf
                      '{"outcome": "reply", "message": "all good, thx", "used": "none"}']
 
 
-async def _always_on(monkeypatch, tmp_path, answers=ALWAYS_ON_ANSWERS):
-    """An always_on run whose user the real deploy_user_sim_agent step deployed and recorded; the prompt it set on the
-    user sim's agent; the Rig."""
-    def agent(n, texts, rig):
+async def _always_on(monkeypatch, tmp_path, answers=ALWAYS_ON_ANSWERS, agent=None):
+    """An always_on run whose user the real deploy_user_sim_agent step deployed and recorded (its agent ``agent``, by
+    default one that asks and books); the prompt it set on the user sim's agent; the Rig."""
+    def books(n, texts, rig):
         if n == 1:
             rig.message("Saturday is Saltwater Shack, a seafood place. Keep it?")
             return "sent"
@@ -531,7 +531,7 @@ async def _always_on(monkeypatch, tmp_path, answers=ALWAYS_ON_ANSWERS):
     deploy = _Deploy(monkeypatch)
     deployed = await deploy.run(_deploy_step(agent_name="user-sim", persona=HANNAH))
     [prompt] = deploy.fields("system_prompt")
-    rig = Rig(monkeypatch, tmp_path, agent=agent, plugin=user_sim_versions, user_texts=list(answers))
+    rig = Rig(monkeypatch, tmp_path, agent=agent or books, plugin=user_sim_versions, user_texts=list(answers))
     await rig.arm()
     ctx = rig.context()
     ctx.metadata[USER_SIMS_KEY] = {"user-sim": deployed.metadata[USER_SIMS_KEY]["user-sim"]}
@@ -613,6 +613,28 @@ async def test_a_run_that_ended_in_an_error_is_not_judged(monkeypatch, tmp_path)
     assert fake.calls == [] and _entry(ctx)["skipped"] == "the run ended with error_type=agent_turn_failed"
     assert _entry(ctx)["user_sim_error"] == {"value": "no", "because": [], "unknown": [], "fails_task": False}
     assert (_entry(ctx)["score"], _entry(ctx)["results"]) == (None, [])
+
+
+@pytest.mark.usefixtures("local_stores")
+@pytest.mark.asyncio
+async def test_an_always_on_run_its_agent_s_failed_turns_ended_is_judged(monkeypatch, tmp_path):
+    monkeypatch.setattr(ao, "FAILED_TURNS_IN_A_ROW_MAX", 2)  # wake 2 and the final check-in
+
+    def agent(n, texts, rig):
+        if n == 1:
+            rig.message("Saturday is Saltwater Shack, a seafood place. Keep it?")
+            return "sent"
+        return Fail("Max turns (150) exceeded", error_type="agent_error", error_code="psi.model")
+
+    rig, ctx, _ = await _always_on(monkeypatch, tmp_path, agent=agent)
+    assert (rig.record(ctx)["end_reason"], ctx.prompt_responses[-1].error_type) == ("agent_turn_failed", "agent_error")
+    fake = FakeModel()
+
+    await _step(fake, monkeypatch, run_step_id="week").execute(ctx)
+
+    entry = _entry(ctx)
+    assert fake.calls and entry.get("skipped") is None and entry["graded_turns"] == [1]
+    assert _verdicts(entry, "guidance") == {"guidance": "pass"} and entry["run_kind"] == "always_on"
 
 
 @pytest.mark.usefixtures("local_stores")

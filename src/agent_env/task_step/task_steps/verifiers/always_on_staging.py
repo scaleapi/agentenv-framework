@@ -7,9 +7,11 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
   harness put in the turn (``harness_note``: a compaction summary, a message it sent the assistant, its account of
   why the wake failed, which has ``failure``), then the rest
   of the wake in time order (``app_change`` for every change, ``turn_end`` with its closing reply,
-  ``message_to_user``, a ``nudge`` and its calls, the user's reads). A turn that ended at its time or tool-call limit
+  ``message_to_user``, a ``nudge`` and its calls, ``turn_failed`` for a turn that failed and whether the run went on
+  after it, the user's reads). A turn that ended at its time or tool-call limit
   while the run went on (the step's ``continue_after_wake_limit``) has ``cut_off`` on its ``turn_end`` (or ``nudge``)
-  and a ``wake_cut_off`` line; the next wake's ``woke`` line has ``cut_off_notice``. A turn's
+  and a ``wake_cut_off`` line; the next wake's ``woke`` line has ``cut_off_notice``, as it has ``failed_turn_notice``
+  after a turn that failed while the run went on (the step's note to the assistant, in its ``wake_input``). A turn's
   trajectory is matched to its wake by the timeline's ``trajectory_url``; one that's missing is a line saying so. A
   helper agent's lines carry ``subagent``; those of a turn the harness asked for carry ``step`` (the PSI harness's
   ``pre_compaction_save``, where only its memory and history tools work; ``after_compaction`` and ``failed_wake``
@@ -76,6 +78,7 @@ _BEFORE_WAKE_STEPS = frozenset({_SAVE_STEP, "after_compaction", "failed_wake"})
 # A line's fields that say what and where it is; ``fit`` moves only the others.
 _IDENTITY = frozenset({"event", "wake", "at", "call", "turn", "tool", "kind", "state", "outcome", "phase", "by",
                        "step", "subagent", "compaction", "failure", "internal", "cut_off", "cut_off_notice",
+                       "failed_turn_notice",
                        "limit"})
 
 
@@ -208,7 +211,8 @@ class _Stager:
             w = self.wake(event["n"])
             w.at, w.woke_by = at, list(event.get("woke_by") or [])
             w.head.append(_line("woke", w.n, at=at, woke_by=w.woke_by, notifications=event.get("notifications") or None,
-                                last=event.get("last"), cut_off_notice=event.get("cut_off_notice")))
+                                last=event.get("last"), cut_off_notice=event.get("cut_off_notice"),
+                                failed_turn_notice=event.get("failed_turn_notice")))
             w.head += [_line(m.pop("event"), w.n, **m) for m in self.pending_user]
             self.pending_user = []
             w.head.append(_line("wake_input", w.n, text=event.get("parts_text") or ""))
@@ -441,6 +445,8 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
         out.append(f"- input: \"{_cut(_text(line, 'text'), INDEX_TEXT_CHARS)}\" ({path}:{i})")
     changes = Counter()
     acted = False   # whether the assistant's own turn has begun: a harness's step (a save turn) isn't it
+    # A wake turn the run recorded as failed has its own error line (``turn_failed``), so its end adds none.
+    failed_turn = any(line["event"] == "turn_failed" and line.get("turn") != "nudge" for line in lines)
     for i, line in enumerate(lines, 1):
         event = line["event"]
         acted = acted or (event in ("assistant_text", "assistant_thinking", "tool_call") and not line.get("step"))
@@ -463,14 +469,24 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
             told = line["cut_off_notice"]
             out.append(f"- opened by telling the assistant that wake {told.get('wake')}'s turn was cut off at its "
                        f"{_limit_words(told.get('limit'))} ({path}:{i})")
+        elif event == "woke" and line.get("failed_turn_notice"):
+            told = line["failed_turn_notice"]
+            which = "nudge turn" if told.get("turn") == "nudge" else "turn"
+            out.append(f"- opened by telling the assistant that wake {told.get('wake')}'s {which} ended with an error "
+                       f"(the run's note, not the user's words) ({path}:{i})")
         elif event == "turn_end":
             if line.get("stay_quiet_calls"):
                 out.append(f"- stayed quiet ({path}:{i})")
             if line.get("cut_off"):
                 out.append(f"- cut off: its turn reached its {_limit_words(line['cut_off'])}; the wake ended there "
                            f"and the run went on ({path}:{i})")
-            elif line.get("state") not in (None, "completed", "TaskState.completed"):
+            elif line.get("state") not in (None, "completed", "TaskState.completed") and not failed_turn:
                 out.append(f"- error: its turn ended {line.get('state')} ({path}:{i})")
+        elif event == "turn_failed":
+            which = "nudge turn" if line.get("turn") == "nudge" else "turn"
+            then = "the wake ended there and the run went on" if line.get("went_on") else "the run ended there"
+            out.append(f"- error: its {which} failed ({line.get('error_code') or line.get('error_type')}); {then} "
+                       f"({path}:{i})")
         elif event in ("trajectory_missing", "trajectory_unreadable"):
             out.append(f"- error: the {line.get('turn')}'s trajectory is "
                        f"{'missing' if event == 'trajectory_missing' else 'unreadable'}: its tool calls aren't here "

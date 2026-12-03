@@ -213,6 +213,30 @@ async def test_a_turn_at_its_tool_call_limit_ends_only_its_wake(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [
+    # harness v14 (the Agents SDK's MaxTurnsExceeded): its code and the SDK's words
+    Fail("MaxTurnsExceeded: Max turns (150) exceeded", error_type="agent_error", error_code="psi.turn_cap"),
+    Fail("the wake used up its turns", error_type="agent_error", error_code="psi.turn_cap"),  # the code alone
+    Fail("Max turns (150) exceeded", error_type="agent_error", error_code="psi.model"),  # an older harness's
+], ids=["v14 code and words", "v14 code", "Agents SDK words"])
+async def test_the_psi_harness_s_turn_cap_is_a_cut_off_at_the_tool_call_limit(monkeypatch, tmp_path, failure):
+    def agent(n, texts, rig):
+        if n == 1:
+            rig.message("found two houses under $900, checking the third")
+            return failure
+        rig.quiet()
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    ctx = await _run(rig, max_turns=150, continue_after_wake_limit=True)
+
+    assert rig.sent[1][0] == TOOL_CALL_NOTE and ao.FAILED_TURN_TEXT not in rig.sent[1]
+    record = rig.record(ctx)
+    assert [(c["wake"], c["limit"]) for c in record["cut_off_wakes"]] == [(1, ao.TOOL_CALL_LIMIT)]
+    assert record["failed_turns"] == [] and ctx.prompt_responses[0].error_type is None
+
+
+@pytest.mark.asyncio
 async def test_a_nudge_turn_at_its_tool_call_limit_ends_only_its_wake(monkeypatch, tmp_path):
     def agent(n, texts, rig):
         if n == 1:
@@ -283,25 +307,30 @@ async def test_the_judge_s_files_and_prompt_show_the_cut_off(monkeypatch, tmp_pa
            "was cut off at its time limit and the run went on" in rendered
 
 
-# ---- what still ends the run -----------------------------------------------------------------------------------------
+# ---- what isn't a limit ---------------------------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [
     Fail("claude CLI exited with code 1: API Error: 500 Internal server error"),
     Fail("pydantic_ai said no", error_type="agent_error", error_code="pydantic_ai.error"),
 ])
-async def test_a_turn_that_fails_for_another_reason_still_ends_the_run_as_an_error(monkeypatch, tmp_path, failure):
+async def test_a_turn_that_fails_for_another_reason_is_a_failed_turn_not_a_cut_off(monkeypatch, tmp_path, failure):
     def agent(n, texts, rig):
-        rig.message("on it")
-        return failure
+        if n == 1:
+            rig.message("on it")
+            return failure
+        rig.quiet()
+        return ""
 
     rig = Rig(monkeypatch, tmp_path, agent=agent)
     ctx = await _run(rig, max_turns=150, continue_after_wake_limit=True)
 
-    assert len(rig.sent) == 1
+    assert len(rig.sent) == 2 and ao.CUT_OFF_TEXT.split("{")[0] not in rig.sent[1][0]  # no cut-off notice
     record = rig.record(ctx)
-    assert record["end_reason"] == "agent_turn_failed" and record["cut_off_wakes"] == []
-    assert ctx.prompt_responses[0].error_type == (failure.error_type or "agent_turn_failed")
+    assert record["end_reason"] == "finished_nothing_pending" and record["cut_off_wakes"] == []
+    [failed] = record["failed_turns"]
+    assert (failed["wake"], failed["error_type"]) == (1, failure.error_type or "agent_turn_failed")
+    assert ctx.prompt_responses[0].error_type is None
 
 
 @pytest.mark.asyncio
@@ -344,24 +373,28 @@ async def test_a_harness_timeout_code_with_the_setting_on_cuts_the_wake_off_with
 
 
 @pytest.mark.asyncio
-async def test_a_turn_that_fails_for_another_reason_just_as_its_time_runs_out_still_ends_the_run(monkeypatch,
-                                                                                                 tmp_path):
+async def test_a_turn_that_fails_for_another_reason_just_as_its_time_runs_out_is_a_failed_turn(monkeypatch,
+                                                                                               tmp_path):
     """The step cuts the turn off at its time limit, but by the time the agent answers the cancel, the turn had
-    already failed on its own, for a reason that is no limit: that failure is what ended it, and the run ends."""
+    already failed on its own, for a reason that is no limit: that failure is what ended it, a failed turn."""
     crash = Fail("claude CLI exited with code 1: API Error: 500 Internal server error")
 
     def agent(n, texts, rig):
-        rig.message("on it")
-        return Slow(5, ends_as=crash)
+        if n == 1:
+            rig.message("on it")
+            return Slow(5, ends_as=crash)
+        rig.quiet()
+        return ""
 
     rig = Rig(monkeypatch, tmp_path, agent=agent)
     ctx = await _run(rig, timeout_seconds=1, continue_after_wake_limit=True)
 
-    assert rig.cancels == ["task-1"] and len(rig.sent) == 1
+    assert rig.cancels == ["task-1"] and len(rig.sent) == 2
     record = rig.record(ctx)
-    assert (record["end_reason"], record["cut_off_wakes"]) == ("agent_turn_failed", [])
-    assert ctx.prompt_responses[0].error_message == crash.message
-    [turn] = rig.events(ctx, "agent_turn_end")
+    assert (record["end_reason"], record["cut_off_wakes"]) == ("finished_nothing_pending", [])
+    [failed] = record["failed_turns"]
+    assert (failed["wake"], failed["error"]) == (1, crash.message)
+    turn = rig.events(ctx, "agent_turn_end")[0]
     assert turn["state"] == "failed" and "cut_off" not in turn
 
 
@@ -428,15 +461,16 @@ async def test_off_a_turn_past_its_time_limit_ends_the_run_as_before(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_off_a_turn_at_its_tool_call_limit_ends_the_run_as_before(monkeypatch, tmp_path):
+async def test_off_a_turn_at_its_tool_call_limit_is_a_failed_turn_and_the_run_goes_on(monkeypatch, tmp_path):
     rig = Rig(monkeypatch, tmp_path, agent=_tool_call_limit_first_turn)
     ctx = await _run(rig, max_turns=150)
 
-    assert len(rig.sent) == 1
+    assert len(rig.sent) == 2 and rig.sent[1][0] != TOOL_CALL_NOTE  # no cut-off notice: off, it isn't one
     record = rig.record(ctx)
-    assert record["end_reason"] == "agent_turn_failed" and ctx.prompt_responses[0].error_type == "agent_turn_failed"
-    [turn] = rig.events(ctx, "agent_turn_end")
-    assert "cut_off" not in turn
+    assert record["end_reason"] == "finished_nothing_pending" and ctx.prompt_responses[0].error_type is None
+    [failed] = record["failed_turns"]
+    assert (failed["wake"], failed["error"], failed["went_on"]) == (1, MAX_TURNS_ERROR, True)
+    assert "cut_off" not in rig.events(ctx, "agent_turn_end")[0]
 
 
 def test_the_setting_is_off_unless_set_and_survives_a_round_trip(monkeypatch, tmp_path):

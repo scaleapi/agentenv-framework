@@ -15,6 +15,7 @@ import pytest
 from agent_env.a2a_agent import conversation_store
 from agent_env.store import get_config
 from agent_env.task.task import Task
+from agent_env.task_step.context import AgentTurnInfraError
 from agent_env.task_step.registry import _builtin_registry
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.agent import rate_user_satisfaction as rus
@@ -414,13 +415,35 @@ async def test_the_rating_s_user_sim_turns_are_the_step_s_usage(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
-async def test_an_always_on_run_that_ended_on_an_error_is_not_rated(monkeypatch, tmp_path):
-    rig, ctx = await _always_on_run(monkeypatch, tmp_path, agent=lambda n, texts, rig: Fail())
+async def test_an_always_on_run_that_ended_on_an_infrastructure_error_is_not_rated(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path, agent=lambda n, texts, rig: Fail(error_type="infra_error"), plugin=us)
+    await rig.arm()
+    ctx = await _rig_context(monkeypatch, rig, persona={"display_name": "Linda Murphy", "description": DESCRIPTION})
+    with pytest.raises(AgentTurnInfraError):
+        await rig.run(_always_on(end_time="P3D"), ctx)
     await _rater().execute(ctx)
     assert rig.user_calls == []
     assert ctx.metadata[SATISFACTION_KEY]["week"] == {"user_sim": "user-sim", "score": None, "reason": None,
                                                       "rated_by": "rate",
-                                                      "skipped": "the run ended on agent_turn_failed"}
+                                                      "skipped": "the run ended on agent_turn_infra_error"}
+
+
+@pytest.mark.asyncio
+async def test_an_always_on_run_its_failed_turns_ended_is_rated_as_any_run(monkeypatch, tmp_path):
+    monkeypatch.setattr(ao, "FAILED_TURNS_IN_A_ROW_MAX", 2)  # the opening wake and the final check-in
+
+    def fails(n, texts, rig):
+        rig.message(f"tried {n}")
+        return Fail("Max turns (150) exceeded", error_type="agent_error", error_code="psi.model")
+
+    rig, ctx = await _always_on_run(monkeypatch, tmp_path, _reply("ok?"), json.dumps(rated(1, "nothing booked", "S2")),
+                                    agent=fails)
+    assert rig.record(ctx)["end_reason"] == "agent_turn_failed"
+
+    await _rater().execute(ctx)
+
+    rating = ctx.metadata[SATISFACTION_KEY]["week"]
+    assert (rating["score"], rating["reason"], rating.get("skipped")) == (1, "nothing booked", None)
 
 
 @pytest.mark.asyncio

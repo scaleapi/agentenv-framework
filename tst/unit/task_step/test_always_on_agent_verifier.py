@@ -117,7 +117,7 @@ async def test_parts_of_the_run_context_a_verifier_names_are_kept(monkeypatch, t
 
 
 @pytest.mark.asyncio
-async def test_a_failed_always_on_run_is_skipped_like_a_failed_prompt(monkeypatch, tmp_path):
+async def test_a_run_its_agent_s_failure_ended_is_judged_as_a_whole_not_skipped(monkeypatch, tmp_path):
     def fails(n, texts, rig):
         raise TimeoutError("no answer")
 
@@ -125,12 +125,28 @@ async def test_a_failed_always_on_run_is_skipped_like_a_failed_prompt(monkeypatc
     await rig.arm()
     ctx = await rig.run(rig.step())
     verifier = _verifier()
-    _capture(monkeypatch, verifier)
+    captured = _capture(monkeypatch, verifier)
+
+    await verifier.execute(ctx)
+
+    assert ctx.prompt_responses[0].error_type == "agent_turn_timeout"
+    [row] = ctx.metadata["verifications"]["rubric"]["results"]
+    assert row["id"] == "c1" and ctx.metadata["verifications"]["rubric"]["score"] == 1
+    assert "its turn failed (agent_turn_timeout) and the run ended there" in captured["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_its_user_sim_broke_is_still_scored_0_unjudged(monkeypatch, tmp_path):
+    rig, ctx = await _run(monkeypatch, tmp_path)
+    rig.record(ctx).update(end_reason="user_sim_error", error_type="user_sim_error")
+    ctx.prompt_responses[0].error_type = "user_sim_error"
+    verifier = _verifier()
+    captured = _capture(monkeypatch, verifier)
 
     await verifier.execute(ctx)
 
     [row] = ctx.metadata["verifications"]["rubric"]["results"]
-    assert row["id"] == "prompt_error" and "agent_turn_timeout" in row["message"]
+    assert row["id"] == "prompt_error" and "user_sim_error" in row["message"] and "prompt" not in captured
 
 
 @pytest.mark.asyncio
