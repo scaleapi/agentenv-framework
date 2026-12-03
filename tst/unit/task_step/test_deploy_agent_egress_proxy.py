@@ -109,7 +109,7 @@ async def test_the_agent_is_allowlisted_to_the_proxys_exact_host_and_sent_throug
     assert not any("*" in h for h in policy.allow_hosts)
     env = run.kwargs["env_vars"]
     assert {env[k] for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy")} == {PROXY_URL}
-    assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1,models.example,pypi.org"
+    assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1,models.example"
     assert env["NODE_USE_ENV_PROXY"] == "1"
     assert context.deployed_agents[0].egress_proxy == {"host": "px-8080.tunnel.example", "ca_sha256": None}
     assert run.proxy.calls == [] and run.agent_box.calls == []
@@ -240,14 +240,11 @@ def test_a_ca_file_over_the_size_cap_is_refused():
         proxying.checked_ca(CA_PEM + b"\n" * proxying.CA_MAX_BYTES)
 
 
-def test_the_allowlisted_hosts_the_envs_and_the_steps_own_no_proxy_stay_direct_and_the_proxy_does_not():
-    policy = proxying.restricted_to(proxying.NetworkPolicy.from_dict(
-        {"mode": "allowlist", "allow_hosts": ["*.docs.example", "models.example"]}), PROXY_URL)
-    direct = proxying.direct_hosts(policy, [MODEL_URL, "https://8000-env.tunnel.example/mcp"], PROXY_URL)
+def test_the_model_the_envs_and_the_steps_own_no_proxy_stay_direct_but_allowlisted_hosts_and_the_proxy_do_not():
+    direct = proxying.direct_hosts([MODEL_URL, "https://8000-env.tunnel.example/mcp", PROXY_URL], PROXY_URL)
     env = proxying.proxy_env(PROXY_URL, direct, {"NO_PROXY": "internal.example, ", "TZ": "UTC"})
-    assert env["NO_PROXY"].split(",") == ["localhost", "127.0.0.1", "::1", ".docs.example", "models.example",
+    assert env["NO_PROXY"].split(",") == ["localhost", "127.0.0.1", "::1", "models.example",
                                           "8000-env.tunnel.example", "internal.example"]
-    assert "px-8080.tunnel.example" not in env["NO_PROXY"]
 
 
 @pytest.mark.asyncio
@@ -262,8 +259,18 @@ async def test_the_envs_the_agent_is_registered_with_are_reached_without_the_pro
 
 
 @pytest.mark.asyncio
-async def test_a_step_that_sets_its_own_proxy_is_refused_before_anything_is_deployed():
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "https_proxy", "all_proxy"])
+async def test_a_step_that_sets_its_own_proxy_is_refused_before_anything_is_deployed(name):
     run = _Run()
-    with pytest.raises(ValueError, match=r"must not set \['HTTPS_PROXY'\]"):
-        await run.deploy(network_policy=ALLOW, egress_proxy=SPEC, env_vars={"HTTPS_PROXY": "http://other:3128"})
+    with pytest.raises(ValueError, match=rf"must not set \['{name}'\]"):
+        await run.deploy(network_policy=ALLOW, egress_proxy=SPEC, env_vars={name: "http://other:3128"})
     run.agent.deploy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_model_endpoint_and_the_steps_no_proxy_stay_direct_even_when_the_allowlist_omits_them():
+    run = _Run()
+    await run.deploy(network_policy={"mode": "allowlist", "allow_hosts": ["pypi.org"]},
+                     egress_proxy={"sandbox_name": "proxy", "port": 8080}, env_vars={"no_proxy": "internal.example"})
+    direct = run.kwargs["env_vars"]["NO_PROXY"].split(",")
+    assert "models.example" in direct and "internal.example" in direct

@@ -78,12 +78,11 @@ def restricted_to(policy: Optional[NetworkPolicy], url: str) -> NetworkPolicy:
     return policy.with_hosts([urlsplit(url).hostname])
 
 
-def direct_hosts(policy: NetworkPolicy, urls: list[str], proxy: str) -> list[str]:
-    """The hosts the agent reaches without the proxy: those its allowlist already admits (``*.x`` as ``.x``, as
-    NO_PROXY spells a suffix) and those of ``urls``, its model endpoint and envs among them; never the proxy's own."""
-    named = [h[1:] if h.startswith("*.") else h for h in policy.allow_hosts]
+def direct_hosts(urls: list[str], proxy: str) -> list[str]:
+    """The hosts of ``urls`` (the model endpoint and the envs) the agent reaches without the proxy, never the proxy's
+    own. Allowlisted hosts stay on the proxy: NO_PROXY matches subdomains, which an exact allowlist entry doesn't."""
     own = urlsplit(proxy).hostname
-    return [h for h in dict.fromkeys([*named, *(urlsplit(u).hostname for u in urls)]) if h and h != own]
+    return [h for h in dict.fromkeys(urlsplit(u).hostname for u in urls) if h and h != own]
 
 
 def proxy_env(url: str, direct: list[str], env_vars: Mapping[str, str]) -> dict[str, str]:
