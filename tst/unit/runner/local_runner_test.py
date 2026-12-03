@@ -710,7 +710,7 @@ async def test_conformance(case, local_stores, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_sandbox_the_network_kept_up_is_terminated_on_a_retry(monkeypatch, caplog):
-    """A network drop that ended the run often fails its teardown too: the sandbox is tried again until it goes."""
+    """A sandbox a network drop kept up is terminated on a retry."""
     from agent_env.runner import local_runner
     from agent_env.task.teardown import TORN_DOWN_KEY, RecordedSandbox, TeardownReport
     from agent_env.task_step.context import TaskStepContext

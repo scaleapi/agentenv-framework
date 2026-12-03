@@ -36,8 +36,7 @@ class LocalRunner(Runner):
     type = "local"
     runs_outlive_submitter = False
     retries_infra = False
-    # A sandbox that wasn't terminated (the network dropped, say) is tried again after each of these waits, each try
-    # within RETRY_TERMINATE_SECONDS.
+    # Backoff for re-terminating sandboxes a network drop kept up.
     RETRY_WAITS_SECONDS = (5, 10, 20, 40)
     RETRY_TERMINATE_SECONDS = 30
     # How long a run's teardown may take, from when it starts: each sandbox gets TERMINATE_TIMEOUT_SECONDS,
@@ -283,9 +282,8 @@ class LocalRunner(Runner):
 
     @classmethod
     async def _tear_down(cls, run_id: str, context) -> None:
-        """Remove what the run deployed, however it ended: nothing resumes from a local run's sandboxes. A sandbox
-        that wasn't terminated is tried again, backing off, since a network drop that ended the run often fails its
-        teardown too; what is still up at the end is named with the command that removes it."""
+        """Remove what the run deployed, however it ended: nothing resumes from a local run's sandboxes. Sandboxes
+        left up are retried, then named."""
         report = await teardown_run(context)
         for sandbox, why in report.failed:
             logger.warning("Run %s: couldn't tear down %s: %s", run_id, sandbox.sandbox_id, why)
