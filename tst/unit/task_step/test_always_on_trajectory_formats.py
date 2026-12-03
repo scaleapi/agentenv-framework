@@ -8,7 +8,7 @@ import asyncio
 import pytest
 from agentenv_protocol.a2a_agent import TRAJECTORY_V1
 
-from agent_env.task_step.context import AtifRecord
+from agent_env.task_step.context import AtifRecord, PromptResponse
 from agent_env.task_step.snapshot_utils import atif_copies
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.prompt_agent import StoredTrajectory
@@ -216,6 +216,53 @@ async def test_a_run_that_prescribes_nothing_reads_native_and_names_no_turn_in_t
     assert seen["copies"] == [] and seen["native"]
     assert response.target_agent_per_turn_trajectory_object_urls == [
         f"file:///store/native-{task_id}.json" for task_id in seen["native"]]
-    assert response.target_agent_per_turn_trajectories == [{"format": "shots/1", "atif": None}] * len(seen["native"])
+    assert [{k: r[k] for k in ("format", "atif")} for r in response.target_agent_per_turn_trajectories] == [
+        {"format": "shots/1", "atif": None}] * len(seen["native"])
     ends = [e for e in rig.stored(context)["timeline"] if e["event"] in ("agent_turn_end", "nudge")]
     assert ends and all("turn" not in e and "trajectory_format" not in e for e in ends)
+
+
+@pytest.mark.asyncio
+async def test_the_prompt_response_holds_every_wakes_trajectory_in_wake_order_not_only_the_last(monkeypatch, tmp_path):
+    """agent_trajectory_object_url is the last wake's alone; every wake's is on the prompt response too, in wake order,
+    under both stored keys, so a reader of the stored run reads them all without the timeline."""
+    seen = _reads(monkeypatch)
+    rig = Rig(monkeypatch, tmp_path, agent=_quiet)
+    await rig.arm()
+    for day in (10, 11):
+        rig.triggers(rig.notify_at(f"alert-{day}", f"2026-11-{day}T14:00:00Z", "Sam: any news?"))
+    context = await rig.run(rig.step(max_wakes=3), _offering(rig, prescribed=False, extension=NATIVE_ONLY))
+
+    [response] = context.prompt_responses
+    wakes = [f"file:///store/native-{task_id}.json" for task_id in seen["native"]]
+    assert len(wakes) == len(set(wakes)) == 3
+    assert response.target_agent_per_turn_trajectory_object_urls == wakes
+    assert response.agent_trajectory_object_url == wakes[-1]
+    assert [url for _, url in response.distinct_trajectory_object_urls()] == wakes
+    ends = [e["trajectory_url"] for e in rig.stored(context)["timeline"] if e["event"] == "agent_turn_end"]
+    assert ends == wakes
+    stored = response.to_dict()
+    assert stored["target_agent_per_turn_trajectory_s3_uris"] == stored[
+        "target_agent_per_turn_trajectory_object_urls"] == wakes
+    assert stored["agent_trajectory_s3_uri"] == wakes[-1]
+    legacy_only = {k: v for k, v in stored.items() if not k.endswith(("_object_url", "_object_urls"))}
+    assert [url for _, url in PromptResponse.from_dict(legacy_only).distinct_trajectory_object_urls()] == wakes
+
+
+@pytest.mark.asyncio
+async def test_each_turn_says_which_wake_it_is_and_a_nudge_is_marked_so_turn_k_is_not_read_as_wake_k(monkeypatch,
+                                                                                                       tmp_path):
+    """The per-turn lists hold a wake's nudge turn beside the wakes, so the second turn here is wake 1's nudge, not
+    wake 2: each turn's record names its wake, and marks a nudge, through a stored round trip."""
+    _reads(monkeypatch)
+    rig = Rig(monkeypatch, tmp_path, agent=_nudged)
+    await rig.arm()
+    rig.triggers(rig.notify_at("alert-10", "2026-11-10T14:00:00Z", "Sam: any news?"))
+    context = await rig.run(rig.step(max_wakes=2), _offering(rig, prescribed=False))
+
+    [response] = context.prompt_responses
+    turns = [(r["wake"], r["nudge"]) for r in response.target_agent_per_turn_trajectories]
+    assert turns == [(1, False), (1, True), (2, False)]
+    assert len(response.target_agent_per_turn_trajectory_object_urls) == 3
+    stored = PromptResponse.from_dict(response.to_dict()).target_agent_per_turn_trajectories
+    assert [(r["wake"], r["nudge"]) for r in stored] == turns
