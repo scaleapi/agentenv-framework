@@ -813,6 +813,33 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     if self.writes_mistakes_entry else None)
         return RubricsVerdict(criteria=rows(), score=0, output=self._entry_format_fields(), mistakes_entry=mistakes)
 
+    def _not_graded(self, reason: str) -> RubricsVerdict:
+        """A true skip, no score and no rows: a run that says nothing about the agent, which an aggregate leaves out;
+        for rubric_evidence_with_mistakes the second entry is skipped too."""
+        mistakes = ({**self._mistakes_entry_fields(), "results": [], "score": None, "skipped": reason}
+                    if self.writes_mistakes_entry else None)
+        return RubricsVerdict(skipped=reason, output=self._entry_format_fields(), mistakes_entry=mistakes)
+
+    def _not_graded_reason(self, context: TaskStepContext, prompt_response: PromptResponse) -> Optional[str]:
+        """Why a run is left ungraded (``_not_graded``: no score, no rows), else None: never here, so a prompt_agent
+        turn that failed for an infrastructure reason scores 0 unjudged (a ``prompt_error`` row) as any failed prompt
+        does. always_on_agent_verifier leaves ungraded an always_on run that ended on an infrastructure failure."""
+        return None
+
+    def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """Whether a prompt response whose agent failed (an ``error_type`` that isn't ``infra_error``) is judged as it
+        stands rather than scored 0 unjudged (a ``prompt_error`` row): never here, since a prompt_agent turn that
+        failed left no answer to judge. always_on_agent_verifier judges an always_on run that ended on its agent's own
+        failure, as a whole."""
+        return False
+
+    def _judges_without_trajectory(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """Whether a run graded with use_trajectory that stored no trajectory at all is judged all the same, from what
+        else it recorded, its ``stage_trajectory`` staging the run and saying which turns have none, rather than
+        refused ("No trajectory available"): never here. always_on_agent_verifier judges so an always_on run whose
+        every turn failed, which can leave it none (a turn agent-env gave up waiting on stores none)."""
+        return False
+
     def _judge_model(self, context: TaskStepContext) -> str:
         """The model this judge asks for in this run: the run's ``judge_model``, the step's own, then the config's judge
         role and default, and claude-sonnet-5-5 last."""
@@ -1048,7 +1075,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         """``verdict``, failing its step once recorded when ``fail_task_when_not_passing`` and it scores under
         ``min_passing_score``, naming the rows that weren't met; one that failed already, as a judge whose samples
         split, keeps its own error."""
-        if verdict.error is not None or not self.fail_task_when_not_passing or verdict.score >= self.min_passing_score:
+        if (verdict.skipped is not None or verdict.error is not None or not self.fail_task_when_not_passing
+                or verdict.score >= self.min_passing_score):
             return verdict
         unmet = [str(row.get("id")) for row in verdict.criteria
                  if row.get("score", 1.0 if row.get("result") else 0.0) < 1]
@@ -1114,7 +1142,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             )
         stored_response, prompt_response = prompt_response, as_of
 
-        if prompt_response.error_type:
+        if (reason := self._not_graded_reason(context, stored_response)) is not None:
+            logger.warning(f"Not grading '{self.verifier_id}': {reason}")
+            return self._not_graded(reason)
+        if prompt_response.error_type and not self._judges_failed_run(context, stored_response):
             logger.warning(f"Skipping verification '{self.verifier_id}': prompt had error_type={prompt_response.error_type}")
             return self._skipped("prompt_error", f"Skipped: prompt had error_type={prompt_response.error_type}")
         run_context = None
@@ -1126,7 +1157,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         extra_sections = await self.judge_prompt_sections(context, stored_response)
 
         per_turn_uris = [u for u in (prompt_response.target_agent_per_turn_trajectory_object_urls or []) if u]
-        if self.use_trajectory and not (per_turn_uris or prompt_response.agent_trajectory_object_url):
+        stored_any = bool(per_turn_uris or prompt_response.agent_trajectory_object_url)
+        if self.use_trajectory and not stored_any and not self._judges_without_trajectory(context, stored_response):
             raise RuntimeError(f"No trajectory available for prompt_id='{self.prompt_id}'")
         # A run whose turns are atif/1 copies reads each turn by its label; one with none keeps the native path.
         atif = atif_turns(prompt_response) if self.use_trajectory else None
@@ -1169,7 +1201,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         # Single-file compaction is only needed off the multi-turn path. It reads the trajectory,
         # and for the DEFAULT filter writes a compacted copy back, so it runs on a thread.
         label_ids = {real: short for short, real in real_by_short.items()}
-        if multiturn:
+        if multiturn or not stored_any:  # none stored: what stage_trajectory stages is all the judge reads
             compacted = _CompactedTrajectory.empty()
         elif atif is not None:
             compacted = await asyncio.to_thread(self._compact_atif_turn, atif[0], documents, filter_to_apply,
@@ -1235,6 +1267,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     elif one.staged is None and multiturn:
                         await self._load_per_turn_trajectories(
                             sandbox, per_turn_uris, multiturn_dir, filter_to_apply, one.container)
+                    elif one.staged is None and not stored_any:  # _judges_without_trajectory, but nothing staged
+                        raise RuntimeError(f"No trajectory available for prompt_id='{self.prompt_id}'")
                     elif one.staged is None:
                         await sandbox.write_file_from_object(compacted.container_object_url, self.TRAJECTORY_CONTAINER_PATH,
                                                              **into_container(one.container))

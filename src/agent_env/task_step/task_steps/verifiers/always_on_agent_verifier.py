@@ -26,6 +26,11 @@ staged files, and the log says so when one is set. The entry says whether the th
 turn in a format the staging can't break into events is staged as recorded, thinking and all: with the thinking left
 out, the entry names its wake (``thinking_unfiltered_wakes``) and so does the judge's note.
 
+A wake whose turn stored no trajectory (a turn agent-env gave up waiting on stores none, nor may a turn that failed) is
+staged from the run's record with a line saying its trajectory is missing, which the judge's prompt names too. A run
+whose every turn failed is judged so even when no turn stored one (``_judges_without_trajectory``); any other run that
+stored none is refused, as rubrics_verifier refuses it.
+
 With full_app_changes (opt-in, with use_trajectory), each staged app change also carries its changed fields in full, an
 UPDATE's old and new values, an INSERT's or DELETE's whole row, from the run's ``metadata["env_changes"]`` (what a
 snapshot_env step with include_env_changes records, which the task must run after the always_on step and before this
@@ -55,9 +60,15 @@ from contextvars import ContextVar
 from typing import Any, ClassVar, Optional
 
 from agent_env.providers.sandbox_providers.sandbox import into_container
-from agent_env.task_step.context import PromptResponse, TaskStepContext
+from agent_env.task_step.context import INFRA_ERROR, PromptResponse, TaskStepContext
 from agent_env.task_step.task_step import TaskStep
-from agent_env.task_step.task_steps.always_on import ALWAYS_ON_KEY, AlwaysOnTaskStep, render_for_judge, stored_timeline
+from agent_env.task_step.task_steps.always_on import (
+    AlwaysOnTaskStep,
+    ended_on_infra_failure,
+    render_for_judge,
+    stored_timeline,
+)
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, ended_on_agent_failure
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.task_steps.verifiers.always_on_staging import (
     EVENTS_FILE,
@@ -361,6 +372,41 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
             output["assistant_harness"] = harness
         return dataclasses.replace(verdict, output=output)
 
+    def _not_graded_reason(self, context: TaskStepContext, prompt_response: PromptResponse) -> Optional[str]:
+        """A run that ended on an infrastructure failure (``ended_on_infra_failure``) is left ungraded, never scored
+        against the agent: its step failed so a retry could redo it, and this verifier reaches it only when the task goes
+        on past that failure."""
+        if not ended_on_infra_failure(context.metadata, prompt_response.step_id):
+            return None
+        return (f"the run's turn failed for an infrastructure reason (error_code={prompt_response.error_code}), not "
+                "the assistant's")
+
+    def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """A run that ended on its agent's own failure (its turns failing too many times in a row, or one agent-env gave
+        up waiting on) is judged as a whole, like any run: its wakes, failed turns among them, count against the agent.
+        One the user sim or the step itself broke is still scored 0 unjudged."""
+        return ended_on_agent_failure(context.metadata, prompt_response.step_id)
+
+    def _judges_without_trajectory(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """A run whose every turn, each wake's and each nudge's, failed as its agent's own failure is judged with
+        use_trajectory even when no turn stored a trajectory: a turn agent-env gave up waiting on stores none, nor may
+        a turn that failed, so a run that ended on its opening wake's, or ran failed turns alone, can have none. Each is
+        staged from the run's record with a line saying its trajectory is missing, as any missing one is, and the judge
+        is told. A run with any other turn is refused, as rubrics_verifier refuses it: a turn that ran stores its
+        trajectory, so one that has none lost it to something no failed turn explains (the agent's config, its
+        trajectory extension), and the run is redone rather than judged without its tool calls. A run recorded before
+        the record kept ``failed_turns`` that ended on its agent's own failure failed only the turn that ended it, so
+        it is judged so only when that was its one turn."""
+        record = self._record(context, prompt_response)
+        counts = record.get("counts") or {}
+        turns = (counts.get("wakes") or 0) + (counts.get("nudges") or 0)
+        if "failed_turns" in record:
+            failed = len({(f.get("wake"), f.get("turn")) for f in record["failed_turns"] or []
+                          if f.get("error_type") != INFRA_ERROR})
+        else:
+            failed = 1 if ended_on_agent_failure(context.metadata, prompt_response.step_id) else 0
+        return 0 < turns <= failed
+
     def _spec(self) -> JudgeOutputFormatSpec:
         """rubrics_verifier's format; for a run with agent labels or a compaction (``_CONTEXT_LOSS_RUN``), its rows also
         take ``context_loss`` and ``context_loss_evidence``."""
@@ -650,10 +696,14 @@ def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False) -> 
 
 def turns_by_position(prompt_response: PromptResponse) -> list[dict]:
     """A timeline for a run that kept none: one wake a turn, in the order the turns ran (a nudge's turn is one of its
-    own), with its trajectory and the text it was sent (the prompt response keeps each turn's, cut)."""
+    own), with its trajectory and the text it was sent (the prompt response keeps each turn's, cut). A turn sent that
+    has no entry among the trajectories (one agent-env gave up waiting on, which ended the run) is one whose
+    trajectory is missing, never left out."""
     sent = prompt_response.source_agent_per_turn_prompt_parts or []
+    urls = prompt_response.target_agent_per_turn_trajectory_object_urls or []
     timeline: list[dict] = []
-    for n, url in enumerate(prompt_response.target_agent_per_turn_trajectory_object_urls or [], 1):
+    for n in range(1, max(len(urls), len(sent)) + 1):
+        url = urls[n - 1] if n <= len(urls) else None
         parts = (sent[n - 1] if n <= len(sent) else None) or []
         text = "\n".join(p.get("text") or "" for p in parts if isinstance(p, dict) and p.get("kind") == "text")
         timeline += [{"event": "wake", "n": n, "parts_text": text},
