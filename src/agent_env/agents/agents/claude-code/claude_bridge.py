@@ -202,10 +202,12 @@ def _api_root(url: str) -> str:
 
 def cli_env(environ: Mapping[str, str], *, model: str | None = None, project_id: str | None = None,
             task_id: str | None = None, max_thinking_tokens: int | None = None,
-            clock_armed: bool = False, mcp_urls: Iterable[str] = ()) -> dict[str, str]:
+            clock_armed: bool = False, mcp_urls: Iterable[str] = (),
+            turn_budget_s: int | None = None) -> dict[str, str]:
     """The CLI's environment: this process's, pointed at the endpoint agent-env configured (its key as a bearer
     token, so an API key too would conflict), with the endpoint's headers and the run's attribution, and the model's
-    aliases pinned to ``model`` on that endpoint. A variable already set is kept, LITELLM_* too, so a script the model
+    aliases pinned to ``model`` on that endpoint, and with background tasks off, a Bash call allowed as much of
+    ``turn_budget_s`` as the turn can spare. A variable already set is kept, LITELLM_* too, so a script the model
     runs can call the endpoint."""
     env = dict(environ)
     if not env.get("ANTHROPIC_AUTH_TOKEN") and env.get("LITELLM_API_KEY"):
@@ -233,11 +235,32 @@ def cli_env(environ: Mapping[str, str], *, model: str | None = None, project_id:
     # lost. Off, an Agent or Bash call returns only when its work is done, even when the model asks for the
     # background.
     env.setdefault("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
+    if turn_budget_s and env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"].strip().lower() not in ("", "0", "false"):
+        env.update(_bash_timeouts(env, turn_budget_s))
     # Older CLIs prepend a changing attribution block to the system prompt on custom base URLs, which defeats the
     # provider's prefix cache.
     env["CLAUDE_CODE_ATTRIBUTION_HEADER"] = "0"
     env.update(egress_env(environ, [env.get("ANTHROPIC_BASE_URL", ""), *mcp_urls], armed=clock_armed))
     return env
+
+
+# The CLI's own Bash limits: a call gets 2 min unless the model asks for more, and at most 10 min.
+_CLI_BASH_MAX_TIMEOUT_MS = 600_000
+# What the turn keeps once a Bash call that may use the rest has timed out: time for the model to read the timeout and
+# answer before agent-env's deadline.
+_BASH_TURN_HEADROOM_S = 120
+
+
+def _bash_timeouts(env: Mapping[str, str], turn_budget_s: int) -> dict[str, str]:
+    """With background tasks off a Bash call runs in the foreground until its timeout, which the CLI caps at 10 min
+    and, unlike with them on, doesn't move to the background when it passes: so a long build or test suite would be
+    killed though the turn has time for it. The cap becomes what the turn can spare, and a call the model gives no
+    timeout gets the old cap, so one command left hanging can't hold the turn to its deadline. Values already set are
+    kept."""
+    max_ms = max(_CLI_BASH_MAX_TIMEOUT_MS, (turn_budget_s - _BASH_TURN_HEADROOM_S) * 1000)
+    max_ms = int(env.get("BASH_MAX_TIMEOUT_MS") or max_ms)
+    default_ms = env.get("BASH_DEFAULT_TIMEOUT_MS") or str(min(_CLI_BASH_MAX_TIMEOUT_MS, max_ms))
+    return {"BASH_MAX_TIMEOUT_MS": str(max_ms), "BASH_DEFAULT_TIMEOUT_MS": default_ms}
 
 
 _DEFAULT_API_ERROR_RETRIES = 2
@@ -1011,7 +1034,7 @@ async def _spawn_claude(
         stderr=asyncio.subprocess.PIPE,
         env=cli_env(os.environ, model=model, project_id=project_id, task_id=task_id,
                     max_thinking_tokens=max_thinking_tokens, clock_armed=clock_armed(),
-                    mcp_urls=[info["url"] for info in (mcp_servers or {}).values()]),
+                    mcp_urls=[info["url"] for info in (mcp_servers or {}).values()], turn_budget_s=timeout_s),
         cwd=WORKSPACE_DIR,
         start_new_session=True,
     ))

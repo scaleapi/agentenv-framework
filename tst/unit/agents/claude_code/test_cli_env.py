@@ -60,6 +60,34 @@ def test_subagents_and_shells_finish_inside_the_turn_unless_background_tasks_are
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "0"
 
 
+def test_a_foreground_bash_call_may_use_what_the_turn_can_spare_and_one_without_a_timeout_gets_ten_minutes():
+    env = claude_bridge.cli_env(GATEWAY, turn_budget_s=1800)
+
+    assert (env["BASH_MAX_TIMEOUT_MS"], env["BASH_DEFAULT_TIMEOUT_MS"]) == (str((1800 - 120) * 1000), "600000")
+
+
+def test_a_short_turn_keeps_the_clis_own_bash_cap():
+    env = claude_bridge.cli_env(GATEWAY, turn_budget_s=300)
+
+    assert (env["BASH_MAX_TIMEOUT_MS"], env["BASH_DEFAULT_TIMEOUT_MS"]) == ("600000", "600000")
+
+
+def test_bash_timeouts_already_set_are_kept_and_the_default_never_passes_the_cap():
+    env = claude_bridge.cli_env({**GATEWAY, "BASH_MAX_TIMEOUT_MS": "300000"}, turn_budget_s=1800)
+    assert (env["BASH_MAX_TIMEOUT_MS"], env["BASH_DEFAULT_TIMEOUT_MS"]) == ("300000", "300000")
+
+    env = claude_bridge.cli_env({**GATEWAY, "BASH_DEFAULT_TIMEOUT_MS": "60000"}, turn_budget_s=1800)
+    assert env["BASH_DEFAULT_TIMEOUT_MS"] == "60000"
+
+
+@pytest.mark.parametrize("environ", [{}, {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"}])
+def test_bash_keeps_the_clis_timeouts_with_no_turn_budget_or_with_background_tasks_on(environ):
+    budget = None if not environ else 1800
+    env = claude_bridge.cli_env({**GATEWAY, **environ}, turn_budget_s=budget)
+
+    assert "BASH_MAX_TIMEOUT_MS" not in env and "BASH_DEFAULT_TIMEOUT_MS" not in env
+
+
 @pytest.mark.parametrize("model, disabled", [
     ("fireworks_ai/glm-5p3-flash", "1"),
     ("claude-sonnet-5-5", None),
@@ -207,3 +235,19 @@ def test_the_cli_runs_in_the_workspace(spawned, monkeypatch, tmp_path):
     asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False, web_tools=True))
 
     assert spawned["cwd"] == tmp_path / "repo" and (tmp_path / "repo").is_dir()
+
+
+def test_a_spawned_cli_gets_bash_timeouts_from_its_attempts_budget(monkeypatch, tmp_path):
+    spawned = {}
+
+    async def fake_exec(*cmd, env, **_):
+        spawned.update(env)
+        raise RuntimeError("not starting the CLI")
+
+    monkeypatch.setattr(claude_bridge.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(claude_bridge.os, "environ", dict(GATEWAY))
+    monkeypatch.setattr(claude_bridge, "WORKSPACE_DIR", tmp_path)
+    with pytest.raises(RuntimeError, match="not starting the CLI"):
+        asyncio.run(claude_bridge._spawn_claude("hi", "s", False, timeout_s=3600, web_tools=True))
+
+    assert spawned["BASH_MAX_TIMEOUT_MS"] == str((3600 - 120) * 1000)
