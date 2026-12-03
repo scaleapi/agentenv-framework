@@ -18,10 +18,13 @@ from agent_env.task_step.task_steps.verifiers.always_on_staging import (
     judge_reads,
     stage_run,
 )
+from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import TrajectoryFilter
 from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import turn_events
 from agent_env.task_step.task_steps.verifiers.run_context import Firing
 
 RECORDED = Path(__file__).resolve().parent / "recorded"
+# The one filter that stages the assistant's thinking (``stages_thinking``).
+WITH_THINKING = TrajectoryFilter(include_thinking=True)
 
 
 def _timeline() -> list[dict]:
@@ -109,17 +112,87 @@ def test_what_woke_the_assistant_comes_first_with_the_user_s_whole_message(run):
 
 
 def test_the_agent_s_thinking_is_a_line_in_its_wake(run):
+    """With a filter that asks for it (``include_thinking: true``), the agent's thinking is a line of its own, where
+    it came in the turn."""
     timeline, turns = run
     wake2 = _url(timeline, 2)
     turns[wake2] = turn_events(json.dumps([{"type": "assistant", "message": {"content": [
         {"type": "thinking", "thinking": "Nina is allergic; ask before ordering.", "signature": "s"},
         {"type": "text", "text": "Asking Nina."}]}}]))
 
-    lines = _lines(stage_run(timeline, turns).files, "wakes/wake_002.jsonl")
+    lines = _lines(stage_run(timeline, turns, trajectory_filter=WITH_THINKING).files, "wakes/wake_002.jsonl")
 
     kinds = [line["event"] for line in lines if line["event"] in ("assistant_thinking", "assistant_text")]
     assert kinds == ["assistant_thinking", "assistant_text"]
     assert next(line for line in lines if line["event"] == "assistant_thinking")["text"].startswith("Nina is allergic")
+
+
+@pytest.mark.parametrize("trajectory_filter, shown", [
+    (None, False),                                       # no filter: no thinking, unlike the generic path
+    (TrajectoryFilter(include_thinking=True), True),     # the one way to show it
+    (TrajectoryFilter(include_thinking=False), False),
+    (TrajectoryFilter(), False),                         # a filter's own default leaves thinking out
+    # A SCREENSHOT filter: no thinking, even when it sets include_thinking.
+    (TrajectoryFilter(compaction_type="screenshot"), False),
+    (TrajectoryFilter(compaction_type="screenshot", include_thinking=True), False),
+    (TrajectoryFilter(compaction_type="screenshot", frame_strategy="per_criterion", include_thinking=True), False),
+])
+def test_the_agent_s_thinking_is_staged_only_when_the_judge_s_trajectory_filter_asks_for_it(run, trajectory_filter,
+                                                                                             shown):
+    """always_on's rule (``stages_thinking``): thinking only for a DEFAULT filter that sets include_thinking, on both
+    formats that record thinking: wake 2's Claude Code thinking block and wake 4's PSI neutral harness reasoning
+    parts, its save turn's and its own turn's. The record says which, filter or none."""
+    timeline, turns = run
+    turns[_url(timeline, 2)] = turn_events(json.dumps([{"type": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "Nina is allergic; ask before ordering.", "signature": "s"},
+        {"type": "text", "text": "Asking Nina."}]}}]))
+    thoughts = [e["text"] for t in turns.values() if t for e in t.events if e["type"] == "thinking"]
+    assert len(thoughts) == 5
+
+    staged = stage_run(timeline, turns, trajectory_filter=trajectory_filter)
+    with_thinking = stage_run(timeline, turns, trajectory_filter=WITH_THINKING)
+
+    def lines(files: dict) -> list[dict]:
+        return [line for path in files if path.endswith(".jsonl") for line in _lines(files, path)]
+
+    # Each line is in its wake file and again in events.jsonl.
+    assert sum(line["event"] == "assistant_thinking" for line in lines(staged.files)) == (2 * 5 if shown else 0)
+    assert all(any(t in text for text in staged.files.values()) is shown for t in thoughts)
+    assert staged.record.get("thinking_left_out") == (None if shown else 5)
+    assert staged.record["thinking_shown"] is staged.thinking_shown is shown
+    assert with_thinking.record["thinking_shown"] is True
+    assert staged.unfiltered_wakes == [] and "thinking_unfiltered_wakes" not in staged.record
+    # Everything else is staged the same either way.
+    assert [line for line in lines(staged.files) if line["event"] != "assistant_thinking"] == \
+        [line for line in lines(with_thinking.files) if line["event"] != "assistant_thinking"]
+
+
+@pytest.mark.parametrize("trajectory_filter, unfiltered", [
+    (TrajectoryFilter(include_thinking=False), [2]),
+    (TrajectoryFilter(include_thinking=True), []),
+    (None, [2]),
+])
+def test_a_turn_staged_as_recorded_keeps_its_thinking_and_the_record_names_its_wake(run, trajectory_filter,
+                                                                                     unfiltered):
+    """A turn in a format the staging can't break into events (native OpenCode's here) is staged item by item as
+    recorded, its reasoning with it, whatever the filter says. With the thinking left out, the record names its wake,
+    so neither the entry nor the judge's note can claim the files hold none."""
+    timeline, turns = run
+    opencode = [{"type": "step_start", "part": {"id": "p1"}},
+                {"type": "reasoning", "part": {"text": "Nina is allergic; ask before ordering."}},
+                {"type": "text", "part": {"text": "Asking Nina."}}]
+    turns[_url(timeline, 2)] = turn_events(json.dumps(opencode))
+    assert turns[_url(timeline, 2)].format == "unknown"
+
+    staged = stage_run(timeline, turns, trajectory_filter=trajectory_filter)
+
+    wake2 = _lines(staged.files, "wakes/wake_002.jsonl")
+    assert [line["item"] for line in wake2 if line["event"] == "trajectory_item"] == opencode
+    assert staged.unfiltered_wakes == unfiltered
+    assert staged.record.get("thinking_unfiltered_wakes") == (unfiltered or None)
+    # Wake 4's PSI harness reasoning is still taken out when the filter leaves thinking out.
+    assert any(line["event"] == "assistant_thinking" for line in _lines(staged.files, "wakes/wake_004.jsonl")) \
+        is staged.thinking_shown
 
 
 def test_every_app_change_is_kept_with_its_whole_summary(run):
@@ -448,7 +521,8 @@ def _v7_run(run, keep_changes: bool = True):
 
 
 def test_a_v7_wake_s_harness_parts_are_marked_and_come_before_the_wake_s_input_as_they_happened(run):
-    staged = stage_run(*_v7_run(run))
+    """Staged with the thinking asked for, so its lines show where they came too."""
+    staged = stage_run(*_v7_run(run), trajectory_filter=WITH_THINKING)
 
     wake4 = _lines(staged.files, "wakes/wake_004.jsonl")
     order = [(line["event"], line.get("step"), line.get("tool")) for line in wake4
@@ -525,6 +599,53 @@ def test_the_index_has_a_line_for_a_compaction_naming_its_wakes_and_pointing_at_
     note = _lines(staged.files, path)[int(n) - 1]
     assert note["event"] == "harness_note" and note["compaction"] == {
         "written_by": "assistant", "wakes_summarized": 3, "wakes_kept": 2, "first_kept_wake": 4}
+
+
+def _failed_v7_run(run, kind: str, message: str = "APIStatusError: Error code: 502"):
+    """The v7 run with wake 4's trace ending in the harness's account of why the wake failed (a harness.error span)."""
+    timeline, turns = _v7_run(run)
+    spans = json.loads((RECORDED / "turn_otel_v7_compaction_gpt.json").read_text())
+    at = max(str(s.get("end_time") or s["start_time"]) for s in spans)
+    spans.append({"name": "harness.error", "start_time": at, "end_time": at, "parent_id": None,
+                  "status": {"status_code": "ERROR"},
+                  "attributes": {"gen_ai.agent.name": "harness", "gen_ai.main_agent.name": "Orchestrator",
+                                 "harness.error.kind": kind, "harness.error.class": "APIStatusError",
+                                 "harness.error.message": message, "harness.error.http_status": 502}})
+    turns[_url(timeline, 4)] = turn_events(json.dumps(spans))
+    return timeline, turns
+
+
+@pytest.mark.parametrize("kind,whose", [
+    ("gateway", "; an infrastructure failure isn't the assistant's doing"),
+    ("model", ""),
+])
+def test_a_wake_the_harness_says_failed_has_a_note_with_its_failure_and_an_index_error_line(run, kind, whose):
+    staged = stage_run(*_failed_v7_run(run, kind))
+
+    wake4 = _lines(staged.files, "wakes/wake_004.jsonl")
+    [i] = [i for i, line in enumerate(wake4, 1) if line.get("failure")]
+    note = wake4[i - 1]
+    assert note["event"] == "harness_note" and note["failure"]["kind"] == kind
+    assert note["failure"]["http_status"] == 502 and note["text"].startswith("The harness says this wake failed: ")
+    assert not [line for line in wake4[i:] if line["event"] in ("tool_call", "assistant_text", "assistant_thinking")]
+    block = staged.files[INDEX_FILE][staged.files[INDEX_FILE].index("## Wake 4 "):]
+    assert f"- error: the harness says the wake failed ({kind}){whose} (wakes/wake_004.jsonl:{i})" in block
+    assert staged.record["harness_failures"] == [{"wake": 4, "kind": kind}]
+
+
+def test_a_long_failure_message_moves_aside_with_the_note_and_its_line_fits(run):
+    body = "upstream said: " + "x" * (3 * LINE_CHARS)
+    staged = stage_run(*_failed_v7_run(run, "gateway", message=body))
+
+    wake4 = staged.files["wakes/wake_004.jsonl"]
+    [note] = [line for line in _lines(staged.files, "wakes/wake_004.jsonl") if line.get("failure")]
+    assert "message" not in note["failure"] and note["failure"]["kind"] == "gateway"
+    assert all(len(line) <= LINE_CHARS for line in wake4.splitlines())
+    assert any(body in text.replace("\n", "") for path, text in staged.files.items() if path != "wakes/wake_004.jsonl")
+
+
+def test_a_run_whose_harness_reports_no_failure_records_none(run):
+    assert "harness_failures" not in stage_run(*_v7_run(run)).record
 
 
 def test_the_index_says_a_compaction_came_partway_through_the_turn_when_the_assistant_had_acted(run):
