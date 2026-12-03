@@ -191,6 +191,22 @@ class TrajectoryFilter:
             action_log_max_lines=data.get("action_log_max_lines", DEFAULT_ACTION_LOG_MAX_LINES),
         )
 
+
+def keeps_thinking(trajectory_filter: Optional[TrajectoryFilter]) -> bool:
+    """Whether ``trajectory_filter`` lets the generic path's judge see the model's thinking: with no filter the judge
+    reads the trajectory as recorded, thinking and all; a DEFAULT filter keeps it only when it sets
+    ``include_thinking``; a SCREENSHOT filter's ``include_*`` flags don't apply (``TrajectoryFilter``), so it leaves
+    the thinking as recorded (what text a SCREENSHOT judge gets is its ``trajectory_text``'s).
+
+    The generic path's DEFAULT compactions ask this (``compact_otel_trajectory``'s GenAI ``chat`` spans,
+    ``compact_atif_trajectory``'s steps). What one can't take apart it passes through as recorded, thinking included
+    whatever the filter says: spans without GenAI attributes, which ``compact_otel_trajectory`` returns unfiltered.
+    always_on staging doesn't use this rule: its judge sees thinking only when the filter asks for it
+    (``always_on_staging.stages_thinking``)."""
+    return (trajectory_filter is None or trajectory_filter.compaction_type != CompactionType.DEFAULT
+            or trajectory_filter.include_thinking)
+
+
 def compact_otel_trajectory(
     spans: list[dict], trajectory_filter: TrajectoryFilter, result_file_prefix: str = ""
 ) -> tuple[list[dict], list[tuple[str, str]]]:
@@ -209,7 +225,7 @@ def compact_otel_trajectory(
 
     events: list[dict] = []
     externalized_files: list[tuple[str, str]] = []
-    if trajectory_filter.include_thinking:
+    if keeps_thinking(trajectory_filter):
         events.extend(_extract_thinking_blocks(spans))
     if trajectory_filter.include_tool_calls or trajectory_filter.include_tool_call_results:
         tool_events, result_files = _extract_tool_events(
