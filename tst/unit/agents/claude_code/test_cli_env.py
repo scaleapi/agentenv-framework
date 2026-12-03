@@ -54,6 +54,12 @@ def test_the_cli_offers_its_tools_up_front_unless_tool_search_is_asked_for():
     assert claude_bridge.cli_env({**GATEWAY, "ENABLE_TOOL_SEARCH": "auto"})["ENABLE_TOOL_SEARCH"] == "auto"
 
 
+def test_subagents_and_shells_finish_inside_the_turn_unless_background_tasks_are_asked_for():
+    assert claude_bridge.cli_env(GATEWAY)["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+    assert claude_bridge.cli_env({**GATEWAY, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"})[
+        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "0"
+
+
 @pytest.mark.parametrize("model, disabled", [
     ("fireworks_ai/glm-5p3-flash", "1"),
     ("claude-sonnet-5-5", None),

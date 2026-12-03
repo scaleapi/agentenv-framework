@@ -228,6 +228,11 @@ def cli_env(environ: Mapping[str, str], *, model: str | None = None, project_id:
         env["MAX_THINKING_TOKENS"] = str(max_thinking_tokens)
     # Left on, the CLI sends no MCP tool and only some of its own until the model searches for them.
     env.setdefault("ENABLE_TOOL_SEARCH", "false")
+    # Left on, the CLI runs subagents and shells in the background and tells the model to answer meanwhile; a `-p`
+    # run then ends its turn with them still working, and kills them 600 s later, so their writes and reports are
+    # lost. Off, an Agent or Bash call returns only when its work is done, even when the model asks for the
+    # background.
+    env.setdefault("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
     # Older CLIs prepend a changing attribution block to the system prompt on custom base URLs, which defeats the
     # provider's prefix cache.
     env["CLAUDE_CODE_ATTRIBUTION_HEADER"] = "0"
