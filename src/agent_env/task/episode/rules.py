@@ -42,7 +42,8 @@ def problems(steps: list[TaskStep], outside: list[str]) -> list[str]:
         step.id: step.prompt_id for step in steps if step.type == "prompt_agent" and step.agent_name in outside
     })
     for step in steps:
-        why = ["retry_config can replay an outside turn"] if step.retry_config is not None else []
+        retry = step.retry_config
+        why = ["retry_config can replay an outside turn"] if retry is not None and not retry.implied else []
         if check := CHECKS.get(step.type):
             why += check(step, scope)
         found.extend(f"step {step.id!r}: {reason}" for reason in why)

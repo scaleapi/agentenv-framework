@@ -1259,7 +1259,7 @@ class _Conversation:
         self.user_done_at = user_done_at
         self.user_turns = 0
 
-        for fn in ("create_conversation", "add_a2a_task", "complete_a2a_task",
+        for fn in ("reopen", "create_conversation", "add_a2a_task", "complete_a2a_task",
                    "mark_closed"):
             # `*a` too: the loop calls some of these positionally.
             monkeypatch.setattr(pa_mod.conversation_store, fn, lambda *a, **kw: {})

@@ -24,6 +24,7 @@ from typing import Any, ClassVar, Optional
 
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.task_step.task_step import TaskStepDependency
+from agent_env.task_step.task_steps.always_on_ends import ended_on_agent_failure
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
 
@@ -88,7 +89,14 @@ class AgentPromptResponseVerifierTaskStep(VerifierTaskStep):
         if prompt_response is None:
             raise StepContextError(f"PromptResponse with prompt_id='{self.prompt_id}' not found in context")
 
-        if prompt_response.error_type:
+        if _ended_on_infra_failure(context, prompt_response.step_id):
+            reason = (f"the run's turn failed for an infrastructure reason (error_code={prompt_response.error_code}), "
+                      "not the assistant's")
+            logger.warning(f"Not checking '{self.verifier_id}': {reason}")
+            return Verification(skipped=reason)
+        # An always_on run its agent's own failure ended has a response that stands, every message it sent the user,
+        # and is checked as any run's is; any other failed prompt scores 0 unchecked.
+        if prompt_response.error_type and not ended_on_agent_failure(context.metadata, prompt_response.step_id):
             logger.warning(
                 f"Skipping verification '{self.verifier_id}': prompt had error_type={prompt_response.error_type}"
             )
@@ -183,3 +191,11 @@ def _criterion_problems(criterion: Any) -> list[str]:
     except re.error as e:
         return [f"pattern {pattern!r} doesn't compile: {e}"]
     return []
+
+
+def _ended_on_infra_failure(context: TaskStepContext, step_id: Optional[str]) -> bool:
+    """An always_on run that ended on an infrastructure failure is left unchecked, never scored against the agent
+    (``ended_on_infra_failure``); any other failed prompt scores 0 unchecked."""
+    from agent_env.task_step.task_steps.always_on import ended_on_infra_failure  # here: always_on imports our peers
+
+    return ended_on_infra_failure(context.metadata, step_id)

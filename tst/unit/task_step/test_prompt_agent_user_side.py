@@ -366,7 +366,7 @@ async def test_an_agent_failure_ends_the_run_without_asking_the_user_and_fails_t
         "status": "closed",
         "messages": [{"role": "user", "parts": text("plan my week")}, {"role": "agent", "parts": text("one")},
                      {"role": "user", "parts": text("again")}, {"role": "agent", "parts": text("boom")}],
-        "a2a_tasks": [("<id1>", "completed", 0, 1), ("<id3>", "completed", 2, 3)],
+        "a2a_tasks": [("<id1>", "completed", 0, 1), ("<id3>", "failed", 2, 3)],
     }
 
 
