@@ -172,6 +172,7 @@ from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
+from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
 from agent_env.task_step.task_steps.prompt_agent import (
     PromptAgentTaskStep,
     fetch_native_trajectory,
@@ -2105,6 +2106,7 @@ class _Run:
         if conv and conv.get("status") == "active":
             conversation_store.mark_closed(self.conversation_id)
         await step._persist_env_trigger_state(ctx)
+        await capture_server_fault_logs(ctx, step.id)
         counts = {
             "wakes": self.wakes,
             "messages_to_user": len(self.all_messages),

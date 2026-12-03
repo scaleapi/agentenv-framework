@@ -26,7 +26,7 @@ ENTITY_IDS_KEY = "entity_ids"
 # The context.metadata keys whose entries name a deployed env by its id, each with the index of the path segment that
 # names it: env_skills is keyed by agent name, then env id.
 ENV_KEYED_METADATA = {"env_trigger_state": 1, "env_changes": 1, "env_trajectory": 1, "live_websites": 1,
-                      "env_skills": 2}
+                      "server_fault_logs": 1, "env_skills": 2}
 
 
 def run_entity_id(metadata: dict, entity_id: str) -> str:
