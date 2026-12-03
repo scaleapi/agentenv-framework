@@ -15,6 +15,17 @@ plain rubrics_verifier, and this verifier only an always_on step's prompt: a tas
 A run that kept no timeline has its turns staged the same way by position, one wake file a turn, so the judge never
 reads a trajectory as stored.
 
+The judge grades what the assistant did and said, not what it thought: the staged wakes carry its thinking only when
+the run's trajectory filter asks for it (``stages_thinking``), a DEFAULT filter (a ``trajectory_filter``, or
+``user_overrides.apply_trajectory_filter``'s) that sets ``include_thinking: true``. No filter, a filter that doesn't
+set it, or a SCREENSHOT one: no thinking. That is stricter than the generic path (``keeps_thinking``), which shows a
+judge with no filter the trajectory as recorded. It is all the staging reads of the filter: its other settings
+(``include_tool_calls``, ``include_tool_call_results``, ``include_response``, the SCREENSHOT ones) don't apply to the
+staged files, and the log says so when one is set. The entry says whether the thinking was shown
+(``trajectory_staging.thinking_shown``) and counts what was left out (``thinking_left_out``), and the judge is told. A
+turn in a format the staging can't break into events is staged as recorded, thinking and all: with the thinking left
+out, the entry names its wake (``thinking_unfiltered_wakes``) and so does the judge's note.
+
 A wake whose turn stored no trajectory (a turn agent-env gave up waiting on stores none, nor may a turn that failed) is
 staged from the run's record with a line saying its trajectory is missing, which the judge's prompt names too. A run
 whose every turn failed is judged so even when no turn stored one (``_judges_without_trajectory``); any other run that
@@ -79,6 +90,7 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format im
 )
 from agent_env.task_step.task_steps.verifiers.judge_utils.atif_turns import AtifDocuments, TurnSource
 from agent_env.task_step.task_steps.verifiers.judge_utils.atif_turns import turns as turn_sources
+from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import TrajectoryFilter
 from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import (
     INFRA_FAILURE_KINDS,
     TrajectoryFormatError,
@@ -114,10 +126,10 @@ action (tool and key arguments; how actions were told apart is at its top) and m
 `file:line` it is at, and errors.
 - {first} … {last}: one file per wake. First what woke the assistant ("woke", the user's own messages in full as \
 "user_message", the whole text it was sent as "wake_input"); then every tool call of its turn with input and result \
-("tool_call", numbered "call"), its own text ("assistant_text", which nobody saw) and its thinking when it was \
-recorded ("assistant_thinking": why it acted; what it did is in the tool calls and app changes); then the rest of the wake in time \
-order: every app change ("app_change", "by": "agent" for its own), its closing reply ("turn_end"; the user never saw \
-it), each message the user got ("message_to_user"), a nudge and its calls, and the user's reads of its messages.
+("tool_call", numbered "call"), its own text ("assistant_text", which nobody saw){thinking}; then the rest of the \
+wake in time order: every app change ("app_change", "by": "agent" for its own), its closing reply ("turn_end"; the \
+user never saw it), each message the user got ("message_to_user"), a nudge and its calls, and the user's reads of its \
+messages.
 - {results}/: what is too long for a line (a tool's input or result, a long message): the line names the file \
 ("<field>_file", such as "result_file" or "text_file") and shows its start ("<field>_preview"). A preview can be \
 shortened or left out; the "<field>_file" always holds the whole value. A line with only "event", "wake" and \
@@ -140,6 +152,17 @@ texts included: grep -r {wakes}/ (the wake files and {results}/, where a text to
 from the user, the user simulator or contacts are never the assistant's. Order events by their pretend time ("at"), \
 not by where they sit in the files.
 - You have Bash and Read only: no web, no other agents, and nothing to change.{by_position}{changes}{gaps}{harness}"""
+# _FILES_NOTE's words for the assistant's thinking: staged when the judge's trajectory filter asks for it
+# (``StagedRun.thinking_shown``), else left out, but for the wakes with a turn staged as recorded
+# (``StagedRun.unfiltered_wakes``), which no filter reaches inside: thinking there is not evidence either.
+_THINKING_STAGED = (' and its thinking when it was recorded ("assistant_thinking": why it acted; what it did is in the '
+                    'tool calls and app changes)')
+_THINKING_LEFT_OUT = ", but not its thinking, which these files leave out"
+_THINKING_LEFT_OUT_BUT = (", but not its thinking, which these files leave out except in {wakes}: a turn there is in a "
+                          'format they don\'t break into events, so it is staged as recorded ("trajectory_item" lines), '
+                          "any thinking in it included, which is not evidence")
+# The trajectory filter's settings the staged files read (``stage_run``); the rest don't apply to them.
+_FILTER_SETTINGS_READ = frozenset({"include_thinking", "compaction_type"})
 # Added to _FILES_NOTE for a run staged by position (it kept no timeline).
 _BY_POSITION_NOTE = """
 - This run kept no timeline, so each wake file is one turn of the assistant by its position, in the order the turns \
@@ -467,7 +490,9 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
                                container: Optional[str]) -> Optional[StagedTrajectory]:
         """The run as files (``stage_run``) in the judge's sandbox, each trajectory matched to its wake by the run's
         stored timeline. Without that timeline (not kept, or unreadable), the turns are staged the same way by
-        position (``turns_by_position``). A trajectory that breaks the harness labels it carries raises
+        position (``turns_by_position``). The run's trajectory filter (``_run_values``, as the generic path resolves
+        it) decides whether the turns' thinking is staged (``stages_thinking``) and nothing else: a setting of it the
+        staging doesn't read is logged. A trajectory that breaks the harness labels it carries raises
         ``UngradableRunError``."""
         record = self._record(context, prompt_response)
         timeline: Optional[list[dict]] = None
@@ -490,8 +515,14 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         run = run_context or await load_run_context(context, prompt_response)
         # A run staged by position has no app changes to fill in.
         values = await self._change_values(context) if self.full_app_changes and not by_position else None
+        trajectory_filter = self._run_values(context)["trajectory_filter"]
+        if ignored := _settings_not_read(trajectory_filter):
+            logger.warning("Verifier '%s': an always_on run's staged files read only whether its trajectory filter "
+                           "asks for the assistant's thinking (%s); these settings of it don't apply to them: %s",
+                           self.verifier_id, ", ".join(sorted(_FILTER_SETTINGS_READ)), ignored)
         staged = await asyncio.to_thread(stage_run, timeline, turns, firings=run.firings_read(),
-                                         unavailable=run.unavailable, by_position=by_position, change_values=values)
+                                         unavailable=run.unavailable, by_position=by_position, change_values=values,
+                                         trajectory_filter=trajectory_filter)
         asked = _harness_read(staged.record) and self.output_format in _CONTEXT_LOSS_FORMATS
         if (loss := _CONTEXT_LOSS_RUN.get()) is not None:
             loss.asked = asked
@@ -637,6 +668,25 @@ def _harness_read(record: dict) -> bool:
     return bool(record.get("agent_labeled_trajectories") or record.get("compaction_summaries_written_by"))
 
 
+def _settings_not_read(trajectory_filter: Optional[TrajectoryFilter]) -> dict[str, Any]:
+    """The settings of ``trajectory_filter`` set away from a filter's default that the staged files don't read
+    (``_FILTER_SETTINGS_READ``), at their values."""
+    if trajectory_filter is None:
+        return {}
+    default = TrajectoryFilter().to_dict()
+    return {k: v for k, v in trajectory_filter.to_dict().items() if k not in _FILTER_SETTINGS_READ and v != default[k]}
+
+
+def _thinking_words(staged: StagedRun) -> str:
+    if staged.thinking_shown:
+        return _THINKING_STAGED
+    if not (wakes := staged.unfiltered_wakes):
+        return _THINKING_LEFT_OUT
+    named = (f"wake {wakes[0]}" if len(wakes) == 1
+             else "wakes " + ", ".join(str(n) for n in wakes[:-1]) + f" and {wakes[-1]}")
+    return _THINKING_LEFT_OUT_BUT.format(wakes=named)
+
+
 def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False) -> str:
     r = staged.record
     wakes = sorted(name for name in staged.files if name.startswith(f"{WAKES_DIR}/wake_"))
@@ -658,7 +708,7 @@ def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False) -> 
                               last=f"{path}/{wakes[-1] if wakes else WAKES_DIR}", results=f"{path}/{RESULTS_DIR}",
                               events=f"{path}/{EVENTS_FILE}", triggers=f"{path}/{TRIGGERS_FILE}",
                               by_position=_BY_POSITION_NOTE if r.get("turns_by_position") else "", gaps=gap_note,
-                              changes=changes, harness=harness)
+                              changes=changes, harness=harness, thinking=_thinking_words(staged))
 
 
 def turns_by_position(prompt_response: PromptResponse) -> list[dict]:
