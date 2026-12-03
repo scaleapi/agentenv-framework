@@ -953,8 +953,21 @@ def test_the_files_note_asks_for_a_search_of_every_wake_before_a_claim_that_some
 
     assert ("- Before you conclude that something never happened, or was never said or done, search every wake for it, "
             "long texts included: grep -r /s/wakes/ (the wake files and /s/wakes/results/, where a text too long for a "
-            "line is kept whole; /s/events.jsonl has only its first 300 characters), and name that search in your "
+            "line is kept whole; /s/events.jsonl has at most the first 300 characters), and name that search in your "
             "reason.") in note
+
+
+def test_the_files_note_says_a_preview_can_be_cut_and_a_line_too_long_to_show_is_in_a_file_of_its_own():
+    """Staging keeps every line under 1,800 characters by cutting or leaving out previews and, failing that, by putting
+    a line whole in a file of its own; the judge is told how to read both."""
+    from agent_env.task_step.task_steps.verifiers.always_on_agent_verifier import _files_note
+    from agent_env.task_step.task_steps.verifiers.always_on_staging import StagedRun
+
+    note = _files_note("/s", StagedRun({"wakes/wake_001.jsonl": ""}, {}))
+
+    assert ('shows its start ("<field>_preview"). A preview can be shortened or left out; the "<field>_file" always '
+            'holds the whole value. A line with only "event", "wake" and "line_file" was too long to show, and its '
+            'file holds the whole line.') in note
 
 
 @pytest.mark.asyncio

@@ -5,8 +5,9 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
   text it was sent ``wake_input``), then its turn's tool calls with their inputs and results (``tool_call``), its
   own text (``assistant_text``) and its thinking when the trajectory recorded it and the judge's trajectory filter
   asks for it (``assistant_thinking``; ``stages_thinking``), what the harness put in the turn (``harness_note``: a
-  compaction summary, a message it sent the assistant, its account of why the wake failed, which has ``failure``),
-  then the rest of the wake in time order (``app_change`` for every change, ``turn_end`` with its closing reply,
+  compaction summary, a message it sent the assistant, its account of why the wake failed, which has ``failure``,
+  what its context guard did, with ``guard``), then the rest of the wake in time order (``app_change`` for every
+  change, ``turn_end`` with its closing reply,
   ``message_to_user``, a ``nudge`` and its calls, ``turn_failed`` for a turn that failed and whether the run went on
   after it, the user's reads). A turn that ended at its time or tool-call limit
   while the run went on (the step's ``continue_after_wake_limit``) has ``cut_off`` on its ``turn_end`` (or ``nudge``)
@@ -15,9 +16,13 @@ stored timeline and each wake's trajectory: one file per wake, one event per lin
   trajectory is matched to its wake by the timeline's ``trajectory_url``; one that's missing is a line saying so. A
   helper agent's lines carry ``subagent``; those of a turn the harness asked for carry ``step`` (the PSI harness's
   ``pre_compaction_save``, where only its memory and history tools work; ``after_compaction`` and ``failed_wake``
-  for its messages).
-- ``wakes/results/``: what is too long for a line to be read whole (a tool's input or result, a long message), named
-  by wake and call (or line); the line keeps a preview. Lines longer than LINE_CHARS are split there, nothing dropped.
+  for its messages). A call whose result the harness showed the assistant cut or as a stub says so
+  (``shown_to_assistant``); the line keeps the whole result.
+- ``wakes/results/``: what is too long for a line to be read whole (a tool's input or result, a long message, a guard
+  note's lists of the results it hid or cut, a compaction's error), named by wake and call (or line); the line keeps a
+  preview. No line is longer than LINE_CHARS, whatever it holds: one still too long then moves a field that says what
+  it is too (a made-up tool name) and cuts its previews, and failing that goes whole to a file of its own
+  (``line_file``). Lines longer than LINE_CHARS in those files are split, nothing dropped.
 - ``events.jsonl``: every line of every wake, and the run's start and end. ``triggers.jsonl``: every trigger firing.
 - ``index.md``: a block per wake with its time, what woke it, the user's message, its write actions (tool and key
   arguments) and messages with the ``file:line`` they're at, a
@@ -48,7 +53,9 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import (
     UNKNOWN,
     TurnEvents,
     compaction_words,
+    guard_words,
     is_infra_failure,
+    shown_words,
 )
 from agent_env.task_step.task_steps.verifiers.run_context import Firing
 
@@ -57,10 +64,12 @@ RESULTS_DIR = "wakes/results"
 INDEX_FILE = "index.md"
 EVENTS_FILE = "events.jsonl"
 TRIGGERS_FILE = "triggers.jsonl"
-# A tool call's line stays under this, so a reader shows it whole: past it, its input or result (the longer first) goes
-# to its own file under RESULTS_DIR and the line keeps a preview.
+# No staged line is longer than this, so a reader shows it whole: past it, the line's longest fields (a tool call's
+# input or result first) go to their own files under RESULTS_DIR and the line keeps a preview of each (``fit``).
 LINE_CHARS = 1800
 PREVIEW_CHARS = 300
+# A preview ``fit`` would cut shorter than this to fit its line is dropped instead: its file has the whole.
+MIN_PREVIEW_CHARS = 40
 # What index.md shows of a message (the wake file has it whole), of one argument, and of one action line.
 INDEX_TEXT_CHARS = 400
 ARG_CHARS = 40
@@ -76,11 +85,20 @@ _NOT_ACTIONS = frozenset({"message_user", "stay_quiet"})
 # assistant.
 _SAVE_STEP = "pre_compaction_save"
 _BEFORE_WAKE_STEPS = frozenset({_SAVE_STEP, "after_compaction", "failed_wake"})
-# A line's fields that say what and where it is; ``fit`` moves only the others.
+# A line's fields that say what and where it is; ``fit`` moves the others first.
 _IDENTITY = frozenset({"event", "wake", "at", "call", "turn", "tool", "kind", "state", "outcome", "phase", "by",
-                       "step", "subagent", "compaction", "failure", "internal", "cut_off", "cut_off_notice",
-                       "failed_turn_notice",
-                       "limit"})
+                       "step", "subagent", "compaction", "guard", "failure", "internal", "cut_off", "cut_off_notice",
+                       "failed_turn_notice", "limit"})
+# The parts of an identity field that say what its note is: a guard's action and the wake and call it ran before, who
+# wrote a compaction's summary and whether it ran inside a wake, the kind of a failed wake's failure. ``fit`` moves the
+# field's other parts as it moves the line's own fields: a guard's lists of the results it hid or cut (hundreds long
+# for a mask or a refused call's retry), a compaction's or its save turn's error (the provider's own text), what a
+# failed wake was running.
+_IDENTIFYING_PARTS = {"guard": frozenset({"action", "wake", "call"}),
+                      "compaction": frozenset({"written_by", "mid_wake"}),
+                      "failure": frozenset({"kind"})}
+# What is left of a line that goes whole to a file of its own (``fit``'s last step), besides that file's name.
+_KEPT = frozenset({"event", "wake"})
 
 
 @dataclass(frozen=True)
@@ -228,6 +246,8 @@ class _Stager:
         self.change_values_found = self.change_values_missing = 0
         self.labelled = 0  # trajectories whose spans say which agent made each (``TurnEvents.agent_labels``)
         self.summary_writers: Counter = Counter()  # compactions by who wrote their summary (``written_by``)
+        self.guard_actions: Counter = Counter()  # the harness's context guard's actions, by ``action``
+        self.shown: Counter = Counter()  # results the harness showed the assistant not whole, by how (``shown.as``)
         self.thinking = False  # whether the judge's trajectory filter asks for the turns' thinking (see stage_run)
         self.thinking_left_out = 0
         self.as_recorded: set[int] = set()  # wakes with a turn staged as recorded (a format the staging can't read)
@@ -348,13 +368,16 @@ class _Stager:
             elif kind == "note":
                 if e.get("compaction"):
                     self.summary_writers[e["compaction"]["written_by"]] += 1
+                if e.get("guard"):
+                    self.guard_actions[str(e["guard"].get("action"))] += 1
                 failure = e.get("failure")
                 if failure:
                     self.harness_failures.append({"wake": w.n, "kind": failure.get("kind")})
-                    # Its message is in the note's text, which moves to a file when long; ``failure`` stays inline.
+                    # Its message is already in the note's text. The rest stays in ``failure``, whose kind is always
+                    # inline; ``fit`` moves a long part of it to a file (``_IDENTIFYING_PARTS``).
                     failure = {k: v for k, v in failure.items() if k != "message"}
                 lines.append(_line("harness_note", w.n, turn=which, step=e.get("step"), compaction=e.get("compaction"),
-                                   failure=failure, text=e["text"]))
+                                   guard=e.get("guard"), failure=failure, text=e["text"]))
             elif kind == "raw":
                 # Not broken into events, so no filter reaches inside it: its thinking, if any, is staged too.
                 self.as_recorded.add(w.n)
@@ -371,41 +394,74 @@ class _Stager:
         """The call's line; while it is longer than LINE_CHARS its longer of input and result goes to a file."""
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", _short_tool(e["tool"]))[:60]
         stem = f"{RESULTS_DIR}/wake_{w.n:0{self.width}d}_call_{w.call_count:03d}_{name}"
+        if e.get("shown"):
+            self.shown[e["shown"]["as"]] += 1
         line = _line("tool_call", w.n, call=w.call_count, turn=which, step=e.get("step"), tool=e["tool"],
                      subagent=e.get("subagent"), internal=e.get("internal"), input=e.get("input"),
-                     error=e.get("error"))
+                     error=e.get("error"), shown_to_assistant=shown_words(e["shown"]) if e.get("shown") else None)
         if "result" in e:
             line["result"] = e["result"]
         else:
             line["no_result"] = True
         return self.fit(line, stem, ("input", "result"))
 
-    def fit(self, line: dict, stem: str, movable: Sequence[str]) -> tuple[dict, int]:
-        """``line`` shortened to LINE_CHARS, so a reader shows it whole: its longest ``movable`` field at a time goes to
-        a file named from ``stem`` (``<stem>.json``, ``<stem>.txt``, or with ``_<field>`` for a field other than a
-        tool call's result) and leaves a preview. Returns the bytes it wrote."""
-        written = 0
-        while len(_dumps(line)) > LINE_CHARS and (inline := [k for k in movable if line.get(k) not in (None, "")]):
-            key = max(inline, key=lambda k: len(_dumps(line[k])))
-            value = line.pop(key)
-            body = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=1, default=str)
-            wrapped = _wrapped(body)
-            # A wrapped file is .txt even when it held JSON: it no longer parses as one.
-            ext = "txt" if isinstance(value, str) or wrapped != body else "json"
-            path = f"{stem}{'' if key == 'result' else '_' + key}.{ext}"
-            body = wrapped
-            self.files[path] = body
-            written += len(body.encode())
-            line[f"{key}_file"] = path
-            line[f"{key}_preview"] = _cut(value if isinstance(value, str) else _dumps(value), PREVIEW_CHARS)
+    def fit(self, line: dict, stem: str, movable: Sequence[str | tuple[str, str]]) -> tuple[dict, int]:
+        """``line`` shortened to LINE_CHARS, so a reader shows it whole, whatever it holds. First its longest
+        ``movable`` field at a time goes to a file named from ``stem`` (``<stem>.json``, ``<stem>.txt``, or with
+        ``_<field>`` for a field other than a tool call's result) and leaves a preview; a ``(field, part)`` is a part
+        of one of its fields, whose ``<part>_file`` and ``<part>_preview`` stay in that field (``_<field>_<part>`` in
+        the file's name). A value no longer than a preview stays: moving it would only lengthen the line. A line still
+        too long then moves its longest values left inline the same way, those of fields that say what it is included
+        (a made-up tool name, a plug-in's outcome); then cuts its previews, longest first, their files having them
+        whole; and one too long even then goes whole to a file of its own (``<stem>_line``), leaving its event, its
+        wake and that file (``line_file``). Returns the bytes it wrote."""
+        written = self._move(line, stem, movable)
+        if _too_long(line):
+            written += self._move(line, stem, _inline(line))
+        _cut_previews(line)
+        if _too_long(line):
+            whole = {k: line.pop(k) for k in list(line) if k not in _KEPT}
+            written += self._write(line, "line", f"{stem}_line", whole)
         return line, written
 
+    def _move(self, line: dict, stem: str, keys: Sequence[str | tuple[str, str]]) -> int:
+        """While ``line`` is longer than LINE_CHARS, the longest of ``keys`` longer than a preview to a file (``fit``),
+        its preview left in its place; the bytes it wrote."""
+        written = 0
+        while _too_long(line) and (long := [k for k in keys if len(_dumps(_part(line, k))) > PREVIEW_CHARS]):
+            key = max(long, key=lambda k: len(_dumps(_part(line, k))))
+            if isinstance(key, tuple):
+                outer, name = key
+                holder = line[outer] = dict(line[outer])  # a copy: the trajectory's own event keeps every part
+                suffix = f"_{outer}_{name}"
+            else:
+                holder, name, suffix = line, key, "" if key == "result" else "_" + key
+            value = holder.pop(name)
+            written += self._write(holder, name, f"{stem}{suffix}", value)
+            holder[f"{name}_preview"] = _cut(value if isinstance(value, str) else _dumps(value), PREVIEW_CHARS)
+        return written
+
+    def _write(self, holder: dict, name: str, stem: str, value: Any) -> int:
+        """``value`` to the file ``<stem>.json`` (``.txt`` for a text, or for JSON split into lines of LINE_CHARS),
+        named in ``holder`` as ``<name>_file``; the bytes it wrote."""
+        body = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=1, default=str)
+        wrapped = _wrapped(body)
+        # A wrapped file is .txt even when it held JSON: it no longer parses as one.
+        path = f"{stem}.{'txt' if isinstance(value, str) or wrapped != body else 'json'}"
+        self.files[path] = wrapped
+        holder[f"{name}_file"] = path
+        return len(wrapped.encode())
+
     def fit_all(self, lines: list[dict], prefix: str) -> list[dict]:
-        """Every line but a tool call's (``call`` fits those) shortened by ``fit``, its files named by line number."""
+        """Every line but a tool call's (``call`` fits those) shortened by ``fit``, its files named by line number: its
+        fields that don't say what and where it is (``_IDENTITY``) first, with the parts of those that do which don't
+        say what their note is (``_IDENTIFYING_PARTS``)."""
         for i, line in enumerate(lines, 1):
             if line["event"] != "tool_call":
+                parts = [(k, p) for k, keep in _IDENTIFYING_PARTS.items() if isinstance(line.get(k), dict)
+                         for p in line[k] if p not in keep]
                 self.fit(line, f"{RESULTS_DIR}/{prefix}_line_{i:03d}_{line['event']}",
-                         [k for k in line if k not in _IDENTITY])
+                         [k for k in line if k not in _IDENTITY] + parts)
         return lines
 
     def finish(self, firings: Sequence[Firing], unavailable: Mapping[str, str]) -> StagedRun:
@@ -441,6 +497,8 @@ class _Stager:
                            ("app_changes_not_recorded", self.unrecorded_changes),
                            ("agent_labeled_trajectories", self.labelled),
                            ("compaction_summaries_written_by", dict(sorted(self.summary_writers.items()))),
+                           ("context_guard_actions", dict(sorted(self.guard_actions.items()))),
+                           ("results_shown_not_whole", dict(sorted(self.shown.items()))),
                            ("thinking_left_out", self.thinking_left_out),
                            ("thinking_unfiltered_wakes", [] if self.thinking else sorted(self.as_recorded)),
                            ("harness_failures", self.harness_failures),
@@ -453,9 +511,67 @@ class _Stager:
         return StagedRun(self.files, record)
 
 
+def _part(line: dict, key: str | tuple[str, str]) -> Any:
+    """A field of a line, or for ``(field, part)`` that part of one of its fields."""
+    return (line.get(key[0]) or {}).get(key[1]) if isinstance(key, tuple) else line.get(key)
+
+
+def _too_long(line: dict) -> bool:
+    return len(_dumps(line)) > LINE_CHARS
+
+
+def _left(holder: dict, key: str) -> bool:
+    """Whether ``key`` is what ``fit`` left in ``holder`` (a line or one of its fields) for a value it moved: a
+    ``<name>_file``, or the ``<name>_preview`` beside one. A field of the run's own named ``…_file`` counts too: it
+    stays inline, and if that leaves its line too long the line goes whole to a file."""
+    return key.endswith("_file") or (key.endswith("_preview") and f"{key[:-len('_preview')]}_file" in holder)
+
+
+def _inline(line: dict) -> list[str | tuple[str, str]]:
+    """What ``line`` still holds inline, as ``fit`` names it: each of its fields but its event and wake and what
+    ``fit`` left, a field that is a dict by its parts."""
+    fields = [k for k, v in line.items() if k not in _KEPT and not _left(line, k)]
+    return ([k for k in fields if not isinstance(line[k], dict)]
+            + [(k, p) for k in fields if isinstance(line[k], dict) for p in line[k] if not _left(line[k], p)])
+
+
+def _cut_previews(line: dict) -> None:
+    """While ``line`` is longer than LINE_CHARS, its longest preview (``fit``'s, in the line or one of its fields) cut
+    by as much as the line is over, or dropped once that leaves it under MIN_PREVIEW_CHARS: its file has it whole."""
+    if not _too_long(line):
+        return
+    for k, v in list(line.items()):
+        if isinstance(v, dict):
+            line[k] = dict(v)  # a copy: the trajectory's own event keeps its own
+    holders = [line, *(v for v in line.values() if isinstance(v, dict))]
+    while _too_long(line) and (previews := [(h, k) for h in holders for k in h
+                                             if k.endswith("_preview") and _left(h, k)]):
+        holder, key = max(previews, key=lambda hk: len(hk[0][hk[1]]))
+        keep = len(holder[key]) - (len(_dumps(line)) - LINE_CHARS) - 1
+        if keep < MIN_PREVIEW_CHARS:
+            del holder[key]
+        else:
+            holder[key] = holder[key][:keep] + "…"
+
+
 def _text(line: dict, key: str) -> Any:
-    """A field of a line, or its preview when ``fit`` moved it to a file."""
-    return line.get(key) if line.get(key) is not None else line.get(f"{key}_preview")
+    """A field of a line, or its preview when ``fit`` moved it to a file, or that file's name when ``fit`` cut its
+    preview away."""
+    if line.get(key) is not None:
+        return line[key]
+    if line.get(f"{key}_preview") is not None:
+        return line[f"{key}_preview"]
+    return f"(in {line[f'{key}_file']})" if line.get(f"{key}_file") else None
+
+
+def _index_facts(line: dict, field: str, chars: int) -> dict:
+    """A line's ``field`` (a note's ``guard`` or ``compaction``) as index.md words it: each part by its value or, when
+    ``fit`` moved it to a file, its preview, and a text cut to ``chars``, so the words stay short and still say what
+    the note did (that a compaction failed). The wake file has every part whole."""
+    facts = line[field]
+    parts = [k for k in facts if not _left(facts, k)] + [k[:-len("_file")] for k in facts if k.endswith("_file")]
+    shown = {part: _text(facts, part) for part in parts}
+    return {part: _cut(value, chars) if isinstance(value, str) else value for part, value in shown.items()}
 
 
 def _changing_tools(lines: list[dict]) -> set[str]:
@@ -492,7 +608,7 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
     for i, line in enumerate(lines, 1):
         event = line["event"]
         acted = acted or (event in ("assistant_text", "assistant_thinking", "tool_call") and not line.get("step"))
-        tool = line.get("tool") or ""
+        tool = _text(line, "tool") or ""   # a made-up name too long for its line: its preview
         # A tool the harness provides itself ("internal": its notes, its look-ups of past wakes) changes no app.
         own = bool(line.get("internal"))
         writes = not own and (_short_tool(tool) in changing if by_changes else is_write_action(tool))
@@ -503,7 +619,7 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
             kind = "possible action (no app change names this tool)" if guessed else "action"
             out.append(f"- {'FAILED ' if line.get('error') else ''}{kind}: {action} ({path}:{i})")
         elif event == "tool_call" and line.get("error"):
-            out.append(f"- error: {_short_tool(line['tool'])} failed ({path}:{i})")
+            out.append(f"- error: {_cut(_short_tool(tool), ACTION_CHARS)} failed ({path}:{i})")
         elif event == "message_to_user":
             out.append(f"- sent the user ({label_time(line.get('at'))}): \"{_cut(_text(line, 'text'), INDEX_TEXT_CHARS)}\" "
                        f"({path}:{i})")
@@ -538,7 +654,14 @@ def _index_block(w: _Wake, path: str, lines: list[dict], by_changes: bool, run_c
                    if line.get("cut_off") else "")
             out.append(f"- nudged after closing text; then {line.get('outcome')}{cut} ({path}:{i})")
         elif event == "harness_note" and line.get("compaction") is not None:
-            out.append(f"- {_compaction_line(line['compaction'], during=acted)} ({path}:{i})")
+            during = acted or bool(line["compaction"].get("mid_wake"))
+            # Its errors as much as index.md shows of a message.
+            facts = _index_facts(line, "compaction", INDEX_TEXT_CHARS)
+            out.append(f"- {_compaction_line(facts, during=during)} ({path}:{i})")
+        elif event == "harness_note" and line.get("guard") is not None:
+            # Its lists (the results' handles and tools) as much as index.md shows of an argument.
+            out.append(f"- context guard (the harness's): {guard_words(_index_facts(line, 'guard', ARG_CHARS))} "
+                       f"({path}:{i})")
         elif event == "harness_note" and line.get("failure"):
             failure = line["failure"]
             whose = "; an infrastructure failure isn't the assistant's doing" if is_infra_failure(failure) else ""
@@ -589,8 +712,10 @@ def _index(stager: _Stager, blocks: list[str], start: list[dict], end: list[dict
              f"Each wake's events are in {wake_file(1, width)} … {wake_file(max(stager.wakes or [1]), width)}, one JSON "
              "object a line; `file:line` below points into them. Long tool results and inputs are in "
              f"{RESULTS_DIR}/ (the tool_call line names its file). {EVENTS_FILE} has every wake's lines in one file; "
-             f"{TRIGGERS_FILE} has every trigger firing. A line too long to read whole keeps a preview of its longest "
-             f"fields and names the file in {RESULTS_DIR}/ that holds them (\"<field>_file\").",
+             f"{TRIGGERS_FILE} has every trigger firing. A line too long to read whole names the file in {RESULTS_DIR}/ "
+             "that holds each of its longest fields (\"<field>_file\") and keeps a preview of each, shortened or left "
+             "out when the line needs it; a line that is only \"event\", \"wake\" and \"line_file\" was too long to "
+             "show, and its file holds the whole line.",
              "",
              "Actions below are the assistant's tool calls of a tool that changed the apps' data in that wake (from the "
              "apps' change logs). A \"possible action\" is a call of a tool no app change in the run names whose name "
