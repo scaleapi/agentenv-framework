@@ -1,0 +1,202 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-opencode-subagent",
+ "agent": {
+  "name": "OpenCode",
+  "version": "1.0.0",
+  "model_name": "anthropic/claude-haiku-4-5"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-28T17:28:39.541733Z",
+   "source": "user",
+   "message": "Use your task tool to start a general sub-agent that runs `wc -l /etc/passwd` and reports the count back to you. Then reply with only that number.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-opencode-subagent",
+     "task_id": "382a192a-9b43-4f92-a3f6-e531002a12c0",
+     "message_id": "b330af00cf744a34968f5b598395b48e",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-28T17:28:41.716Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 604,
+    "cached_tokens": 0,
+    "completion_tokens": 14,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-28T17:28:42.234Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "I'll start a general sub-agent to run that command and report back the line count.",
+   "tool_calls": [
+    {
+     "tool_call_id": "toolu_vrtx_01UHYRcCE8x7PLsKpYaRo1FC",
+     "function_name": "task",
+     "arguments": {
+      "subagent_type": "general",
+      "description": "Count lines in /etc/passwd",
+      "prompt": "Run the command `wc -l /etc/passwd` and report back only the numerical count of lines (the number before the filename)."
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "toolu_vrtx_01UHYRcCE8x7PLsKpYaRo1FC",
+      "content": "<task id=\"ses_ddccc4191ffeva2My27OZNPpCW\" state=\"completed\">\n<task_result>\n21\n</task_result>\n</task>",
+      "subagent_trajectory_ref": [
+       {
+        "trajectory_id": "ses_ddccc4191ffeva2My27OZNPpCW"
+       }
+      ]
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 9349,
+    "cached_tokens": 0,
+    "completion_tokens": 143,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 9346
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-28T17:28:45.633Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "21",
+   "metrics": {
+    "prompt_tokens": 9548,
+    "cached_tokens": 9346,
+    "completion_tokens": 4,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 197
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-28T17:28:46.320524Z",
+   "source": "agent",
+   "message": "I'll start a general sub-agent to run that command and report back the line count.\n21",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "subagent_trajectories": [
+  {
+   "schema_version": "ATIF-v1.8",
+   "trajectory_id": "ses_ddccc4191ffeva2My27OZNPpCW",
+   "agent": {
+    "name": "general",
+    "version": "unknown",
+    "model_name": "anthropic/claude-haiku-4-5"
+   },
+   "steps": [
+    {
+     "step_id": 1,
+     "timestamp": "2026-11-28T17:28:44.038Z",
+     "source": "agent",
+     "model_name": "anthropic/claude-haiku-4-5",
+     "message": "",
+     "tool_calls": [
+      {
+       "tool_call_id": "toolu_vrtx_014ckAFx1aDJo2ASbZ6p36s1",
+       "function_name": "bash",
+       "arguments": {
+        "command": "wc -l /etc/passwd"
+       }
+      }
+     ],
+     "observation": {
+      "results": [
+       {
+        "source_call_id": "toolu_vrtx_014ckAFx1aDJo2ASbZ6p36s1",
+        "content": "21 /etc/passwd\n"
+       }
+      ]
+     },
+     "metrics": {
+      "prompt_tokens": 8420,
+      "cached_tokens": 0,
+      "completion_tokens": 59,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 8417
+       }
+      }
+     },
+     "llm_call_count": 1
+    },
+    {
+     "step_id": 2,
+     "timestamp": "2026-11-28T17:28:44.994Z",
+     "source": "agent",
+     "model_name": "anthropic/claude-haiku-4-5",
+     "message": "21",
+     "metrics": {
+      "prompt_tokens": 8498,
+      "cached_tokens": 8417,
+      "completion_tokens": 4,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 75
+       }
+      }
+     },
+     "llm_call_count": 1
+    }
+   ]
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 36419,
+  "total_completion_tokens": 224,
+  "total_cached_tokens": 17763,
+  "total_steps": 5,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 18035
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "opencode-events/1",
+   "adapter": {
+    "name": "opencode-events-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

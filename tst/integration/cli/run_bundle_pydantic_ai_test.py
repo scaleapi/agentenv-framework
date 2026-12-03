@@ -7,11 +7,14 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from typing import Final
 
 import httpx
 import pytest
 from click.testing import CliRunner
+
+from agentenv_protocol.a2a_agent import Usage
 
 from agent_env.a2a_agent import protocol
 from agent_env.artifact.store import reset_artifact_store
@@ -31,6 +34,16 @@ pytestmark = [pytest.mark.integration, pytest.mark.int_test_slow]
 AGENT: Final[str] = "@local/agentenv-framework/agents/pydantic-ai"
 MODEL: Final[str] = "fake-model-1"
 ECHO_ENV: Final[str] = "@local/agentenv-framework/echo-mcp/echo"
+# A tool call and an answer from Claude through a LiteLLM proxy, whose prompt leaves out the cache it wrote and read,
+# and an answer from GPT through it, whose prompt counts the cache.
+CLAUDE_CALLS: Final[list[dict]] = [
+    {"prompt_tokens": 10, "completion_tokens": 129, "total_tokens": 139, "cache_creation_input_tokens": 10363,
+     "cache_read_input_tokens": 0},
+    {"prompt_tokens": 13, "completion_tokens": 43, "total_tokens": 56, "cache_creation_input_tokens": 199,
+     "cache_read_input_tokens": 10363},
+]
+GPT_CALL: Final[dict] = {"prompt_tokens": 2303, "completion_tokens": 2, "total_tokens": 2305,
+                         "prompt_tokens_details": {"cached_tokens": 2048}}
 
 
 @pytest.fixture
@@ -105,12 +118,12 @@ def _with_agent(state, steps):
         asyncio.run(run())
 
 
-async def _deployed(context) -> str:
+async def _deployed(context) -> tuple[str, dict[str, str]]:
     await DeployAgentTaskStep(id="agent", version=None, sandbox_type="local", a2a_agent_id=AGENT).execute(context)
     (agent,) = context.deployed_agents
     base_url = agent.a2a_url or agent.api_url
-    await protocol.post_agent_config(f"{base_url}/ext/agent-config", {"model": MODEL})
-    return base_url
+    await protocol.post_agent_config(f"{base_url}/ext/agent-config", {"model": MODEL}, headers=agent.control_headers)
+    return base_url, agent.control_headers
 
 
 async def _send(base_url: str, context_id: str, text: str) -> dict:
@@ -122,7 +135,7 @@ async def _send(base_url: str, context_id: str, text: str) -> dict:
                 "configuration": {"blocking": True}}})
     task = response.json()["result"]
     parts = task["status"]["message"]["parts"]
-    return {"state": task["status"]["state"],
+    return {"task_id": task["id"], "state": task["status"]["state"],
             "text": "".join(part.get("text", "") for part in parts if part["kind"] == "text"),
             "data": next((part["data"] for part in parts if part["kind"] == "data"), {})}
 
@@ -187,7 +200,7 @@ def test_a_context_continues_its_conversation_which_holds_neither_the_key_nor_th
     endpoint.respond = answer("pong")
 
     async def steps(context):
-        base_url = await _deployed(context)
+        base_url, headers = await _deployed(context)
         endpoint.respond = respond
         outcomes["first"] = await _send(base_url, "ctx", "Say pong.")
         outcomes["second"] = await _send(base_url, "ctx", "Look at your saved conversation.")
@@ -200,6 +213,35 @@ def test_a_context_continues_its_conversation_which_holds_neither_the_key_nor_th
     last = json.dumps(endpoint.completions()[-1].body["messages"])
     assert "Say pong." in last and "Look at your saved conversation." in last, last
     assert {call.headers.get("x-agentenv-test") for call in endpoint.completions()} == {"header-check"}
+
+
+def test_a_turns_usage_counts_the_cache_in_its_input_and_is_unknown_where_no_usage_came_back(state, endpoint):
+    outcomes = {}
+    endpoint.respond = answer("pong")
+
+    async def steps(context):
+        base_url, _ = await _deployed(context)
+        claude = deque(CLAUDE_CALLS)
+        endpoint.respond = tool_then_answer("shell", {"command": "echo hi"}, prefix="the shell said: ")
+        endpoint.usage = lambda body: claude.popleft() if claude else None
+        outcomes["claude"] = await _send(base_url, "ctx", "Say hi with the shell.")
+        endpoint.respond, endpoint.usage = answer("pong"), lambda body: GPT_CALL
+        outcomes["gpt"] = await _send(base_url, "ctx", "Say pong.")
+        endpoint.usage = lambda body: None
+        outcomes["none"] = await _send(base_url, "ctx", "Say pong again.")
+
+    _with_agent(state, steps)
+
+    assert {outcome["state"] for outcome in outcomes.values()} == {"completed"}, outcomes
+    usage = {name: Usage.from_dict(outcome["data"]["usage"]) for name, outcome in outcomes.items()}
+    assert usage == {
+        "claude": Usage(tool_call_count=1, input_tokens=20948, output_tokens=172, total_tokens=21120,
+                        cache_read_tokens=10363, cache_write_tokens=10562, input_includes_cache=True,
+                        provider_details={"requests": 2}),
+        "gpt": Usage(tool_call_count=0, input_tokens=2303, output_tokens=2, total_tokens=2305, cache_read_tokens=2048,
+                     cache_write_tokens=0, input_includes_cache=True, provider_details={"requests": 1}),
+        "none": Usage(tool_call_count=0, provider_details={"requests": 1, "unreported_calls": 1}),
+    }, outcomes
 
 
 def test_a_model_endpoint_that_refuses_the_key_fails_the_task_as_an_infra_error(state, endpoint):
@@ -228,13 +270,13 @@ def test_a_run_past_its_timeout_mid_command_leaves_no_process_behind(state, endp
     endpoint.respond = answer("pong")
 
     async def steps(context):
-        base_url = await _deployed(context)
+        base_url, headers = await _deployed(context)
         endpoint.respond = respond
-        await protocol.post_agent_config(f"{base_url}/ext/agent-config", {"timeout_seconds": 5})
+        await protocol.post_agent_config(f"{base_url}/ext/agent-config", {"timeout_seconds": 5}, headers=headers)
         started = time.monotonic()
         outcomes["timed_out"] = await _send(base_url, "ctx", "Sleep.")
         outcomes["seconds"] = time.monotonic() - started
-        await protocol.post_agent_config(f"{base_url}/ext/agent-config", {"timeout_seconds": 120})
+        await protocol.post_agent_config(f"{base_url}/ext/agent-config", {"timeout_seconds": 120}, headers=headers)
         outcomes["after"] = await _send(base_url, "ctx", "List the processes.")
 
     _with_agent(state, steps)
@@ -243,3 +285,41 @@ def test_a_run_past_its_timeout_mid_command_leaves_no_process_behind(state, endp
     assert outcomes["seconds"] < 30, outcomes
     assert outcomes["after"]["state"] == "completed", outcomes
     assert "ps -eo args" in outcomes["after"]["text"] and "sleep 120" not in outcomes["after"]["text"], outcomes
+
+
+def test_a_delegated_runs_tool_result_reaches_the_atif_copy_though_the_call_carrying_it_failed(state, endpoint):
+    """The sub-agent's shell call ran, and its result went out in the sub-agent's next request, which the endpoint
+    refused: the copy holds the result, fed as the request was sent, not a call canceled for want of it."""
+    copies = {}
+
+    def first_user(body):
+        return next(json.dumps(message["content"]) for message in body["messages"] if message["role"] == "user")
+
+    def respond(body):
+        if "SUBTASK" in first_user(body):
+            endpoint.fail_next(Fault("status", status=400))
+            return ToolCall("shell", {"command": "echo from-the-sub-agent"})
+        if tool_result_text(body) is not None:
+            return Text("done")
+        return ToolCall("delegate_task", {"agent_name": "self", "task": "SUBTASK: run `echo from-the-sub-agent`."})
+
+    endpoint.respond = answer("pong")
+
+    async def steps(context):
+        base_url, headers = await _deployed(context)
+        async with httpx.AsyncClient(timeout=60) as client:
+            prescribed = await client.post(f"{base_url}/ext/trajectory/prescribe", json={"formats": ["atif/1"]},
+                                           headers=headers)
+            prescribed.raise_for_status()
+            endpoint.respond = respond
+            outcome = await _send(base_url, "ctx", "Delegate it.")
+            read = await client.post(f"{base_url}/ext/trajectory",
+                                     json={"task_id": outcome["task_id"], "format": "atif/1"}, headers=headers)
+        copies["document"] = read.json()["trajectory"]
+
+    _with_agent(state, steps)
+
+    (sub,) = copies["document"]["subagent_trajectories"]
+    results = [result for step in sub["steps"] for result in (step.get("observation") or {}).get("results") or ()]
+    assert any("from-the-sub-agent" in json.dumps(result.get("content")) for result in results), results
+

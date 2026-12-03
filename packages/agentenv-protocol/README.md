@@ -90,6 +90,69 @@ step names it. Steps that name it show and hide it as they do any tool. Steps fo
 that role's earlier named steps, and a full reset (`role: "*", tools: "*"`) clears all of them, so
 grant a hidden tool after such steps. Trigger tool actions call it as usual.
 
+A config extension can reveal hidden tools the config it applies makes usable: its reply carries
+`"reveal_tools": [names]`, the tools as the server lists them, and `apply_server_config` then names
+them for every role (`role: "*"`), as a tool-access step would, so the agent under test sees them too.
+A missing, `null` or empty list reveals nothing; any other value that is not a list of tool names (or
+names `"*"`) fails the step. A later full reset (every tool, every role) hides them again. Because the
+reveal names every role, it also re-enables a revealed tool for a role an earlier step denied it to. Only
+a step that names the tool hides it from one role: a step for every tool skips tools listed hidden by
+default, in either order. To keep a revealed tool from a role, deny that tool by name after
+`apply_server_config`.
+
+A tool's successful result can ask the gateway to call the same server later, for something the
+server does at a time of its own (a scheduled message posted at its time) that no tool call would
+otherwise mark. Its `_meta` `"agentenv.io/deferredCalls"` (`DEFERRED_CALLS_META_KEY`) is a list of
+`{"key", "at", "call", "report_as"}`: `at` an RFC 3339 instant with an offset, `call` and
+`report_as` each `{"tool", "arguments"}`. The gateway takes the key off the result, so no caller sees
+it, and schedules each entry once per server and `key` (one its server declares again while pending
+or done is ignored). When the gateway clock reaches `at` (its virtual time while armed, wall UTC
+while not) it calls `call.tool` as the role that made the declaring call, as it makes a live call
+(under the consistent mode's lock, its write attributed to it). After a transport failure it calls
+again: five attempts in all, 1, 2, 4 and 8 s apart, each of which first reopens the server's session
+if it must (retrying the connection for about ten seconds), so against a server that stays down the
+call fails about 51 s after its first attempt (as observed). So make that tool idempotent (and
+`hidden_by_default`, as plumbing). Unless the result is an error, the gateway hands its triggers that
+result as that role's call of `report_as.tool` with `report_as.arguments`; a trigger action's own
+call provokes no trigger, and neither does one it declares. `GET /triggers/state` lists each under
+`deferred_calls` (`due` marks one the clock has reached that is still to make, which settle checks
+wait for), and counts the earliest still to make in `next_event_at`. Behind no gateway, or one that
+ignores the key, nothing calls it, so a server still acts by itself once the time has passed (on its
+next read, say).
+
+`@tool(..., defers=Defers(call=..., report_as=..., using=...))` builds that declaration for you, and
+the tool returns its reply as before:
+
+```python
+from agentenv_protocol import DeferredCall, Defers, tool
+
+@tool(hidden_by_default=True)
+def deliver_reminder(self, reminder_id: str) -> str: ...
+
+@tool(defers=Defers(call="deliver_reminder", report_as="send_notification", using="_reminder_delivery"))
+def schedule_reminder(self, event_id: str, remind_at: str) -> str: ...
+
+def _reminder_delivery(self, arguments: dict, result) -> DeferredCall | list[DeferredCall] | None:
+    if not result.get("ok"):
+        return None
+    return DeferredCall(key=result["reminder_id"], at=result["remind_at"],
+                        arguments={"reminder_id": result["reminder_id"]},
+                        report_arguments={"event_id": arguments["event_id"]})
+```
+
+After each successful call of the registered tool, the SDK calls `self.<using>(arguments, result)`
+with the call's arguments and the tool's result: a JSON text reply parsed to its dict or list, a dict
+as is, a `CallToolResult`'s `structuredContent` or else its text so parsed, anything else as it is.
+Each `DeferredCall` it returns becomes one entry, with the named tools as its `call` and `report_as`;
+`at` is an aware datetime, epoch seconds or an RFC 3339 string with an offset, declared in UTC. The
+reply's content and structured content are unchanged, and the entries join any `_meta` it has. An
+error reply declares nothing, and a declaration that fails (`using` raises, or returns a wrong type,
+an empty key or an `at` without an offset) is logged and left out rather than breaking the reply.
+The method called in process still returns its plain value. The mount raises unless `call` is a
+`hidden_by_default` tool and `report_as` a tool the environment serves (by served name,
+`{environment_name}` resolved), and `using` a plain method; the card lists both tools under the
+tool's `defers`.
+
 `@tool(..., annotations={"readOnlyHint": True}, structured_output=True, meta={...})` lists the tool
 with MCP `ToolAnnotations`, an output schema and `_meta`, on mcp's FastMCP and on fastmcp alike.
 `structured_output` follows mcp's FastMCP (None derives an output schema from the return annotation
@@ -109,8 +172,8 @@ raises.
 Raise `AgentEnvError(code, message, *, retryable=False, applied="no", hint=None, status=400)` to
 answer a caller with a code rather than a crash. From an `@extension` method it answers with
 `status` and the body `{"ok": false, "error": {code, message, retryable, applied, hint?}}`; from a
-`@tool` it answers `isError` with `"<code>: <message>"` as the text and the same fields as the
-structured content. `applied` says whether the call's effect happened (`yes`, `no`, or `unknown`
+`@tool` it answers `isError` with `"<code>: <message> (<hint>)"` as the text, the hint left out when
+there is none, and the same fields as the structured content. `applied` says whether the call's effect happened (`yes`, `no`, or `unknown`
 when it may have been delivered before something failed), and callers retry on their own only when
 `retryable` is true and `applied` is `no`. Any other exception in an extension still answers
 `extension_failed` with status 500, now with `applied: "unknown"`. On the client side,
@@ -150,7 +213,8 @@ app without one, so a server that mounted is a server whose tool calls are bound
 To answer a call before the tool runs, override `on_tool_call(self, context)`: return `None` to let
 it proceed, or an `mcp.types.CallToolResult` (`isError=True` for a refusal) to send that as the
 tool's reply. An `@extension` method may declare the same parameter; it is filled from the request's
-`AgentEnv-Role` header. Code that acts as a caller outside any dispatch, such as a test calling a
+`AgentEnv-Role` header. It may also declare a parameter annotated `starlette.requests.Request`, which
+gets the HTTP request itself, its headers say, and stays out of the advertised schema. Code that acts as a caller outside any dispatch, such as a test calling a
 handler directly or a seeding script, binds a context it builds:
 `with bound(ToolContext.as_caller("alice")): ...`.
 
@@ -198,6 +262,24 @@ with any other transport are kept beside the SDK's entry. Card URLs are paths, r
 address the card was fetched from. On the client side, `client.mcp_path(card)` returns the
 declared path, or `/mcp` for a card without one.
 
+A composed card, such as a gateway's, nests each backing environment's card under
+`children_environments`, its `url` and endpoints rooted at the route the composer serves it at,
+and its `environment_name`: the name the child env is registered as, which its own card's `name`
+needn't be. A lookup by name finds a child by its `environment_name`, else, from a composer that
+states none, by its card's `name` (`ChildEnv.known_as`).
+`client.children(card)` returns each as a `ChildEnv` (its `name`, `url` and `card`, with its
+`extensions`, `operations` and `serves(method)`, and `base_url(address)`, its data plane resolved
+against the composed card's address). Two children may share a name, as a website and an MCP
+server can, so `client.child_at(card, url)` finds one by its url or route; `client.child_named(card,
+name)` raises `AmbiguousChildError` for a shared name, and `client.find_child` returns the first.
+`client.serves(card, method)` says whether a card serves a data-plane method by its declared
+`operations`, None for a card that declares none.
+
+The client enables TCP keepalive on each `data/add`, `data/get`, and `data/reset` connection, a
+proxy's included, so it can stay open while the environment prepares a reply. Where supported, probes
+start after 30 seconds of inactivity. Each socket uses the keepalive settings its kernel accepts.
+These calls use HTTPX's usual proxy and TLS settings.
+
 Extensions are invoked from what the card advertises. `client.find_extension_method(card, uri,
 method)` returns one advertised method, whose `endpoint` is the method's own or else the
 extension's, and `client.invoke_extension(base_url, card, uri, params, method=...)` calls it with
@@ -243,6 +325,16 @@ On the client side each call takes `headers`, and `client.control_headers(token)
 Code that names none runs under `client.authorized({env_url: client.control_headers(token)})`:
 within it, a call to an address under `env_url` sends those headers. agent-env runs every task
 step, a verifier's `verify` included, under such a grant for each environment it deployed.
+
+The env gateway agent-env deploys in front of an environment's servers takes the same token in the
+same header, but for now checks it only on tool access (`POST /tools/disable`, `POST /tools/enable`)
+and on the writes of triggers and notifications (`/triggers/register`, `/triggers/remove`,
+`/triggers/clear`, `/notifications/config`, `/notifications/take`, `/notifications/clear`). A call to
+one of those without it gets 401 and `{"ok": false, "error": "this route takes the env's control
+token"}`. Its other routes, the clock's writes, the state reads, `/svc` and `/agentenv` among them,
+stay open while callers outside agent-env use them without the token. No card, the gateway's or an
+environment's, marks which routes take it: a client sends the token to every route but the MCP
+endpoint and the card, and an open route ignores it.
 
 ### Tool access without a gateway
 
@@ -420,9 +512,157 @@ async with ToolSession(mcp_url=mcp_url, role="alice@example.com") as session:
 - **Tools:** `list_tools()` returns the tools the role may use as `EnvironmentTool`, the type a card's
   `capabilities.tools` holds. Each `inputSchema` is the JSON Schema a model API takes as the tool's parameters.
 
+## Website readiness
+
+`agentenv_protocol.website` is the one definition of whether a website env is healthy. A site's card advertises
+`urn:agentenv:website/v1`'s `ready` (`WEBSITE_READY_OP`), a GET answering a `WebsiteReadiness`: `ready`, a boolean,
+`problems`, what keeps it from being ready, and optionally `waited_s` since its server started and the `timeout_s` it
+may take (`SITE_READY_TIMEOUT_S` when it says nothing), which is how long a deploy waits for it. A
+`WebsiteEnvironment` answers from its `@ready_check` methods, run at once, each within `CHECK_TIMEOUT_S` and a plain
+`def` in a worker thread, and from `@website(ready_timeout_s=...)`; it serves no separate health path. The model is
+strict about `ready` and `problems` (`"yes"` is no `ready`) and ignores fields it doesn't know, so a reader keeps
+reading a newer site. A server whose card has no `ready` is still read at its health path (`DEFAULT_HEALTH_PATH`
+unless it names one), which is deprecated. Everything that judges a site reads it through these helpers: agent-env's deploy,
+`DeployedEnv.readiness()`, and the conformance checker's `health`, which fails an answer that isn't a
+`WebsiteReadiness`.
+
+```python
+from agentenv_protocol.website import env_readiness, website_readiness
+
+site = await website_readiness(base_url, card)   # WebsiteReadiness, or None for a card without ready
+env = await env_readiness(gateway_url, env_card)  # WebsiteReadiness of every site of the env
+print(env.ready, env.problems)                    # False ['shop: seeded']
+```
+
+- **One site:** `website_readiness(base_url, card, *, timeout=READY_TIMEOUT_S, headers=None)` asks the site as its card
+  advertises `ready`. It raises httpx's error when the site can't be reached, `ExtensionCallError` for a non-2xx
+  answer and `ValueError` (pydantic's `ValidationError`) for an answer that isn't a `WebsiteReadiness`.
+- **An env:** `env_readiness(base_url, card, ...)` asks, at once, the card itself when it advertises `ready` (a single
+  site's card), and every child under a composed card's `children_environments` that does, its endpoints rooted at
+  `base_url` as a gateway's are. A child's problems are prefixed with its name (`shop: seeded`); one that can't be
+  asked, or answers no `WebsiteReadiness`, is a problem itself. A card or child without `ready`, an MCP server's or an
+  older site's, isn't counted, so an env with no site serving it is ready with no problems.
+
+## Websites with tools
+
+A website env may also be an MCP server, so an agent can act on a site through tools as well as its pages. Give a
+`WebsiteEnvironment` `@tool` (or `@resource`) methods, as an MCP env has; they need the `mcp` package. The site then
+serves them at `/mcp` (streamable HTTP) beside its pages, `@api` routes and data plane, and its card declares that
+endpoint as its `mcp` interface (`additionalInterfaces`) and lists the tools under `capabilities.tools`. A site without
+tools serves no `/mcp` and declares no interface; `serves_mcp()` says which a site is.
+
+```python
+@environment_card(name="shop")
+@website(domains=["shop.example"], static="dist")
+class Shop(WebsiteEnvironment):
+    @tool()
+    def place_order(self, item: str, ctx: ToolContext) -> str:
+        """Place an order for item, as the caller."""
+        ...
+```
+
+A tool runs in the site's process, so it changes what its pages show and what `data/get` returns, and it reads the
+universe's time (`self.now()`) as a page's request does. The gateway reads each site's card when it starts, and serves
+the tools of a site whose card declares an `mcp` interface as it does an MCP env's: listed to agents with the rest,
+called with the caller's role in `ToolContext`. The site's `/mcp` is one of the paths its card advertises, which its
+browsing route (`/website/<name>/`) never reaches. `python -m agentenv_protocol.website.conformance` checks a declared
+endpoint (`mcp`): it answers `initialize` and lists the tools the card does.
+
+## Live websites
+
+A live site is a real one, such as github.com, that a task puts in a multi env beside synthetic sites. Its server serves
+none of its pages: the real site does, and the computer reaches it over its own network. The server holds what agentenv
+knows of the site: its card, a data plane that seeds and reads the task's account through the real site's API, `ready`
+saying the account works, and `session`, the account's cookies and local storage, which `browser_sign_in` loads into the
+browser.
+
+```python
+from pydantic import BaseModel, SecretStr
+from agentenv_protocol.website import WebsiteEnvironment, ready_check, session_state, website
+
+
+@website(domains=["github.com"], live=True, allow_hosts=["*.githubassets.com", "api.github.com"])
+class GitHub(WebsiteEnvironment):
+    class Settings(BaseModel):
+        token: SecretStr                  # in env.toml as a secret:KEY or env:NAME reference
+
+    @ready_check
+    def account_works(self) -> bool:
+        ...                               # the API answers for self.settings.token
+
+    @session_state
+    def account(self, user: str | None) -> dict:
+        ...                               # {"cookies": [...], "local_storage": [...]} that sign a browser in
+```
+
+- **Its names:** `domains` are the real site's, where start tabs may open and `browser_sign_in` sets the session's
+  cookies. `allow_hosts` are the other hosts its pages reach, such as its assets and API. A computer whose network is an
+  allowlist may reach both; one that allows every host is left as it is. A name a synthetic site of the run also claims
+  is that site's.
+- **Its card:** `website/v1` says `live` (`WEBSITE_LIVE_PARAM`) and `allow_hosts` (`WEBSITE_ALLOW_HOSTS_PARAM`) beside
+  `domains`, and names no routes. The server serves no `/api/session` page route. `@website` refuses a live site
+  with no domains or a static folder, and `allow_hosts` on a site that isn't live.
+- **Its session:** the method marked `@session_state` answers `session {user}`. A live site must mark one, since only
+  the real site's cookies sign a browser in to it. Each cookie carries no domain and a `max_age`, as a synthetic
+  site's does.
+- **Settings:** any site may declare `Settings`. A deploy hands them to its server in `WEBSITE_SETTINGS_ENV`, a JSON
+  object, and the site reads them as `self.settings`, unless it has a member of that name of its own. A `SecretStr`
+  field's value in env.toml is a `secret:` or `env:` reference, which agentenv resolves only as it writes the server's
+  container, and every record shows it as withheld.
+- **The run:** a run that deploys a live site is marked live. The deploy record says `live`, and the run's metadata lists
+  its live sites with `reproducible: false`, because the real site may change between runs.
+
+A third-party site is an app someone else wrote, such as a web store, that serves its own pages, wrapped so agentenv
+deploys it like any site. `ForwardingSite` runs in the app's container beside it: it answers the card, the data plane
+and `website/v1` itself, and forwards every other request to the app.
+
+```python
+from agentenv_protocol.website import ForwardingSite, session_state, website
+
+
+@website(domains=["store.localhost"], builtin_routes=False, clock="real", ready_timeout_s=600)
+class Store(ForwardingSite):
+    upstream = "http://127.0.0.1:80"      # the app, in the same container
+    ready_path = "/admin"                 # ready once the app answers this below 500
+    sign_in_headers = ("X-Auto-Login",)   # only the site's own calls send these; logged with values removed
+
+    @session_state
+    async def signed_in(self, user: str | None) -> dict:
+        answer = await self.ask_app("/admin", headers={"X-Auto-Login": "..."})
+        ...                               # return the cookies the app answered with
+```
+
+- **Forwarding:** a request goes to the app as it came: its method, the site's own path with its encoding intact (an
+  escaped `/` stays escaped, and a forwarded prefix is taken off), its query, the `Host` the browser named and its
+  body, streamed, with no header or cookie of the forwarder's own. The hop-by-hop headers and `sign_in_headers` stay
+  behind. The answer comes back as the app gave it, streamed and still encoded, a redirect unfollowed, but a cookie
+  the app ties to one of the site's names (`Domain`) comes back the host's alone, as agentenv sets a sign-in's
+  cookies, so a sign-in replaces the app's session cookie rather than setting a second one beside it. An app not
+  answering is a 502 (`upstream_unavailable`). It forwards HTTP alone, and refuses a WebSocket with close code 1011.
+- **`builtin_routes=False`** serves none of agentenv's own site routes, so `/api/session` reaches the app too, and the
+  card names no `session_path` or `session_cookie`. Any `WebsiteEnvironment` may set it.
+- **`clock="real"`** declares a site that keeps real time, as an app that reads the system clock does: its card serves
+  no `clock/v1`, its `website/v1` params say `clock: "real"` (`WEBSITE_CLOCK_PARAM`), its answers carry no
+  `X-Universe-Now`, and `sync_env_clock` passes it over. The conformance check skips its two clock checks.
+  `@website` refuses `clock_patch` with it, since there's no universe time to put in a page.
+- **Its data plane:** the app keeps its own data, so the site serves `data/get` alone, which exports nothing. It takes
+  no load and can't reset: agentenv's reset passes over a card serving no `data/reset`, and the conformance check
+  passes a card serving `data/get` alone once `data/get` answers.
+- **Its session:** `@session_state` signs the browser in with whatever cookies the app sets, for example from one
+  server-side request carrying a sign-in header, which `sign_in_headers` then keeps the browser from sending. The
+  card names them too (`WEBSITE_SIGN_IN_HEADERS_PARAM`), so should a browser's request carry one, the browser's
+  network log, and so `network.har`, keeps it with its value taken out.
+- **Its own calls:** `ask_app(path, method=..., headers=..., content=...)` asks the app as the site does, under its
+  first name as `Host`, through the forwarder's client, which keeps no cookie and follows no redirect. Its session
+  and ready checks use it, as `ForwardingSite`'s own ready check does.
+- **Its names:** an app with a fixed base URL answers any other `Host` with a redirect to its own name. A browser
+  reaches it by that name alone, the site proxy naming it, and the conformance check's `any_host` passes `/` redirecting
+  to one of the card's `domains` as it does `/` serving HTML.
+
 ## Computer drivers
 
-A computer driver is what runs inside a computer an agent uses through screenshots and input. Write
+A computer driver is what runs inside a computer an agent uses through screenshots and input, or
+beside a device it reaches (see Where it runs below). Write
 one as a `ComputerDriverEnvironment` subclass from `agentenv_protocol.computer`, which needs the
 `computer` extra (`pip install 'agentenv-framework-protocol[computer]'`: mcp, uvicorn, Pillow and PyAV).
 The driver marks the methods that capture the screen and send input; the base class serves the
@@ -441,6 +681,7 @@ from agentenv_protocol.computer import (
 class MyDriver(ComputerDriverEnvironment):
     buttons = ("left", "right")       # features, on the card
     max_click_count = 2
+    screenshot_delay_ms = 300         # how long after an input its screenshot is taken
 
     @display
     async def size(self) -> Display: ...                    # width, height, scale
@@ -473,8 +714,11 @@ pixels), at the display's size times its scale. Input operations may return an `
 | `@set_display` | no, with `display_modes` | `computer-display/v1` `set` (`get` is always served) |
 | `@pointer_move`, `@pointer_down`, `@pointer_up`, `@pointer_position` | all or none | `computer-pointer/v1` and its five tools; click and scroll at the pointer |
 | `@key_down`, `@key_up` | both or none | `computer-keyboard/v1` and its two tools |
-| `@run_in_session` | no; a Linux default | `computer-exec/v1` |
-| `@write_files` | no; a Linux default | `data/add` |
+| `@navigate`, `@history`, `@tabs`, `@dialog`, `@upload`, `@page_state` | all or none, for a screen that is a website browser's page | `computer-page/v1` and its five tools; the `page` of every frame |
+| `@phone_button`, `@phone_open` | both or none, for a phone's touch screen | `computer-phone/v1`, its `phone_buttons`, and `computer_button` and `computer_open` |
+| `@run_in_session` | no; a default on Linux, macOS, Windows and Android | `computer-exec/v1` |
+| `@write_files` | no; a default on Linux, macOS, Windows and Android | `data/add` |
+| `@read_files` | no; a default on Android | what `data/get` reads in place of the driver's own home |
 | `@record` | no | the stream `computer-recording/v1` records from; without it the base class polls `@capture` |
 
 The class is checked when it is defined: a missing required operation, half a group, two methods
@@ -482,12 +726,22 @@ for one operation that some platform could both match, or features that don't ma
 decorators raise `TypeError`. Predicates (`os`, `distribution`, `version`, `arch`, `display`)
 choose a method per platform, read from `/etc/os-release`, the machine and `XDG_SESSION_TYPE` or
 `DISPLAY`: `@capture(display="x11")` and `@capture(display="wayland")` can sit side by side. A
-driver's own `@run_in_session` or `@write_files` replaces the base class's Linux default, which runs
-as the driver's user inside the desktop session. The base class keeps its state in `self._computer`
+driver's own `@run_in_session`, `@write_files` or `@read_files` replaces the base class's default for
+its OS. On Linux, macOS and Windows that default acts as the driver's user inside the desktop
+session. On Android it goes through adb (`AGENTENV_ADB`, else the `adb` on `PATH`, with adb's own
+`ANDROID_SERIAL` and `ADB_SERVER_SOCKET`) as the device's `shell` user under `/sdcard`, and a written
+file is announced to the media scanner. The base class keeps its state in `self._computer`
 and names its own members `_computer_*` and `computer_*`; a driver that redefines one of them, or
 another private member of the base class, is refused when it is defined, so a helper of the
 driver's can't silently replace one. What the optional operations give is served only when the
 driver has them, through the `served_tools`, `served_extensions` and `served_operations` hooks.
+
+**Where it runs.** A driver runs `inside` its computer, as the session user, unless its class says
+`placement = "beside"`. It then runs next to a device it reaches, such as an Android phone over
+adb, and passes `__init__` the device's `Platform`, since what it would detect is its own host's.
+`computer/v1`'s params carry `placement`. `provider`, a driver the device's provider serves, is
+reserved, and a class that names it is refused. agent-env's `computer_driver` env names the placement in its
+`env.toml` too, and a put where the two differ is refused.
 
 **What the base class serves:**
 
@@ -496,24 +750,46 @@ driver has them, through the `served_tools`, `served_extensions` and `served_ope
   `computer_scroll`, `computer_type`, `computer_key` (W3C key names) and `computer_wait`, plus the
   group tools. Every result is structured, with a one-line summary as its text block; input results
   carry `applied`, `delivery` and `others_since_frame`, and `screenshot: true` returns a fresh frame
-  after acting. Click and scroll leave out `x` and `y` to act at the pointer on a computer with
-  `computer-pointer/v1`; elsewhere a call without them is refused `invalid_argument`.
+  taken `screenshot_delay_ms` after the input, so a smooth scroll or the page a key opens, which renders a couple
+  of hundred milliseconds after the input returns, shows: the driver class's `screenshot_delay_ms` (500 unless it
+  sets its own), or the deploy's setting of that name, 0 capturing at once. A driver's own tools don't wait: they keep
+  their own timing. Click and scroll leave out `x` and `y`
+  to act at the pointer on a computer with
+  `computer-pointer/v1`; elsewhere a call without them is refused `invalid_argument`. With the page
+  group, `computer_navigate` opens a URL in the active tab, `computer_history` goes `back`, `forward`
+  or `reload`s, `computer_tabs` lists, opens, switches and closes tabs by the browser's own ids and
+  answers with the tabs after it, `computer_dialog` answers the page's open dialog and
+  `computer_upload` gives its open file chooser files in `~/Uploads`. With the phone group,
+  `computer_button` presses one of the device's buttons its card lists (`back`, `home`, `recents`, `power`,
+  `volume_up`, `volume_down`; a driver narrows them with `phone_buttons`), and `computer_open` opens an installed
+  app, by package name or launcher label, or a URL in the app that handles it.
 - **Frames and spaces.** Points are pixels of a named frame (your latest by default), or a
   0..`norm_scale` grid over it with `space: "norm"`. A point outside the frame or the range is
   refused (`out_of_bounds`), never clamped. The last 64 frames are kept, and a frame goes stale
-  (`stale_frame`) when the display geometry it was captured at changes.
+  (`stale_frame`) when the display geometry it was captured at changes. With the page group, every
+  frame carries `page`: the active tab's `tab`, `url` and `title`, and the `dialog` (`type`, `message`,
+  `default_text`) or `file_chooser` (`multiple`) open on it, which its summary names too.
 - **The input queue.** Input calls run one at a time in arrival order; one that waits past
-  `queue_wait_s` is refused `input_busy`. Screenshots and waits never queue.
+  `queue_wait_s` is refused `input_busy`. Screenshots and waits never queue. While a dialog is open
+  on the page, input it blocks (all but `computer_tabs`, `computer_dialog` and `computer_upload`) is
+  refused `dialog_open`, with `applied: "no"`.
 - **The computer skill.** `computer/v1` declares the seven tools, its params the driver's
-  features. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
+  features, among them `screen`: `desktop`, `page` for a driver whose screen is a website
+  browser's active tab, which a computer env pairs with exactly one website browser, or `touch` for a phone's,
+  whose `keys` are listed and leave out Power and the volume keys, since its buttons are `computer_button`'s, and
+  which has no pointer: its `buttons` are `("left",)`, a tap, and it declares no pointer group. Its skill says
+  input is touch, and on Android names the phone's ways around. The driver serves its skill through `skill/v1` (an `@agent_skill` handler on the base
   class): a SKILL.md written from the computer as it booted (its platform, session user and home,
-  the live screen size, what its input takes, its OS's shortcuts) and ending with the driver
-  class's `notes`, markdown for what its card can't say. A driver whose software ships a skill of
+  the live screen size, what its input takes, its platform's shortcuts, a distribution's where it
+  has its own, as Omarchy does) and ending with the driver class's `notes`, markdown for what its
+  card can't say. A driver whose software ships a skill of
   its own returns it from `bundled_skill()` (its description, body and other files), and the
   computer skill leads with it, the computer's part following.
 - **Framework extensions.** `computer-ready/v1` (`status`: real checks of the display and a
   capture, the driver's own `ready_checks()`, and one per app on the computer, asked of the app's
-  own server (see Computer apps); tools refuse `device_unavailable` until they pass once), `computer-display/v1`, `computer-spaces/v1` (the default space, written into the tool
+  own server (see Computer apps); tools refuse `device_unavailable` until they pass once; a check
+  that can't pass again is `final`, and while one fails the status carries `failed`, saying why,
+  which `boot.ready()` raises at once rather than waiting out its timeout), `computer-display/v1`, `computer-spaces/v1` (the default space, written into the tool
   descriptions), `computer-keyboard/v1`, `computer-exec/v1` (`run {argv, cwd?, env?, timeout_s?,
   request_id}`: output capped per stream, a repeated `request_id` answered with the first result) and,
   with `recording`, `computer-recording/v1` (below).
@@ -521,9 +797,13 @@ driver has them, through the `served_tools`, `served_extensions` and `served_ope
   user's home, under the `data-objects/v1` marker (`{"path": ...}`), as inline bytes, an https URL,
   or a `transfers.ReadObject` read grant under the marker's `read`, and writes them atomically.
   `data/get` returns the files under the `paths` it's given, relative to the home, or under the
-  card's `default_data_paths` (`Desktop`, `Documents`, `Downloads`) when it's given none, inline or
-  uploaded under a `write_namespace` grant, leaving out the paths its apps keep their data in. An
-  environment whose `@get_data` hook takes no `paths` refuses them.
+  card's `default_data_paths` when it's given none, inline or uploaded under a `write_namespace`
+  grant, leaving out the paths its apps keep their data in. The default paths are `Desktop`,
+  `Documents` and `Downloads`, unless the driver class declares its own
+  (`default_data_paths = ("Download", "DCIM")`): a tuple of normalized relative paths, checked when
+  the class is defined. With `@read_files`, `data/get` reads the files through it. A beside
+  driver's recordings, under `.agentenv-recordings`, still come from its own home. An environment
+  whose `@get_data` hook takes no `paths` refuses them.
 - **The card** (the name from `ENVIRONMENT_NAME`, then `@computer_driver`'s), and per-role tool
   access (`tool_access` is on).
 
@@ -535,8 +815,9 @@ other exception from an input operation is reported `delivery_failed` with `appl
 
 **Settings** reach the driver as one JSON value in `AGENTENV_COMPUTER_SETTINGS`
 (`ComputerSettings`): `default_space`, `default_norm_scale`, `queue_wait_s`,
-`tap_hold_ms`, `type_delay_ms`, `max_hold_ms`, `layout`, `drag_duration_ms`, `exec_output_bytes`
-and `exec_timeout_s`. A driver reads them as `self.settings`, for example its tap hold in `@press`.
+`tap_hold_ms`, `type_delay_ms`, `max_hold_ms`, `layout`, `drag_duration_ms`, `exec_output_bytes`,
+`exec_timeout_s` and `screenshot_delay_ms`, which replaces the driver's own. A driver reads them as `self.settings`,
+for example its tap hold in `@press`.
 
 Every caller is `default` until agents carry an identity of their own; `caller_identity(context)`
 names the caller whose latest frame and others' input a call uses.
@@ -571,11 +852,12 @@ class MyDriver(ComputerDriverEnvironment):
   of its own, the latest 8 frames wait for the encoder, and it is closed when the recording stops. A
   driver without `@record` records by the base class polling `@capture`, with a pointer drawn at
   `@pointer_position`: the slow path, at most 15 fps.
-- **The methods.** `start {request_id, scope?, fps?, max_edge?, cursor?, upload?}` returns
+- **The methods.** `start {request_id, scope?, fps?, max_edge?, cursor?, upload?, annotate?}` returns
   `{recording_id, started_at, format}`; `end {recording_id, upload?, reason?}` closes the last segment
   and returns the manifest; `end_all {reason?}` ends every recording not yet ended, each under the
   grant it started with, and returns `{manifests}`, as the framework does before it resets or tears a
-  computer down. A repeated `request_id`, or a repeated `end`, answers the same. A start past
+  computer down; `list` (a GET) returns `{recordings}`, each still recording as `{recording_id,
+  started_at}`. A repeated `request_id`, or a repeated `end`, answers the same. A start past
   `max_concurrent` is refused `limit_exceeded`; `max_duration_s`, free disk under 512 MB or a stream
   failing for 60 s end a recording by itself.
 - **Segments.** A segment closes at `max_segment_s`, when the frame size changes or after a gap in the
@@ -583,6 +865,26 @@ class MyDriver(ComputerDriverEnvironment):
   `<recording_id>/<index>.mp4`, and is then deleted; `end`'s own grant uploads any that missed. With no
   grant they stay under `~/.agentenv-recordings/`. An ended recording's manifest uploads beside its
   segments, at `<recording_id>/manifest.json`, so a reader that didn't end it finds it there.
+- **Annotations.** `start` with `annotate`, an object of options (`{}` for none; the card lists those a
+  driver takes under its params' `annotate.options`), draws each input over the frames captured while it
+  shows, in the colour of the role that sent it (the agent's always the same; another role's picked by its
+  name, so it's the same on every recording unless a role that acted earlier there has it): a ring where a click landed, round a
+  hollow dot that leaves the pointer's tip in sight (a square for the right button, a ring for each click
+  of a double or triple), a trail for a drag, an
+  arrow for a scroll, a cross for a move, and a chip for a key chord, typed text as it was typed, and
+  each of the driver's own or forwarded tools whose annotations don't say it only reads, by name and
+  main argument, unless the driver draws what the call did itself: a tool named in its
+  `marks_own_inputs` hands `mark_inputs` the inputs it made, computer/v1 operations with their arguments
+  as `act` takes them at points of the display (`("click", (x, y, button, count, modifiers))`), drawn as
+  a `computer_*` input is, in the colour of the role that called it (cua-driver's input tools, as each
+  reply says it acted; `draws_inputs()` says whether a recording draws any). Where the frames can't show the pointer themselves, as frames polled from captures that
+  leave it out do (cua-driver's), a pointer is drawn for each role and pointer that has acted, where its
+  last input left it, along a drag's path as it moves, after a fading line from where it jumped: the one
+  that moved last at full strength, the others fainter, each named once there are several. Every `computer_*` input is marked
+  as `act` delivers it, best effort, and shows on
+  every frame while it lasts and on the first one after it however late, as at a low fps. A segment a
+  native recorder finished is kept as it came. The manifest's `annotate` is the object the recording
+  drew with, and is left out for one that took a native recorder's segments.
 - **The manifest** (`RecordingManifest`). Its `segments` (`ManifestSegment`) carry each one's path,
   `started_at` and `ended_at` (its first and last frames' capture times), size, frame count, byte size,
   SHA-256 and whether it uploaded, and `ended_by` says why the recording ended: `end`, `reset`,
@@ -613,16 +915,43 @@ driver booted with a control token is probed with it: `--token`, by default
 | Level | Checks | Needs on the computer |
 |---|---|---|
 | `basic` | P0 ready and a screenshot; P1 the card and tool schemas; P2 native frames, regions and JPEG; P5 refusals and their codes; X the declared extensions (`computer-display`, `computer-spaces`, `computer-keyboard`, `computer-exec`, `data/get`, per-role tool access, the pointer) | nothing |
-| `full` | `basic`, then P3 colours land where the mapping says; P4 clicks show their effect; P5 refusals change nothing; P6 typed and pressed keys arrive; P7 scrolls and drags arrive; P9 commands and `data/add` run as one unprivileged user; X pointer and keyboard input, `data/add`, and a recording's segments matching their files with no gap, a repeated `request_id` joining it and `max_concurrent` held | Linux, `python3` with Tk, a 1280x800 screen or larger, `computer-exec` and `data/add` |
+| `full` | `basic`, then P3 colours land where the mapping says; P4 clicks show their effect; P5 refusals change nothing; P6 typed and pressed keys arrive; P7 scrolls and drags arrive; P9 commands and `data/add` run as one unprivileged user; X pointer and keyboard input, `data/add`, and a recording's segments matching their files with no gap, a repeated `request_id` joining it and `max_concurrent` held, counting the recordings a driver that `list`s them has open already; on a page, X the page tools: a prompt answered, a file uploaded, a reload, navigation, back and forward, and tabs | Linux, `python3` with Tk (on Wayland, with PyGObject and GTK 3 instead; on a page, `python3` and `computer-page/v1`), a 1280x800 screen or larger, `computer-exec` and `data/add` |
 
-At `full` the probe writes the Fixture Desk, a Tk window (`conformance/fixture.py`), into
-`~/.agentenv-probe` with `data/add` and starts it with `computer-exec`. It aims at the boxes the
-window's widgets report, reads back what reached them, and then removes the fixture. When the
-fixture can't be staged, the `full` checks are unverified rather than failed. The probe leaves out
+At `full` the probe writes the Fixture Desk, a Tk window (`conformance/fixture.py`), and its layout
+(`conformance/desk.py`) into `~/.agentenv-probe` with `data/add` and starts it with `computer-exec`. It aims at the boxes the
+window's widgets report, reads back what reached them, and then removes the fixture. On X11 the
+window is maximized and kept above other windows, raising itself again when one covers it, so a
+window an app keeps on top doesn't take the clicks aimed at it; elsewhere it is full screen. When the
+fixture can't be staged, the `full` checks are unverified rather than failed.
+
+On a driver whose platform's display is Wayland, the desk is drawn with GTK 3 as a native Wayland client
+(`conformance/wayland_fixture.py`, staged beside `desk.py` in the Tk window's place), since Tk runs
+only under XWayland. It goes full screen, takes its origin from Hyprland's IPC, keeps the clipboard
+through wl-clipboard. There the probe selects a text box's text with GTK's own Ctrl+A rather than
+Tk's Ctrl+/.
+
+On a driver whose card says `screen: "page"`, the desk is an HTML page with the same widgets at the
+same places (`conformance/page_fixture.py`). The probe starts its server on loopback, which writes
+what the page reports to the same files, and opens the desk with `computer_tabs` in a tab of its
+own. "Typing leaves the clipboard as it was" fails there when typing arrives as a paste. After the
+input checks it checks the page tools against the desk; a browser that answers dialogs itself makes
+the dialog check not applicable. It then closes its tab and removes the desk, and the file it put in
+`~/Uploads`. The tab that was open before keeps its page and history. The probe leaves out
 the checks for an extension the card doesn't declare. P8 is not applicable to a driver without
 leasing, and unverified for one with it until the probe has lease checks. The probe calls as the
 default role; the tool-access check hides a tool from a role of its own, `agentenv-probe-<random>`,
 and gives it back.
+
+### A disk's boot seed
+
+A Linux computer's disk form gets the deploy's environment at boot from a NoCloud seed, a FAT filesystem labelled
+`CIDATA` that the launcher writes and the disk's init reads. `agentenv_protocol.computer.seed` defines it. A disk
+composed by one agent-env version boots under another's launcher, so the seed carries every version its launcher
+writes: version 1 in `user-data`, a later version N in `user-data.vN`, and the oldest it carries in
+`agentenv-seed-oldest`. An init reads the newest version it knows, and stops the boot when the seed carries none of
+them. Version 1 is `#agentenv-environment`, then `NAME=<value, base64'd>` a line, in byte order; `SAMPLE` and
+`SAMPLE_USER_DATA` pin it, for a launcher's writer and an init's reader, wherever either is written, to be tested
+against. A change an older init would misread is a new version; one it ignores, such as a new file on the seed, isn't.
 
 ## Computer apps
 
@@ -661,16 +990,19 @@ class MailApp(ComputerAppEnvironment):
 
 - **`@computer_app`** names the platforms the app supports, as a driver names them, and the
   `permissions` it needs of the computer. Its env.toml names the rest: the app itself
-  (`environment_name`), the `computer` and `driver` it deploys alone on, and `build_settings`, its
-  build settings' values (`build_settings = { locale = "fr_FR" }`).
+  (`environment_name`), the `computer` and `driver` it deploys alone on, `build_settings`, its
+  build settings' values (`build_settings = { locale = "fr_FR" }`), and `[settings]`, defaults for its
+  `Settings` each deploy starts from.
 - **`@linux(...)`** is how a Linux computer installs it, `Linux`'s fields: `files`, a folder of the app's
   copied under its prefix, which holds the class's file; `packages`, the OS's, as apt takes them
   (`Packages(apt=["name", "name=version", "name/suite"])`); `python`, a requirements file there,
   installed into the venv every app gets beside them; `sources`, extra apt repositories
   (`AptSource`, with a key file in the folder); `downloads`, files fetched by URL and checked by
   sha256 (`Download`); `run`, scripts of the folder run as root or the session user (`RunScript`);
-  `services`, programs the computer's init runs from the prefix as the session user; and `ports`,
-  those it listens on. Packages, requirements and downloads are resolved and fetched once, when the
+  `services`, programs the computer's init runs from the prefix as the session user; `ports`,
+  those it listens on; and `shm_mb`, the shared memory it needs in `/dev/shm`, in MiB, which a
+  computer of it gets, the most its apps ask for, where its sandbox can size it (Chrome, say, which
+  keeps its renderers' memory there). Packages, requirements and downloads are resolved and fetched once, when the
   computer env is put, and every build installs only those stored files, with the network closed.
   Each value is checked as the class is defined: a URL, a sha256, a path that stays in the folder.
   Installs are exact: apt installs each package without its recommends, and the venv gets exactly
@@ -682,12 +1014,18 @@ class MailApp(ComputerAppEnvironment):
   models whose fields add to the class's `Settings` and `BuildSettings` on that OS. What's on the
   class applies to every OS. `@install(os_type, spec, launch=..., ...)` is the generic form, for an
   OS type a plugin adds, with that OS type's own install model as `spec`; `@linux(...)` is
-  `@install("linux", Linux(...), ...)`. On the computer the class reads what's declared for the OS
-  it runs on (`platform.detect()`).
+  `@install("linux", Linux(...), ...)`. `@linux(distribution="omarchy", ...)`, or
+  `@install("linux/omarchy", ...)`, declares for one distribution, by its /etc/os-release ID, what
+  replaces the OS type's declaration there. On the computer the class reads what's declared for the
+  platform its computer was composed for, which the composer sets as `AGENTENV_PLATFORM` for an app
+  that declares anything for a distribution, else the one it runs on (`platform.detect()`): its
+  distribution's, else its OS type's. An install step or ready check's `os=` names OS types or
+  distributions, and one for an OS type runs on all of it.
 - **`launch=Launch(...)`** says how it starts in the desktop session: with it (`at="boot"`) or when
   the agent opens it (`"demand"`). `ready=Ready(...)` says when it's ready, within `timeout_s` of its
-  launch: a window matching `launch.window` by its class, instance or title, a port answering on
-  loopback, or a command exiting 0. `@ready_check` marks a method for readiness that needs logic (a
+  launch: a window matching `launch.window` by its class, instance or title (on Hyprland, a Wayland
+  app ID or an X window's class, its program's file name, and its title), a port answering on
+  loopback, or a command exiting 0. `env` sets variables in the app's environment, over its server's. `@ready_check` marks a method for readiness that needs logic (a
   sync one runs in a thread), and `@install_step(scope=...)` one a computer runs as it installs the
   app, after its run scripts, offline and without the class's `__init__`. Each runs on every OS the
   app installs on, or on those its `os=` names (`@install_step(os="linux")`, `@ready_check(os=[...])`);
@@ -698,9 +1036,13 @@ class MailApp(ComputerAppEnvironment):
 - **Its data** is under the `paths` its OS's decorator names, relative to the session user's home,
   none inside another (`@linux(..., paths=["Mail", ".config/mail/accounts.json"])`), or what its own
   `@add_data`, `@get_data` and `@reset_data` hooks serve instead (below).
-- **`Settings`** is typed; a computer hands each app the values a deploy gives it, as one JSON value
-  in `APP_SETTINGS_ENV` (`AGENTENV_APP_SETTINGS`, the apps' values by name), and the base class reads
-  its own, by `ENVIRONMENT_NAME`, as `self.settings`. A `SecretStr` field is a secret.
+- **`Settings`** is typed. Its values come from the app env's `[settings]`, then the computer env's
+  `settings` beside the app in its `apps` (`apps = [{ env = "mail", settings = { signature = "-- Ada" } }]`),
+  then the deploy's `env_params` `app_settings`, each over the one before by top-level field (a table
+  or list is replaced whole). Each is checked at put; a required one may be left to the deploy, which
+  checks them merged. A computer hands each app its values as one JSON value in `APP_SETTINGS_ENV`
+  (`AGENTENV_APP_SETTINGS`, the apps' values by name), and the base class reads its own, by
+  `ENVIRONMENT_NAME`, as `self.settings`. A `SecretStr` field is a secret.
 - **`BuildSettings`** is typed too: values the app's env fixes in its computer's image, which only
   another image changes, so a deploy can't give one. The composer writes them to
   `.agentenv/build_settings.json` in the app's folder, and the base class reads them, over the
@@ -716,28 +1058,369 @@ desktop session, and `ready` (GET: an `AppReadiness` of `ready`, `problems`, `la
 and `timeout_s`), which runs the app's readiness checks then, at once, each within 10 s. A server
 that can't start, or whose start in the session fails (adding the launcher, say), writes why to
 `.agentenv/server.failure` in the folder and exits, and the driver reports that in its place. Once
-the session is up the server adds the app's launcher to the session user's menu, which runs `python
--m agentenv_protocol.computer.launch <folder>` to ask the server, so the server starts every copy of
-the app, and launches a `boot` app, once per boot. The driver finds each app by the socket in its
+the session is up, the X display when `DISPLAY` names one or on Hyprland its Wayland display and its
+IPC, the server adds the app's launcher to the session user's
+menu, which runs `python -m agentenv_protocol.computer.launch <folder>` to ask the server, so the
+server starts every copy of the app, and launches a `boot` app, once per boot. An app that runs with
+no desktop, a website browser alone, gets no launcher. The driver finds each app by the socket in its
 folder: the computer is ready once every app's server answers and each `boot` app, and each app with
 no launch, says it's ready; a `demand` app counts once something launches it. What the server does
-in the session (`agentenv_protocol.computer.session`) is Linux's.
+in the session (`agentenv_protocol.computer.session`) is Linux's. On Hyprland it lists windows through
+Hyprland's IPC (`hyprctl -j clients`), which sees native Wayland windows and XWayland's alike, where
+X's `xprop` sees only XWayland's.
 
 The server serves the app's data plane and its skill. With `paths` alone, `data/add` writes the files
 it's given under them and refuses any other path, or one a link leads out of them; `data/get`
-returns the files there, a file tree; and `data/reset` puts them back as the server found them when
+returns the files there, a file tree, copied with every process of the app paused (SIGSTOP) so they
+are of one moment, and sent from the copy once it runs again; and `data/reset` puts them back as the server found them when
 it first started on this boot, which is the app as installed. Hooks serve what they mark instead.
 A hook's `data/add` parts come as they were sent, inline or as a read grant, and
 `part_bytes(part)` returns a part's bytes either way. Either way the base class takes data calls and
 launches one at a time, runs a load and a reset with the app stopped and relaunches it after,
 follows a failed load with a reset, and fails a call that runs past `data_timeout_s` (300 s); a sync
-hook runs in a thread, which the reset and relaunch after it wait for. The driver fronts its apps:
+hook runs in a thread, which the reset and relaunch after it wait for. An app whose hooks serve an
+operation on the running app names it in `data_live` (a website browser's load sets cookies over its
+pipe), and the base class doesn't stop it for that one; a reset after such a load that failed still
+stops and relaunches it. `_resets_failed_add()` says whether a failed load is followed by a reset at
+all, always by default; and `data_keeps_paths` has the server keep the app's paths as installed for a
+reset hook of its own, which `app_data.reset(paths)` puts back, as the default reset does. The driver fronts its apps:
 its card lists each one's card as a child environment, rooted at `/svc/<app>/`, where it forwards
-requests to the app's server.
+requests to the app's server, taking the control token:
+
+- every method, its body and the answer's streamed both ways, so a large answer isn't held whole;
+- headers passed on but the hop-by-hop ones, those a `Connection` header names and the control token's
+  `Authorization`; `Host` as the caller sent it, and in place of any address the caller forwarded,
+  the one it reached the driver at: `X-Forwarded-Host`, `X-Forwarded-Proto` and `X-Forwarded-Prefix`
+  (`/svc/<app>`), as the gateway sets them;
+- WebSockets, relayed to the app's server both ways with the subprotocol it picks until either side
+  closes, the other then closed with its code; refused before they open without the token, or with no
+  such app or one not answering. The `computer` extra brings `websockets` for this.
+
+An app's `agent_routes` (`/cdp/` for a website browser) are path prefixes of its own server that
+agents reach this way without the control token: the driver reads them from the app's card
+(`computer-app/v1`'s `agent_routes`) and lets a call under one through, while the app checks it
+itself. A path with a `.` or `..` segment, escaped or not, never counts as under one.
+
+Once an agent acts in the computer, by any tool call on the driver's `/mcp` or a call on a route an
+app opens to agents, the driver writes `.agentenv/agent-acted` in each app's folder, and
+`agent_acted()` reads it from the app's own: a fresh computer starts without it, and an app that resets
+removes its own with `forget_agent_acted()`. agentenv's own calls, with the control token, don't count.
 
 `MailApp.declaration()` returns what the class declares, an `AppDeclaration`, which a `computer_app`
-env stores, and `python -m agentenv_protocol.computer._declare <folder> <file> <class>` prints it as
+env stores (`browser: true` for a website browser), and `python -m agentenv_protocol.computer._declare <folder> <file> <class>` prints it as
 JSON, or a driver's `DriverDeclaration`, without the class's own dependencies installed.
+
+### Website browsers
+
+`agentenv_protocol.website_browser.WebsiteBrowserEnvironment` is the computer app class for a Chromium
+website browser, run inside a computer or alone. A subclass declares its build as any app does, its
+`Launch` running the browser itself. It sets `version`, its build, and `policy_dir`, where that build
+reads managed policies; `policies` adds its own over agentenv's, and `profile` is its profile folder
+under the session user's home (`.config/chromium` by default), whose contents from its install steps
+are the profile's template. The base class adds:
+
+- **Its settings**, `BrowserSettings`, which a subclass's `Settings` extends: `start_urls`, opened in
+  tabs at launch, the first active (`["about:blank"]` by default; none may start with `-`); `window`,
+  1280 × 800, alone only; `locale`; `time_zone`, set as `TZ` in its launch's `env`; `geolocation` and
+  `notifications`, `deny` (the default), which answers a page's prompt for it, or `ask`; and `dialogs`, who
+  answers a page's JavaScript dialogs: `agent` (the default), or agentenv, accepting (`accept`, a `prompt()`
+  with its default text) or dismissing (`dismiss`) each. Either way agentenv leaves a page that asks before
+  it's left (`beforeunload`), so none of its answers blocks a navigation. And `network`, on by default, whether
+  `data/get` exports its network log and `browser/v1` `network` reads it.
+- **The flags agentenv owns**, after the subclass's command and before `about:blank`, the one tab its command line
+  opens: its profile, its
+  HTTP cache under `~/.cache` (`--disk-cache-dir`), `--remote-debugging-pipe`, `--no-first-run`,
+  `--no-default-browser-check`, `--lang` and, when `/dev/shm` holds under 1 GiB (Docker gives 64 MiB),
+  `--disable-dev-shm-usage`, so it keeps its shared memory in files. With
+  `AGENTENV_SITE_PROXY` set, it goes out through that proxy, with WebRTC's non-proxied UDP off.
+  Alone it bypasses nothing, loopback included; in a computer it bypasses loopback (`127.0.0.1`,
+  `[::1]`, `localhost`), so the apps beside it stay reachable while `*.localhost` names still go
+  through. Alone, on a computer with no display (`XDG_SESSION_TYPE=none`, a browser computer's), it
+  also takes `--window-size` and `--headless=new`, and refuses to start with no proxy.
+  `declaration()` refuses a subclass whose command carries any of these, or `--remote-allow-origins`, or
+  any other way to open a debugging port.
+- **Before each launch** it empties its cache, so no launch inherits another's, and writes the deploy's
+  prompt answers into its profile's `Default/Preferences` (`profile.default_content_setting_values`,
+  `2` to deny, left out to ask), which it reads as it starts.
+- **Alone, no desktop**: its launch matches and waits on no window, its server adds no launcher and,
+  without `DISPLAY`, waits for no display, and its ready checks say when it's ready.
+- **`write_policies`**, an install step that writes agentenv's unattended-use policies (`POLICIES`)
+  and the subclass's to `agentenv.json` in `policy_dir`.
+- **A debugging pipe, not a port.** Its server launches it with a new pipe's ends as its fds 3 and 4
+  (`session.launch`'s `fds`, moved into place by `computer/_with_fds.py`, run alone with `-I -S`) and keeps the
+  other ends as `self.devtools`, a `DevToolsPipe`: `await self.devtools.call(method, params)` returns
+  the result or raises `DevToolsError`, and `ConnectionError` with no browser connected. No port
+  listens and no `DevToolsActivePort` is written, so nothing else in the computer can reach it over
+  CDP. Since only the server that launched it holds the pipe, a server that restarts stops it and
+  launches it again, and a launch while it runs, from its menu launcher say, opens another window over
+  the pipe rather than a second copy, which would hand its window to the first and exit. The ready check
+  `devtools_answers` asks `Browser.getVersion` over the pipe.
+- **Its control connection**, `self.control`, a `BrowserControl` over the pipe. At each launch it attaches
+  to every page with flattened sessions, telling each page it attached to as it opened, a popup say, to run, and keeps a
+  record, `since` its server started: open tabs in opened order, each with its URL and title as the browser has them
+  when the record is read (Chrome sends no event for a title), the visible one whose page has focus `active`;
+  `closed_tabs`,
+  each as of its page's last load, with `closed_at` and
+  `closed_by` (`agentenv`, over this connection; `unknown`, anyone else; `exit` or `stop`, when the browser
+  ended on its own or its server stopped it); `downloads`, into `~/Downloads`, each with its state
+  and, completed, its size and sha256; and `dialogs`, each with its type, message, default text, answer
+  and who gave it.
+  `hidden_page()` gives agentenv a page of its own for reading state, in no window and never in the record.
+- **Its log**, `self.log`, a `BrowserLog` (`agentenv_protocol.website_browser.log`): one entry for each action agents take on it
+  and an event each time a tab opens, navigates or closes. Its server writes it, the one writer, to
+  `/var/log/agentenv/browser-<name>.jsonl` (its own `.agentenv/` folder when that can't be written), one JSON object a
+  line with its `seq` and `at` and one of `action`, `tab`, `outcome` or `reset`. A line's number is taken when what it
+  records begins and the line written when it ends, so `log {after}` returns lines in order up to the last whose every
+  earlier line is written (`last`), and `last` never moves back. An action still going after 60 s is written by the
+  next read as `unfinished`, so it holds back nothing after it, and once it ends an `outcome` line names it (`entry`)
+  with what it ended with. A relayed connection's commands reach the browser in the order they came. The file lasts the
+  computer's boot, a restarted server carrying on the sequence and the
+  browser's own reset (`data/reset`) being a line. A computer's `reset_env` boots it afresh, with a new log, so a task
+  that needs the one before takes it first, with `snapshot_env`.
+  - **An action** is a CDP command through the relay (`via: "cdp"`, `who` the connection's user, its `connection`
+    number, `method`, and the tab its session is on), an op a driver makes for an agent's MCP tool call (`via: "mcp"`,
+    `who` the caller's role, `tool`, `call`, `op`), an agent's MCP tool call a driver serves through a CDP user's
+    connections, such as Playwright MCP's (`via: "mcp"`, `who`, `tool`, `call`, with no `op`, between `calls/begin`
+    and `calls/end`), or an acting op agentenv makes itself (`via: "agentenv"`). A CDP command of a user with such a
+    call open names it, `for` its entry, or `for` a list of entries when several are open; the call's entry takes
+    the tab its commands acted on, and keeps what it typed only once each typing command of its own found no
+    password field focused. Each
+    carries `tab`, `url`, `ok` and, failed, `error`, and is marked `acts` or not by its method or op
+    (`log.acts`, `ACTING_OPS`): input, navigation, tab commands, `Runtime.evaluate` and `callFunctionOn`, DOM
+    writes, faked responses, and viewport and cookie changes act; the rest read. An acting entry keeps its `params`
+    (and a tool call's `args`) with what could carry a secret taken out: text typed while a password field has focus,
+    as its length; cookie and header values; the values of URL query keys that name a credential; a request's body;
+    and each string past 2 KB cut, with its length and sha256. A reading entry keeps none.
+  - **A tab event** (`opened`, `navigated`, `closed`) says what caused it: `by: "command"` with the `entry`, `via` and
+    `who` of the command that asked for it, and its `for`, matched exactly by the target a new tab's command answers with and the
+    loader a navigation's does; `by: "agentenv"`; `exit` or `stop`; or `by: "page"`, with the `after` of the latest
+    acting entry on its tab (its opener's, for a popup), for a click that follows a link, a redirect or a page script.
+  - A driver passes an agent's tool call to the browser in the `AgentEnv-Tool-Call` header (`tool_call_header`), with
+    the caller's `AgentEnv-Role`; the page driver sends it on every call it makes for a tool. `data/get` writes the log
+    beside `browser-state.json` as `browser-log.jsonl`, which `data/add` passes over.
+- **Its network log** is the one the proxy it goes out through keeps, in the file `AGENTENV_NETWORK_LOG` names
+  (`website_browser.network`): on a browser alone routing sites, the shared site proxy's,
+  `/etc/agentenv/sites/network.jsonl`, which root keeps and the session user reads; else the base's stand-in's,
+  `/var/log/agentenv/network.jsonl`. One JSON object a line, numbered (`seq`) and timed (`at`) as it's written, a
+  proxy started again numbering after the file's last: an `open` line once a request has gone upstream or a tunnel
+  has opened, and an `end` line, naming the same `id`, once it's answered and done or has failed. The shared site
+  proxy keeps each exchange whole: the request as the browser sent it, its headers, the values of the sign-in headers
+  a site declares as `<removed>`, and its body up to 10 MB; the answer as the browser got it, its status, its headers
+  and, for text, JSON, forms, XML and scripts, its body up to 1 MB, as it came, in base64, any other type's size and
+  sha256 alone; a WebSocket's messages and bytes each way; and each tunnel to a live host, refusal and failure. The
+  stand-in, which decrypts nothing, keeps each connection: its host, port, address and bytes each way, and a plain
+  request's method and URL. A browser on a computer with a desktop has none, since no proxy logs for it and nothing
+  names one. When it has one and its `network` setting is on, `data/get` writes it as HAR 1.2, `network.har`,
+  which `data/add` passes over: an entry
+  for each request and tunnel in the order they started, one still going marked `_open`, bodies decoded from gzip and
+  deflate, and br and zstd with the `app` extra's `brotli` and `zstandard`, up to 1 MB, and agentenv's own fields
+  named with `_`: `_tunnel`, `_websocket`, `_failed`, `_refused`, `_truncated`, `_sha256`.
+- **`browser/v1`** on its card: `chromium` (its `version`), `clock: "real"` and, alone, `window`; `log {after}`
+  (GET), framework-only, its log's lines after `after`; `network {after}` (GET), framework-only, its network log's
+  lines after `after`, 500 at most and `more` when a read left some; `calls/begin {user, acts?, within_s?}`,
+  framework-only, sent with the tool-call header, which begins the entry of an agent's tool call that `user`'s CDP
+  connections serve and answers its `entry`, and `calls/end {entry, ok, error?}`, which ends it, a call not ended within
+  `within_s` (600 s by default) written as never said to have ended; and
+  `record` (GET), framework-only, which returns that record with `launches`, the app server's log of each
+  launch (with its cause: `boot`, `server_restart`, `launch`, `data/add` or `data/reset`), each stop it made
+  and each exit it didn't, with its exit `code` or the `signal` that ended it, since the computer booted.
+  Nothing relaunches a browser that exits on its own: in a computer the agent can, and alone it's an infra
+  failure, its ready check false. `page/viewport`, `page/capture` and `page/input`, framework-only, are
+  its active tab's page as a page driver sees it: its size, which headless is its window's; a PNG of it,
+  or `blank` for a tab that paints nothing within 3 s (1 s with no URL yet), its last capture while
+  a dialog keeps it from painting; and CDP input calls (`Input.dispatchMouseEvent`,
+  `Input.dispatchKeyEvent`, `Input.insertText`), sent to it in order. Also framework-only, for page
+  drivers and agentenv's own steps alike:
+  - `navigate {url}` and `history {direction}` (`back`, `forward` or `reload`), in the active tab;
+  - `tabs/list`, `tabs/open {url?, background?}`, `tabs/activate {tab}` and `tabs/close {tab}`, by the browser's
+    own tab ids. A tab opened with `background` opens behind the active tab, which stays active; otherwise it comes
+    to the front. The active tab is the one a dialog is open on, else the visible one whose page has focus (a hidden
+    tab's page that had input still says it has focus), else the one agentenv last brought to the front.
+    Headless, a tab opened at a URL opens blank and goes there once it's held to the window's size;
+  - `dialog/answer {accept, text?}`, the agent's answer to the dialog open on the active tab;
+  - `files/choose {paths}`, files in `~/Uploads` for the file chooser open on it, which headless, and so
+    alone, it intercepts;
+  - `page/state`, the active tab's id, URL and title and the dialog or file chooser open on it.
+  - `sites/set {sites}`, the env's own sites, each `{name, domains}`, a `*.` domain matching one label more, which
+    the deploy hands it before it launches the browser and its server keeps for every launch after.
+  - `cookies/get {urls?}`, `cookies/set {cookies}` and `cookies/delete {name?, domain?, path?}`, on its default
+    context, each cookie as Playwright's `storageState` has it, CDP's `Network.Cookie` fields (`name`, `value`,
+    `domain`, `path`, `expires`, `httpOnly`, `secure`, `sameSite`), so a storage state exported from Playwright loads
+    as is, and a partitioned cookie's `partitionKey` (`{topLevelSite, hasCrossSiteAncestor}`), without which it would
+    be another cookie. `get` returns the cookies a request to any of `urls` would send, as Playwright picks them, else
+    every one; `set` takes a `url`, or a `domain` and a `path` (`/` by default), and may carry `max_age` in place of
+    `expires`: seconds from when it's set, on the computer's clock, which the browser's cookies are judged by. It sets
+    them all at once, so a cookie the browser refuses leaves none set. `delete` removes every cookie with all the
+    fields it's given, every cookie with none, partitioned or not, and says how many. A cookie refused names its
+    fields, never its value;
+  - `local_storage/get {origins?}`, `local_storage/set {origins}` and `local_storage/clear {origins?}`, each origin
+    as `storageState` has it, `{origin, localStorage: [{name, value}]}`. CDP reaches an origin's local storage only
+    through a page of it, so each goes through a hidden page agentenv sends to the origin and serves itself, past any
+    service worker of the origin: the site gets no request and runs no script. The origins answered are as the browser
+    names them (`https://xn--bcher-kva.de` for `https://bücher.de`). With no `origins`, every origin a page or a
+    same-site frame loaded since its server started, and those agentenv set. A cross-site iframe's local storage is
+    partitioned under the site that embeds it, and isn't read, as Playwright's `storageState` doesn't read it either.
+    Agents' CDP connections see each hidden page come and go as a target of type `other`;
+  - `downloads/list` and `downloads/get {guid, write_namespace?}`, a download and, completed, its file: uploaded
+    under the `write_namespace` grant when there is one, else inline, as `data/get` returns files. Inline, the whole
+    file is read into memory and sent base64 in one answer, so a large one belongs under a grant.
+
+  **Start tabs.** At each launch its start tabs open over its pipe, in a computer and alone alike: the first in the
+  blank tab its command line opened, the rest in tabs it opens blank after it, each held to the window's size
+  (headless) before it goes to its URL, so its page sees that size from its first script; then the first is brought
+  to the front. They load at once, and each settles once it has loaded (its load event fired, its document's final
+  status read), once it failed (a network error, or on one of the env's sites, as `sites/set` named them, a 4xx or
+  5xx status, which settles it at once), or once it has been waited on: every one settles within the browser's
+  ready timeout of its launch, the launch's setup counted against it, a tab on one of the env's sites waited on what's
+  left of it and any other on 30 s at most, so `data/reset`, a load and a deploy, which wait that timeout and a margin,
+  always get its outcome. Its `start_tabs_loaded` ready check passes once all have settled, so `cdp` and a deploy wait
+  for them. `record`'s `start_tabs` keeps each launch's (`StartTabsLaunch`: `at` and its
+  `tabs`, each a `StartTab`: `tab`, `url`, `final_url`, `status`, `error`, `load_ms`, `site` — the env's site's
+  name, null for a live one — and `outcome`, `loaded`, `failed` or `timed_out`), and `data/get`'s state keeps its
+  latest launch's. A deploy of a computer reads them once it's ready, keeps them in its record and fails, naming
+  each, if one on the env's sites didn't load; `data/reset` and a load that opens the start tabs again fail
+  the same way, while a server's restart only records it.
+
+  The browser's data plane is a file tree, every file by its path under the session user's home:
+  - `data/get` returns its state as `browser-state.json` (`BrowserState`: `cookies` and `local_storage`
+    as above, `tabs`, `closed_tabs`, `downloads`, `clock`, `real` with its `now`, and `start_tabs`); its
+    profile's files,
+    each database with its journal or log, copied in one pass with the browser paused once its state is
+    read, so the files are of one moment, without caches (`Cache`, `Code Cache`,
+    `GPUCache`, the shader and Dawn caches, `CacheStorage`, `ScriptCache`, `Crashpad`) or locks
+    (`Singleton*`); and its finished downloads.
+  - `data/add` applies such a state while the browser runs, from `browser-state.json` or a data part of
+    its shape (`StateToLoad`: `cookies`, `local_storage` and `tabs`; what it records of the past is left),
+    after files written by their path: profile files restore the profile to exactly them, with the
+    browser stopped and relaunched first, and files under `~/Downloads` and `~/Uploads` land there; any
+    other path is refused before anything is applied. A load's `tabs` open in place of the open ones,
+    the active one in front; with none, a load that changes cookies or local storage sends the start tabs
+    back to their `start_urls`, so a page loaded before it shows it. Once an agent has acted, a load
+    can't change the profile or the tabs, the start tabs stay as they are, and a load that fails isn't
+    reset: its error says what it had applied.
+  - `data/reset` ends every CDP address, puts the profile back as installed, empties `~/Downloads` and
+    `~/Uploads`, starts its record over and forgets that an agent acted; its data plane relaunches it at
+    its start tabs.
+
+  The record's entries are the models in `agentenv_protocol.website_browser` (`OpenTab`, with the tab that opened
+  it as `opener`; `ClosedTab`; `Download`; `Dialog`; `LaunchEntry`; `BrowserRecord`), every field present and null
+  until it's known.
+  - `cdp {user}`, `user`'s CDP address once the browser is ready, `http_url` to discover from and
+    `ws_url` to connect to, both at the address the call reached it at with a token agentenv mints in
+    the path: the same one each time it's asked for. Through the driver they're under
+    `/svc/<app>/cdp/<token>/`. `user` is a name the caller chooses, an agent's `deploy_agent` step id.
+    The server keeps each token in memory and only its SHA-256, with its user and base address, in
+    `.agentenv/cdp-tokens.json`, which code in the computer's session can read but not use; an address
+    outlives a relaunch of the browser and of the server, and the computer's reset ends it.
+- **`browser-recording/v1`** on its card, framework-only: one recording per context, a lease's or the default
+  one's. Its params name what it records (`video`, `frames`, `network`, `context`) and its limits (`fps`,
+  `max_duration_s`, `max_frames`, `max_open`, `max_children`, `max_objects`).
+  `start {request_id, upload, context?, fps?, network?, frames?, max_edge?}` records the lease `context` names, else
+  the default context, under the write namespace grant `upload`, a start again with the same `request_id` answering
+  the recording it began; `end {recording_id, upload?, reason?}` ends it, under a fresh grant when one is given, and
+  answers its manifest (`BrowserRecordingManifest`); `end_all {reason?}` ends every open one. A recording has:
+  - **a video** of the tab its context's agent is on, at `fps` (10 by default, 15 at most), encoded as
+    `computer-recording/v1`'s is and uploaded a segment at a time under `<recording_id>/video/`. It follows the tab an
+    agent last acted on in that context (CDP commands and MCP calls, not agentenv's own), a tab that one opens as
+    soon as it opens, which an action begun on the opener before then, as the click that opened it, doesn't take it
+    back from, and once it closes the tab followed before it, else the context's newest; it's blank while the
+    context has no tab. The browser's own connection screencasts that tab, and captures it instead while it sends no
+    frame, as a tab behind another in its window does; `video.followed` says which tab showed when, and how.
+  - **its log**: at the end, the lines of its context since its start, actions and tab events on its tabs and a
+    scoped connection's actions on none, as `log.jsonl`.
+  - **the network log**, by default when the browser keeps one, as a browser alone does and one in a desktop
+    computer doesn't (`network` false leaves it out, true refuses a browser with none): the browser's whole log at
+    the end as `network.har`, so the start tabs' loads are in it, every context's requests among them; the manifest
+    marks it browser-wide, with the log lines written while it ran (`during`) and the leases open meanwhile.
+  - **frames**, with `frames` (off by default): a JPEG of the tab the video follows at the start, after each burst of
+    an agent's acting entries has gone quiet for 0.5 s and its page has loaded (up to 5 s), and at the end, under
+    `<recording_id>/frames/`, keyed to the entries it follows (`after`); a frame it couldn't take is kept with its
+    `error`.
+  - **children**: a context an agent makes over an address scoped to the recorded context is recorded with it, its
+    own video, log and frames under `<recording_id>/contexts/<label>/`, until its context or the recording ends.
+  A lease's recording ends with the lease (`context_ended`). The server encodes with PyAV and Pillow, which agentenv's
+  chromium installs through its own requirements; an app without them refuses a start. `start_browser_recording` and
+  `end_browser_recording` run it, registering everything it uploaded as one file artifact universe, and the end fails
+  the run when any of it is missing. The page driver's `computer-recording/v1` is a different recording: the page tab
+  as pixel tools see it, across contexts.
+- **Its CDP relay**, at those addresses: `json/version` and `json/list` (also with a trailing slash,
+  and `json`) answered from the browser, since a browser on a pipe has none, with its WebSocket at the
+  address the client reached it at; and `devtools/browser`, where each WebSocket connection gets a
+  browser-level session of its own over the pipe (`Target.attachToBrowserTarget`), with its answers
+  and the events of its sessions and those it attaches, and no one else's. Only flattened sessions are
+  served, as Playwright, Puppeteer and Browser Use use. A token agentenv didn't mint is refused, and
+  when the browser goes, each connection is closed with 1012 so its client can connect again.
+  A guard sits on every command, a guardrail, since the sandbox's network is the boundary:
+  - `Browser.close`, `Browser.crash` and `Browser.crashGpuProcess` are answered `{}` and end only that
+    connection, with 1000;
+  - `Target.exposeDevToolsProtocol`, `Target.sendMessageToTarget` (only flattened sessions are
+    served, whose commands the guard sees), a `Target.createBrowserContext` with its own proxy, and a
+    `Page.navigate` or `Target.createTarget` to the browser's own pages (`file:`, `chrome:`,
+    `chrome-extension:`, `chrome-untrusted:`, `view-source:`, `devtools:`, and `about:` but
+    `about:blank` and `about:srcdoc`) get a CDP error, `agentenv refuses …`;
+  - `Browser.setDownloadBehavior` and `Page.setDownloadBehavior` are sent on as agentenv's own, the
+    browser's default into `~/Downloads`, keeping only the context and whether to send events;
+  - when the deploy answers dialogs, an agent's `Page.handleJavaScriptDialog` is answered `{}` and not
+    sent on;
+  - a message that isn't a command, an object with a string `method`, and object `params` and a string
+    `sessionId` if any, gets a CDP error with code -32600.
+
+  `record` lists each connection as `cdp_connections`: its user, when it opened and when it closed,
+  and the first 100 commands the guard refused, changed, answered or closed it on.
+  Puppeteer connects by `ws_url`: its `browserURL` drops the address's path.
+- **Its skill**: sites by their real names, files to upload in `~/Uploads` and downloads in
+  `~/Downloads`, folders it makes.
+
+## Agent trajectories: ATIF
+
+`agentenv_protocol.atif` is the record every agent serves beside its native log, as format `atif/1`:
+[ATIF v1.8](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md), Harbor's Agent
+Trajectory Interchange Format, plus agentenv's optional `extra.agentenv` profile. A document without the profile is
+still correct ATIF that means the same, so Harbor's tools read every document as is. `PROFILE.md` beside the module is
+the profile's spec, and `fixtures/` holds its canonical examples. The package needs only the base dependencies.
+
+- **The models** are Harbor 0.26.0's own, vendored in `atif.models` and changed only in import paths (Harbor is
+  Apache-2.0; its license is beside them). `python scripts/vendor_atif.py <version>` refreshes them.
+- **An adapter** turns an agent's native records into ATIF steps. It's a class declared with `@atif_adapter`, whose
+  `@native`, `@aux` and `@finish` methods write through the typed step builder they're handed:
+
+  ```python
+  from agentenv_protocol.atif import Adapter, atif_adapter, native
+
+  @atif_adapter(native_format="my-cli-events/1", version="0.1.0", input_includes_cache=False)
+  class MyCliAtif(Adapter):
+      @native(type="assistant")
+      def assistant(self, record, turn):
+          turn.message(step=record["id"], text=record["text"])
+          turn.step(key=record["id"], model_name=record["model"], input_tokens=record["in"],
+                    cache_read_tokens=record["cache_read"], output_tokens=record["out"])
+
+      @native(type="tool_result")
+      def result(self, record, turn):
+          turn.tool_result(source_call_id=record["call_id"], text=record["output"])
+  ```
+
+  The builder closes a step when the next one starts, puts every result in its call's step, writes `prompt_tokens`
+  with the cache included, stores media at `media/<sha256>.<ext>`, embeds sub-agents and normalizes timestamps. A
+  record no method takes is counted in the root profile. `turn.tool_definitions([...], agent=None)` writes the tools
+  the model was offered, in OpenAI's function form, to a trajectory's `agent.tool_definitions`; a later call adds
+  tools and replaces those of the same name. A message the harness itself put in the conversation, such as a
+  command's output, is `turn.system_message(text=...)`, a `source: system` step of its own. A compaction, a summary
+  that replaced the conversation in what the agent sees, is the message of the step of the call that wrote it,
+  marked by `turn.compaction(step=..., written_by="assistant" | "harness", trigger="manual" | "auto")`, its usage
+  that call's (profile 1.1), with the conversation's `tokens_before` and `tokens_after` when the harness counts them
+  (1.2).
+- **The runner** (`AdapterRun`, `replay`) feeds one A2A context's records through one adapter instance, a task at a
+  time. It writes each task's user step from its `TurnContext`, and the final response once, with the task's
+  terminal state on its last step. Its `page()` is the live view, built when it's read: closed steps only, so a
+  reader's earlier page is always a prefix of a later one. A step is rendered once a page serves it and kept, so a
+  read costs one parse of the document, not a render of every step.
+- **Readers** (`load`, `tasks`, `task_document`, `media_paths`, `media_refs`, `strip_profile`, `is_prefix`) take any
+  valid ATIF document, with or without the profile, such as a Harbor task's trajectory.json. `task_document` cuts A2A
+  tasks out of a conversation's document as a document of their own (`tasks_document` for tasks found without ids), as a
+  reader showing one turn shows it. `media_refs` names each place a media
+  file is named, with the profile's details for it; `validate(document, media=StoredMedia(sizes))` checks those
+  details against files stored beside the document without reading their bytes.
 
 ## A2A agent framework
 
@@ -833,6 +1516,56 @@ Extensions come from explicit definitions, configured activations, and
 decorated handlers in one validated registry, so routes and card advertisement
 cannot drift.
 
+`Usage` reports what a task used: `tool_call_count`, `input_tokens`,
+`output_tokens`, `total_tokens`, `cost_usd`, the prompt-cache counts
+`cache_read_tokens` and `cache_write_tokens`, and `input_includes_cache`, which
+says whether `input_tokens` counts both cache counts (`True`), neither
+(`False`), or is unknown (`None`, the default). Set the flag whenever you set
+the cache counts: a price can't read them without it. `cache_write_ttl_tokens`
+counts the cache writes by how long they were kept, by a time of one unit
+(`{"5m": 200, "1h": 300}`; `s`, `m`, `h` or `d`), which a price charges at each
+time's rate; writes it doesn't count are taken as kept the provider's default
+time. Runtime-specific counts go in `provider_details`, but cache counts go in
+their own fields. `Usage.from_dict`
+reads what `to_dict` wrote under any protocol version, a field it leaves out
+being `None` and a key it doesn't know ignored, and `TaskResult.failure(...,
+usage=...)` carries usage on a failure as `success` does.
+
+An agent that knows each call's model gives a turn's counts by model in
+`Usage.models`, on every turn: one `ModelUsage` per model, with the model's
+name as called, its `calls`, its token and cache counts read as `Usage`'s are,
+its cache writes by time when the agent knows them, and the agent's own
+`cost_usd` for them when it has one. That prices a
+subagent on a smaller model, a side call for a title, or a whole turn a CLI
+ran on another model at that model's own rate. The rows cover every call the
+turn counted; a call the agent can't name goes under the model it was
+configured with. A turn without rows is priced at its role's model.
+
+Whoever makes a model call knows what its counts hold, so an agent builds its own
+`Usage`. `Usage.from_model_response(usage)` is the default reader for a model
+response's own usage, with `input_tokens` counting the cache
+(`input_includes_cache` true), for OpenAI's Chat Completions (`prompt_tokens`)
+and Responses (`input_tokens`) shapes and Anthropic's:
+
+- An OpenAI count, or a LiteLLM client's, counts the cache its
+  `prompt_tokens_details` or `input_tokens_details` names: `cached_tokens`, and
+  `cache_write_tokens` beside it.
+- Anthropic's `input_tokens` counts neither `cache_read_input_tokens` nor
+  `cache_creation_input_tokens`, and neither does the `prompt_tokens` a LiteLLM
+  proxy sends with those two beside it, so they're added, to `total_tokens` too.
+- A provider's split of its cache writes by how long they're kept (Anthropic's
+  `cache_creation`, OpenAI's `cache_write_tokens_details`) is kept in
+  `provider_details` and read into `cache_write_ttl_tokens`, by the time each
+  count's name holds (`ephemeral_1h_input_tokens`, `ttl_12h_tokens`); so are the
+  keys of a usage in none of these shapes, as `unrecognized`. A value that isn't
+  a count is left out. A `Usage` built or read without `cache_write_ttl_tokens`
+  takes it from such a split in its `provider_details`, else from its rows.
+
+Through a gateway, whether a response's input counts the cache depends on the
+model behind it: a LiteLLM proxy's Claude answers through Chat Completions leave
+it out, its GPT answers don't. Set `input_includes_cache` per call, never once
+per agent.
+
 `run(request)` is the required execution contract. It is an ordinary method
 and needs no decorator.
 
@@ -882,6 +1615,31 @@ task canceled and cancels `run()`, which gets `asyncio.CancelledError` at its
 next `await`. A process `run()` started keeps running unless `run()` stops it,
 so kill it before re-raising. Trajectory events it appended, including any it
 appends while cleaning up, are kept, and its log ends `canceled`.
+
+#### The control token
+
+agent-env deploys each agent with a token of its own in `AGENTENV_CONTROL_TOKEN`
+(`CONTROL_TOKEN_ENV`), and sends it on every call to the agent's extension routes
+in the `AgentEnv-Control-Token` header (`CONTROL_TOKEN_HEADER`;
+`client.control_token_headers(token)`), never in `Authorization`, which a front
+door may claim. When the application starts serving, under `serve()` or any ASGI
+server that runs its lifespan, it takes the token out of the environment, so the
+CLIs and tools the agent runs never inherit it, and from then on every extension
+operation refuses a call without it with a 401, before its body is read, and logs
+the refusal. `/a2a`, the card, `/health`, staging and the peer-agents MCP endpoint
+stay open. An agent deployed without a token, or an application that isn't served,
+answers anyone, as before.
+
+An agent that serves its `/ext/*` routes by hand adds `ControlTokenMiddleware`
+(`Middleware(ControlTokenMiddleware)`), which takes the token the same way and
+guards every `/ext/` path but staging and the peer-agents MCP endpoint.
+
+An agent installed into a running container (`install/v1`) gets its token when its
+declaration lists it in `optional_params` (`optional_params_host` for a host
+install): the installer exports it to every install command as
+`AGENTENV_CONTROL_TOKEN`, and the agent's install writes it where the agent's
+server reads its environment. An optional param is never a `{placeholder}`, so an
+installer that doesn't know it still installs the agent, without a token.
 
 #### Live trajectories
 
@@ -952,6 +1710,188 @@ are dropped, least recently used first; a context with a task still pending or
 running is never dropped, nor is the one whose task has just ended. A running
 task's log is logged as a warning once it passes 100 MiB.
 
+#### Trajectory formats
+
+`native` declares the format of the agent's native trajectory:
+
+```python
+enable(TRAJECTORY_V1, live=True, native="my-cli-events/1")
+```
+
+The card then lists three fields in the trajectory extension's `params`, beside
+`methods`:
+
+- `formats`: the formats a read may name.
+- `native`: the native trajectory's format, which never changes.
+- `default`: the format a read that names none gets; for now it is `native`.
+
+A card without `formats` predates them, so send its reads no `format`. With
+`native` declared, the log starts in that format and `set_format` is optional.
+A `set_format` or a returned `native_trajectory` in another format fails the
+turn as an `agent_error` with code `framework.trajectory_format_mismatch`, whose
+message names both formats.
+
+Every trajectory read takes an optional `format`. A read naming none gets the
+default. A read naming a format the card doesn't list is HTTP 400 with the error
+code `format_not_offered`, and its message lists the formats the card offers.
+That check comes before any handler runs, the agent's own included.
+
+Every read the framework answers names the format it served: `{trajectory, format}`,
+`{objects, format}`, and the cursor reads' `format`. A task whose result carries a
+`native_trajectory` is served in that trajectory's `format`. A context read names
+the most recent format its tasks set. Readers trust a response's `format` over
+the card. An agent that binds its own context reads should name, in their
+responses, the format it serves.
+
+#### Serving ATIF (`atif/1`)
+
+`atif` names the agent's ATIF adapter, an `@atif_adapter` class from
+`agentenv_protocol.atif` that reads the `native` format:
+
+```python
+enable(TRAJECTORY_V1, live=True, native="my-cli-events/1", atif=MyCliAtif)
+```
+
+The card then lists `atif/1` in `formats` too; `default` stays `native`.
+
+The agent builds `atif/1` only when prescribed: a run that reads its copies
+says so first with the trajectory extension's `prescribe`
+(`POST /ext/trajectory/prescribe`, `{formats: ["atif/1"]}`, each a format the
+card offers; it answers every format the agent now builds, native first).
+
+- A prescription holds for each A2A context started after it. A context keeps the
+  formats it started with, so no copy misses its first turns, and a later call
+  sets them for the contexts after it.
+- It's one setting for the whole agent. An agent that serves several runs builds,
+  for each new context, what the last call prescribed, whichever run made it.
+- With no call the agent builds native only: no ATIF document, no media spool,
+  and no turn count of its own. A snapshot restored into it still records the
+  count the snapshot carries, so a context prescribed `atif/1` later numbers its
+  turns on from there.
+- An `atif/1` read of a context that wasn't prescribed it is refused with `409
+  format_not_prescribed`. A read that names no format always gets native.
+
+For a context prescribed `atif/1`, the SDK keeps one ATIF document, run through
+one adapter instance, and feeds it every event the agent appends, as it appends it. A native
+trajectory returned at task end runs through the adapter then. The agent's own
+code feeds the adapter's aux files, records that aren't in the native log such
+as a hook's notes, with `request.trajectory.aux(name, record)`, where they
+happened among the events. `request.trajectory.builds_atif` says whether the task
+feeds a copy, so an agent gathers what only its aux files take, such as a log it
+tails, only then. An agent with an adapter that both appends events and
+returns a native trajectory fails the turn with code
+`framework.trajectory_appended_and_returned`, since its ATIF copy would come
+from one of them and its native record from the other.
+
+The SDK writes each task's user step from the inbound message and its final
+response from the result, both as [PROFILE.md](src/agentenv_protocol/atif/PROFILE.md)
+says, stamped on the clock the agent's programs read: the universe's when the
+agent follows the env's clock, though the server itself stays on real time. `session_id` is the A2A context id, and `trajectory_id` names the document.
+Reads naming `atif/1` are served by the SDK, context reads an agent binds
+included:
+
+- A task read returns the context's document as it stood when the task ended,
+  with `aux`, the task's aux log (each record with `after`, the number of events
+  before it), and `turn_context`, its TurnContext and how it ended: an
+  `AuxEntry` each and a `ServedTurn`, both in `agentenv_protocol.atif`. With
+  those and the native events, `RecordedTask.from_served` and `replay` rebuild
+  the document offline. In the objects form, `aux` and `turn_context` are optional
+  grants beside `trajectory`, uploaded only when given; other reads refuse them.
+- A context read returns the live page: every step that has closed and whose
+  calls are all answered, up to the first that isn't.
+- A cursor read pages those closed steps by `step_id`: `after` is the last
+  `step_id` read, and `next` is the last one served. Each page carries `header`,
+  the document's root without its steps (with `final_metrics` once no task is
+  open), and `subagents`, the embedded
+  sub-agent trajectories of the tasks its steps belong to, as far as each is
+  served. A sub-agent can gain steps while its task runs, so keep each one's
+  latest copy; the page that serves a task's last step, which closes only as the
+  task ends, carries them whole.
+- A task's cursor read may also say what the reader holds, and get only what it
+  lacks:
+  - `header_digest` is the digest of the header it holds (`""` for none). The
+    answer names the header's `header_digest` and leaves `header` out while the
+    two match.
+  - `subagent_cursors` maps each sub-agent's `trajectory_id` to
+    `{after, header_digest}`, the last `step_id` the reader holds of it and its
+    header's digest (`{}` at first). The answer then carries each of the task's
+    sub-agents by its closed steps past its cursor, whether or not the step that
+    started it has closed, and its header, the trajectory without `steps`, only
+    when that changed. A sub-agent with neither is left out, and
+    `subagent_header_digests` names each one's header digest.
+
+  The card lists both fields on the task cursor read. Detect them with
+  `card_request_accepts(get_request, {"task_id", "after", "format",
+  "header_digest", "subagent_cursors"})`, and send them only to a card that
+  takes them. A read naming neither gets the page above.
+
+Every `atif/1` answer names `schema_version` and `profile_version` beside
+`format`. An adapter that raises stops its context's copy, never the turn: the
+copy's reads then answer HTTP 409 with code `atif_unavailable`, and native reads
+are unaffected.
+
+Each task's user step carries its turn index, the number of tasks its context
+started before it. The SDK keeps each context's count on disk, under
+`agentenv/turns/` in the user's state folder (`$XDG_STATE_HOME`, else
+`~/.local/state`), so a restarted server, or a context it dropped
+from memory, goes on counting in a new document of the same session; a home it
+can't write keeps the counts in memory, with one warning. A snapshot carries the
+count in its `state` object, a JSON object that is the SDK's own: on save the
+SDK uploads it after the agent's handler returns and adds it to the answer, and
+on load it reads it before the agent's handler runs and seeds the context the
+handler restored into, whose next task goes on from the snapshot's count in a
+new document. While such a save or load is in flight, a task of its context
+waits to start until the agent's handler returns, so the count is the
+conversation's the agent captured; a task already running goes on, as a capture
+mid-task expects. The agent's handlers leave `state` alone. The card's snapshot
+extension names the state the SDK keeps (`"state": ["turns"]` in its params,
+`SNAPSHOT_STATE_PARAM`), and agent-env grants the object only to an agent whose
+card has it, since an SDK from before it refuses the object.
+
+Every `atif/1` read leaves out the secrets the SDK knows, each written
+`[redacted:<length>]` wherever it occurs: in the document, the aux log and the
+turn context, inline, uploaded and in cursor pages, whose byte budget counts
+what they serve. The SDK knows:
+
+- its control token, and the model credentials in its environment:
+  `LITELLM_API_KEY` and the values of `LITELLM_EXTRA_HEADERS`;
+- write-only agent-config values: a string whole, and in a mapping what a
+  credential-like key names (`Authorization`, `api_key`, `token`, `password`,
+  ...), so a mapping of sampling parameters keeps its ordinary words;
+- an MCP registration's header values and credential-like query values, and a
+  CDP endpoint's header values and the token in its URLs;
+- every transfer grant an extension call hands the agent: the parts of its URL
+  that carry the credential (a presigned URL's credential-like query values,
+  `X-Amz-Signature` but not `X-Amz-Algorithm`, decoded and as the URL writes
+  them; else a token-like path segment; a password), its headers other than `Content-Type` and the
+  like, and a signed upload form's signing fields. Every copy of the URL holds
+  those parts, so a URL an agent prints keeps its host and path and loses its
+  signature;
+- a clock follower's read token;
+- whatever the agent registers with `self.register_secret(value)`, once its app
+  exists (in `run`, say).
+
+They're taken from each extension call before any handler runs, the agent's own
+included. A value under 8 characters isn't scrubbed, with a warning naming where
+it came from. Each is matched raw, JSON-escaped and percent-encoded, the longest
+first, and a read scrubs as it serves, so a secret learned after a step was
+written is left out too. Native reads keep every secret byte for byte, so a
+replay of the served inputs holds what the served copy redacts.
+
+A copy's media files, `media/<sha256>.<ext>` beside the document, wait on the
+agent's disk as the adapter names them, one file per sha256, with a PNG, JPEG,
+GIF or WebP image's width and height read from its header. The worker pulls
+them at each turn's end with the trajectory extension's `media` call, listed on
+the card of an agent that serves `atif/1`: `{context_id, objects: {path: write
+grant}}` uploads each file the context holds under its exact-object grant, up
+to 8 at a time, checking each upload's bytes against its name. It answers what
+it uploaded, the paths it holds no file for (`missing`) and the uploads that
+failed (`failed`). Neither stops the rest. A file uploaded leaves the agent's
+disk, as do a context's files when it is evicted or restored over, and the
+rest when the server stops. A reader takes a part path only as
+`media/<sha256>.<ext>` and checks the bytes it reads against that name
+(`agentenv_protocol.atif.media_file` and `check_media`).
+
 `enable(..., description="...")` is reserved for declarations carrying
 configuration or metadata. It preserves the agent-specific extension prose
 published in the Agent Card. The versioned SDK definition provides a generic
@@ -972,8 +1912,11 @@ configuration keywords, and third-party definitions use the same public API as
 the built-ins.
 
 Extension request parsing and schema validation failures return HTTP 400.
-Unhandled exceptions raised by an implementation handler return HTTP 500;
-handlers use `HTTPException` when they intentionally need another status.
+An `AgentEnvError` raised by a handler answers with its `status` and the body
+`{"ok": false, "error": {code, message, retryable, applied, hint?}}`, as it does
+from an env (see [Errors](#errors)). Other unhandled exceptions raised by an
+implementation handler return HTTP 500 with a correlation ID; handlers use
+`HTTPException` when they intentionally need another status.
 
 Passing `config=MyAgentConfig` automatically enables `AGENT_CONFIG_V1`; direct
 `enable(AGENT_CONFIG_V1, ...)` declarations are rejected. The model's fields become the Agent Card's
@@ -1022,6 +1965,20 @@ from agentenv_protocol.a2a_agent import AgentConfig, BuiltinTools
 
 class MyAgentConfig(AgentConfig):
     builtin_tools: BuiltinTools[Literal["shell", "read_file", "web_fetch"]] | None = None
+```
+
+An agent whose own tools include web search or fetch also takes `web_tools: bool = True` and maps `false` to turning
+those tools off, whatever they are called; the MCP tools AgentEnv gives it stay. A task sets it on `deploy_agent`
+without knowing which agent runs. `false` for an agent whose config has no `web_tools` is refused before the deploy
+sends it anything. A `network_policy` that restricts egress makes `false` the default for an agent that takes it; an
+agent that doesn't keeps its web tools, with a warning. A `builtin_tools` list to turn off that names another agent's
+web tools, such as Claude Code's `WebSearch` and `WebFetch`, becomes `web_tools: false` on an agent whose schema
+doesn't have them. An agent with no web tools of its own can declare the field and ignore it, so such a task runs
+on it too.
+
+```python
+class MyAgentConfig(AgentConfig):
+    web_tools: bool = True
 ```
 
 `output_format` is author-owned in v1 rather than a field on the base
@@ -1084,7 +2041,9 @@ counterpart. Without them, or `enable(TRAJECTORY_V1, live=True)`, the
 generated card advertises only the framework-owned completed-task variants:
 `{task_id}`, answered inline, and `{task_id, objects}`, answered by upload.
 Snapshot `save` and `load` are an atomic core contract, while its optional
-changelog handlers are enabled as an atomic feature group.
+changelog handlers are enabled as an atomic feature group. A snapshot's optional
+`state` object is the SDK's own, which its handlers leave alone (see
+[Serving ATIF](#serving-atif-atif1)).
 Each operation has at most one response model. The framework validates a
 handler's return value against it before serializing, so a response with a
 missing or unknown field is an HTTP 500.
@@ -1250,7 +2209,18 @@ operations:
   records a call, each action must be one the last recorded call made, by name and
   arguments (a `bash` call by its command alone, a whole float equal to its int), and all of
   them must run before the next `record` or the `reply`, else 409.
-  Calls to tools the turn doesn't offer aren't checked.
+  Calls to tools the turn doesn't offer aren't checked. `usage` is the call's: a `Usage` the
+  driver reports under `REPORTED_USAGE_KEY` (`{"agentenv_usage": usage.to_dict()}`), taken as
+  given, or else the model response's own, read by `Usage.from_model_response`. It rides in
+  `usage` rather than a field of its own, so a proxy on an earlier protocol still takes the
+  record. A reported `Usage` that isn't one gets 400 and leaves the turn as it was. The call's
+  input is made to count the cache, its `chat` span shows that reading, and its turn sums it.
+  The turn's `Usage`, on its reply or its error, sums each count over the calls that gave it,
+  `cost_usd` included. Its `provider_details` give `model_calls`, how many were recorded;
+  `unreported`, how many left out each count only some gave, so such a sum reads as a lower
+  bound; `cache_unsettled`, how many had cache counts with no word on whether their input held
+  them, which leaves the turn's flag unknown; `unrecognized`, how many usages were in no shape
+  the reader knows; and each provider's cache-write split, summed.
 - `reply` (`{"token", "task_id", "parts"}`, or `"error"` in place of `"parts"`) ends the
   turn: parts complete the task, and an error fails it as `proxy.driver_error`.
 
@@ -1302,9 +2272,9 @@ optional field, `|` an alternative request):
 | Operation | Request | Response |
 | --- | --- | --- |
 | skill `add` | `{name, description, skill_md}` \| `{name, description, skill_bundle: {max_total_bytes, files: [{path, object: ReadObject}]}}` | `{name}` |
-| trajectory `get` | `{task_id}` \| `{context_id}` | `{trajectory}` |
-| | `{task_id \| context_id, objects: {trajectory: WriteObject}}` | `{objects: {trajectory: Uploaded}}` |
-| | `{task_id \| context_id, after, limit?}` | `{context_id, task_id, state, format, events, next, has_more}` |
+| trajectory `get` | `{task_id, format?}` \| `{context_id, format?}` | `{trajectory, format}` |
+| | `{task_id \| context_id, objects: {trajectory: WriteObject}, format?}` | `{objects: {trajectory: Uploaded}, format}` |
+| | `{task_id \| context_id, after, limit?, format?}` | `{context_id, task_id, state, format, events, next, has_more}` |
 | snapshot `save` | `{context_id, objects: {trajectory: WriteObject, workspace?: WriteObject}}` | `{context_id, objects: {trajectory: Uploaded, workspace?: Uploaded}}` |
 | snapshot `load` | `{objects: {trajectory: ReadObject, workspace?: ReadObject}, target_context_id?}` | `{context_id}` |
 | `enable-changelog` | `{write_namespace: WriteNamespaceGrant, roots?}` | `{roots}` |

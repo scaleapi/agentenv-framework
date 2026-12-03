@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import TYPE_CHECKING, Callable, Optional, Self
+from typing import TYPE_CHECKING, Callable, Optional, Self, TypeVar
 
 from agent_env.store.base import NotFoundError
 from agent_env.config import get_config
@@ -28,11 +28,14 @@ from agent_env.task.step_journal import (
     commit_ordered,
     replay_context,
 )
+from agent_env.task.run_records import RunLock, RunRuntime, Stage
+from agent_env.task.usage.ledger import LEDGER_KEY, TOTAL_KEY, ahead, entries_of, ledger_fields, total
 from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context_ops import ContextUpdateOps
+from agent_env.task_step.usage import STEP_USAGE_KEY
 
 if TYPE_CHECKING:
     from agent_env.task.task import Task
-    from agent_env.task_step.context_ops import ContextUpdateOps
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,24 @@ _JOURNAL_SEQ = "journal_seq"
 _RERECORDED = "rerecorded_steps"
 # Which run the journal entries belong to; a re-register bumps it, retiring them without a delete.
 _GENERATION = "run_generation"
+# The run's result, outside its context (``agent_env.task.result``): a grade version per grading, oldest first.
+RESULT_KEY = "result"
+# What ran each attempt and what it read (``agent_env.task.run_records``): an entry per attempt a process started, by its
+# ``attempt_epoch``, kept across re-registers so a resume's entries sit beside the first run's. Only the record writes
+# touch them, under a counter of their own, which the instance's other writers never check, nor these theirs; a store
+# that conditions a write on the whole document, as DynamoDB's does, still has a write that lands between another's
+# read and write retry it, without losing either.
+RUNTIMES_KEY = "runtimes"
+RUN_LOCKS_KEY = "run_locks"
+_RUN_RECORDS_REV = "run_records_rev"
+_R = TypeVar("_R", RunRuntime, RunLock)
+# Where a submitter names the eval slot a run fills, in ``context.metadata``: ``{eval_instance_id, slot, attempt}``,
+# which registering the run keeps as the instance's own fields.
+EVAL_SLOT_KEY = "eval_slot"
+_EVAL_SLOT_FIELDS = ("eval_instance_id", "slot", "attempt")
+_T = TypeVar("_T")
+
+
 class TaskQuery(QueryBuilder["Task"]):
     def __init__(self, store: Optional["TaskStore"] = None) -> None:
         super().__init__()
@@ -184,6 +205,18 @@ class TaskInstance:
     # carries the epoch it was dispatched under and no-ops when older than the stored one,
     # fencing a writer from a rolled-back attempt. Missing (pre-field docs) reads as 0.
     attempt_epoch: int = 0
+    # The run's usage ledger (``usage.ledger``): every attempt's usage entries and their total, outside ``context``.
+    usage: list[dict] = field(default_factory=list)
+    usage_total: dict | None = None
+    # The eval slot this run fills, from ``EVAL_SLOT_KEY`` at register; None for a run no eval submitted.
+    eval_instance_id: str | None = None
+    slot: str | None = None
+    attempt: int | None = None
+    # A grade version per grading of the run, oldest first; empty until the run ends.
+    result: list[dict] = field(default_factory=list)
+    # An entry per attempt a process started, by attempt_epoch: the code that ran it and what it was asked and read.
+    runtimes: list[RunRuntime] = field(default_factory=list)
+    run_locks: list[RunLock] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> TaskInstance:
@@ -202,7 +235,28 @@ class TaskInstance:
             completed_steps=[TaskStepResult.from_dict(e) for e in data.get("completed_steps", [])],
             step_attempt_failures=data.get("step_attempt_failures", []),
             attempt_epoch=data.get("attempt_epoch", 0),
+            usage=data.get(LEDGER_KEY) or [],
+            usage_total=data.get(TOTAL_KEY),
+            eval_instance_id=data.get("eval_instance_id"),
+            slot=data.get("slot"),
+            attempt=data.get("attempt"),
+            result=data.get(RESULT_KEY) or [],
+            runtimes=_readable(data, RUNTIMES_KEY, RunRuntime),
+            run_locks=_readable(data, RUN_LOCKS_KEY, RunLock),
         )
+
+
+def _readable(data: dict, key: str, record: type[_R]) -> list[_R]:
+    """The entries under ``key`` this version can read; one it can't, as a newer version may write, is left out with a
+    warning rather than make its instance unreadable, which would fail a run that resumes it."""
+    readable = []
+    for entry in data.get(key) or []:
+        try:
+            readable.append(record.from_dict(entry))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("instance %s: left out a %s entry this version can't read: %s: %s", data.get("instance_id"),
+                           key, type(exc).__name__, exc)
+    return readable
 
 
 @dataclass
@@ -247,24 +301,46 @@ def _fresh_run_state(start_step: int, completed_step_docs: list[dict]) -> dict:
         # mean "predates the journal", not "no re-records yet".
         _RERECORDED: [],
         "attempt_epoch": 0,
+        # A run running again has no result until it ends again.
+        RESULT_KEY: [],
     }
 
 
 def _new_instance_doc(
     instance_id: str, task_id: str, task_version: int, total_steps: int,
-    created_at_utc: str, run_state: dict,
+    created_at_utc: str, run_state: dict, eval_slot: dict,
 ) -> dict:
-    """A brand-new instance document: identity, the counters a re-register bumps, run state."""
+    """A brand-new instance document: identity, the eval slot it fills when an eval submitted it, the counters a
+    re-register bumps, the usage ledger a re-register keeps, run state."""
     return {
         "instance_id": instance_id,
         "task_id": task_id,
         "task_version": task_version,
         "total_steps": total_steps,
         "created_at_utc": created_at_utc,
+        **eval_slot,
         "rev": 0,
         _GENERATION: 0,
+        LEDGER_KEY: [],
+        TOTAL_KEY: total([]),
+        RUNTIMES_KEY: [],
+        RUN_LOCKS_KEY: [],
         **run_state,
     }
+
+
+def eval_slot_fields(eval_slot: object) -> dict:
+    """The eval slot a submitter named, as the instance's fields: none for None, else exactly ``eval_instance_id`` and
+    ``slot`` as text and ``attempt`` counted from 1, refused otherwise before anything is written."""
+    if eval_slot is None:
+        return {}
+    attempt = eval_slot.get("attempt") if isinstance(eval_slot, dict) else None
+    if not (isinstance(eval_slot, dict) and set(eval_slot) == set(_EVAL_SLOT_FIELDS)
+            and isinstance(eval_slot["eval_instance_id"], str) and isinstance(eval_slot["slot"], str)
+            and type(attempt) is int and attempt >= 1):
+        raise ValueError(f"{EVAL_SLOT_KEY} is {{eval_instance_id, slot, attempt}}, the attempt counted from 1, "
+                         f"not {eval_slot!r}")
+    return {key: eval_slot[key] for key in _EVAL_SLOT_FIELDS}
 
 
 # A run records only the minute it started, so the instance id orders runs of one minute and pages never overlap.
@@ -275,6 +351,38 @@ _NEWEST_FIRST = Sort((SortKey("created_at_utc", descending=True), SortKey("insta
 
 def _task_filter(task_id: str, task_version: int | None) -> Filter:
     return Filter.of(task_id=task_id) if task_version is None else Filter.of(task_id=task_id, task_version=task_version)
+
+
+def _owns(doc: dict, attempt_epoch: int | None) -> bool:
+    """Whether a terminal write may change ``doc``: the run hasn't completed, and no attempt later than
+    ``attempt_epoch`` owns it."""
+    return doc.get("status") != "completed" and _owns_attempt(doc, attempt_epoch)
+
+
+def _owns_attempt(doc: dict, attempt_epoch: int | None) -> bool:
+    """Whether no attempt later than ``attempt_epoch`` owns ``doc``."""
+    return attempt_epoch is None or doc.get("attempt_epoch", 0) <= attempt_epoch
+
+
+_STEP_USAGE_PATH = f"context.metadata.{STEP_USAGE_KEY}"
+
+
+def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[dict]:
+    """``step_id``'s ledger entries as its completion leaves them in the stored context: the document's step usage
+    with the step's diff applied, the diff's writes to it or to a parent of it."""
+    def touches(path: str) -> bool:
+        return path == _STEP_USAGE_PATH or path.startswith(_STEP_USAGE_PATH + ".") or _STEP_USAGE_PATH.startswith(
+            path + ".")
+
+    scratch: dict = {}
+    _apply_forward(scratch, ContextUpdateOps(sets={_STEP_USAGE_PATH: copy.deepcopy(_get_path(doc, _STEP_USAGE_PATH))}))
+    _apply_forward(scratch, ContextUpdateOps(
+        sets={p: v for p, v in ops.sets.items() if touches(p)},
+        unsets={p for p in ops.unsets if touches(p)},
+        add_to_sets={p: v for p, v in ops.add_to_sets.items() if touches(p)},
+    ))
+    step_usage = _get_path(scratch, _STEP_USAGE_PATH)
+    return entries_of({step_id: step_usage.get(step_id)} if isinstance(step_usage, dict) else None)
 
 
 class TaskInstanceStore:
@@ -305,7 +413,9 @@ class TaskInstanceStore:
         total_steps: int,
         start_step: int = 0,
         completed_steps: list[TaskStepResult] | None = None,
+        slot_fields: dict | None = None,
     ) -> TaskInstance:
+        """A new instance under a fresh id; ``slot_fields`` are the eval slot's, as ``eval_slot_fields`` gives them."""
         completed_step_docs = [
             dataclasses.asdict(e) for e in completed_steps or []
         ]
@@ -313,7 +423,7 @@ class TaskInstanceStore:
         created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         doc = _new_instance_doc(
             instance_id, task_id, task_version, total_steps, created_at_utc,
-            _fresh_run_state(start_step, completed_step_docs),
+            _fresh_run_state(start_step, completed_step_docs), slot_fields or {},
         )
         store = self._doc_store
         store.insert(TASK_INSTANCES_COLLECTION, doc)
@@ -328,8 +438,11 @@ class TaskInstanceStore:
         total_steps: int,
         start_step: int = 0,
         completed_steps: list[TaskStepResult] | None = None,
+        slot_fields: dict | None = None,
     ) -> TaskInstance | None:
-        """Idempotent register on a caller-supplied ``instance_id``."""
+        """Idempotent register on a caller-supplied ``instance_id``. A re-register sets the eval slot's fields when
+        given them (as ``eval_slot_fields`` gives them) and otherwise keeps the ones recorded, as a run continued
+        outside its eval still fills its slot."""
         current_time_str = datetime.now(timezone.utc).strftime(
             "%Y-%m-%d %H:%M UTC"
         )
@@ -337,8 +450,9 @@ class TaskInstanceStore:
             dataclasses.asdict(e) for e in completed_steps or []
         ]
         run_state = _fresh_run_state(start_step, completed_step_docs)
+        slot_fields = slot_fields or {}
         fresh_doc = _new_instance_doc(
-            instance_id, task_id, task_version, total_steps, current_time_str, run_state,
+            instance_id, task_id, task_version, total_steps, current_time_str, run_state, slot_fields,
         )
         store = self._doc_store
         try:
@@ -346,15 +460,17 @@ class TaskInstanceStore:
             self._journal_seeded_completions(store, instance_id, completed_step_docs)
             return TaskInstance.from_dict(fresh_doc)
         except DuplicateKeyError:
-            # atomic inc (not read-then-set rev): stays monotonic under concurrent re-registers + racing step CAS.
-            # The same write bumps the generation, retiring the old journal without a delete that
-            # could race a completion still landing.
-            updated = store.update_one_and_get(
-                TASK_INSTANCES_COLLECTION,
-                Filter.of(instance_id=instance_id),
-                UpdateSpec(set={k: v for k, v in run_state.items() if k != "attempt_epoch"},
-                           inc={_REV: 1, _GENERATION: 1, "attempt_epoch": 1}),
-                return_after=True,
+            # A CAS on rev, so it stays monotonic under concurrent re-registers and racing step CASes. The same
+            # write bumps the generation, retiring the old journal without a delete that could race a completion
+            # still landing, and puts the usage the context it resets holds into the ledger (an instance stored
+            # before the ledger has it only there).
+            fresh = {k: v for k, v in run_state.items() if k != "attempt_epoch"}
+            updated = compare_and_swap(
+                store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
+                lambda doc: UpdateSpec(
+                    set={**fresh, **slot_fields, **ledger_fields(doc, entries_of(_get_path(doc, _STEP_USAGE_PATH)))},
+                    inc={_GENERATION: 1, "attempt_epoch": 1}),
+                counter_field=_REV,
             )
             if updated is None:
                 raise RuntimeError(
@@ -407,17 +523,19 @@ class TaskInstanceStore:
     def count(self, task_id: str, *, task_version: int | None = None) -> int:
         return self._doc_store.count(TASK_INSTANCES_COLLECTION, _task_filter(task_id, task_version))
 
-    def seed_context(self, instance_id: str, ops: "ContextUpdateOps") -> None:
-        """Apply the run's initial context, then journal it as the replay base (even when empty)."""
+    def seed_context(self, instance_id: str, ops: "ContextUpdateOps", attempt_epoch: int | None = None) -> None:
+        """Apply the run's initial context, then journal it as the replay base (even when empty).
+        Given ``attempt_epoch``, neither write takes effect once a later attempt owns the instance."""
         store = self._doc_store
         # One entry per deployment, as completions and the replay of this seed write them.
         ops = dataclasses.replace(ops, add_to_sets={p: _union([], items, path=p) for p, items in ops.add_to_sets.items()})
         if not ops.is_empty():
-            store.update(
-                TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), ops.to_update_spec()
-            )
+            match = Filter.of(instance_id=instance_id)
+            if attempt_epoch is not None:
+                match = match.where("attempt_epoch", Lte(attempt_epoch))
+            store.update(TASK_INSTANCES_COLLECTION, match, ops.to_update_spec())
         # Doc first: a failed journal write (logged by the caller) must not cost the run its seed.
-        self._journal_step(store, instance_id, _SEED_STEP_ID, ops, "seed")
+        self._journal_step(store, instance_id, _SEED_STEP_ID, ops, "seed", attempt_epoch=attempt_epoch)
 
     def _bump_journal_seq(self, store: DocumentStore, instance_id: str) -> dict | None:
         """Atomically bump the instance's journal sequence; the post-update doc, or None if the
@@ -541,6 +659,7 @@ class TaskInstanceStore:
         extra_ops: "Callable[[dict, dict], ContextUpdateOps] | None" = None,
         bump_epoch: bool = False,
         attempt_epoch: int | None = None,
+        usage: list[dict] | None = None,
     ) -> dict | None:
         """Roll the named steps out by replaying the surviving committed entries over the seed,
         in one CAS on ``rev``, then delete those entries at the seq it read. None if the
@@ -553,6 +672,8 @@ class TaskInstanceStore:
         journaled under ``__scheduler__``, which replays right after the seed and is never
         undone. ``bump_epoch`` advances ``attempt_epoch`` in the same write, so a completion
         still in flight from the undone attempt is fenced (``record_step_complete_sync``).
+        ``usage``, the rolled-back steps' entries from the live context, joins the ledger in the same write: the replay
+        drops them from the context, but they were spent.
         """
         step_ids = set(step_ids) - _RESERVED_STEP_IDS
         undone_seqs: dict[str, int] = {}
@@ -607,6 +728,7 @@ class TaskInstanceStore:
                 "current_step": len(completed),
                 _RERECORDED: rerecords,
             }
+            fields.update(ledger_fields(doc, usage or []))
             if bump_epoch:
                 fields["attempt_epoch"] = doc.get("attempt_epoch", 0) + 1
             if len(completed) < len(before):
@@ -669,6 +791,10 @@ class TaskInstanceStore:
         Either refusal raises ``SupersededAttemptError``: the step's results were not recorded,
         and a caller that went on would hand its dependents a context without them.
 
+        The step's usage entries, as its write leaves them in ``context.metadata.step_usage``, join the run's usage
+        ledger in the same write. A refused write still lands them, alone: neither its context nor its completion
+        does, but what it spent was spent, and its attempt keeps it apart from the attempt that owns the instance.
+
         Replaces the old aggregation-pipeline update: the dedupe and the
         ``$size``/``$cond`` derivations run in Python, so any backend can implement it
         with a plain conditional update.
@@ -690,14 +816,15 @@ class TaskInstanceStore:
 
         def _mutate(doc: dict) -> UpdateSpec | None:
             declined.clear()
+            spent = ledger_fields(doc, _step_usage_after(doc, ops, step_id))
             if journaled_generation is not None and doc.get(_GENERATION, 0) != journaled_generation:
                 declined.append(f"the run was re-registered (generation {journaled_generation} -> "
                                 f"{doc.get(_GENERATION, 0)}) after the step journaled")
-                return None
+                return UpdateSpec(set=spent) if spent else None
             if doc.get("attempt_epoch", 0) > attempt_epoch:
                 declined.append(f"it was dispatched under attempt epoch {attempt_epoch}, but a later attempt owns the "
                                 f"instance at epoch {doc.get('attempt_epoch', 0)}")
-                return None
+                return UpdateSpec(set=spent) if spent else None
             # Position is the replay order, so a re-record moves to the end, items included.
             rerecorded = any(c.get("step_id") == step_id for c in doc.get("completed_steps", []))
             set_fields: dict = dict(ops.sets)
@@ -712,6 +839,7 @@ class TaskInstanceStore:
             if rerecorded:
                 rerecords.append(step_id)
             set_fields[_RERECORDED] = rerecords
+            set_fields.update(spent)
             if len(completed) >= total_steps and doc.get("status") not in ("failed", "cancelled"):
                 set_fields["status"] = "completed"
                 set_fields["completed_at_utc"] = completed_at_utc
@@ -724,7 +852,7 @@ class TaskInstanceStore:
             _mutate,
             counter_field=_REV,
         )
-        if result is None and journaled is not None:
+        if (result is None or declined) and journaled is not None:
             # The completion never landed, so the entry describes nothing in the document.
             # Delete at the exact seq, so a re-record that replaced the row keeps its own.
             try:
@@ -738,7 +866,7 @@ class TaskInstanceStore:
                 # Replay drops a row with no completion, so the refusal, not the cleanup, is what the caller must hear.
                 logger.warning("Failed to delete step %s's journal row for instance_id=%s after its completion was "
                                "refused", step_id, instance_id, exc_info=True)
-        if result is None and declined:
+        if declined:
             error = SupersededAttemptError(instance_id, step_id, declined[0])
             logger.warning("%s", error)
             raise error
@@ -752,42 +880,123 @@ class TaskInstanceStore:
         completed_at_utc: str,
         attempt_epoch: int | None = None,
     ) -> None:
-        """Terminal failure write — one atomic update guarded on ``status != completed``
-        (so a sibling step that finished mid-cancel isn't overwritten) and, given ``attempt_epoch``,
-        on no later attempt owning the instance."""
-        spec = UpdateSpec(
-            set={
-                "status": "failed",
-                "error": str(error),
-                "context": context.to_safe_dict(),
-                "completed_at_utc": completed_at_utc,
-            },
-            inc={"rev": 1},
-        )
-        if failing_step_id is not None:
-            entry = dataclasses.asdict(TaskStepResult(step_id=failing_step_id, status=TaskStepStatus.FAILURE))
-            spec.add_to_set = {"completed_steps": [entry]}
-        match = Filter.of(instance_id=instance_id).where("status", Ne("completed"))
-        if attempt_epoch is not None:
-            match = match.where("attempt_epoch", Lte(attempt_epoch))
-        self._doc_store.update(TASK_INSTANCES_COLLECTION, match, spec)
+        """Terminal failure write, a CAS guarded on ``status != completed`` (so a sibling step that finished
+        mid-cancel isn't overwritten) and, given ``attempt_epoch``, on no later attempt owning the instance. The usage
+        of every step the context holds joins the ledger, even when a guard refuses the rest."""
+        safe = context.to_safe_dict()
+        failed = (dataclasses.asdict(TaskStepResult(step_id=failing_step_id, status=TaskStepStatus.FAILURE))
+                  if failing_step_id is not None else None)
+
+        def fields(doc: dict) -> dict:
+            completed = doc.get("completed_steps", [])
+            return {"status": "failed", "error": str(error), "context": safe, "completed_at_utc": completed_at_utc,
+                    **({"completed_steps": completed + [failed]} if failed is not None and failed not in completed
+                       else {})}
+
+        self._end_write(instance_id, entries_of(context.metadata.get(STEP_USAGE_KEY)), fields,
+                        owns=lambda doc: _owns(doc, attempt_epoch))
 
     def record_task_cancelled_sync(
         self, instance_id: str, reason: str, completed_at_utc: str, attempt_epoch: int | None = None,
+        usage: list[dict] | None = None, result: list[dict] | None = None,
     ) -> None:
         """Mark a run cancelled, over the ``failed`` its unwinding recorded, but never a completed one, nor one a
-        later attempt than ``attempt_epoch`` owns."""
-        match = Filter.of(instance_id=instance_id).where("status", Ne("completed"))
-        if attempt_epoch is not None:
-            match = match.where("attempt_epoch", Lte(attempt_epoch))
-        self._doc_store.update(
-            TASK_INSTANCES_COLLECTION,
-            match,
-            UpdateSpec(
-                set={"status": "cancelled", "error": reason, "completed_at_utc": completed_at_utc},
-                inc={"rev": 1},
-            ),
-        )
+        later attempt than ``attempt_epoch`` owns. ``usage``, the entries of the steps that ran, joins the ledger
+        either way. ``result``, the run's cancelled result, is set in the same write unless a later attempt owns the
+        instance, a completed run's included, since a run cancelled as it ended is taken as cancelled."""
+        self._end_write(instance_id, usage or [],
+                        lambda doc: {"status": "cancelled", "error": reason, "completed_at_utc": completed_at_utc},
+                        owns=lambda doc: _owns(doc, attempt_epoch),
+                        also=None if result is None else lambda doc: (
+                            {RESULT_KEY: result} if _owns_attempt(doc, attempt_epoch) else {}))
+
+    def record_result_sync(self, instance_id: str, result: list[dict], attempt_epoch: int | None = None) -> bool:
+        """Set the run's ``result``, unless an attempt later than ``attempt_epoch`` owns the instance; whether it was set.
+        It replaces the result a run that ended before recorded, as a resumed run ends again."""
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            return UpdateSpec(set={RESULT_KEY: result}) if _owns_attempt(doc, attempt_epoch) else None
+
+        return compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
+                                _mutate, counter_field=_REV) is not None
+
+    def record_run_records_sync(self, instance_id: str, runtime: RunRuntime, lock: RunLock,
+                                docs: Optional[DocumentStore] = None) -> bool:
+        """Keep an attempt's ``runtime`` and ``lock`` records, in place of any the attempt (their ``attempt_epoch``)
+        kept before, so the same write sent again, or a run's end replacing its start, keeps one of each; whether they
+        were kept. A ``finished`` record never gives way to a ``started`` one, so the start and end writes keep the end
+        in whichever order they land; only the stored stage is read to tell, so a record this version can't read is
+        still replaced. Records of other attempts stay as stored, a later one's included, since each describes its own.
+        The write is fenced by the records' own counter, as only it touches them. ``docs`` is the document store
+        to write to, resolved when the write was queued, as a write that lands after its run returns must still reach
+        the store the run wrote to; this process's own by default."""
+        epoch = lock.attempt_epoch
+
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            stored = next((e for e in doc.get(RUN_LOCKS_KEY) or [] if e.get("attempt_epoch") == epoch), None)
+            if stored is not None and stored.get("stage") == Stage.FINISHED and not lock.finished:
+                return None
+
+            def replaced(entries: list | None, entry: dict) -> list[dict]:
+                kept = [e for e in entries or [] if e.get("attempt_epoch") != epoch]
+                return sorted([*kept, entry], key=lambda e: e.get("attempt_epoch", 0))
+            return UpdateSpec(set={RUNTIMES_KEY: replaced(doc.get(RUNTIMES_KEY), runtime.to_dict()),
+                                   RUN_LOCKS_KEY: replaced(doc.get(RUN_LOCKS_KEY), lock.to_dict())})
+
+        return compare_and_swap(docs or self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
+                                _mutate, counter_field=_RUN_RECORDS_REV) is not None
+
+    def fail_unless_held_sync(self, instance_id: str, error: str, completed_at_utc: str, *,
+                              held: Callable[[], bool]) -> bool:
+        """End a ``running`` instance ``failed``, unless ``held()`` says a live run may hold it. ``held()`` is asked
+        first, then again on each read of the document the write would land on. Whether no live run held it."""
+        free = not held()
+
+        def owns(doc: dict) -> bool:
+            nonlocal free
+            free = not held()
+            return free and doc.get("status") == "running"
+
+        if free:
+            self._end_write(instance_id, [], lambda doc: {"status": "failed", "error": error,
+                                                          "completed_at_utc": completed_at_utc}, owns=owns)
+        return free
+
+    def record_teardown_sync(self, instance_id: str, context: "TaskStepContext", attempt_epoch: int) -> None:
+        """Keep the context a run's teardown ended with: what the run deployed, writes of a step a signal cut short
+        included, and what the teardown took down and left up, unless an attempt later than ``attempt_epoch``, the
+        instance's as the teardown began, owns the instance by now. The context's usage joins the ledger either
+        way."""
+        safe = context.to_safe_dict()
+        self._end_write(instance_id, entries_of(context.metadata.get(STEP_USAGE_KEY)), lambda doc: {"context": safe},
+                        owns=lambda doc: doc.get("attempt_epoch", 0) <= attempt_epoch)
+
+    def record_running_usage_sync(self, instance_id: str, usage: list[dict]) -> None:
+        """Merge ``usage``, the entries of a step still running, into the ledger alone, marked ``running``, which makes
+        the run's total a lower bound as the turn in flight isn't in them. Each lands only when it is ahead of the
+        ledger's (``ahead``), so a write that lands late, as one a cancel left running, never takes counts back. The
+        step's completion writes the rest, and its final entries replace these."""
+        running = [{**entry, "running": True} for entry in usage]
+
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            spent = ledger_fields(doc, ahead(doc.get(LEDGER_KEY) or [], running))
+            return UpdateSpec(set=spent) if spent else None
+
+        compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
+                         counter_field=_REV)
+
+    def _end_write(self, instance_id: str, usage: list[dict], fields: Callable[[dict], dict], *,
+                   owns: Callable[[dict], bool], also: Callable[[dict], dict] | None = None) -> None:
+        """A write that ends a run or an attempt, a CAS: ``fields`` of the document when ``owns`` it, ``also``'s whatever
+        ``owns`` says, and ``usage``, the entries of the attempt the write ends, merged into the ledger either way, since
+        they were spent."""
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            kept = {**(also(doc) if also else {}), **ledger_fields(doc, usage)}
+            if not owns(doc):
+                return UpdateSpec(set=kept) if kept else None
+            return UpdateSpec(set={**fields(doc), **kept})
+
+        compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
+                         counter_field=_REV)
 
     def append_step_attempt_failure_sync(self, instance_id: str, failure: "StepAttemptFailure") -> None:
         """Best-effort append of one attempt's failure, designed not to conflict with the
@@ -852,6 +1061,7 @@ def register_task_instance(
     start_step: int = 0,
     instance_id: str | None = None,
     completed_steps: list[TaskStepResult] | None = None,
+    eval_slot: dict | None = None,
 ) -> TaskInstance | None:
     """Register a task_instance row.
 
@@ -860,12 +1070,16 @@ def register_task_instance(
 
     Re-registering an existing instance advances its ``attempt_epoch``. A caller that dispatches the run's steps itself
     must record them under the returned instance's ``attempt_epoch``; an older one raises ``SupersededAttemptError``.
+
+    ``eval_slot``, the ``EVAL_SLOT_KEY`` a submitter put in the run's metadata, becomes the instance's
+    ``eval_instance_id``, ``slot`` and ``attempt``; a malformed one raises ``ValueError`` either way.
     """
+    slot_fields = eval_slot_fields(eval_slot)
     try:
         store = get_task_instance_store()
         if instance_id is None:
             return store.create_instance(
-                task_id, task_version, total_steps, start_step, completed_steps,
+                task_id, task_version, total_steps, start_step, completed_steps, slot_fields,
             )
         return store.upsert_instance(
             instance_id,
@@ -874,6 +1088,7 @@ def register_task_instance(
             total_steps,
             start_step,
             completed_steps,
+            slot_fields,
         )
     except Exception:
         if instance_id is not None:
@@ -882,7 +1097,7 @@ def register_task_instance(
         return None
 
 
-def seed_task_instance_context(instance_id: str, context: "TaskStepContext") -> None:
+def seed_task_instance_context(instance_id: str, context: "TaskStepContext", attempt_epoch: int | None = None) -> None:
     """Apply the caller's initial context to an instance row created by
     ``register_task_instance``, as path-level Mongo updates.
 
@@ -893,7 +1108,7 @@ def seed_task_instance_context(instance_id: str, context: "TaskStepContext") -> 
 
     ops = build_context_update_ops(None, context)
     try:
-        get_task_instance_store().seed_context(instance_id, ops)
+        get_task_instance_store().seed_context(instance_id, ops, attempt_epoch)
     except Exception:
         logger.warning("Failed to seed task instance context", exc_info=True)
 
@@ -932,6 +1147,17 @@ async def record_step_complete(
         )
 
 
+async def record_running_usage(instance_id: str, usage: list[dict]) -> bool:
+    """Async ``TaskInstanceStore.record_running_usage_sync``; whether it was written. A store error is logged, not
+    raised, as the step's completion writes its entries again."""
+    try:
+        await asyncio.to_thread(get_task_instance_store().record_running_usage_sync, instance_id, usage)
+        return True
+    except Exception:
+        logger.warning("Failed to record running usage for instance_id=%s", instance_id, exc_info=True)
+        return False
+
+
 async def undo_steps(
     instance_id: str,
     step_ids: set[str],
@@ -939,6 +1165,7 @@ async def undo_steps(
     extra_ops: "Callable[[dict, dict], ContextUpdateOps] | None" = None,
     bump_epoch: bool = False,
     attempt_epoch: int | None = None,
+    usage: list[dict] | None = None,
 ) -> dict | None:
     """Async ``TaskInstanceStore.undo_steps_sync``; None if the instance is missing or the
     write failed (logged). A refusal propagates: the store is saying it cannot rebuild that
@@ -946,7 +1173,7 @@ async def undo_steps(
     try:
         return await asyncio.to_thread(
             get_task_instance_store().undo_steps_sync, instance_id, set(step_ids),
-            extra_ops=extra_ops, bump_epoch=bump_epoch, attempt_epoch=attempt_epoch,
+            extra_ops=extra_ops, bump_epoch=bump_epoch, attempt_epoch=attempt_epoch, usage=usage,
         )
     except ValueError:
         raise
@@ -998,23 +1225,55 @@ async def record_task_failure(
 
 
 
-def record_task_cancelled(instance_id: str, reason: str, completed_at_utc: str, attempt_epoch: int | None = None) -> None:
-    """Write a cancelled run's terminal state, retried like ``record_task_failure``. It logs a write that keeps
-    failing rather than raising. Synchronous: ``run_bundle`` calls it once its event loop has closed."""
+def record_task_cancelled(
+    instance_id: str, reason: str, completed_at_utc: str, attempt_epoch: int | None = None,
+    usage: list[dict] | None = None, result: list[dict] | None = None,
+) -> bool:
+    """Write a cancelled run's terminal state, with ``usage`` for its ledger and ``result`` in the same write, retried
+    like ``record_task_failure``; whether the store answered that it took the write, a guard refusing it included. It
+    logs a write that keeps failing rather than raising. Synchronous: ``run_bundle`` calls it once its event loop has
+    closed."""
     store = get_task_instance_store()
+
+    def mark() -> bool:
+        store.record_task_cancelled_sync(instance_id, reason, completed_at_utc, attempt_epoch, usage, result)
+        return True
+
+    return _retried(mark, False, f"record the cancellation of instance_id={instance_id}")
+
+
+def _retried(write: Callable[[], _T], failed: _T, what: str) -> _T:
+    """``write``, tried up to ``_FAILURE_WRITE_MAX_ATTEMPTS`` times with backoff; one that keeps failing is logged as
+    the attempt to ``what`` and returns ``failed``, never raising, as the end writes of a run do."""
     last_exc: BaseException | None = None
     for attempt in range(_FAILURE_WRITE_MAX_ATTEMPTS):
         try:
-            store.record_task_cancelled_sync(instance_id, reason, completed_at_utc, attempt_epoch)
-            return
+            return write()
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             if attempt + 1 < _FAILURE_WRITE_MAX_ATTEMPTS:
                 time.sleep(_FAILURE_WRITE_BACKOFF_SECONDS * (2**attempt))
-    logger.warning(
-        "Failed to record the cancellation of instance_id=%s after %d attempts",
-        instance_id, _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc,
-    )
+    logger.warning("Failed to %s after %d attempts", what, _FAILURE_WRITE_MAX_ATTEMPTS, exc_info=last_exc)
+    return failed
+
+
+def record_run_records(instance_id: str, runtime: RunRuntime, lock: RunLock,
+                       docs: Optional[DocumentStore] = None) -> bool:
+    """``TaskInstanceStore.record_run_records_sync``, retried like the run's other records; whether they were kept. A
+    write that keeps failing is logged rather than raised: a run isn't failed for its record of what ran."""
+    store = get_task_instance_store()
+    return _retried(lambda: store.record_run_records_sync(instance_id, runtime, lock, docs), False,
+                    f"record what attempt {lock.attempt_epoch} of instance_id={instance_id} ran")
+
+
+def record_result(instance_id: str, result: list[dict], attempt_epoch: int | None = None) -> bool:
+    """``TaskInstanceStore.record_result_sync``, retried like ``record_task_failure``; whether it was set. A write that
+    keeps failing is logged rather than raised: the run's own state is recorded either way, and a result left
+    unrecorded reads as missing, never as another result."""
+    store = get_task_instance_store()
+    return _retried(lambda: store.record_result_sync(instance_id, result, attempt_epoch), False,
+                    f"record the result of instance_id={instance_id}")
+
 
 # Best-effort, diagnostic-only wrapper around ``append_step_attempt_failure_sync``: retries a
 # transient write (like ``record_task_failure``), then logs and swallows — never raises.

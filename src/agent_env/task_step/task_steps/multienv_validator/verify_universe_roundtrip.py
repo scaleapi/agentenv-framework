@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional
 from agent_env.env.env_artifact_store import EnvArtifactType, get_env_artifact_store
 from agent_env.artifact.store import artifact_write_lock
 from agent_env.store.ids import derive_id, fs_safe, is_local_id
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 
 from .universe_comparison import classify_issues, compare_dicts, normalize
 
@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 class VerifyUniverseLoadExportRoundtripStep(TaskStep):
     type: ClassVar[str] = "verify_universe_load_export_roundtrip"
+    step_role = StepRole.GRADER
     entity_refs = (
         EntityRef.env("env_id"),
         EntityRef.artifact("universe_artifact_id", version_field="universe_artifact_version", artifact_type="environment_universe"),
@@ -101,7 +102,7 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
         # Phase 1: Resolve deployed env and universe artifact
         deployed = next((d for d in context.deployed_envs if d.env_id == self.env_id), None)
         if deployed is None:
-            raise RuntimeError(f"Env '{self.env_id}' not found in context.deployed_envs")
+            raise StepContextError(f"Env '{self.env_id}' not found in context.deployed_envs")
         env = Env.get(deployed.env_id, deployed.env_version)
         env = await type(env).from_deployed_env(deployed)
         universe = EnvironmentUniverseArtifact.get(self.universe_artifact_id, self.universe_artifact_version)

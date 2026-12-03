@@ -237,6 +237,17 @@ async def test_a_plugin_multi_env_card_without_one_of_its_children_fails_the_dep
     assert SEEN["closed"] == 1 and env._deployed is None
 
 
+def test_a_plugin_multi_env_card_whose_website_and_mcp_server_share_a_name_is_accepted():
+    from agent_env.env.envs._deployment import check_plugin_record
+
+    env = _multi(servers=("shop",), websites=("shop",))
+    card = {"name": "crm", "children_environments": [{"name": "shop", "url": "/svc/mcp-shop/agentenv"},
+                                                     {"name": "shop", "url": "/svc/shop/agentenv"}]}
+    deployed = DeployedEnv(env_id=env.id, env_version=env.version, env_provider_type="plugin_pods",
+                           environment_card_url=f"{_URL}/.well-known/agent-env.json", environment_card=card)
+    check_plugin_record(env, deployed)
+
+
 def _preflight(env, **options) -> list[str]:
     with patch("agent_env.env.env.Env.get", return_value=env):
         return DeployEnvTaskStep(id="d", version=None, env_id=env.id, **options).preflight()
@@ -363,7 +374,7 @@ async def test_a_failed_second_deploy_of_a_gateway_multi_env_does_not_terminate_
         if len(calls) > 1:
             raise RuntimeError("second boom")
         self._sandbox = vm
-        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url=None)
+        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp")
 
     env = _multi("gateway", websites=())
     with patch.object(EnvironmentGatewayProvider, "_deploy_gateway", deploy_gateway), \
@@ -423,7 +434,7 @@ async def test_close_after_two_successful_gateway_deploys_terminates_both_vms():
 
     async def deploy_gateway(self, sandbox_provider, **kwargs):
         self._sandbox = next(created)
-        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url=None)
+        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp")
 
     env = _multi("gateway", websites=())
     with patch.object(EnvironmentGatewayProvider, "_deploy_gateway", deploy_gateway), \

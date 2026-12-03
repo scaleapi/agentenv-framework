@@ -18,23 +18,33 @@ import logging
 import shlex
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+from agent_env.config.model import role_model_overrides
 from agent_env.env.bootstrap import InfraSetup, ensure_default_envs
 from agent_env.env.envs.computer.utils.composer import Composing
 from agent_env.providers import build_sandbox_provider
+from agent_env.task_step.task_steps.verifiers.judge_utils import judge_samples as judge_samples_rule
+from agent_env.task_step.task_steps.verifiers.verifier import GRADES_KEY
 from agent_env.store.base import NotFoundError
 from agent_env.store.routing import namespace_routing, run_scope
-from agent_env.task.store import record_task_cancelled
+from agent_env.task.store import find_task_instance
 from agent_env.task.interrupts import Interrupts
-from agent_env.task.task import Task, recorded_scores
-from agent_env.task.teardown import TeardownReport, teardown_run
+from agent_env.task.lint import said
+from agent_env.utils.progress import run_progress
+from agent_env.task.result import RunResult, decide, record_cancelled_run, recorded_scores
+from agent_env.task.task import Task
+from agent_env.task.teardown import TeardownReport, attempt_epoch, record_teardown, teardown_run
+from agent_env.task.usage.summary import UsageSummary, summarize
 from agent_env.task_step.context import TaskStepContext, sandbox_overrides
 
+from .hub import SOURCE_KEY, HubSource
 from .installed import installed_bundles
 from .materialize import Materialization, Materialized, materialize
 from .parse import BundleEntry, BundleError, BundleKind, parse_bundle
@@ -43,6 +53,7 @@ from .preflight import Preflight, preflight_run
 from .requires import Declaring, declare, declaring_for
 from .resolve import (BuiltImage, BundleImage, Reference, ReferencedImage, ResolvedEntry, resolve_bundle,
                       without_played_agents)
+from .variants import Variant, with_variant
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +68,12 @@ class Outcome(Enum):
     CANCELLED = "cancelled"  # Ctrl-C or SIGTERM stopped it, or stopped it starting
 
 
+# A run's result as the bundle summary names it.
+_OUTCOMES = {RunResult.PASSED: Outcome.PASSED, RunResult.BELOW_THRESHOLD: Outcome.BELOW_ONE,
+             RunResult.GRADED: Outcome.UNSCORED, RunResult.UNGRADED: Outcome.FAILED,
+             RunResult.CANCELLED: Outcome.CANCELLED}
+
+
 @dataclass(frozen=True)
 class TaskRun:
     """One run of a bundle task, with the context it left, kept when it raised."""
@@ -69,6 +86,8 @@ class TaskRun:
     cancelled: bool = False
     started: bool = True  # False when it was cancelled before it started
     torn_down: TeardownReport | None = None  # None while its sandboxes are kept up
+    attempt_epoch: int | None = None  # its instance's as its teardown began, which ``record_teardown`` is fenced by
+    usage: tuple[dict, ...] = ()  # its instance's ledger once the run ended, every attempt's entries
 
     @property
     def instance_id(self) -> str | None:
@@ -87,19 +106,26 @@ class TaskRun:
         return recorded_scores(self.task.steps, self.context)
 
     @property
+    def splits(self) -> dict[str, list[str]]:
+        """The criteria a sampled judge's samples split on in a grade that stood, by step id, each with its passes."""
+        grades = self.context.metadata.get(GRADES_KEY) or {}
+        return {step_id: split for step_id, grade in grades.items() if grade.get("verifier_status") == "graded"
+                and (split := judge_samples_rule.splits(grade.get("verifier_criteria") or []))}
+
+    @property
     def models(self) -> dict[str, dict[str, str | None]]:
         """The model each step asked for, by role then step id; None leaves it to the agent."""
         return self.context.metadata.get("models") or {}
 
     @property
+    def usage_summary(self) -> UsageSummary | None:
+        """The run's usage by role and model, from its ledger; None when it recorded none."""
+        return summarize(self.usage)
+
+    @property
     def outcome(self) -> Outcome:
-        if self.cancelled:
-            return Outcome.CANCELLED
-        if self.error is not None or self.failed_steps:
-            return Outcome.FAILED
-        if not self.scores:
-            return Outcome.UNSCORED
-        return Outcome.PASSED if all(score >= 1 for score in self.scores.values()) else Outcome.BELOW_ONE
+        """The run's result, decided as its instance's ``result`` is."""
+        return _OUTCOMES[decide(self.task.steps, self.context, self.error, self.cancelled).result]
 
 
 @dataclass(frozen=True)
@@ -132,9 +158,10 @@ class BundleRun:
         kept = [run for run in self.runs if run.torn_down is None]
         if not kept:
             return self
-        with Interrupts() as interrupts:
+        with namespace_routing(), Interrupts() as interrupts:
             reports = interrupts.run(interrupts.stopping(teardown_run(run.context) for run in kept))
             result = self._with_reports(kept, reports)
+            _record_teardowns([replace(run, torn_down=report) for run, report in zip(kept, reports)])
             if interrupts.count:
                 raise RunInterrupted(result, interrupts.signum)
         return result
@@ -211,26 +238,40 @@ def run_bundle(
     model: str | None = None,
     user_model: str | None = None,
     judge_model: str | None = None,
+    judge_samples: int | None = None,
+    min_judge_agreement: float | None = None,
     agent: str | None = None,
     sandbox: str | None = None,
     on_progress: Callable[[str], None] | None = None,
     id_root: str | None = None,
     keep: bool = False,
     emulate: bool = True,
+    source: HubSource | None = None,
+    variant: Variant | None = None,
+    skip_lint: bool = False,
 ) -> BundleRun:
     """Write what the tasks and evals selected in ``root`` need, as ``plan_bundle`` selects them, then run
     each of their tasks once. ``model``, ``user_model`` and ``judge_model`` replace the models the solver, the
-    user simulator and the judges run on, and ``agent`` the agent the solver runs as (``Plan.agent``), leaving the
-    tasks as written; ``sandbox`` is the provider that computer envs compose on and that envs,
-    agents, sandboxes and the judge deploy on; a computer env composing there emulates an arch no link runs natively
-    unless ``emulate`` is False, which leaves it skipped. ``on_progress`` is given a line of text
+    user simulator and the judges run on, ``judge_samples`` how many times each judge that can grades each criterion and ``min_judge_agreement`` the share of those samples each criterion's verdict needs,
+    and ``agent`` the agent the solver runs as (``Plan.agent``), leaving the tasks as written; ``sandbox`` is the provider that envs, agents, sandboxes and the judge deploy on, whose deploys
+    pick the forms a computer env composes, on the env's default provider, this machine unless the config names
+    another; that compose emulates an arch no link of it runs natively unless ``emulate`` is False, which leaves it
+    skipped. ``on_progress`` is given a line of text
     at each write and step. ``id_root`` roots the ids of a bundle an installed package provides
-    (``InstalledBundle.id_root``); a folder's ids otherwise come from its path.
+    (``InstalledBundle.id_root``) or one downloaded from the Hub (``HubBundle.id_root``); a folder's ids otherwise come
+    from its path. ``source`` says where a Hub bundle came from (``HubBundle.source``), which each run's context
+    records under ``metadata["bundle_source"]``. ``variant`` sets env keys for this run (``with_variant``), writing
+    what it changes under ids of their own and leaving the bundle as written. ``skip_lint`` runs tasks task lint's own
+    rules refuse, saying why (``plan_bundle``).
 
     Each run's sandboxes are torn down as it ends, so the contexts returned record sandboxes that are gone.
     ``keep`` leaves them up instead, for the caller to use and then remove with ``BundleRun.teardown()``.
     Ctrl-C or SIGTERM cancels the runs and tears down every one, kept or not, then raises ``RunInterrupted``
-    with the result.
+    with the result. A process killed outright tears down nothing: a supervisor that may have to kill it starts it
+    with an ``AGENT_ENV_LOCAL_SANDBOX_DIR`` of its own in a new session (``start_new_session=True``), so killing the
+    run's whole process group spares the supervisor; on macOS that kill is all that stops the commands the run started
+    on this machine. It then terminates each sandbox ``local_sandbox_ids`` finds there, keeping one whose termination
+    raises, which isn't fully gone, to retry.
 
     It runs its own event loop, and turns namespace routing on for the whole process while it runs, so it
     suits the CLI and scripts, not a service. From async code, call it in a thread; there it can't take over
@@ -238,22 +279,28 @@ def run_bundle(
     ends.
 
     Before anything is written, raises RuntimeError when an event loop is already running, ValueError when
-    ``sandbox`` names no provider, and BundleError when the bundle can't be planned or a deploy can't run where
+    ``sandbox`` names no provider or ``judge_samples`` isn't a positive count or ``min_judge_agreement`` a number from 0 to 1, and BundleError when the bundle can't be planned or a deploy can't run where
     it would (``preflight``). A task that fails its preflight raises BundleError once the entities it reads are
     written, before any task is. Building an infra env the run needs raises what the build raises, before any task
     runs."""
     _refuse_a_running_loop()
+    judge_samples = judge_samples_rule.validated(judge_samples)
+    min_judge_agreement = judge_samples_rule.validated_agreement(min_judge_agreement)
     composing = _composing(sandbox, emulate)
     say = _progress(on_progress)
     with namespace_routing():
         prepared = _prepare(root, tasks, evals, sandbox, id_root, agent, False, say,
-                            declaring_for(Path(root), installed=id_root is not None, dry_run=False), composing)
+                            declaring_for(Path(root), installed=id_root is not None, dry_run=False), composing,
+                            variant=variant, skip_lint=skip_lint)
         plan, entries = prepared.plan, [entry for entry, _ in prepared.tasks]
         with Interrupts() as interrupts:
-            overrides = _overrides(sandbox, user_model, judge_model)
+            overrides = _overrides(sandbox, user_model, judge_model, judge_samples, min_judge_agreement)
             runs = interrupts.run(_run_all(plan, list(prepared.tasks), model, overrides,
-                                           solver_params(plan, prepared.materialization), keep, say, interrupts))
+                                           solver_params(plan, prepared.materialization), keep, say, interrupts,
+                                           source))
             _mark_cancelled(runs, interrupts.reason)
+            _record_teardowns(runs)
+            runs = _with_usage(runs)
             result = _bundle_run(plan, prepared.materialization, runs,
                                  _skipped(plan, entries, every=not tasks and not evals))
             if not interrupts.count:
@@ -277,6 +324,7 @@ def prepare_bundle(
     played: bool = False,
     agent: str | None = None,
     solver_endpoint: bool = False,
+    skip_lint: bool = False,
 ) -> PreparedBundle:
     """Do what ``run_bundle`` with these arguments does before its first task runs, and stop there. ``played``
     leaves out what each task's only prompted agent would deploy, for a caller that plays that agent itself
@@ -288,7 +336,7 @@ def prepare_bundle(
     ``run_bundle`` raises before its first task runs, except for a running event loop, which it doesn't need."""
     composing = _composing(sandbox)
     return _prepare(root, tasks, evals, sandbox, id_root, agent, played, _progress(on_progress), _hint(id_root),
-                    composing, solver_endpoint=solver_endpoint)
+                    composing, solver_endpoint=solver_endpoint, skip_lint=skip_lint)
 
 
 def _write_bundle(
@@ -304,9 +352,9 @@ def _write_bundle(
 
 
 def _written_with_infra(plan: Plan, preflight: Preflight, say: Callable[[str], None],
-                        composing: Composing = Composing()) -> Materialization:
-    """Write ``plan``, its computer envs composed as ``composing`` says, then set up the infra envs its runs deploy
-    on."""
+                        composing: Composing = Composing(), sandbox: str | None = None) -> Materialization:
+    """Write ``plan``, its computer envs composed as ``composing`` says and its steps preflighted for ``sandbox``,
+    then set up the infra envs its runs deploy on."""
     materialization = materialize(
         plan,
         on_wait=lambda: say("waiting for another agent-env run to finish writing this bundle's ids"),
@@ -315,6 +363,7 @@ def _written_with_infra(plan: Plan, preflight: Preflight, say: Callable[[str], N
         build_here=preflight.built_here,
         composing=composing,
         on_progress=lambda write, line: say(f"{_label(plan, write)}: {line}"),
+        sandbox=sandbox,
     )
     if preflight.infra:
         ensure_default_envs(preflight.infra_kinds, say=say)
@@ -331,6 +380,8 @@ def dry_run_bundle(
     on_progress: Callable[[str], None] | None = None,
     id_root: str | None = None,
     emulate: bool = True,
+    variant: Variant | None = None,
+    skip_lint: bool = False,
 ) -> DryRun:
     """Check what ``run_bundle`` with these arguments checks before its first task runs, and say what it would
     write and run, writing and running nothing: no entity, ledger row, lock or instance. Each write's version is
@@ -344,10 +395,10 @@ def dry_run_bundle(
     composing = _composing(sandbox, emulate)
     say = _progress(on_progress)
     with namespace_routing():
-        plan, preflight = _planned(root, tasks, evals, id_root, sandbox, agent)
+        plan, preflight = _planned(root, tasks, evals, id_root, sandbox, agent, variant=variant, skip_lint=skip_lint)
         _say_plan(plan, say, declaring_for(Path(root), installed=id_root is not None, dry_run=True))
         materialization = materialize(plan, dry_run=True, on_write=lambda done: say(_written(plan, done)),
-                                      composing=composing,
+                                      composing=composing, sandbox=sandbox,
                                       on_progress=lambda write, line: say(f"{_label(plan, write)}: {line}"))
         runs = _to_run(plan)
         return DryRun(materialization, runs, _skipped(plan, runs, every=not tasks and not evals), preflight.infra,
@@ -361,7 +412,33 @@ def _mark_cancelled(runs: tuple[TaskRun, ...], reason: str) -> None:
     for run in runs:
         if run.cancelled and run.instance_id:
             with run_scope(run.task.id):
-                record_task_cancelled(run.instance_id, reason, Task._utc_now_str())
+                record_cancelled_run(run.instance_id, reason, Task._utc_now_str(), run.task.steps, run.context,
+                                     attempt_epoch=run.attempt_epoch)
+
+
+def _with_usage(runs: tuple[TaskRun, ...]) -> tuple[TaskRun, ...]:
+    """Each run with its instance's ledger, read once the run's last write has landed. A read that fails leaves the
+    run without it, logged, since the result and the teardown after it matter more than the cost line."""
+    def read(run: TaskRun) -> TaskRun:
+        if not run.instance_id:
+            return run
+        try:
+            with run_scope(run.task.id):
+                instance = find_task_instance(run.instance_id)
+        except Exception as e:
+            logger.warning("usage of %s not read: %r", run.instance_id, e)
+            return run
+        return replace(run, usage=tuple(instance.usage)) if instance is not None else run
+    return tuple(read(run) for run in runs)
+
+
+def _record_teardowns(runs: Sequence[TaskRun]) -> None:
+    """Keep on each run's instance the context its teardown ended with, so ``agent-env task teardown`` finds what it
+    left up, those a step a signal cut short had recorded included, and nothing once all is down. Like
+    ``_mark_cancelled``, it runs once the loop has closed."""
+    for run in runs:
+        if run.torn_down is not None and run.instance_id and run.attempt_epoch is not None:
+            record_teardown(run.instance_id, run.context, run.torn_down, run.attempt_epoch)
 
 
 def _bundle_run(plan: Plan, materialization: Materialization, runs: tuple[TaskRun, ...],
@@ -377,22 +454,32 @@ def _bundle_run(plan: Plan, materialization: Materialization, runs: tuple[TaskRu
 
 def _prepare(root: Path | str, tasks: Sequence[str], evals: Sequence[str], sandbox: str | None, id_root: str | None,
              agent: str | None, played: bool, say: Callable[[str], None], declaring: Declaring,
-             composing: Composing = Composing(), *, solver_endpoint: bool = False) -> PreparedBundle:
+             composing: Composing = Composing(), *, solver_endpoint: bool = False,
+             variant: Variant | None = None, skip_lint: bool = False) -> PreparedBundle:
     plan, preflight = _planned(root, tasks, evals, id_root, sandbox, agent, played=played,
-                               solver_endpoint=solver_endpoint)
+                               solver_endpoint=solver_endpoint, variant=variant, skip_lint=skip_lint)
     _say_plan(plan, say, declaring)
-    materialization = _written_with_infra(plan, preflight, say, composing)
+    materialization = _written_with_infra(plan, preflight, say, composing, sandbox)
     to_run = tuple((entry, Task.get(entry.id, materialization.version_of("task", entry.id))) for entry in _to_run(plan))
     return PreparedBundle(plan, materialization, to_run)
 
 
 def _planned(root: Path | str, tasks: Sequence[str], evals: Sequence[str], id_root: str | None,
              sandbox: str | None, agent: str | None = None, *, played: bool = False,
-             solver_endpoint: bool = False) -> tuple[Plan, Preflight]:
-    resolved = resolve_bundle(parse_bundle(Path(root), id_root=id_root))
+             solver_endpoint: bool = False, variant: Variant | None = None,
+             skip_lint: bool = False) -> tuple[Plan, Preflight]:
+    bundle = parse_bundle(Path(root), id_root=id_root)
+    varied = with_variant(bundle, variant) if variant is not None else None
+    if varied is not None:
+        tasks, evals = varied.selected(tasks, BundleKind.TASK), varied.selected(evals, BundleKind.EVAL)
+    resolved = resolve_bundle(varied.bundle if varied is not None else bundle)
     plan = plan_bundle(without_played_agents(resolved) if played else resolved, tasks=tasks, evals=evals,
-                       installed=installed_bundles, agent=agent)
+                       installed=installed_bundles, agent=agent, skip_lint=skip_lint)
     refuse_store_tasks(plan)
+    if varied is not None:
+        plan = replace(plan, variant=varied)
+        if not _changed(plan):
+            raise BundleError([f"{variant.typed}: none of the tasks this run selects deploys an env it changes"])
     to_run = set(_to_run(plan))
     return plan, preflight_run(plan, [write.source for write in plan.writes
                                       if write.kind is BundleKind.TASK and write.source.entry in to_run], sandbox,
@@ -400,17 +487,19 @@ def _planned(root: Path | str, tasks: Sequence[str], evals: Sequence[str], id_ro
 
 
 def _composing(sandbox: str | None, emulate: bool = True) -> Composing:
-    """How a run composes its computer envs: on the provider ``sandbox`` names, and emulating unless ``emulate`` is
-    False. Raises ValueError when ``sandbox`` names no provider."""
-    return Composing(build_sandbox_provider(sandbox) if sandbox else None, emulate)
+    """How a run composes its computer envs: on the env's default provider, emulating unless ``emulate`` is False, only
+    the forms its deploys on the provider ``sandbox`` names boot. Raises ValueError when ``sandbox`` names no
+    provider."""
+    return Composing.for_run(build_sandbox_provider(sandbox) if sandbox else None, emulate)
 
 
 def planned_tasks(root: Path | str, *, tasks: Sequence[str] = (), evals: Sequence[str] = (),
                   agent: str | None = None) -> tuple[ResolvedEntry, ...]:
-    """The tasks ``run_bundle`` with these arguments would run, as resolved, without checking or writing anything.
-    Namespace routing must be on, as for ``plan_bundle``."""
+    """The tasks ``run_bundle`` with these arguments would run, as resolved, without checking or writing anything,
+    task lint included: a caller that keeps some checks those as it prepares them. Namespace routing must be on, as
+    for ``plan_bundle``."""
     plan = plan_bundle(resolve_bundle(parse_bundle(Path(root))), tasks=tasks, evals=evals, installed=installed_bundles,
-                       agent=agent)
+                       agent=agent, lint=False)
     selected = set(_to_run(plan))
     return tuple(write.source for write in plan.writes if write.kind is BundleKind.TASK and write.source.entry in selected)
 
@@ -443,8 +532,9 @@ def refuse_store_tasks(plan: Plan) -> None:
 
 
 def _say_plan(plan: Plan, say: Callable[[str], None], declaring: Declaring) -> None:
-    """Say what each agent, env and artifact alias names, what the solver deploys in place of the tasks' agents, and
-    what plugin packages the bundle uses that its bundle.toml doesn't require, as ``declaring`` says (``declare``)."""
+    """Say what each agent, env and artifact alias names, what the solver deploys in place of the tasks' agents, the
+    ids what --set changes is written under, what plugin packages the bundle uses that its bundle.toml doesn't
+    require, as ``declaring`` says (``declare``), and its tasks' lint findings, each kind once."""
     for use in (use for uses in plan.alias_uses.values() for use in uses.values()):
         say(_aliased(use))
     if plan.agent is not None:
@@ -452,8 +542,22 @@ def _say_plan(plan: Plan, say: Callable[[str], None], declaring: Declaring) -> N
         solved = sum(entry.id in plan.agent.steps for entry in runs)
         say(f"--agent {plan.agent.name}: the solver deploys {plan.agent.agent_id}, in {solved} of {len(runs)} "
             f"task{'s' if len(runs) != 1 else ''}")
+    if plan.variant is not None:
+        variant = plan.variant.variant
+        say(f"{variant.typed}: {_changed(plan)} written under ids ending in ({variant.label})")
     for line in declare(plan.bundle, declaring):
         say(line)
+    for line in said(plan.lint_findings):
+        say(line)
+
+
+def _changed(plan: Plan) -> str:
+    """How many envs, tasks and evals that --set changes the run writes: ``1 env and 2 tasks``, or ``""``."""
+    counts = Counter(write.kind for write in plan.writes
+                     if isinstance(write.source, ResolvedEntry) and plan.variant.changes(write.kind, write.id))
+    named = [f"{counts[kind]} {noun}{'s' if counts[kind] != 1 else ''}" for kind, noun in (
+        (BundleKind.ENV, "env"), (BundleKind.TASK, "task"), (BundleKind.EVAL, "eval")) if counts[kind]]
+    return " and ".join([", ".join(named[:-1]), named[-1]] if len(named) > 1 else named)
 
 
 def _hint(id_root: str | None) -> Declaring:
@@ -472,16 +576,20 @@ def solver_params(plan: Plan, materialization: Materialization) -> dict[str, dic
     return {task_id: {step_id: dict(choice) for step_id in steps} for task_id, steps in plan.agent.steps.items()}
 
 
-def _overrides(sandbox: str | None, user_model: str | None, judge_model: str | None) -> dict[str, str]:
-    """The run's ``user_overrides``: where everything deploys, and the models the user simulator and judges run on."""
+def _overrides(sandbox: str | None, user_model: str | None, judge_model: str | None,
+               judge_samples: int | None = None, min_judge_agreement: float | None = None) -> dict[str, Any]:
+    """The run's ``user_overrides``: where everything deploys, the models the user simulator and judges run on, how
+    many samples the judges take and how many of them must agree."""
     overrides = sandbox_overrides(sandbox) if sandbox else {}
-    return {**overrides, **{key: value for key, value in (("user_model", user_model), ("judge_model", judge_model))
-                            if value}}
+    overrides.update(role_model_overrides(user_model, judge_model))
+    overrides.update(judge_samples_rule.overrides(judge_samples, min_judge_agreement))
+    return overrides
 
 
 async def _run_all(
-    plan: Plan, to_run: list[tuple[BundleEntry, Task]], model: str | None, overrides: dict[str, str],
+    plan: Plan, to_run: list[tuple[BundleEntry, Task]], model: str | None, overrides: dict[str, Any],
     step_params: Mapping[str, dict], keep: bool, say: Callable[[str], None], interrupts: Interrupts,
+    source: HubSource | None,
 ) -> tuple[TaskRun, ...]:
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
     run_group_id = uuid.uuid4().hex
@@ -500,7 +608,8 @@ async def _run_all(
 
     async def run_one(entry: BundleEntry, task: Task) -> TaskRun:
         tag = f"[{plan.path(entry)}]"
-        metadata = {"run_group_id": run_group_id, "task_id": task.id}
+        metadata = {"run_group_id": run_group_id, "task_id": task.id,
+                    **({SOURCE_KEY: source.to_metadata()} if source else {})}
         user_overrides = {**overrides, **({"step_params": step_params[entry.id]} if entry.id in step_params else {})}
         if user_overrides:
             metadata["user_overrides"] = user_overrides
@@ -512,16 +621,17 @@ async def _run_all(
         me = asyncio.current_task()
         running.add(me)
         began = time.monotonic()
-        error, cancelled = None, False
+        error, cancelled, epoch = None, False, None
         try:
             try:
-                await task.run(
-                    on_step_start=lambda i, total, step, _: say(f"{tag} step {i + 1}/{total} {step.id} ({step.type})"),
-                    on_step_complete=lambda i, total, step, _, seconds: say(
-                        f"{tag} step {i + 1}/{total} {step.id} done in {seconds:.1f}s"),
-                    agent_model=model,
-                    context=context,
-                )
+                with run_progress(lambda line: say(f"{tag} {line}")):
+                    await task.run(
+                        on_step_start=lambda i, total, step, _: say(f"{tag} step {i + 1}/{total} {step.id} ({step.type})"),
+                        on_step_complete=lambda i, total, step, _, seconds: say(
+                            f"{tag} step {i + 1}/{total} {step.id} done in {seconds:.1f}s"),
+                        agent_model=model,
+                        context=context,
+                    )
             except Exception as e:
                 error = e
             except asyncio.CancelledError:
@@ -530,11 +640,12 @@ async def _run_all(
                     raise
                 cancelled = True
             duration = time.monotonic() - began
+            epoch = attempt_epoch(context.instance_id)  # synchronous, so no signal cuts it short
             report = await settle(context, cancelled)
         finally:
             running.discard(me)
             semaphore.release()
-        run = TaskRun(entry, task, context, error, duration, cancelled=cancelled, torn_down=report)
+        run = TaskRun(entry, task, context, error, duration, cancelled=cancelled, torn_down=report, attempt_epoch=epoch)
         say(f"{tag} {run.outcome.value} in {run.duration:.1f}s")
         for sandbox_record, why in (report.failed if report else ()):
             say(f"{tag} couldn't tear down {sandbox_record.sandbox_id}: {why}")

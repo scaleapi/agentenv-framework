@@ -16,10 +16,12 @@ import re
 import uuid
 from collections import deque
 from datetime import datetime, time, timedelta, timezone, tzinfo
+from time import monotonic as _monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+import regex
 from mcp.types import CallToolResult, TextContent
 
 from .clock import ClockError, _advance, _iso, _parse_duration, _parse_rfc3339, _zone
@@ -30,6 +32,11 @@ from .constants import DEFAULT_ROLE, TRIGGER_IN_FLIGHT_STATUSES, TRIGGER_STATUSE
 logger = logging.getLogger(__name__)
 
 _PREDICATE_KEYS = ("regex", "equals", "exists")
+# A predicate's regex is matched against text the agent or an env server chose, on the event loop every caller shares,
+# so each match is bounded: a pattern and the text it reads are capped, and a match that runs out of time matches nothing.
+_MAX_REGEX_LENGTH = 4_096
+_MAX_REGEX_SUBJECT = 1_000_000
+_REGEX_TIMEOUT_S = 0.1
 _WHEN_TYPES = ("action", "state", "time", "website")
 # The provoking-call roots each when.type's templates and `where` read; a website response streams through unread.
 _CTX_ROOTS = {"action": ("args", "result"), "website": ("args",)}
@@ -51,8 +58,13 @@ _CTX_PREFIXES = ("args", "result")
 _BARRIER_AT = ("provoking_call",)
 _BARRIER_KEYS = ("at", "timeout_seconds")
 _DROP = object()  # an unresolved `${x?}` used as a whole value: drop the key / element
-# Real seconds between re-reads of the clock while waiting out virtual time, so a rate change, re-arm or clear is followed.
+# Real seconds between re-reads of the clock while waiting out virtual time, so a change made other than through the
+# gateway's clock routes (which wake the waits: clock_changed) is followed.
 _VIRTUAL_RECHECK_S = 5.0
+# The clock's resolution: virtual times are microseconds.
+_VIRTUAL_RESOLUTION_S = 1e-6
+# Seconds an executor call waits to connect, and for a task poll's answer.
+_EXECUTOR_HTTP_TIMEOUT_S = 30.0
 # An allowlist, not a size bound: identifier/metadata keys only, since bodies and addresses are PII.
 _ECHO_KEYS = frozenset({
     "action", "createdTime", "fileName", "kind", "mimeType", "modifiedTime", "name", "role",
@@ -61,8 +73,12 @@ _ECHO_KEYS = frozenset({
 _ECHO_ID_RE = re.compile(r"(?:^id|Id|_id)$")  # id, fileId, documentId, email_id, …
 _ECHO_VALUE_MAX = 200  # chars; an allowlisted scalar longer than this is a payload wearing an id's name
 _ECHO_DIGEST_CHARS = 16
+_ECHO_ARGS_MAX_CHARS = 4096  # JSON chars; a provoking call's echo past this is recorded as its args' shape alone
+_ECHO_ARGS_MAX_VALUES = 256  # a provoking call's args holding more values are shaped without building their echo
 
 # Firing-log event vocabulary (the GET /triggers/state contract); _emit rejects anything not here.
+# `provoking` is {tool, role, args} for a tool call, {source: "website", app, method, path, status, role}
+# for a website request, or {source: "clock"} for a time trigger.
 _EVENT_KINDS = frozenset({
     "added", "removed",               # registration lifecycle
     "detected",                       # a trigger's condition matched
@@ -130,7 +146,11 @@ def _as_text(value: Any) -> str:
 
 def _eval_predicate(pred: dict, value: Any) -> bool:
     if "regex" in pred:
-        return re.search(pred["regex"], _as_text(value)) is not None
+        try:
+            return regex.search(pred["regex"], _as_text(value)[:_MAX_REGEX_SUBJECT], timeout=_REGEX_TIMEOUT_S) is not None
+        except TimeoutError:
+            logger.warning(f"trigger regex {pred['regex'][:80]!r} ran past {_REGEX_TIMEOUT_S}s; it matches nothing")
+            return False
     if "equals" in pred:
         return value == pred["equals"]
     non_empty = value is not None and value != "" and value != []
@@ -307,6 +327,27 @@ def _echo_args(value: Any, key: str | None = None) -> Any:
     return _shape(value)
 
 
+def _echo_call_args(arguments: dict) -> Any:
+    """A provoking call's args as its events carry them: `_echo_args`, or only their shape when that echo is too large."""
+    if _holds_more_than(arguments, _ECHO_ARGS_MAX_VALUES):
+        return _shape(arguments)
+    echo = _echo_args(arguments)
+    return echo if len(json.dumps(echo)) <= _ECHO_ARGS_MAX_CHARS else _shape(arguments)
+
+
+def _holds_more_than(value: Any, limit: int) -> bool:
+    """Whether ``value`` nests more than ``limit`` values, counting no further than ``limit``."""
+    pending, count = [value], 1
+    while pending:
+        node = pending.pop()
+        children = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+        count += len(children)
+        if count > limit:
+            return True
+        pending.extend(children)
+    return False
+
+
 def _strings(value: Any) -> list[str]:
     """Every string anywhere in an args structure, so the two placeholder scans share one walk."""
     if isinstance(value, dict):
@@ -365,9 +406,11 @@ def _validate_predicate(pred: Any, where: str) -> None:
     if not isinstance(pred, dict) or sum(k in pred for k in _PREDICATE_KEYS) != 1:
         raise TriggerError(f"{where}: predicate must have exactly one of {_PREDICATE_KEYS}")
     if "regex" in pred:
+        if not isinstance(pred["regex"], str) or len(pred["regex"]) > _MAX_REGEX_LENGTH:
+            raise TriggerError(f"{where}: regex must be a string of at most {_MAX_REGEX_LENGTH} characters")
         try:
-            re.compile(pred["regex"])
-        except re.error as e:
+            regex.compile(pred["regex"])
+        except regex.error as e:
             raise TriggerError(f"{where}: invalid regex: {e}")
     if "exists" in pred and not isinstance(pred["exists"], bool):
         raise TriggerError(f"{where}: exists must be a boolean")
@@ -402,7 +445,7 @@ class TriggerEngine:
     def __init__(self, gateway):
         self._gw = gateway
         self._executors: dict[str | None, dict] = {}  # `executor` under None, `executors` by name
-        self._in_flight: dict[str, list[dict]] = {}  # executor role -> the fires it is realizing, for attribution
+        self._in_flight: dict[str, list[dict]] = {}  # executor role -> the fires it is realizing: cause and calls made
         self._watch_roles: set[str] = set()
         self._config_set = False
         self._triggers: dict[str, dict] = {}
@@ -415,7 +458,12 @@ class TriggerEngine:
         self._driver_task: asyncio.Task | None = None
         self._driver_interval = 1.0  # real seconds between autonomous time-trigger polls
         self._time_trigger_gate = asyncio.Event()  # parks the driver while no time-trigger is armed
-        self._clock_moved = asyncio.Event()  # set, and replaced, when an advance moves the clock under waiting actions
+        self._clock_moved = asyncio.Event()  # set, and replaced, when the clock changes under waiting actions
+        # Opt-in settings (`config`), off by default so a registration behaves as it always has.
+        self._concurrent_fires = False  # a contact-reply trigger's repeat fires run side by side instead of queueing
+        # One turn at a time per executor conversation (its URL and context id): fires of one trigger running side by
+        # side would otherwise resume the same session at once.
+        self._executor_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     def register(self, body: Any) -> dict:
         """Additively add each trigger by id (idempotent upsert; conflicting id or bad shape -> 400); watch_roles and
@@ -457,13 +505,17 @@ class TriggerEngine:
         self._executors = executors
         self._config_set = True
         for tid, spec in to_add:
+            # `running` counts its fires in flight, `alongside` holds those run beside the first (concurrent_fires),
+            # `waits` each fire waiting out a delay or its executor's hours, `calls` each executor call in progress,
+            # `recheck` the write that asked a state check under way to run again.
             self._triggers[tid] = {"spec": spec, "status": "armed", "detected_at": None,
-                                   "fired_at": None, "evaluating": False,
+                                   "fired_at": None, "evaluating": False, "recheck": None,
                                    "next_mark": None, "resolved": False, "fire_count": 0,
                                    "failure_count": 0, "last_failure_at": None,
                                    "rng": _make_rng(spec), "mark_gen": None,
                                    "pending": deque(), "task": None, "delay_rngs": _delay_rngs(spec),
-                                   "attempts": 0, "waiting": False, "resumes": None, "hours": None}
+                                   "attempts": 0, "waiting": False, "running": 0, "alongside": set(),
+                                   "waits": {}, "calls": []}
             self._emit("added", tid)
         self._recompute_time_flag()
         return {"ok": True, "added": batch_order, "all": list(self._triggers)}
@@ -510,8 +562,9 @@ class TriggerEngine:
         for tid in ids:
             trig = self._triggers.pop(tid, None)
             if trig is not None:
-                if trig["task"] is not None:
-                    trig["task"].cancel()  # a fire waiting out a delay or hours would otherwise still act
+                for task in [trig["task"], *trig["alongside"]]:
+                    if task is not None:
+                        task.cancel()  # a fire waiting out a delay or hours would otherwise still act
                 removed.append(tid)
                 self._emit("removed", tid)
         self._recompute_time_flag()
@@ -531,8 +584,33 @@ class TriggerEngine:
         self._in_flight = {}
         self._config_set = False
         self._readonly_tools = None
+        self._concurrent_fires = False
+        self._executor_locks = {}
         self._recompute_time_flag()
         return {"ok": True}
+
+    def config(self, body: Any) -> dict:
+        """Set the engine's opt-in settings, each off unless the body sets it (an omitted one resets): with
+        ``concurrent_fires``, each further call that provokes a repeat trigger already firing starts its own fire at
+        once, side by side, instead of queueing behind the one running, when every action of the trigger is a contact's
+        reply (``nl``) or a notification (``notify``); any other trigger still queues, since its tool actions may read
+        and then write the same rows. A queued fire draws its delay only when its turn comes, and state shows no due
+        time for it, so a quick reply queued behind a slow one would wait out the slow one's delay too.
+        Fires of one trigger side by side still take turns on its executor conversation (``_executor_turn``).
+        ``clear`` resets it."""
+        if not isinstance(body, dict):
+            raise TriggerError("body must be a JSON object")
+        unknown = sorted(set(body) - {"concurrent_fires"})
+        if unknown:
+            raise TriggerError(f"unknown setting(s) {unknown}; expected concurrent_fires")
+        concurrent = body.get("concurrent_fires", False)
+        if not isinstance(concurrent, bool):
+            raise TriggerError(f"concurrent_fires must be true or false (got {concurrent!r})")
+        self._concurrent_fires = concurrent
+        return {"ok": True, **self._settings()}
+
+    def _settings(self) -> dict:
+        return {"concurrent_fires": self._concurrent_fires}
 
     def _recompute_time_flag(self) -> None:
         # "firing" counts: a recurrence mid-fire returns to "armed" and still needs the driver.
@@ -713,7 +791,8 @@ class TriggerEngine:
         _normalize_provoked_when(when, tid)
 
     def _normalize_website_when(self, when: dict, tid: str) -> None:
-        """Validate a website `when`: a known app, upper-cased method, `path`/`status` predicates, `where`, `repeat`."""
+        """Validate a website `when`: a known app, upper-cased method, the `op` (a route the site's card names),
+        `path`/`status` predicates, `where`, `repeat`."""
         w = f"trigger '{tid}'"
         app = when.get("app")
         if not isinstance(app, str) or not app:
@@ -726,6 +805,17 @@ class TriggerEngine:
             raise TriggerError(f"{w}: when.method must be a non-empty HTTP method, e.g. 'POST'")
         else:
             when["method"] = when["method"].strip().upper()
+        if when.get("op") is None:
+            when.pop("op", None)
+        elif not isinstance(when["op"], str) or not when["op"]:
+            raise TriggerError(f"{w}: when.op must be a non-empty string naming one of the website's routes")
+        else:
+            names = self._gw.website_route_names(app)
+            if names is None:
+                raise TriggerError(f"{w}: when.op names a route of website {app!r}, whose card the gateway could not "
+                                   "read; match its path instead")
+            if when["op"] not in names:
+                raise TriggerError(f"{w}: when.op names no route of website {app!r} (routes: {sorted(names)})")
         for key in ("path", "status"):
             if when.get(key) is None:
                 when.pop(key, None)
@@ -859,10 +949,19 @@ class TriggerEngine:
         resumes = {tid: self._resumes_at(t) for tid, t in self._triggers.items()}
         upcoming = [self._upcoming_mark(t) for t in self._triggers.values()] + list(resumes.values())
         next_event = min((at for at in upcoming if at is not None), default=None)
+        now = _monotonic()
         return {
             "config": {"watch_roles": sorted(self._watch_roles),
                        "executor_configured": None in self._executors,
-                       "executors": sorted(n for n in self._executors if n is not None)},
+                       "executors": sorted(n for n in self._executors if n is not None),
+                       # Each executor's time limit (``name`` null for the unnamed one), for a harness that waits on
+                       # its calls.
+                       "executor_timeouts": [{"name": n, "timeout_seconds": e["timeout_seconds"]}
+                                             for n, e in sorted(self._executors.items(), key=lambda i: i[0] or "")]},
+            "settings": self._settings(),  # what `config` set
+            # `running` counts a trigger's fires in flight, `waits` says when each of them waiting out a delay or its
+            # executor's hours goes on, and `executor_calls` lists each call to an executor in progress, with the
+            # seconds left of its time limit; `waiting` and `resumes_at` sum `waits` up.
             "triggers": [
                 {"id": tid, "type": t["spec"]["when"]["type"],
                  "when": {k: t["spec"]["when"][k] for k in _WHEN_SUMMARY_KEYS if k in t["spec"]["when"]},
@@ -870,9 +969,14 @@ class TriggerEngine:
                  "fired_at": t["fired_at"], "fire_count": t["fire_count"],
                  "failure_count": t["failure_count"], "last_failure_at": t["last_failure_at"],
                  "barrier": t["spec"].get("barrier"),
-                 "pending": len(t["pending"]), "waiting": t["waiting"], "evaluating": t["evaluating"],
+                 "pending": len(t["pending"]), "waiting": bool(t["waits"]), "evaluating": t["evaluating"],
                  "resumes_at": _iso(resumes[tid]) if resumes[tid] else None,
-                 "next_mark": _iso(t["next_mark"]) if t["next_mark"] else None}
+                 "next_mark": _iso(t["next_mark"]) if t["next_mark"] else None,
+                 "running": t["running"],
+                 "waits": sorted(({"resumes_at": _iso(at) if (at := self._wait_resumes(w)) else None}
+                                  for w in t["waits"].values()), key=lambda w: w["resumes_at"] or ""),
+                 "executor_calls": [{"executor": c["executor"], "action_index": c["action_index"],
+                                     "seconds_left": round(max(0.0, c["deadline"] - now), 1)} for c in t["calls"]]}
                 for tid, t in self._triggers.items()
             ],
             "next_event_at": _iso(next_event) if next_event else None,
@@ -888,6 +992,9 @@ class TriggerEngine:
         hold the call for: the widest of their timeouts, counting an omitted one as the gateway
         default so a neighbour's tighter ask cannot cut it short.
         """
+        for fire in self._in_flight.get(role, ()):  # an executor's call counts toward the fires it is realizing
+            counts = fire["failed_calls" if getattr(result, "isError", False) else "calls"]
+            counts[name] = counts.get(name, 0) + 1
         provokable = [(tid, trig) for tid, trig in self._triggers.items() if self._provoked_by(trig, role)]
         if not provokable:
             return [], None
@@ -899,7 +1006,7 @@ class TriggerEngine:
             return [], None
         data = _result_data(result)
         ctx = {"args": arguments, "result": data}
-        provoking = {"tool": name, "role": role}
+        provoking = {"tool": name, "role": role, "args": _echo_call_args(arguments)}
         # Before detection, so the call that sets off a deadline's anchor can't also be the call that cancels it.
         for tid, trig in provokable:
             when = trig["spec"]["when"]
@@ -921,17 +1028,18 @@ class TriggerEngine:
         return pending, timeout_s
 
     def on_website_request(self, role: str, app: str, method: str, path: str, status: int,
-                           args: dict) -> tuple[list[asyncio.Task], float | None]:
-        """Detection hook for an answered website request, before its response goes out; returns what on_tool_call does."""
+                           args: dict, op: str | None = None) -> tuple[list[asyncio.Task], float | None]:
+        """Detection hook for an answered website request, before its response goes out, `op` naming the route of
+        the site's card it reached; returns what on_tool_call does."""
         provokable = [(tid, trig) for tid, trig in self._triggers.items() if self._provoked_by(trig, role)]
         if not provokable:
             return [], None
         if self._has_time_triggers:
             self._eval_time_triggers()
-        request = {"app": app, "method": method, "path": path, "status": status}
+        request = {"app": app, "method": method, "path": path, "status": status, **({"op": op} if op else {})}
         provoking = {"source": "website", **request, "role": role}
         matched = [(tid, trig) for tid, trig in provokable
-                   if _website_matches(trig["spec"]["when"], app, method, path, status)]
+                   if _website_matches(trig["spec"]["when"], app, method, path, status, op)]
         pending, timeout_s = self._detect(matched, provoking, {"args": args, "request": request})
         if method not in _SAFE_METHODS and status < 400:
             self._reevaluate_states(provokable, provoking)
@@ -958,15 +1066,23 @@ class TriggerEngine:
         return pending, timeout_s
 
     def _reevaluate_states(self, provokable: list[tuple[str, dict]], provoking: dict) -> None:
+        """Each armed state trigger ``provoking`` can provoke checked: once more after the check under way, which may
+        have read the state from before this write, when one is."""
         for tid, trig in provokable:
-            if trig["status"] == "armed" and trig["spec"]["when"]["type"] == "state" and not trig["evaluating"]:
-                trig["evaluating"] = True
-                self._schedule(self._eval_state(tid, trig, provoking))
+            if trig["status"] != "armed" or trig["spec"]["when"]["type"] != "state":
+                continue
+            if trig["evaluating"]:
+                trig["recheck"] = provoking
+                continue
+            trig["evaluating"] = True
+            self._schedule(self._eval_state(tid, trig, provoking))
 
-    def may_hold_website_request(self, role: str, app: str, method: str, path: str, status: int) -> bool:
+    def may_hold_website_request(self, role: str, app: str, method: str, path: str, status: int,
+                                 op: str | None = None) -> bool:
         """Whether a `provoking_call` barrier could hold this website request: a matcher check, `where` and status aside."""
         return any((trig["spec"].get("barrier") or {}).get("at") == "provoking_call" and self._provoked_by(trig, role)
-                   and _website_matches(trig["spec"]["when"], app, method, path, status) for trig in self._triggers.values())
+                   and _website_matches(trig["spec"]["when"], app, method, path, status, op)
+                   for trig in self._triggers.values())
 
     @property
     def has_website_triggers(self) -> bool:
@@ -992,8 +1108,17 @@ class TriggerEngine:
     def _mark_detected(self, tid: str, trig: dict, provoking: dict, ctx: dict | None = None) -> asyncio.Task | None:
         ctx = ctx if ctx is not None else {}
         since = self._gw._clock.elapsed()  # a delay runs from the provoking call, not from when its turn comes
+        if trig["status"] in TRIGGER_IN_FLIGHT_STATUSES and self._concurrent_fires and _replies_only(trig["spec"]):
+            # Mid-fire, side by side: this call's fire starts now, so a quick reply doesn't wait behind a slow one.
+            self._emit("detected", tid, provoking=provoking, alongside=trig["running"])
+            task = self._start_fire(trig, lambda ticket: self._fire_alongside(tid, trig, ctx, since, ticket))
+            task.set_name(tid)
+            trig["alongside"].add(task)
+            task.add_done_callback(trig["alongside"].discard)
+            return task
         if trig["status"] in TRIGGER_IN_FLIGHT_STATUSES:
-            # Mid-fire: queue it; the running fire drains the queue before it settles.
+            # Mid-fire: queue it; the running fire drains the queue before it settles, or, when only fires run side by
+            # side are left (concurrent_fires turned off meanwhile), the last of them to end starts one that does.
             trig["pending"].append((ctx, since))
             trig["status"] = "queued"
             self._emit("detected", tid, provoking=provoking, queued=len(trig["pending"]))
@@ -1001,7 +1126,7 @@ class TriggerEngine:
         trig["status"] = "firing"
         trig["detected_at"] = _now()
         self._emit("detected", tid, provoking=provoking)
-        trig["task"] = self._schedule(self._fire(tid, trig, ctx, since))
+        trig["task"] = self._start_fire(trig, lambda ticket: self._fire(tid, trig, ctx, since, ticket))
         trig["task"].set_name(tid)
         return trig["task"]
 
@@ -1049,11 +1174,18 @@ class TriggerEngine:
         due = self._eval_time_triggers()
         now = self._gw._clock.now()
         ended = [tid for tid, t in self._triggers.items()
-                 if now is not None and (at := self._resumes_at(t)) is not None and at <= now
-                 and (t["hours"] is None or _next_opening(now, t["hours"]) is None)]
+                 if now is not None and any((at := self._wait_resumes(w)) is not None and at <= now
+                                            and (w["hours"] is None or _next_opening(now, w["hours"]) is None)
+                                            for w in t["waits"].values())]
+        self.clock_changed()
+        return list(dict.fromkeys(due + ended))
+
+    def clock_changed(self) -> None:
+        """Wake the actions waiting out virtual time to read the clock again, after it jumps, is re-armed, changes rate
+        or is cleared: one napping on a frozen clock would otherwise see it run again only at its next recheck, up to
+        _VIRTUAL_RECHECK_S real seconds (minutes of virtual time) late."""
         self._clock_moved.set()
         self._clock_moved = asyncio.Event()
-        return list(dict.fromkeys(due + ended))
 
     def _resolve_first_mark(self, trig: dict, now: datetime) -> None:
         """Stamp the first mark for a non-anchored time-trigger; event-anchored ones wait for _resolve_dependents."""
@@ -1092,8 +1224,14 @@ class TriggerEngine:
         return None if mark is None or (until is not None and mark > until) else mark
 
     def _resumes_at(self, trig: dict) -> datetime | None:
-        """When a fire waiting out a delay or its executor's hours goes on, in virtual time; None when none waits."""
-        resumes = trig["resumes"]
+        """When the first of its fires waiting out a delay or its executor's hours goes on, in virtual time; None when
+        none waits."""
+        return min((at for w in trig["waits"].values() if (at := self._wait_resumes(w)) is not None), default=None)
+
+    def _wait_resumes(self, wait: dict) -> datetime | None:
+        """When one waiting fire goes on, in virtual time: its delay's end (a Clock.elapsed() reading) or its
+        executor's next opening."""
+        resumes = wait["resumes"]
         if resumes is None or isinstance(resumes, datetime):
             return resumes
         return self._gw._clock.at_elapsed(resumes)
@@ -1171,9 +1309,11 @@ class TriggerEngine:
         # first/last only: a burst can carry _MAX_CATCHUP marks, each with its own `fired` event.
         self._emit("detected", tid, provoking=provoking, due=len(marks), capped=capped,
                    first_mark=_iso(marks[0]), last_mark=_iso(marks[-1]))
-        trig["task"] = self._schedule(self._fire_time(tid, trig, marks, capped, terminated))
+        trig["task"] = self._start_fire(trig, lambda ticket: self._fire_time(tid, trig, marks, capped, terminated,
+                                                                             ticket))
 
-    async def _fire_time(self, tid: str, trig: dict, marks: list[datetime], capped: bool, terminated: bool) -> None:
+    async def _fire_time(self, tid: str, trig: dict, marks: list[datetime], capped: bool, terminated: bool,
+                         ticket: dict) -> None:
         """Run the actions once per due mark, then re-arm (recurring) or retire (one-shot / terminated)."""
         try:
             await self._gw._log_event({"event_type": "trigger_fired", "source": "trigger_engine", "trigger_id": tid})
@@ -1184,8 +1324,9 @@ class TriggerEngine:
             sinces = [elapsed - (max(0.0, (now - mark).total_seconds()) if now is not None else 0.0) for mark in marks]
             for mark, since in zip(marks, sinces):
                 trig["attempts"] += 1
+                fire = trig["attempts"]
                 for index, action in enumerate(trig["spec"]["actions"]):
-                    if not await self._run_action(tid, trig, index, action, {}, since):
+                    if not await self._run_action(tid, trig, index, action, {}, since, fire=fire):
                         trig["status"] = "failed"
                         trig["next_mark"] = None
                         self._emit("failed", tid, action_index=index)
@@ -1201,6 +1342,7 @@ class TriggerEngine:
             self._emit("failed", tid, detail=str(e)[:300])
             return
         finally:
+            _uncount(trig, ticket)
             self._recompute_time_flag()  # a terminated trigger lets the driver park again
         self._resolve_dependents(tid)  # success-only, outside the try (see _fire)
 
@@ -1221,8 +1363,23 @@ class TriggerEngine:
             self._readonly_tools = readonly
         return name in self._readonly_tools
 
+    def _start_fire(self, trig: dict, run) -> asyncio.Task:
+        """Schedule ``run(ticket)``, one fire of ``trig``, counted in its ``running`` from now, so state shows it at work
+        before its task first runs. The fire's ``finally`` uncounts it (``_uncount``); one cancelled before it began
+        is uncounted when its task ends."""
+        ticket = {"counted": False}
+        task = self._schedule(run(ticket))  # counted only once it exists, so a schedule that raises leaves no count
+        trig["running"] += 1
+        ticket["counted"] = True
+        task.add_done_callback(lambda _: _uncount(trig, ticket))
+        return task
+
     def _schedule(self, coro) -> asyncio.Task:
-        task = asyncio.get_running_loop().create_task(coro)
+        try:
+            task = asyncio.get_running_loop().create_task(coro)
+        except BaseException:
+            coro.close()  # never awaited: closed, so it doesn't warn
+            raise
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
@@ -1248,15 +1405,27 @@ class TriggerEngine:
         return event
 
     async def _eval_state(self, tid: str, trig: dict, provoking: dict) -> None:
+        """``trig``'s check, run again while a write asked for it as it ran and it hasn't matched; a match is
+        detected as the write that asked for that check's. A trigger removed meanwhile, or replaced by one of its id,
+        is neither checked again nor detected."""
         try:
-            matched = await self._run_check(trig["spec"]["when"]["check"])
-        except Exception as e:
-            self._emit("eval_error", tid, detail=str(e)[:300])
-            matched = False
+            while True:
+                provoking, trig["recheck"] = trig["recheck"] or provoking, None
+                try:
+                    matched = await self._run_check(trig["spec"]["when"]["check"])
+                except Exception as e:
+                    self._emit("eval_error", tid, detail=str(e)[:300])
+                    matched = False
+                if matched or trig["recheck"] is None or not self._armed(tid, trig):
+                    break
         finally:
-            trig["evaluating"] = False
-        if matched and trig["status"] == "armed":
+            trig["evaluating"], trig["recheck"] = False, None
+        if matched and self._armed(tid, trig):
             self._mark_detected(tid, trig, provoking)
+
+    def _armed(self, tid: str, trig: dict) -> bool:
+        """Whether ``trig`` is still the engine's trigger ``tid``, and armed."""
+        return self._triggers.get(tid) is trig and trig["status"] == "armed"
 
     async def _run_check(self, check: dict, ctx: dict | None = None, role: str | None = None) -> bool:
         bindings: dict[str, Any] = {}
@@ -1281,7 +1450,8 @@ class TriggerEngine:
 
     async def _internal_call(self, tool_name: str, arguments: dict, role: str | None = None) -> CallToolResult:
         """A child call stamped as `role` when one is given (a tool action's `as`); the pin otherwise. Gateway-native
-        tools have no child and no identity, so the role is ignored there."""
+        tools have no child and no identity, so the role is ignored there. A call its result defers is made but, as this
+        call itself, reported to no trigger."""
         gw = self._gw
         await gw._ensure_tools_discovered()
         server_url = gw._tool_server_urls.get(tool_name)
@@ -1295,54 +1465,91 @@ class TriggerEngine:
             text = result if isinstance(result, str) else json.dumps(result, default=str)
             return CallToolResult(content=[TextContent(type="text", text=text)], isError=False)
         caller = Caller(role=role) if role is not None else None
-        return await gw._call_child_tool(server_url, tool_name, arguments, caller=caller)
+        return await gw._call_child_tool(server_url, tool_name, arguments, caller=caller, report=False)
 
-    async def _fire(self, tid: str, trig: dict, ctx: dict, since: float) -> None:
+    async def _fire(self, tid: str, trig: dict, ctx: dict, since: float, ticket: dict) -> None:
         """Run the actions for one provoking call, then drain any calls queued while firing (repeat
         triggers). A failure always re-arms: a mirror states a standing invariant, so one transient
         error must not silence it for the rest of the run. Ends armed or fired (one-shot success)."""
-        spec = trig["spec"]
-        repeat = bool(spec["when"].get("repeat"))
+        repeat = bool(trig["spec"]["when"].get("repeat"))
+        outcome: str | None = None  # the status a normal end leaves
         try:
             while True:
-                ok = True
-                trig["attempts"] += 1
-                try:
-                    await self._gw._log_event({"event_type": "trigger_fired", "source": "trigger_engine", "trigger_id": tid,
-                                               "provoking_tool": (ctx.get("args") is not None and spec["when"].get("tool")) or None,
-                                               **({"provoking_request": ctx["request"]} if "request" in ctx else {})})
-                    for index, action in enumerate(spec["actions"]):
-                        if not await self._run_action(tid, trig, index, action, ctx, since):
-                            ok = False
-                            self._emit("failed", tid, action_index=index)
-                            break
-                    if ok:
-                        trig["fire_count"] += 1
-                        trig["fired_at"] = _now()
-                        self._emit("fired", tid, fire_count=trig["fire_count"])
-                except Exception as e:
-                    logger.exception(f"trigger '{tid}' firing failed")
-                    ok = False
-                    self._emit("failed", tid, detail=str(e)[:300])
-                if ok:
-                    self._resolve_dependents(tid)  # success-only, outside the try so it can't flip a fired trigger to failed
+                ok = await self._fire_once(tid, trig, ctx, since)
                 if trig["pending"]:
                     ctx, since = trig["pending"].popleft()
                     trig["status"] = "firing"
                     trig["detected_at"] = _now()
                     continue
-                trig["status"] = "armed" if (repeat or not ok) else "fired"
+                outcome = "armed" if (repeat or not ok) else "fired"
                 return
         finally:
-            # An abnormal exit must not wedge the trigger in firing/queued, nor drop its queue silently; a trigger removed
-            # or cleared meanwhile is gone, and has nothing left to report.
-            if trig["status"] in TRIGGER_IN_FLIGHT_STATUSES and self._triggers.get(tid) is trig:
-                self._emit("failed", tid, detail="firing did not settle", dropped=len(trig["pending"]))
-                trig["status"] = "armed"
-                trig["pending"].clear()
+            _uncount(trig, ticket)
             trig["task"] = None
+            self._settle_status(tid, trig, outcome)
 
-    async def _run_action(self, tid: str, trig: dict, index: int, action: dict, ctx: dict, since: float) -> bool:
+    async def _fire_alongside(self, tid: str, trig: dict, ctx: dict, since: float, ticket: dict) -> None:
+        """One fire of a repeat trigger run beside its others (``concurrent_fires``); the last of them to end re-arms
+        it, as a repeat trigger always ends armed."""
+        try:
+            await self._fire_once(tid, trig, ctx, since)
+        finally:
+            _uncount(trig, ticket)
+            self._settle_status(tid, trig, "armed")
+
+    def _settle_status(self, tid: str, trig: dict, outcome: str | None) -> None:
+        """A fire of ``tid`` ended, normally (leaving ``outcome``) or not (None); the last of its fires to end sets its
+        status. An abnormal exit must not wedge the trigger in firing/queued, nor drop its queue silently; a trigger
+        removed or cleared meanwhile is gone, and has nothing left to report."""
+        if trig["running"] or trig["status"] not in TRIGGER_IN_FLIGHT_STATUSES:
+            return
+        if outcome is not None and trig["pending"] and trig["task"] is None and self._triggers.get(tid) is trig:
+            # Calls queued while only fires side by side ran (concurrent_fires turned off meanwhile): none of those
+            # drains a queue, so a fire that does starts now rather than leave them stranded.
+            ctx, since = trig["pending"].popleft()
+            trig["status"] = "firing"
+            trig["detected_at"] = _now()
+            trig["task"] = self._start_fire(trig, lambda ticket: self._fire(tid, trig, ctx, since, ticket))
+            trig["task"].set_name(tid)
+            return
+        if outcome is not None:
+            trig["status"] = outcome
+        elif self._triggers.get(tid) is trig:
+            self._emit("failed", tid, detail="firing did not settle", dropped=len(trig["pending"]))
+            trig["status"] = "armed"
+            trig["pending"].clear()
+
+    async def _fire_once(self, tid: str, trig: dict, ctx: dict, since: float) -> bool:
+        """Run the actions once for one provoking call; whether they all went through."""
+        spec = trig["spec"]
+        ok = True
+        trig["attempts"] += 1
+        fire = trig["attempts"]  # this fire's number, read now: fires side by side move `attempts` on meanwhile
+        try:
+            await self._gw._log_event({"event_type": "trigger_fired", "source": "trigger_engine", "trigger_id": tid,
+                                       "provoking_tool": (ctx.get("args") is not None and spec["when"].get("tool")) or None,
+                                       **({"provoking_request": ctx["request"]} if "request" in ctx else {})})
+            for index, action in enumerate(spec["actions"]):
+                if not await self._run_action(tid, trig, index, action, ctx, since, fire=fire):
+                    ok = False
+                    self._emit("failed", tid, action_index=index)
+                    break
+            if ok:
+                trig["fire_count"] += 1
+                trig["fired_at"] = _now()
+                self._emit("fired", tid, fire_count=trig["fire_count"])
+        except Exception as e:
+            logger.exception(f"trigger '{tid}' firing failed")
+            ok = False
+            self._emit("failed", tid, detail=str(e)[:300])
+        if ok:
+            self._resolve_dependents(tid)  # success-only, outside the try so it can't flip a fired trigger to failed
+        return ok
+
+    async def _run_action(self, tid: str, trig: dict, index: int, action: dict, ctx: dict, since: float,
+                          fire: int | None = None) -> bool:
+        """Run one action of ``tid``'s fire number ``fire`` (its ``attempts`` when not given); whether it went
+        through."""
         if "delay" in action:
             await self._delay(tid, trig, index, action, since)
         changelog_before = self._gw._query_changelog_id()
@@ -1393,9 +1600,12 @@ class TriggerEngine:
                     detail = {"notify": action["channel"], "to": note["to"], "notification_id": note["id"],
                               "text_len": len(text)}
             else:
-                if not await self._run_nl(tid, trig, index, action, ctx):
+                done = await self._run_nl(tid, trig, index, action, ctx, fire=fire)
+                if done is None:
                     return False
-                detail = {"nl": action["instruction"][:120], **_named_executor(action)}
+                detail = {"nl": action["instruction"][:120], **_named_executor(action), "calls": done["calls"],
+                          **({"failed_calls": done["failed_calls"]} if done["failed_calls"] else {}),
+                          **({"calls_shared_with": sorted(done["shared_with"])} if done["shared_with"] else {})}
             if "verify" in action and action["type"] != "nl":
                 # only an action's own verify inherits its `as`; when.check state probes read as the pin
                 if not await self._run_verify(tid, index, action["verify"], ctx, role=action.get("as")):
@@ -1417,38 +1627,65 @@ class TriggerEngine:
         self._emit("verify_failed", tid, action_index=index)
         return False
 
-    async def _run_nl(self, tid: str, trig: dict, index: int, action: dict, ctx: dict | None = None) -> bool:
+    async def _run_nl(self, tid: str, trig: dict, index: int, action: dict, ctx: dict | None = None,
+                      fire: int | None = None) -> dict | None:
+        """Fire number ``fire`` (``attempts`` when not given) with the calls its executor made for it, by tool, or None
+        when the action failed."""
         instruction = action["instruction"]
         named = _named_executor(action)
         executor = self._executors.get(action.get("executor"))
         if executor is not None and "hours" in executor:
             await self._await_hours(tid, trig, index, executor["hours"], named)
-        cause = {"trigger_id": tid, "action_index": index, "fire": trig["attempts"]}
-        causes = self._in_flight.setdefault(executor["role"], []) if executor is not None else []
-        causes.append(cause)
-        try:
-            for attempt in (1, 2):
-                reply = await self._call_executor(executor, instruction, context_id=f"trigger-{tid}")
-                if reply is None:
-                    self._emit("action_failed", tid, action_index=index,
-                               detail=f"executor attempt {attempt} did not complete", **named)
-                    return False
-                if "verify" not in action:
-                    return True
-                if await self._run_verify(tid, index, action["verify"], ctx):
-                    return True
-                if attempt == 1:
-                    instruction = (f"{action['instruction']}\n\nYour previous attempt did not pass verification — "
-                                   f"the expected change is not observable in the environment. Do it again exactly as described.")
-        finally:
-            causes.remove(cause)
+        done = _in_flight_fire({"trigger_id": tid, "action_index": index,
+                                "fire": trig["attempts"] if fire is None else fire})
+        for attempt in (1, 2):
+            reply = await self._executor_turn(tid, trig, index, action.get("executor"), executor, instruction, done)
+            if reply is None:
+                self._emit("action_failed", tid, action_index=index,
+                           detail=f"executor attempt {attempt} did not complete", **named)
+                return None
+            if "verify" not in action:
+                return done
+            if await self._run_verify(tid, index, action["verify"], ctx):
+                return done
+            if attempt == 1:
+                instruction = (f"{action['instruction']}\n\nYour previous attempt did not pass verification — "
+                               f"the expected change is not observable in the environment. Do it again exactly as described.")
         self._emit("action_failed", tid, action_index=index, detail="verification failed after retry", **named)
-        return False
+        return None
+
+    async def _executor_turn(self, tid: str, trig: dict, index: int, name: str | None, executor: dict | None,
+                             instruction: str, fire: dict) -> str | None:
+        """One call to the executor, listed in the trigger's ``calls`` with the end of its time limit while it runs.
+
+        Calls in one conversation (the executor's URL and the trigger's context id) take turns: fires of one trigger
+        running side by side (``concurrent_fires``) wait for each other here, by design, so two turns never resume the
+        executor's session (a Claude Code conversation, say) at once; only their delays and hours run side by side.
+        ``fire`` (``_in_flight_fire``) is counted as being realized only while its call runs, so the calls the executor
+        makes for another fire while this one waits for its turn are never credited to this one."""
+        context_id = f"trigger-{tid}"
+        if executor is None:
+            return await self._call_executor(executor, instruction, context_id=context_id)
+        timeout = executor["timeout_seconds"]
+        lock = self._executor_locks.setdefault((executor["a2a_url"], context_id), asyncio.Lock())
+        async with lock:
+            fires = self._in_flight.setdefault(executor["role"], [])
+            for other in fires:  # an executor's calls carry only its role, so fires it realizes at once share counts
+                other["shared_with"].add(tid)
+                fire["shared_with"].add(other["cause"]["trigger_id"])
+            fires.append(fire)
+            call = {"executor": name, "action_index": index, "deadline": _monotonic() + timeout}
+            trig["calls"].append(call)
+            try:
+                return await self._call_executor(executor, instruction, context_id=context_id)
+            finally:
+                trig["calls"].remove(call)
+                fires.remove(fire)
 
     def caused_by(self, role: str) -> list[dict]:
         """The fires in flight for the executor with ``role``, all of them when several overlap; its tool calls are
         attributed to them. A fire is the trigger's n-th, failed ones counted."""
-        return list(self._in_flight.get(role, ()))
+        return [fire["cause"] for fire in self._in_flight.get(role, ())]
 
     async def _delay(self, tid: str, trig: dict, index: int, action: dict, since: float) -> None:
         """Wait until the action's delay has run since ``since``, the Clock.elapsed() reading of its cause."""
@@ -1459,20 +1696,18 @@ class TriggerEngine:
             mean = _parse_duration(delay["mean"]).total_seconds()
             seconds = trig["delay_rngs"][index].expovariate(1.0 / mean)
         self._emit("delayed", tid, action_index=index, virtual_seconds=round(seconds, 3), **_named_executor(action))
-        trig["waiting"] = True
-        trig["resumes"] = since + seconds
+        until = since + seconds
+        token = _begin_wait(trig, until)
         try:
-            await self._sleep_virtual(seconds - (self._gw._clock.elapsed() - since))
+            await self._sleep_virtual(until)
         finally:
-            trig["waiting"] = False
-            trig["resumes"] = None
+            _end_wait(trig, token)
 
     async def _await_hours(self, tid: str, trig: dict, index: int, hours: dict, named: dict) -> None:
         """Wait until the executor's working hours are open now, reckoned each pass; not while the clock is unarmed."""
         clock = self._gw._clock
         gen = opens = None
-        trig["waiting"] = True
-        trig["hours"] = hours
+        token = _begin_wait(trig, None, hours)
         try:
             while True:
                 current = clock.generation  # read before now(), so a re-arm in between is caught on the next pass
@@ -1482,20 +1717,30 @@ class TriggerEngine:
                     return
                 if current != gen or opening != opens:
                     gen, opens = current, opening
-                    trig["resumes"] = opens
+                    trig["waits"][token]["resumes"] = opens
                     self._emit("deferred", tid, action_index=index, until=_iso(opens), **named)
-                await self._sleep_virtual((opens - now).total_seconds(), generation=gen)
+                await self._sleep_virtual(opens, generation=gen)
         finally:
-            trig["waiting"] = False
-            trig["resumes"] = None
-            trig["hours"] = None
+            _end_wait(trig, token)
 
-    async def _sleep_virtual(self, seconds: float, generation: int | None = None) -> None:
-        """Wait out ``seconds`` of virtual time as the clock runs (real time at its rate, 1 while unarmed, none while
-        frozen) or jumps ahead. Given the clock's ``generation``, stop early once a re-arm or clear moves it on."""
+    async def _sleep_virtual(self, until: float | datetime, generation: int | None = None) -> None:
+        """Wait until the clock gets to ``until``, a Clock.elapsed() reading or a virtual time on the current arm, as it
+        runs (real time at its rate, 1 while unarmed, none while frozen) or jumps ahead. ``until`` is the very mark the
+        waiting fire's resumes_at shows: a mark worked out here from a later reading of a running clock would lie past
+        it, and a clock frozen at resumes_at would hold the fire forever. Given the clock's ``generation``, stop early
+        once a re-arm or clear moves it on."""
         clock = self._gw._clock
-        until = clock.elapsed() + seconds
-        while (left := until - clock.elapsed()) > 0 and (generation is None or clock.generation == generation):
+        while generation is None or clock.generation == generation:
+            if isinstance(until, datetime):
+                if (now := clock.now()) is None:
+                    return
+                left = (until - now).total_seconds()
+            else:
+                left = until - clock.elapsed()
+            # A delay's resumes_at is its end to the microsecond, so an advance to it can fall a hair short; under a
+            # microsecond left is reached.
+            if left < _VIRTUAL_RESOLUTION_S:
+                return
             rate = clock.rate
             await self._nap(min(left / rate, _VIRTUAL_RECHECK_S) if rate else _VIRTUAL_RECHECK_S)
 
@@ -1514,29 +1759,38 @@ class TriggerEngine:
             return None
         url = f"{executor['a2a_url']}/a2a"
         deadline = asyncio.get_running_loop().time() + executor["timeout_seconds"]
-        async with httpx.AsyncClient(timeout=30) as client:
-            send = await client.post(url, json={
+        async with httpx.AsyncClient(timeout=_EXECUTOR_HTTP_TIMEOUT_S) as client:
+            # An executor holds message/send open until its task ends, so the read waits as long as the executor may
+            # take, and a little longer, so a reply that completes just past the time limit is still read.
+            read_s = max(_EXECUTOR_HTTP_TIMEOUT_S, executor["timeout_seconds"]) + _EXECUTOR_HTTP_TIMEOUT_S
+            send = await client.post(url, timeout=httpx.Timeout(_EXECUTOR_HTTP_TIMEOUT_S, read=read_s), json={
                 "jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "message/send",
                 "params": {"message": {"role": "user", "messageId": uuid.uuid4().hex,
                                        "contextId": context_id,
                                        "parts": [{"kind": "text", "text": instruction}]}},
             })
             send.raise_for_status()
-            task_id = (send.json().get("result") or {}).get("id")
+            result = send.json().get("result") or {}
+            task_id = result.get("id")
             if not task_id:
                 return None
-            while asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(2)
+            status = result.get("status") or {}
+            # Polled until the time limit, then once more: a reply that completed in the last poll's gap is kept.
+            last = False
+            while status.get("state") not in _TERMINAL_A2A_STATES:
+                if last:
+                    return None
+                last = asyncio.get_running_loop().time() >= deadline
+                if not last:
+                    await asyncio.sleep(2)
                 poll = await client.post(url, json={"jsonrpc": "2.0", "id": str(uuid.uuid4()),
                                                     "method": "tasks/get", "params": {"id": task_id}})
                 poll.raise_for_status()
                 status = ((poll.json().get("result") or {}).get("status") or {})
-                if status.get("state") in _TERMINAL_A2A_STATES:
-                    if status.get("state") != "completed":
-                        return None
-                    parts = (status.get("message") or {}).get("parts") or []
-                    return "\n".join(p.get("text", "") for p in parts if p.get("kind") == "text")
-        return None
+            if status.get("state") != "completed":
+                return None
+            parts = (status.get("message") or {}).get("parts") or []
+            return "\n".join(p.get("text", "") for p in parts if p.get("kind") == "text")
 
     def _cancel(self, tid: str, trig: dict, **cause) -> None:
         """Retire a deadline its `unless` call answered, and the time triggers anchored on it, which can no longer fire."""
@@ -1546,6 +1800,27 @@ class TriggerEngine:
         for dep_id, dep in self._triggers.items():
             if dep["spec"]["when"].get("after") == tid and dep["status"] == "armed":
                 self._cancel(dep_id, dep, anchor=tid)
+
+
+def _uncount(trig: dict, ticket: dict) -> None:
+    """Take one fire out of ``trig``'s ``running``, once."""
+    if ticket["counted"]:
+        ticket["counted"] = False
+        trig["running"] -= 1
+
+
+def _begin_wait(trig: dict, resumes: Any, hours: dict | None = None) -> object:
+    """Mark one fire of ``trig`` as waiting until ``resumes`` (a Clock.elapsed() reading, a datetime, or None until
+    known), for ``hours`` when it waits on its executor's working hours; returns the token ``_end_wait`` takes."""
+    token = object()
+    trig.setdefault("waits", {})[token] = {"resumes": resumes, "hours": hours}
+    trig["waiting"] = True
+    return token
+
+
+def _end_wait(trig: dict, token: object) -> None:
+    trig["waits"].pop(token, None)
+    trig["waiting"] = bool(trig["waits"])
 
 
 def _interval_seconds(when: dict, rng: random.Random | None) -> float:
@@ -1563,6 +1838,17 @@ def _result_text(result: CallToolResult) -> str:
 def _named_executor(action: dict) -> dict:
     """``{"executor": name}`` for an nl action that names its executor, for its firing-log events; else empty."""
     return {"executor": action["executor"]} if action.get("executor") is not None else {}
+
+
+def _replies_only(spec: dict) -> bool:
+    """Whether every action of a trigger is a contact's reply (``nl``) or a notification (``notify``, an app telling
+    the agent of the reply), the only kinds ``concurrent_fires`` runs side by side: neither reads and writes rows."""
+    return all(action.get("type") in ("nl", "notify") for action in spec["actions"])
+
+
+def _in_flight_fire(cause: dict) -> dict:
+    """An nl fire as `_in_flight` holds it: its cause, its executor's calls by tool, and the triggers it overlapped."""
+    return {"cause": cause, "calls": {}, "failed_calls": {}, "shared_with": set()}
 
 
 _DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -1608,9 +1894,12 @@ def _normalize_provoked_when(when: dict, tid: str) -> None:
         raise TriggerError(f"trigger '{tid}': when.repeat must be a boolean")
 
 
-def _website_matches(when: dict, app: str, method: str, path: str, status: int) -> bool:
-    """Whether a request matches a website `when` (`where` aside); without `status`, only a response below 400 does."""
+def _website_matches(when: dict, app: str, method: str, path: str, status: int, op: str | None = None) -> bool:
+    """Whether a request matches a website `when` (`where` aside); with `op`, only one reaching that route does, and
+    without `status`, only a response below 400 does."""
     if when["type"] != "website" or when["app"] != app or when.get("method", method) != method:
+        return False
+    if "op" in when and when["op"] != op:
         return False
     if "path" in when and not _eval_predicate(when["path"], path):
         return False

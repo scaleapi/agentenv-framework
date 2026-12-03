@@ -56,7 +56,7 @@ def _ext(uri: str, endpoint: str, method: str = "POST") -> dict:
 def _make_context(*, env_id="env-x", gateway_url=_GATEWAY, metadata=None):
     env = DeployedGatewayEnv(
         env_id=env_id, env_version=1, gateway_url=gateway_url, mcp_url="",
-        db_web_url=None, sandbox_id="sb-env",
+        sandbox_id="sb-env",
     )
     return TaskStepContext(deployed_envs=[env], metadata={} if metadata is None else metadata)
 
@@ -589,6 +589,117 @@ async def test_live_read_strips_a_trailing_slash_from_the_gateway_url():
     assert [url for url, _ in gw.post_calls] == [f"{_GATEWAY}/svc/mcp-slack/agentenv/ext/set_errors"]
 
 
+# --- websites ---
+
+
+def _fake_multi_env(mcp_names, website_names):
+    return SimpleNamespace(mcp_server_envs=[SimpleNamespace(environment_name=s) for s in mcp_names],
+                           website_envs=[SimpleNamespace(environment_name=s) for s in website_names])
+
+
+class _KeyedGateway(_MockGateway):
+    """A gateway serving each card at /svc/<key>/.well-known/agent-env.json, where a website's key is its bare name."""
+
+    async def get(self, url, *, timeout=None, params=None):
+        self.get_calls.append(url)
+        for key, card in self.cards.items():
+            if url.endswith(f"/svc/{key}/.well-known/agent-env.json"):
+                return _resp(200, url, card)
+        return _resp(404, url, {"error": "no card"})
+
+
+@pytest.mark.asyncio
+async def test_stored_card_broadcast_reaches_websites_and_a_website_sharing_an_mcp_servers_name():
+    """The card lists a website and an MCP server sharing a name as two children at distinct urls, so a broadcast
+    reaches both, each at its own route; a directive naming the name means the MCP server."""
+    gw = _MockGateway({})
+    ext = _ext(_SET_ACTING_USER_URI, "/agentenv/ext/set_acting_user")
+    ctx = _carded_context(await _composed_card({"mcp-slack": [ext], "shop": [ext], "slack": [ext]}))
+    step = _step(directives=[{"service": "*", "uri": _SET_ACTING_USER_URI, "args": {"user_email": "a@x.com"}},
+                             {"service": "slack", "uri": _SET_ACTING_USER_URI, "args": {"user_email": "b@x.com"}}])
+    with _patch_httpx(gw), patch("agent_env.env.env.Env.get", return_value=_fake_multi_env(["slack"], ["shop", "slack"])):
+        out = await step.execute(ctx)
+
+    assert gw.get_calls == []
+    assert gw.post_calls == [(f"{_CARD}/svc/mcp-slack/agentenv/ext/set_acting_user", {"user_email": "a@x.com"}),
+                             (f"{_CARD}/svc/shop/agentenv/ext/set_acting_user", {"user_email": "a@x.com"}),
+                             (f"{_CARD}/svc/slack/agentenv/ext/set_acting_user", {"user_email": "a@x.com"}),
+                             (f"{_CARD}/svc/mcp-slack/agentenv/ext/set_acting_user", {"user_email": "b@x.com"})]
+    assert [c["service"] for c in out.metadata["server_config_changes"]] == ["slack", "shop", "slack", "slack"]
+
+
+@pytest.mark.asyncio
+async def test_stored_card_broadcast_to_an_mcp_only_env_is_unchanged():
+    gw = _MockGateway({})
+    ext = _ext(_SET_ACTING_USER_URI, "/agentenv/ext/set_acting_user")
+    ctx = _carded_context(await _composed_card({"mcp-slack": [ext], "mcp-email": [ext]}))
+    step = _step(directives=[{"service": "*", "uri": _SET_ACTING_USER_URI, "args": {"user_email": "a@x.com"}}])
+    with _patch_httpx(gw), patch("agent_env.env.env.Env.get", return_value=_fake_env("slack", "email")):
+        out = await step.execute(ctx)
+
+    assert gw.get_calls == []
+    assert [url for url, _ in gw.post_calls] == [f"{_CARD}/svc/mcp-slack/agentenv/ext/set_acting_user",
+                                                 f"{_CARD}/svc/mcp-email/agentenv/ext/set_acting_user"]
+    assert out.metadata["server_config_skipped"] == []
+
+
+@pytest.mark.asyncio
+async def test_live_read_broadcast_reads_a_websites_card_at_its_own_gateway_path():
+    ext = _ext(_SET_ACTING_USER_URI, "/agentenv/ext/set_acting_user")
+    gw = _KeyedGateway({"mcp-slack": _card(ext), "shop": _card(ext)})
+    step = _step(directives=[{"service": "*", "uri": _SET_ACTING_USER_URI, "args": {"user_email": "a@x.com"}}])
+    with _patch_httpx(gw), patch("agent_env.env.env.Env.get", return_value=_fake_multi_env(["slack"], ["shop"])):
+        await step.execute(_make_context())
+
+    assert gw.get_calls == [f"{_GATEWAY}/svc/mcp-slack/.well-known/agent-env.json", f"{_GATEWAY}/svc/shop/.well-known/agent-env.json"]
+    assert [url for url, _ in gw.post_calls] == [f"{_GATEWAY}/svc/mcp-slack/agentenv/ext/set_acting_user",
+                                                 f"{_GATEWAY}/svc/shop/agentenv/ext/set_acting_user"]
+
+
+@pytest.mark.asyncio
+async def test_broadcast_reaches_a_single_website_env():
+    from agent_env.env.envs.website import WebsiteEnv
+
+    gw = _MockGateway({})
+    ctx = _carded_context(await _composed_card({"shop": [_ext(_SET_ACTING_USER_URI, "/agentenv/ext/set_acting_user")]}))
+    step = _step(directives=[{"service": "*", "uri": _SET_ACTING_USER_URI, "args": {"user_email": "a@x.com"}}])
+    with _patch_httpx(gw), patch("agent_env.env.env.Env.get", return_value=WebsiteEnv(id="env-x", version=1, environment_name="shop")):
+        await step.execute(ctx)
+
+    assert [url for url, _ in gw.post_calls] == [f"{_CARD}/svc/shop/agentenv/ext/set_acting_user"]
+
+
+@pytest.mark.asyncio
+async def test_strict_broadcast_skips_websites_without_a_card_or_the_extension():
+    gw = _MockGateway({})
+    ext = _ext(_SET_ERRORS_URI, "/agentenv/ext/set_errors")
+    ctx = _carded_context(await _composed_card({"mcp-slack": [ext], "shop": []}))
+    step = _step(directives=[{"service": "*", "uri": _SET_ERRORS_URI, "args": {"error_rate": 1.0}}])
+    with _patch_httpx(gw), patch("agent_env.env.env.Env.get", return_value=_fake_multi_env(["slack"], ["shop", "legacy"])):
+        out = await step.execute(ctx)
+
+    assert [url for url, _ in gw.post_calls] == [f"{_CARD}/svc/mcp-slack/agentenv/ext/set_errors"]
+    assert [c["service"] for c in out.metadata["server_config_changes"]] == ["slack"]
+    assert [(s["service"], s["reason"]) for s in out.metadata["server_config_skipped"]] == [
+        ("shop", "extension_not_advertised"), ("legacy", "no_env_card")]
+
+
+@pytest.mark.asyncio
+async def test_strict_broadcast_still_fails_for_an_mcp_server_or_a_named_website_lacking_the_extension():
+    ext = _ext(_SET_ERRORS_URI, "/agentenv/ext/set_errors")
+    broadcast = {"service": "*", "uri": _SET_ERRORS_URI, "args": {"error_rate": 1.0}}
+    unadvertising_mcp = _carded_context(await _composed_card({"mcp-slack": [], "shop": [ext]}))
+    with _patch_httpx(_MockGateway({})), patch("agent_env.env.env.Env.get", return_value=_fake_multi_env(["slack"], ["shop"])):
+        with pytest.raises(ApplyServerConfigError, match="not advertised on card for service 'slack'"):
+            await _step(directives=[broadcast]).execute(unadvertising_mcp)
+
+    unadvertising_shop = _carded_context(await _composed_card({"mcp-slack": [ext], "shop": []}))
+    named = {"service": "shop", "uri": _SET_ERRORS_URI, "args": {"error_rate": 1.0}}
+    with _patch_httpx(_MockGateway({})), patch("agent_env.env.env.Env.get", return_value=_fake_multi_env(["slack"], ["shop"])):
+        with pytest.raises(ApplyServerConfigError, match="not advertised on card for service 'shop'"):
+            await _step(directives=[broadcast, named]).execute(unadvertising_shop)
+
+
 # --- schema / validation (pure, no I/O) ---
 
 
@@ -726,3 +837,212 @@ def _carded_context(card: dict) -> TaskStepContext:
     ctx.deployed_envs[0].environment_card_url = f"{_CARD}{WELL_KNOWN_PATH}"
     ctx.deployed_envs[0].environment_card = card
     return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service", ["desktop", "*"], ids=["named", "broadcast"])
+async def test_a_multi_envs_computer_is_configured_at_its_own_address_with_its_own_token(service):
+    """Not through the gateway's /svc/desktop/, which carries the gateway's token, not the computer's."""
+    import dataclasses
+
+    from agent_env.env.env import DeployedSandboxEnv
+
+    computer = DeployedSandboxEnv(env_id="desk", env_version=1, sandbox_id="sb-desk", control_token="desk-token",
+                                  environment_card_url="https://desk.example/.well-known/agent-env.json",
+                                  environment_card={**_card(_ext(_SET_ERRORS_URI, "/agentenv/ext/set_errors")), "name": "desktop"})
+    record = DeployedGatewayEnv(env_id="env-x", env_version=1, gateway_url=_GATEWAY, mcp_url="", sandbox_id="sb-env",
+                                control_token="gateway-token", environment_card_url=f"{_GATEWAY}/.well-known/agent-env.json",
+                                environment_card={"name": "office", "url": "/agentenv", "children_environments": [
+                                    {"name": "desktop", "url": "/svc/desktop/agentenv", "capabilities": {"extensions": []}}]},
+                                child_envs={"desktop": dataclasses.asdict(computer)})
+    sent = []
+
+    class Client:
+        async def request(self, method, url, *, json=None, timeout=None, headers=None):
+            sent.append((url, headers))
+            return _resp(200, url, {"ok": True})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    step = _step(directives=[{"service": service, "uri": _SET_ERRORS_URI, "args": {"tool_name": "t", "error_rate": 0.5}}])
+    with patch("httpx.AsyncClient", return_value=Client()), \
+         patch("agent_env.env.env.Env.get", return_value=SimpleNamespace(mcp_server_envs=[], website_envs=[])):
+        await step.execute(TaskStepContext(deployed_envs=[record]))
+
+    assert sent == [("https://desk.example/agentenv/ext/set_errors", computer.control_headers)]
+
+
+class _RevealingGateway:
+    """Replies to the config extension with `reply` and to the gateway's enable-tool endpoint with the role's state."""
+
+    def __init__(self, reply: dict, enable_status: int = 200):
+        self.reply = reply
+        self.enable_status = enable_status
+        self.post_calls: list[tuple[str, dict]] = []
+
+    async def request(self, method, url, *, json=None, timeout=None, headers=None):
+        self.post_calls.append((url, json))
+        if url.endswith("/tools/enable"):
+            return _resp(self.enable_status, url, {"role": "*", "disabled": [], "allowed": json["tools"]})
+        return _resp(200, url, self.reply)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+async def _revealing_context() -> TaskStepContext:
+    return _carded_context(await _composed_card({"mcp-slack": [_ext(_SET_ERRORS_URI, "/agentenv/ext/set_errors")]}))
+
+
+@pytest.mark.asyncio
+async def test_tools_a_reply_reveals_are_enabled_for_every_role_on_the_gateway():
+    gw = _RevealingGateway({"ok": True, "reveal_tools": ["slack_export", "slack_export_status"]})
+    with patch("httpx.AsyncClient", return_value=gw):
+        out = await _step().execute(await _revealing_context())
+
+    assert gw.post_calls[1] == (f"{_CARD}/tools/enable", {"role": "*", "tools": ["slack_export", "slack_export_status"]})
+    [change] = out.metadata["server_config_changes"]
+    assert change["revealed_tools"] == ["slack_export", "slack_export_status"]
+    [access] = out.metadata["tool_access_changes"]
+    assert (access["action"], access["role"], access["tools_requested"]) == (
+        "enable", "*", ["slack_export", "slack_export_status"])
+    assert access["role_state_after"] == {"disabled": [], "allowed": ["slack_export", "slack_export_status"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [{"ok": True}, {"ok": True, "reveal_tools": []}, {"ok": True, "reveal_tools": None},
+                                   ["ok"], True],
+                         ids=["absent", "empty", "null", "list-reply", "scalar-reply"])
+async def test_a_reply_that_reveals_nothing_enables_nothing(reply):
+    gw = _RevealingGateway(reply)
+    with patch("httpx.AsyncClient", return_value=gw):
+        out = await _step().execute(await _revealing_context())
+
+    assert [url for url, _ in gw.post_calls] == [f"{_CARD}/svc/mcp-slack/agentenv/ext/set_errors"]
+    assert "revealed_tools" not in out.metadata["server_config_changes"][0]
+    assert "tool_access_changes" not in out.metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools", ["slack_export", ["slack_export", 3], [""], ["*"], ["slack_export", "*"],
+                                   False, "", 0, {}],
+                         ids=["string", "non-string", "empty-name", "wildcard", "wildcard-among-names",
+                              "false", "empty-string", "zero", "empty-object"])
+async def test_a_malformed_reveal_list_fails_the_step_after_recording_the_applied_directive(tools):
+    gw = _RevealingGateway({"ok": True, "reveal_tools": tools})
+    ctx = await _revealing_context()
+    with patch("httpx.AsyncClient", return_value=gw):
+        with pytest.raises(ApplyServerConfigError, match="'reveal_tools' must be a list of tool names"):
+            await _step().execute(ctx)
+
+    assert len(gw.post_calls) == 1
+    assert ctx.metadata["server_config_changes"][0]["uri"] == _SET_ERRORS_URI
+
+
+@pytest.mark.asyncio
+async def test_a_failing_enable_fails_the_step():
+    gw = _RevealingGateway({"ok": True, "reveal_tools": ["slack_export"]}, enable_status=500)
+    with patch("httpx.AsyncClient", return_value=gw):
+        with pytest.raises(ApplyServerConfigError, match="Enabling the tools \\['slack_export'\\]"):
+            await _step().execute(await _revealing_context())
+
+
+_RealAsyncClient = httpx.AsyncClient
+
+
+@pytest.mark.asyncio
+async def test_a_reveal_on_an_env_with_no_tool_access_to_change_enables_nothing():
+    from agent_env.env.gateway.constants import EXT_ENABLE_TOOL_URI
+
+    def without_enable(node):
+        if isinstance(node, list):
+            return [without_enable(item) for item in node
+                    if not (isinstance(item, dict) and item.get("uri") == EXT_ENABLE_TOOL_URI)]
+        if isinstance(node, dict):
+            return {key: without_enable(value) for key, value in node.items()}
+        return node
+
+    ctx = await _revealing_context()
+    ctx.deployed_envs[0].environment_card = without_enable(ctx.deployed_envs[0].environment_card)
+    gw = _RevealingGateway({"ok": True, "reveal_tools": ["slack_export"]})
+    with patch("httpx.AsyncClient", return_value=gw):
+        out = await _step().execute(ctx)
+
+    assert [url for url, _ in gw.post_calls] == [f"{_CARD}/svc/mcp-slack/agentenv/ext/set_errors"]
+    assert "revealed_tools" not in out.metadata["server_config_changes"][0]
+    assert "tool_access_changes" not in out.metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [None, {}], ids=["missing", "empty"])
+async def test_a_reveal_on_a_record_with_no_stored_card_fails_the_step(stored):
+    class _Revealing(_MockGateway):
+        async def request(self, method, url, *, json=None, timeout=None, headers=None):
+            return _resp(200, url, {"ok": True, "reveal_tools": ["slack_export"]})
+
+    gw = _Revealing({"slack": _card(_ext(_SET_ERRORS_URI, "/agentenv/ext/set_errors"))})
+    ctx = _make_context()
+    ctx.deployed_envs[0].environment_card = stored
+    with _patch_httpx(gw):
+        with pytest.raises(ApplyServerConfigError, match="Enabling the tools \\['slack_export'\\]"):
+            await _step().execute(ctx)
+
+
+class _GatewayForwarder(_RevealingGateway):
+    """Replies to the config extension with `reply` and forwards the enable to a real in-process gateway."""
+
+    def __init__(self, reply: dict, gateway):
+        super().__init__(reply)
+        self.gateway = gateway
+
+    async def request(self, method, url, *, json=None, timeout=None, headers=None):
+        if not url.endswith("/tools/enable"):
+            return await super().request(method, url, json=json)
+        transport = httpx.ASGITransport(app=self.gateway._mcp.streamable_http_app())
+        async with _RealAsyncClient(transport=transport, base_url="http://gateway") as client:
+            return await client.request(method, "/tools/enable", json=json, headers=headers)
+
+
+@pytest.mark.asyncio
+async def test_a_tool_a_reply_reveals_is_listed_to_every_role_by_the_gateway():
+    from mcp.types import Tool as MCPTool
+
+    from agent_env.env.gateway import AGENT_ENV_HIDDEN_BY_DEFAULT_META_KEY, InternalMCPServer
+    from agent_env.env.gateway.caller import Caller
+    from agent_env.env.gateway.gateway import Gateway
+
+    tools = [MCPTool(name=name, description="", inputSchema={"type": "object", "properties": {}}, _meta=meta)
+             for name, meta in (("slack_send", None), ("slack_export", {AGENT_ENV_HIDDEN_BY_DEFAULT_META_KEY: True}))]
+    gateway = Gateway(host="127.0.0.1", port=0, server_name="unit",
+                      internal_mcp_servers=[InternalMCPServer("slack", "http://slack/mcp")])
+
+    class _Session:
+        async def list_tools(self):
+            return SimpleNamespace(tools=tools)
+
+    async def open_session(server, stack, report):
+        return _Session()
+
+    gateway._sessions.open_session = open_session
+    await gateway._ensure_tools_discovered()
+
+    def listed(role: str) -> set[str]:
+        token = Caller(role=role).bind()
+        try:
+            return {tool.name for tool in gateway._mcp._tool_manager.list_tools()}
+        finally:
+            Caller.reset(token)
+
+    assert "slack_export" not in listed("grader")
+    forwarder = _GatewayForwarder({"ok": True, "reveal_tools": ["slack_export"]}, gateway)
+    with patch("httpx.AsyncClient", return_value=forwarder):
+        await _step().execute(await _revealing_context())
+    assert {"slack_send", "slack_export"} <= listed("grader") & listed("default")
+    await gateway._close_child_sessions()

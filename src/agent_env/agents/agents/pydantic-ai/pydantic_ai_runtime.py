@@ -3,15 +3,17 @@ tools in the workspace, the task's MCP servers and its skills, continuing the co
 
 import asyncio
 from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Final
 
 from agentenv_protocol.a2a_agent import Usage
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import Hooks, LocalWorkspace
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import BinaryContent, ModelMessage, ModelMessagesTypeAdapter, UserContent
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelMessagesTypeAdapter, ModelResponse, UserContent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.vllm import VLLMProvider
@@ -20,7 +22,8 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import Skills
 from pydantic_ai_harness.coder import Coder
 
-from pydantic_ai_agent import MESSAGES, Outcome, Turn, to_completion
+from pydantic_ai_agent import MESSAGES, Outcome, Turn, effort_sent, to_completion, turn_usage
+from pydantic_ai_atif import CANCELLED, DELEGATE_TOOL, DELEGATED, FAILED, TURN
 
 # Consecutive retries a tool gets for arguments it refuses, as many as Coder gives its file tools, so a model that
 # fumbles a command twice doesn't end the task.
@@ -30,6 +33,9 @@ _NO_KEY: Final[str] = "unset"
 # The Pydantic AI providers a model name's prefix picks for the endpoint, as in ``vllm:qwen3.8-27b``: each speaks
 # OpenAI Chat Completions, and ``vllm`` fits its requests to the model's family, as a vLLM server needs.
 _PROVIDERS: Final = {"openai": OpenAIProvider, "vllm": VLLMProvider}
+# The delegate_task call the running delegated run works for: the run that made the call (None for the turn's own) and
+# the call's id; None in the turn's own run. Set while the call runs, so the run it starts, inside it, reads it.
+_DELEGATION: Final[ContextVar[tuple[str | None, str] | None]] = ContextVar("pydantic_ai_a2a_delegation", default=None)
 
 
 def _model(turn: Turn) -> OpenAIChatModel:
@@ -49,17 +55,52 @@ def _settings(turn: Turn) -> ModelSettings:
     return settings
 
 
-def _agent(turn: Turn) -> Agent:
+async def _delegating(ctx: Any, /, *, call: Any, tool_def: Any, args: Any, handler: Any) -> Any:
+    """Runs a delegate_task call under its ``_DELEGATION``, so the run it starts feeds its messages as that call's."""
+    if call.tool_name != DELEGATE_TOOL:
+        return await handler(args)
+    token = _DELEGATION.set((None if _DELEGATION.get() is None else ctx.run_id, call.tool_call_id))
+    try:
+        return await handler(args)
+    finally:
+        _DELEGATION.reset(token)
+
+
+def _agent(turn: Turn, model: OpenAIChatModel, responses: list[ModelResponse]) -> Agent:
+    """The turn's agent, which puts every model response it gets in ``responses``: its own, and those of the runs it
+    delegates to with delegate_task, which run this agent again with messages of their own, so they're never in the
+    turn's messages, and which it feeds the atif/1 copy when the task builds one. Listed last, the recorder is the first
+    to see each response."""
+
+    def feed(ctx: Any, message: ModelMessage) -> None:
+        if turn.on_aux is not None and (delegation := _DELEGATION.get()) is not None:
+            parent, call = delegation
+            (event,) = _events([message])
+            turn.on_aux(DELEGATED, {"run": ctx.run_id, "parent": parent, "spawned_by": call, "message": event})
+
+    async def sent(ctx: Any, request_context: Any, /) -> Any:
+        """A delegated run's request, fed as it's sent, so the tool results it carries reach the copy even when the
+        call it starts fails."""
+        feed(ctx, request_context.messages[-1])
+        return request_context
+
+    async def keep(ctx: Any, /, *, request_context: Any, response: ModelResponse) -> ModelResponse:
+        responses.append(response)
+        feed(ctx, response)
+        return response
+
     # The agent runs in a sandbox of its own, so its file tools reach the files attached outside the workspace.
     capabilities: list[Any] = [LocalWorkspace(turn.workspace), Coder(unrestricted_filesystem=True)]
     if turn.skill_names:
         capabilities.append(Skills(turn.skills_dir, include=turn.skill_names))
+    capabilities.append(Hooks(before_model_request=sent if turn.on_aux else None, after_model_request=keep,
+                              tool_execute=_delegating if turn.on_aux else None))
     toolsets = [
         MCPToolset(registration["url"], id=name, headers=dict(registration.get("headers") or {}))
         for name, registration in turn.mcp_servers.items()
     ]
     return Agent(
-        _model(turn),
+        model,
         instructions=turn.config.system_prompt,
         model_settings=_settings(turn),
         retries={"tools": _TOOL_RETRIES},
@@ -85,18 +126,10 @@ def _events(messages: Sequence[ModelMessage]) -> list[dict[str, Any]]:
     return ModelMessagesTypeAdapter.dump_python(list(messages), mode="json")
 
 
-def _usage(usage: RunUsage) -> Usage:
-    return Usage(
-        tool_call_count=usage.tool_calls,
-        input_tokens=usage.input_tokens,
-        output_tokens=usage.output_tokens,
-        total_tokens=usage.input_tokens + usage.output_tokens,
-        provider_details={
-            "requests": usage.requests,
-            "cache_read_tokens": usage.cache_read_tokens,
-            "cache_write_tokens": usage.cache_write_tokens,
-        },
-    )
+def _usage(responses: Sequence[ModelResponse], usage: RunUsage) -> Usage:
+    """The turn's usage from each of its model responses', delegated runs' included, and its tool calls and requests
+    from the run's, which counts the delegated runs' too."""
+    return turn_usage((response.usage for response in responses), tool_calls=usage.tool_calls, requests=usage.requests)
 
 
 def _failure(exc: Exception, usage: Usage) -> Outcome:
@@ -144,9 +177,15 @@ class PydanticAIRuntime:
         prompt: list[UserContent] = [turn.text]
         for image in turn.images:
             prompt.append(BinaryContent(data=await asyncio.to_thread(image.path.read_bytes), media_type=image.media_type))
-        agent = _agent(turn)
+        responses: list[ModelResponse] = []
+        model = _model(turn)
+        if turn.on_aux is not None:
+            turn.on_aux(TURN, {"effort": effort_sent(turn.config.effort, model.profile)})
+        agent = _agent(turn, model, responses)
         recorded = len(history)
+        messages: list[ModelMessage] = list(history)
         usage = RunUsage()
+        run: Any = None
         try:
             async with agent.iter(prompt, message_history=history,
                                   usage_limits=UsageLimits(request_limit=turn.config.request_limit)) as run:
@@ -158,13 +197,22 @@ class PydanticAIRuntime:
                     usage = run.usage
             result = run.result
         except asyncio.CancelledError:
-            turn.on_usage(_usage(usage))
+            turn.on_usage(_usage(responses, usage))
+            if turn.on_aux is not None and run is not None:
+                turn.on_aux(CANCELLED, {"messages": _events(run.all_messages()[recorded:])})
             raise
         except Exception as exc:  # every failure is the task's, typed by whose it was
-            return _failure(exc, _usage(usage))
+            failure = _failure(exc, _usage(responses, usage))
+            if turn.on_aux is not None:
+                # What the run added after its last node, as the request it sent and got no answer to.
+                unsent = _events(run.all_messages()[recorded:]) if run is not None else []
+                turn.on_aux(FAILED, {"messages": unsent, "at": datetime.now(timezone.utc).isoformat(), "error": {
+                    "kind": failure.error_type, "code": failure.error_code, "message": failure.text}})
+            return failure
         messages = result.all_messages()
         for event in _events(messages[recorded:]):
             turn.on_event(event)
         # A turn whose run finished is saved whole even if it is cancelled meanwhile, before its locks are let go.
         await to_completion(_save, turn, messages)
-        return Outcome(result.output.strip() or "The agent finished without a reply.", _usage(result.usage))
+        return Outcome(result.output.strip() or "The agent finished without a reply.",
+                       _usage(responses, result.usage))

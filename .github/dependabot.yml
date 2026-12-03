@@ -44,11 +44,15 @@ updates:
       - "/src/agent_env/env/gateway"
       - "/src/agent_env/env/envs/service_db"
       - "/src/agent_env/env/envs/playwright_mcp"
+      - "/src/agent_env/agents/agents/antigravity"
+      - "/src/agent_env/agents/agents/browser-use"
       - "/src/agent_env/agents/agents/claude-code"
       - "/src/agent_env/agents/agents/codex"
       - "/src/agent_env/agents/agents/gemini"
+      - "/src/agent_env/agents/agents/grok-build"
       - "/src/agent_env/agents/agents/hermes"
       - "/src/agent_env/agents/agents/letta-code"
+      - "/src/agent_env/agents/agents/muse-code"
       - "/src/agent_env/agents/agents/opencode"
       - "/src/agent_env/agents/agents/openhands"
       - "/src/agent_env/agents/agents/pi"
@@ -56,6 +60,10 @@ updates:
       - "/src/agent_env/agents/agents/pydantic-ai"
       - "/src/agent_env/examples/mail-mcp/envs/mail"
       - "/src/agent_env/computers/artifacts/ubuntu-24.04"
+      - "/src/agent_env/computers/artifacts/ubuntu-24.04-browser"
+      - "/src/agent_env/computers/disk/linux/boot"
+      - "/src/agent_env/computers/disk/linux/tools"
+      - "/src/agent_env/computers/disk/linux/launcher"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
@@ -64,6 +72,19 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       infra-base-images:
+        patterns: ["*"]
+  # The egress proxy, a Go program the base computers' and the Claude Code image's Dockerfiles build: its modules' fixes,
+  # uTLS's and golang.org/x/crypto's among them. A bump changes their sources, so the next release rebuilds them.
+  # The browser base's copy is the desktop's, byte for byte (a unit test checks it), so one grouped pull request bumps
+  # both.
+  - package-ecosystem: "gomod"
+    directories:
+      - "/src/agent_env/utils/egress_proxy"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      egress-go-modules:
         patterns: ["*"]
   - package-ecosystem: "github-actions"
     directory: "/"

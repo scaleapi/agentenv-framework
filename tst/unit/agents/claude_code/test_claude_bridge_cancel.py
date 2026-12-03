@@ -13,7 +13,7 @@ import subprocess
 import time
 
 import pytest
-from tst.unit.agents.claude_code.agent import AGENT_DIR, claude_bridge
+from tst.unit.agents.claude_code.agent import PYTHONPATH, claude_bridge
 
 
 
@@ -52,7 +52,8 @@ def test_a_cancelled_turn_kills_the_cli_and_the_tools_it_started(monkeypatch, tm
     monkeypatch.setattr(asyncio, "create_subprocess_exec", cli_that_starts_a_tool)
 
     async def cancel_mid_turn():
-        turn = asyncio.create_task(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False))
+        turn = asyncio.create_task(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False,
+                                                            web_tools=True))
         deadline = time.monotonic() + 10
         while not (pids.exists() and len(pids.read_text().split()) == 2):
             if turn.done() or time.monotonic() > deadline:
@@ -80,7 +81,8 @@ def test_a_process_that_left_the_clis_tree_does_not_hold_up_the_cancel(monkeypat
     monkeypatch.setattr(asyncio, "create_subprocess_exec", cli_whose_tool_left_its_tree)
 
     async def cancel_while_it_holds_the_pipes():
-        turn = asyncio.create_task(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False))
+        turn = asyncio.create_task(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False,
+                                                            web_tools=True))
         while not (pids.exists() and pids.read_text().strip() and escaped.exists() and escaped.read_text().strip()):
             await asyncio.sleep(0.01)
         tool = int(escaped.read_text())
@@ -112,7 +114,8 @@ def test_a_turn_cancelled_while_the_cli_starts_kills_it_once_it_has(monkeypatch,
     monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_to_start)
 
     async def cancel_while_starting():
-        turn = asyncio.create_task(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False))
+        turn = asyncio.create_task(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False,
+                                                            web_tools=True))
         await asyncio.wait_for(starting.wait(), 10)
         turn.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -155,7 +158,8 @@ def test_a_turn_cancelled_again_while_it_scrubs_its_transcript_ends_only_once_th
                 await asyncio.sleep(0.01)
 
         ticker = asyncio.create_task(tick())
-        turn = asyncio.create_task(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False))
+        turn = asyncio.create_task(claude_bridge.run_claude(prompt="p", session_id="sess-1", resume=False,
+                                                            web_tools=True))
         await asyncio.sleep(0.2)
         turn.cancel()
         await asyncio.sleep(0.1)
@@ -184,7 +188,7 @@ def test_stopping_the_agents_server_kills_the_clis_of_turns_still_running_and_th
     (bin_dir / "claude").write_text(f'#!/bin/sh\n{tool} > /dev/null 2>&1 < /dev/null & echo "$$ $!" > {pids}\nwait\n')
     (bin_dir / "claude").chmod(0o755)
     (tmp_path / "app").mkdir()
-    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHONPATH": str(AGENT_DIR),
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHONPATH": PYTHONPATH,
            "CLAUDE_CONFIG_DIR": str(tmp_path / "state"), "AGENT_WORKSPACE_DIR": str(tmp_path / "app")}
     with log.open("w") as out:
         server = subprocess.Popen([sys.executable, "-m", "uvicorn", "a2a_server:app", "--host", "127.0.0.1",

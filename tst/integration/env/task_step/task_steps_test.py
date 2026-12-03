@@ -307,6 +307,16 @@ def echo_agent() -> A2AAgent:
         id="coreweave",
         marks=skip_without_remote_sandbox("coreweave"),
     ),
+    pytest.param(
+        "agent37",
+        id="agent37",
+        marks=skip_without_remote_sandbox("agent37"),
+    ),
+    pytest.param(
+        "kosa8",
+        id="kosa8",
+        marks=skip_without_remote_sandbox("kosa8"),
+    ),
 ])
 def sandbox_provider(request):
     from agent_env.providers import (
@@ -357,6 +367,14 @@ def sandbox_provider(request):
         set_sandbox_provider(build_sandbox_provider("coreweave"))
         set_env_sandbox_provider(build_sandbox_provider("coreweave"))
         set_agent_sandbox_provider(build_sandbox_provider("coreweave"))
+    elif request.param == "agent37":
+        set_sandbox_provider(build_sandbox_provider("agent37"))
+        set_env_sandbox_provider(build_sandbox_provider("agent37"))
+        set_agent_sandbox_provider(build_sandbox_provider("agent37"))
+    elif request.param == "kosa8":
+        set_sandbox_provider(build_sandbox_provider("kosa8"))
+        set_env_sandbox_provider(build_sandbox_provider("kosa8"))
+        set_agent_sandbox_provider(build_sandbox_provider("kosa8"))
     try:
         yield request.param
     finally:
@@ -502,18 +520,12 @@ async def test_task_steps_e2e(sandbox_provider, multi_env, email_service_artifac
     assert agent.api_url.startswith("http")
     logger.info(f"DeployAgentTaskStep.execute() returned agent api_url={agent.api_url}")
 
-    # 13. Verify agent health and MCP registration
+    # 13. Verify agent health; the prompt in step 15 can only be answered through the env's MCP server
     async with httpx.AsyncClient() as client:
         health = await client.get(f"{agent.api_url}/health", timeout=15)
         health.raise_for_status()
         assert health.json()["status"] == "ok"
         logger.info("Agent health: ok")
-
-        mcps = await client.get(f"{agent.api_url}/mcps", timeout=15)
-        mcps.raise_for_status()
-        mcp_servers = mcps.json()["mcp_servers"]
-        assert len(mcp_servers) == 1, f"Expected 1 MCP server registered, got {len(mcp_servers)}"
-        logger.info(f"Agent MCP servers: {list(mcp_servers.keys())}")
 
     # 14. Put and get PromptAgentTaskStep
     prompt_step = PromptAgentTaskStep.put(
@@ -596,6 +608,8 @@ async def test_task_steps_e2e(sandbox_provider, multi_env, email_service_artifac
     for criterion in verification_results:
         assert criterion["result"] is True, f"Criterion '{criterion['id']}' failed: {criterion['description']}"
     assert env_vdata["score"] == 1.0, f"Expected score 1.0, got {env_vdata['score']}"
+    env_grade = context.metadata["grades"][retrieved_verifier.id]
+    assert (env_grade["verifier_status"], env_grade["score"], env_grade["passed"]) == ("graded", 1.0, True)
     logger.info(f"Verification [{env_verifier_id}] results: {verification_results}, score: {env_vdata['score']}")
 
     # 19. Put and get RubricsVerifierTaskStep
@@ -645,6 +659,9 @@ async def test_task_steps_e2e(sandbox_provider, multi_env, email_service_artifac
     # Verify env outcome verifier results still exist
     assert env_verifier_id in context.metadata["verifications"], \
         "Env outcome verifier results were overwritten by rubrics verifier"
+    rubrics_grade = context.metadata["grades"][retrieved_rubrics.id]
+    assert (rubrics_grade["verifier_status"], rubrics_grade["score"], rubrics_grade["passed"]) == ("graded", 1.0, True)
+    assert rubrics_grade["verifier_settings"]["judge_model"] and "overridden" in rubrics_grade["verifier_settings"]
     logger.info(f"Verification [{rubrics_verifier_id}] results: {rubrics_results}, score: {rubrics_vdata['score']}")
 
     # 21. Put and get RubricsVerifierTaskStep with agent_name (reusing deployed agent)
@@ -1011,7 +1028,7 @@ async def test_prompt_agent_model_params_reaches_agent(sandbox_provider, multi_e
         # prompt_agent POSTed the negotiated model_params to /ext/agent-config; read it
         # back — it must be present (received) but redacted (never echo provider secrets).
         async with httpx.AsyncClient(timeout=30) as client:
-            agent_cfg = (await client.get(f"{target_url}/ext/agent-config")).json()["config"]
+            agent_cfg = (await client.get(f"{target_url}/ext/agent-config", headers=agent.control_headers)).json()["config"]
         assert agent_cfg.get("model_params") == "***", \
             f"expected received-and-redacted model_params, got {agent_cfg}"
         logger.info("model_params reached the agent and read back redacted")

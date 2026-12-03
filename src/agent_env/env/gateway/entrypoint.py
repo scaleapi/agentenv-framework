@@ -3,12 +3,16 @@ import asyncio
 import logging
 import os
 import time
+from urllib.parse import urlsplit
 
 import httpx
 
 from . import AGENT_ENV_GATEWAY_MCP_PORT, GatewayMode, InternalMCPServer
-from .constants import DEFAULT_MCP_SERVER_NAME
-from .gateway import Gateway
+from .console_session import frame_ancestor_problem
+from .constants import (CHILD_CONTROL_TOKENS_ENV, CLOCK_FOLLOWERS_ENV, COMPUTERS_ENV, CONSOLE_FRAME_ANCESTORS_ENV, CONSOLE_URLS_ENV, CONTROL_TOKEN_CHILDREN_ENV, CONTROL_TOKEN_ENV, DEFAULT_MCP_SERVER_NAME,
+                        GATEWAY_PROVIDER_HEADERS_ENV, MCP_TRANSPORT, WEBSITE_LISTED_BY_NAME_ENV,
+                        WEBSITE_NAMES_ENV, WELL_KNOWN_PATH)
+from .gateway import Gateway, card_url
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +49,7 @@ def parse_internal_servers(spec: str, port: int) -> list[InternalMCPServer]:
 # docker-compose `depends_on`), so the old 30s ceiling was far too short.
 _INTERNAL_SERVER_TIMEOUT_S = int(os.environ.get("GATEWAY_INTERNAL_SERVER_TIMEOUT_S", "180"))
 _INTERNAL_SERVER_POLL_S = 2
+_UNREAD = object()
 
 
 def _ready_url(mcp_url: str) -> str:
@@ -103,8 +108,67 @@ async def wait_for_internal_servers(servers: list[InternalMCPServer]) -> None:
     logger.info(f"All {len(servers)} internal MCP server(s) ready in {time.monotonic() - t0:.1f}s")
 
 
-def parse_name_url_map(env_str: str) -> dict[str, str]:
-    # Expected format: 'slack=http://slack-website-backend:8000,email=http://email-website-backend:8000'
+async def website_mcp_servers(sites: dict[str, str], taken: frozenset[str] = frozenset(),
+                              timeout_s: int = _INTERNAL_SERVER_TIMEOUT_S) -> list[InternalMCPServer]:
+    """The sites, by name at the address their server answers, that are MCP servers too: each as an internal server at
+    the MCP endpoint its card declares, so the gateway serves its tools as it does an MCP env's. A site whose card
+    declares no MCP interface, or that answers no card, is left out, as is one named as an internal server already
+    (``taken``). Every site is asked at once, and one whose server can't be reached yet is asked again until
+    ``timeout_s``; raises, naming them, when a site's card still can't be read then, so the gateway doesn't start
+    without a site, as with an MCP server that never comes up."""
+    asked = {name: url.rstrip("/") for name, url in sites.items() if name not in taken}
+    deadline = time.monotonic() + timeout_s
+    async with httpx.AsyncClient() as client:
+        cards = await asyncio.gather(*(_site_card(client, base, deadline) for base in asked.values()))
+    unread = [name for name, card in zip(asked, cards) if card is _UNREAD]
+    if unread:
+        raise RuntimeError(f"Website card(s) not readable after {timeout_s}s: {', '.join(sorted(unread))}")
+    found: list[InternalMCPServer] = []
+    for (name, base), card in zip(asked.items(), cards):
+        declared = next((i.get("url") for i in (card or {}).get("additionalInterfaces") or []
+                         if isinstance(i, dict) and i.get("transport") == MCP_TRANSPORT and i.get("url")), None)
+        if isinstance(declared, str) and (mcp_url := _site_mcp_url(base, declared)) is not None:
+            logger.info(f"Site {name} is an MCP server at {mcp_url}")
+            found.append(InternalMCPServer(name=name, mcp_url=mcp_url))
+        elif declared is not None:
+            logger.warning(f"Site {name}'s card declares its MCP endpoint at {declared!r}, not on its own server; its "
+                           "tools aren't served")
+    return found
+
+
+def _site_mcp_url(base: str, declared: str) -> str | None:
+    """Where the site at ``base`` serves the MCP endpoint its card declares at ``declared`` (``card_url``), on the
+    address's scheme and host as the address spells them, which the gateway's /svc routes use; None for another
+    server."""
+    resolved = card_url(base, declared)
+    if resolved is None or not resolved.own_server:
+        return None
+    own = urlsplit(base.rstrip("/"))
+    return f"{own.scheme}://{own.netloc}{resolved.path}" + (f"?{resolved.query}" if resolved.query else "")
+
+
+async def _site_card(client: httpx.AsyncClient, base: str, deadline: float) -> dict | None | object:
+    """The card the site at ``base`` serves, None when it serves none; asked again while its server can't be reached
+    or answers 5xx, until ``deadline``, then ``_UNREAD``."""
+    while True:
+        try:
+            answer = await client.get(base + WELL_KNOWN_PATH, timeout=5)
+        except httpx.HTTPError:
+            answer = None
+        if answer is not None and answer.status_code < 500:
+            try:
+                card = answer.json() if answer.status_code == 200 else None
+            except ValueError:
+                return None
+            return card if isinstance(card, dict) else None
+        if time.monotonic() >= deadline:
+            return _UNREAD
+        await asyncio.sleep(_INTERNAL_SERVER_POLL_S)
+
+
+def parse_name_url_map(variable: str) -> dict[str, str]:
+    """The environment variable ``variable`` as a name-to-URL map, from 'slack=http://slack-website-backend:8000,...'."""
+    env_str = os.environ.get(variable, "")
     urls: dict[str, str] = {}
     if not env_str.strip():
         return urls
@@ -113,18 +177,51 @@ def parse_name_url_map(env_str: str) -> dict[str, str]:
         if not entry:
             continue
         if "=" not in entry:
-            raise ValueError(f"Invalid REST_PROXY_URLS entry: '{entry}' (expected 'name=url')")
+            raise ValueError(f"Invalid {variable} entry: '{entry}' (expected 'name=url')")
         name, url = entry.split("=", 1)
         name = name.strip()
         url = url.strip()
         if not name:
-            raise ValueError(f"Empty service name in REST_PROXY_URLS entry: '{entry}'")
+            raise ValueError(f"Empty service name in {variable} entry: '{entry}'")
         if not url.startswith(("http://", "https://")):
-            raise ValueError(f"Invalid URL in REST_PROXY_URLS: '{url}' (must start with http:// or https://)")
+            raise ValueError(f"Invalid URL in {variable}: '{url}' (must start with http:// or https://)")
         if name in urls:
-            raise ValueError(f"Duplicate service name in REST_PROXY_URLS: '{name}'")
+            raise ValueError(f"Duplicate service name in {variable}: '{name}'")
         urls[name] = url
     return urls
+
+
+def parse_frame_ancestors(spec: str) -> tuple[str, ...]:
+    """``CONSOLE_FRAME_ANCESTORS``: the origins besides the gateway's own that may show pgweb in a frame."""
+    origins = tuple(spec.split())
+    if problems := [problem for origin in origins if (problem := frame_ancestor_problem(origin))]:
+        raise ValueError(f"invalid {CONSOLE_FRAME_ANCESTORS_ENV}: {'; '.join(problems)}")
+    return origins
+
+
+def parse_named_tokens(spec: str, variable: str) -> dict[str, str]:
+    """``variable``'s value, a token by name as ``name=token`` entries, comma-separated: ``CLOCK_FOLLOWER_TOKENS``, each
+    computer that follows the clock and its read token, or ``CHILD_CONTROL_TOKENS``, each computer's own control token."""
+    tokens: dict[str, str] = {}
+    for entry in filter(None, (part.strip() for part in spec.split(","))):
+        name, _, token = (part.strip() for part in entry.partition("="))
+        if not name or not token:
+            raise ValueError(f"invalid {variable} entry for {name or '?'!r}: expected 'name=token'")
+        if name in tokens:
+            raise ValueError(f"{variable} names {name!r} twice")
+        tokens[name] = token
+    return tokens
+
+
+def parse_site_names(env_str: str) -> dict[str, tuple[str, ...]]:
+    """Each site's names from ``WEBSITE_NAMES``: ``shop=shop.test|www.shop.test,docs=docs.test``."""
+    names: dict[str, tuple[str, ...]] = {}
+    for entry in filter(None, (part.strip() for part in env_str.split(","))):
+        site, sep, listed = entry.partition("=")
+        if not sep or not site.strip():
+            raise ValueError(f"Invalid {WEBSITE_NAMES_ENV} entry: '{entry}' (expected 'site=name|name')")
+        names[site.strip()] = tuple(name.strip() for name in listed.split("|") if name.strip())
+    return names
 
 
 if __name__ == "__main__":
@@ -137,10 +234,13 @@ if __name__ == "__main__":
         spec=os.environ.get("INTERNAL_MCP_SERVERS", ""),
         port=int(os.environ.get("INTERNAL_MCP_PORT", str(AGENT_ENV_GATEWAY_MCP_PORT))),
     )
+    website_urls = parse_name_url_map("WEBSITE_URLS")
+    rest_proxy_urls = parse_name_url_map("REST_PROXY_URLS")
+    internal_mcp_servers += asyncio.run(website_mcp_servers(
+        {name: rest_proxy_urls.get(name, url) for name, url in website_urls.items()},
+        taken=frozenset(server.name for server in internal_mcp_servers)))
     asyncio.run(wait_for_internal_servers(internal_mcp_servers))
 
-    website_urls = parse_name_url_map(os.environ.get("WEBSITE_URLS", ""))
-    rest_proxy_urls = parse_name_url_map(os.environ.get("REST_PROXY_URLS", ""))
     gateway_mode = GatewayMode(os.environ.get("GATEWAY_MODE", GatewayMode.PERFORMANCE.value))
     service_db_url = os.environ.get("SERVICE_DB_URL")
     gateway = Gateway(
@@ -150,7 +250,20 @@ if __name__ == "__main__":
         internal_mcp_servers=internal_mcp_servers,
         website_urls=website_urls,
         rest_proxy_urls=rest_proxy_urls,
+        console_urls=parse_name_url_map(CONSOLE_URLS_ENV),
+        console_frame_ancestors=parse_frame_ancestors(os.environ.get(CONSOLE_FRAME_ANCESTORS_ENV, "")),
         gateway_mode=gateway_mode,
         service_db_url=service_db_url,
+        control_token=os.environ.get(CONTROL_TOKEN_ENV),
+        control_token_children=[name.strip() for name in os.environ.get(CONTROL_TOKEN_CHILDREN_ENV, "").split(",")
+                                if name.strip()],
+        child_control_tokens=parse_named_tokens(os.environ.get(CHILD_CONTROL_TOKENS_ENV, ""),
+                                                   CHILD_CONTROL_TOKENS_ENV),
+        computers=[name.strip() for name in os.environ.get(COMPUTERS_ENV, "").split(",") if name.strip()],
+        provider_headers=os.environ.get(GATEWAY_PROVIDER_HEADERS_ENV, "").split(","),
+        clock_followers=parse_named_tokens(os.environ.get(CLOCK_FOLLOWERS_ENV, ""), CLOCK_FOLLOWERS_ENV),
+        site_names=parse_site_names(os.environ.get(WEBSITE_NAMES_ENV, "")),
+        listed_by_name=[site.strip() for site in os.environ.get(WEBSITE_LISTED_BY_NAME_ENV, "").split(",")
+                        if site.strip()],
     )
     gateway.run()

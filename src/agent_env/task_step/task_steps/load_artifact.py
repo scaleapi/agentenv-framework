@@ -10,7 +10,7 @@ import posixpath
 import shlex
 import uuid
 from dataclasses import dataclass
-from typing import Callable, ClassVar, Optional
+from typing import Any, Callable, ClassVar, Optional
 from urllib.parse import unquote, urlparse
 
 from agent_env.artifact import Artifact, EnvironmentArtifact, EnvironmentUniverseArtifact
@@ -18,12 +18,26 @@ from agent_env.env.env import Env
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.providers.sandbox_providers.sandbox import into_container
 from agent_env.providers.sandbox_providers.sandbox_provider import reachable_url
-from agent_env.task_step.context import DeployedAgent, TaskStepContext
+from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
+from agent_env.task_step.preflight import stored_env
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.store.base import NotFoundError
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.deploy_agent import bound_deployment
 from agent_env.utils.paths import validate_relative_filename
+
+#: What each load records in ``context.metadata``, one entry per load naming its target (``agent_name``, ``env_id``, ...).
+LOADED_FILE_UNIVERSES = "loaded_file_artifact_universes"
+LOADED_ENVIRONMENT_ARTIFACTS = "loaded_environment_artifacts"
+LOADED_URLS = "loaded_urls"
+
+
+def loads_into(context: TaskStepContext, agent_name: str) -> list[dict[str, Any]]:
+    """Each load the run recorded into ``agent_name``'s sandbox, as recorded, with the key it's recorded under as
+    ``record``."""
+    return [{"record": key, **entry} for key in (LOADED_FILE_UNIVERSES, LOADED_ENVIRONMENT_ARTIFACTS, LOADED_URLS)
+            for entry in context.metadata.get(key) or [] if entry.get("agent_name") == agent_name]
 
 logger = logging.getLogger(__name__)
 
@@ -225,10 +239,12 @@ class LoadArtifactTaskStep(TaskStep):
         """An environment artifact this step names for an env whose type loads none."""
         if self.env_id is None:
             return []
+        env = stored_env(self.env_id)
+        if env is None:  # what the run reports
+            return []
         try:
-            env = Env.get(self.env_id)
             artifacts = [Artifact.get(ref["id"], ref.get("version")) for ref in self.artifacts]
-        except NotFoundError:  # what the run reports
+        except NotFoundError:
             return []
         return [refusal for artifact in artifacts if (refusal := self._unloadable(env, self.env_id, artifact))]
 
@@ -319,35 +335,11 @@ class LoadArtifactTaskStep(TaskStep):
                 continue
             ref = extract(entry)
             return {"id": ref["id"], "version": ref.get("version")} if ref else None
-        raise RuntimeError(
+        raise StepContextError(
             f"No artifact recorded by step '{step_id}'. Ensure a step that produces "
             f"one (e.g. `collect_artifacts`, `snapshot_env`) ran with that id before "
             f"this load step."
         )
-
-    @staticmethod
-    def _deploy_step_of(deployed_env) -> Optional[str]:
-        return (deployed_env.metadata or {}).get("deploy_step_id")
-
-    def _deployed_env(self, context: TaskStepContext):
-        """The deployment of `env_id` this step loads into, or None if it isn't deployed."""
-        matches = [d for d in context.deployed_envs if d.env_id == self.env_id]
-        if self.env_step_id is not None:
-            # A filter, not a hint: an unmatched id is an error, never a substitute.
-            named = [d for d in matches if self._deploy_step_of(d) == self.env_step_id]
-            if matches and not named:
-                raise RuntimeError(
-                    f"load_artifact '{self.id}': env_step_id '{self.env_step_id}' names no deployment of "
-                    f"env '{self.env_id}' (deployed by: {[self._deploy_step_of(d) for d in matches]})"
-                )
-            matches = named
-        if len(matches) > 1:
-            raise RuntimeError(
-                f"load_artifact '{self.id}': {len(matches)} deployments of env '{self.env_id}' "
-                f"(deployed by: {[self._deploy_step_of(d) for d in matches]}). Set env_step_id "
-                "to the deploy_env step this load should target."
-            )
-        return matches[0] if matches else None
 
     def _resolve_inputs(self, context: TaskStepContext) -> _LoadInputs:
         """Resolve ``(artifacts, downloads, destination_path)``, honoring per-run
@@ -442,9 +434,9 @@ class LoadArtifactTaskStep(TaskStep):
 
         deployed = None
         if self.env_id is not None:
-            deployed = self._deployed_env(context)
+            deployed = bound_deployment(context, self.env_id, env_step_id=self.env_step_id, step_id=self.id)
             if deployed is None:
-                raise RuntimeError(f"Env '{self.env_id}' not found in context.deployed_envs")
+                raise StepContextError(f"Env '{self.env_id}' not found in context.deployed_envs")
 
         inputs = self._resolve_inputs(context)
         resolved_artifacts = inputs.artifacts
@@ -471,7 +463,7 @@ class LoadArtifactTaskStep(TaskStep):
                     )
             ds = next((s for s in context.deployed_sandboxes if s.sandbox_name == self.sandbox_name), None)
             if ds is None:
-                raise RuntimeError(f"Sandbox '{self.sandbox_name}' not found in context.deployed_sandboxes")
+                raise StepContextError(f"Sandbox '{self.sandbox_name}' not found in context.deployed_sandboxes")
             provider = (
                 build_sandbox_provider(ds.sandbox_type) if ds.sandbox_type else get_sandbox_provider()
             )
@@ -507,7 +499,7 @@ class LoadArtifactTaskStep(TaskStep):
                         files = await _load_universe_onto_vm(target_sandbox, artifact, destination)
                     else:
                         files = await _load_universe_into_sandbox_container(target_sandbox, artifact, destination)
-                    context.metadata.setdefault("loaded_file_artifact_universes", []).append({
+                    context.metadata.setdefault(LOADED_FILE_UNIVERSES, []).append({
                         "id": artifact.id,
                         "version": artifact.version,
                         "artifact_type": artifact.type,
@@ -530,7 +522,7 @@ class LoadArtifactTaskStep(TaskStep):
                         env_obj = Env.get(deployed.env_id, deployed.env_version)
                         env = await type(env_obj).from_deployed_env(deployed)
                     result = await env.load_file_artifact_universe(artifact, destination_path=destination_path)
-                    context.metadata.setdefault("loaded_file_artifact_universes", []).append({
+                    context.metadata.setdefault(LOADED_FILE_UNIVERSES, []).append({
                         "id": artifact.id,
                         "version": artifact.version,
                         "artifact_type": artifact.type,
@@ -542,12 +534,12 @@ class LoadArtifactTaskStep(TaskStep):
                 else:
                     agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
                     if agent is None or not agent.instance_id:
-                        raise RuntimeError(f"Agent '{self.agent_name}' not found in context.deployed_agents (or missing instance_id)")
+                        raise StepContextError(f"Agent '{self.agent_name}' not found in context.deployed_agents (or missing instance_id)")
                     deployed_agent = get_a2a_agent_instance_store().get(agent.instance_id)
                     destination = (destination_path or "/tmp/file_artifacts").rstrip("/") or "/"
                     files = await A2AAgent.load_file_artifact_universe(
                         deployed_agent, artifact, destination, **_agent_files(agent))
-                    context.metadata.setdefault("loaded_file_artifact_universes", []).append({
+                    context.metadata.setdefault(LOADED_FILE_UNIVERSES, []).append({
                         "id": artifact.id,
                         "version": artifact.version,
                         "artifact_type": artifact.type,
@@ -579,7 +571,7 @@ class LoadArtifactTaskStep(TaskStep):
                     else:
                         agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
                         if agent is None or not agent.sandbox_id:
-                            raise RuntimeError(
+                            raise StepContextError(
                                 f"Agent '{self.agent_name}' not found in context.deployed_agents (or missing sandbox_id)"
                             )
                         provider = (
@@ -594,7 +586,7 @@ class LoadArtifactTaskStep(TaskStep):
                     files = await _stage_environment_payload_into_container(
                         sandbox, container, artifact, destination,
                     )
-                    context.metadata.setdefault("loaded_environment_artifacts", []).append({
+                    context.metadata.setdefault(LOADED_ENVIRONMENT_ARTIFACTS, []).append({
                         "id": artifact.id,
                         "version": artifact.version,
                         "service_name": artifact.environment_name,
@@ -638,7 +630,7 @@ class LoadArtifactTaskStep(TaskStep):
                     raise RuntimeError("env_id is required when loading a CliArtifact (for gateway_url)")
                 agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
                 if agent is None or not agent.instance_id:
-                    raise RuntimeError(f"Agent '{self.agent_name}' not found in context.deployed_agents (or missing instance_id)")
+                    raise StepContextError(f"Agent '{self.agent_name}' not found in context.deployed_agents (or missing instance_id)")
                 deployed_agent = get_a2a_agent_instance_store().get(agent.instance_id)
                 gateway_url = require_gateway_url(deployed, "Installing a CliArtifact")
                 # A local sandbox's host is this machine, which reaches the gateway as it was issued.
@@ -661,7 +653,7 @@ class LoadArtifactTaskStep(TaskStep):
             else:
                 agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
                 if agent is None or not agent.sandbox_id:
-                    raise RuntimeError(f"Agent '{self.agent_name}' not found in context.deployed_agents (or missing sandbox_id)")
+                    raise StepContextError(f"Agent '{self.agent_name}' not found in context.deployed_agents (or missing sandbox_id)")
                 provider = (
                     build_sandbox_provider(agent.sandbox_type)
                     if agent.sandbox_type
@@ -691,7 +683,7 @@ class LoadArtifactTaskStep(TaskStep):
                     logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
 
             await asyncio.gather(*(_load_one(u, f) for u, f in downloads))
-            context.metadata.setdefault("loaded_urls", []).append({
+            context.metadata.setdefault(LOADED_URLS, []).append({
                 "step_id": self.id,
                 "agent_name": None if self.sandbox_name is not None else self.agent_name,
                 "sandbox_name": self.sandbox_name,

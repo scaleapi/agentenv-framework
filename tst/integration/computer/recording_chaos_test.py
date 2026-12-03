@@ -33,7 +33,8 @@ FPS = 10
 
 
 ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}[platform.machine().lower()]
-FIXTURE = resources.files("agentenv_protocol.computer.conformance").joinpath("fixture.py").read_bytes()
+DESK = {name: resources.files("agentenv_protocol.computer.conformance").joinpath(name).read_bytes()
+        for name in ("fixture.py", "desk.py")}
 
 
 @pytest.fixture(scope="module")
@@ -93,11 +94,13 @@ async def test_every_click_lands_while_the_display_records_at_30_fps(image):
                 x, y = gx + (i % 8) * cell + cell // 2, gy + (i // 8) * cell + cell // 2
                 clicked = await session.call_tool("computer_click", {"x": x, "y": y})
                 assert not clicked.isError, clicked.content[0].text
-        await asyncio.sleep(1)
-        cells = json.loads((await driver.run("cat", "fixture/state.json"))["stdout"])["cells"]
+        cells = await _clicked_cells(driver, 64)
         manifest = await _end(driver, started)
     span = (_when(manifest.segments[-1].ended_at) - _when(manifest.segments[0].started_at)).total_seconds()
-    assert len(cells) == 64 and sum(s.frames for s in manifest.segments) / span > 25
+    missing = sorted({f"{i // 8},{i % 8}" for i in range(64)} - set(cells), key=lambda c: tuple(map(int, c.split(","))))
+    assert not missing, f"no click landed on cells {missing}; cells clicked more than once: " \
+                        f"{sorted(c for c, n in cells.items() if n > 1)}"
+    assert sum(s.frames for s in manifest.segments) / span > 25
 
 
 @pytest.mark.asyncio
@@ -111,6 +114,17 @@ async def test_a_restarted_driver_forgets_its_recording_and_keeps_the_segments_i
             await _end(driver, started)
         kept = (await driver.run("ls", f"{RECORDINGS}/{started['recording_id']}"))["stdout"].split()
     assert refused.value.code == "invalid_argument" and "0000.mp4" in kept
+
+
+async def _clicked_cells(driver: Driver, want: int, within_s: float = 15) -> dict:
+    """The cells the fixture recorded clicks on, once it has ``want`` of them or ``within_s`` has passed: a click the
+    driver sent is handled when the fixture gets to it, which a 30 fps recording's load can delay."""
+    deadline = time.monotonic() + within_s
+    while True:
+        cells = json.loads((await driver.run("cat", "fixture/state.json"))["stdout"])["cells"]
+        if len(cells) >= want or time.monotonic() > deadline:
+            return cells
+        await asyncio.sleep(0.25)
 
 
 @asynccontextmanager
@@ -128,22 +142,27 @@ async def _ready(name: str) -> Driver:
     """A client for the container's driver once its computer is ready, within the time a deploy gives one; a restart may
     move its port."""
     deadline = time.monotonic() + READY_TIMEOUT_S
+    status = None
     while time.monotonic() < deadline:
         port = subprocess.run(["docker", "port", name, str(PORT)], capture_output=True, text=True).stdout
         if port:
             try:
                 driver = await Driver.connect(f"http://{port.splitlines()[0]}", 30)
-                if (await driver.invoke(COMPUTER_READY, "status"))["ready"]:
+                status = await driver.invoke(COMPUTER_READY, "status")
+                if status["ready"]:
                     return driver
             except Exception:  # not serving yet
                 pass
         await asyncio.sleep(0.25)
-    raise TimeoutError(f"{name}'s computer wasn't ready within {READY_TIMEOUT_S:.0f} s")
+    failing = [check for check in (status or {}).get("checks", []) if not check["ok"]]
+    raise TimeoutError(f"{name}'s computer wasn't ready within {READY_TIMEOUT_S:.0f} s: "
+                       f"{failing or 'its driver never answered'}")
 
 
 async def _layout(driver: Driver) -> dict:
     """The Fixture Desk, started through data/add and computer-exec as the probe starts it, once it wrote its layout."""
-    await driver.add_file("desk/fixture.py", FIXTURE)
+    for name, source in DESK.items():
+        await driver.add_file(f"desk/{name}", source)
     await driver.run("sh", "-c", "python3 desk/fixture.py fixture > desk/fixture.log 2>&1 &")
     for _ in range(120):
         out = await driver.run("cat", "fixture/layout.json")

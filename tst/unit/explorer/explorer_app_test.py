@@ -23,8 +23,9 @@ from agent_env.runner.local_runner import LocalRunner
 from agent_env.runner.runner import RunRecord, RunStatus
 from agent_env.store.object_store.local.store import LocalFilesystemObjectStore
 from agent_env.store.document_store.sqlite_document_store import LocalSqliteDocumentStore
-from agent_env.store.routing import RoutingDocumentStore
+from agent_env.store.routing import LocalNamespaceDocumentStore, RoutingDocumentStore
 from agent_env.task import Task
+from agent_env.task.run_records import ReadRecord, RunIntent, RunLock, RunRuntime, Stage
 from agent_env.explorer.routers import objects as objects_router
 from agent_env.explorer.routers import triggers as triggers_router
 from tst.unit.store.fakes import FakeObjectStore
@@ -71,16 +72,19 @@ def test_health_reports_the_resolved_backends(client):
     assert body["runner"] == "local"
 
 
-def test_guard_blocks_cross_site_and_foreign_hosts(client):
-    # The actual attack: a page you visit while `up` runs makes a cross-site POST
-    # that would dispatch a run. The browser tags it Sec-Fetch-Site: cross-site and
-    # the guard refuses it before any side effect (CORS withholds the response, not
-    # the request — so CORS alone would not stop this).
-    assert client.post("/api/v1/tasks/t1/run", headers={"sec-fetch-site": "cross-site"}).status_code == 403
-    assert client.get("/api/v1/artifacts", headers={"sec-fetch-site": "cross-site"}).status_code == 403
-    # The explorer's own same-origin UI, and curl / the agent-env CLI (no Sec-Fetch-Site),
-    # are unaffected.
+def test_guard_admits_only_the_explorers_own_pages_and_loopback_hosts(client):
+    # The attack: a page you visit while `up` runs makes a request that would dispatch a run. The guard refuses it before
+    # any side effect (CORS withholds the response, not the request), from another site and from another loopback port,
+    # which browsers tag same-site, since the local providers publish env sites and consoles there.
+    for site in ("cross-site", "same-site"):
+        assert client.post("/api/v1/tasks/t1/run", headers={"sec-fetch-site": site}).status_code == 403
+        assert client.get("/api/v1/artifacts", headers={"sec-fetch-site": site}).status_code == 403
+    # A browser that sends no Fetch Metadata is judged by its Origin.
+    assert client.post("/api/v1/tasks/t1/run", headers={"origin": "http://127.0.0.1:18765"}).status_code == 403
+    # The explorer's own UI, a typed URL, and curl or the agent-env CLI (no Fetch Metadata, no Origin) are unaffected.
     assert client.get("/api/v1/artifacts", headers={"sec-fetch-site": "same-origin"}).status_code == 200
+    assert client.get("/api/v1/artifacts", headers={"sec-fetch-site": "none"}).status_code == 200
+    assert client.get("/api/v1/artifacts", headers={"origin": "http://localhost"}).status_code == 200
     assert client.get("/api/v1/artifacts").status_code == 200
     # A non-loopback Host is refused (DNS-rebinding defense; the bind is loopback-only).
     assert client.get("/api/v1/artifacts", headers={"host": "evil.example"}).status_code == 421
@@ -370,6 +374,18 @@ def test_the_run_routes_address_a_task_whose_id_ends_in_a_route_name(client, mon
     assert client.post(f"{base}/cancel-run", params={"workflow_id": single["workflow_id"]}).status_code == 200
 
 
+def test_a_run_another_runner_records_is_refused_cancelling_with_where_to_stop_it(client):
+    task_id = "@local/~/dock/crate"
+    run_store.insert_run(RunRecord(run_id="episode-abc", runner="episode", task_id=task_id, task_version=1,
+                                   instance_id="abc", status=RunStatus.RUNNING))
+
+    refused = client.post(f"/api/v1/tasks/{quote(task_id, safe='')}/cancel-run", params={"workflow_id": "episode-abc"})
+
+    assert refused.status_code == 409
+    assert "run by 'episode'" in refused.json()["detail"] and "trainer that plays it" in refused.json()["detail"]
+    assert run_store.get_run("episode-abc").status == "RUNNING"
+
+
 def test_a_bundle_runs_namespaced_instance_id_is_one_encoded_segment(client):
     task_id, instance_id = "@local/~/triage/runs", "@local/~/triage/runs-7f3a9c2e"
     store = get_config().get_document_store()
@@ -381,6 +397,24 @@ def test_a_bundle_runs_namespaced_instance_id_is_one_encoded_segment(client):
     assert client.get(f"/api/v1/tasks/{task}/instances/{instance}").json()["instance_id"] == instance_id
     assert client.get(f"/api/v1/tasks/{task}/instances/{instance}/progress").json()["instance_id"] == instance_id
     assert len(client.get(f"/api/v1/task-instances/{instance}/conversations").json()["conversations"]) == 1
+
+
+def test_an_instance_gives_its_run_records_as_stored_and_a_listing_leaves_them_out(client):
+    task_id, instance_id = "@local/~/triage/recorded", "@local/~/triage/recorded-1"
+    runtime = RunRuntime(attempt_epoch=0, packages={"agentenv-framework": "1.0"}, python="3.12",
+                         config_selected_by="none", stage=Stage.FINISHED)
+    intent = RunIntent(task_id=task_id, task_version=1, content_hash="sha256:c", steps_hash="sha256:s")
+    lock = RunLock(attempt_epoch=0, intent=intent, reads=[ReadRecord("env", "office", 1)], stage=Stage.FINISHED)
+    get_config().get_document_store().insert("task_instances", {
+        "instance_id": instance_id, "task_id": task_id, "task_version": 1, "status": "completed", "total_steps": 1,
+        "current_step": 1, "completed_steps": [], "runtimes": [runtime.to_dict()], "run_locks": [lock.to_dict()]})
+    base = f"/api/v1/tasks/{quote(task_id, safe='')}/instances"
+
+    single = client.get(f"{base}/{quote(instance_id, safe='')}").json()
+    [listed] = client.get(base).json()["items"]
+
+    assert (single["runtimes"], single["run_locks"]) == ([runtime.to_dict()], [lock.to_dict()])
+    assert listed["instance_id"] == instance_id and not {"runtimes", "run_locks"} & listed.keys()
 
 
 def test_the_instance_routes_page_newest_first_and_answer_404_for_an_unknown_run(client):
@@ -420,11 +454,10 @@ def test_start_runs_caps_the_batch_size(client, monkeypatch):
     assert client.post("/api/v1/tasks/t1/runs", json={"version": 1, "count": 1}).status_code == 200
 
 
-def test_cors_default_is_loopback_only(client):
-    foreign = client.get("/health", headers={"Origin": "http://evil.example"})
-    assert "access-control-allow-origin" not in {k.lower() for k in foreign.headers}
-    local = client.get("/health", headers={"Origin": "http://localhost:3000"})
-    assert local.headers.get("access-control-allow-origin") == "http://localhost:3000"
+def test_cors_default_lets_no_other_origin_read_a_response(client):
+    for origin in ("http://evil.example", "http://localhost:3000", "http://127.0.0.1:18765"):
+        response = client.get("/health", headers={"Origin": origin})
+        assert "access-control-allow-origin" not in {k.lower() for k in response.headers}
 
 
 def test_run_groups_are_not_truncated_at_500(client):
@@ -478,8 +511,8 @@ def test_run_group_list_uses_one_run_snapshot_and_only_page_instances(client, mo
 
 def test_run_group_list_preserves_routed_instance_precedence(client, tmp_path):
     configured = get_config().get_document_store()
-    local = LocalSqliteDocumentStore(str(tmp_path / "local.db"))
-    router = RoutingDocumentStore(configured, local, tmp_path / "local.db")
+    local = LocalNamespaceDocumentStore(str(tmp_path / "local.db"))
+    router = RoutingDocumentStore(configured, {"local": local})
     configured.insert("task_instances", {"instance_id": "shared", "current_step": 2, "total_steps": 4})
     local.insert("task_instances", {"instance_id": "shared", "current_step": 7, "total_steps": 9})
     run_store.insert_run(RunRecord(
@@ -905,26 +938,31 @@ def test_content_forwards_the_stored_content_encoding(client):
     assert response.content == b"hello"
 
 
-def test_content_sandboxes_active_types(client, tmp_path):
-    """HTML/SVG artifacts get CSP sandbox; inert types (png/json) do not.
+def test_content_sandboxes_every_type_but_the_passive_ones(client, tmp_path):
+    """Only a type a browser shows without running anything is served unsandboxed, and then under a scriptless policy:
+    an agent chooses an object's type and name, and Atom, RSS, XSL or multipart documents run script as HTML does.
 
     This is also the guard that the app-wide baseline headers in ``create_app`` do not
-    layer over the byte proxy: blanketing them here would both weaken ``sandbox`` on an
-    active type and add a misleading policy to a passive one.
+    layer over the byte proxy: blanketing them here would weaken ``sandbox`` on an active type.
     """
     from agent_env.config import set_object_store
     from agent_env.store.object_store.local.store import LocalFilesystemObjectStore
 
     store = LocalFilesystemObjectStore(str(tmp_path / "obj"))
     set_object_store(store)
-    html_url = store.put("out/report.html", b"<h1>hi</h1>", content_type="text/html")
-    png_url = store.put("out/plot.png", b"\x89PNG", content_type="image/png")
-
-    html = client.get("/api/v1/objects/content", params={"object_url": html_url})
-    assert html.headers.get("content-security-policy") == "sandbox"
-
-    png = client.get("/api/v1/objects/content", params={"object_url": png_url})
-    assert "content-security-policy" not in png.headers
+    sandboxed, passive = "sandbox; frame-ancestors 'self'", "script-src 'none'; frame-ancestors 'self'"
+    cases = {
+        "report.html": ("text/html", sandboxed), "feed.atom": ("application/atom+xml", sandboxed),
+        "feed.rss": ("application/rss+xml", sandboxed), "style.xsl": ("text/xsl", sandboxed),
+        "stream.mjpg": ("multipart/x-mixed-replace", sandboxed), "logo.svg": ("image/svg+xml", sandboxed),
+        "blob.bin": ("application/octet-stream", sandboxed),
+        "plot.png": ("image/png", passive), "data.json": ("application/json", passive),
+        "paper.pdf": ("application/pdf", passive), "notes.txt": ("text/plain; charset=utf-8", passive),
+    }
+    for name, (content_type, policy) in cases.items():
+        url = store.put(f"out/{name}", b"<x/>", content_type=content_type)
+        served = client.get("/api/v1/objects/content", params={"object_url": url})
+        assert served.headers.get("content-security-policy") == policy, name
 
 
 def test_baseline_security_headers_on_app_responses(client):

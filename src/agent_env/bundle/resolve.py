@@ -3,13 +3,16 @@
 References are the fields step types declare in ``entity_refs`` and the toml keys entity types declare
 in ``toml_refs``. The name of one of this bundle's entities becomes that entity's id, a name an output
 of the same task writes becomes the output's id, and anything else is a store id, left as written;
-whether store ids exist is checked later, with the other checks that read a store.
+whether store ids exist is checked later, with the other checks that read a store. An env renamed so is
+also renamed where a path into the run's context a step type declares in ``context_paths`` names it
+(``sync_context_paths``).
 """
 
 from __future__ import annotations
 
 import copy
 import functools
+import logging
 import unicodedata
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
@@ -19,6 +22,7 @@ from typing import Any
 from agent_env.a2a_agent import A2AAgent
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.artifact.registry import canonical_type, get_artifact_registry
+from agent_env.entity.paths import field_sites
 from agent_env.entity.refs import EntityKind, EntityRef, RefRole, RefSite, parse_toml_ref, ref_sites
 from agent_env.env.envs.gateway_server import GatewayEnv
 from agent_env.env.envs.service_db import ServiceDBEnv
@@ -26,15 +30,19 @@ from agent_env.env.registry import get_env_registry
 from agent_env.eval.eval import Eval
 from agent_env.plugins import _registration
 from agent_env.plugins._requirements import unmet_problems
-from agent_env.store.ids import LOCAL_PREFIX, derive_id, validate_local_id
+from agent_env.store.ids import HF_PREFIX, derive_id, is_local_id, validate_local_id
 from agent_env.store.image_store.oci_registry_credentials import names_registry
+from agent_env.task_step.context import ENV_KEYED_METADATA, context_path, context_path_segments
 from agent_env.task_step.registry import get_task_step_registry
-from agent_env.task_step.task_step import TaskStep, attach_retry_config, dependencies
+from agent_env.task_step.task_step import TaskStep, attach_base_fields, dependencies
+from agent_env.task_step.task_steps.prompt_agent import agent_name_of, solver_agents
 
 from ._fs import fold, relative, show
 from .authoring import AuthoringContext, default_dockerfile
-from .parse import BUNDLE_TOML, DOCKERFILE, NAMED_BY, Bundle, BundleEntry, BundleError, BundleKind
+from .parse import BUNDLE_TOML, DOCKERFILE, NAMED_BY, Bundle, BundleEntry, BundleError, BundleKind, foreign_hub_id
 from .requires import UnmetRequirements
+
+logger = logging.getLogger(__name__)
 
 # Step keys that hold step ids, never entity ids.
 _STEP_ID_KEYS = ("id", "type", "depends_on")
@@ -102,6 +110,14 @@ class ResolvedEntry:
     references: tuple[Reference, ...]
     outputs: tuple[Output, ...]
 
+    @property
+    def entity_ids(self) -> dict[str, str]:
+        """For a task, each id a field of its steps names as written that ``config`` names by another id, to that id
+        (``Task.entity_ids``); a reference the plan adds without rewriting a field, as ``--agent``'s, adds nothing."""
+        if self.entry.kind is not BundleKind.TASK:
+            return {}
+        return _rewritten_ids(self.entry.config, self.config)
+
 
 @dataclass(frozen=True)
 class ResolvedBundle:
@@ -117,15 +133,15 @@ def resolve_bundle(bundle: Bundle) -> ResolvedBundle:
 
 
 def played_deploys(entry: ResolvedEntry) -> frozenset[str]:
-    """The ``deploy_agent`` steps of a task's only prompted agent, which a caller playing that agent itself
-    (``EpisodeSpec``) stands in for; none when the entry isn't a task, or prompts no agent or several."""
+    """The ``deploy_agent`` steps of a task's only agent under test (``solver_agents``), which a caller playing that
+    agent itself (``EpisodeSpec``) stands in for; none when the entry isn't a task, or prompts no agent or several."""
     if entry.entry.kind is not BundleKind.TASK:
         return frozenset()
-    prompted = {_agent_name(step) for step in entry.config if step.get("type") == "prompt_agent"}
-    if len(prompted) != 1:
+    solver = solver_agents(entry.config)
+    if len(solver) != 1:
         return frozenset()
     return frozenset(step.get("id") for step in entry.config
-                     if step.get("type") == "deploy_agent" and _agent_name(step) in prompted)
+                     if step.get("type") == "deploy_agent" and agent_name_of(step) in solver)
 
 
 def without_played_agents(resolved: ResolvedBundle) -> ResolvedBundle:
@@ -139,10 +155,6 @@ def without_played_agents(resolved: ResolvedBundle) -> ResolvedBundle:
             if ref.kind is EntityKind.ENV or not any(ref.where.startswith(f"step {step!r}: ") for step in played)))
 
     return replace(resolved, entries=tuple(kept(entry) for entry in resolved.entries))
-
-
-def _agent_name(step: dict) -> str:
-    return step.get("agent_name") or TaskStep.DEFAULT_AGENT_NAME
 
 
 class _Skip(Exception):
@@ -250,6 +262,8 @@ class _Resolver:
                     continue
                 self._resolve(entry, site, f"{where}{site.path}", site.value, site.version, outputs,
                               functools.partial(_upstream, edges, index), references)
+        sync_context_paths(entry.config, steps)
+        self._undeclared_paths(entry, declared, _rewritten_ids(entry.config, steps, EntityKind.ENV))
         return ResolvedEntry(entry, steps, tuple(references), tuple(outputs.values()))
 
     def _image_folder(self, entry: BundleEntry) -> bool:
@@ -322,6 +336,8 @@ class _Resolver:
             return True
         if value is None:
             dockerfile = default_dockerfile(ref.path)
+            if ref.optional and not (entry.path / dockerfile).is_file():
+                return True
         elif isinstance(value, dict) and value.keys() == {"dockerfile"}:
             dockerfile = value["dockerfile"]
         elif isinstance(value, dict) and "dockerfile" in value:
@@ -379,11 +395,15 @@ class _Resolver:
                     self._problem(entry, f"{where}: {name!r} is also written by step "
                                   f"{outputs[kind, name].step_id!r}; give each output its own name")
                     continue
-                output_id = name if name.startswith(LOCAL_PREFIX) else f"{entry.id}/{name}"
+                output_id = name if is_local_id(name) else f"{entry.id}/{name}"
                 try:
                     validate_local_id(output_id)
                 except ValueError as e:
                     self._problem(entry, f"{where}: {e}")
+                    continue
+                if foreign_hub_id(output_id, self.bundle.id_root):
+                    self._problem(entry, f"{where}: {output_id!r} is an {HF_PREFIX!r} id outside this bundle's id "
+                                  "root, which only a bundle run from the Hugging Face Hub writes under its own")
                     continue
                 site.rewrite(output_id)
                 outputs[kind, name] = Output(kind, output_id, index, step.get("id"), site.ref.artifact_type)
@@ -470,6 +490,18 @@ class _Resolver:
             self._problem(entry, f"{where}{path} = {value!r} names {named}, but {cls.type} doesn't declare its "
                           "entity_refs, so it can't be rewritten")
 
+    def _undeclared_paths(self, entry: BundleEntry, declared: list[tuple[int, dict, type]],
+                          renamed: dict[str, str]) -> None:
+        """Warn of a path naming a renamed env in a field its step's type doesn't declare (``context_paths``), which
+        the run would look up as written."""
+        for _, step, cls in declared:
+            for where, value in _strings(step):
+                if (env := _named_env(value)) in renamed:
+                    logger.warning("%s: step %r: %s = %r names %r, which this bundle writes as %r, but %s doesn't "
+                                   "declare the field in context_paths, so it isn't rewritten",
+                                   relative(self.bundle.root, entry.path), step.get("id"), where, value, env,
+                                   renamed[env], cls.type)
+
     def _problem(self, entry: BundleEntry, message: str) -> None:
         self.problems.append(f"{relative(self.bundle.root, entry.path)}: {message}")
 
@@ -501,11 +533,31 @@ def _registry_problem(key: str, name: Any) -> str | None:
     return f"{key}: {name!r} doesn't name its registry; spell it out, as in docker.io/library/{name}"
 
 
+def sync_context_paths(written: list[dict], steps: list[dict]) -> None:
+    """Point each path into the run's context a step of ``steps`` declares (``TaskStep.context_paths``) at the env its
+    task's env fields name now, rebuilt from the path ``written``, the task as written, gives it. Only a path whose env
+    is renamed is written, and only its env segment changes, so a key that just shares an entity's name, such as a
+    verifier id, is kept. Each place that rewrites a task's env fields calls it after, and calling it again changes
+    nothing."""
+    renamed = _rewritten_ids(written, steps, EntityKind.ENV)
+    registry = get_task_step_registry()
+    authored = {step.get("id"): step for step in written}
+    for step in steps:
+        cls = registry.get(step.get("type")) if isinstance(step.get("type"), str) else None
+        if cls is None or (before := authored.get(step.get("id"))) is None:
+            continue
+        for path in cls.context_paths:
+            was = {where: holder[key] for where, holder, key in field_sites(before, path)}
+            for where, holder, key in field_sites(step, path):
+                if _named_env(was.get(where)) in renamed:
+                    holder[key] = _env_renamed(was[where], renamed)
+
+
 def build_step(step: dict) -> TaskStep:
     """The step a task's write puts, built from a copy of ``step``, so the resolved config the ledger hashes
     never changes."""
     step = copy.deepcopy(step)
-    return attach_retry_config(get_task_step_registry()[step["type"]].from_dict(step), step)
+    return attach_base_fields(get_task_step_registry()[step["type"]].from_dict(step), step)
 
 
 def _nfc(name: str) -> str:
@@ -555,3 +607,39 @@ def _strings(value: Any, path: str = "") -> Iterator[tuple[str, str]]:
     elif isinstance(value, list):
         for i, item in enumerate(value):
             yield from _strings(item, f"{path}[{i}]")
+
+
+def _rewritten_ids(written: list[dict], resolved: list[dict], kind: EntityKind | None = None) -> dict[str, str]:
+    """Each id a reference field of ``written``'s steps holds, of ``kind`` when given, that the same field of
+    ``resolved``'s holds another id in place of, to that id."""
+    registry = get_task_step_registry()
+    renamed = {}
+    for before, after in zip(written, resolved):
+        cls = registry.get(before.get("type"))
+        if cls is None or not cls.entity_refs:
+            continue
+        refs = [ref for ref in cls.entity_refs if kind is None or ref.kind is kind]
+        now = {site.path: site.value for site in ref_sites(refs, after)}
+        renamed.update((site.value, now[site.path]) for site in ref_sites(refs, before)
+                       if site.path in now and now[site.path] != site.value)
+    return renamed
+
+
+def _env_segment(path: Any) -> tuple[list[str], int] | None:
+    """A path into a run's context that names an env, and the index of its segment that does (``ENV_KEYED_METADATA``)."""
+    segments = context_path_segments(path) or []
+    index = ENV_KEYED_METADATA.get(segments[0]) if segments else None
+    return (segments, index) if index is not None and index < len(segments) else None
+
+
+def _named_env(path: Any) -> str | None:
+    found = _env_segment(path)
+    return found[0][found[1]] if found else None
+
+
+def _env_renamed(path: str, renamed: dict[str, str]) -> str:
+    """``path`` naming the env ``renamed`` gives its env segment's id for by that id."""
+    if (env := _named_env(path)) not in renamed:
+        return path
+    segments, index = _env_segment(path)
+    return context_path([*segments[:index], renamed[env], *segments[index + 1:]])

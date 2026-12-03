@@ -130,7 +130,7 @@ def test_the_plugin_report_counts_the_bundles_agent_env_ships(monkeypatch, quiet
         (BUNDLES, "advance-to-next-event", "active"), (BUNDLES, "agents", "active"), (BUNDLES, "browsers", "active"),
         (BUNDLES, "computers", "active"), (BUNDLES, "desktop", "active"), (BUNDLES, "drivers", "active"),
         (BUNDLES, "echo-mcp", "active"), (BUNDLES, "hello", "active"), (BUNDLES, "mail-mcp", "active"),
-        (BUNDLES, "next-env-event", "active")]
+        (BUNDLES, "milestone-gates", "active"), (BUNDLES, "next-env-event", "active")]
     assert "\n  agent-env itself\n" in shown and "requires:" not in shown
 
 
@@ -281,11 +281,13 @@ def test_the_cli_says_so_when_no_bundles_are_installed_and_needs_a_bundle_for_it
 
     assert CliRunner().invoke(cli, ["run"]).output == "No bundles are installed. agent-env run PATH runs a folder.\n"
     for option in (["--task", "t"], ["--keep"], ["--dry-run"], ["--user-model", "m"], ["--judge-model", "m"],
-                   ["--agent", "pi"], ["--no-emulate"]):
+                   ["--judge-samples", "3"], ["--min-judge-agreement", "0.5"], ["--agent", "pi"], ["--set", "envs/desktop.driver=reference"],
+                   ["--no-emulate"], ["--skip-lint"]):
         usage = CliRunner().invoke(cli, ["run", *option])
         assert usage.exit_code == 2
-        assert ("--task, --eval, --model, --user-model, --judge-model, --agent, --sandbox, --keep, --dry-run and "
-                "--no-emulate need a BUNDLE to run") in " ".join(usage.output.split())
+        assert ("--task, --eval, --model, --user-model, --judge-model, --judge-samples, --min-judge-agreement, --agent, "
+                "--set, --sandbox, --keep, --dry-run, --no-emulate and --skip-lint need a BUNDLE to run") in " ".join(
+            usage.output.split())
 
 
 def test_the_cli_runs_an_installed_bundle_by_name_with_ids_rooted_at_its_package(site, monkeypatch, quiet_logs,
@@ -312,22 +314,49 @@ def test_the_cli_dry_runs_an_installed_bundle_by_name_and_writes_nothing(site, m
     assert not local_stores.local_namespace_document_store().path.exists()
 
 
-def test_a_folder_wins_over_an_installed_name_and_a_folder_that_isnt_a_bundle_names_it(site, monkeypatch, tmp_path,
-                                                                                       quiet_logs, local_stores):
+def test_a_name_that_is_both_a_folder_here_and_an_installed_bundle_is_refused_until_spelled_out(
+        site, monkeypatch, tmp_path, quiet_logs, local_stores):
     _package(site, "demo_bundles", ["hello"])
     _registered(monkeypatch, _ep("hello", "demo_bundles"))
     monkeypatch.chdir(tmp_path)
     (tmp_path / "hello").mkdir()
-    assert locate_bundle("hello") == (Path("hello"), None)
-    assert locate_bundle("./elsewhere") == (Path("./elsewhere"), None)
-    assert locate_bundle("demo-bundles/hello") == (site / "demo_bundles" / "hello", "@local/demo-bundles/hello")
+    (tmp_path / "demo-bundles" / "hello").mkdir(parents=True)
+    (tmp_path / "plain").mkdir()
+    for name in ("hello", "demo-bundles/hello"):
+        with pytest.raises(BundleError, match=f"'{name}' is both a folder here and the installed bundle demo-bundles/hello"):
+            locate_bundle(name)
+    assert locate_bundle("./hello") == (Path("./hello"), None, None)
+    assert locate_bundle("plain") == (Path("plain"), None, None)
 
     result = CliRunner().invoke(cli, ["run", "hello"])
 
     assert result.exit_code == 1
-    assert "not a bundle" in result.output
-    assert "an installed bundle is also named 'hello': run it with agent-env run demo-bundles/hello" in result.output
+    assert "run agent-env run ./hello for the folder or agent-env run demo-bundles/hello for the bundle" in result.output
+    (tmp_path / "demo-bundles" / "hello").rmdir()
     assert CliRunner().invoke(cli, ["run", "demo-bundles/hello"]).exit_code == 0
+
+
+def test_a_folder_wins_only_when_spelled_as_written_so_desktop_isnt_a_case_insensitive_desktop_folder(
+        site, monkeypatch, tmp_path):
+    _package(site, "demo_bundles", ["desktop"])
+    _registered(monkeypatch, _ep("desktop", "demo_bundles"))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Desktop").mkdir()
+    (tmp_path / "demo-bundles" / "Desktop").mkdir(parents=True)
+    exact = os.path.isdir
+    monkeypatch.setattr(os.path, "isdir", lambda path: exact(path) or exact(str(path).replace("desktop", "Desktop")))
+
+    assert locate_bundle("desktop").root == site / "demo_bundles" / "desktop"
+    assert locate_bundle("demo-bundles/desktop").root == site / "demo_bundles" / "desktop"
+    assert locate_bundle("Desktop") == (Path("Desktop"), None, None)
+    assert locate_bundle("demo-bundles/Desktop") == (Path("demo-bundles/Desktop"), None, None)
+    listed = os.listdir
+    monkeypatch.setattr(os, "listdir", lambda path: _refused() if Path(path) == Path("demo-bundles") else listed(path))
+    assert locate_bundle("demo-bundles/Desktop").root == Path("demo-bundles/Desktop")
+
+
+def _refused():
+    raise PermissionError("a folder that can be passed through but not listed")
 
 
 def test_the_cli_reports_installed_metadata_it_cant_read(monkeypatch):
@@ -395,5 +424,5 @@ def test_a_home_typo_or_a_qualified_folder_prints_one_line(site, monkeypatch, tm
     shadowed = CliRunner().invoke(cli, ["run", "demo-bundles/hello"])
 
     assert typo.exit_code == 1 and typo.output.startswith("Error: ~nosuchuser_zz/hello: ") and "Traceback" not in typo.output
-    assert shadowed.exit_code == 1 and "not a bundle" in shadowed.output
-    assert "an installed bundle is also named" not in shadowed.output
+    assert shadowed.exit_code == 1 and "Traceback" not in shadowed.output
+    assert "is both a folder here and the installed bundle demo-bundles/hello" in shadowed.output

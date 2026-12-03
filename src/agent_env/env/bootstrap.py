@@ -23,7 +23,14 @@ from agent_env.env.env import Env
 from agent_env.env.envs import GatewayEnv, MCPServerEnv
 from agent_env.env.envs.service_db import ServiceDBEnv
 from agent_env.env.envs.playwright_mcp import PLAYWRIGHT_MCP_ENVIRONMENT_NAME, PLAYWRIGHT_MCP_IMAGE_TAG
-from agent_env.env.published_images import BUNDLE_IMAGES, PublishedImage, published_digest
+from agent_env.env.published_images import (
+    BUNDLE_IMAGES,
+    DISK_IMAGES,
+    DISK_TOOLS_IMAGE,
+    LAUNCHER_IMAGE,
+    PublishedImage,
+    published_digest,
+)
 from agent_env.store.base import NotFoundError
 from agent_env.store.document_store import LocalSqliteDocumentStore
 from agent_env.store.ids import derive_id
@@ -132,9 +139,12 @@ def _image(label: str, artifact_id: str, description: str, dockerfile: Path, ima
 def _build_and_put(label: str, artifact_id: str, description: str, dockerfile: Path, image_name: str, *,
                    platform: str | None, say: Callable[[str], None]) -> DockerImageArtifact:
     """Build ``dockerfile``'s image for ``platform`` from the folder it's in, and write it with that folder as its build
-    context, which a sandbox that can't run its tar.gz builds it from."""
+    context, which a sandbox that can't run its tar.gz builds it from. The build holds this machine's lock for its tag,
+    as a host image's does: a run with a state root of its own builds the same tag with the same Docker, and two builds
+    of one tag at once fail with "image ... already exists"."""
     say(f"Building {label} image from {dockerfile}...")
-    build_image(dockerfile, dockerfile.parent, image_name, platform=platform)
+    with holding_locks([f"image-build:{image_name}"]):
+        build_image(dockerfile, dockerfile.parent, image_name, platform=platform)
     say(f"Creating {label} DockerImageArtifact...")
     artifact = DockerImageArtifact.put(id=artifact_id, description=description, image_name=image_name,
                                        build_context_path=str(dockerfile.parent), dockerfile_path=str(dockerfile))
@@ -155,14 +165,18 @@ _DOCKERFILES = {
     SERVICE_DB: [SERVICE_DB_DOCKERFILE, DB_WEB_DOCKERFILE, DB_MCP_DOCKERFILE],
     WEBSITE_BROWSER: [PLAYWRIGHT_MCP_DOCKERFILE],
 }
-# The image each shipped Dockerfile is published as: the infra envs', the shipped agents' and an example env's.
+# The image each shipped Dockerfile is published as: the infra envs', the disk tools and QEMU launcher, the shipped
+# agents', an example env's, the base computers' and their disk forms.
 PUBLISHED_IMAGES = (
     PublishedImage("agentenv-gateway", GATEWAY_DOCKERFILE),
     PublishedImage("agentenv-service-db", SERVICE_DB_DOCKERFILE),
     PublishedImage("agentenv-db-web", DB_WEB_DOCKERFILE),
     PublishedImage("agentenv-db-mcp", DB_MCP_DOCKERFILE),
     PublishedImage("agentenv-playwright-mcp", PLAYWRIGHT_MCP_DOCKERFILE),
+    DISK_TOOLS_IMAGE,
+    LAUNCHER_IMAGE,
     *BUNDLE_IMAGES,
+    *DISK_IMAGES,
 )
 _PUBLISHED = {image.dockerfile: image for image in PUBLISHED_IMAGES}
 

@@ -1,17 +1,12 @@
 """agentenv's chromium app: Chrome for Testing at the build Playwright 1.64.1 pins, for amd64 and arm64 (Google ships
-no Linux arm64 Chrome), set up for unattended use by managed policies and opened at boot on the deploy's
-``start_urls``. Its data is its profile, which the image has none of, so every deploy and every reset starts with a
-clean one; its HTTP cache is kept out of it. Run as a script, it is the app's launch."""
-import json
-import os
+no Linux arm64 Chrome), a website browser whose flags, policies and settings agentenv's base class gives it, with the
+flags and policies of its own that stop the requests this build makes of its own. Its data is
+its profile, which the image has none of, so every deploy and every reset starts with a clean one."""
 import subprocess
 from pathlib import Path
-from typing import Iterable
 
-from pydantic import BaseModel
-
-from agentenv_protocol.computer import (ComputerAppEnvironment, Download, Launch, Packages, Ready, computer_app,
-                                        install_step, linux)
+from agentenv_protocol.computer import Download, Launch, Packages, Ready, computer_app, install_step, linux
+from agentenv_protocol.website_browser import WebsiteBrowserEnvironment
 
 VERSION = "156.0.8078.4"
 _ARCHIVES = {"amd64": ("linux64/chrome-linux64.zip",
@@ -28,46 +23,57 @@ PACKAGES = ["fonts-liberation", "libasound2t64", "libatk-bridge2.0-0t64", "libat
             "libxcomposite1", "libxdamage1", "libxext6", "libxfixes3", "libxkbcommon0", "libxrandr2", "libxshmfence1",
             "unzip"]
 WINDOW_CLASS = "Chromium"
-#: Where Chrome for Testing reads managed policies; it reads neither Chromium's folder nor Chrome's.
-POLICY_DIR = Path("/etc/opt/chrome_for_testing/policies/managed")
-#: No sign-in, sync, welcome or promotional tabs, default-browser prompt, telemetry, password prompts, autofill on any
-#: site, translation offers, updates, or location and notification prompts; and no warning bar for the flags a container
-#: needs, which also takes away Chrome for Testing's own bar.
-POLICIES = {
-    "BrowserSignin": 0,
-    "SyncDisabled": True,
-    "PromotionalTabsEnabled": False,
-    "DefaultBrowserSettingEnabled": False,
-    "MetricsReportingEnabled": False,
-    "PasswordManagerEnabled": False,
-    "AutofillSettings": [{"url_pattern": "*", "blocked_types": ["all"]}],
-    "TranslateEnabled": False,
-    "ComponentUpdatesEnabled": False,
-    "DefaultGeolocationSetting": 2,
-    "DefaultNotificationsSetting": 2,
-    "CommandLineFlagSecurityWarningsEnabled": False,
-}
 PROFILE = ".config/chromium"
-CACHE = ".cache/chromium"
+#: The shared memory, in MiB, Chrome's renderers get in /dev/shm, so a heavy page doesn't fill Docker's 64 MiB.
+SHM_MB = 1024
+# What stops the requests this build makes of its own, found against VERSION behind a browser alone's proxy: check them
+# again when VERSION moves. One is left, a Google account check at launch, which none of them stops.
+#: Flags: Safe Browsing's list updates, among its other background services; and the component updater's checks, at
+#: launch and a minute later, pointed at a file it can't fetch, since ComponentUpdatesEnabled leaves the components
+#: Chrome deems critical, such as its CRLSets, checking in.
+QUIET_FLAGS = ["--disable-background-networking", "--component-updater=url-source=file:///dev/null"]
+#: Features off: the AI Mode eligibility check at launch, which no policy stops; and the preconnect to its search engine
+#: at launch, which NetworkPredictionOptions would stop only by turning off the preconnects and prefetches it makes for
+#: pages too.
+DISABLED_FEATURES = ["AimEnabled", "PreconnectToSearch"]
+#: Every language Chromium has a spellcheck dictionary for, from its spellcheck_common.cc: blocklisted, so it fetches
+#: none for the deploy's locale at launch. SpellcheckEnabled false would void the blocklist and still fetch it.
+SPELLCHECK_LANGUAGES = ["af", "bg", "ca", "cs", "cy", "da", "de", "de-DE", "el", "en", "en-AU", "en-CA", "en-GB",
+                        "en-GB-oxendict", "en-US", "es", "es-419", "es-AR", "es-ES", "es-MX", "es-US", "et", "fa", "fo",
+                        "fr", "fr-FR", "gl", "he", "hi", "hr", "hu", "hy", "id", "it", "it-IT", "ko", "lt", "lv", "nb",
+                        "nl", "pl", "pt", "pt-BR", "pt-PT", "ro", "ru", "sh", "sk", "sl", "sq", "sr", "sv", "ta", "tg",
+                        "tr", "uk", "vi"]
+#: Policies, over agentenv's: the network time query, spellcheck dictionaries, and the autofill server's field
+#: predictions for a page's forms, which agentenv's AutofillSettings leaves on in this build.
+QUIET_POLICIES = {"BrowserNetworkTimeQueriesEnabled": False, "SpellcheckLanguageBlocklist": SPELLCHECK_LANGUAGES,
+                  "AutofillAddressEnabled": False, "AutofillCreditCardEnabled": False}
+COMMAND = ["chromium/chrome/chrome", "--no-sandbox", f"--class={WINDOW_CLASS}", *QUIET_FLAGS,
+           f"--disable-features={','.join(DISABLED_FEATURES)}"]
 
 
-@computer_app(supports=[{"os": {"type": "linux", "display": ["x11"]}, "arch": ["amd64", "arm64"]}])
-@linux(packages=Packages(apt=PACKAGES), downloads=DOWNLOADS, paths=[PROFILE],
-       launch=Launch(at="boot", command=["venv/bin/python", "chromium.py"], window={"class": WINDOW_CLASS},
-                     ready=Ready(window=True)))
-class Chromium(ComputerAppEnvironment):
-    class Settings(BaseModel):
-        #: Opened in tabs at launch, the first active; none opens a new tab.
-        start_urls: list[str] = []
+@computer_app(supports=[{"os": {"type": "linux", "display": ["x11", "none"]}, "arch": ["amd64", "arm64"]}])
+@linux(packages=Packages(apt=PACKAGES), downloads=DOWNLOADS, python="requirements.txt", paths=[PROFILE],
+       shm_mb=SHM_MB,
+       launch=Launch(at="boot", command=COMMAND, window={"class": WINDOW_CLASS}, ready=Ready(window=True)))
+class Chromium(WebsiteBrowserEnvironment):
+    """Chrome for Testing without its sandbox, which a container can't give it, and with none of the requests it makes
+    of its own but one: a subclass that declares its own launch keeps ``QUIET_FLAGS`` and ``DISABLED_FEATURES`` in its
+    command."""
+
+    version = VERSION
+    #: Where Chrome for Testing reads managed policies; it reads neither Chromium's folder nor Chrome's.
+    policy_dir = Path("/etc/opt/chrome_for_testing/policies/managed")
+    policies = QUIET_POLICIES
+    profile = PROFILE
 
     @install_step(scope="system", os="linux")
     def chromium(self) -> None:
-        install_chromium(Path.cwd())
+        unpack(Path.cwd())
 
 
-def install_chromium(folder: Path, policies: Path = POLICY_DIR) -> None:
+def unpack(folder: Path) -> None:
     """Unpack the arch's archive under ``folder``'s ``chromium/`` to ``chromium/chrome/``, with unzip, which keeps its
-    execute bits, in its place, and write ``POLICIES`` to ``policies``."""
+    execute bits, in its place."""
     [archive] = (folder / "chromium").glob("chrome-*.zip")
     unpacked = folder / "chromium" / "unpacked"
     subprocess.run(["unzip", "-q", str(archive), "-d", str(unpacked)], check=True)
@@ -75,20 +81,3 @@ def install_chromium(folder: Path, policies: Path = POLICY_DIR) -> None:
     top.rename(folder / "chromium" / "chrome")
     unpacked.rmdir()
     archive.unlink()
-    policies.mkdir(parents=True, exist_ok=True)
-    (policies / "agentenv.json").write_text(json.dumps(POLICIES, indent=1) + "\n", encoding="utf-8")
-
-
-def chromium_command(folder: Path, *, home: Path, urls: Iterable[str]) -> list[str]:
-    """Chromium's command: no sandbox, which a container can't give it, and no /dev/shm, which no computer sizes; no
-    first run or default-browser check; ``WINDOW_CLASS`` for its windows; its profile and, outside it, its cache, under
-    ``home``; and ``urls`` in tabs, the first active. It takes no proxy: a computer has no site proxy, and its sites on
-    loopback must stay reachable."""
-    return [str(folder / "chromium" / "chrome" / "chrome"), "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run",
-            "--no-default-browser-check", f"--class={WINDOW_CLASS}", f"--user-data-dir={home / PROFILE}",
-            f"--disk-cache-dir={home / CACHE}", *urls]
-
-
-if __name__ == "__main__":
-    command = chromium_command(Path(__file__).resolve().parent, home=Path.home(), urls=Chromium().settings.start_urls)
-    os.execv(command[0], command)

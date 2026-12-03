@@ -31,9 +31,11 @@ from agentenv_protocol.computer import (  # noqa: E402
 )
 from agentenv_protocol.computer import recording as recording_module  # noqa: E402
 from agentenv_protocol.transfers import TransferError  # noqa: E402
+from agentenv_protocol.types import CONTROL_TOKEN_ENV  # noqa: E402
 
 START, END = "/agentenv/ext/computer-recording/start", "/agentenv/ext/computer-recording/end"
 END_ALL = "/agentenv/ext/computer-recording/end_all"
+LIST = "/agentenv/ext/computer-recording/list"
 
 
 @pytest.fixture(autouse=True)
@@ -94,12 +96,16 @@ def _grant() -> dict:
                       "file_field": "file"}}
 
 
-async def _record(driver, seconds: float, start: dict | None = None, end: dict | None = None) -> tuple[dict, dict]:
-    """A recording that runs ``seconds`` from its first frame, however long that took to come, and then ends."""
+async def _record(driver, seconds: float, start: dict | None = None, end: dict | None = None,
+                  frames: int | None = None) -> tuple[dict, dict]:
+    """A recording that runs ``seconds`` from its first frame, however long that took to come, and, given ``frames``,
+    until its encoder holds that many, and then ends."""
     async with http_client(driver) as http:
         started = (await http.post(START, json={"request_id": "r", "fps": 10, **(start or {})})).json()
         await _first_frame(driver, started)
         await asyncio.sleep(seconds)
+        if frames is not None:
+            await _encoded(driver, started, frames)
         manifest = (await http.post(END, json={"recording_id": started["recording_id"], **(end or {})})).json()
     return started, manifest
 
@@ -131,10 +137,11 @@ async def test_every_driver_serves_recording_unless_it_turns_it_off():
     async with http_client(Off()) as http:
         off = (await http.get("/.well-known/agent-env.json")).json()
     extension = next(e for e in card["capabilities"]["extensions"] if e["uri"] == COMPUTER_RECORDING)
-    assert set(extension["params"]["methods"]) == {"start", "end", "end_all"}
+    assert set(extension["params"]["methods"]) == {"start", "end", "end_all", "list"}
     assert {k: v for k, v in extension["params"].items() if k not in ("methods", "endpoint")} == {
         "formats": ["video/mp4; codecs=avc1"], "scopes": ["display"], "fps": {"default": 10, "max": 15},
-        "cursor": True, "source": "capture", "max_segment_s": 15, "max_concurrent": 2, "max_duration_s": 86_400}
+        "cursor": True, "source": "capture", "max_segment_s": 15, "max_concurrent": 2, "max_duration_s": 86_400,
+        "annotate": {"options": []}}
     assert COMPUTER_RECORDING not in [e["uri"] for e in off["capabilities"]["extensions"]]
 
 
@@ -170,6 +177,27 @@ async def test_the_fallback_polls_capture_and_draws_the_pointer(home):
     pixel = frames[-1].to_image().getpixel((202, 128))
     assert sum(pixel) < 200, f"no pointer drawn at the pointer: {pixel}"
     assert _at(manifest["started_at"]) <= _at(manifest["ended_at"])
+
+
+@pytest.mark.asyncio
+async def test_a_start_answers_once_its_recording_has_its_first_frame_however_slow_the_capture(home):
+    driver = Recorded()
+    driver.slow["capture"] = 0.5
+    async with http_client(driver) as http:
+        began = time.monotonic()
+        started = (await http.post(START, json={"request_id": "r", "fps": 10})).json()
+        took = time.monotonic() - began
+        recording = driver._computer.recordings.running[started["recording_id"]]
+        assert took >= 0.5 and recording.encoder is not None and recording.encoder.frames >= 1
+        await http.post(END, json={"recording_id": started["recording_id"]})
+
+        recordings = driver._computer.recordings
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(recordings.start("cancelled", "display", None, 10, None, True, None), 0.1)
+        retried = await recordings.start("cancelled", "display", None, 10, None, True, None)
+        running = [r for r in recordings.running.values() if not r.done]
+        assert [r.id for r in running] == [retried["recording_id"]] and running[0].encoder.frames >= 1
+        await http.post(END, json={"recording_id": retried["recording_id"]})
 
 
 @pytest.mark.asyncio
@@ -237,7 +265,7 @@ async def test_a_stream_that_keeps_failing_ends_the_recording_with_its_error(hom
 
 @pytest.mark.asyncio
 async def test_a_stream_of_frames_keeps_each_frames_capture_time(home):
-    _, manifest = await _record(Streamed(), 0.8, start={"fps": 20, "max_edge": 640})
+    _, manifest = await _record(Streamed(), 0.8, start={"fps": 20, "max_edge": 640}, frames=10)
     (segment,) = manifest["segments"]
     assert manifest["source"] == "stream" and (segment["width"], segment["height"]) == (640, 400)
     frames = _decoded(home / ".agentenv-recordings" / segment["path"])
@@ -310,6 +338,27 @@ async def test_a_start_past_max_concurrent_is_refused_and_a_reason_is_kept(home)
         await http.post(END, json={"recording_id": after.json()["recording_id"]})
     assert refused.status_code == 429 and refused.json()["error"]["code"] == "limit_exceeded"
     assert ended["ended_by"] == "reset" and after.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_list_names_each_recording_still_recording_as_its_start_answered(home):
+    async with http_client(FakeDriver()) as http:
+        first = (await http.post(START, json={"request_id": "a"})).json()
+        second = (await http.post(START, json={"request_id": "b"})).json()
+        await http.post(END, json={"recording_id": first["recording_id"]})
+        listed = (await http.get(LIST)).json()["recordings"]
+        await http.post(END, json={"recording_id": second["recording_id"]})
+        after = (await http.get(LIST)).json()["recordings"]
+    assert listed == [{"recording_id": second["recording_id"], "started_at": second["started_at"]}] and after == []
+
+
+@pytest.mark.asyncio
+async def test_list_takes_the_control_token_as_every_framework_only_route_does(home, monkeypatch):
+    monkeypatch.setenv(CONTROL_TOKEN_ENV, "s3cret")
+    async with http_client(FakeDriver()) as http:
+        refused = await http.get(LIST)
+        allowed = await http.get(LIST, headers={"Authorization": "Bearer s3cret"})
+    assert refused.status_code == 401 and allowed.status_code == 200 and allowed.json() == {"recordings": []}
 
 
 @pytest.mark.asyncio
@@ -511,3 +560,12 @@ async def test_frames_in_thread_keeps_the_latest_frames_for_a_slow_reader_and_cl
     await endless.aclose()
     assert first == 0 and rest == [26, 27, 28, 29]
     assert await asyncio.to_thread(stopped.wait, 5)
+
+
+async def _encoded(driver, started: dict, frames: int) -> None:
+    """Until the recording's encoder holds ``frames`` frames: a busy machine captures fewer a second."""
+    recording = driver._computer.recordings.running[started["recording_id"]]
+    for _ in range(3000):
+        if recording.encoder and recording.encoder.frames >= frames:
+            return
+        await asyncio.sleep(0.01)

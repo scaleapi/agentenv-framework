@@ -8,14 +8,20 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pytest_socket import enable_socket, socket_allow_hosts
 
 import agent_env.providers.sandbox_providers.sandbox_provider as sandbox_provider
+import agent_env.task.episode.run as episode_run
+from agentenv_protocol.a2a_agent import Usage
+
+from agent_env.a2a_agent.protocol import TerminalResponse
 from agent_env.artifact import EnvironmentUniverseArtifact, FileArtifact
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
 from agent_env.artifact.store import get_artifact_store
 from agent_env.bundle import Outcome, RunInterrupted, run_bundle
 from agent_env.bundle.installed import find_bundle
 from agent_env.config import configure, get_config
+from agent_env.config.model import ModelRole
 from agent_env.config.paths import state_root
 from agent_env.env.env import DeployedGatewayEnv
 from agent_env.store import Filter, LocalSqliteDocumentStore
@@ -24,13 +30,16 @@ from agent_env.store.image_store import OciRegistryImageStore
 from agent_env.store.object_store import LocalFilesystemObjectStore
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.store.routing import LocalRunWriteError, run_scope
+from agent_env.task import EpisodeSpec
 from agent_env.task.task import Task
+from agent_env.task.teardown import TeardownReport
 from agent_env.task_step.context import DeployedSandbox, TaskStepContext
 from agent_env.task_step.snapshot_utils.snapshot_series import SnapshotConfig, SnapshotSeries
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.collect_artifacts import CollectArtifactsTaskStep
 from agent_env.task_step.task_steps.snapshot_env import SnapshotEnvTaskStep
 from agent_env.task_step.task_steps.verifiers.run_container_unit_tests_verifier import RunContainerUnitTestsVerifierTaskStep
+from agent_env.task_step.usage import StepUsage
 from tst.unit.store.fakes import CollectingVm
 
 LOCAL_TASK = "@local/~/bundle/tasks/t"
@@ -111,6 +120,23 @@ async def test_an_local_run_reads_the_registry_and_writes_only_locally(sentinels
     assert {name: fa.load() for name, fa in universe.get_file_artifacts().items()} == {"out.txt": b"produced by the run"}
     trajectories = state_root() / "object_store" / "prompt_agent_trajectories" / "p" / "trajectory.json"
     assert trajectories.read_bytes() == b"{}"
+    assert documents.count("task_instances", Filter()) == 0
+
+
+@pytest.mark.asyncio
+async def test_an_local_runs_usage_ledger_is_on_its_local_instance(sentinels):
+    documents, _, _, _ = sentinels
+
+    def spend(context):
+        usage = StepUsage(context, "spend")
+        usage.start(ModelRole.SOLVER, "gpt-4.1-mini", None)
+        usage.turn(ModelRole.SOLVER, TerminalResponse(response_text="", usage=Usage(input_tokens=100, output_tokens=10)))
+
+    await Task(id=LOCAL_TASK, version=1, steps=[_Step("spend", spend)]).run(context=TaskStepContext())
+
+    local = get_config().get_document_store().local.find_one("task_instances", Filter.of(task_id=LOCAL_TASK))
+    assert [(e["step_id"], e["input_tokens"]) for e in local["usage"]] == [("spend", 100)]
+    assert local["usage_total"]["entries"] == 1
     assert documents.count("task_instances", Filter()) == 0
 
 
@@ -264,7 +290,7 @@ class _Gmail:
         self.mcp_server_envs = [SimpleNamespace(environment_name="gmail")]
 
 
-async def _export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None):
+async def _export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, **_):
     Path(tmp_path).write_text(json.dumps({"service": name}))
     return ".json"
 
@@ -277,8 +303,7 @@ def exports(monkeypatch):
 
 
 def _deployed(env_id):
-    return DeployedGatewayEnv(env_id=env_id, env_version=1, gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url=None,
-                              sandbox_id="sb-1")
+    return DeployedGatewayEnv(env_id=env_id, env_version=1, gateway_url="https://gw", mcp_url="https://gw/mcp", sandbox_id="sb-1")
 
 
 def _assert_snapshot(universe_id):
@@ -347,6 +372,39 @@ async def test_an_local_runs_verifier_outputs_are_named_after_the_run(sentinels,
         artifact = FileArtifact.get(entry[f"{stream}_artifact"]["id"])
         assert artifact.id.startswith(derive_id(context.instance_id, f"verifier-{stream}-verify-"))
         assert artifact.load() == text
+
+
+@pytest.fixture
+def loopback():
+    """Loopback connections and no others, for the proxy agent an episode serves in this process."""
+    enable_socket()
+    socket_allow_hosts(["127.0.0.1"], allow_unix_socket=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("loopback")
+async def test_an_local_episodes_verifier_outputs_are_named_after_its_run(sentinels, vm, monkeypatch):
+    """An episode is a run of its task, as ``agent-env run``'s is: what its steps name after the run stays local."""
+    monkeypatch.setattr(episode_run, "teardown_run", lambda context, **_: asyncio.sleep(0, result=TeardownReport()))
+
+    def box(context):
+        context.deployed_sandboxes.append(vm)
+        context.metadata["deployed_docker_containers"] = [{"container_name": "c", "sandbox_name": "box"}]
+
+    played = Task.from_dict({"id": LOCAL_TASK, "version": 1, "steps": [
+        {"id": "alice", "type": "deploy_agent", "agent_name": "alice", "env_ids": []},
+        {"id": "turn", "type": "prompt_agent", "agent_name": "alice", "prompt_id": "turn", "prompt": "Fix it.",
+         "timeout_seconds": 5, "poll_interval_seconds": 0.05},
+        {"id": "verify", "type": "run_container_unit_tests_verifier", "sandbox_name": "box", "container_name": "c",
+         "command": "true"},
+    ]})
+    episode = await EpisodeSpec.from_task(Task(id=LOCAL_TASK, version=1, steps=[_Step("box", box), *played.steps])).start()
+    await (await episode.next_turn()).end("Fixed.")
+
+    assert await episode.result() == {"verify": 1.0}
+    entry = Task.get_instance(episode.id).context["metadata"]["verifications"]["verify"]
+    assert FileArtifact.get(entry["stdout_artifact"]["id"]).id.startswith(derive_id(episode.id, "verifier-stdout-verify-"))
+    assert episode.id.startswith(f"{LOCAL_TASK}-")
 
 
 @pytest.mark.asyncio

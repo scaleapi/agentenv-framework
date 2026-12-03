@@ -21,10 +21,12 @@ from agent_env.env.gateway.constants import (
     TRIGGER_PROVOKING_ROLES,
     TRIGGER_UNLESS,
     TRIGGER_WEBSITE,
+    TRIGGER_WEBSITE_OP,
 )
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.deploy_agent import bound_deployment
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,7 @@ class RegisterEnvTriggersStep(TaskStep):
         executor_hours: Optional[dict[str, dict]] = None,
         await_fired: Optional[list[str]] = None,
         await_timeout_seconds: float = 120,
+        env_step_id: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
     ):
@@ -80,6 +83,7 @@ class RegisterEnvTriggersStep(TaskStep):
                 or await_timeout_seconds <= 0):
             raise ValueError("await_timeout_seconds must be a positive number")
         self.env_id = env_id
+        self.env_step_id = env_step_id
         self.triggers = triggers
         self.watch_roles = watch_roles
         self.executor_agent_name = executor_agent_name
@@ -91,6 +95,7 @@ class RegisterEnvTriggersStep(TaskStep):
     def to_dict(self) -> dict:
         base = super().to_dict()
         base["env_id"] = self.env_id
+        base["env_step_id"] = self.env_step_id
         base["triggers"] = self.triggers
         base["watch_roles"] = self.watch_roles
         base["executor_agent_name"] = self.executor_agent_name
@@ -105,6 +110,7 @@ class RegisterEnvTriggersStep(TaskStep):
         return cls(
             **cls._base_from_dict(data),
             env_id=data["env_id"],
+            env_step_id=data.get("env_step_id"),
             triggers=data["triggers"],
             watch_roles=data.get("watch_roles"),
             executor_agent_name=data.get("executor_agent_name"),
@@ -128,9 +134,9 @@ class RegisterEnvTriggersStep(TaskStep):
         problems = self.preflight()
         if problems:
             raise RuntimeError("; ".join(problems))
-        deployed = next((d for d in context.deployed_envs if d.env_id == self.env_id), None)
+        deployed = bound_deployment(context, self.env_id, env_step_id=self.env_step_id, step_id=self.id)
         if deployed is None:
-            raise RuntimeError(f"Env '{self.env_id}' not found in context.deployed_envs")
+            raise StepContextError(f"Env '{self.env_id}' not found in context.deployed_envs")
         body: dict = {"triggers": self.triggers}
         if self.watch_roles is not None:
             body["watch_roles"] = self.watch_roles
@@ -146,12 +152,15 @@ class RegisterEnvTriggersStep(TaskStep):
                 f"redeploy it on a gateway image that does.")
         # An older gateway ignores what it does not declare: named actions would go to the default executor, a
         # trigger's when.roles would leave it to the watched roles, delays and hours would not wait, a deadline
-        # would fire even after its `unless` call, and hours in a time zone would be read as UTC.
+        # would fire even after its `unless` call, hours in a time zone would be read as UTC, and a website trigger
+        # naming an `op` would fire on every request to the site.
         used = {TRIGGER_NAMED_EXECUTORS: bool(named), TRIGGER_PROVOKING_ROLES: _when_has(self.triggers, "roles"),
                 TRIGGER_ACTION_DELAY: _delays(self.triggers), TRIGGER_EXECUTOR_HOURS: bool(self.executor_hours),
                 TRIGGER_UNLESS: _when_has(self.triggers, "unless"),
                 TRIGGER_WEBSITE: any(isinstance(t.get("when"), dict) and t["when"].get("type") == "website"
                                      for t in self.triggers),
+                TRIGGER_WEBSITE_OP: any(isinstance(t.get("when"), dict) and t["when"].get("type") == "website"
+                                        and t["when"].get("op") is not None for t in self.triggers),
                 TRIGGER_EXECUTOR_HOURS_TIME_ZONE: _hours_in_a_time_zone(self.executor_hours),
                 TRIGGER_NOTIFY: any(a.get("type") == "notify" for t in self.triggers
                                           for a in t.get("actions") or [] if isinstance(a, dict))}
@@ -223,7 +232,7 @@ class RegisterEnvTriggersStep(TaskStep):
     def _executor_config(self, context: TaskStepContext, deployed: DeployedEnv, agent_name: str) -> dict:
         agent = next((a for a in context.deployed_agents if a.agent_name == agent_name), None)
         if agent is None:
-            raise RuntimeError(f"Executor agent '{agent_name}' not found in context.deployed_agents")
+            raise StepContextError(f"Executor agent '{agent_name}' not found in context.deployed_agents")
         if not agent.role:
             raise RuntimeError(
                 f"Executor agent '{agent_name}' was deployed without an explicit role; "

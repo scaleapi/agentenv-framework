@@ -12,7 +12,7 @@ from agent_env.config import reset_config
 from agent_env.store.document_store import document_store as document_store_module
 from agent_env.store.object_store.local import grant_server as grant_server_module
 from agent_env.store.routing import disable_namespace_routing
-from tst.util import shards
+from tst.util import package_cache, shards
 
 
 def _reset_store_singletons() -> None:
@@ -26,7 +26,9 @@ def _reset_store_singletons() -> None:
                 value()
 
 
+RUN_RECORDS_WAIT_SECONDS = 10
 _STATE_DIR = pytest.StashKey[str]()
+_PACKAGES_DIR = pytest.StashKey[str]()
 _state_home = pytest.MonkeyPatch()
 
 
@@ -36,17 +38,23 @@ def pytest_configure(config):
     (the capability checks behind skip marks)."""
     config.stash[_STATE_DIR] = tempfile.mkdtemp(prefix="agent-env-state-")
     _state_home.setenv("XDG_STATE_HOME", config.stash[_STATE_DIR])
+    # The computer tests' resolved packages, shared by their stores for the run unless CI names a folder it keeps.
+    if not os.environ.get(package_cache.ENV_VAR):
+        config.stash[_PACKAGES_DIR] = tempfile.mkdtemp(prefix="agent-env-packages-")
+        _state_home.setenv(package_cache.ENV_VAR, config.stash[_PACKAGES_DIR])
 
 
 def pytest_unconfigure(config):
     _state_home.undo()
     shutil.rmtree(config.stash[_STATE_DIR], ignore_errors=True)
+    if packages := config.stash.get(_PACKAGES_DIR, None):
+        shutil.rmtree(packages, ignore_errors=True)
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    """With ``AGENTENV_TEST_SHARD=i/N``, run only the i-th of N groups of the selected tests (``tst/util/shards.py``).
-    Last, so it splits what ``-m`` and the other filters left."""
+    """With ``AGENTENV_TEST_SHARD=i/N``, run only the i-th of N groups of the selected tests (``tst/util/shards.py``),
+    their files heaviest first. Last, so it splits what ``-m`` and the other filters left."""
     value = os.environ.get(shards.ENV_VAR)
     if not value:
         return
@@ -64,6 +72,8 @@ def pytest_collection_modifyitems(config, items):
     if deselected:
         config.hook.pytest_deselected(items=deselected)
         items[:] = [item for item in items if item.nodeid in keep]
+    position = {nodeid: n for n, nodeid in enumerate(shards.heaviest_first([item.nodeid for item in items], table))}
+    items.sort(key=lambda item: position[item.nodeid])
 
 
 @pytest.fixture
@@ -104,6 +114,16 @@ def fresh_config_document():
     reset_config()
     yield
     reset_config()
+
+
+@pytest.fixture(autouse=True)
+def run_records_written(fresh_config_document):
+    """The run records a test's runs left on the record writers' threads written before the next test, so none lands in
+    a store or a log the next test reads; before the config is reset, which this asks for so that it's torn down after.
+    A process that never imported the writers has none."""
+    yield
+    if writers := sys.modules.get("agent_env.task.record_writer"):
+        writers.flush_run_records(RUN_RECORDS_WAIT_SECONDS)
 
 
 @pytest.fixture(scope="module", autouse=True)

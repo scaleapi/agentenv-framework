@@ -1,10 +1,14 @@
 """Server SDK: decorate a handler's methods with @reset_data/@add_data/@get_data (JSON-RPC data plane at /agentenv; each optional, advertised as capabilities.operations), @extension (card-advertised REST routes), and @tool (MCP tools; FastMCP-backed apps only; a parameter annotated ToolContext receives the caller and is never advertised). Mount onto a FastMCP, Starlette, or FastAPI app via a per-framework AgentEnvApplication subclass — or subclass AgentEnvEnvironment, configure its card with @environment_card(...), and serve() it."""
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import dataclasses
 import datetime
 import decimal
 import enum
 import functools
+import hashlib
 import hmac
 import inspect
 import json
@@ -15,21 +19,21 @@ import sys
 import types
 import uuid
 from abc import ABC, abstractmethod
-from typing import (Annotated, Any, Callable, ClassVar, Literal, NamedTuple, Optional, Union, get_args, get_origin,
-                    get_type_hints)
+from typing import (Annotated, Any, Callable, ClassVar, Iterator, Literal, NamedTuple, Optional, Union, get_args,
+                    get_origin, get_type_hints)
 
 from pydantic import TypeAdapter, ValidationError
 from pydantic.fields import FieldInfo
 from starlette.requests import Request
 from starlette.responses import Response
-from starlette.routing import Route
+from starlette.routing import Route, WebSocketRoute
 
 from .errors import AgentEnvError
 from .tool_access import DISABLE as TOOL_DISABLE, ENABLE as TOOL_ENABLE, PATHS as TOOL_ACCESS_PATHS, ToolAccess, caller_role
 from .tool_access import extensions as tool_access_extensions
 from .tool_context import EMPTY, ToolContext, bound, context_from_http, context_from_mcp
 from .transfers import WriteNamespaceGrant
-from .types import CONTROL_TOKEN_ENV, DATA_OBJECTS_EXTENSION_URI, MCP_TRANSPORT, SKILL_EXTENSION_URI, METHOD_ADD, METHOD_GET, METHOD_RESET, RPC_PATH, WELL_KNOWN_PATH, AddDataRequest, AddDataResponse, EnvironmentCapabilities, EnvironmentCard, EnvironmentExtension, EnvironmentInterface, EnvironmentTool, GetDataResponse, ResetDataResponse, error_body
+from .types import CONTROL_TOKEN_ENV, CONTROL_TOKEN_SHA256_ENV, DATA_OBJECTS_EXTENSION_URI, MCP_TRANSPORT, SKILL_EXTENSION_URI, METHOD_ADD, METHOD_GET, METHOD_RESET, RPC_PATH, WELL_KNOWN_PATH, AddDataRequest, AddDataResponse, EnvironmentCapabilities, EnvironmentCard, EnvironmentExtension, EnvironmentInterface, EnvironmentTool, GetDataResponse, ResetDataResponse, error_body
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +43,7 @@ _EXT_ROUTE_ATTR = "_aee_ext_route"
 _EXT_OP_ATTR = "_aee_ext_op"
 _TOOL_ATTR = "_aee_tool"
 _HIDDEN_BY_DEFAULT_ATTR = "_aee_hidden_by_default"
+_DEFERS_ATTR = "_aee_defers"
 _TOOL_OPTIONS_ATTR = "_aee_tool_options"
 _FORWARDED_ATTR = "_aee_forwarded"
 _INSTRUCTIONS_ATTR = "_aee_instructions"
@@ -49,6 +54,8 @@ _TOOL_CONTEXT_BOUND_ATTR = "__agentenv_tool_context__"
 
 #: MCP tools/list ``_meta`` key marking a tool a gateway hides from every role until a tool-access step names it.
 HIDDEN_BY_DEFAULT_META_KEY = "agentenv.io/hiddenByDefault"
+#: MCP tools/call result ``_meta`` key by which a server declares calls on itself for a gateway to make later.
+DEFERRED_CALLS_META_KEY = "agentenv.io/deferredCalls"
 
 OP_RESET_DATA = "reset_data"
 OP_ADD_DATA = "add_data"
@@ -195,7 +202,8 @@ def _extension_slug(uri: str) -> str:
 
 
 def tool(name: str | None = None, *, description: str | None = None, hidden_by_default: bool = False,
-         annotations: dict | None = None, structured_output: bool | None = None, meta: dict | None = None) -> Callable:
+         annotations: dict | None = None, structured_output: bool | None = None, meta: dict | None = None,
+         defers: Defers | None = None) -> Callable:
     """Mark a handler method as an MCP tool.
 
     At mount the bound method is registered as a real MCP tool on the server app and advertised
@@ -224,9 +232,23 @@ def tool(name: str | None = None, *, description: str | None = None, hidden_by_d
     where it can, True requires one, False lists none; on a fastmcp app it is fastmcp's own inference, off with
     False. A tool returning ``Annotated[CallToolResult, Model]`` sends its result as is on either, listed with
     ``Model``'s schema.
+
+    ``defers=Defers(call, report_as, using)`` has each successful reply declare, under ``DEFERRED_CALLS_META_KEY``, the
+    calls a gateway is to make on this server later. After the tool returns, the SDK calls
+    ``self.<using>(arguments, result)`` with the call's arguments as a dict and the tool's result: a JSON text reply
+    parsed to its dict or list, a dict as is, a ``CallToolResult``'s structured content or else its text so parsed,
+    anything else as it is. It returns a ``DeferredCall``, a list of them, or None for none; each declares a call of
+    ``call``, reported to the gateway's triggers as a call of ``report_as``. The reply is otherwise what the tool
+    returns, and an error reply declares nothing. A declaration that fails (``using`` raises or returns something
+    invalid) is logged and left out, so the reply never breaks. Only the registered tool declares: the method called in
+    process returns its plain value. ``call`` must be a ``hidden_by_default`` tool and ``report_as`` a tool this
+    environment serves, by their served names (``{environment_name}`` resolved), and ``using`` a plain method, or the
+    mount raises. The card lists them under the tool's ``defers``.
     """
     if callable(name):
         raise TypeError("use @tool(...) with parentheses, not bare @tool")
+    if defers is not None and not isinstance(defers, Defers):
+        raise TypeError(f"defers takes a Defers, not a {type(defers).__name__}")
 
     def deco(fn: Callable) -> Callable:
         setattr(fn, _TOOL_ATTR, EnvironmentTool(
@@ -236,6 +258,8 @@ def tool(name: str | None = None, *, description: str | None = None, hidden_by_d
         ))
         if hidden_by_default:
             setattr(fn, _HIDDEN_BY_DEFAULT_ATTR, True)
+        if defers is not None:
+            setattr(fn, _DEFERS_ATTR, defers)
         setattr(fn, _TOOL_OPTIONS_ATTR, _ToolOptions(annotations, structured_output, meta))
         return fn
 
@@ -245,12 +269,45 @@ def tool(name: str | None = None, *, description: str | None = None, hidden_by_d
 class ForwardedTool(NamedTuple):
     """A tool an environment serves on another server's behalf, as that server lists it: its descriptor, its own
     schema included, its MCP ``annotations`` and its ``output_schema``; ``call`` takes the call's arguments as keywords
-    and returns the other server's ``CallToolResult``, which reaches the caller as it is."""
+    and returns the other server's ``CallToolResult``, which reaches the caller as it is. ``hidden_by_default`` hides it
+    as ``@tool(hidden_by_default=True)`` hides a tool of the environment's own."""
 
     tool: EnvironmentTool
     call: Callable[..., Any]
     annotations: dict | None = None
     output_schema: dict | None = None
+    hidden_by_default: bool = False
+
+    @classmethod
+    def listed(cls, tool: dict, call: Callable[..., Any], *, hidden_by_default: bool = False) -> "ForwardedTool":
+        """The tool another server's ``tools/list`` lists as ``tool``, called through ``call``: its name, description,
+        input and output schemas and annotations as listed."""
+        return cls(EnvironmentTool(name=tool["name"], description=tool.get("description"),
+                                   inputSchema=tool["inputSchema"]),
+                   call, tool.get("annotations"), tool.get("outputSchema"), hidden_by_default)
+
+
+@dataclasses.dataclass(frozen=True)
+class Defers:
+    """What a ``@tool(defers=...)`` defers: ``call``, the hidden tool a gateway calls on this server at each declared
+    call's time, ``report_as``, the tool its triggers see that call as, and ``using``, the name of the environment's
+    method that builds the calls from each reply (see ``tool``)."""
+
+    call: str
+    report_as: str
+    using: str
+
+
+@dataclasses.dataclass(frozen=True)
+class DeferredCall:
+    """One call a ``Defers`` method declares. ``key`` names it on its server, which declaring it again does not
+    change; ``at`` is when, as an aware datetime, epoch seconds or an RFC 3339 string with an offset, declared as a UTC
+    instant; ``arguments`` are the ``call`` tool's and ``report_arguments`` the ``report_as`` tool's."""
+
+    key: str
+    at: datetime.datetime | int | float | str
+    arguments: dict = dataclasses.field(default_factory=dict)
+    report_arguments: dict = dataclasses.field(default_factory=dict)
 
 
 class _ResourceMarker(NamedTuple):
@@ -309,14 +366,16 @@ class AgentEnvApplication(ABC):
         self._app: Any = None
         ext_handlers = _served_extensions(handler, _discover_extensions(handler))
         environment_card = _merge_extensions(environment_card, ext_handlers + _declared_extensions(handler, ext_handlers))
-        tool_handlers = _served_tools(handler, _with_forwarded(_discover_tools(handler, environment_card.name), handler))
+        tool_handlers = _named_tools(handler, _served_tools(
+            handler, _with_forwarded(_discover_tools(handler, environment_card.name), handler)))
         if tool_handlers and not self.supports_tools:
             raise ValueError(f"@tool methods require a FastMCP-backed application; {type(self).__name__} cannot serve MCP tools")
+        self._defers = _resolved_defers(handler, tool_handlers, environment_card.name)
         self._resources = _discover_resources(handler)
         if self._resources and not self.supports_tools:
             raise ValueError(f"@resource methods require a FastMCP-backed application; {type(self).__name__} cannot "
                              "serve MCP resources")
-        environment_card = _merge_tools(environment_card, tool_handlers)
+        environment_card = _merge_defers(_merge_tools(environment_card, tool_handlers), self._defers)
         self._tool_access = (
             ToolAccess(descriptor.name for descriptor, fn in tool_handlers if getattr(fn, _HIDDEN_BY_DEFAULT_ATTR, False))
             if self.supports_tools and getattr(handler, "tool_access", False) else None
@@ -428,6 +487,8 @@ class AgentEnvFastMCPApplication(AgentEnvApplication):
         elif options.structured_output is False:
             extra["output_schema"] = None
         registered = injecting(fn)
+        if (declares := self._defers.get(descriptor.name)) is not None:
+            registered = _declaring(registered, declares)
         if fastmcp and _returns_call_tool_result(fn):
             registered, schema = _fastmcp_returning(registered)
             extra["output_schema"] = None if options.structured_output is False else schema
@@ -449,7 +510,8 @@ class AgentEnvFastMCPApplication(AgentEnvApplication):
             fn_metadata=FuncMetadata(arg_model=_passed_through(), output_schema=schema,
                                      output_model=_as_it_came() if schema is not None else None),
             is_async=True,
-            annotations=_mcp_tool_annotations(forwarded.annotations) if forwarded.annotations is not None else None)
+            annotations=_mcp_tool_annotations(forwarded.annotations) if forwarded.annotations is not None else None,
+            meta={HIDDEN_BY_DEFAULT_META_KEY: True} if forwarded.hidden_by_default else None)
 
     def _register_resource(self, app: Any, resource: _ServedResource) -> None:
         """A resource as it is, its description absent when it has none, or a template through FastMCP's own
@@ -490,7 +552,8 @@ class AgentEnvFastMCPApplication(AgentEnvApplication):
                 raise RuntimeError("this FastMCP app already carries an AgentEnv tool dispatch; mount one handler per app")
             self._binding = "dispatch"
             return
-        readers = [descriptor.name for descriptor, fn in self._tools if _tool_context_slot(fn)]
+        readers = [descriptor.name for descriptor, fn in self._tools
+                   if _tool_context_slot(fn) or descriptor.name in self._defers]
         readers += ["on_tool_call"] if self._hook is not None else []
         readers += ["tool_access"] if self._tool_access is not None else []
         if readers:
@@ -533,7 +596,7 @@ class AgentEnvFastMCPApplication(AgentEnvApplication):
             if manager.get_tool(name) is None:
                 return await inner(name, arguments, *args, **kwargs)
             context = kwargs.get("context", args[0] if args else None)
-            with bound(context_from_mcp(context, name, arguments)) as tool_context:
+            with bound(context_from_mcp(context, name, arguments)) as tool_context, _collecting() as declared:
                 try:
                     if access is not None:
                         access.check_call(tool_context)
@@ -542,7 +605,9 @@ class AgentEnvFastMCPApplication(AgentEnvApplication):
                         if answer is not None:
                             _check_call_tool_result(answer)
                             return answer
-                    return await inner(name, arguments, *args, **kwargs)
+                    result = await inner(name, arguments, *args, **kwargs)
+                    # an unconverted result is the tool's raw value, which has nowhere to carry a declaration
+                    return _with_declared(result, declared) if kwargs.get("convert_result") else result
                 except Exception as e:
                     error = _agentenv_error(e)
                     if error is None:
@@ -591,6 +656,11 @@ class AgentEnvStarletteApplication(AgentEnvApplication):
         app.router.routes.append(Route(path, handler, methods=methods))
 
 
+def mcp_port() -> int:
+    """The port ``create_fastmcp_app`` serves on: ``MCP_PORT``'s, else 18765."""
+    return int(os.environ.get("MCP_PORT", "18765"))
+
+
 def create_fastmcp_app(handler: Any, *, card: EnvironmentCard, **fastmcp_kwargs: Any) -> Any:
     """FastMCP app wired for the agent-env deploy contract, with ``handler`` mounted under ``card``; returned un-served."""
     try:
@@ -599,7 +669,7 @@ def create_fastmcp_app(handler: Any, *, card: EnvironmentCard, **fastmcp_kwargs:
         raise ImportError("create_fastmcp_app requires the 'mcp' package: pip install 'mcp>=1.25,<2'") from e
     app = FastMCP(card.name, **{"instructions": _instructions(handler), **fastmcp_kwargs})
     app.settings.host = os.environ.get("MCP_HOST", "0.0.0.0")
-    app.settings.port = int(os.environ.get("MCP_PORT", "18765"))
+    app.settings.port = mcp_port()
     app.settings.transport_security.enable_dns_rebinding_protection = False
     AgentEnvFastMCPApplication(card, handler).add_routes_to_app(app)
     return app
@@ -797,6 +867,19 @@ def _is_tool_context_annotation(annotation: Any) -> bool:
     return any(t is ToolContext for t in _unwrap_annotation(annotation))
 
 
+def _is_request_annotation(annotation: Any) -> bool:
+    if isinstance(annotation, str):
+        return Request.__name__ in _string_annotation_names(annotation)
+    return any(t is Request for t in _unwrap_annotation(annotation))
+
+
+def _request_slot(fn: Callable) -> str | None:
+    """Name of an extension handler's parameter annotated ``Request``, which receives the HTTP request, or None."""
+    hints = _resolved_hints(fn)
+    return next((name for name, param in inspect.signature(fn).parameters.items() if name not in ("self", "cls")
+                 and _is_request_annotation(hints.get(name, param.annotation))), None)
+
+
 def _fastmcp_context_type() -> type | None:
     """FastMCP's Context class when mcp is loaded, else None. mcp is an optional dependency, so it is
     looked up rather than imported; a Context-annotated handler has necessarily imported it already."""
@@ -937,7 +1020,8 @@ def _tool_context_middleware(hook: Callable | None, access: ToolAccess | None = 
         async def on_call_tool(self, context: Any, call_next: Callable) -> Any:
             message = context.message
             arguments = dict(getattr(message, "arguments", None) or {})
-            with bound(context_from_mcp(context.fastmcp_context, message.name, arguments)) as tool_context:
+            with (bound(context_from_mcp(context.fastmcp_context, message.name, arguments)) as tool_context,
+                  _collecting() as declared):
                 try:
                     if access is not None:
                         access.check_call(tool_context)
@@ -946,7 +1030,7 @@ def _tool_context_middleware(hook: Callable | None, access: ToolAccess | None = 
                         if answer is not None:
                             _check_call_tool_result(answer)
                             return _fastmcp_tool_result(answer)
-                    return await call_next(context)
+                    return _with_declared(await call_next(context), declared)
                 except Exception as e:
                     error = _agentenv_error(e)
                     if error is None:
@@ -960,7 +1044,7 @@ def _tool_context_middleware(hook: Callable | None, access: ToolAccess | None = 
 
 def _fastmcp_tool_result(answer: Any) -> Any:
     """A hook's ``mcp.types.CallToolResult`` as the ``ToolResult`` a fastmcp middleware chain returns, the error
-    flag kept, under the field spellings of mcp 1 and 2."""
+    flag and ``_meta`` kept, under the field spellings of mcp 1 and 2."""
     from fastmcp.tools import ToolResult
     # mcp 2's spellings first: on mcp 1 they are plain misses, on mcp 2 the camel-case ones are deprecation shims.
     structured = getattr(answer, "structured_content", None)
@@ -969,7 +1053,8 @@ def _fastmcp_tool_result(answer: Any) -> Any:
     is_error = getattr(answer, "is_error", None)
     if is_error is None:
         is_error = getattr(answer, "isError", False)
-    return ToolResult(content=list(answer.content), structured_content=structured, is_error=bool(is_error))
+    return ToolResult(content=list(answer.content), structured_content=structured, meta=getattr(answer, "meta", None),
+                      is_error=bool(is_error))
 
 
 def _mcp_tool_annotations(annotations: Any) -> Any:
@@ -1016,11 +1101,9 @@ def _agentenv_error(exc: BaseException) -> AgentEnvError | None:
 
 def _error_result(error: AgentEnvError) -> Any:
     from mcp.types import CallToolResult, TextContent
-    return CallToolResult(
-        isError=True,
-        content=[TextContent(type="text", text=f"{error.code}: {error.message}")],
-        structuredContent=error.fields(),
-    )
+    text = f"{error.code}: {error.message}" + (f" ({error.hint})" if error.hint else "")
+    return CallToolResult(isError=True, content=[TextContent(type="text", text=text)],
+                          structuredContent=error.fields())
 
 
 def _schema_from_signature(fn: Callable) -> dict:
@@ -1034,7 +1117,8 @@ def _schema_from_signature(fn: Callable) -> dict:
         if name in ("self", "cls") or param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
         annotation = hints.get(name, param.annotation)
-        if _is_tool_context_annotation(annotation) or _is_fastmcp_context_annotation(annotation):
+        if _is_tool_context_annotation(annotation) or _is_fastmcp_context_annotation(annotation) or \
+                _is_request_annotation(annotation):
             continue
         prop = _schema_for_annotation(annotation)
         if param.default is inspect.Parameter.empty:
@@ -1093,11 +1177,15 @@ def _with_parts(method: Callable, parts: dict[str, str]) -> Callable:
 
 
 def _instructions(handler: Any) -> str | None:
-    """What the handler's @server_instructions method returns; None without one."""
+    """What the handler's @server_instructions method returns, as its ``served_instructions`` serves it; None without
+    one."""
     marked = [method for method, _marker in _marked_members(handler, _INSTRUCTIONS_ATTR)]
     if len(marked) > 1:
         raise ValueError(f"an environment has one @server_instructions method, not {sorted(m.__name__ for m in marked)}")
-    return marked[0]() if marked else None
+    if not marked:
+        return None
+    hook = getattr(handler, "served_instructions", None)
+    return hook(marked[0]()) if hook is not None else marked[0]()
 
 
 def _discover_methods(handler: Any) -> dict:
@@ -1208,6 +1296,30 @@ def _discover_tools(handler: Any, environment_name: str) -> list:
     return ordered
 
 
+def read_only_tools(handler: Any, environment_name: str) -> frozenset[str]:
+    """The ``@tool`` methods and forwarded tools ``handler`` serves whose MCP annotations say they only read
+    (``readOnlyHint``), by the names an app mounts them under for environment ``environment_name``, before its
+    ``serve_tools_as`` renames any."""
+    return frozenset(descriptor.name for descriptor, fn in _with_forwarded(_discover_tools(handler, environment_name),
+                                                                          handler)
+                     if _reads_only(_annotations_of(fn)))
+
+
+def _annotations_of(fn: Callable) -> Any:
+    """A tool's MCP annotations as it was given them: a forwarded tool's as its server lists them."""
+    if (forwarded := getattr(fn, _FORWARDED_ATTR, None)) is not None:
+        return forwarded.annotations
+    options = getattr(fn, _TOOL_OPTIONS_ATTR, None)
+    return options.annotations if options is not None else None
+
+
+def _reads_only(annotations: Any) -> bool:
+    """Whether MCP annotations, as a dict or a ``ToolAnnotations``, say a tool only reads."""
+    if isinstance(annotations, dict):
+        return annotations.get("readOnlyHint") is True
+    return getattr(annotations, "readOnlyHint", None) is True
+
+
 def _served_extensions(handler: Any, ext_handlers: list) -> list:
     """The extension handlers the handler's ``served_extensions`` keeps, with its descriptors."""
     hook = getattr(handler, "served_extensions", None)
@@ -1264,6 +1376,8 @@ def _forwarding(forwarded: ForwardedTool) -> Callable:
         return await forwarded.call(**arguments)
 
     setattr(call, _FORWARDED_ATTR, forwarded)
+    if forwarded.hidden_by_default:
+        setattr(call, _HIDDEN_BY_DEFAULT_ATTR, True)
     return call
 
 
@@ -1304,6 +1418,20 @@ def _served_tools(handler: Any, tool_handlers: list) -> list:
     if len(set(names)) != len(names):
         raise ValueError(f"served_tools returned a tool twice: {sorted({n for n in names if names.count(n) > 1})}")
     return [(descriptor, by_name[descriptor.name]) for descriptor in chosen]
+
+
+def _named_tools(handler: Any, tool_handlers: list) -> list:
+    """The tools as the handler's ``serve_tools_as`` names and describes them, in their order; as they are without one."""
+    hook = getattr(handler, "serve_tools_as", None)
+    if hook is None:
+        return tool_handlers
+    named = list(hook([descriptor for descriptor, _fn in tool_handlers]))
+    if len(named) != len(tool_handlers):
+        raise ValueError(f"serve_tools_as returned {len(named)} tools for {len(tool_handlers)}")
+    names = [descriptor.name for descriptor in named]
+    if len(set(names)) != len(names):
+        raise ValueError(f"serve_tools_as named two tools alike: {sorted({n for n in names if names.count(n) > 1})}")
+    return [(descriptor, fn) for descriptor, (_old, fn) in zip(named, tool_handlers)]
 
 
 def _merge_tools(card: EnvironmentCard, tool_handlers: list) -> EnvironmentCard:
@@ -1505,12 +1633,12 @@ def _coerce_params(fn: Callable, params: dict) -> dict:
 
 def _extension_handler(fn: Callable, http_method: str) -> Callable:
     """REST handler for an @extension route: bind request params to the handler and return JSON. A
-    ``ToolContext`` parameter is filled from the request headers and never bound
-    from the params."""
-    slot = _tool_context_slot(fn)
+    ``ToolContext`` parameter is filled from the request headers, and a ``Request`` one with the request itself;
+    neither is bound from the params."""
+    slot, request_slot = _tool_context_slot(fn), _request_slot(fn)
     signature = inspect.signature(fn)
-    if slot:
-        signature = signature.replace(parameters=[p for p in signature.parameters.values() if p.name != slot])
+    signature = signature.replace(parameters=[p for p in signature.parameters.values()
+                                              if p.name not in (slot, request_slot)])
     op = fn.__name__ or "invoke"
 
     async def handler(request: Request) -> Response:
@@ -1530,7 +1658,8 @@ def _extension_handler(fn: Callable, http_method: str) -> Callable:
         except TypeError as e:
             return _error_response(AgentEnvError("invalid_params", str(e)))
         with bound(context_from_http(request, op, params)) as tool_context:
-            call_kwargs = {**params, slot: tool_context} if slot else params
+            call_kwargs = {**params, **({slot: tool_context} if slot else {}),
+                           **({request_slot: request} if request_slot else {})}
             try:
                 result = await _maybe_await(fn(**call_kwargs))
             except AgentEnvError as e:
@@ -1546,23 +1675,48 @@ def _error_response(error: AgentEnvError) -> Response:
     return _json_response(error_body(**error.fields()), error.status)
 
 
-def control_guard() -> Callable[[Callable], Callable]:
-    """What wraps a framework-only route, everything an env serves but its MCP endpoint and its card: with
-    ``CONTROL_TOKEN_ENV`` set, a call that doesn't carry that token as its bearer is refused before the route runs;
-    without it, nothing."""
+def control_check() -> Callable[[Any], bool]:
+    """Whether a call's headers carry the env's control token as their bearer: one whose sha256 is
+    ``CONTROL_TOKEN_SHA256_ENV`` when that is set, else ``CONTROL_TOKEN_ENV``; with neither set, any do."""
+    if digest := os.environ.get(CONTROL_TOKEN_SHA256_ENV, "").strip().lower():
+        def verified(headers: Any) -> bool:
+            scheme, _, token = headers.get("authorization", "").partition(" ")
+            sent = hashlib.sha256(token.encode()).hexdigest() if scheme == "Bearer" and token else ""
+            return hmac.compare_digest(sent, digest)
+        return verified
     token = os.environ.get(CONTROL_TOKEN_ENV)
     if not token:
-        return lambda handler: handler
+        return lambda headers: True
     expected = f"Bearer {token}".encode()
+    return lambda headers: hmac.compare_digest(headers.get("authorization", "").encode(), expected)
+
+
+def control_guard() -> Callable[[Callable], Callable]:
+    """What wraps a framework-only route, everything an env serves but its MCP endpoint and its card: with
+    ``CONTROL_TOKEN_SHA256_ENV`` or ``CONTROL_TOKEN_ENV`` set, a call that doesn't carry the token as its bearer is
+    refused before the route runs (``control_check``); without either, nothing."""
+    if not (os.environ.get(CONTROL_TOKEN_SHA256_ENV) or os.environ.get(CONTROL_TOKEN_ENV)):
+        return lambda handler: handler
+    allowed = control_check()
 
     def guard(handler: Callable) -> Callable:
         async def guarded(request: Request) -> Response:
-            if not hmac.compare_digest(request.headers.get("authorization", "").encode(), expected):
+            if not allowed(request.headers):
                 return _error_response(AgentEnvError(
                     "unauthorized", "this route is agent-env's own: it takes the env's control token", status=401))
             return await handler(request)
         return guarded
     return guard
+
+
+def add_websocket_route(app: Any, path: str, endpoint: Callable) -> None:
+    """``endpoint`` served at ``path`` as a WebSocket route of ``app``, an mcp or a standalone fastmcp FastMCP, which
+    have no API for one."""
+    for routes in ("_custom_starlette_routes", "_additional_http_routes"):
+        if isinstance(getattr(app, routes, None), list):
+            getattr(app, routes).append(WebSocketRoute(path, endpoint))
+            return
+    raise TypeError(f"WebSocket routes go on an mcp or a fastmcp FastMCP, not a {type(app).__name__}")
 
 
 def _tool_access_handler(access: ToolAccess, action: str) -> Callable:
@@ -1632,3 +1786,180 @@ async def _maybe_await(result: Any) -> Any:
     if inspect.isawaitable(result):
         return await result
     return result
+
+
+class _Declares(NamedTuple):
+    """A served tool's ``Defers`` as its replies declare it: the tool, the served names it defers, the bound method."""
+
+    tool: str
+    call: str
+    report_as: str
+    using: Callable
+
+
+def _resolved_defers(handler: Any, tool_handlers: list, environment_name: str) -> dict[str, _Declares]:
+    """Each served tool's ``Defers`` by tool name, its names resolved as tool names are; one naming a tool the
+    environment does not serve, a ``call`` that is not hidden, or a ``using`` that is not a plain method raises."""
+    served = {descriptor.name: fn for descriptor, fn in tool_handlers}
+    resolved = {}
+    for name, fn in served.items():
+        defers = getattr(fn, _DEFERS_ATTR, None)
+        if defers is None:
+            continue
+        call, report_as = (n.replace(_ENV_NAME_TOKEN, environment_name) for n in (defers.call, defers.report_as))
+        if call not in served:
+            raise ValueError(f"@tool {name!r} defers {call!r}, which is not a tool {environment_name} serves")
+        if not getattr(served[call], _HIDDEN_BY_DEFAULT_ATTR, False):
+            raise ValueError(f"@tool {name!r} defers {call!r}, which is not hidden_by_default: a deferred call is "
+                             "plumbing the agent must not see")
+        if report_as not in served:
+            raise ValueError(f"@tool {name!r} reports its deferred calls as {report_as!r}, which is not a tool "
+                             f"{environment_name} serves")
+        using = getattr(handler, defers.using, None)
+        if not callable(using):
+            raise ValueError(f"@tool {name!r} builds its deferred calls with {defers.using!r}, which is not a method of "
+                             f"{type(handler).__name__}")
+        if inspect.iscoroutinefunction(using):
+            raise ValueError(f"@tool {name!r} builds its deferred calls with {defers.using!r}, a coroutine; it must be "
+                             "a plain method")
+        resolved[name] = _Declares(name, call, report_as, using)
+    return resolved
+
+
+def _merge_defers(card: EnvironmentCard, declares: dict[str, _Declares]) -> EnvironmentCard:
+    """List what each tool defers under its card entry's ``defers``."""
+    if not declares:
+        return card
+    caps = card.capabilities
+    tools = [t.model_copy(update={"defers": {"call": d.call, "report_as": d.report_as}}) if (d := declares.get(t.name))
+             else t for t in caps.tools or []]
+    return card.model_copy(update={"capabilities": caps.model_copy(update={"tools": tools})})
+
+
+def _declaring(fn: Callable, declares: _Declares) -> Callable:
+    """``fn`` as registered for a tool that defers: a twin of the same name, doc, sync/async nature, signature and
+    annotations (resolved, since the registry reads them verbatim) that hands each result to ``_declare``."""
+    signature, annotations = _reduced_signature(fn, "")
+    if inspect.iscoroutinefunction(fn):
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            result = await fn(*args, **kwargs)
+            _declare(declares, result)
+            return result
+    else:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            result = fn(*args, **kwargs)
+            _declare(declares, result)
+            return result
+    functools.update_wrapper(wrapper, fn)
+    wrapper.__signature__, wrapper.__annotations__ = signature, annotations
+    return wrapper
+
+
+def _declare(declares: _Declares, result: Any) -> None:
+    """Collect the calls ``declares.using`` builds from a tool's result for the dispatch to put on its reply. An error
+    result declares none, and a declaration that fails is logged and left out, so the reply never breaks."""
+    collected = _declared.get()
+    result_type = getattr(sys.modules.get("mcp.types"), "CallToolResult", None)
+    if collected is None or (result_type is not None and isinstance(result, result_type) and result.isError):
+        return
+    try:
+        built = declares.using(dict(ToolContext.current().arguments), _replied(result))
+        entries = [_declared_entry(declares, call) for call in ([] if built is None else
+                                                                built if isinstance(built, list) else [built])]
+    except Exception as e:
+        logger.warning("@tool %r declares no deferred call: %s", declares.tool, e)
+        return
+    collected.extend(entries)
+
+
+def _replied(result: Any) -> Any:
+    """A tool's result as its ``using`` receives it: a JSON text reply parsed to its dict or list, a dict as is, a
+    ``CallToolResult``'s structured content or else its text so parsed, anything else as it is."""
+    if isinstance(result, str):
+        return _json_container(result, result)
+    result_type = getattr(sys.modules.get("mcp.types"), "CallToolResult", None)
+    if result_type is not None and isinstance(result, result_type):
+        if result.structuredContent is not None:
+            return result.structuredContent
+        return _json_container("\n".join(c.text for c in result.content if getattr(c, "type", None) == "text"), result)
+    return result
+
+
+def _json_container(text: str, otherwise: Any) -> Any:
+    """``text`` parsed when it is a JSON object or array, else ``otherwise``."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return otherwise
+    return parsed if isinstance(parsed, (dict, list)) else otherwise
+
+
+def _declared_entry(declares: _Declares, call: Any) -> dict:
+    """One ``DeferredCall`` as the declaration's contract entry, or the error naming what in it breaks the contract."""
+    if not isinstance(call, DeferredCall):
+        raise TypeError(f"using returned a {type(call).__name__}, not a DeferredCall")
+    if not isinstance(call.key, str) or not call.key:
+        raise ValueError(f"a deferred call needs a non-empty string key, not {call.key!r}")
+    if not isinstance(call.arguments, dict) or not isinstance(call.report_arguments, dict):
+        raise TypeError(f"deferred call {call.key!r}: arguments and report_arguments must be dicts")
+    entry = {"key": call.key, "at": _utc_instant(call.at),
+             "call": {"tool": declares.call, "arguments": call.arguments},
+             "report_as": {"tool": declares.report_as, "arguments": call.report_arguments}}
+    try:
+        json.dumps(entry)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"deferred call {call.key!r} is not JSON: {e}") from None
+    return entry
+
+
+def _utc_instant(at: Any) -> str:
+    """``at`` as the UTC RFC 3339 instant a declaration carries (``...Z``): an aware datetime, epoch seconds, or an RFC
+    3339 string with an offset, in the grammar a gateway parses; a naive datetime or a string without one is refused."""
+    if isinstance(at, datetime.datetime):
+        if at.utcoffset() is None:
+            raise ValueError(f"at {at.isoformat()!r} has no UTC offset")
+        moment = at
+    elif isinstance(at, (int, float)) and not isinstance(at, bool):
+        moment = datetime.datetime.fromtimestamp(at, datetime.timezone.utc)
+    elif isinstance(at, str):
+        if not _RFC3339_INSTANT.match(at):
+            raise ValueError(f"at {at!r} is not an RFC 3339 instant with an offset (YYYY-MM-DDThh:mm:ss[.fff](Z|+hh:mm))")
+        moment = datetime.datetime.fromisoformat(at[:-1] + "+00:00" if at[-1] in "Zz" else at)
+    else:
+        raise TypeError(f"at {at!r} is not a time: give an aware datetime, epoch seconds or an RFC 3339 string")
+    return moment.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# The grammar a gateway's clock parses: fromisoformat alone is looser than RFC 3339.
+_RFC3339_INSTANT = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$")
+
+#: The calls the tool of the current dispatch declared, collected for its reply; None outside a dispatch.
+_declared: contextvars.ContextVar[list | None] = contextvars.ContextVar("agentenv_protocol.declared_calls", default=None)
+
+
+@contextlib.contextmanager
+def _collecting() -> Iterator[list]:
+    """Collect the calls the tool of this dispatch declares, in the list it yields."""
+    collected: list = []
+    token = _declared.set(collected)
+    try:
+        yield collected
+    finally:
+        _declared.reset(token)
+
+
+def _with_declared(result: Any, declared: list) -> Any:
+    """A tool's reply with the calls it declared under ``DEFERRED_CALLS_META_KEY``, after any it declared itself and
+    beside any other ``_meta`` it has. mcp's
+    FastMCP replies with content and structured content, content alone, or a ``CallToolResult``; fastmcp with its
+    ``ToolResult``."""
+    if not declared:
+        return result
+    if isinstance(result, (tuple, list)):
+        from mcp.types import CallToolResult
+        content, structured = result if isinstance(result, tuple) else (result, None)
+        result = CallToolResult(content=list(content), structuredContent=structured)
+    meta = result.meta or {}
+    own = meta.get(DEFERRED_CALLS_META_KEY)
+    calls = [*own, *declared] if isinstance(own, list) else declared
+    return result.model_copy(update={"meta": {**meta, DEFERRED_CALLS_META_KEY: calls}})

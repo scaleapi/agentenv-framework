@@ -1,31 +1,35 @@
-"""``agent-env run``: run the tasks and evals of a bundle, a folder or one an installed package provides."""
+"""``agent-env run``: run the tasks and evals of a bundle, a folder, one an installed package provides or one in a
+Hugging Face Hub dataset."""
 
 from __future__ import annotations
 
-import os
 import shlex
 import time
 import traceback
-from pathlib import Path
 
 import click
 
-from agent_env.bundle import (BundleError, BundleKind, BundleRun, DryRun, Outcome, RunInterrupted, TaskRun,
+from agent_env.bundle import (BundleError, BundleKind, BundleRun, DryRun, Outcome, RunInterrupted, TaskRun, Variant,
                               dry_run_bundle, run_bundle)
-from agent_env.bundle.installed import (InstalledBundle, checked, find_bundle, installed_bundles, locate_bundle,
-                                        path_like, run_name)
+from agent_env.bundle.hub import SOURCE_KEY, HubSource
+from agent_env.bundle.installed import InstalledBundle, checked, installed_bundles, locate_bundle, run_name
+from agent_env.bundle.plan import NotInStore
 from agent_env.bundle.requires import UnmetRequirements
+from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
 from agent_env.cli._install_prompt import offer_to_install
+from agent_env.cli.teardown_output import echo_finish_teardown, gone
+from agent_env.cli.usage_output import cost_line, sources_line
 from agent_env.plugins._bundles import ALIAS_TABLES, installed_aliases
 from agent_env.plugins._discovery import discovery_error
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.task.interrupts import Interrupts
 from agent_env.task.teardown import TORN_DOWN_KEY, RecordedSandbox, TeardownReport, kind, recorded_sandboxes, sandbox_ids
+from agent_env.task.usage.summary import summarize
 from agent_env.task_step.context import TaskStepContext
 
 _COLORS = {Outcome.PASSED: "green", Outcome.BELOW_ONE: "yellow", Outcome.UNSCORED: "yellow", Outcome.FAILED: "red",
            Outcome.CANCELLED: "yellow"}
-_ENV_ENDPOINTS = (("mcp", "mcp_url"), ("gateway", "gateway_url"), ("pgweb", "db_web_url"), ("db-mcp", "db_mcp_url"),
+_ENV_ENDPOINTS = (("mcp", "mcp_url"), ("gateway", "gateway_url"), ("pgweb", "db_web_gateway_url"), ("db-mcp", "db_mcp_gateway_url"),
                   ("vnc", "vnc_url"), ("expires", "expires_at_utc"))
 _DRY_RUN = "Dry run: nothing is written or run."
 
@@ -37,27 +41,43 @@ _DRY_RUN = "Dry run: nothing is written or run."
 @click.option("--model", default=None, help="The model the solver agent runs on, whatever the tasks name.")
 @click.option("--user-model", default=None, help="The model the user simulator runs on, whatever the tasks name.")
 @click.option("--judge-model", default=None, help="The model the judges grade with, whatever the tasks name.")
+@judge_samples_option
+@min_judge_agreement_option
 @click.option("--agent", default=None,
               help="The agent the solver runs as, whatever the tasks name: an alias such as pi, an agent of this "
                    "bundle or an installed one, or the store's.")
+@click.option("--set", "settings", multiple=True, metavar="envs/NAME.KEY=VALUE",
+              help="Set a key of one of the bundle's envs for this run, as envs/NAME.KEY=VALUE, whatever its env.toml "
+                   "says: VALUE is TOML or a bare word, and KEY may be dotted into a table. Repeatable. Such as "
+                   "envs/desktop.driver=cua-driver or envs/desktop.tools=standard.")
 @click.option("--sandbox", default=None,
-              help="The sandbox provider computer envs compose on and envs, agents, sandboxes and the judge deploy "
-                   "on; comma-separated for a fallback chain.")
+              help="The sandbox provider envs, agents, sandboxes and the judge deploy on, which picks the forms "
+                   "computer envs compose on this machine; comma-separated for a fallback chain.")
 @click.option("--keep", is_flag=True,
-              help="Keep the sandboxes up after the runs, print their endpoints, and tear them down on Ctrl-C.")
+              help="Keep the sandboxes up after the runs, print their endpoints, and tear them down on Ctrl-C; a "
+                   "provider's idle timeout still ends one nothing is connected to.")
 @click.option("--dry-run", is_flag=True,
               help="Check the bundle as the run does and show what it would write and run; write and run nothing.")
 @click.option("--no-emulate", is_flag=True,
-              help="Skip, rather than emulate, a computer env's arch no link of the sandbox provider runs natively; "
-                   "a later run or env build builds it.")
+              help="Skip, rather than emulate, a computer env's arch the provider it composes on doesn't run "
+                   "natively; a later run or env build builds it.")
+@click.option("--skip-lint", is_flag=True,
+              help="Run tasks agent-env task lint refuses for its own rules (a field no step reads, a headline or aggregate source that grades nothing), saying them; a step's own config problems still refuse it.")
 @click.pass_context
 def run(ctx: click.Context, bundle: str | None, tasks: tuple[str, ...], evals: tuple[str, ...], model: str | None,
-        user_model: str | None, judge_model: str | None, agent: str | None, sandbox: str | None, keep: bool,
-        dry_run: bool, no_emulate: bool):
+        user_model: str | None, judge_model: str | None, judge_samples: int | None, min_judge_agreement: float | None, agent: str | None,
+        settings: tuple[str, ...],
+        sandbox: str | None, keep: bool, dry_run: bool, no_emulate: bool, skip_lint: bool):
     """Run a bundle's tasks and evals, or list the installed bundles.
 
-    BUNDLE is a folder, or the name of a bundle an installed package provides (PACKAGE/NAME when several
-    packages provide that name). Without BUNDLE, it lists the installed bundles.
+    BUNDLE is a folder, the name of a bundle an installed package provides (PACKAGE/NAME when several
+    packages provide that name), or hf://ORG/REPO[@REVISION][/PATH], a bundle in a Hugging Face Hub dataset. Without
+    BUNDLE, it lists the installed bundles.
+
+    A Hub bundle is downloaded at the commit REVISION names (the main branch by default), PATH being its folder in the
+    repo, and runs as a folder does, with its ids under @hf/ORG/REPO; the run first prints the repo, commit and bundle.
+    The README's "Run a bundle from the Hub" says which bundle a run without PATH takes, where it's kept, and what the
+    dataset card can say it needs.
 
     A bundle's bundle.toml names the plugin packages it requires, and a run refuses to start without them; in a
     terminal it offers to install them with agent-env plugin add. A folder with no bundle.toml that uses plugin
@@ -70,6 +90,15 @@ def run(ctx: click.Context, bundle: str | None, tasks: tuple[str, ...], evals: t
     agent the solver runs as: each step that deploys or installs the agent a task prompts deploys it instead,
     while its user simulator and judges keep theirs.
 
+    --set sets a key of one of the bundle's envs for this run, as its env.toml would: --set
+    envs/desktop.driver=cua-driver runs the env in envs/desktop with that driver, and --set
+    envs/desktop.computer=ubuntu-24.04-browser composes it on that base. The envs it changes, the envs and tasks
+    that name them and the evals that name those tasks are written under ids of their own, ending in the settings,
+    such as desktop(desktop.driver cua-driver), and compose and reuse their images as any env does, leaving the
+    bundle as written. A key or value the env's type refuses, or a run whose tasks deploy no env it changes, is
+    refused before anything is written; a driver and computer that can't compose, as the run writes the env, before
+    any task runs.
+
     --dry-run makes the checks the run makes before its first task, reading the stores as the run does, and
     prints what it would write and run, writing and running nothing. It exits 1 on a problem the run would
     stop at, and 0 otherwise; the models and --keep change nothing it shows, and --agent what it writes and checks
@@ -81,24 +110,33 @@ def run(ctx: click.Context, bundle: str | None, tasks: tuple[str, ...], evals: t
     exits 130 (143 for SIGTERM); a second one stops the teardown and prints what is still up.
     """
     if bundle is None:
-        if tasks or evals or model or user_model or judge_model or agent or sandbox or keep or dry_run or no_emulate:
-            raise click.UsageError("--task, --eval, --model, --user-model, --judge-model, --agent, --sandbox, --keep, "
-                                   "--dry-run and --no-emulate need a BUNDLE to run")
+        if tasks or evals or model or user_model or judge_model or judge_samples or min_judge_agreement is not None \
+                or agent or settings or sandbox or keep or dry_run or no_emulate or skip_lint:
+            raise click.UsageError("--task, --eval, --model, --user-model, --judge-model, --judge-samples, "
+                                   "--min-judge-agreement, --agent, --set, --sandbox, --keep, --dry-run, --no-emulate "
+                                   "and --skip-lint need a BUNDLE to run")
         _list_installed()
         return
-    root, id_root = locate_bundle(bundle, _installed)
     verbose = ctx.find_root().params.get("verbose")
+    variant = Variant(settings) if settings else None
+    root = id_root = hub = None
     try:
+        root, id_root, hub = locate_bundle(bundle, _installed, on_progress=click.echo)
         if dry_run:
             click.echo(_DRY_RUN)
             _report_dry_run(dry_run_bundle(root, tasks=tasks, evals=evals, sandbox=sandbox, agent=agent,
-                                           on_progress=click.echo, id_root=id_root, emulate=not no_emulate))
+                                           on_progress=click.echo, id_root=id_root, emulate=not no_emulate,
+                                           variant=variant, skip_lint=skip_lint))
             return
         result = run_bundle(root, tasks=tasks, evals=evals, model=model, user_model=user_model,
-                            judge_model=judge_model, agent=agent, sandbox=sandbox, on_progress=click.echo,
-                            id_root=id_root, keep=keep, emulate=not no_emulate)
+                            judge_model=judge_model, judge_samples=judge_samples,
+                            min_judge_agreement=min_judge_agreement, agent=agent, sandbox=sandbox,
+                            on_progress=click.echo,
+                            id_root=id_root, keep=keep, emulate=not no_emulate, source=hub.source if hub else None,
+                            variant=variant, skip_lint=skip_lint)
     except BundleError as e:
-        _note_an_installed_namesake(e, bundle, root, id_root)
+        if isinstance(e, NotInStore) and hub is not None and hub.setup_note:
+            e.add_note(hub.setup_note)
         if isinstance(e, UnmetRequirements) and not dry_run:
             offer_to_install(e)
         raise
@@ -115,23 +153,6 @@ def run(ctx: click.Context, bundle: str | None, tasks: tuple[str, ...], evals: t
     if result.failed:
         raise SystemExit(1)
 
-
-def _note_an_installed_namesake(error: BundleError, text: str, root: Path, id_root: str | None) -> None:
-    """A folder that isn't a bundle can hide the installed bundle the user meant. The note names it by its
-    qualified name, which only helps when that isn't what was typed and isn't a folder too."""
-    if id_root is not None or path_like(text) or _has_kind_folder(root):
-        return
-    try:
-        found = find_bundle(text)
-    except Exception:
-        return
-    if os.path.isdir(found.qualified):
-        return
-    error.add_note(f"an installed bundle is also named {text!r}: run it with agent-env run {found.qualified}")
-
-
-def _has_kind_folder(root: Path) -> bool:
-    return any(os.path.isdir(root / kind.value) for kind in BundleKind)
 
 
 def _installed() -> tuple[InstalledBundle, ...]:
@@ -183,11 +204,18 @@ def _count(entries, kind: BundleKind, noun: str) -> str:
 
 def _summarize(result: BundleRun, verbose: bool) -> None:
     click.echo()
+    if source := next((run.context.metadata.get(SOURCE_KEY) for run in result.runs), None):
+        click.echo(f"From {HubSource.from_metadata(source).describe()}")
     click.echo("Tasks:")
     for run in result.runs:
         click.echo(click.style(f"  {_described(result, run)}", fg=_COLORS[run.outcome]))
         if models := _models(run):
             click.echo(f"    models: {models}")
+        if cost := cost_line(run.usage_summary):
+            click.echo(f"    {cost}")
+        if run.splits:
+            click.echo("    samples split: " + "; ".join(f"{step_id} on {', '.join(rows)}"
+                                                        for step_id, rows in run.splits.items()))
     if result.evals:
         click.echo("Evals:")
     for eval_run in result.evals:
@@ -196,9 +224,14 @@ def _summarize(result: BundleRun, verbose: bool) -> None:
         line = f"  {result.path(eval_run.entry)} v{eval_run.version}: {passed} of {len(eval_run.runs)} passed"
         rest = [f"{failed} failed" if failed else "", f"{cancelled} cancelled" if cancelled else ""]
         click.echo(", ".join([line, *filter(None, rest)]))
+        if cost := cost_line(summarize(entry for run in eval_run.runs for entry in run.usage),
+                             f"cost over {len(eval_run.runs)} runs", attempts=False):
+            click.echo(f"    {cost}")
     for entry in result.skipped:
         click.echo(f"{result.path(entry)} isn't named by any eval, so it didn't run; run it with "
                    f"--task {shlex.quote(entry.name)}")
+    if sources := sources_line(summarize(entry for run in result.runs for entry in run.usage)):
+        click.echo(sources)
     if verbose:
         _print_tracebacks(result)
 
@@ -343,8 +376,7 @@ def _records(context: TaskStepContext) -> list[tuple[str, object, list[tuple[str
 def _report_teardown(result: BundleRun) -> None:
     reports = [run.torn_down or TeardownReport.skipped(run.context) for run in result.runs]
     terminated = sum(len(report.terminated) for report in reports)
-    still_up = [sandbox for report in reports for sandbox in report.still_up
-                if sandbox.sandbox_type != "local" or LocalSandbox.find_work_dir(sandbox.sandbox_id)]
+    still_up = [sandbox for report in reports for sandbox in report.still_up if not gone(sandbox)]
     if terminated or still_up:
         click.echo()
     if terminated:
@@ -353,6 +385,8 @@ def _report_teardown(result: BundleRun) -> None:
         click.echo(click.style(f"Still up, {_sandboxes(len(still_up))}:", fg="yellow"))
         for sandbox in still_up:
             click.echo(f"  {_still_up(sandbox)}")
+        echo_finish_teardown([run.instance_id for run, report in zip(result.runs, reports)
+                              if run.instance_id and any(sandbox in still_up for sandbox in report.still_up)])
 
 
 def _still_up(sandbox: RecordedSandbox) -> str:

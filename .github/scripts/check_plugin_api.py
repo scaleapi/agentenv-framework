@@ -27,12 +27,14 @@ import griffe
 BASES = (
     "agent_env.env.env.Env",
     "agent_env.task_step.task_step.TaskStep",
+    "agent_env.task_step.task_steps.verifiers.verifier.VerifierTaskStep",
     "agent_env.artifact.artifact.Artifact",
     "agent_env.providers.sandbox_providers.sandbox_provider.SandboxProvider",
     "agent_env.providers.env_state.env_state_provider.EnvStateProvider",
     "agent_env.providers.env_providers.env_provider.EnvironmentProvider",
     "agent_env.explorer.plugin.ExplorerPlugin",
     "agent_env.runner.runner.Runner",
+    "agent_env.config.model_pricing.PriceSource",
 )
 USED = (
     "agent_env.task_step.context.TaskStepContext", "agent_env.task_step.context.HEARTBEAT_KEY", "agent_env.plugins",
@@ -40,6 +42,13 @@ USED = (
     # What a plugin reads of recorded runs.
     "agent_env.task.store.task_instances", "agent_env.task.store.count_task_instances",
     "agent_env.task.store.find_task_instance", "agent_env.task.store.TaskInstance",
+    # What a price source builds and returns, and what an embedder prices usage with.
+    "agent_env.config.model_pricing.Listed", "agent_env.config.model_pricing.ModelPrice",
+    "agent_env.config.model_pricing.ContextTier", "agent_env.config.model_pricing.PriceTable",
+    "agent_env.config.model_pricing.configured_prices", "agent_env.config.model_pricing.litellm_prices",
+    # What a reader of a run's usage sums its ledger with and shows.
+    "agent_env.task.usage.summary.summarize", "agent_env.task.usage.summary.UsageSummary",
+    "agent_env.task.usage.summary.Share", "agent_env.task.usage.summary.Bound",
     # What a runner calls and returns, and the run index it records each run in.
     "agent_env.task.task.Task.get", "agent_env.task.task.Task.run", "agent_env.task.teardown.teardown_run",
     "agent_env.runner.runner.run_outcome",
@@ -47,6 +56,9 @@ USED = (
     "agent_env.runner.store.ensure_indexes", "agent_env.runner.store.insert_run", "agent_env.runner.store.get_run",
     "agent_env.runner.store.list_runs", "agent_env.runner.store.count_runs", "agent_env.runner.store.active_runs",
     "agent_env.runner.store.set_running", "agent_env.runner.store.mark_terminal",
+    # What a verifier step returns, scores its rows with and writes.
+    "agent_env.task_step.task_steps.verifiers.Verification", "agent_env.task_step.task_steps.verifiers.Grade", "agent_env.task_step.task_steps.verifiers.VerifierStatus",
+    "agent_env.task_step.task_steps.verifiers.ScoreAggregator", "agent_env.task_step.task_steps.verifiers.aggregate_score",
     # What a verify script is handed of the run it grades.
     "agent_env.task_step.task_steps.verifiers.Run", "agent_env.task_step.task_steps.verifiers.Turn",
     "agent_env.task_step.task_steps.verifiers.Message", "agent_env.task_step.task_steps.verifiers.Firing",

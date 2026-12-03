@@ -27,38 +27,6 @@ def _route(agent, model=None, project_id=None, task_id=None) -> None:
     agent._routes[TOKEN] = a2a_server._Route(model, project_id, task_id)
 
 
-class Upstream:
-    """LiteLLM behind the proxy: records each request and its client's options, and answers
-    with ``response`` (an exception is raised instead)."""
-
-    def __init__(self) -> None:
-        self.requests: list[httpx.Request] = []
-        self.client_options: list[dict] = []
-        self.response: httpx.Response | Exception = httpx.Response(200, json={"ok": True})
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request)
-        if isinstance(self.response, Exception):
-            raise self.response
-        return self.response
-
-
-@pytest.fixture
-def upstream(monkeypatch) -> Upstream:
-    fake = Upstream()
-    real_async_client = httpx.AsyncClient
-
-    def _client(**kwargs):
-        fake.client_options.append(kwargs)
-        return real_async_client(transport=httpx.MockTransport(fake), **kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", _client)
-    monkeypatch.setenv("LITELLM_BASE_URL", BASE + "/")
-    monkeypatch.setenv("LITELLM_API_KEY", "sk-FAKEfake0000fake0000fak")
-    monkeypatch.setattr(gemini_bridge, "_last_attribution", {"project_id": None, "task_id": None, "last_seen_at_utc": None})
-    return fake
-
-
 def test_the_passthrough_forwards_verbatim_with_attribution(upstream, agent, client):
     upstream.response = httpx.Response(
         207, content=b'{"candidates":[]}',
@@ -177,7 +145,48 @@ def test_an_unreachable_upstream_is_a_502(upstream, agent, client):
     response = client.post(GENERATE, content=b"{}")
 
     assert (response.status_code, response.json()) == (
-        502, {"detail": "gemini upstream request failed: All connection attempts failed"})
+        502, {"detail": "gemini upstream request failed: ConnectError: All connection attempts failed"})
+
+
+def test_an_exception_with_no_message_is_named_in_the_502_and_the_log(caplog, upstream, agent, client):
+    _route(agent)
+    upstream.response = httpx.ReadTimeout("")
+
+    response = client.post(GENERATE, content=b"{}")
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": "gemini upstream request failed: ReadTimeout('')"}
+    (record,) = [r for r in caplog.records if getattr(r, "event", None) == "litellm_upstream_transport_error"]
+    assert (record.proxy, record.error_type) == ("gemini", "ReadTimeout")
+    assert "ReadTimeout" in record.getMessage()
+    assert "event=litellm_upstream_transport_error" in record.getMessage()
+
+
+def test_an_unreachable_bridge_upstream_names_the_exception(vertex, client):
+    vertex.response = httpx.RemoteProtocolError("")
+
+    response = client.post(GENERATE, json=_GREQ)
+
+    assert response.json() == {"detail": "vertex bridge upstream failed: RemoteProtocolError('')"}
+
+
+@pytest.mark.parametrize("path", ["passthrough", "bridge"])
+def test_an_error_response_logs_the_litellm_routing_headers_that_are_present(caplog, upstream, agent, client, path):
+    _route(agent, model="vertex_ai/global/g" if path == "bridge" else None)
+    upstream.response = httpx.Response(
+        429, json={"error": "slow down"},
+        headers={"x-litellm-model-id": "dep-1", "x-litellm-model-group": "grp", "x-litellm-response-cost": "0.1"},
+    )
+
+    response = client.post(GENERATE, json=_GREQ)
+
+    assert response.status_code == 429
+    (record,) = [r for r in caplog.records if getattr(r, "event", None) == "litellm_upstream_error_response"]
+    assert record.upstream_status == 429
+    message = record.getMessage()
+    assert "event=litellm_upstream_error_response" in message
+    assert "x-litellm-model-id=dep-1" in message and "x-litellm-model-group=grp" in message
+    assert "x-litellm-model-api-base" not in message and "x-litellm-response-cost" not in message
 
 
 # ── provider-prefixed models: the chat-completions bridge ────────────────────────
@@ -245,7 +254,7 @@ def test_bridge_upstream_errors(vertex, client):
 
     assert (limited.status_code, limited.content) == (429, b'{"error":"slow down"}')
     assert (garbled.status_code, garbled.json()) == (502, {"detail": "vertex bridge: non-JSON upstream response"})
-    assert (unreachable.status_code, unreachable.json()) == (502, {"detail": "vertex bridge upstream failed: refused"})
+    assert (unreachable.status_code, unreachable.json()) == (502, {"detail": "vertex bridge upstream failed: ConnectError: refused"})
 
 
 
@@ -281,3 +290,18 @@ def test_a_message_level_signature_goes_only_to_the_first_parallel_call(vertex, 
     parts = client.post(GENERATE, json=_GREQ).json()["candidates"][0]["content"]["parts"]
 
     assert [p.get("thoughtSignature") for p in parts] == ["sig-a", None]
+
+
+def test_an_endpoint_ending_in_v1_gets_litellms_routes_once(upstream, agent, client, monkeypatch):
+    monkeypatch.setenv("LITELLM_BASE_URL", BASE + "/v1/")
+    upstream.response = httpx.Response(200, json={"candidates": []})
+    _route(agent, model="gemini-2.5-flash", project_id="p-1")
+    client.post(GENERATE + "?alt=json", content=b'{"contents":[]}', headers={"content-type": "application/json"})
+    upstream.response = httpx.Response(200, json={
+        "model": "gemini-3.1-pro-preview", "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}})
+    _route(agent, model="vertex_ai/global/gemini-3.1-pro-preview", project_id="p-1")
+    client.post(GENERATE, json=_GREQ)
+
+    assert [str(request.url) for request in upstream.requests] == [
+        f"{BASE}/gemini/v1beta/models/gemini-3.1-pro-preview:generateContent?alt=json", f"{BASE}/v1/chat/completions"]

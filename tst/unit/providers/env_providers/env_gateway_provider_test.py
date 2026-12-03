@@ -17,18 +17,22 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+from starlette.testclient import TestClient
 import pytest
 import uvicorn
 import yaml
+from agentenv_protocol.website import SESSION_SECRET_ENV, WebsiteReadiness
 from mcp.server.fastmcp import FastMCP
 from pytest_socket import enable_socket
 
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
-from agent_env.env.env import DeployedGatewayEnv, _mcp_url
+from agent_env.env.env import DeployedEnv, DeployedGatewayEnv, _mcp_url
+from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.envs.service_db import SERVICE_DB_PORT
 from agent_env.env.envs.website import WebsiteEnv
+from agent_env.env.gateway.constants import WEBSITE_LISTED_BY_NAME_ENV, WEBSITE_NAMES_ENV
 from agent_env.providers.env_providers import env_gateway_provider, env_provider
 from agent_env.providers.env_providers.constants import GATEWAY_APP_DIR, GATEWAY_SERVICE_NAME
 from agent_env.providers.env_providers.env_gateway_provider import (
@@ -46,12 +50,14 @@ from agent_env.providers.sandbox_providers.sandbox import Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import Accepts
 from agent_env.providers.env_state import LocalPostgresStateProvider
 from agent_env.config import get_config, set_document_store
+from agent_env.config.errors import ConfigError
 from agent_env.store import EcrImageStore, NotFoundError
 from tst.unit.providers.env_state.fakes import (
     EXTERNAL_READINESS_SERVICE,
     EXTERNAL_STATE_TYPE,
     registered_external_provider as registered_external_provider,
 )
+from tst.util.config import config_with_document
 from tst.util.sandbox_providers import CONTAINERS, VMS_AND_CONTAINERS
 
 
@@ -158,7 +164,6 @@ async def test_container_mode_rejects_websites():
             provider, state_instance=None, mcp_servers=[], mcp_server_images=[],
             website_configs=[WebsiteConfig(backend_image="b", frontend_image="f", environment_name="x")],
         )
-
 
 
 def _vm_provider(**attrs) -> MagicMock:
@@ -303,8 +308,10 @@ async def test_a_vm_gateway_refuses_an_image_its_vm_cant_get_before_creating_the
 
 
 @pytest.mark.asyncio
-async def test_container_mode_constructs_internal_mcp_servers_url_format():
-    """Container mode must pass INTERNAL_MCP_SERVERS as 'name=url,name=url' to the gateway."""
+async def test_container_mode_constructs_internal_mcp_servers_url_format(monkeypatch):
+    """Container mode must pass INTERNAL_MCP_SERVERS as 'name=url,name=url' to the gateway, and the names of the
+    providers' request headers, which it takes off what it forwards."""
+    monkeypatch.setattr(env_gateway_provider, "sandbox_request_header_names", lambda: ("cf-access-client-id", "x-a"))
     provider = ModalSandboxProvider()
     gp = EnvironmentGatewayProvider()
     gp._state_provider = LocalPostgresStateProvider()  # normally set by create_gateway
@@ -340,6 +347,7 @@ async def test_container_mode_constructs_internal_mcp_servers_url_format():
         # Patch _wait_for_tunnel to skip the real HTTP poll; it returns the card it read
         gp._wait_for_tunnel = AsyncMock(return_value=_CARD)
         gp._refuse_tool_name_clashes = AsyncMock()
+        gp._served_consoles = AsyncMock(return_value={})
         # Patch Env.get and config to return mock envs
         with patch("agent_env.env.env.Env.get") as env_get, \
              patch("agent_env.config.get_config") as get_cfg, \
@@ -373,11 +381,14 @@ async def test_container_mode_constructs_internal_mcp_servers_url_format():
                 ttl_seconds=60,
                 disk_size_gb=10,
                 mcp_server_name="crm",
+                control_token="t0k",
             )
 
     # Last create_container call is the gateway. Inspect its env var.
     gateway_call = create_calls[-1]
     env = gateway_call["env"]
+    assert [c["image_name"] for c in create_calls if "AGENTENV_CONTROL_TOKEN" in (c.get("env") or {})] == ["agent-gateway"]
+    assert (env["AGENTENV_CONTROL_TOKEN"], result.control_token) == ("t0k", "t0k")
     assert "INTERNAL_MCP_SERVERS" in env
     spec = env["INTERNAL_MCP_SERVERS"]
     # Container mode puts every container on the private network, and the gateway reaches each server there.
@@ -393,6 +404,7 @@ async def test_container_mode_constructs_internal_mcp_servers_url_format():
     assert re.search(r"^postgresql://agentenv:agentenv@\[fdaa::fake:[0-9a-f]+\]:5432/agentenv", env["SERVICE_DB_URL"]), env["SERVICE_DB_URL"]
     assert env["MCP_SERVER_NAME"] == "crm"
     assert result.mcp_server_name == "crm"
+    assert env["AGENTENV_PROVIDER_REQUEST_HEADERS"] == "cf-access-client-id,x-a"
 
     # Each MCP got DATABASE_URL with its scoped search_path
     mcp_calls = [c for c in create_calls if c["image_name"].startswith("mcp-")]
@@ -425,8 +437,8 @@ async def test_container_mode_constructs_internal_mcp_servers_url_format():
     gp._wait_for_tunnel.assert_awaited_once_with("https://agent-gateway.modal.host", timeout=120)
     assert result.environment_card == _CARD
     assert datetime.fromisoformat(result.environment_card_read_at_utc).utcoffset().total_seconds() == 0
-    assert result.db_web_url is None
-    assert result.db_mcp_url is None
+    assert result.db_web_gateway_url is None
+    assert result.db_mcp_gateway_url is None
 
 
 @pytest.mark.asyncio
@@ -454,6 +466,7 @@ async def test_container_mode_remote_skips_servicedb_and_points_at_remote():
     with patch.object(provider, "create_container", side_effect=fake_create_container):
         gp._wait_for_tunnel = AsyncMock(return_value=_CARD)
         gp._refuse_tool_name_clashes = AsyncMock()
+        gp._served_consoles = AsyncMock(return_value={})
         with patch("agent_env.env.env.Env.get") as env_get, \
              patch("agent_env.config.get_config") as get_cfg:
             gateway_env = MagicMock()
@@ -493,7 +506,6 @@ async def test_container_mode_remote_skips_servicedb_and_points_at_remote():
     assert gateway_call["env"]["SERVICE_DB_URL"] == db_url_base
 
 
-
 @pytest.mark.asyncio
 async def test_container_mode_mcp_url_follows_the_card():
     """The recorded MCP URL is the one the gateway's card declares, joined onto the gateway URL."""
@@ -514,6 +526,7 @@ async def test_container_mode_mcp_url_follows_the_card():
     with patch.object(provider, "create_container", side_effect=fake_create_container):
         gp._wait_for_tunnel = AsyncMock(return_value=card)
         gp._refuse_tool_name_clashes = AsyncMock()
+        gp._served_consoles = AsyncMock(return_value={})
         with patch("agent_env.env.env.Env.get") as env_get, patch("agent_env.config.get_config") as get_cfg:
             env_get.return_value.docker_image_artifact = _image("agent-gateway")
             get_cfg.return_value = MagicMock(default_gateway_env_id="gw-id")
@@ -526,7 +539,6 @@ async def test_container_mode_mcp_url_follows_the_card():
             )
     assert result.mcp_url == "https://agent-gateway.modal.host/custom-mcp"
     assert result.environment_card == card
-
 
 
 @pytest.mark.parametrize("gateway_url,declared,expected", [
@@ -595,6 +607,7 @@ def _slack_in_containers(gp: EnvironmentGatewayProvider, provider: ModalSandboxP
         gp._init_service_db_via_exec = AsyncMock()
         gp._wait_for_tunnel = AsyncMock(return_value=_CARD)
         gp._refuse_tool_name_clashes = AsyncMock()
+        gp._served_consoles = AsyncMock(return_value={})
         with patch("agent_env.env.env.Env.get") as env_get, \
              patch("agent_env.config.get_config") as get_cfg:
             gateway_env = MagicMock()
@@ -1077,14 +1090,14 @@ def test_compose_maps_extra_hosts_into_the_gateway(extra_hosts):
     assert mapped == ({GATEWAY_SERVICE_NAME: list(extra_hosts)} if extra_hosts else {})
 
 
-def test_compose_reads_a_servers_card_on_its_card_port_and_its_mcp_on_the_mcp_port():
-    """The website browser serves its card from its recorder's port: the gateway's REST proxy, which it reads the card
-    through, points there, while its MCP connection and health check stay on the MCP port."""
+def test_compose_reads_every_servers_card_and_mcp_on_its_mcp_port_the_website_browsers_included():
+    """The gateway's REST proxy, which it reads each server's card and extensions through, points at the server's MCP
+    port, where its MCP connection and health check are: the website browser's too, whose recorder fronts that port."""
     from agent_env.env.envs.service_db import ServiceDBConfig
 
     compose = EnvironmentGatewayProvider().create_docker_compose(
         mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack"),
-                     MCPServerConfig(image="browser", environment_name="website-browser", card_port=18766)],
+                     MCPServerConfig(image="browser", environment_name="website-browser")],
         gateway_image="agent-gateway",
         gateway_port=18765,
         state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
@@ -1093,9 +1106,45 @@ def test_compose_reads_a_servers_card_on_its_card_port_and_its_mcp_on_the_mcp_po
 
     services = yaml.safe_load(compose)["services"]
     gateway = dict(item.split("=", 1) for item in services[GATEWAY_SERVICE_NAME]["environment"])
-    assert gateway["REST_PROXY_URLS"] == "mcp-slack=http://slack:18765,mcp-website-browser=http://website-browser:18766"
+    assert gateway["REST_PROXY_URLS"] == "mcp-slack=http://slack:18765,mcp-website-browser=http://website-browser:18765"
     assert (gateway["INTERNAL_MCP_SERVERS"], gateway["INTERNAL_MCP_PORT"]) == ("slack,website-browser", "18765")
     assert "18765" in services["website-browser"]["healthcheck"]["test"][1]
+
+
+@pytest.mark.parametrize("browsing", [True, False], ids=["with-browser", "without"])
+def test_the_website_browser_reaches_only_the_gateway_and_the_sites_and_no_database(browsing):
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    sites = ["website-network"] if browsing else []
+    mcp_servers = [MCPServerConfig(image="mcp-slack", environment_name="slack"),
+                   MCPServerConfig(image="browser", environment_name="website-browser",
+                                   **({"networks": ("website-network",)} if browsing else {}))]
+    website_configs = [WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop"),
+                       WebsiteConfig(backend_image="notes-be", frontend_image=None, environment_name="notes")]
+    provider = EnvironmentGatewayProvider()
+    compose = yaml.safe_load(provider.create_docker_compose(
+        mcp_servers=mcp_servers,
+        gateway_image="agent-gateway",
+        gateway_port=18765,
+        website_configs=website_configs,
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig(db_web_image="pgweb", db_mcp_image="db-mcp")),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+    ))
+
+    networks = {name: service["networks"] for name, service in compose["services"].items()}
+    assert networks == {
+        "servicedb": ["env-network"], "pgweb": ["env-network"], "db-mcp": ["env-network"],
+        "slack": ["env-network"], "website-browser": sites or ["env-network"],
+        GATEWAY_SERVICE_NAME: ["env-network", *sites],
+        "shop-website-backend": ["env-network"], "shop-website-frontend": ["env-network", *sites],
+        "notes-website-backend": ["env-network", *sites],
+    }
+    assert list(compose["networks"]) == ["env-network", *sites]
+    browser = compose["services"]["website-browser"]
+    database = ("depends_on" in browser, any(e.startswith("DATABASE_URL=") for e in browser["environment"]))
+    assert database == (not browsing, not browsing)
+    assert provider._all_environments(mcp_servers, website_configs) == [
+        "slack", *([] if browsing else ["website-browser"]), "shop", "notes"]
 
 
 # --- sidecar rendering --------------------------------------------------------
@@ -1132,6 +1181,7 @@ def _compose_with_sidecar():
         gateway_image="agent-gateway",
         gateway_port=18765,
         sidecars=[_sidecar_with_secret()],
+        control_token="ctl-token-value",
         # Explicit ServiceDBConfig so rendering never resolves the default-db env
         # from the store (which would hit the network — blocked in unit tests).
         state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
@@ -1173,20 +1223,55 @@ def test_no_sidecars_renders_no_extra_service():
     assert "  relay:" not in compose
 
 
+def test_compose_hands_the_control_token_to_the_gateway_alone():
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    services = yaml.safe_load(_compose_with_sidecar())["services"]
+    holders = {name: [item for item in service.get("environment", []) if item.startswith("AGENTENV_CONTROL_TOKEN=")]
+               for name, service in services.items()}
+    assert {name: items for name, items in holders.items() if items} == {
+        GATEWAY_SERVICE_NAME: ["AGENTENV_CONTROL_TOKEN=ctl-token-value"]}
+    assert "AGENTENV_CONTROL_TOKEN" not in EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")], gateway_image="agent-gateway",
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance())
+
+
 def test_redact_compose_secrets_masks_only_secret_env_lines():
     """The logged compose masks *SECRET/PASSWORD/TOKEN env values but leaves everything else
     (image refs, ports, non-secret env, DATABASE_URL) intact."""
     compose = _compose_with_sidecar()
     redacted = _redact_compose_secrets(compose)
     # secret value gone, key preserved
-    assert "s3cr3t-token-value" not in redacted
+    assert "s3cr3t-token-value" not in redacted and "ctl-token-value" not in redacted
     assert "      - UPSTREAM_CLIENT_SECRET=***" in redacted
+    assert "      - AGENTENV_CONTROL_TOKEN=***" in redacted
     # non-secret lines untouched
     assert "      - UPSTREAM_URL=https://upstream.sandbox.example.com/abc" in redacted
     assert "    image: ecr/relay:1.0.4" in redacted
     assert '      - "18768:8000"' in redacted
     # the un-redacted compose still carries the real secret (only the log copy is masked)
     assert "s3cr3t-token-value" in compose
+
+
+@pytest.mark.parametrize("names", [("cf-access-client-id", "cf-access-client-secret"), ()], ids=["named", "none"])
+def test_compose_gives_the_gateway_the_names_of_the_providers_request_headers_alone(names, monkeypatch):
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    monkeypatch.setattr(env_gateway_provider, "sandbox_request_header_names", lambda: names)
+    compose = EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")],
+        gateway_image="agent-gateway",
+        website_configs=[WebsiteConfig(backend_image="notes-be", frontend_image=None, environment_name="notes")],
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+    )
+
+    services = yaml.safe_load(compose)["services"]
+    named = {name: [entry for entry in service.get("environment") or [] if "PROVIDER_REQUEST_HEADERS" in entry]
+             for name, service in services.items()}
+    expected = {GATEWAY_SERVICE_NAME: [f"AGENTENV_PROVIDER_REQUEST_HEADERS={','.join(names)}"]} if names else {}
+    assert {name: entries for name, entries in named.items() if entries} == expected
 
 
 @pytest.mark.asyncio
@@ -1306,10 +1391,10 @@ def test_needs_local_postgres_reflects_provider_type():
     ({}, "website-browser"),
     ({"website_browser_env_id": "wb-run"}, "wb-run"),
 ], ids=["configured-default", "run-override"])
-async def test_deploy_via_vm_prepares_schemas_including_website_browser(overrides, browser_name):
-    """The gateway auto-adds the browser MCP when websites are present, the run's own when it names one, then drives
-    stage 2 (prepare) with the full post-append service list — so a remote store provisions the browser's
-    schema. This replaces the earlier band-aid that made Env.deploy compute that list."""
+async def test_deploy_via_vm_adds_the_website_browser_and_prepares_schemas_without_it(overrides, browser_name):
+    """The gateway auto-adds the browser MCP when websites are present, the run's own when it names one, on the sites'
+    network alone, then drives stage 2 (prepare) with the post-append service list, which leaves the browser out:
+    it reaches no database, so a remote store provisions it no schema."""
     from agent_env.config import run_env_ids
     from agent_env.env.gateway import GatewayMode
     from agent_env.providers.env_state import DatabaseStateProvider
@@ -1354,10 +1439,10 @@ async def test_deploy_via_vm_prepares_schemas_including_website_browser(override
 
     state_provider.prepare.assert_awaited_once()
     names = state_provider.prepare.call_args.args[0]
-    assert set(names) == {"slack", "shop", browser_name}
+    assert set(names) == {"slack", "shop"}
     assert compose.call_args.kwargs["mcp_server_name"] == "crm"
     browser = next(s for s in compose.call_args.kwargs["mcp_servers"] if s.environment_name == browser_name)
-    assert browser.card_port == 18766  # its card is the recorder's
+    assert browser == MCPServerConfig(image=browser.image, environment_name=browser_name, networks=("website-network",))
 
 
 @pytest.mark.asyncio
@@ -1378,6 +1463,7 @@ async def test_deploy_via_vm_side_loads_sidecar_image():
     sandbox_provider.create_vm = AsyncMock(return_value=sandbox)
 
     sidecar_art = _loadable("ecr/relay:1.0.4")
+    gateway_port, sidecar_port = 18765, 18768
 
     class _Stop(Exception):
         pass
@@ -1393,7 +1479,7 @@ async def test_deploy_via_vm_side_loads_sidecar_image():
                 sandbox_provider=sandbox_provider,
                 mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")],
                 mcp_server_images=[_loadable("mcp-slack")],
-                gateway_port=18765,
+                gateway_port=gateway_port,
                 website_configs=None,
                 website_images=None,
                 gateway_mode=GatewayMode.PERFORMANCE,
@@ -1401,13 +1487,15 @@ async def test_deploy_via_vm_side_loads_sidecar_image():
                 disk_size_gb=10,
                 sidecars=[SidecarConfig(
                     environment_name="relay", image_artifact=sidecar_art,
-                    container_port=8000, host_port=18768,
+                    container_port=8000, host_port=sidecar_port,
                 )],
             )
 
     sandbox.load_docker_images.assert_awaited_once()
     loaded = sandbox.load_docker_images.call_args.args[0]
     assert sidecar_art in loaded, "sidecar image_artifact was not side-loaded onto the VM"
+    # The VM exposes the gateway and the sidecars, and no port of pgweb's or db-mcp's: the gateway serves both.
+    assert sandbox_provider.create_vm.call_args.kwargs["exposed_ports"] == [gateway_port, sidecar_port]
 
 
 # --- name injection: SERVICE_NAME + ENVIRONMENT_NAME --------------------------
@@ -1487,6 +1575,34 @@ def test_website_backend_gets_both_service_name_and_environment_name():
     frontend = _service_block(compose, f"{_SITE_NAME}-website-frontend")
     assert _env_values(frontend, "SERVICE_NAME") == []
     assert _env_values(frontend, "ENVIRONMENT_NAME") == []
+
+
+def test_each_website_backend_gets_a_session_secret_of_its_own_which_the_logged_compose_masks():
+    compose = _compose_for([], website_configs=[
+        WebsiteConfig(backend_image="ecr/shop-be:1", frontend_image=None, environment_name="shop"),
+        WebsiteConfig(backend_image="ecr/notes-be:1", frontend_image=None, environment_name="notes"),
+    ])
+    (shop,) = _env_values(_service_block(compose, "shop-website-backend"), SESSION_SECRET_ENV)
+    (notes,) = _env_values(_service_block(compose, "notes-website-backend"), SESSION_SECRET_ENV)
+    assert re.fullmatch(r"[0-9a-f]{64}", shop) and re.fullmatch(r"[0-9a-f]{64}", notes) and shop != notes
+    assert shop not in _redact_compose_secrets(compose) and notes not in _redact_compose_secrets(compose)
+
+
+def test_the_gateway_is_handed_each_synthetic_sites_stored_names_and_the_sites_it_lists_by_name():
+    compose = _compose_for([], website_configs=[
+        WebsiteConfig(backend_image="b", frontend_image=None, environment_name="shop",
+                      domains=("shop.test", "*.shop.test"), listed_by_name=True),
+        WebsiteConfig(backend_image="b", frontend_image=None, environment_name="notes", listed_by_name=True),
+        WebsiteConfig(backend_image="b", frontend_image=None, environment_name="docs", domains=("docs.test",)),
+        WebsiteConfig(backend_image="b", frontend_image=None, environment_name="github", live=True,
+                      domains=("github.com",), listed_by_name=True),
+    ])
+    gateway = _service_block(compose, "gateway")
+    assert _env_values(gateway, WEBSITE_NAMES_ENV) == ["shop=shop.test|*.shop.test,docs=docs.test"]
+    assert _env_values(gateway, WEBSITE_LISTED_BY_NAME_ENV) == ["shop,notes"]
+    plain = _service_block(_compose_for([], website_configs=[
+        WebsiteConfig(backend_image="b", frontend_image=None, environment_name="notes")]), "gateway")
+    assert _env_values(plain, WEBSITE_NAMES_ENV) == _env_values(plain, WEBSITE_LISTED_BY_NAME_ENV) == []
 
 
 def test_injected_names_are_the_environment_name_not_the_image_or_container_name():
@@ -1657,7 +1773,7 @@ def _render(mcp_servers, website_configs=None):
 
 @pytest.mark.parametrize("browser", ["playwright-mcp", "browseruse-mcp"])
 def test_compose_takes_a_browser_of_any_name_and_refuses_an_env_named_like_it(browser):
-    browser_server = MCPServerConfig(image="browser", environment_name=browser, card_port=18766)
+    browser_server = MCPServerConfig(image="browser", environment_name=browser)
     shop = WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="slack")
 
     services = yaml.safe_load(_render([MCPServerConfig(image="mcp-slack", environment_name="slack"), browser_server],
@@ -1765,7 +1881,7 @@ _PROBE_CARD = {"name": "env1234", "children_environments": [
 
 
 def _probed(mcp_url: str = "https://gw.example/mcp") -> DeployedGateway:
-    return DeployedGateway(gateway_url="https://gw.example", mcp_url=mcp_url, db_web_url=None, environment_card=_PROBE_CARD)
+    return DeployedGateway(gateway_url="https://gw.example", mcp_url=mcp_url, environment_card=_PROBE_CARD)
 
 
 def _probe_records(caplog) -> list[logging.LogRecord]:
@@ -1944,14 +2060,15 @@ async def test_create_gateway_hands_the_deploy_path_every_argument(attribution, 
     gp, provider = EnvironmentGatewayProvider(), _vm_provider()
     args = dict(mcp_servers=[MagicMock()], mcp_server_images=[MagicMock()], gateway_port=18999, website_configs=[MagicMock()],
                 website_images=[MagicMock()], gateway_mode=GatewayMode.CONSISTENT, ttl_seconds=61, disk_size_gb=11, cpu=1.5,
-                memory_mb=3072, existing_sandbox=MagicMock(), sidecars=[MagicMock()], mcp_server_name="crm")
+                memory_mb=3072, existing_sandbox=MagicMock(), sidecars=[MagicMock()], mcp_server_name="crm", control_token="t0k")
     with patch.object(gp, "_deploy_via_vm", AsyncMock(return_value=_probed())) as vm, \
          patch.object(env_gateway_provider, "_tool_names", AsyncMock(return_value=set())):
         await gp.create_gateway(sandbox_provider=provider, env_id="crm-env", attribution=attribution, **args)
 
     [call] = vm.await_args_list
     assert call.args == (provider, args.pop("mcp_servers"), args.pop("mcp_server_images"))
-    assert call.kwargs == {**args, "attribution": forwarded}
+    assert call.kwargs == {**args, "attribution": forwarded, "children": None,
+                           "website_browser": env_gateway_provider._THE_RUNS}
     assert call.kwargs["attribution"] is not attribution
 
 
@@ -1992,10 +2109,10 @@ async def test_deploy_returns_the_gateway_record_for_the_env(caplog):
     assert re.fullmatch(r"env\d{4}", compose.call_args.kwargs["mcp_server_name"])
     assert compose.call_args.kwargs["host_ips"] == ()
     assert dataclasses.asdict(record) == dataclasses.asdict(DeployedGatewayEnv(
-        env_id="crm-env", env_version=3, gateway_url="https://vm.example", mcp_url="https://vm.example/mcp", db_web_url=None,
-        sandbox_id="vm-1", sandbox_type="modal_vm", sandbox_ids={}, db_mcp_url=None,
-        environment_card_url="https://vm.example/.well-known/agent-env.json", environment_card=card,
-        environment_card_read_at_utc=record.environment_card_read_at_utc, gateway_mode="consistent", env_state_instance_ids=["st-ext"]))
+        env_id="crm-env", env_version=3, gateway_url="https://vm.example", mcp_url="https://vm.example/mcp", sandbox_id="vm-1", sandbox_type="modal_vm", sandbox_ids={}, environment_card_url="https://vm.example/.well-known/agent-env.json", environment_card=card,
+        environment_card_read_at_utc=record.environment_card_read_at_utc, gateway_mode="consistent", env_state_instance_ids=["st-ext"],
+        control_token=record.control_token))
+    assert len(record.control_token) >= 43 and compose.call_args.kwargs["control_token"] == record.control_token
     assert record.environment_card_read_at_utc and record.instance_id is None  # unregistered: the env registers it
     assert (record.mcp_url, record.mcp_server_name, record.env_provider_type) == ("https://vm.example/mcp", "env1234", "gateway")
     messages = [r.getMessage() for r in caplog.records if r.getMessage().startswith(("env_deploy_provider_attempt ", "env_deploy_tools_probe "))]
@@ -2006,6 +2123,40 @@ async def test_deploy_returns_the_gateway_record_for_the_env(caplog):
 
 
 @pytest.mark.asyncio
+async def test_a_deploy_with_websites_records_the_card_read_once_they_are_ready():
+    """The gateway composes its card from its children's as it reads them, so the card read before the sites were up
+    may lack them; the one recorded is read once they're ready, as what reads the sites from it expects."""
+    from agent_env.providers.env_state import DatabaseStateProvider
+
+    gp, external = EnvironmentGatewayProvider(), MagicMock(state_type="remote", instance_id="st-ext")
+    state_provider = MagicMock(spec=DatabaseStateProvider, prepare=AsyncMock(), teardown=AsyncMock())
+    vm = MagicMock(sandbox_id="vm-1", type="modal_vm", tunnel_urls={18765: "https://vm.example"}, host_port=lambda port: port, host_ips=(),
+                   load_docker_images=AsyncMock(), exec_script=AsyncMock(), exec_with_output=AsyncMock(return_value=(0, "gateway", "")))
+    env = WebsiteEnv(id="web-shop", version=1, backend_docker_image_artifact=_loadable("shop-be"),
+                     frontend_docker_image_artifact=_loadable("shop-fe"), environment_name="shop")
+    before, after = {"name": "env1234", "children_environments": []}, {"name": "env1234", "children_environments": [{"name": "shop"}]}
+
+    with patch("agent_env.providers.env_state.acquire_state_for_deploy", AsyncMock(return_value=external)), \
+         patch("agent_env.providers.env_state.build_state_provider", return_value=state_provider), \
+         patch("agent_env.env.env.Env.get", MagicMock(return_value=MagicMock(docker_image_artifact=_loadable("gw")))), \
+         patch("agent_env.config.get_config", return_value=MagicMock(default_gateway_env_id="gw-id")), \
+         patch.object(gp, "create_docker_compose", return_value="services: {}"), \
+         patch.object(gp, "_wait_for_gateway", AsyncMock(return_value=True)), \
+         patch.object(gp, "_get_container_id", AsyncMock(return_value=None)), \
+         patch.object(gp, "_wait_for_tunnel", AsyncMock(side_effect=[before, after])), \
+         patch.object(gp, "_refuse_tool_name_clashes", AsyncMock()), \
+         patch.object(env_gateway_provider, "_wait_for_websites", AsyncMock()) as websites_waited, \
+         patch.object(env_gateway_provider, "_tool_names", AsyncMock(return_value=set())), \
+         patch("agent_env.providers.env_providers.env_gateway_provider.asyncio.sleep", AsyncMock()):
+        record = await gp.deploy(env, _vm_provider(create_vm=AsyncMock(return_value=vm)), ttl_seconds=60, env_state_type="remote")
+
+    websites_waited.assert_awaited_once()
+    assert record.environment_card == after
+    assert record.website_frontend_urls == {"shop": "https://vm.example/website/shop/"}
+    await gp.close()
+
+
+@pytest.mark.asyncio
 async def test_deploy_records_the_gateways_sidecar_urls_and_its_containers():
     gp, sandboxes = EnvironmentGatewayProvider(), {i: _FakeSandbox(i, 18765, f"https://{i}") for i in ("gw", "srv", "db", "pg", "dm")}
     env = MagicMock(id="slack-env", version=1, environment_name="slack", docker_image_artifact=MagicMock(image_name="mcp-slack"))
@@ -2013,8 +2164,8 @@ async def test_deploy_records_the_gateways_sidecar_urls_and_its_containers():
     async def deploy_gateway(sandbox_provider, **kwargs):
         gp._sandbox, gp._environment_sandboxes = sandboxes["gw"], {"slack": sandboxes["srv"]}
         gp._db_sandbox, gp._pgweb_sandbox, gp._db_mcp_sandbox = sandboxes["db"], sandboxes["pg"], sandboxes["dm"]
-        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url="https://pg/", db_mcp_url="https://dm/mcp",
-                               environment_card={"name": "env1234"}, env_state_instance_ids=["st-1"])
+        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_gateway_url="https://gw/svc/pgweb/",
+                               db_mcp_gateway_url="https://gw/svc/db-mcp/mcp", environment_card={"name": "env1234"}, env_state_instance_ids=["st-1"])
 
     with patch.object(gp, "_deploy_gateway", side_effect=deploy_gateway), \
          patch("agent_env.env.env.Env.get", MagicMock()), \
@@ -2022,7 +2173,8 @@ async def test_deploy_records_the_gateways_sidecar_urls_and_its_containers():
          patch.object(env_gateway_provider, "_tool_names", AsyncMock(return_value={"slack_send"})):
         record = await gp.deploy(env, ModalSandboxProvider())
 
-    assert (record.gateway_url, record.db_web_url, record.db_mcp_url, record.env_state_instance_ids) == ("https://gw", "https://pg/", "https://dm/mcp", ["st-1"])
+    assert (record.gateway_url, record.db_web_gateway_url, record.db_mcp_gateway_url, record.env_state_instance_ids) == (
+        "https://gw", "https://gw/svc/pgweb/", "https://gw/svc/db-mcp/mcp", ["st-1"])
     assert (record.sandbox_id, record.sandbox_type, record.website_frontend_urls, record.mcp_server_name) == ("gw", "modal", None, "env1234")
     assert record.sandbox_ids == {
         "gateway_server": "gw", "mcp_server": {"slack": "srv"}, "service_db": {"servicedb": "db", "pgweb": "pg", "db-mcp": "dm"}}
@@ -2053,7 +2205,7 @@ async def test_a_deploy_on_an_external_state_store_needs_no_servicedb_env(make):
 
     async def deploy_gateway(sandbox_provider, **kwargs):
         gp._sandbox = MagicMock(sandbox_id="vm-1", type="modal_vm")
-        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url=None, env_state_instance_ids=["st-ext"])
+        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", env_state_instance_ids=["st-ext"])
 
     external = MagicMock(state_type="remote", instance_id="st-ext")
     with _deploying(gp, deploy_gateway) as deploying, \
@@ -2091,7 +2243,8 @@ async def test_deploy_fronts_a_multi_envs_servers_and_websites_under_its_name():
     async def deploy_gateway(sandbox_provider, **kwargs):
         seen.update(kwargs)
         gp._sandbox = MagicMock(sandbox_id="vm-1", type="modal_vm")
-        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url="https://pg/", website_frontend_urls={"shop": "https://shop"},
+        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_gateway_url="https://gw/svc/pgweb/",
+                               website_frontend_urls={"shop": "https://shop"},
                                environment_card={"name": "crm"}, env_state_instance_ids=["st-1"])
 
     with _deploying(gp, deploy_gateway) as deploying:
@@ -2104,9 +2257,8 @@ async def test_deploy_fronts_a_multi_envs_servers_and_websites_under_its_name():
     assert [i.image_name for i in seen["website_images"]] == ["shop-be", "shop-fe", "blog-be", "blog-fe"] and seen["mcp_server_name"] == "crm"
     deploying.acquire.assert_awaited_once_with(env_state_type=None, ttl_seconds=60, name_hint="crm-suite", env_state_instance_id="st-1")
     assert dataclasses.asdict(record) == dataclasses.asdict(DeployedGatewayEnv(
-        env_id="crm-suite", env_version=2, env_provider_type="gateway", gateway_url="https://gw", db_web_url="https://pg/",
-        sandbox_id="vm-1", sandbox_type="modal_vm", sandbox_ids={"gateway_server": "vm-1"}, db_mcp_url=None,
-        environment_card_url="https://gw/.well-known/agent-env.json", environment_card={"name": "crm"}, environment_card_read_at_utc=None,
+        env_id="crm-suite", env_version=2, env_provider_type="gateway", gateway_url="https://gw", db_web_gateway_url="https://gw/svc/pgweb/",
+        sandbox_id="vm-1", sandbox_type="modal_vm", sandbox_ids={"gateway_server": "vm-1"}, environment_card_url="https://gw/.well-known/agent-env.json", environment_card={"name": "crm"}, environment_card_read_at_utc=None,
         website_frontend_urls={"shop": "https://shop"}, gateway_mode="performance", env_state_instance_ids=["st-1"]))
     assert (record.mcp_url, record.mcp_server_name, deploying.tool_names.await_count) == ("https://gw/mcp", "crm", 1)
 
@@ -2123,7 +2275,7 @@ async def test_a_container_multi_env_record_names_its_gateway_servers_and_databa
         gp._sandbox = _FakeSandbox("gw", 18765, "https://gw")
         gp._environment_sandboxes = {name: _FakeSandbox(f"srv-{name}", 18765, "https://srv") for name in servers}
         gp._db_sandbox = _FakeSandbox("db", SERVICE_DB_PORT, "https://db")
-        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url=None)
+        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp")
 
     with _deploying(gp, deploy_gateway):
         record = await gp.deploy(MultiEnv(id="crm-suite", version=2, mcp_server_envs=[_mcp(n) for n in servers]), ModalSandboxProvider())
@@ -2137,7 +2289,7 @@ async def test_deploy_fronts_a_website_env():
     async def deploy_gateway(sandbox_provider, **kwargs):
         seen.update(kwargs)
         gp._sandbox = MagicMock(sandbox_id="vm-1", type="modal_vm")
-        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url=None, website_frontend_urls={"shop": "https://shop"},
+        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", website_frontend_urls={"shop": "https://shop"},
                                env_state_instance_ids=["st-1"])
 
     with _deploying(gp, deploy_gateway):
@@ -2149,8 +2301,7 @@ async def test_deploy_fronts_a_website_env():
 
 
 def _multi_record(env_state_instance_ids: list[str]) -> DeployedGatewayEnv:
-    return DeployedGatewayEnv(env_id="crm-suite", env_version=2, gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url=None,
-                              sandbox_id="gw", sandbox_type="modal", env_state_instance_ids=env_state_instance_ids,
+    return DeployedGatewayEnv(env_id="crm-suite", env_version=2, gateway_url="https://gw", mcp_url="https://gw/mcp", sandbox_id="gw", sandbox_type="modal", env_state_instance_ids=env_state_instance_ids,
                               sandbox_ids={"gateway_server": "gw", "mcp_server": {"slack": "srv"}, "service_db": {"servicedb": "db", "pgweb": "pg"}})
 
 
@@ -2426,3 +2577,719 @@ async def test_a_service_listing_that_stalls_gives_way_to_composes_own_error(mon
 
     assert raised.value is _COMPOSE_ERROR
     assert "Can't list the stack's services: no answer in 0s" in caplog.text
+
+
+def test_a_one_image_site_runs_alone_on_its_port_up_once_it_answers_and_its_route_reaches_it():
+    """A site whose server image serves its pages gets one container: the gateway's /website/<name>/ and /svc/<name>/
+    both reach it, up once it answers its card or, serving none, its declared health path; a site still built on a
+    frontend image keeps both."""
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    compose = EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[],
+        gateway_image="agent-gateway",
+        website_configs=[WebsiteConfig(backend_image="mail-server", frontend_image=None, environment_name="mail",
+                                       health_path="/healthz"),
+                         WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop")],
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+    )
+
+    services = yaml.safe_load(compose)["services"]
+    assert {"mail-website-backend", "shop-website-backend", "shop-website-frontend"} <= set(services)
+    assert "mail-website-frontend" not in services
+    assert services["mail-website-backend"]["healthcheck"]["test"] == [
+        "CMD-SHELL", env_gateway_provider._http_probe(8000, "/.well-known/agent-env.json", "/healthz")]
+    assert services["shop-website-backend"]["healthcheck"]["test"] == [
+        "CMD-SHELL", env_gateway_provider._http_probe(8000, "/.well-known/agent-env.json", "/api/health")]
+    gateway = dict(item.split("=", 1) for item in services[GATEWAY_SERVICE_NAME]["environment"])
+    assert gateway["WEBSITE_URLS"] == "mail=http://mail-website-backend:8000,shop=http://shop-website-frontend:80"
+    assert gateway["REST_PROXY_URLS"] == "mail=http://mail-website-backend:8000,shop=http://shop-website-backend:8000"
+
+
+def test_a_one_image_website_env_is_fronted_with_only_its_server_image():
+    server = MagicMock(image_name="mail-server")
+    env = WebsiteEnv(id="web-mail", version=1, server_docker_image_artifact=server, environment_name="mail",
+                     health_path="/healthz")
+    topology = env_gateway_provider._gateway_topology(env)
+    assert topology.website_configs == [WebsiteConfig(backend_image="mail-server", frontend_image=None,
+                                                      environment_name="mail", health_path="/healthz")]
+    assert topology.website_images == [server]
+
+
+def test_a_websites_server_reaches_the_gateways_clock_at_the_url_the_gateway_hands_it():
+    """sync_env_clock hands each server http://gateway:<MCP_PORT>/clock/time: the gateway's compose service is that host,
+    listening on that port, on the one network the website's server is on."""
+    from agent_env.env.gateway.constants import GATEWAY_COMPOSE_HOST
+
+    services = yaml.safe_load(_render([], [WebsiteConfig(backend_image="shop-be", frontend_image=None, environment_name="shop")]))["services"]
+    gateway, site = services[GATEWAY_COMPOSE_HOST], services["shop-website-backend"]
+
+    assert "MCP_PORT=18765" in gateway["environment"]
+    assert gateway["networks"] == site["networks"] == ["env-network"]
+
+
+@pytest.mark.parametrize("ready_timeout_s, shm_mb, start_period", [(None, None, "30s"), (240, 1024, "240s"),
+                                                                     (0.5, None, "1s")])
+def test_a_sites_ready_timeout_starts_its_servers_health_check_and_its_shared_memory_sizes_its_dev_shm(
+        ready_timeout_s, shm_mb, start_period):
+    site = yaml.safe_load(_render([], [WebsiteConfig(backend_image="gitlab-be", frontend_image=None,
+                                                     environment_name="gitlab", ready_timeout_s=ready_timeout_s,
+                                                     shm_mb=shm_mb)]))["services"]["gitlab-website-backend"]
+
+    assert site["healthcheck"]["start_period"] == start_period
+    assert (site["healthcheck"]["interval"], site["healthcheck"]["retries"]) == ("10s", 3)
+    assert site.get("shm_size") == (f"{shm_mb}m" if shm_mb else None)
+
+
+def _sites(handler):
+    """Route the deploy's site checks to ``handler(request) -> httpx.Response``."""
+    real = httpx.AsyncClient
+    return patch.object(env_gateway_provider.httpx, "AsyncClient",
+                        lambda *a, **k: real(transport=httpx.MockTransport(handler)))
+
+
+_READY_CARD = {"name": "mail", "capabilities": {"extensions": [{"uri": "urn:agentenv:website/v1", "params": {
+    "health": "/healthz", "methods": {"ready": {"method": "GET", "endpoint": "/agentenv/ext/website/ready"}}}}]}}
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_waits_for_a_site_until_its_cards_ready_says_so_with_its_token_and_never_reads_its_health_path():
+    asked, sent = [], []
+
+    def site(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if request.url.path == "/svc/mail/.well-known/agent-env.json":
+            return httpx.Response(200, json=_READY_CARD)
+        if request.url.path == "/svc/mail/agentenv/ext/website/ready":
+            sent.append(request.headers.get("authorization"))
+            ready = asked.count(request.url.path) >= 2
+            return httpx.Response(200, json={"ready": ready, "problems": [] if ready else ["seeded"]})
+        return httpx.Response(500)
+
+    with _sites(site):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="m", frontend_image=None, environment_name="mail",
+                                        health_path="/healthz")], headers={"Authorization": "Bearer s3cret"}, poll_s=0)
+    assert asked.count("/svc/mail/agentenv/ext/website/ready") == 2 and "/svc/mail/healthz" not in asked
+    assert sent == ["Bearer s3cret"] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_site_with_no_ready_on_its_card_is_waited_for_at_its_health_path_with_a_deprecation_warning(caplog):
+    caplog.set_level(logging.WARNING, logger="agent_env.providers.env_providers")
+    health = iter([503, 200])
+
+    def site(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/svc/shop/.well-known/agent-env.json":
+            return httpx.Response(404)
+        return httpx.Response(next(health)) if request.url.path == "/svc/shop/api/health" else httpx.Response(500)
+
+    with _sites(site):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="s", frontend_image=None, environment_name="shop")], poll_s=0)
+    assert next(health, "done") == "done"
+    assert [r.getMessage() for r in caplog.records].count(
+        "website 'shop' has no urn:agentenv:website/v1 ready on its card, so its readiness is read at its health path "
+        "/api/health, which is deprecated") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_site_that_never_says_it_is_ready_fails_the_deploy_naming_why(monkeypatch):
+    monkeypatch.setattr(env_gateway_provider, "WEBSITE_READY_MARGIN_S", 0)
+
+    def site(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.well-known/agent-env.json"):
+            return httpx.Response(200, json=_READY_CARD)
+        return httpx.Response(200, json={"ready": False, "problems": ["seeded"]})
+
+    with _sites(site), pytest.raises(RuntimeError, match=r"websites not ready after \d+s: mail \(seeded\)"):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="m", frontend_image=None, environment_name="mail")],
+            timeout_s=0, poll_s=0)
+
+
+@pytest.mark.asyncio
+async def test_a_site_whose_ready_answers_no_website_readiness_is_never_ready_and_the_deploy_says_so(monkeypatch):
+    monkeypatch.setattr(env_gateway_provider, "WEBSITE_READY_MARGIN_S", 0)
+
+    def site(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.well-known/agent-env.json"):
+            return httpx.Response(200, json=_READY_CARD)
+        return httpx.Response(200, json={"ready": "yes"})
+
+    with _sites(site), pytest.raises(RuntimeError, match=r"websites not ready after \d+s: mail \(ValidationError: "):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="m", frontend_image=None, environment_name="mail")],
+            timeout_s=0, poll_s=0)
+
+
+@pytest.mark.asyncio
+async def test_a_site_that_says_how_long_it_may_take_is_waited_that_long_not_the_default():
+    answers = iter([{"ready": False, "problems": ["seeded"], "waited_s": 1, "timeout_s": 600},
+                    {"ready": True, "problems": [], "waited_s": 2, "timeout_s": 600}])
+
+    def site(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.well-known/agent-env.json"):
+            return httpx.Response(200, json=_READY_CARD)
+        return httpx.Response(200, json=next(answers))
+
+    with _sites(site):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="m", frontend_image=None, environment_name="mail")],
+            timeout_s=0, poll_s=0)
+    assert next(answers, "done") == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_site_past_the_time_it_declared_fails_the_deploy_saying_so(monkeypatch):
+    monkeypatch.setattr(env_gateway_provider, "WEBSITE_READY_MARGIN_S", 0)
+
+    def site(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.well-known/agent-env.json"):
+            return httpx.Response(200, json=_READY_CARD)
+        return httpx.Response(200, json={"ready": False, "problems": ["@ready_check seeded returned False"],
+                                         "waited_s": 61, "timeout_s": 0})
+
+    with _sites(site), pytest.raises(RuntimeError, match=r"websites not ready after \d+s: mail \(not ready after 0 s: "
+                                                         r"@ready_check seeded returned False\)"):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="m", frontend_image=None, environment_name="mail")],
+            timeout_s=300, poll_s=0)
+
+
+@pytest.mark.asyncio
+async def test_a_sites_own_ready_timeout_waits_it_longer_than_its_card_says_and_than_the_default(monkeypatch):
+    monkeypatch.setattr(env_gateway_provider, "WEBSITE_READY_MARGIN_S", 0)
+    answers = iter([{"ready": False, "problems": ["booting"], "waited_s": 1, "timeout_s": 0},
+                    {"ready": True, "problems": [], "waited_s": 2, "timeout_s": 0}])
+    health = iter([503, 200])
+
+    def site(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/svc/mail/.well-known/agent-env.json":
+            return httpx.Response(200, json=_READY_CARD)
+        if request.url.path == "/svc/mail/agentenv/ext/website/ready":
+            return httpx.Response(200, json=next(answers))
+        if request.url.path == "/svc/shop/.well-known/agent-env.json":
+            return httpx.Response(404)
+        return httpx.Response(next(health)) if request.url.path == "/svc/shop/api/health" else httpx.Response(500)
+
+    with _sites(site):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="m", frontend_image=None, environment_name="mail",
+                                        ready_timeout_s=600),
+                          WebsiteConfig(backend_image="s", frontend_image=None, environment_name="shop",
+                                        ready_timeout_s=600)], timeout_s=0, poll_s=0)
+    assert (next(answers, "done"), next(health, "done")) == ("done", "done")
+
+
+@pytest.mark.asyncio
+async def test_a_sites_own_ready_timeout_never_shortens_the_wait_its_card_or_the_default_gives_it(monkeypatch):
+    monkeypatch.setattr(env_gateway_provider, "WEBSITE_READY_MARGIN_S", 0)
+    answers = iter([{"ready": False, "problems": ["booting"], "waited_s": 1, "timeout_s": 600},
+                    {"ready": True, "problems": [], "waited_s": 2, "timeout_s": 600}])
+
+    def site(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.well-known/agent-env.json"):
+            return httpx.Response(200, json=_READY_CARD)
+        return httpx.Response(200, json=next(answers))
+
+    with _sites(site):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="m", frontend_image=None, environment_name="mail",
+                                        ready_timeout_s=1e-9)], timeout_s=300, poll_s=0)
+    assert next(answers, "done") == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_reads_a_sites_readiness_through_the_protocols_website_readiness():
+    asked = []
+
+    async def readiness(base_url, card, **kwargs):
+        asked.append((base_url, card["name"]))
+        return WebsiteReadiness(ready=False, problems=["a", "b"])
+
+    def site(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_READY_CARD)
+
+    with _sites(site), patch.object(env_gateway_provider, "website_readiness", readiness):
+        assert await env_gateway_provider._website_ready("http://gw/svc/mail", "/healthz") == (False, "a, b", None)
+    assert asked == [("http://gw/svc/mail", "mail")]
+
+
+def test_the_website_v1_ready_a_deploy_reads_is_the_one_the_sdk_serves_and_the_gateways_mirror_names(tmp_path):
+    """The deploy reads the protocol's own URI and op; the gateway container, which has no agentenv_protocol, keeps a
+    mirror of them in its constants, which must stay equal to the protocol's."""
+    from agentenv_protocol import client as protocol_v1
+    from agentenv_protocol import website as protocol_website
+    from agentenv_protocol.website import WebsiteEnvironment, website
+
+    from agent_env.env.gateway import constants as gateway_constants
+
+    (tmp_path / "index.html").write_text("<html></html>")
+
+    @website(domains=["x.test"], static=str(tmp_path))
+    class Site(WebsiteEnvironment):
+        pass
+
+    card = TestClient(Site().create_app()).get("/.well-known/agent-env.json").json()
+    assert (gateway_constants.EXT_WEBSITE_URI, gateway_constants.WEBSITE_READY_OP) == (
+        protocol_website.WEBSITE_EXTENSION_URI, protocol_website.WEBSITE_READY_OP)
+    assert (env_gateway_provider.WEBSITE_EXTENSION_URI, env_gateway_provider.WEBSITE_READY_OP) == (
+        protocol_website.WEBSITE_EXTENSION_URI, protocol_website.WEBSITE_READY_OP)
+    assert protocol_v1.find_extension_method(card, protocol_website.WEBSITE_EXTENSION_URI,
+                                             protocol_website.WEBSITE_READY_OP) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_site_serving_a_page_at_its_cards_path_is_refused_at_once_for_breaking_the_contract():
+    """website/v1 reserves the card's path, so a 200 page there (a single-page app's index.html) is refused at once,
+    however long the deploy would wait and though its health path answers 200."""
+    asked = []
+
+    def site(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if request.url.path == "/svc/shop/.well-known/agent-env.json":
+            return httpx.Response(200, text="<!doctype html><title>Shop</title>", headers={"content-type": "text/html"})
+        return httpx.Response(200)
+
+    with _sites(site), pytest.raises(env_gateway_provider.WebsiteContractError,
+                                     match=r"answers /\.well-known/agent-env\.json with text/html, not an env card"):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="s", frontend_image=None, environment_name="shop")],
+            timeout_s=300, poll_s=0)
+    assert asked == ["/svc/shop/.well-known/agent-env.json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [404, 503])
+async def test_a_site_whose_cards_path_answers_no_card_falls_back_to_its_health_path(status):
+    def site(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/svc/shop/.well-known/agent-env.json":
+            return httpx.Response(status, text="<html>missing</html>", headers={"content-type": "text/html"})
+        return httpx.Response(200) if request.url.path == "/svc/shop/api/health" else httpx.Response(500)
+
+    with _sites(site):
+        await env_gateway_provider._wait_for_websites(
+            "http://gw", [WebsiteConfig(backend_image="s", frontend_image=None, environment_name="shop")], poll_s=0)
+
+
+# --- children on sandboxes of their own: the gateway fronts each as it does an MCP server, by its name ---
+
+def test_compose_fronts_each_external_child_as_an_mcp_server_and_a_rest_route_by_its_name():
+    from agent_env.env.envs.service_db import ServiceDBConfig
+    from agent_env.env.gateway import ExternalChild
+
+    compose = yaml.safe_load(EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")], gateway_image="agent-gateway",
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+        external_children=(ExternalChild("desktop", "https://desk.example/mcp", "https://desk.example"),)))
+
+    env = dict(line.split("=", 1) for line in compose["services"][GATEWAY_SERVICE_NAME]["environment"])
+    assert env["INTERNAL_MCP_SERVERS"].split(",") == ["slack", "desktop=https://desk.example/mcp"]
+    assert "desktop=https://desk.example" in env["REST_PROXY_URLS"].split(",")
+    assert "CLOCK_FOLLOWER_TOKENS" not in env
+
+
+def test_compose_names_the_gateways_computers_with_their_own_tokens_and_logs_none_of_them(caplog):
+    from agent_env.env.envs.service_db import ServiceDBConfig
+    from agent_env.env.gateway import ExternalChild
+
+    def gateway_env(control_token):
+        rendered = EnvironmentGatewayProvider().create_docker_compose(
+            mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")], gateway_image="agent-gateway",
+            state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+            state_instance=LocalPostgresStateProvider.default_instance(), control_token=control_token,
+            external_children=(ExternalChild("desktop", "https://desk.example/mcp", "https://desk.example",
+                                             control_token="desk-own"),
+                               ExternalChild("laptop", "https://lap.example/mcp", "https://lap.example",
+                                             control_token="lap-own")))
+        return dict(line.split("=", 1) for line in yaml.safe_load(rendered)["services"][GATEWAY_SERVICE_NAME]["environment"])
+
+    caplog.set_level(logging.DEBUG)
+    assert gateway_env("gw-token")["CHILD_CONTROL_TOKENS"] == gateway_env(None)["CHILD_CONTROL_TOKENS"] == \
+        "desktop=desk-own,laptop=lap-own"
+    assert "CONTROL_TOKEN_CHILDREN" not in gateway_env("gw-token")
+    assert gateway_env("gw-token")["AGENTENV_CONTROL_TOKEN"] == "gw-token"
+    assert "AGENTENV_CONTROL_TOKEN_SHA256" not in gateway_env("gw-token")
+    assert "AGENTENV_CONTROL_TOKEN" not in gateway_env(None)
+    assert gateway_env("gw-token")["COMPUTERS"] == gateway_env(None)["COMPUTERS"] == "desktop,laptop"
+    assert "desk-own" not in caplog.text and "lap-own" not in caplog.text
+
+
+def test_compose_declares_the_children_that_follow_the_clock_by_their_read_tokens_and_logs_none_of_them():
+    from agent_env.env.envs.service_db import ServiceDBConfig
+    from agent_env.env.gateway import ExternalChild
+
+    rendered = EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[], gateway_image="agent-gateway",
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+        external_children=(ExternalChild("desktop", "https://desk.example/mcp", "https://desk.example", "read-desk"),
+                           ExternalChild("phone", "https://phone.example/mcp", "https://phone.example"),
+                           ExternalChild("laptop", "https://lap.example/mcp", "https://lap.example", "read-lap")))
+
+    services = yaml.safe_load(rendered)["services"]
+    holders = {name: [item for item in service.get("environment", []) if item.startswith("CLOCK_FOLLOWER_TOKENS=")]
+               for name, service in services.items()}
+    assert {name: items for name, items in holders.items() if items} == {
+        GATEWAY_SERVICE_NAME: ["CLOCK_FOLLOWER_TOKENS=desktop=read-desk,laptop=read-lap"]}
+    redacted = _redact_compose_secrets(rendered)
+    assert "read-desk" not in redacted and "      - CLOCK_FOLLOWER_TOKENS=***" in redacted
+
+
+def test_no_service_depends_on_the_gateway_so_a_vm_deploy_can_start_them_all_before_it():
+    """A VM deploy with children runs ``compose up --scale gateway=0`` first, which starts a service that depends on the
+    gateway with it, before its children answer."""
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    compose = yaml.safe_load(EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")], gateway_image="agent-gateway",
+        website_configs=[WebsiteConfig(backend_image="shop-back", frontend_image="shop-front", environment_name="shop")],
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig(db_web_image="pgweb", db_mcp_image="db-mcp")),
+        state_instance=LocalPostgresStateProvider.default_instance()))
+
+    assert {name: service.get("depends_on") for name, service in compose["services"].items()
+            if GATEWAY_SERVICE_NAME in (service.get("depends_on") or ())} == {}
+
+
+@pytest.mark.asyncio
+async def test_a_vm_deploy_starts_its_children_beside_its_services_and_the_gateway_after_them_fronting_each():
+    """The children get the gateway's address before the gateway starts, which then waits for each to answer; every
+    child is reached as the VM reaches it."""
+    from agent_env.env.gateway import ExternalChild, GatewayMode
+    from agent_env.providers.env_state import DatabaseStateProvider
+
+    gp = EnvironmentGatewayProvider()
+    gp._state_provider = MagicMock(spec=DatabaseStateProvider, prepare=AsyncMock())
+    gp._state_instance = MagicMock()
+    sandbox = AsyncMock(tunnel_urls={18765: "https://gw.example"})
+    sandbox.url_from_sandbox = MagicMock(side_effect=lambda url: url.replace("localhost", "host.docker.internal"))
+    order, composes = [], []
+
+    async def children(reach):
+        order.append(("children", reach))
+        return [ExternalChild("desktop", "http://localhost:20001/mcp", "http://localhost:20001", "read-desk")]
+
+    def compose(**kwargs):
+        composes.append(kwargs.get("external_children", ()))
+        return f"compose {len(composes)}"
+
+    class _Stop(Exception):
+        """Abort once the gateway's compose up has run."""
+
+    async def up(sandbox, args=""):
+        order.append(("up", args))
+        if not args:
+            raise _Stop
+
+    with patch("agent_env.env.env.Env.get", return_value=MagicMock(docker_image_artifact=_loadable("gw"))), \
+         patch("agent_env.config.get_config", return_value=MagicMock(default_gateway_env_id="gw-id")), \
+         patch.object(gp, "create_docker_compose", side_effect=compose), \
+         patch.object(gp, "_compose_up", side_effect=up), \
+         pytest.raises(_Stop):
+        await gp._deploy_via_vm(
+            sandbox_provider=MagicMock(create_vm=AsyncMock(return_value=sandbox)),
+            mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")], mcp_server_images=[_loadable("mcp-slack")],
+            gateway_port=18765, website_configs=None, website_images=None, gateway_mode=GatewayMode.PERFORMANCE, ttl_seconds=60,
+            disk_size_gb=10, children=children, control_token="gw-token")
+
+    assert sorted(order[:2]) == [("children", "https://gw.example"), ("up", f"--scale {GATEWAY_SERVICE_NAME}=0")]
+    assert order[2:] == [("up", "")]
+    assert composes == [(), (ExternalChild("desktop", "http://host.docker.internal:20001/mcp", "http://host.docker.internal:20001",
+                                           "read-desk"),)]
+    written = [shlex.split(call.args[0]) for call in sandbox.exec_script.await_args_list]
+    assert ["printf", "%s\\n", "compose 2", ">", f"{GATEWAY_APP_DIR}/docker-compose.yml"] in written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["children", "up"])
+async def test_a_vm_deploy_whose_children_or_services_fail_raises_once_both_have_ended_and_starts_no_gateway(failing):
+    from agent_env.env.gateway import GatewayMode
+    from agent_env.providers.env_state import DatabaseStateProvider
+
+    gp = EnvironmentGatewayProvider()
+    gp._state_provider = MagicMock(spec=DatabaseStateProvider, prepare=AsyncMock())
+    gp._state_instance = MagicMock()
+    ended = []
+
+    async def children(reach):
+        await asyncio.sleep(0.05)
+        ended.append("children")
+        if failing == "children":
+            raise RuntimeError("children")
+        return []
+
+    async def up(sandbox, args=""):
+        assert args, "the gateway started"
+        ended.append("up")
+        if failing == "up":
+            raise RuntimeError("up")
+
+    with patch("agent_env.env.env.Env.get", return_value=MagicMock(docker_image_artifact=_loadable("gw"))), \
+         patch("agent_env.config.get_config", return_value=MagicMock(default_gateway_env_id="gw-id")), \
+         patch.object(gp, "create_docker_compose", return_value="compose"), \
+         patch.object(gp, "_compose_up", side_effect=up), \
+         pytest.raises(RuntimeError, match=f"^{failing}$"):
+        await gp._deploy_via_vm(
+            sandbox_provider=MagicMock(create_vm=AsyncMock(return_value=AsyncMock(tunnel_urls={}))),
+            mcp_servers=[], mcp_server_images=[], gateway_port=18765, website_configs=None, website_images=None,
+            gateway_mode=GatewayMode.PERFORMANCE, ttl_seconds=60, disk_size_gb=10, children=children)
+
+    assert sorted(ended) == ["children", "up"]
+
+
+@pytest.mark.asyncio
+async def test_container_mode_starts_children_beside_its_servers_and_hands_the_gateway_each_as_its_provider_reaches_it(monkeypatch):
+    """Container mode creates the gateway last, so its children get no address of it."""
+    from agent_env.env.gateway import ExternalChild, GatewayMode
+
+    monkeypatch.setattr(env_gateway_provider, "sandbox_request_header_names", lambda: ())
+    provider = ModalSandboxProvider()
+    gp = EnvironmentGatewayProvider()
+    gp._state_provider = LocalPostgresStateProvider()
+    create_calls, reaches = [], []
+
+    async def fake_create_container(**kwargs):
+        create_calls.append(kwargs)
+        port = kwargs["port"]
+        if kwargs.get("is_tcp"):
+            return _FakeSandbox(f"db-{port}", port, f"tcp://db.modal.host:{port}")
+        return _FakeSandbox(f"sb-{kwargs['image_name']}-{port}", port, f"https://{kwargs['image_name']}.modal.host")
+
+    async def children(reach):
+        reaches.append(reach)
+        return [ExternalChild("desktop", "https://desk.example/mcp", "https://desk.example", "read-desk", "desk-own")]
+
+    gateway_env = MagicMock(docker_image_artifact=_image("agent-gateway"))
+    db_env = MagicMock()
+    db_env.to_config.return_value = MagicMock(db_image="postgres:16-alpine", db_web_image=None, db_mcp_image=None)
+    gp._init_service_db_via_exec = AsyncMock()
+    gp._wait_for_tunnel = AsyncMock(return_value=_CARD)
+    gp._refuse_tool_name_clashes = AsyncMock()
+    gp._served_consoles = AsyncMock(return_value={})
+    with patch.object(provider, "create_container", side_effect=fake_create_container), \
+         patch("agent_env.env.env.Env.get", side_effect=lambda env_id, *a, **k: gateway_env if env_id == "gw-id" else db_env), \
+         patch("agent_env.config.get_config", return_value=MagicMock(default_gateway_env_id="gw-id", default_service_db_env_id="db-id")):
+        await gp._deploy_via_containers(
+            sandbox_provider=provider, mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")],
+            mcp_server_images=[_image("mcp-slack")], gateway_port=18765, website_configs=None,
+            gateway_mode=GatewayMode.PERFORMANCE, ttl_seconds=60, disk_size_gb=10, children=children,
+            control_token="gw-token")
+
+    env = create_calls[-1]["env"]
+    assert reaches == [None]
+    assert env["INTERNAL_MCP_SERVERS"].split(",")[-1] == "desktop=https://desk.example/mcp"
+    assert env["REST_PROXY_URLS"].split(",")[-1] == "desktop=https://desk.example"
+    assert env["CLOCK_FOLLOWER_TOKENS"] == "desktop=read-desk"
+    assert env["CHILD_CONTROL_TOKENS"] == "desktop=desk-own"
+    assert "CONTROL_TOKEN_CHILDREN" not in env
+    assert env["COMPUTERS"] == "desktop"
+
+
+def _run_probe(tmp_path, statuses: dict[str, int]) -> int:
+    """Run the site health probe the way compose does, in a shell that has python3 but no curl, wget or node, against
+    a server that answers each path with its status in ``statuses`` and every other path with 404."""
+    import http.server
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import threading
+
+    from pytest_socket import enable_socket
+
+    enable_socket()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(statuses.get(self.path, 404))
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("localhost", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").symlink_to(sys.executable)
+    try:
+        probe = env_gateway_provider._http_probe(server.server_port, "/.well-known/agent-env.json", "/api/health")
+        return subprocess.run([shutil.which("sh"), "-c", probe.replace("$$", "$")], timeout=30,
+                              env={**os.environ, "PATH": str(bin_dir)}).returncode
+    finally:
+        server.shutdown()
+
+
+def test_a_site_image_without_curl_passes_its_health_probe_once_its_health_path_answers(tmp_path):
+    assert _run_probe(tmp_path, {"/api/health": 200}) == 0
+
+
+def test_a_site_answering_only_errors_fails_its_health_probe(tmp_path):
+    assert _run_probe(tmp_path, {"/.well-known/agent-env.json": 500, "/api/health": 503}) != 0
+
+
+_TIMEOUT = httpx.ReadTimeout("slow")
+_REFUSED = httpx.ConnectError("refused")
+_DROPPED = httpx.RemoteProtocolError("Server disconnected without sending a response.")
+_GUARDED = {"pgweb": ([401], [200]), "db-mcp": ([401], [404])}
+_BOTH = {"pgweb": "https://gw.example/svc/pgweb/", "db-mcp": "https://gw.example/svc/db-mcp/mcp"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers, recorded", [
+    pytest.param(_GUARDED, _BOTH, id="both-guarded-and-reached"),
+    pytest.param({**_GUARDED, "db-mcp": ([401], [502] * 3)}, {"pgweb": _BOTH["pgweb"]}, id="db-mcp-unreachable"),
+    pytest.param({**_GUARDED, "db-mcp": ([401], [502, 404])}, _BOTH, id="db-mcp-up-on-the-second-ask"),
+    pytest.param({**_GUARDED, "pgweb": ([_TIMEOUT, 401], [200])}, _BOTH, id="pgweb-slow-once"),
+    pytest.param({**_GUARDED, "pgweb": ([_TIMEOUT] * 3, [])}, {"db-mcp": _BOTH["db-mcp"]}, id="pgweb-silent"),
+    pytest.param({**_GUARDED, "pgweb": ([_DROPPED, 401], [_REFUSED, 200])}, _BOTH, id="pgweb-tunnel-drops-once"),
+    pytest.param({"pgweb": ([404], []), "db-mcp": ([404], [])}, {}, id="older-gateway"),
+    pytest.param({"pgweb": ([200], []), "db-mcp": ([200], [])}, {}, id="open"),
+    pytest.param({"pgweb": ([_REFUSED] * 3, []), "db-mcp": ([_REFUSED] * 3, [])}, {}, id="unreachable-gateway"),
+])
+async def test_the_record_names_each_console_the_gateway_guards_and_reaches(monkeypatch, answers, recorded):
+    """A console counts when the gateway refuses it without the control token and, with the token, answers for it
+    rather than with a 5xx: an older gateway image answers 404, and a console bound where the gateway can't reach it
+    leaves the gateway a 502. A timeout, a dropped connection or a 5xx is asked again, three times in all here."""
+    queues = {(key, with_token): list(replies) for key, (bare, token) in answers.items()
+              for with_token, replies in ((False, bare), (True, token))}
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        key = request.url.path.split("/")[2]
+        with_token = request.headers.get("authorization") == "Bearer tok"
+        answer = queues[key, with_token].pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(reply), **kw))
+    monkeypatch.setattr(env_gateway_provider, "_CONSOLE_RETRY_PAUSE_S", 0)
+    monkeypatch.setattr(env_gateway_provider, "_CONSOLE_ATTEMPTS", 3)
+    served = await EnvironmentGatewayProvider()._served_consoles("https://gw.example", ["pgweb", "db-mcp"], "tok")
+    assert served == recorded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consoles, token", [([], "tok"), (["pgweb", "db-mcp"], None)])
+async def test_a_deploy_without_consoles_or_a_token_asks_the_gateway_nothing(monkeypatch, consoles, token):
+    monkeypatch.setattr(httpx, "AsyncClient", MagicMock(side_effect=AssertionError("asked the gateway")))
+    assert await EnvironmentGatewayProvider()._served_consoles("https://gw.example", consoles, token) == {}
+
+
+
+@pytest.mark.parametrize("gateway, ancestors", [
+    ({}, None),
+    ({"console_frame_ancestors": ["https://app.example.com", "https://*.example.org"]},
+     "https://app.example.com https://*.example.org")], ids=["none", "two"])
+def test_the_gateway_takes_the_configured_frame_ancestors_with_its_consoles(monkeypatch, gateway, ancestors):
+    monkeypatch.setattr(env_gateway_provider, "get_config", lambda: config_with_document({"gateway": gateway}))
+    environment = env_gateway_provider.consoles_environment({"pgweb": "http://pgweb:8081"})
+    assert environment.get("CONSOLE_FRAME_ANCESTORS") == ancestors
+    assert environment["CONSOLE_URLS"] == "pgweb=http://pgweb:8081"
+    assert env_gateway_provider.consoles_environment({}) == {}
+
+
+@pytest.mark.parametrize("value", ["https://app.example.com", ["app.example.com"], ["https://app.example.com/x"], [1]],
+                         ids=["not-a-list", "no-scheme", "a-path", "not-a-string"])
+def test_a_frame_ancestors_setting_that_is_not_a_list_of_origins_is_refused(monkeypatch, value):
+    monkeypatch.setattr(env_gateway_provider, "get_config",
+                        lambda: config_with_document({"gateway": {"console_frame_ancestors": value}}))
+    with pytest.raises(ConfigError, match="console_frame_ancestors"):
+        env_gateway_provider.consoles_environment({"pgweb": "http://pgweb:8081"})
+
+@pytest.mark.parametrize("images, consoles", [
+    ({"db_web_image": "pgweb:1", "db_mcp_image": "db-mcp:1"}, "pgweb=http://pgweb:8081,db-mcp=http://db-mcp:8000"),
+    ({"db_web_image": "pgweb:1"}, "pgweb=http://pgweb:8081"), ({}, None)], ids=["both", "pgweb", "none"])
+def test_compose_hands_the_gateway_the_sql_consoles_it_renders_on_their_network(images, consoles):
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    compose = EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")], gateway_image="agent-gateway",
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig(**images)),
+        state_instance=LocalPostgresStateProvider.default_instance(), control_token="t0k")
+    services = yaml.safe_load(compose)["services"]
+    gateway = dict(item.split("=", 1) for item in services[GATEWAY_SERVICE_NAME]["environment"])
+    assert gateway.get("CONSOLE_URLS") == consoles
+    for console in (consoles or "").split(","):
+        if console:
+            name = console.split("=", 1)[0]
+            assert set(services[name]["networks"]) & set(services[GATEWAY_SERVICE_NAME]["networks"])
+
+
+@pytest.mark.asyncio
+async def test_container_mode_hands_the_gateway_its_consoles_on_the_private_network_and_records_them_there(monkeypatch):
+    """The gateway reaches pgweb and db-mcp at their private hosts, and the record names them under the gateway's URL
+    once the gateway refuses them without the token and serves them with it."""
+    provider, gp = ModalSandboxProvider(), EnvironmentGatewayProvider()
+    made: dict[str, tuple[_FakeSandbox, dict]] = {}
+
+    async def create_container(**kwargs):
+        name = kwargs["image_name"].rsplit("/", 1)[-1]
+        sandbox = _FakeSandbox(name, kwargs["port"], f"https://{name}.modal.host")
+        made[name] = (sandbox, kwargs)
+        return sandbox
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(
+        lambda request: httpx.Response(404 if not request.url.path.startswith("/svc/")
+                                       else 200 if request.headers.get("authorization") == "Bearer t0k" else 401)),
+        **kw))
+    with _slack_in_containers(gp, provider, create_container) as args:
+        del gp._served_consoles  # the real check, asking the gateway
+        deployed = await gp._deploy_via_containers(sandbox_provider=provider, control_token="t0k", **args)
+    pgweb, db_mcp = made["pgweb"][0], made["db-mcp"][0]
+    assert {name: kwargs.get("expose_externally", True) for name, (_, kwargs) in made.items()
+            if name in ("pgweb", "db-mcp")} == {"pgweb": False, "db-mcp": False}
+    assert made["agent-gateway"][1]["env"]["CONSOLE_URLS"] == (
+        f"pgweb=http://{pgweb.private_host}:8081,db-mcp=http://{db_mcp.private_host}:8000")
+    assert (deployed.db_web_gateway_url, deployed.db_mcp_gateway_url) == (
+        "https://agent-gateway.modal.host/svc/pgweb/", "https://agent-gateway.modal.host/svc/db-mcp/mcp")
+
+
+@pytest.mark.parametrize("name", ["pgweb", "db-mcp"])
+def test_a_website_cant_take_a_consoles_svc_key(name):
+    from agent_env.providers.env_providers.env_gateway_provider import _compose_name_problems
+
+    site = WebsiteConfig(backend_image="be", frontend_image=None, environment_name=name)
+    assert any("SQL console" in problem for problem in _compose_name_problems([], [site]))
+
+
+@pytest.mark.asyncio
+async def test_a_reattach_takes_back_the_slot_layout_its_record_kept():
+    sandboxes = {i: _FakeSandbox(i, 18765, f"https://{i}") for i in ("gw", "srv", "db", "pg")}
+    record = dataclasses.replace(_multi_record([]), stack_layout=StackLayout.for_slot(2).to_record())
+    gp = EnvironmentGatewayProvider()
+    with patch("agent_env.providers.build_sandbox_provider", return_value=MagicMock(get_sandbox=AsyncMock(side_effect=sandboxes.get))):
+        await gp._reattach(MultiEnv(id="crm-suite", version=2, mcp_server_envs=[_mcp("slack")]), record)
+    assert gp.stack_layout == StackLayout.for_slot(2)
+
+
+@pytest.mark.asyncio
+async def test_a_reattach_of_a_record_with_no_layout_uses_the_default_stack():
+    sandboxes = {i: _FakeSandbox(i, 18765, f"https://{i}") for i in ("gw", "srv", "db", "pg")}
+    gp = EnvironmentGatewayProvider()
+    gp._stack_layout = StackLayout.for_slot(1)
+    with patch("agent_env.providers.build_sandbox_provider", return_value=MagicMock(get_sandbox=AsyncMock(side_effect=sandboxes.get))):
+        await gp._reattach(MultiEnv(id="crm-suite", version=2, mcp_server_envs=[_mcp("slack")]), _multi_record([]))
+    assert gp.stack_layout is DEFAULT_STACK_LAYOUT
+
+
+@pytest.mark.asyncio
+async def test_a_reattach_of_a_damaged_layout_raises_before_touching_any_sandbox():
+    get_sandbox = AsyncMock()
+    record = dataclasses.replace(_multi_record([]), stack_layout={"compose_project": "s1"})
+    with patch("agent_env.providers.build_sandbox_provider", return_value=MagicMock(get_sandbox=get_sandbox)), \
+         pytest.raises(ValueError):
+        await EnvironmentGatewayProvider()._reattach(MultiEnv(id="crm-suite", version=2, mcp_server_envs=[_mcp("slack")]), record)
+    get_sandbox.assert_not_awaited()
+
+
+def test_a_gateway_record_keeps_its_slot_layout_through_storage_and_an_older_record_has_none():
+    record = dataclasses.replace(_multi_record([]), stack_layout=StackLayout.for_slot(4).to_record())
+    assert DeployedEnv.from_dict(dataclasses.asdict(record)).stack_layout == StackLayout.for_slot(4).to_record()
+    older = {k: v for k, v in dataclasses.asdict(_multi_record([])).items() if k != "stack_layout"}
+    assert DeployedEnv.from_dict(older).stack_layout is None

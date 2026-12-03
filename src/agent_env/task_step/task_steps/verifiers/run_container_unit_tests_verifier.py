@@ -10,18 +10,18 @@ driver's computer-exec/v1 ``run``, with ``env_vars`` in their environment; ``res
 
 stdout and stderr are each persisted as their own FileArtifact in S3 (so the
 verification entry stays small and the full output is addressable via the
-artifact API). Result files declared via `result_paths` are docker-cp'd out of
-the container and stored inline in `extracted_files` (parsed JSON when valid).
+artifact API). Result files declared via `result_paths` are read in the
+container, a link or anything but a regular file refused, and stored inline in
+`extracted_files` (parsed JSON when valid).
 
 The command and env are resolved per run from ``step_overrides`` and
 ``metadata["seed"]`` (see ``_resolve_command``), so one stored task can be pointed
 at a different input without a new task version.
 
-A non-zero exit (or timeout) raises after the entry has been recorded — so the
-run instance has the verification context even when the verifier aborts the
-task. Verifiers that always exit 0 and encode pass/fail inside a result JSON
-(Harbor-style test.sh) will always look "passed" at the step level; downstream
-consumers must read `extracted_files` to grade.
+A timeout fails the step's grade, and a non-zero exit without ``reward_path`` grades it 0; both raise once the grade
+and the entry are recorded, so the run instance has the verification context even when the verifier aborts the task.
+Verifiers that always exit 0 and encode pass/fail inside a result JSON (Harbor-style test.sh) will always look "passed"
+at the step level; downstream consumers must read `extracted_files` to grade.
 """
 
 from __future__ import annotations
@@ -36,11 +36,11 @@ import shlex
 import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, ClassVar, Optional
 
 from agent_env.config import ConfigError, get_config
-from agent_env.config.model import MODEL_HEADERS_ENV
+from agent_env.config.model import MODEL_HEADERS_ENV, api_root, no_key_for
 from agent_env.entity.refs import EntityRef
 from agent_env.env.env import require_sandbox
 from agent_env.env.envs.computer.utils import inside
@@ -50,9 +50,11 @@ from agent_env.providers.sandbox_providers.sandbox_provider import (
     registered_sandbox_provider_classes,
 )
 from agent_env.store.ids import derive_id, is_local_id, key_segment, validate_local_id
-from agent_env.task_step.context import TaskStepContext, dual_keyed
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.context import StepContextError, TaskStepContext, dual_keyed
+from agent_env.task_step.task_step import TaskStepDependency
 from agent_env.task_step.task_steps.run_code import _DriverTarget
+from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator
+from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
 
 logger = logging.getLogger(__name__)
 
@@ -83,9 +85,11 @@ _RESERVED_ENV_KEYS = frozenset({
     "PATH", "HOME",
 })
 _MODEL_URL_KEYS = frozenset({"LITELLM_BASE_URL", "ANTHROPIC_BASE_URL"})
+# Prints the file its argument names, which must be a regular file and not a link; `-w /` resolves a relative path.
+READ_REGULAR_FILE = 'if [ -L "$1" ] || [ ! -f "$1" ]; then echo "not a regular file" >&2; exit 3; fi; exec cat -- "$1"'
 
 
-class RunContainerUnitTestsVerifierTaskStep(TaskStep):
+class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
     type: ClassVar[str] = "run_container_unit_tests_verifier"
     entity_refs = (EntityRef.env("env_id"),)
 
@@ -107,8 +111,11 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
         reward_path: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
+        score_aggregator: Optional[ScoreAggregator | str] = None,
+        min_passing_score: Optional[float] = None,
     ):
-        super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
+        super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error,
+                         verifier_id=verifier_id, score_aggregator=score_aggregator, min_passing_score=min_passing_score)
         container = (sandbox_name, container_name)
         if (env_id is None and None in container) or (env_id is not None and container != (None, None)):
             raise ValueError(f"run_container_unit_tests_verifier '{id}': set env_id, or sandbox_name and "
@@ -120,7 +127,6 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
         self.container_name = container_name
         self.env_id = env_id
         self.command = command
-        self.verifier_id = verifier_id or id
         self.setup_commands = list(setup_commands or [])
         self.user = user
         self.timeout_sec = timeout_sec
@@ -141,6 +147,32 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
         if env_id is not None and (absolute := [path for path in self.result_paths if posixpath.isabs(path)]):
             raise ValueError(f"run_container_unit_tests_verifier '{id}': result paths in env '{env_id}' are relative "
                              f"to its session user's home, not {absolute}")
+
+    def criterion_rows(self) -> Optional[int]:
+        """One: the test command's pass or fail, or its reward."""
+        return 1
+
+    def config_problems(self) -> list[str]:
+        """A ``command`` or ``timeout_sec`` a run can't use, and a negative ``timeout_sec``, which ``timeout``
+        refuses, so the tests never run."""
+        problems = super().config_problems()
+        if not isinstance(self.command, str):
+            problems.append(f"command must be a string, not {type(self.command).__name__}")
+        if not isinstance(self.timeout_sec, (int, float)) or isinstance(self.timeout_sec, bool):
+            problems.append(f"timeout_sec must be a number of seconds, not {self.timeout_sec!r}")
+        elif self.timeout_sec < 0:
+            problems.append(f"timeout_sec {self.timeout_sec} is negative; give the tests at least 1 s")
+        return problems
+
+    def config_warnings(self) -> list[str]:
+        """What runs without testing anything: an empty ``command``, which exits 0 and so passes without a
+        ``reward_path``, and a ``timeout_sec`` of 0, which ``timeout`` reads as no limit."""
+        warnings = super().config_warnings()
+        if isinstance(self.command, str) and not self.command.strip() and self.reward_path is None:
+            warnings.append("command is empty, so it exits 0 and the tests pass without running anything")
+        if self.timeout_sec == 0:
+            warnings.append("timeout_sec 0 means no time limit, so a hung test runs until the sandbox's own TTL")
+        return warnings
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -166,7 +198,6 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
             container_name=data.get("container_name"),
             command=data["command"],
             env_id=data.get("env_id"),
-            verifier_id=data.get("verifier_id"),
             setup_commands=data.get("setup_commands"),
             user=data.get("user"),
             timeout_sec=data.get("timeout_sec", 300),
@@ -174,6 +205,20 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
             result_paths=data.get("result_paths"),
             reward_path=data.get("reward_path"),
         )
+
+    def verifier_settings(self, context: TaskStepContext) -> dict[str, Any]:
+        """Its fields with a run's ``step_params`` ``command`` in place of its own, and the names of the env vars it sets,
+        never their values; read without ``_resolve_command``, which raises on a name it refuses."""
+        settings = super().verifier_settings(context)
+        overrides = self.step_param_overrides(context)
+        override_env = {key: str(value) for key, value in (overrides.get("env_vars") or {}).items()}
+        overridden = [key for key, changed in (
+            ("command", "command" in overrides and overrides["command"] != self.command),
+            ("env_vars", any(self.env_vars.get(key) != value for key, value in override_env.items())),
+        ) if changed]
+        settings["command"] = overrides.get("command", self.command)
+        settings["env_vars"] = sorted({*self.env_vars, *override_env})
+        return {**settings, "overridden": overridden}
 
     def _resolve_command(self, context: TaskStepContext) -> tuple[str, dict[str, str]]:
         """Resolve ``(command, extra_env)`` for this run, so a value can vary without a
@@ -228,20 +273,21 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
             extra_env[env_key] = str(value)
         return command, extra_env
 
-    async def execute(self, context: TaskStepContext) -> TaskStepContext:
+    async def verify(self, context: TaskStepContext) -> Verification:
         # The outputs are named after the run: refuse an id they can't take before the tests run.
         if context.instance_id and is_local_id(context.instance_id):
             validate_local_id(derive_id(context.instance_id, f"verifier-stdout-{self.id}"))
 
         config = get_config()
         command, extra_env = self._resolve_command(context)
+        user_overrides = context.metadata.get("user_overrides") or {}
         if self.env_id is not None:
             target = self._computer(context)
-            target.env = self._merged_env(config, target.deployed.sandbox_type, extra_env)
+            target.env = self._merged_env(config, target.deployed.sandbox_type, extra_env, user_overrides)
             exit_code, stdout, stderr, extracted_files = await self._run_in_computer(target, command)
         else:
             sandbox = await self._container_sandbox(context)
-            merged_env = self._merged_env(config, sandbox.type, extra_env)
+            merged_env = self._merged_env(config, sandbox.type, extra_env, user_overrides)
             exit_code, stdout, stderr, extracted_files = await self._run_in_container(sandbox, merged_env, command)
         timed_out = exit_code in (124, 137)
         logger.info(
@@ -276,7 +322,7 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
             object_url=store.object_url(f"{outputs}/stderr.txt"),
         )
 
-        # Record on context (shape compatible with aggregate_verifiers).
+        # The entry's shape is the one aggregate_verifiers reads.
         # Harbor-style verifiers (reward_path set) grade by the reward file, not
         # the exit code: test.sh exits 0 and encodes pass/fail in the reward.
         passed_surrogate = exit_code == 0 and not timed_out
@@ -299,16 +345,7 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
             result_bool = passed_surrogate
             message = f"exit_code={exit_code} timed_out={timed_out}"
             result_id = "exit_code"
-        context.metadata.setdefault("verifications", {})[self.verifier_id] = {
-            "results": [
-                {
-                    "id": result_id,
-                    "score": score,
-                    "result": result_bool,
-                    "message": message,
-                },
-            ],
-            "score": score,
+        output = {
             "command": command,
             "exit_code": exit_code,
             "timed_out": timed_out,
@@ -326,38 +363,72 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
             "stderr_head": stderr[:_OUTPUT_PREVIEW_CHARS],
             "extracted_files": extracted_files,
         }
+        verification = Verification(criteria=[{"id": result_id, "score": score, "result": result_bool,
+                                               "message": message}], score=score, output=output)
 
         # Raise on timeout / non-zero exit AFTER recording. In reward mode a
         # non-zero exit is graded by the reward file this run wrote (score 0 when
         # it wrote none), not a step error — only an unfinished (timed-out) run is
-        # unreliable.
+        # unreliable, so its grade is failed.
         if timed_out:
-            raise RuntimeError(
-                f"Verifier '{self.verifier_id}' timed out after {self.timeout_sec}s"
-            )
-        if exit_code != 0 and self.reward_path is None:
-            raise RuntimeError(
+            verification.error = f"Verifier '{self.verifier_id}' timed out after {self.timeout_sec}s"
+            verification.raise_after = RuntimeError(verification.error)
+        elif exit_code != 0 and self.reward_path is None:
+            verification.raise_after = RuntimeError(
                 f"Verifier '{self.verifier_id}' exited {exit_code}; "
                 f"stderr (last {_ERROR_TAIL_CHARS} chars):\n{stderr[-_ERROR_TAIL_CHARS:]}"
             )
+        return verification
 
-        return context
+    def model_key_problem(self, extra_env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+        """Why the commands can't be given the configured key: a model URL among ``env_vars`` and ``extra_env``
+        that isn't the configured endpoint, with no key of its own beside it; None when there's none."""
+        given = {**self.env_vars, **(extra_env or {})}
+        for url_name, key_name in (("LITELLM_BASE_URL", "LITELLM_API_KEY"), ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY")):
+            url = given.get(url_name)
+            if url and key_name not in given and not get_config().is_model_endpoint(url):
+                return f"{url_name}: {no_key_for(url, f'{key_name} in the env_vars of the step or its step_params')}"
+        return None
 
-    def _merged_env(self, config, sandbox_type: Optional[str], extra_env: dict[str, str]) -> dict[str, str]:
-        """The commands' environment: the model endpoint's key and URL from agent-env's config, every sandbox
-        provider's container env, ``env_vars`` and this run's ``extra_env``, then the endpoint's headers, its URL as
-        ``sandbox_type``'s containers reach it."""
+    def _merged_env(
+        self, config, sandbox_type: Optional[str], extra_env: dict[str, str],
+        user_overrides: Optional[dict[str, Any]] = None,
+    ) -> dict[str, str]:
+        """The commands' environment: the model endpoint's key and URL, every sandbox provider's container env,
+        ``env_vars`` and this run's ``extra_env``, then the endpoint's headers, its URL as ``sandbox_type``'s
+        containers reach it. The key and URL are the run's own (``user_overrides`` ``litellm_api_key`` /
+        ``litellm_base_url``, as ``deploy_agent`` takes them; ``judge_litellm_api_key`` / ``judge_litellm_base_url``
+        first, as ``rubrics_verifier``)
+        when it names them, else agent-env's config: a run
+        launched on a caller's key grades on that key and bills it, not the platform's. The run's URL is taken only
+        with the run's own key, so agent-env's key never goes to an endpoint a run chose. A URL among ``env_vars``
+        and ``extra_env`` other than the configured endpoint needs its key beside it."""
+        if problem := self.model_key_problem(extra_env):
+            raise ConfigError(f"{self.type} '{self.id}': {problem}")
+        overrides = user_overrides or {}
         merged_env: dict[str, str] = {}
+        # as rubrics_verifier: a judge key and its URL, when the run names one, then the run's own key and URL
+        judge_key = overrides.get("judge_litellm_api_key")
+        run_key = judge_key or overrides.get("litellm_api_key")
+        run_url = (
+            (overrides.get("judge_litellm_base_url") or overrides.get("litellm_base_url"))
+            if judge_key
+            else overrides.get("litellm_base_url")
+        )
         try:
-            litellm_key = config.get_litellm_api_key()
+            litellm_key = config.resolve_reference(run_key) if run_key else config.get_litellm_api_key()
             merged_env["LITELLM_API_KEY"] = litellm_key
             merged_env["ANTHROPIC_API_KEY"] = litellm_key
         except (KeyError, ConfigError):
-            logger.warning("LITELLM_API_KEY unavailable; verifier won't have LLM creds")
+            if run_key:
+                # never agent-env's key instead: the run named its own, and would be billed for none of it
+                logger.warning("this run's LiteLLM key could not be resolved; verifier won't have LLM creds")
+            else:
+                logger.warning("LITELLM_API_KEY unavailable; verifier won't have LLM creds")
         try:
-            litellm_url = config.get_litellm_base_url()
+            litellm_url = (run_url if run_key else None) or config.get_litellm_base_url()
             merged_env["LITELLM_BASE_URL"] = litellm_url
-            merged_env["ANTHROPIC_BASE_URL"] = litellm_url
+            merged_env["ANTHROPIC_BASE_URL"] = api_root(litellm_url)
         except (KeyError, ConfigError):
             logger.warning("LITELLM_BASE_URL unavailable; verifier won't have LLM base URL")
         merged_env.update(all_sandbox_container_env())
@@ -395,7 +466,7 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
             )
         ds = next((s for s in context.deployed_sandboxes if s.sandbox_name == self.sandbox_name), None)
         if ds is None:
-            raise RuntimeError(f"Sandbox '{self.sandbox_name}' not found in context.deployed_sandboxes")
+            raise StepContextError(f"Sandbox '{self.sandbox_name}' not found in context.deployed_sandboxes")
 
         provider = (
             build_sandbox_provider(ds.sandbox_type) if ds.sandbox_type else get_sandbox_provider()
@@ -439,7 +510,7 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
         timeout."""
         deployed = next((d for d in context.deployed_envs if d.env_id == self.env_id), None)
         if deployed is None:
-            raise RuntimeError(f"Env '{self.env_id}' not found in context.deployed_envs")
+            raise StepContextError(f"Env '{self.env_id}' not found in context.deployed_envs")
         deployed = require_sandbox(deployed, "Running a verifier in an env")
         if missing := inside.missing(deployed):
             raise RuntimeError(f"env '{self.env_id}' doesn't serve {', '.join(missing)}, which running a verifier in "
@@ -523,13 +594,12 @@ class RunContainerUnitTestsVerifierTaskStep(TaskStep):
                 pass
 
     async def _extract_file(self, sandbox, path_in_container: str) -> str:
-        """`docker cp` a file out of the container, read it from the VM, return text."""
-        vm_temp = f"/tmp/_verifier_out_{uuid.uuid4().hex[:8]}"
-        await sandbox.docker_cp(f"{sandbox.scoped_name(self.container_name)}:{path_in_container}", vm_temp)
-        try:
-            exit_code, stdout, stderr = await sandbox.exec_with_output("sudo", "cat", vm_temp)
-            if exit_code != 0:
-                raise RuntimeError(f"cat {vm_temp} failed (exit {exit_code}): {stderr}")
-            return stdout
-        finally:
-            await sandbox.exec_script(f"rm -f {shlex.quote(vm_temp)}")
+        """A result file's text, read in the container as root: a link, or anything but a regular file, is refused, so
+        one the agent left there can't point the read at a file outside the container."""
+        exit_code, stdout, stderr = await sandbox.exec_with_output(
+            "sudo", "docker", "exec", "-u", "0", "-w", "/", sandbox.scoped_name(self.container_name),
+            "sh", "-c", READ_REGULAR_FILE, "read", path_in_container)
+        if exit_code != 0:
+            raise RuntimeError(f"couldn't read {path_in_container!r} (exit {exit_code}): "
+                               f"{stderr.strip()[-_ERROR_TAIL_CHARS:]}")
+        return stdout

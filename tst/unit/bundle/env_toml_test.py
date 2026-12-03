@@ -143,6 +143,28 @@ def test_a_website_builds_dockerfile_backend_and_dockerfile_frontend_and_takes_i
     assert [call["build"][0] for call in builds] == ["Dockerfile.backend", "Dockerfile.frontend"]
 
 
+def test_a_website_with_only_a_server_dockerfile_builds_one_image(bundle_dir, builds):
+    _bundle(bundle_dir, {"envs/mail/Dockerfile.backend": DOCKERFILE, "envs/mail/server.py": CARD.format("mail"),
+                         "envs/mail/env.toml": 'type = "website"\nhealth = "/healthz"\n'}, "mail")
+
+    _run(bundle_dir)
+    env = Env.get(f"{ROOT}/mail")
+
+    assert (env.server_docker_image_artifact.id, env.frontend_docker_image_artifact) == (f"{ROOT}/mail__backend_image", None)
+    assert env.health_path == "/healthz"
+    assert [call["build"][0] for call in builds] == ["Dockerfile.backend"]
+
+
+def test_a_website_keeps_how_long_its_env_toml_says_it_may_take_to_be_ready_and_its_shared_memory(bundle_dir, builds):
+    _bundle(bundle_dir, {"envs/gitlab/Dockerfile.backend": DOCKERFILE, "envs/gitlab/server.py": CARD.format("gitlab"),
+                         "envs/gitlab/env.toml": 'type = "website"\nready_timeout_s = 240\nshm_mb = 1024\n'}, "gitlab")
+
+    _run(bundle_dir)
+    env = Env.get(f"{ROOT}/gitlab")
+
+    assert (env.ready_timeout_s, env.shm_mb) == (240, 1024)
+
+
 def test_a_multi_names_bundle_and_store_envs_and_is_rewritten_when_a_child_is(bundle_dir, builds):
     with namespace_routing():
         MCPServerEnv.put(id="inbox", docker_image_artifact=_store_image("inbox-image"), environment_name="inbox")
@@ -198,10 +220,16 @@ def _website(name, toml=""):
      "pgweb, servicedb); choose another"),
     (_website("x", 'env_provider_type = "server"\n'),
      "envs/x: env.toml: env_provider_type 'server' deploys one MCP server, not a website env"),
+    (_website("x", 'domains = ["Slack.com"]\n'),
+     "envs/x: env.toml: domains: 'Slack.com' must be lowercase, with no trailing dot"),
+    (_website("x", 'ready_timeout_s = -5\n'),
+     "envs/x: env.toml: ready_timeout_s is a number of seconds above 0, not -5"),
+    (_website("x", 'shm_mb = "1g"\n'),
+     "envs/x: env.toml: shm_mb is 1 to 65536 MiB, not '1g'"),
     ({**_mcp("x"), "envs/x/env.toml": 'image = { dockerfile = "Dockerfile", build_args = { A = "1" } }\n'},
      "envs/x: image: an image built from this folder takes only dockerfile, not build_args"),
     ({"envs/x/env.toml": 'type = "multi"\nname = "suite"\n'},
-     "envs/x: env.toml: a multi env needs at least one env in mcp_server_envs or website_envs"),
+     "envs/x: env.toml: a multi env needs at least one env in mcp_server_envs, website_envs or computer_envs"),
     ({**_mcp("crm"), "envs/x/env.toml": 'type = "multi"\nmcp_server_envs = ["crm"]\nname = "my suite"\n'},
      "envs/x: env.toml: name must be non-empty with no whitespace, not 'my suite'"),
     ({**_website("shop"), "envs/x/env.toml": 'type = "multi"\nmcp_server_envs = ["shop"]\n'},
@@ -213,6 +241,10 @@ def _website(name, toml=""):
       "envs/x/env.toml": 'type = "multi"\nmcp_server_envs = ["a"]\nwebsite_envs = ["shop"]\n'},
      "envs/x: website_envs[0]: environment_name 'shop' names the container 'shop-website-backend', as "
      "mcp_server_envs[0]'s does; each env of a multi needs its own"),
+    ({**_website("a", 'domains = ["shop.test"]\n'), **_website("b", 'domains = ["shop.test", "b.test"]\n'),
+      "envs/x/env.toml": 'type = "multi"\nwebsite_envs = ["a", "b"]\n'},
+     "envs/x: website_envs: names claimed twice: 'shop.test' (website_envs[1]) overlaps 'shop.test' (website_envs[0]); "
+     "each site of a multi needs names of its own"),
     ({"envs/x/env.toml": 'type = "gateway_server"\n'},
      "envs/x: a gateway_server env isn't written from a bundle: config names the one every deploy uses "
      "(default_gateway_env_id), and a run builds it when it's missing"),
@@ -221,8 +253,9 @@ def _website(name, toml=""):
      "(default_service_db_env_id), and a run builds it when it's missing"),
 ], ids=["no-card", "several-cards", "store-image-unnamed", "metadata", "empty-name", "name-escapes-its-line",
         "name-with-a-space", "reserved-name",
-        "website-on-server", "build-args", "multi-without-envs", "multi-name", "multi-wrong-child", "multi-same-names",
-        "multi-same-container",
+        "website-on-server", "website-bad-domain", "website-bad-ready-timeout", "website-bad-shm",
+        "build-args", "multi-without-envs", "multi-name", "multi-wrong-child", "multi-same-names",
+        "multi-same-container", "multi-same-domain",
         "gateway", "service-db"])
 def test_an_env_toml_that_cant_be_written_is_refused_before_any_write(bundle_dir, files, problem):
     _store_image("base")

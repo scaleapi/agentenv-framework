@@ -1,0 +1,73 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-browser-use-cut",
+ "agent": {
+  "name": "browser-use",
+  "version": "2.0.0",
+  "model_name": "anthropic/claude-haiku-4-5"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-28T17:29:17.559916Z",
+   "source": "user",
+   "message": "Open https://example.com in the browser, take a screenshot so the image comes back to you, then take two more, one after scrolling down and one after scrolling back up, and reply with the main heading you see.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-browser-use-cut",
+     "task_id": "9979b119-ff1d-4c5b-84da-060eb5f99d0c",
+     "message_id": "72705685f3394fdba97b2eb349d62e6c",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-28T17:29:20.359997Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "reasoning_effort": "medium",
+   "message": "",
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the call's response (HTTP 200) never reached the agent"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-28T17:29:21.744235Z",
+   "source": "agent",
+   "message": "timeout",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "state": "failed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_cost_usd": 0.0,
+  "total_steps": 3,
+  "extra": {
+   "agentenv": {
+    "cost_source": "harness"
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "browser-use-messages/1",
+   "adapter": {
+    "name": "browser-use-messages-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

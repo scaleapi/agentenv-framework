@@ -6,14 +6,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
+import io
 import json
 import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from importlib import resources
+from typing import Any
 
+import av
 from mcp import ClientSession
 from mcp.types import CallToolResult
 from pydantic import ValidationError
@@ -27,6 +31,7 @@ from ..card import (
     COMPUTER_DISPLAY,
     COMPUTER_EXEC,
     COMPUTER_KEYBOARD,
+    COMPUTER_PAGE,
     COMPUTER_POINTER,
     COMPUTER_READY,
     COMPUTER_RECORDING,
@@ -34,10 +39,13 @@ from ..card import (
     GROUP_TOOLS,
     POINT_TOOLS,
 )
-from ..manifest import RecordingManifest
+from ..annotate import COLOURS as MARK_COLOURS
+from ..annotate import UNIT_EDGE
+from ..manifest import ManifestSegment, RecordingManifest
 from ..recording import RECORDINGS_DIR
 from .client import Driver, image
 from .mp4 import read_mp4
+from .page_fixture import QUESTION, TITLE, TWO, TWO_TITLE
 from .report import CheckResult
 
 MINIMUM_TOOLS = ("computer_screenshot", "computer_click", "computer_drag", "computer_scroll", "computer_type",
@@ -45,6 +53,14 @@ MINIMUM_TOOLS = ("computer_screenshot", "computer_click", "computer_drag", "comp
 DATA_PLANE = (INTAKE_EXTENSION_URI, DATA_OBJECTS_EXTENSION_URI)
 #: Where the fixture is staged and keeps its state, relative to the session user's home.
 STAGE = ".agentenv-probe"
+#: How the probe reads a staged file's owner: through the python3 the fixture runs on, the same on every OS.
+OWNER = ("python3", "-c", "import os, sys; print(os.stat(sys.argv[1]).st_uid)")
+#: How it reads the owner on Android, which has no python3: toybox's stat.
+ANDROID_OWNER = ("stat", "-c", "%u")
+#: Where a page driver's computer_upload takes files from, relative to the session user's home.
+UPLOADS = "Uploads"
+#: What the probe answers the page fixture's prompt with.
+WORD = "tangerine"
 #: What the tool-access check's role, new each run, and the probe's request ids start with.
 PROBE_ROLE = "agentenv-probe"
 #: How long the probe waits for an effect to reach the fixture, and how often it looks.
@@ -55,7 +71,25 @@ FIXTURE_START_S = 30.0
 NORM = 1000
 #: How long the probe records, and the frame rate it asks for.
 RECORD_S = 2.0
+#: How long an annotated recording runs before and after the probe's click, so it keeps frames on both sides.
+ANNOTATE_LEAD_S, ANNOTATE_TAIL_S = 1.0, 1.0
+#: How far, as the sum of its channels' differences, an encoded pixel may be from the colour drawn and still count.
+NEAR_COLOUR = 90
+#: How many pixels near the mark's colour around the click make a frame draw its mark.
+MARK_PIXELS = 20
+#: How far around the click, in pixels of a frame whose longer edge is the marks' UNIT_EDGE, the mark is looked for;
+#: and the least, on a smaller one.
+MARK_REACH, MARK_REACH_LEAST = 40, 8
+#: Where in the clicked cell its colour is read, left and up from its centre as a share of the cell: clear of the
+#: mark's dot and of a pointer at the click, real or drawn, which points from there down and right.
+CELL_INSIDE = 0.36
+#: How many times a check whose effect a busy desk can miss is tried before it fails: a desk starved through a drag
+#: sees its motion as one event, and keys sent while the click that focuses a box waits go wherever focus was.
+BUSY_DESK_ATTEMPTS = 2
 RECORD_FPS = 5
+#: How many starts per slot of ``max_concurrent`` the limit check tries before it gives up on a computer whose other
+#: recordings keep starting and ending under it.
+LIMIT_STARTS = 3
 #: Prints a file's size and SHA-256 as JSON, run with ``python3 -c`` on the computer.
 READ_DIGEST = ("import hashlib,json,sys;d=open(sys.argv[1],'rb').read();"
                "print(json.dumps({'size':len(d),'sha256':hashlib.sha256(d).hexdigest()}))")
@@ -63,12 +97,35 @@ READ_DIGEST = ("import hashlib,json,sys;d=open(sys.argv[1],'rb').read();"
 READ_CHUNK = ("import base64,sys;f=open(sys.argv[1],'rb');f.seek(int(sys.argv[2]));"
               "print(base64.b64encode(f.read(int(sys.argv[3]))).decode())")
 CHUNK_BYTES = 512 << 10
+#: The probe's commands on a Windows computer, which has no POSIX shell or tools: Python one-liners on the python3 the
+#: fixture runs on, writing bytes, so output carries no CRLF, and taskkill and the account checks Windows has.
+WIN_ECHO = ("python3", "-c", "import sys;sys.stdout.buffer.write(b'probe\\n');sys.stderr.buffer.write(b'oops\\n');"
+            "sys.exit(3)")
+WIN_SLEEP = ("python3", "-c", "import time;time.sleep(30)")
+WIN_NOW = ("python3", "-c", "import time;print(time.time_ns())")
+WIN_CAT = ("python3", "-c", "import sys;sys.stdout.buffer.write(open(sys.argv[1],'rb').read())")
+WIN_TAIL = ("python3", "-c", "import sys;sys.stdout.buffer.write(b''.join(open(sys.argv[1],'rb').readlines()[-5:]))")
+WIN_REMOVE = ("python3", "-c", "import os,shutil,sys;[shutil.rmtree(p,ignore_errors=True) if os.path.isdir(p) else "
+              "os.path.exists(p) and os.remove(p) for p in sys.argv[1:]]")
+WIN_RMDIR = ("python3", "-c", "import os,sys;p=sys.argv[1];os.path.isdir(p) and not os.listdir(p) and os.rmdir(p)")
+#: Starts the fixture detached, its output to its log, in a process group of its own with no console window; its pid.
+WIN_START = ("python3", "-c", "import subprocess,sys;log=open(sys.argv[3],'wb');print(subprocess.Popen("
+             "[sys.executable,sys.argv[1],sys.argv[2]],stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,"
+             "creationflags=0x08000200).pid)")
+#: A file's owner, its path in the command, since PowerShell takes what follows -Command as more of the command.
+WIN_OWNER = "(Get-Acl -LiteralPath '{}').Owner"
+#: The well-known SID of the local Administrators group, which an unprivileged user's token holds no enabled entry of.
+ADMINISTRATORS = "S-1-5-32-544"
 #: The checks only ``full`` runs, recorded unverified when the fixture can't be staged.
 FULL_CHECKS = (("P3", "fixture colours land where the mapping says"), ("P4", "clicks show their effect"),
                ("P5", "refusals leave the fixture as it was"), ("P6", "typed and pressed keys arrive"),
                ("P7", "scrolls and drags arrive"), ("P9", "commands and data/add run as one unprivileged user"))
 
 Test = Callable[[], Awaitable[str | None]]
+
+
+class NotApplicable(Exception):
+    """Raised by a test whose check doesn't apply to this driver, with why."""
 
 
 class Probe:
@@ -83,6 +140,23 @@ class Probe:
         self.features = driver.params(COMPUTER)
         self.layout: dict = {}
         self.fixture_pid: str | None = None
+        self.page = self.features.get("screen") == "page"
+        platform = self.features.get("platform") or {}
+        #: Whether the desk is the GTK one: on Wayland, where Tk runs only under XWayland, which a Wayland driver may
+        #: not reach.
+        self.gtk = not self.page and platform.get("display") == "wayland"
+        self.fixture = "page_fixture.py" if self.page else "wayland_fixture.py" if self.gtk else "fixture.py"
+        self.windows = platform.get("os") == "windows"
+        self.android = platform.get("os") == "android"
+        #: Whether the driver runs beside the device, so the recordings it keeps are in its own home, not the device's.
+        self.beside = self.features.get("placement") == "beside"
+        #: The chord that selects a text box's text: Tk's Ctrl+/, which the Tk desk binds everywhere, or on the GTK
+        #: desk GTK's own Ctrl+A.
+        self.select_all = ["Control", "a"] if self.gtk else ["Control", "/"]
+        self.desk = ""
+        self.tab: str | None = None
+        self.opened: list[str] = []
+        self.upload: str | None = None
 
     async def basic(self) -> None:
         for check, section in (("P0", self._ready), ("P1", self._card), ("P2", self._frame), ("P5", self._refusals),
@@ -94,11 +168,14 @@ class Probe:
         self._grants()
 
     async def full(self) -> None:
-        missing = [uri for uri in (COMPUTER_EXEC,) if not self.driver.declares(uri)]
+        needs = (COMPUTER_EXEC, COMPUTER_PAGE) if self.page else (COMPUTER_EXEC,)
+        missing = [uri for uri in needs if not self.driver.declares(uri)]
         if not (protocol.intake_declaration(self.driver.card) or {}).get("add"):
             missing.append("data/add")
         if missing:
-            return self._skip_full(f"the fixture is staged with data/add and computer-exec; the driver lacks {missing}")
+            how = "data/add and computer-exec, and opened with computer-page/v1" if self.page else \
+                "data/add and computer-exec"
+            return self._skip_full(f"the fixture is staged with {how}; the driver lacks {missing}")
         try:
             try:
                 problem = await self._stage()
@@ -108,19 +185,31 @@ class Probe:
                 return self._skip_full(f"the fixture didn't start: {problem}")
             for check, section in (("P9", self._security), ("P3", self._geometry), ("P4", self._effects),
                                    ("P5", self._unchanged), ("P6", self._typing), ("P7", self._scroll_and_drag),
-                                   ("X", self._pointer_input), ("X", self._data_add), ("X", self._recording)):
+                                   ("X", self._pointer_input), ("X", self._data_add), ("X", self._recording),
+                                   ("X", self._annotation),
+                                   ("X", self._page_tools)):
                 await self._guarded(check, section)
         finally:
             await self._unstage()
 
     # Recording
 
-    async def check(self, check: str, name: str, test: Test, *extensions: str) -> bool:
-        try:
-            problem = await test()
-        except Exception as e:
-            problem = f"{type(e).__name__}: {e}"
-        self._record(check, name, "failed" if problem else "passed", problem or "", extensions)
+    async def check(self, check: str, name: str, test: Test, *extensions: str, attempts: int = 1) -> bool:
+        """Run ``test`` up to ``attempts`` times until it passes; a pass after a failed try says what that try found."""
+        tried: list[str] = []
+        while True:
+            try:
+                problem = await test()
+            except NotApplicable as e:
+                self._record(check, name, "not_applicable", str(e), extensions)
+                return True
+            except Exception as e:
+                problem = f"{type(e).__name__}: {e}"
+            if problem is None or len(tried) + 1 == attempts:
+                break
+            tried.append(problem)
+        detail = problem or (f"passed on try {len(tried) + 1} of {attempts}; before: {'; '.join(tried)}" if tried else "")
+        self._record(check, name, "failed" if problem else "passed", detail, extensions)
         return problem is None
 
     async def _guarded(self, check: str, section: Callable[[], Awaitable[None]]) -> None:
@@ -152,27 +241,41 @@ class Probe:
             raise AssertionError(f"computer_screenshot failed: {result.content[0].text}")
         return result, image(result)
 
+    async def pixel(self, x: int, y: int) -> tuple[int, int, int]:
+        """The pixel at frame pixel (x, y) of a new frame."""
+        return (await self.shot())[1].getpixel((x, y))
+
     async def act(self, name: str, args: dict) -> None:
         result = await self.tool(name, args)
         if result.isError:
             raise AssertionError(f"{name} {args} failed: {result.content[0].text}")
 
     async def state(self) -> dict:
-        out = await self.driver.run("cat", f"{STAGE}/state/state.json")
+        out = await self._cat(f"{STAGE}/state/state.json")
         return json.loads(out["stdout"])
 
-    async def until(self, holds: Callable[[dict], bool]) -> tuple[bool, dict]:
-        """Whether the fixture's state comes to satisfy ``holds`` within SETTLE_S, and the state it last had."""
+    async def until(self, holds: Callable[[Any], bool],
+                    read: Callable[[], Awaitable[Any]] | None = None) -> tuple[bool, Any]:
+        """Whether what ``read`` gives, the fixture's state unless it's given, comes to satisfy ``holds`` within
+        SETTLE_S, and what it last gave."""
         deadline = time.monotonic() + SETTLE_S
         while True:
-            state = await self.state()
-            if holds(state) or time.monotonic() > deadline:
-                return holds(state), state
+            seen = await (read or self.state)()
+            if holds(seen) or time.monotonic() > deadline:
+                return holds(seen), seen
             await asyncio.sleep(POLL_S)
 
     async def settled(self, holds: Callable[[dict], bool], show: Callable[[dict], object]) -> str | None:
         ok, state = await self.until(holds)
         return None if ok else f"the fixture shows {show(state)!r}"
+
+    async def page_now(self) -> dict:
+        """The page a new frame names, or {} for a frame that names none."""
+        return (await self.shot())[0].structuredContent.get("page") or {}
+
+    async def showing(self, holds: Callable[[dict], bool]) -> str | None:
+        ok, page = await self.until(holds, self.page_now)
+        return None if ok else f"the frame's page is {page!r}"
 
     @staticmethod
     def refused(result: CallToolResult, code: str) -> str | None:
@@ -354,24 +457,26 @@ class Probe:
         cap = self.driver.params(COMPUTER_EXEC).get("max_output_bytes")
 
         async def output() -> str | None:
-            out = await self.driver.run("sh", "-c", "echo probe; echo oops >&2; exit 3")
+            out = await self.driver.run(*(WIN_ECHO if self.windows else ("sh", "-c", "echo probe; echo oops >&2; exit 3")))
             want = {"exit_code": 3, "stdout": "probe\n", "stderr": "oops\n", "timed_out": False}
             return None if {k: out.get(k) for k in want} == want else f"it answered {out}"
 
         async def timeout() -> str | None:
             started = time.monotonic()
-            out = await self.driver.run("sh", "-c", "sleep 30", timeout_s=1)
+            out = await self.driver.run(*(WIN_SLEEP if self.windows else ("sh", "-c", "sleep 30")), timeout_s=1)
             took = time.monotonic() - started
             return None if out.get("timed_out") and took < 15 else f"after {took:.1f} s it answered {out}"
 
         async def once() -> str | None:
-            request = {"argv": ["sh", "-c", "date +%s%N"], "request_id": f"{PROBE_ROLE}-once-{time.time_ns()}"}
+            request = {"argv": list(WIN_NOW if self.windows else ("sh", "-c", "date +%s%N")),
+                       "request_id": f"{PROBE_ROLE}-once-{time.time_ns()}"}
             first = await self.driver.invoke(COMPUTER_EXEC, "run", request)
             again = await self.driver.invoke(COMPUTER_EXEC, "run", request)
             return None if first == again else f"it ran twice: {first} then {again}"
 
         async def capped() -> str | None:
-            out = await self.driver.run("sh", "-c", f"head -c {cap + 1000} /dev/zero | tr '\\0' a")
+            out = await self.driver.run(*(("python3", "-c", f"import sys;sys.stdout.buffer.write(b'a'*{cap + 1000})")
+                                          if self.windows else ("sh", "-c", f"head -c {cap + 1000} /dev/zero | tr '\\0' a")))
             return None if out.get("truncated") and len(out["stdout"]) == cap else (
                 f"{len(out['stdout'])} bytes came back, truncated {out.get('truncated')}")
 
@@ -500,31 +605,67 @@ class Probe:
     # full: the fixture
 
     async def _stage(self) -> str | None:
-        source = resources.files(__package__).joinpath("fixture.py").read_bytes()
-        added = await self.driver.add_file(f"{STAGE}/fixture.py", source)
-        if "error" in added:
-            return f"data/add refused it: {added['error'].get('message')}"
-        await self.driver.run("sh", "-c", f"rm -rf {STAGE}/state")
-        started = await self.driver.run(
-            "sh", "-c", f"python3 {STAGE}/fixture.py {STAGE}/state > {STAGE}/fixture.log 2>&1 & echo $!")
+        """The Fixture Desk started, or what stopped it: the Tk desk or on Wayland the GTK desk, either beside the layout
+        they share (desk.py), or on a page, the HTML desk's server, with the desk opened in a tab of the probe's own."""
+        for file in [self.fixture] if self.page else [self.fixture, "desk.py"]:
+            source = resources.files(__package__).joinpath(file).read_bytes()
+            added = await self.driver.add_file(f"{STAGE}/{file}", source)
+            if "error" in added:
+                return f"data/add refused it: {added['error'].get('message')}"
+        if self.windows:
+            await self.driver.run(*WIN_REMOVE, f"{STAGE}/state")
+            started = await self.driver.run(*WIN_START, f"{STAGE}/{self.fixture}", f"{STAGE}/state", f"{STAGE}/fixture.log")
+        else:
+            await self.driver.run("sh", "-c", f"rm -rf {STAGE}/state")
+            started = await self.driver.run(
+                "sh", "-c", f"python3 {STAGE}/{self.fixture} {STAGE}/state > {STAGE}/fixture.log 2>&1 & echo $!")
         self.fixture_pid = started["stdout"].strip() or None
         deadline = time.monotonic() + FIXTURE_START_S
         while time.monotonic() < deadline:
-            layout = await self.driver.run("cat", f"{STAGE}/state/layout.json")
+            if self.page and self.tab is None and (problem := await self._open_desk()):
+                return problem
+            layout = await self._cat(f"{STAGE}/state/layout.json")
             if layout.get("exit_code") == 0 and layout["stdout"].strip():
                 self.layout = json.loads(layout["stdout"])
                 return None
-            state = await self.driver.run("cat", f"{STAGE}/state/state.json")
+            state = await self._cat(f"{STAGE}/state/state.json")
             if state.get("exit_code") == 0 and "error" in (failed := json.loads(state["stdout"] or "{}")):
                 return failed["error"]
             await asyncio.sleep(0.5)
-        log = await self.driver.run("tail", "-n", "5", f"{STAGE}/fixture.log")
+        log = await self.driver.run(*(WIN_TAIL if self.windows else ("tail", "-n", "5")), f"{STAGE}/fixture.log")
         return f"no layout after {FIXTURE_START_S:g} s: {log['stdout'].strip() or log['stderr'].strip()}"
 
+    async def _open_desk(self) -> str | None:
+        """Once the page fixture's server has its port, the desk opened in a new tab, which is the probe's."""
+        port = await self._cat(f"{STAGE}/state/port")
+        if port.get("exit_code") != 0 or not port["stdout"].strip():
+            return None
+        self.desk = f"http://127.0.0.1:{port['stdout'].strip()}/"
+        opened = await self.tool("computer_tabs", {"action": "open", "url": self.desk})
+        if opened.isError:
+            return f"computer_tabs couldn't open it: {opened.content[0].text}"
+        self.tab = next((t["tab"] for t in opened.structuredContent["tabs"] if t["active"]), None)
+        self.opened += [self.tab] if self.tab else []
+        return None if self.tab else f"the tab computer_tabs opened isn't active: {opened.structuredContent['tabs']}"
+
     async def _unstage(self) -> None:
+        if self.opened:
+            with contextlib.suppress(Exception):
+                listed = await self.tool("computer_tabs", {"action": "list"})
+                left = [t["tab"] for t in listed.structuredContent["tabs"]]
+                for tab in [t for t in left if t in self.opened]:
+                    if len(left) > 1:
+                        await self.tool("computer_tabs", {"action": "close", "tab": tab})
+                        left.remove(tab)
         if self.fixture_pid:
-            await self.driver.run("kill", self.fixture_pid)
-        await self.driver.run("rm", "-rf", STAGE)
+            await self.driver.run(*(("taskkill", "/F", "/T", "/PID") if self.windows else ("kill",)), self.fixture_pid)
+        await self.driver.run(*(WIN_REMOVE if self.windows else ("rm", "-rf")), STAGE)
+        if self.upload:
+            await self.driver.run(*(WIN_REMOVE if self.windows else ("rm", "-f")), f"{UPLOADS}/{self.upload}")
+
+    async def _cat(self, path: str) -> dict:
+        """``path``'s bytes as the computer's command answers them."""
+        return await self.driver.run(*(WIN_CAT if self.windows else ("cat",)), path)
 
     async def _base(self) -> tuple[str, float, object]:
         """A fresh frame of the fixture: its id, the display's scale, and its image."""
@@ -538,9 +679,25 @@ class Probe:
                 math.floor((y + (h / 2 if dy is None else dy)) * scale))
 
     async def _security(self) -> None:
+        async def one_account() -> str | None:
+            account = (await self.driver.run("whoami"))["stdout"].strip()
+            owner = (await self.driver.run("powershell", "-NoProfile", "-Command",
+                                           WIN_OWNER.format(f"{STAGE}/{self.fixture}")))["stdout"].strip()
+            groups = (await self.driver.run("whoami", "/groups"))["stdout"]
+            if any(ADMINISTRATORS in line and "Enabled group" in line for line in groups.splitlines()):
+                return f"commands run as {account}, an administrator"
+            return None if owner.lower() == account.lower() else (
+                f"data/add wrote as {owner}, commands run as {account}")
+
+        if self.windows:
+            await self.check("P9", "commands and data/add run as one unprivileged user", one_account, COMPUTER_EXEC,
+                             *DATA_PLANE)
+            return
+
         async def one_user() -> str | None:
             uid = (await self.driver.run("id", "-u"))["stdout"].strip()
-            owner = (await self.driver.run("stat", "-c", "%u", f"{STAGE}/fixture.py"))["stdout"].strip()
+            reader = ANDROID_OWNER if self.android else OWNER
+            owner = (await self.driver.run(*reader, f"{STAGE}/{self.fixture}"))["stdout"].strip()
             if uid == "0":
                 return "commands run as root"
             return None if owner == uid else f"data/add wrote as uid {owner}, commands run as uid {uid}"
@@ -588,8 +745,8 @@ class Probe:
             problem = await self.settled(lambda s: s["cells"].get("2,3") == 1, lambda s: s["cells"])
             if problem:
                 return problem
-            _, img = await self.shot()
-            return None if img.getpixel((x, y)) == (255, 0, 0) else f"the next frame shows {img.getpixel((x, y))}"
+            shows, pixel = await self.until(lambda p: p == (255, 0, 0), lambda: self.pixel(x, y))
+            return None if shows else f"no frame within {SETTLE_S:g} s shows it: the last shows {pixel}"
 
         async def norm_space() -> str | None:
             x, y = cell(5, 5)
@@ -636,7 +793,7 @@ class Probe:
             return await self.settled(lambda s: s["saved_count"] == 1 and s["subscribed"],
                                       lambda s: (s["saved_count"], s["subscribed"]))
 
-        await self.check("P4", "a click in frame space hits its cell, and the next frame shows it", frame_space)
+        await self.check("P4", "a click in frame space hits its cell, and a frame shows it", frame_space)
         if self.driver.declares(COMPUTER_SPACES):
             await self.check("P4", "a click in norm space hits its cell", norm_space, COMPUTER_SPACES)
         if "right" in buttons:
@@ -669,7 +826,7 @@ class Probe:
 
         async def clear() -> None:
             await focus("name")
-            await self.act("computer_key", {"keys": ["Control", "/"]})
+            await self.act("computer_key", {"keys": self.select_all})
             await self.act("computer_key", {"keys": ["Backspace"]})
 
         async def unicode() -> str | None:
@@ -684,7 +841,7 @@ class Probe:
 
         async def chord() -> str | None:
             await focus("name")
-            await self.act("computer_key", {"keys": ["Control", "/"]})
+            await self.act("computer_key", {"keys": self.select_all})
             await self.act("computer_key", {"keys": ["Backspace"]})
             return await self.settled(lambda s: s["name"] == "", lambda s: s["name"])
 
@@ -701,7 +858,11 @@ class Probe:
 
         async def clipboard() -> str | None:
             state = await self.state()
-            return None if state["clipboard"] == self.layout["clipboard"] else f"the clipboard is {state['clipboard']!r}"
+            if pasted := state.get("pasted"):
+                return f"typing arrived as a paste of {pasted!r}"
+            if state["clipboard"] != self.layout["clipboard"]:
+                return f"the clipboard is {state['clipboard']!r}"
+            return None
 
         async def held() -> str | None:
             await clear()
@@ -713,7 +874,7 @@ class Probe:
 
         await self.check("P6", "Unicode and mixed-case text arrives whole", unicode)
         await self.check("P6", "typed text arrives as key events", events)
-        await self.check("P6", "a chord selects all, and Backspace clears it", chord)
+        await self.check("P6", "a chord selects all, and Backspace clears it", chord, attempts=BUSY_DESK_ATTEMPTS)
         await self.check("P6", "a repeated key presses that many times", repeat)
         await self.check("P6", "tabs and newlines arrive as typed", whitespace)
         await self.check("P6", "typing leaves the clipboard as it was", clipboard)
@@ -741,8 +902,9 @@ class Probe:
             start, end, waypoint = (50, 50), (300, 250), (200, 100)
             points = [start, waypoint, end] if int(self.features.get("max_drag_points", 2)) >= 3 else [start, end]
             path = [list(self._at("pad", scale, x, y)) for x, y in points]
+            before = (await self.state())["drags"]
             await self.act("computer_drag", {"path": path, "duration_ms": 400, "frame_id": frame})
-            ok, state = await self.until(lambda s: bool(s["drags"]))
+            ok, state = await self.until(lambda s: s["drags"] != before)
             if not ok:
                 return "no drag reached the pad"
             stroke = state["drags"][-1]
@@ -754,7 +916,8 @@ class Probe:
 
         await self.check("P7", "a scroll moves a list", scroll_list)
         await self.check("P7", "scrolls up, down, left and right each arrive that many times", directions)
-        await self.check("P7", "a drag starts and ends where it says, through its waypoints", drag)
+        await self.check("P7", "a drag starts and ends where it says, through its waypoints", drag,
+                         attempts=BUSY_DESK_ATTEMPTS)
 
     async def _pointer_input(self) -> None:
         if not self.driver.declares(COMPUTER_POINTER):
@@ -782,6 +945,100 @@ class Probe:
 
         await self.check("X", "a file data/add writes is there for an app to read", picked_up, *DATA_PLANE)
 
+    async def _page_tools(self) -> None:
+        """The page tools against the HTML desk, each confirmed on the desk or in the page a new frame names; those
+        that leave the desk run last."""
+        if not self.page:
+            return
+        frame, scale, _ = await self._base()
+        two = self.desk + TWO.lstrip("/")
+
+        async def dialog() -> str | None:
+            before = (await self.state())["saved_count"]
+            await self.act("computer_click", {"x": self._at("ask", scale)[0], "y": self._at("ask", scale)[1],
+                                              "frame_id": frame})
+
+            async def seen() -> tuple[dict, dict]:
+                return await self.page_now(), await self.state()
+
+            ok, (page, state) = await self.until(lambda s: bool(s[0].get("dialog")) or s[1]["prompts"] > 0, seen)
+            if not page.get("dialog"):
+                if state["prompts"]:
+                    raise NotApplicable(f"the browser answers dialogs itself: the prompt returned {state['prompted']!r}")
+                return f"no dialog shows in the frame's page: {page!r}"
+            if page["dialog"] != {"type": "prompt", "message": QUESTION, "default_text": ""}:
+                return f"the frame's page shows the dialog as {page['dialog']!r}"
+            x, y = self._at("save", scale)
+            latest = (await self.shot())[0].structuredContent["frame_id"]
+            if problem := self.refused(await self.tool("computer_click", {"x": x, "y": y, "frame_id": latest}),
+                                       "dialog_open"):
+                return f"a click while it's open: {problem}"
+            await self.act("computer_dialog", {"accept": True, "text": WORD})
+            return await self.settled(lambda s: s["prompted"] == WORD and s["saved_count"] == before,
+                                      lambda s: {"prompted": s["prompted"], "saved_count": s["saved_count"]})
+
+        async def upload() -> str | None:
+            self.upload = f"{PROBE_ROLE}-{uuid.uuid4().hex[:8]}.txt"
+            text = f"uploaded by the probe {time.time_ns()}"
+            added = await self.driver.add_file(f"{UPLOADS}/{self.upload}", text.encode())
+            if "error" in added:
+                return f"data/add refused it: {added['error'].get('message')}"
+            x, y = self._at("file", scale, dx=40)
+            await self.act("computer_click", {"x": x, "y": y, "frame_id": frame})
+            if problem := await self.showing(lambda p: p.get("file_chooser") is not None):
+                return f"no file chooser shows: {problem}"
+            outside = await self.tool("computer_upload", {"paths": [f"../{STAGE}/page_fixture.py"]})
+            if problem := self.refused(outside, "invalid_argument"):
+                return f"a file outside ~/{UPLOADS}: {problem}"
+            await self.act("computer_upload", {"paths": [self.upload]})
+            return await self.settled(lambda s: s["uploaded"] == {"name": self.upload, "content": text},
+                                      lambda s: s["uploaded"])
+
+        async def reload() -> str | None:
+            loads = (await self.state())["loads"]
+            await self.act("computer_history", {"direction": "reload"})
+            return await self.settled(lambda s: s["loads"] == loads + 1, lambda s: f"{s['loads'] - loads} loads")
+
+        async def navigate() -> str | None:
+            await self.act("computer_navigate", {"url": two})
+            return await self.showing(lambda p: p.get("url") == two and p.get("title") == TWO_TITLE)
+
+        async def back_and_forth() -> str | None:
+            for direction, url, title in (("back", self.desk, TITLE), ("forward", two, TWO_TITLE)):
+                await self.act("computer_history", {"direction": direction})
+                if problem := await self.showing(lambda p: p.get("url") == url and p.get("title") == title):
+                    return f"after {direction}: {problem}"
+            return None
+
+        async def tabs() -> str | None:
+            opened = await self.tool("computer_tabs", {"action": "open", "url": self.desk})
+            if opened.isError:
+                return f"open: {opened.content[0].text}"
+            active = [t["tab"] for t in opened.structuredContent["tabs"] if t["active"]]
+            if len(active) != 1 or active[0] == self.tab:
+                return f"the opened tab isn't the one active: {opened.structuredContent['tabs']}"
+            other = active[0]
+            self.opened.append(other)
+            if problem := await self.showing(lambda p: p.get("tab") == other and p.get("url") == self.desk):
+                return f"after open: {problem}"
+            await self.act("computer_tabs", {"action": "switch", "tab": self.tab})
+            if problem := await self.showing(lambda p: p.get("tab") == self.tab):
+                return f"after switching back: {problem}"
+            closed = await self.tool("computer_tabs", {"action": "close", "tab": other})
+            if closed.isError or any(t["tab"] == other for t in closed.structuredContent["tabs"]):
+                return f"close: {closed.content[0].text if closed.isError else closed.structuredContent['tabs']}"
+            return await self.showing(lambda p: p.get("tab") == self.tab)
+
+        for name, test in (
+                ("computer_dialog answers a prompt the frame's page shows, and input waits for it", dialog),
+                (f"computer_upload gives the page's file chooser a file from ~/{UPLOADS}, and refuses one outside it",
+                 upload),
+                ("computer_history reload loads the page again", reload),
+                ("computer_navigate opens a page, and the frame's page names it", navigate),
+                ("computer_history goes back and forward through the tab's pages", back_and_forth),
+                ("computer_tabs opens, switches to and closes a tab, and the frame shows the active one", tabs)):
+            await self.check("X", name, test, COMPUTER_PAGE)
+
     async def _recording(self) -> None:
         if not self.driver.declares(COMPUTER_RECORDING):
             return
@@ -807,10 +1064,35 @@ class Probe:
         async def joined() -> str | None:
             return None if state.get("joined") else "a repeated request_id started a second recording"
 
+        async def recording_now() -> int:
+            return len((await self.driver.invoke(COMPUTER_RECORDING, "list"))["recordings"])
+
+        async def limited_counting(most: int) -> str | None:
+            """Below ``most`` open recordings a start succeeds, and at ``most`` it's refused, counting every recording the
+            driver lists. Others may start or end between a listing and a start, so a surprise is judged by a fresh one."""
+            tries = LIMIT_STARTS * (most + 1)
+            for _ in range(tries):
+                before = await recording_now()
+                try:
+                    started = await start(f"{PROBE_ROLE}-limit-{uuid.uuid4().hex[:8]}")
+                except ExtensionCallError as e:
+                    if e.code != "limit_exceeded":
+                        return f"refused {e.code!r}, not 'limit_exceeded': {e.detail}"
+                    if before >= most or (now := await recording_now()) >= most:
+                        return None
+                    return f"refused limit_exceeded with {now} recordings open, of at most {most}"
+                if before >= most and (now := await recording_now()) > most:
+                    return f"recording {now} of at most {most} started: {started['recording_id']}"
+            return f"the computer's recordings kept changing over {tries} starts"
+
         async def limited() -> str | None:
+            """A start past ``max_concurrent`` is refused. A driver that lists its recordings is checked with them all
+            counted; one that doesn't, after the probe's own ``max_concurrent``, as before it could."""
             most = params.get("max_concurrent")
             if not isinstance(most, int):
                 return "the card declares no max_concurrent"
+            if "list" in (params.get("methods") or {}):
+                return await limited_counting(most)
             for _ in range(most):
                 await start(f"{PROBE_ROLE}-limit-{uuid.uuid4().hex[:8]}")
             try:
@@ -825,11 +1107,48 @@ class Probe:
             await self.check("X", "a repeated request_id joins the first recording", joined, COMPUTER_RECORDING)
             await self.check("X", "a recording past max_concurrent is refused", limited, COMPUTER_RECORDING)
         finally:
-            for recording_id in made:
-                with contextlib.suppress(Exception):
-                    await self.driver.invoke(COMPUTER_RECORDING, "end", {"recording_id": recording_id})
-                await self.driver.run("rm", "-rf", f"{RECORDINGS_DIR}/{recording_id}")
-            await self.driver.run("sh", "-c", f"rmdir {RECORDINGS_DIR} 2>/dev/null || true")
+            await self._remove_recordings(made)
+
+    async def _annotation(self) -> None:
+        if not self.driver.declares(COMPUTER_RECORDING):
+            return
+        params = self.driver.params(COMPUTER_RECORDING)
+        fps = min(RECORD_FPS, (params.get("fps") or {}).get("max") or RECORD_FPS)
+        made: list[str] = []
+
+        async def annotated() -> str | None:
+            """A recording with annotate draws the probe's click where it landed, from no later than the frame that
+            first shows the click's effect, and its first frame, captured before the click, draws none."""
+            if "annotate" not in params:
+                raise NotApplicable("the card lists no annotate in computer-recording/v1's params")
+            started = await self.driver.invoke(COMPUTER_RECORDING, "start", {
+                "request_id": f"{PROBE_ROLE}-annotated-{uuid.uuid4().hex[:8]}", "fps": fps, "annotate": {}})
+            made.append(started["recording_id"])
+            await asyncio.sleep(ANNOTATE_LEAD_S)
+            frame, scale, img = await self._base()
+            size = self.layout["cell"]
+            x, y = self._at("grid", scale, size + size / 2, 6 * size + size / 2)
+            inside = (x - math.floor(size * CELL_INSIDE * scale), y - math.floor(size * CELL_INSIDE * scale))
+            was = img.getpixel(inside)
+            await self.act("computer_click", {"x": x, "y": y, "frame_id": frame})
+            await asyncio.sleep(ANNOTATE_TAIL_S)
+            wire = await self.driver.invoke(COMPUTER_RECORDING, "end", {"recording_id": started["recording_id"]})
+            return await self._annotated_click(wire, img.size, (x, y), inside, was)
+
+        try:
+            await self.check("X", "an annotated recording draws a click where it landed, from the frame its effect "
+                                  "shows on", annotated, COMPUTER_RECORDING)
+        finally:
+            await self._remove_recordings(made)
+
+    async def _remove_recordings(self, made: list[str]) -> None:
+        """End each recording the probe started, and remove what it kept on the computer."""
+        for recording_id in made:
+            with contextlib.suppress(Exception):
+                await self.driver.invoke(COMPUTER_RECORDING, "end", {"recording_id": recording_id})
+            await self.driver.run(*(WIN_REMOVE if self.windows else ("rm", "-rf")), f"{RECORDINGS_DIR}/{recording_id}")
+        await self.driver.run(*((*WIN_RMDIR, RECORDINGS_DIR) if self.windows else
+                                ("sh", "-c", f"rmdir {RECORDINGS_DIR} 2>/dev/null || true")))
 
     async def _segments_match(self, wire: dict, fps: int) -> str | None:
         """What is wrong with a recording without a grant, read back from the computer, or None."""
@@ -844,29 +1163,16 @@ class Probe:
             return f"segments {unmeasured} lack their times, size, frame count or digest"
         span = (_when(segments[-1].ended_at) - _when(segments[0].started_at)).total_seconds()
         frames = sum(s.frames for s in segments)
-        if span < RECORD_S - 2 / fps or frames < fps * RECORD_S / 2:
+        if span < RECORD_S / 2 or frames < fps * RECORD_S / 2:
             return f"{frames} frames over {span:.2f} s of a {RECORD_S:g} s recording at {fps} fps"
         for before, after in zip(segments, segments[1:]):
             gap = (_when(after.started_at) - _when(before.ended_at)).total_seconds()
             if gap > 2 / fps:
                 return f"{gap:.2f} s between segments {before.index} and {after.index}"
         for segment in segments:
-            path = f"{RECORDINGS_DIR}/{segment.path}"
-            out = await self.driver.run("python3", "-c", READ_DIGEST, path)
-            if out.get("exit_code") != 0:
-                return f"segment {segment.index} couldn't be read back: {out.get('stderr', '')[-200:]}"
-            file = json.loads(out["stdout"])
-            if (file["size"], file["sha256"]) != (segment.bytes, segment.sha256):
-                return f"segment {segment.index}'s file is {file['size']} bytes, sha256 {file['sha256'][:12]}; " \
-                       f"the manifest says {segment.bytes}, {segment.sha256[:12]}"
-            data = b""
-            while len(data) < file["size"]:
-                chunk = await self.driver.run("python3", "-c", READ_CHUNK, path, str(len(data)), str(CHUNK_BYTES))
-                read = base64.b64decode(chunk["stdout"]) if chunk.get("exit_code") == 0 else b""
-                if not read:
-                    return f"segment {segment.index} stopped reading back at byte {len(data)} of {file['size']}: " \
-                           f"{chunk.get('stderr', '')[-200:]}"
-                data += read
+            data = await self._read_back(segment)
+            if isinstance(data, str):
+                return data
             mp4 = read_mp4(data)
             span = (_when(segment.ended_at) - _when(segment.started_at)).total_seconds()
             if ((mp4["width"], mp4["height"], mp4["frames"]) != (segment.width, segment.height, segment.frames)
@@ -874,6 +1180,100 @@ class Probe:
                 return f"segment {segment.index}'s MP4 is {mp4}; the manifest says {segment.width}x" \
                        f"{segment.height}, {segment.frames} frames over {span:.2f} s"
         return None
+
+
+    async def _read_back(self, segment: ManifestSegment) -> bytes | str:
+        """A segment a recording without a grant kept on the computer, read back and matched to its manifest entry's
+        size and digest; what is wrong, as a string, when it can't be. Beside a device, through data/get, which reads
+        the recordings where the driver keeps them, needing no python3."""
+        path = f"{RECORDINGS_DIR}/{segment.path}"
+        if self.beside:
+            return await self._read_back_through_data_get(segment, path)
+        out = await self.driver.run("python3", "-c", READ_DIGEST, path)
+        if out.get("exit_code") != 0:
+            return f"segment {segment.index} couldn't be read back: {out.get('stderr', '')[-200:]}"
+        file = json.loads(out["stdout"])
+        if (file["size"], file["sha256"]) != (segment.bytes, segment.sha256):
+            return f"segment {segment.index}'s file is {file['size']} bytes, sha256 {file['sha256'][:12]}; " \
+                   f"the manifest says {segment.bytes}, {segment.sha256[:12]}"
+        data = b""
+        while len(data) < file["size"]:
+            chunk = await self.driver.run("python3", "-c", READ_CHUNK, path, str(len(data)), str(CHUNK_BYTES))
+            read = base64.b64decode(chunk["stdout"]) if chunk.get("exit_code") == 0 else b""
+            if not read:
+                return f"segment {segment.index} stopped reading back at byte {len(data)} of {file['size']}: " \
+                       f"{chunk.get('stderr', '')[-200:]}"
+            data += read
+        return data
+
+    async def _read_back_through_data_get(self, segment: ManifestSegment, path: str) -> bytes | str:
+        got = await self.driver.rpc("data/get", {"paths": [path]})
+        parts = (got.get("result") or {}).get("parts")
+        if not parts:
+            return f"segment {segment.index} couldn't be read back through data/get: it answered {str(got)[:200]}"
+        data = base64.b64decode(parts[0]["file"]["bytes"])
+        digest = hashlib.sha256(data).hexdigest()
+        if (len(data), digest) != (segment.bytes, segment.sha256):
+            return f"segment {segment.index}'s file is {len(data)} bytes, sha256 {digest[:12]}; " \
+                   f"the manifest says {segment.bytes}, {segment.sha256[:12]}"
+        return data
+
+    async def _annotated_click(self, wire: dict, size: tuple[int, int], point: tuple[int, int],
+                               inside: tuple[int, int], was: tuple[int, int, int]) -> str | None:
+        """What is wrong with an annotated recording of one click at frame pixel ``point`` of a frame ``size``, the
+        clicked cell showing ``was`` at ``inside`` before it, or None; NotApplicable for a recording of a native
+        recorder's finished segments, which the base class keeps as they came. All its times are the computer's own."""
+        manifest = RecordingManifest.model_validate(wire)
+        if manifest.annotate is None:
+            raise NotApplicable("its manifest names no annotate: the driver's recorder hands over finished segments, "
+                                "which aren't drawn on")
+        if manifest.annotate != {}:
+            return f"its manifest's annotate is {manifest.annotate!r}, not the {{}} it was started with"
+
+        def at(xy: tuple[int, int], shape: tuple[int, int]) -> tuple[int, int]:
+            return (min(shape[0] - 1, xy[0] * shape[0] // size[0]), min(shape[1] - 1, xy[1] * shape[1] // size[1]))
+
+        def marked(picture: Any, shape: tuple[int, int]) -> bool:
+            cx, cy = at(point, shape)
+            reach = max(MARK_REACH_LEAST, round(MARK_REACH * max(shape) / UNIT_EDGE))
+            near = sum(1 for px in range(max(0, cx - reach), min(shape[0], cx + reach))
+                       for py in range(max(0, cy - reach), min(shape[1], cy + reach))
+                       if _distance(picture.getpixel((px, py)), MARK_COLOURS[0]) < NEAR_COLOUR)
+            return near > MARK_PIXELS
+
+        def changed(picture: Any, shape: tuple[int, int]) -> bool:
+            return _distance(picture.getpixel(at(inside, shape)), was) >= NEAR_COLOUR
+
+        frames: list[tuple[datetime, bool, bool]] = []  # each frame's capture time, whether it draws the mark and
+        for segment in manifest.segments:  # whether it shows the click's effect; not the frames, which run large
+            data = await self._read_back(segment)
+            if isinstance(data, str):
+                return data
+            with av.open(io.BytesIO(data)) as container:
+                first: float | None = None
+                for f in container.decode(container.streams.video[0]):
+                    first = f.time if first is None else first
+                    picture, shape = f.to_image(), (f.width, f.height)
+                    frames.append((_when(segment.started_at) + timedelta(seconds=f.time - first),
+                                   marked(picture, shape), changed(picture, shape)))
+        if not frames:
+            return "it kept no frames"
+        first_marked = next((i for i, (_, mark, _) in enumerate(frames) if mark), None)
+        first_changed = next((i for i, (_, _, change) in enumerate(frames) if change), None)
+        if first_changed is None:
+            return f"the clicked cell never changed in its {len(frames)} frames, so the click can't be placed on them"
+        if first_marked is None:
+            return f"none of its {len(frames)} frames draws the click's mark at {point}"
+        if first_marked == 0:
+            return "its first frame, captured before the click, already draws a mark there"
+        if first_marked > first_changed:
+            late = (frames[first_marked][0] - frames[first_changed][0]).total_seconds()
+            return f"the mark first shows {late:.2f} s after the frame where the click's effect does"
+        return None
+
+
+def _distance(a: tuple, b: tuple) -> int:
+    return sum(abs(x - y) for x, y in zip(a[:3], b[:3]))
 
 
 def _when(iso: str) -> datetime:

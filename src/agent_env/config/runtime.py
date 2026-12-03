@@ -24,6 +24,11 @@ AGENT_ENV_FIXTURE_PREFIX (default ""): prepends <prefix>/ to the keys of artifac
 objects, image builds, env and agent snapshots, changelogs, default agent and judge
 trajectories, verifier outputs and the A2A validator's fixtures, so a fresh control-plane
 backend can write without colliding with existing objects in a shared store. Empty in prod.
+
+AGENT_ENV_COMPUTER_IMAGE_MIRROR (default ""): a registry repository, read anonymously, holding composed computer images
+under their keys and the composer's own digest, as ``ghcr.io/org/computers``. A compose that finds no image of a key in the
+env's image store copies the mirror's into it instead of building it. CI sets it so its runners share the images main
+built.
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ from agent_env.config.provenance import (
 if TYPE_CHECKING:
     from pymongo.database import Database
 
+    from agent_env.config.model_pricing import PriceSource
     from agent_env.store.document_store import DocumentStore, LocalSqliteDocumentStore
     from agent_env.store.image_store import ImageStore
     from agent_env.store.object_store import ObjectStore
@@ -96,6 +102,15 @@ def _validated_a2a_agent_id(value: object, source: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{source} must be a non-empty string A2A agent id, got {value!r}")
     return value
+
+
+_TRAJECTORIES_CONFIG_SECTION = "trajectories"
+
+
+def _validated_trajectory_formats(value: object, source: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(format, str) and format.strip() for format in value):
+        raise ConfigError(f"{source} must be a list of trajectory format names, such as [\"atif/1\"], got {value!r}")
+    return tuple(value)
 
 
 def _validated_env_id(value: object, source: str) -> str:
@@ -158,6 +173,8 @@ RESOLVED_KEYS: tuple[ResolvedKey, ...] = (
     *(ResolvedKey((_ENVS_CONFIG_SECTION, name), field=name, default=env_id,
                   default_label="built-in default in config.runtime")
       for name, env_id in _DEFAULT_ENV_IDS.items()),
+    ResolvedKey((_TRAJECTORIES_CONFIG_SECTION, "formats"), default=(),
+                default_label="built-in default in config.runtime: none, native only"),
 )
 _KEY_BY_NAME = {key.name: key for key in RESOLVED_KEYS}
 
@@ -226,6 +243,9 @@ class Config:
     fixture_prefix: str = field(
         default_factory=lambda: os.getenv("AGENT_ENV_FIXTURE_PREFIX", "")
     )
+    computer_image_mirror: str = field(
+        default_factory=lambda: os.getenv("AGENT_ENV_COMPUTER_IMAGE_MIRROR", "")
+    )
     agent_sandbox_mode: str = field(
         default_factory=lambda: os.getenv("AGENT_SANDBOX_MODE") or _default_sandbox_mode()
     )
@@ -259,6 +279,9 @@ class Config:
     _model_cfg: Optional[model_config.ModelConfig] = field(default=None, repr=False, compare=False)
     _runner: Optional[Any] = field(default=None, repr=False, compare=False)
     _runner_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
+    # Where model usage is priced, once built: the [model_prices] source chained before LiteLLM's map, or the map alone.
+    _model_prices: Optional[PriceSource] = field(default=None, repr=False, compare=False)
+    _model_prices_lock: Any = field(default_factory=threading.Lock, repr=False, compare=False)
     _registries: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _plugin_failures: PluginFailures = field(default_factory=PluginFailures, repr=False, compare=False)
 
@@ -418,6 +441,18 @@ class Config:
             return _validated_human_a2a_url(resolved, key.file_label)
         raise ConfigError(f"No human-A2A URL configured: set [{_HUMAN_A2A_CONFIG_SECTION}] {_HUMAN_A2A_CONFIG_KEY} or AGENT_ENV_HUMAN_A2A_URL")
 
+    def get_trajectory_formats(self) -> tuple[str, ...]:
+        """The trajectory formats beside native a run prescribes to each agent whose trajectory it reads:
+        ``[trajectories] formats`` in config.toml, else none, so agents build native only."""
+        key = _KEY_BY_NAME[f"{_TRAJECTORIES_CONFIG_SECTION}.formats"]
+        for layer in self.key_candidates(key):
+            if layer.kind == KIND_DEFAULT:
+                return tuple(layer.raw)
+            self.section(_TRAJECTORIES_CONFIG_SECTION)
+            resolved = config_loader.interpolate(layer.raw, secret_resolver=self._resolve_secret)
+            return _validated_trajectory_formats(resolved, key.file_label)
+        return ()
+
     def get_default_env_id(self, name: str) -> str:
         """The default infra env id ``name`` (``default_gateway_env_id``, ``default_service_db_env_id`` or
         ``default_website_browser_env_id``): one set in code > ``[envs] <name>`` in config.toml > the built-in id."""
@@ -456,6 +491,21 @@ class Config:
     def get_model_for_role(self, role: str, *, or_default: bool = True) -> str | None:
         return self._model_config().model_for_role(role, or_default=or_default)
 
+    def resolve_model(
+        self,
+        role: model_config.ModelRole,
+        *,
+        step_params: str | None = None,
+        run: str | None = None,
+        step: str | None = None,
+        agent: str | None = None,
+    ) -> model_config.ResolvedModel:
+        """``role``'s model for one step, falling back to this config's ``[model.roles]`` and default. ``[model]`` is
+        read only when no layer names a model, so a fallback the step doesn't use, such as an unset ``env:``
+        reference, can't fail it."""
+        return (model_config.named_model(role, step_params=step_params, run=run, step=step, agent=agent)
+                or model_config.config_model(role, self._model_config()))
+
     def get_model_params(self, overrides: dict | None = None) -> dict:
         params = dict(self._model_config().params)
         if overrides:
@@ -465,19 +515,20 @@ class Config:
     def get_model_headers(self, base_url: str | None) -> dict[str, str]:
         return self._model_config().headers_for(base_url, secret_resolver=self._resolve_secret)
 
+    def is_model_endpoint(self, url: str | None) -> bool:
+        return self._model_config().is_endpoint(url)
+
     def resolve_model_call(
         self,
         model: str,
         *,
         default_api_key: str | None = None,
         base_override: str | None = None,
-        model_overrides: dict[str, dict[str, str]] | None = None,
     ) -> model_config.ModelCallConfig:
         return self._model_config().resolve_call(
             model,
             default_api_key=default_api_key,
             base_override=base_override,
-            model_overrides=model_overrides,
             secret_resolver=self._resolve_secret,
         )
 
@@ -500,7 +551,7 @@ class Config:
     def get_document_store(self) -> "DocumentStore":
         """The control-plane document store (cached): an explicitly-set backend, else the one from
         ``AGENT_ENV_DOCUMENT_STORE`` / config.toml (``local`` → SQLite default). With namespace
-        routing on, ``@local`` documents and ``@local`` runs' records go to the ``@local`` namespace's
+        routing on, a local namespace's documents and its runs' records go to that namespace's
         own local store (``agent_env.store.routing``)."""
         from agent_env.store import routing
 
@@ -629,14 +680,14 @@ class Config:
     def _local_document_store_path(self) -> str:
         return str(state_root() / "document_store" / "documents.db")
 
-    def local_namespace_document_store(self) -> "LocalSqliteDocumentStore":
-        """The ``@local`` namespace's own document store, whether or not routing is on. Records about
-        ``@local`` entities, like the bundle ledger, live beside them here and never reach a configured
-        store. Building it creates nothing; its first write creates the file."""
-        return self._local_store("document")
+    def local_namespace_document_store(self, namespace: str = "local") -> "LocalSqliteDocumentStore":
+        """A local namespace's own document store, ``@local``'s unless ``namespace`` names another, whether or not
+        routing is on. Records about its entities, like the bundle ledger, live beside them here and never reach a
+        configured store. Building it creates nothing; its first write creates the file."""
+        return self._local_store("document", namespace)
 
-    def _local_namespace_document_store_path(self) -> str:
-        return str(state_root() / "document_store" / "local.db")
+    def _local_namespace_document_store_path(self, namespace: str = "local") -> str:
+        return str(state_root() / "document_store" / f"{namespace}.db")
 
     def _document(self) -> config_snapshot.Snapshot:
         """The document this Config reads, resolved on first use and kept.
@@ -653,6 +704,10 @@ class Config:
     def section(self, *names: str) -> Mapping[str, Any]:
         """The config table at ``names``: ``{}`` when absent, an error when mis-shaped."""
         return self._document().section(*names)
+
+    def config_found_by(self) -> str:
+        """How the config file this Config reads was found (``loader.discover_config``), never its path."""
+        return self._document().found_by
 
     def config_path(self) -> Optional[Path]:
         """The config.toml this Config resolves against. The process resolves one document,
@@ -717,22 +772,27 @@ class Config:
             return
         store = routing.object_store_holding(object_url, configured, local)
         if is_local_id(entity_id) and store is not local:
-            raise ValueError(f"{entity_id!r} is an @local id, so its objects go to the local object store, not {object_url!r}")
+            raise ValueError(f"{entity_id!r} is a local id, so its objects go to the local object store, not {object_url!r}")
         if not is_local_id(entity_id) and store is local:
-            raise ValueError(f"{entity_id!r} is not an @local id, so its objects go to the configured object store, not {object_url!r}")
+            raise ValueError(f"{entity_id!r} is not a local id, so its objects go to the configured object store, not {object_url!r}")
         if store is configured:
             routing.refuse_in_local_run(f"a write to {object_url!r}")
 
     def check_local_run_write(self, entity_id: str) -> None:
-        """Refuse writing bare-id ``entity_id`` while an ``@local`` task runs where a configured store
-        isn't the per-user one: the write would land in a shared store."""
+        """Refuse writing ``entity_id`` where ``local_run_refuses_write`` says so."""
+        from agent_env.store import routing
+
+        if self.local_run_refuses_write(entity_id):
+            routing.refuse_in_local_run(f"writing {entity_id!r}")
+
+    def local_run_refuses_write(self, entity_id: str) -> bool:
+        """Whether writing bare-id ``entity_id`` now is refused: an ``@local`` task runs where a configured store isn't
+        the per-user one, so the write would land in a shared store."""
         from agent_env.store import routing
         from agent_env.store.ids import is_local_id
 
-        if not routing.in_local_run() or is_local_id(entity_id):
-            return
-        if any(self._namespace_stores(kind)[1] is not None for kind in ("document", "object", "image")):
-            routing.refuse_in_local_run(f"writing {entity_id!r}")
+        return routing.in_local_run() and not is_local_id(entity_id) and any(
+            self._namespace_stores(kind)[1] is not None for kind in ("document", "object", "image"))
 
     def _configured_object_store(self) -> ObjectStore:
         if self._object_store is None:
@@ -832,27 +892,33 @@ class Config:
             "hosted registry (and unset AGENT_ENV_IMAGE_STORE, which overrides it)"
         )
 
-    def _local_store(self, kind: str) -> Any:
-        """The store of ``kind`` the ``@local`` namespace lives in. Documents get a file of their own
-        beside the default local store's, so neither ever holds the other's documents; objects and
+    def _local_store(self, kind: str, namespace: str = "local") -> Any:
+        """The store of ``kind`` the local ``namespace`` lives in. Each namespace's documents get a file of their own
+        beside the default local store's, so none ever holds another's documents; objects and
         images use the per-user object store and local registry, whose urls and repositories already
         say whose they are."""
         from agent_env.store.document_store import DocumentStore
         from agent_env.store.image_store import ImageStore
         from agent_env.store.object_store import ObjectStore
 
+        key = f"document:{namespace}" if kind == "document" else kind
         with self._routing_lock:
-            if kind not in self._local_stores:
+            if key not in self._local_stores:
                 if kind == "document":
                     section, abc = {
                         "impl": "agent_env.store.routing:LocalNamespaceDocumentStore",
-                        "config": {"path": self._local_namespace_document_store_path()},
+                        "config": {"path": self._local_namespace_document_store_path(namespace), "namespace": namespace},
                     }, DocumentStore
                 else:
                     alias, abc = {"object": (self._object_alias, ObjectStore), "image": (self._image_alias, ImageStore)}[kind]
                     section = alias(_STORE_BACKEND_LOCAL)
-                self._local_stores[kind] = config_loader.build_store(section, abc, secret_resolver=self._resolve_secret)
-            return self._local_stores[kind]
+                self._local_stores[key] = config_loader.build_store(section, abc, secret_resolver=self._resolve_secret)
+            return self._local_stores[key]
+
+    def _namespace_document_stores(self) -> dict[str, Any]:
+        from agent_env.store.ids import LOCAL_NAMESPACES
+
+        return {namespace: self._local_store("document", namespace) for namespace in LOCAL_NAMESPACES}
 
     def _namespace_stores(self, kind: str) -> tuple[Any, Any]:
         """The configured store of ``kind`` and, under namespace routing, the ``@local`` namespace's
@@ -882,7 +948,8 @@ class Config:
 
         local = self._local_store(kind)
         if kind == "document":
-            same = isinstance(configured, LocalSqliteDocumentStore) and configured.path.resolve() == local.path.resolve()
+            same = isinstance(configured, LocalSqliteDocumentStore) and configured.path.resolve() in {
+                store.path.resolve() for store in self._namespace_document_stores().values()}
         elif kind == "object":
             same = isinstance(configured, LocalFilesystemObjectStore) and configured.root.resolve() == local.root.resolve()
         else:
@@ -893,22 +960,21 @@ class Config:
 
     def _routed(self, kind: str, configured: Any) -> Any:
         """``configured`` wrapped by namespace routing, or ``configured`` itself when it already is
-        the ``@local`` namespace's store."""
+        the local namespaces' store."""
         from agent_env.store import routing
 
         local = self._separate_local_store(kind, configured)
         if local is None:
             if kind == "document":
-                raise ConfigError(
-                    f"{self._local_namespace_document_store_path()} is kept for @local documents; "
-                    "point [stores.document] somewhere else"
-                )
+                namespace, kept = next((namespace, store) for namespace, store in self._namespace_document_stores().items()
+                                       if store.path.resolve() == configured.path.resolve())
+                raise ConfigError(f"{kept.path} is kept for @{namespace} documents; point [stores.document] somewhere else")
             return configured
         with self._routing_lock:
             routed = self._routed_stores.get(kind)
             if routed is None or routed.configured is not configured:
                 if kind == "document":
-                    routed = routing.RoutingDocumentStore(configured, local, local.path)
+                    routed = routing.RoutingDocumentStore(configured, self._namespace_document_stores())
                 elif kind == "object":
                     routed = routing.LocalRunObjectStore(configured, local)
                 else:
@@ -928,6 +994,30 @@ class Config:
     def set_runner(self, runner) -> None:
         """Install an explicit runner; get_runner() then returns it verbatim."""
         self._runner = runner
+
+    def get_model_prices(self) -> PriceSource:
+        """Where model usage is priced (cached, so a source that raises warns once): the source ``[model_prices]`` names, then
+        LiteLLM's map, as one ``PriceChain``; the map alone without the table, or, with a warning, when the source
+        can't be built, so pricing never fails for it."""
+        if self._model_prices is None:
+            with self._model_prices_lock:
+                if self._model_prices is None:
+                    self._model_prices = self._build_model_prices()
+        return self._model_prices
+
+    def _build_model_prices(self) -> PriceSource:
+        from agent_env.config import loader as _loader
+        from agent_env.config.model_pricing import PriceChain, PriceSource, litellm_prices
+
+        section = self.section("model_prices")
+        if not section:
+            return litellm_prices()
+        try:
+            source = _loader.build_store(dict(section), PriceSource, secret_resolver=self._resolve_secret)
+        except Exception as error:
+            logger.warning("[model_prices] can't be built, so usage is priced from LiteLLM's map alone: %s", error)
+            return litellm_prices()
+        return PriceChain((source, litellm_prices()))
 
     def _build_default_runner(self):
         from agent_env.config import loader as _loader
@@ -1105,6 +1195,12 @@ def run_env_ids(user_overrides: Mapping[str, Any]) -> Iterator[None]:
         yield
     finally:
         _RUN_ENV_IDS.reset(token)
+
+
+def infra_env_ids(config: Config) -> tuple[str, ...]:
+    """The infra envs a deploy runs on, the run's overrides of them applied: the gateway, the service-db and the
+    website browser."""
+    return gateway_env_id(config), service_db_env_id(config), website_browser_env_id(config)
 
 
 def gateway_env_id(config: Config) -> str:

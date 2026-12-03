@@ -52,9 +52,29 @@ terminal state, `completed`, `failed` or `canceled`. Your `run()` is one turn.
   Its parts become the task's status message, with `usage` as a data part; a failure adds
   `{error_type, error_code, error_message}`. A success needs at least one part, and `builder().failed(...)` adds no
   text part, so add one.
+- **Usage:** when the runtime counts prompt-cache tokens, put them in `Usage`'s `cache_read_tokens` and
+  `cache_write_tokens`, not `provider_details`, and set `input_includes_cache` to whether `input_tokens` counts them
+  (`None` when it can't tell). Set it per call: through a gateway it depends on the model behind it. Where the runtime
+  hands back a model response's own usage, `Usage.from_model_response` reads it. A call that came back with no usage,
+  as a streamed answer through some gateways does, leaves the counts unset rather than zero and is counted in
+  `provider_details.unreported_calls`. Report the turn's usage, never the session's: a CLI that resumes a session can
+  report the session's totals, as Claude Code's `modelUsage` and `total_cost_usd` do, so count the turn as the
+  difference from the session's totals before it, and check that it covers every call the turn made, subagents'
+  included (Claude Code's `result` events count only the main agent's). A cost the runtime couldn't price is unset,
+  never 0. When the runtime knows each call's model, give the turn's counts by model in `Usage.models` on every turn
+  (Claude Code from `modelUsage`, Gemini from its proxy's calls, OpenCode and Letta Code from the shared relay, which
+  reads each request's model, Codex from each thread's rollout, Hermes from the model its calls named): one `ModelUsage`
+  per model, covering every call the turn counted, a call it can't name under the configured model, so the host prices
+  a subagent or side call on another model at that model's rate. Code that sets these fields needs a
+  `requirements.txt` protocol floor at the first release that has them.
 - **Errors:** `agent_error`, the default, means the agent tried and failed; `infra_error` means the run couldn't
   happen, and agent-env may retry it. An exception that escapes `run()` becomes an opaque `infra_error`, its text
-  never sent.
+  never sent. prompt_agent fails its step on either. always_on goes on past an `agent_error` turn, which ends only
+  its wake (three in a row end the run), and judges the whole run, the failed turns counted against the agent: an
+  `infra_error` turn ends the run and fails the step once the run is recorded (`AgentTurnInfraError`), so no verifier
+  grades it. always_on's default `retry_config`, which a task's own replaces, redoes a failed step once from its env
+  deploy, whatever failed it. So a failure that may be the model's (a limit it ran into, a refusal, a malformed call)
+  is an `agent_error`, not an `infra_error`.
 - **Context and sessions:** turns of one `context_id` run one at a time; different contexts run concurrently, and the
   validator relies on it, so don't serialize them. Return your runtime's conversation id as `session_ref` and the next
   turn in that context gets it back; bind it before the runtime starts, so a live trajectory read or a mid-turn
@@ -120,8 +140,9 @@ Reference: `enable(MCP_CONFIG_V1, ...)`, and `claude_bridge.py` where it builds 
 ### `cdp-config/v1`, `/ext/cdp-config`
 
 For an agent that drives a browser itself. A browser reaches the agent as an endpoint `{name, http_url, ws_url,
-headers?, metadata?}` sent to `add`, and adding a name again replaces it; nothing in agent-env sends one yet (the
-`browser_connect_cdp` task step will). The SDK implements `add`, `list` and `remove`, and passes the endpoints in
+headers?, metadata?}` sent to `add`, and adding a name again replaces it. The `browser_connect_cdp` task step sends
+one, `chromium` by default, with `metadata {browser}`. A reset ends the address, so a task runs `browser_connect_cdp`
+again after `reset_env`, or gives the turn a `retry_config` that reruns it. The SDK implements `add`, `list` and `remove`, and passes the endpoints in
 `request.cdp_endpoints` every turn. Take yours with `request.cdp_endpoint()`, or `request.cdp_endpoint(name)` when
 the task gives several, and connect afresh each turn, since an address can change between turns. With no endpoint, or
 several and no name, it fails the turn as an `infra_error` (`cdp.no_endpoint`, `cdp.ambiguous`), so the agent never
@@ -133,10 +154,31 @@ every exception.
 agent-env reads what the agent did, and verifiers grade it. Call `request.trajectory.set_format(...)`, then append
 each native event as it happens; with `enable(TRAJECTORY_V1, live=True)` it can be read while the turn runs. The SDK
 serves the reads; bind `get.context` and `get.context_objects` to serve a whole conversation from your own record.
+`native="<format id>"` in that `enable` declares the format: the card lists it as `formats`, `native` and `default`,
+a read naming any other format is refused before your handlers run, and the log and a returned `native_trajectory`
+must be in it. It needs a protocol floor that has `native`. A context read you bind names the format it serves as
+`format` in its response. `atif=<adapter class>` there, an `@atif_adapter` class for that native format, has the SDK
+serve `atif/1` too, built from your log as you append it: write the adapter (`agentenv_protocol.atif`, its
+`PROFILE.md`), feed records that aren't in the native log, such as hooks' notes, with
+`request.trajectory.aux(name, record)`, and append or return a native trajectory, not both. Its reads leave out the
+secrets the SDK holds and is handed (the model key, write-only config, MCP and CDP credentials, grants); register any
+other with `self.register_secret(value)`, in `run` or later, and the SDK writes it `[redacted:<length>]` there.
 
 Reference: `enable(TRAJECTORY_V1, live=True, ...)`, `ClaudeCodeAgent.run` passing
-`event_callback=request.trajectory.append`, and `get_context_trajectory` / `upload_context_trajectory`. A runtime
-that only has a record at the end returns it with `native_trajectory(...)`: `agents/pi/pi_agent.py` `_result`.
+`event_callback=request.trajectory.append`, and `get_context_trajectory` / `upload_context_trajectory`. Its adapter,
+`claude_code_atif.py`, builds steps from stream-json with each message's time, usage and tools from the CLI's session
+transcript, which `claude_bridge.SessionTail` feeds as aux records only while `request.trajectory.builds_atif`. Codex's,
+`codex_atif.py`, builds them from the CLI's rollout alone, which `codex_rollout.RolloutTail` feeds; Gemini's,
+`gemini_atif.py`, from its session transcript (`gemini_transcript.SessionTail`) and the proxy's call records. Each
+bridge follows its tail with `tail_follow.following` (`utils/tail_follow`, which its image takes in `shared_sources.toml`
+and copies beside the bridge): read while the CLI runs and once more after it exits, a read in flight when the run ends
+fed rather than dropped. Letta Code's, OpenCode's and Antigravity's adapters take each model call from the turn's model
+relay instead, which their bridges build with `Calls(sink=...)` (`utils/model_relay`) and feed as `calls` aux: every
+call the CLI makes, its side calls', sub-agents' and refused ones' included, with its model, counts and times. The
+in-process runtimes feed what their SDK holds: pydantic-ai's its hooks' delegated runs and failed calls, OpenHands' its
+LLMs' per-call metrics, browser-use's the turn's run, pruned screenshots and compaction summaries; pi's and Hermes' build
+from native alone, Hermes' plugin recording what each call returned whole. A runtime that only has a record at the end
+appends it then, with `live=False`: `agents/browser-use/a2a_server.py`.
 
 ### `skill-config/v1`, `/ext/skill-config`
 
@@ -217,7 +259,9 @@ Use your own URI, not `urn:agentenv:*`. Reference: `packages/agentenv-protocol/e
    `request.config.timeout_seconds` with `request.mcp_servers` connected, records the trajectory, and returns a
    `TaskResult` with a `session_ref`. Replace `claude_bridge.py` with your runtime's bridge.
 4. **Map the model endpoint**: read `LITELLM_BASE_URL`, `LITELLM_API_KEY` and `LITELLM_EXTRA_HEADERS` and hand them
-   to your runtime, as `claude_bridge.py` `cli_env` does.
+   to your runtime, as `claude_bridge.py` `cli_env` does. `LITELLM_BASE_URL` comes as configured and may end in `/v1`
+   or not: a client that appends its own versioned path (Anthropic's `/v1/messages`) strips one trailing `/v1` first,
+   and one that wants the `/v1` root adds it unless it's there.
 5. **Add extensions** (Extensions): `mcp-config` and `trajectory` first, then every other one your runtime can
    honour. Keep `AGENT_CARD = app.state.agentenv_a2a.card` at the end of `a2a_server.py`.
 6. **Test it offline** with Starlette's `TestClient` and your runtime faked, as `tst/unit/agents/claude_code/` does:

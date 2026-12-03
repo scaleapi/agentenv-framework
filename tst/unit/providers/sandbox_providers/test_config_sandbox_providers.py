@@ -14,7 +14,9 @@ from agent_env.providers.sandbox_providers.coreweave.provider import CoreWeaveSa
 from agent_env.providers.sandbox_providers.daytona.config import Settings as DaytonaSettings
 from agent_env.providers.sandbox_providers.daytona.provider import DaytonaSandboxProvider
 from agent_env.providers.sandbox_providers.e2b.provider import E2BSandboxProvider
+from agent_env.providers.sandbox_providers.kosa8.provider import Kosa8SandboxProvider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandboxProvider
+from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandboxProvider
 from agent_env.providers.sandbox_providers.sail_vm.provider import SailVmSandboxProvider
 from agent_env.providers.sandbox_providers.sandbox import Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -203,6 +205,19 @@ def test_modal_builtins_accept_an_environment_name(monkeypatch, tmp_path, name):
     assert build_sandbox_provider(name)._environment_name == "rl-prod"
 
 
+def test_modal_vm_takes_a_region_and_an_idle_timeout_unset_by_default(monkeypatch, tmp_path):
+    cfg = _write_config(tmp_path, """
+        [sandbox.providers.modal_vm.config]
+        region = "us-west"
+        idle_timeout = 600
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+    provider = build_sandbox_provider("modal_vm")
+
+    assert (provider._region, provider._idle_timeout) == ("us-west", 600)
+    assert (ModalVmSandboxProvider()._region, ModalVmSandboxProvider()._idle_timeout) == (None, None)
+
+
 def test_e2b_builtin_receives_interpolated_key_and_versioned_base(monkeypatch, tmp_path):
     cfg = _write_config(tmp_path, """
         [sandbox.providers.e2b.config]
@@ -344,6 +359,33 @@ def test_boxd_missing_api_key_is_a_config_error(monkeypatch, tmp_path):
 
     with pytest.raises(ConfigError, match="requires a non-empty 'api_key'"):
         build_sandbox_provider("boxd")
+
+
+def test_kosa8_builtin_receives_interpolated_key_and_region(monkeypatch, tmp_path):
+    cfg = _write_config(tmp_path, """
+        [sandbox.providers.kosa8.config]
+        api_key = "env:KOSA8_TEST_API_KEY"
+        region = "eu"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+    monkeypatch.setenv("KOSA8_TEST_API_KEY", "resolved-test-key")
+
+    provider = build_sandbox_provider("kosa8")
+
+    assert isinstance(provider, Kosa8SandboxProvider)
+    assert provider._api._api_key == "resolved-test-key"
+    assert provider._region == "eu"
+
+
+def test_kosa8_missing_api_key_is_a_config_error(monkeypatch, tmp_path):
+    cfg = _write_config(tmp_path, """
+        [sandbox.providers.kosa8.config]
+        region = "eu"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+
+    with pytest.raises(ConfigError, match="requires a non-empty 'api_key'"):
+        build_sandbox_provider("kosa8")
 
 
 def test_coreweave_builtin_receives_an_interpolated_key(monkeypatch, tmp_path):

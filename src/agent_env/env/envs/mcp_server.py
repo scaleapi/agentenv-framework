@@ -21,7 +21,9 @@ from agent_env.store.ids import derive_id
 from agent_env.env import legacy_protocol
 from agent_env.env.envs._deployment import (
     as_builtin, builtin_provider_for, close_deployed, close_replaced, deploy_refusal, deploy_through_provider, host_staging_refusal,
-    file_parts, legacy_load_file, load_by_signed_url, plugin_provider_like_a_builtin, provider_or_class, staged_paths,
+    data_plane_headers, file_parts, legacy_load_file, load_by_signed_url, plugin_provider_like_a_builtin, provider_or_class,
+    reset_server_data, stack_layout_of,
+    staged_paths,
 )
 from agent_env.env.gateway import GatewayMode
 from agent_env.providers.sandbox_providers.sandbox import VmSandbox
@@ -136,6 +138,12 @@ class MCPServerEnv(Env):
         env._deployed = deployed
         return env
 
+    async def reset(self, deployed: DeployedEnv) -> None:
+        """Empty what loads put into the server, attached to ``deployed`` as a load is, so a task loads it again after;
+        NotImplementedError for one serving no reset, which takes no load either."""
+        if not await reset_server_data(await type(self).from_deployed_env(deployed), mcp=True):
+            raise NotImplementedError(f"MCP server '{self.environment_name}' serves no reset")
+
     async def close(self) -> None:
         await close_replaced(self)
         if self._env_provider is not None:
@@ -179,8 +187,10 @@ class MCPServerEnv(Env):
                 # reset_data previously took the client default (30s), tighter than the load it
                 # precedes -- dropping and recreating a large service's schemas can plausibly
                 # exceed that. Give it the same budget as the load it belongs to.
-                await protocol_v1.reset_data(base_url, timeout=timeout)
-                await protocol_v1.add_data(base_url, file_parts(environment_artifact, files, staged), timeout=timeout)
+                headers = data_plane_headers(self, base_url)
+                await protocol_v1.reset_data(base_url, timeout=timeout, headers=headers)
+                await protocol_v1.add_data(base_url, file_parts(environment_artifact, files, staged), timeout=timeout,
+                                           headers=headers)
             finally:
                 if folder is not None:
                     await self._remove_from_container(folder)
@@ -250,8 +260,7 @@ class MCPServerEnv(Env):
             # Stage on the disk-backed app dir, not /tmp (tmpfs/RAM): a large
             # artifact (github ~8GB) OOM-kills the copy under concurrent loads.
             # Random suffix avoids collisions between concurrent loads.
-            from agent_env.providers.env_providers.constants import GATEWAY_APP_DIR
-            stage_dir = f"{GATEWAY_APP_DIR}/_artifact_staging"
+            stage_dir = stack_layout_of(self._env_provider).artifact_staging_dir
             vm_temp_path = f"{stage_dir}/{self.environment_name}-{uuid.uuid4().hex[:8]}-{posixpath.basename(path)}"
             await self._sandbox.exec_script(f"mkdir -p {shlex.quote(stage_dir)}")
             await self._sandbox.load_object_file(file_artifact.object_url, vm_temp_path)
@@ -285,9 +294,9 @@ class MCPServerEnv(Env):
 
     async def _load_environment_artifact_legacy(self, file_artifact) -> None:
         container_path = await self._copy_artifact_into_container(file_artifact, file_artifact.filename)
-        await legacy_protocol.reset(
-            self._gateway_url, self.environment_name, container_path, max_retries=self._MCP_MAX_RETRIES
-        )
+        base_url = legacy_protocol.environment_base_url(self._gateway_url, self.environment_name, mcp=True)
+        await legacy_protocol.reset(self._gateway_url, self.environment_name, container_path,
+                                    max_retries=self._MCP_MAX_RETRIES, headers=data_plane_headers(self, base_url))
 
     async def validate(self, on_progress: Optional[Callable[[str], None]] = None) -> str:
         """Run the env validator task and return the task instance ID.

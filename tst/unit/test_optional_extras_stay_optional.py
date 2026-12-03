@@ -4,6 +4,7 @@ Each check runs in a subprocess that refuses every module only the extra install
 installs every extra, so installed state cannot show what an install without one would do."""
 
 import ast
+import functools
 import importlib.metadata
 import importlib.util
 import json
@@ -26,13 +27,15 @@ class Refuse(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, Refuse())
 """
 
-# Not core: the Sail and Smol providers, the OpenEnv server, NeMo Gym's resources server and the verl and SkyRL helpers
-# need their optional extras (and the verl agent loop verl itself, the SkyRL env and generator SkyRL), and the gateway
-# runs only in its container image, and the code runner is a script that reads its arguments on import.
+# Not core: the Sail and Smol providers, the OpenEnv server, NeMo Gym's resources server and the verl, SkyRL, Miles and
+# slime helpers, with the chat rows and episode the last two share, need their optional extras (and the verl agent loop
+# verl itself, the SkyRL env and generator SkyRL, the slime generate function slime), and the gateway runs only in its
+# container image, and the code runner is a script that reads its arguments on import.
 _NOT_CORE = (
     "agent_env.providers.sandbox_providers.sail_vm", "agent_env.providers.sandbox_providers.smol_vm",
     "agent_env.openenv", "agent_env.training.nemo_gym", "agent_env.training.verl", "agent_env.training.skyrl",
-    "agent_env.training.harness",
+    "agent_env.training.harness", "agent_env.training.miles", "agent_env.training.slime", "agent_env.training._chat",
+    "agent_env.training.tinker",
     "agent_env.env.gateway",
     "agent_env.task_step.task_steps.run_code_runner",
 )
@@ -113,13 +116,14 @@ except ConfigError as e:
 """
 
 
-def _closure(extras: frozenset[str]) -> set[str]:
-    """The distributions installing this package with ``extras`` pulls in."""
+@functools.cache
+def _closure(extras: frozenset[str], pruned: frozenset[str] = frozenset()) -> frozenset[str]:
+    """The distributions installing this package with ``extras`` pulls in, not reaching any through ``pruned``."""
     seen: set[tuple[str, frozenset[str]]] = set()
     pending = [(SELF, extras)]
     while pending:
         name, wanted = pending.pop()
-        if (name, wanted) in seen:
+        if (name, wanted) in seen or name in pruned:
             continue
         seen.add((name, wanted))
         try:
@@ -131,17 +135,29 @@ def _closure(extras: frozenset[str]) -> set[str]:
             marker = requirement.marker
             if marker is None or any(marker.evaluate({"extra": e}) for e in wanted | {""}):
                 pending.append((canonicalize_name(requirement.name), frozenset(requirement.extras)))
-    return {name for name, _ in seen} - {SELF}
+    return frozenset(name for name, _ in seen) - {SELF}
+
+
+def _named_by(extra: str) -> frozenset[str]:
+    """The distributions ``extra`` requires by name."""
+    named = set()
+    for line in importlib.metadata.requires(SELF) or []:
+        requirement = Requirement(line)
+        marker = requirement.marker
+        if marker is not None and marker.evaluate({"extra": extra}) and not marker.evaluate({"extra": ""}):
+            named.add(canonicalize_name(requirement.name))
+    return frozenset(named)
 
 
 def _only_in(extra: str) -> list[str]:
     """Module paths the extra installs and neither a core install nor any other extra does, but for an extra that
     includes it (``trl`` includes ``openenv``): a distribution two extras share (grpcio, for gcp and tensorlake) stays
-    for the other's modules."""
+    for the other's modules. A distribution the extra names stays the extra's though a core dependency brings it too
+    (litellm requires boto3 from 1.98), so core is still shown to import without it."""
     mine = _closure(frozenset({extra}))
     others = [other for other in _optional_requirements()
               if other != extra and not mine <= _closure(frozenset({other}))]
-    core = _closure(frozenset()) | set().union(*(_closure(frozenset({other})) for other in others))
+    core = _closure(frozenset(), _named_by(extra)) | set().union(*(_closure(frozenset({other})) for other in others))
     provided_by_core = set().union(*(_module_paths(d) for d in core))
     extra_only = _closure(frozenset({extra})) - core
     return sorted(set().union(*(_module_paths(d) for d in extra_only)) - provided_by_core)
@@ -174,7 +190,7 @@ def _run(script: str, blocked: list[str], *args: str) -> str:
 
 #: Extras every distribution of which another extra installs too, so blocking what only they install blocks nothing:
 #: verl's and SkyRL's pyarrow comes with trl's datasets. The test without any extra covers them.
-_COVERED = {"verl": "trl", "skyrl": "trl", "harness": "openenv"}
+_COVERED = {"verl": "trl", "skyrl": "trl", "harness": "openenv", "miles": "openenv", "slime": "openenv"}
 
 
 @pytest.mark.parametrize("extra", sorted(set(_optional_requirements()) - set(_COVERED)))

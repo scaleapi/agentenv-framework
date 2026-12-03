@@ -9,14 +9,17 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self
 
 from agentenv_protocol import client as protocol_v1
+from agentenv_protocol.website import READY_TIMEOUT_S, WEBSITE_EXTENSION_URI, WEBSITE_READY_OP, WebsiteReadiness, env_readiness
 
-from agent_env.entity.refs import EntityRef
+from agent_env.entity.pins import note_read, pinned_version
+from agent_env.entity.refs import EntityKind, EntityRef
 from agent_env.plugins._bundles import ENV_ALIASES, installed_aliases
 from agent_env.store.base import NotFoundError
 from agent_env.store.routing import namespace_routing_enabled
 from agent_env.utils.paths import validate_relative_filename
 
 from .gateway import GatewayMode
+from .gateway.console_session import LINK_DEFAULT_SECONDS, LINK_PARAM, ConsoleSession
 from .gateway.constants import WELL_KNOWN_PATH
 from .store import get_env_store
 
@@ -117,10 +120,21 @@ class DeployedEnv:
         """What a call to the env's framework-only routes sends: its control token, when it has one."""
         return protocol_v1.control_headers(self.control_token)
 
+    @property
+    def control_grants(self) -> dict[Optional[str], dict[str, str]]:
+        """The addresses under the env's that take a control token, each with the headers that carry it
+        (``protocol_v1.authorized``): the env's own address, with ``control_headers``."""
+        return {self.environment_url: self.control_headers}
+
     def control_headers_for(self, url: str) -> dict[str, str]:
-        """What a call to ``url`` sends of the env's control token: ``control_headers`` when ``url`` is the env's
-        address or under it, as a step's grant gives them, and none anywhere else, an override's address say."""
-        return protocol_v1.granted_headers(url, {self.environment_url: self.control_headers})
+        """What a call to ``url`` sends of a control token: the headers of the longest of ``control_grants`` that
+        ``url`` is or is under, as a step's grant gives them, and none anywhere else, an override's address say."""
+        return protocol_v1.granted_headers(url, self.control_grants)
+
+    def control_headers_or_grant(self, url: str) -> Optional[dict[str, str]]:
+        """``control_headers_for(url)``, or None when the record gives ``url`` no token, which leaves the call to
+        a run's grant (``protocol_v1.request_headers``)."""
+        return self.control_headers_for(url) or None
 
     def supports(self, uri: str, method: str) -> bool:
         """Whether the stored env card offers `method` on the extension at `uri`; no network."""
@@ -130,25 +144,59 @@ class DeployedEnv:
         if not self.supports(uri, method):
             raise EnvCapabilityUnsupported(uri, method, self.env_id, self.instance_id)
 
-    def get_child_env_card(self, environment_name: str) -> Optional[dict]:
+    def get_child_env_card(self, environment_name: str, *, mcp: Optional[bool] = None) -> Optional[dict]:
+        """The card of the stored card's child env named `environment_name` (``child_env``), or None."""
+        child = self.child_env(environment_name, mcp=mcp)
+        return child.card if child is not None else None
+
+    def child_env(self, environment_name: str, *, mcp: Optional[bool] = None) -> Optional[protocol_v1.ChildEnv]:
         """The stored card's child env named `environment_name`; a leaf card is its own only child env, and a composed
         card serving a data plane of its own, as a computer's driver fronting its apps does, is the one its own name
-        reaches."""
+        reaches. Of several children of a composed card sharing the name, with `mcp`, only an MCP server's (True) or a
+        website's (False, ``website_child``) is, so a website and an MCP server sharing a name are told apart. Raises
+        ``AmbiguousChildError`` when several children still are: their urls tell them apart (``protocol_v1.child_at``)."""
         card = self.environment_card or {}
         composed = isinstance(card.get("children_environments"), list)
-        own = not composed or protocol_v1.operations(card)
-        if own and card.get("name") == environment_name:
-            return card
-        return protocol_v1.find_child(card, environment_name) if composed else None
+        if (not composed or protocol_v1.operations(card)) and card.get("name") == environment_name:
+            return protocol_v1.ChildEnv(name=card.get("name"), url=card.get("url"), card=card)
+        found = [child for child in protocol_v1.children(card) if child.known_as == environment_name]
+        if len(found) > 1 and mcp is not None:
+            found = [child for child in found if website_child(child) is not mcp]
+        if len(found) > 1:
+            raise protocol_v1.AmbiguousChildError(
+                f"{len(found)} child envs of env '{self.env_id}' are named {environment_name!r} "
+                f"({', '.join(str(child.url) for child in found)}); look one up by its url")
+        return found[0] if found else None
 
     async def invoke(self, uri: str, method: str, params: Optional[dict] = None, *,
-                     environment_name: Optional[str] = None, timeout: int = _EXTENSION_CALL_TIMEOUT_S) -> Any:
-        """Call `method` on the extension at `uri` as the env card, or a child env's card, advertises it."""
-        card = self.environment_card if environment_name is None else self.get_child_env_card(environment_name)
-        if card is None or not self.environment_url or protocol_v1.find_extension_method(card, uri, method) is None:
+                     environment_name: Optional[str] = None, child: Optional[protocol_v1.ChildEnv] = None,
+                     timeout: int = _EXTENSION_CALL_TIMEOUT_S) -> Any:
+        """Call `method` on the extension at `uri` as the env card advertises it, or as a child env's card does: the
+        `child` given, one of the card's (``protocol_v1.children``), else the one `environment_name` names
+        (``child_env``)."""
+        if child is not None:
+            card = child.card
+            environment_name = child.name
+        else:
+            card = self.environment_card if environment_name is None else self.get_child_env_card(environment_name)
+        if card is None or not self.environment_url or (op := protocol_v1.find_extension_method(card, uri, method)) is None:
             raise EnvCapabilityUnsupported(uri, method, self.env_id, self.instance_id, environment_name)
-        return await protocol_v1.invoke_extension(self.environment_url, card, uri, params, timeout, method=method,
-                                                  headers=self.control_headers)
+        return await protocol_v1.invoke_extension(
+            self.environment_url, card, uri, params, timeout, method=method,
+            headers=self.control_headers_for(f"{self.environment_url.rstrip('/')}{op.get('endpoint') or ''}"))
+
+    async def readiness(self, timeout: float = READY_TIMEOUT_S) -> WebsiteReadiness:
+        """Whether the env is ready, as the protocol determines a website env's health (``env_readiness``): every site
+        its card, the stored one or, for a record without it, the card it serves now, advertises ``website/v1``'s
+        ``ready`` on is asked, with the env's control headers, each within ``timeout``, and its problems are named
+        after it. An env with no site serving ``ready``, as one of MCP servers alone or a computer, is ready with no
+        problems. Raises ``EnvCapabilityUnsupported`` for a record with no card URL, which nothing can be asked at."""
+        if not self.environment_url:
+            raise EnvCapabilityUnsupported(WEBSITE_EXTENSION_URI, WEBSITE_READY_OP, self.env_id, self.instance_id)
+        card = self.environment_card
+        if card is None:
+            card = await protocol_v1.get_card(self.environment_url, timeout=timeout)
+        return await env_readiness(self.environment_url, card, timeout=timeout, headers=self.control_headers)
 
     @classmethod
     def _fields_from(cls, data: dict) -> dict:
@@ -194,13 +242,34 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
     env_provider_type: Optional[str] = "gateway"
     gateway_url: str
     gateway_mode: str = GatewayMode.PERFORMANCE.value
+    # pgweb's and db-mcp's direct URLs, which only a record an older deploy wrote carries; nothing writes them now.
+    # Kept for one release so a consumer can still read an env deployed before then. Remove in the release after.
     db_web_url: Optional[str] = None
     db_mcp_url: Optional[str] = None
+    # pgweb and db-mcp behind the gateway, which take the control token (``control_headers_for``); None when the deploy
+    # renders no such console, has no control token, or its gateway doesn't guard and reach the console.
+    db_web_gateway_url: Optional[str] = None
+    db_mcp_gateway_url: Optional[str] = None
     website_frontend_urls: Optional[dict[str, str]] = None
     vnc_url: Optional[str] = None
     # Ids of the EnvStateInstance record(s) this deploy's state was provisioned into
     # (one today — one backend per deploy). The forward pointer deploy -> state store.
     env_state_instance_ids: list[str] = field(default_factory=list)
+    # Each child env on a sandbox of its own, which the gateway fronts (a multi env's computers): its own deploy record,
+    # by its environment name.
+    child_envs: dict[str, dict] = field(default_factory=dict)
+    # Where the gateway's stack lives when it is one slot of a VM other runs share (StackLayout.to_record); None for
+    # the default stack, which has the VM to itself.
+    stack_layout: Optional[dict] = None
+
+    @property
+    def control_grants(self) -> dict[Optional[str], dict[str, str]]:
+        """The gateway's address with its control token, and under it each child's /svc route with the child's own,
+        which reaches the child through any gateway, one that would put a child's in place of its own or not."""
+        return {**super().control_grants,
+                **{f"{self.environment_url.rstrip('/')}/svc/{name}": protocol_v1.control_headers(token)
+                   for name, record in self.child_envs.items()
+                   if self.environment_url and (token := (record or {}).get("control_token"))}}
 
     @classmethod
     def _fields_from(cls, data: dict) -> dict:
@@ -211,10 +280,21 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
             "gateway_mode": data.get("gateway_mode", GatewayMode.PERFORMANCE.value),
             "db_web_url": data.get("db_web_url"),
             "db_mcp_url": data.get("db_mcp_url"),
+            "db_web_gateway_url": data.get("db_web_gateway_url"),
+            "db_mcp_gateway_url": data.get("db_mcp_gateway_url"),
             "website_frontend_urls": data.get("website_frontend_urls"),
             "vnc_url": data.get("vnc_url"),
             "env_state_instance_ids": data.get("env_state_instance_ids") or [],
+            "child_envs": data.get("child_envs") or {},
+            "stack_layout": data.get("stack_layout"),
         }
+
+    def pgweb_link(self, seconds: int = LINK_DEFAULT_SECONDS) -> Optional[str]:
+        """A link that opens pgweb in a browser once, within ``seconds``, without the control token ever reaching the
+        browser; None when the gateway serves no pgweb or the record holds no token."""
+        if not self.db_web_gateway_url or not self.control_token:
+            return None
+        return f"{self.db_web_gateway_url}?{LINK_PARAM}={ConsoleSession(self.control_token).link(seconds)}"
 
 
 @dataclass
@@ -261,10 +341,12 @@ class Env(ABC):
         """The env ``id`` names: the store's env of that id, else the env an installed bundle gives the alias ``id``,
         which the store holds once a run of a bundle has used it. The alias's env answers to the alias's id, as the
         store's env of that id would, so a run's records name the env its task names; ``version`` is its env's. An alias
-        names its env only where namespace routing is on, as in the CLI. Raises NotFoundError."""
-        store = get_env_store()
+        names its env only where namespace routing is on, as in the CLI. With no ``version``, the run's pin for ``id``
+        stands for it (``agent_env.entity.pins``). Raises NotFoundError."""
+        store, asked = get_env_store(), version
+        version = pinned_version(EntityKind.ENV, id, version)
         try:
-            return store.get(id, version)
+            env = store.get(id, version)
         except NotFoundError:
             if not isinstance(id, str) or id.startswith("@") or "/" in id:  # neither an alias nor close to one
                 raise
@@ -278,6 +360,9 @@ class Env(ABC):
                 raise
             if named is None:
                 raise NotFoundError(refusal) from None
+        else:
+            note_read(EntityKind.ENV, id, asked, env)
+            return env
         if not namespace_routing_enabled():
             raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with {named.declared_by}, and "
                                 "an alias names its env only with namespace routing on, as the CLI and "
@@ -289,6 +374,7 @@ class Env(ABC):
                                 "isn't in the store yet: an `agent-env run` of a bundle that uses it writes it") from None
         env = copy.copy(env)
         env._stored_id, env.id = env.id, id
+        note_read(EntityKind.ENV, id, asked, env, alias=True)
         return env
 
     @property
@@ -374,11 +460,23 @@ class Env(ABC):
     async def deploy(self, **kwargs) -> DeployedEnv:
         raise NotImplementedError(f"{type(self).__name__} must implement deploy()")
 
+    def live_websites(self) -> list[dict]:
+        """The live websites a deploy of it reaches the real sites of, as a run records them; none but a live website
+        env's, or a multi env's that holds some."""
+        return []
+
     def deploy_refusal(self, *, sandbox_type: Optional[str] = None, env_params: Optional[dict] = None,
-                       **options) -> Optional[str]:
+                       child_envs: Optional[dict] = None, **options) -> Optional[str]:
         """Why deploy() would refuse these options before building anything, or None. A type that checks its options
-        overrides this; one that doesn't takes no ``env_params``."""
-        return f"{self.type} envs take no env_params" if env_params else None
+        overrides this; one that doesn't takes no ``env_params``, and has no child envs to give ``child_envs``."""
+        if env_params:
+            return f"{self.type} envs take no env_params"
+        return f"{self.type} envs have no child envs" if child_envs else None
+
+    async def run_env_params(self, env_params: Optional[dict], deployed_envs: list[DeployedEnv]) -> Optional[dict]:
+        """``env_params`` as a run's deploy_env passes them to deploy(), once the run has deployed ``deployed_envs``:
+        as given, unless the type reads something of what the run deployed into them."""
+        return env_params
 
     @classmethod
     async def from_deployed_env(cls, deployed: DeployedEnv) -> Self:
@@ -406,11 +504,12 @@ class Env(ABC):
         file_artifact_universe: "Any",
         destination_path: Optional[str] = None,
     ) -> "LoadFileArtifactUniverseResult":
-        """Stage every FileArtifact in `file_artifact_universe` onto this env's sandbox VM.
+        """Stage every FileArtifact in `file_artifact_universe` onto this env's sandbox VM, or, for a sandbox that is
+        the env's own container (a lone server's), into that container.
 
         Files land at ``<destination>/<filename>``. Nested relative paths
         (e.g. ``subdir/file.txt``) are supported — parent dirs are created
-        as needed. The sandbox fetches each file directly from the object
+        as needed. A VM fetches each file directly from the object
         store through a signed URL where the store can sign one, so the bytes
         don't round-trip through this process.
 
@@ -418,6 +517,9 @@ class Env(ABC):
         ``from_deployed_env()`` on most env subclasses). Subclasses that
         manage several sandboxes, or none, should override.
         """
+        from agent_env.providers.sandbox_providers.sandbox import stage_files_into_container  # providers import this module
+        from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
+
         sandbox = getattr(self, "_sandbox", None)
         if sandbox is None:
             raise RuntimeError(
@@ -436,6 +538,15 @@ class Env(ABC):
             )
             return LoadFileArtifactUniverseResult(destination_path=destination, files={})
 
+        total = len(file_artifacts)
+        if sandbox.mode == SANDBOX_MODE_CONTAINER:
+            logger.info(
+                f"Loading FileArtifactUniverse '{file_artifact_universe.id}' "
+                f"v{file_artifact_universe.version} ({total} file(s)) into the env's container at {destination}"
+            )
+            loaded = await stage_files_into_container(sandbox, file_artifacts, destination)
+            return LoadFileArtifactUniverseResult(destination_path=destination, files=loaded)
+
         dirs_to_make = {destination}
         loaded: dict[str, str] = {}
         for filename in file_artifacts:
@@ -449,7 +560,6 @@ class Env(ABC):
         mkdir_cmd = " && ".join(f"mkdir -p {shlex.quote(d)}" for d in sorted(dirs_to_make))
         await sandbox.exec_script(mkdir_cmd)
 
-        total = len(file_artifacts)
         logger.info(
             f"Loading FileArtifactUniverse '{file_artifact_universe.id}' "
             f"v{file_artifact_universe.version} ({total} file(s)) at {destination}"
@@ -464,6 +574,13 @@ class Env(ABC):
             f"v{file_artifact_universe.version}: {total} file(s) at {destination}"
         )
         return LoadFileArtifactUniverseResult(destination_path=destination, files=loaded)
+
+
+def website_child(child: protocol_v1.ChildEnv) -> bool:
+    """Whether a child env is a website: its card carries ``website/v1``, or, for a site serving none, its url is at a
+    website's gateway route, ``/svc/{name}`` (an MCP server's is ``/svc/mcp-{name}``)."""
+    route, url = f"/svc/{child.known_as}", (child.url or "").rstrip("/")
+    return child.find_extension(WEBSITE_EXTENSION_URI) is not None or url == route or url.startswith(f"{route}/")
 
 
 def gateway_url_of(deployed: Optional[DeployedEnv]) -> Optional[str]:
@@ -514,4 +631,5 @@ def _record_class(data: dict) -> type[DeployedEnv]:
 
 
 # A record carrying any of these is a gateway's. Not gateway_mode: an older kernel writes its default into any record it round-trips.
-_GATEWAY_ONLY_FIELDS = ("gateway_url", "db_web_url", "db_mcp_url", "website_frontend_urls", "vnc_url", "env_state_instance_ids")
+_GATEWAY_ONLY_FIELDS = ("gateway_url", "db_web_url", "db_mcp_url", "db_web_gateway_url", "db_mcp_gateway_url",
+                        "website_frontend_urls", "vnc_url", "env_state_instance_ids", "child_envs", "stack_layout")

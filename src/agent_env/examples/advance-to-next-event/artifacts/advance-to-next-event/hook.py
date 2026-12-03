@@ -8,6 +8,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
+from agent_env.env.gateway.constants import due_deferred_calls
 from agent_env.task_step.task_steps.notification_delivery import label_time
 
 CLOCK = "urn:agentenv:clock/v1"
@@ -33,7 +34,10 @@ async def post_turn(turn, params):
     answer = await turn.user_triggers()
     if answer is not None:
         return answer
-    t0 = min([_utc((await env.invoke(CLOCK, "state"))["t0"]) for env in envs])
+    states = [await env.invoke(CLOCK, "state") for env in envs]
+    t0 = min([_utc(state["t0"]) for state in states])
+    zones = {state.get("time_zone") for state in states} - {None}
+    zone = zones.pop() if len(zones) == 1 else "UTC"  # as prompt_agent labels what it delivers
     end = _end_instant(end_time, t0)
     sent = _delivered_person(turn)
     for jump in range(max_jumps + 1):
@@ -44,7 +48,7 @@ async def post_turn(turn, params):
             turn.record({"woke_at": _iso(now), "for": due + ["person"] * len(due_person),
                          **({"person_at": [_iso(m["at"]) for m in due_person]} if due_person else {})})
             # prompt_agent puts what came due on notifications/v1 ahead of this; [] sends only that
-            return {"message": _person_message(due_person) if due_person else []}
+            return {"message": _person_message(due_person, zone) if due_person else []}
         if jump == max_jumps:  # checked above: what the last jump made due still wakes the agent
             return _end(turn, "max_jumps_per_turn", at=_iso(now))
         nxt = await _next(envs, role, person, now, sent)
@@ -134,9 +138,9 @@ def _delivered_person(turn):
     return sent
 
 
-def _person_message(person):
-    """One line per message, oldest first, each saying when it was written."""
-    return "\n".join(f"[{label_time(_iso(m['at']))}] {m['text']}" for m in person)
+def _person_message(person, zone):
+    """One line per message, oldest first, each saying when it was written, in the world's time zone."""
+    return "\n".join(f"[{label_time(_iso(m['at']), zone)}] {m['text']}" for m in person)
 
 
 async def _advance(env, target):
@@ -149,8 +153,9 @@ async def _advance(env, target):
 
 
 async def _settle(turn, envs, timeout):
-    """Wait until no trigger still fires (bar one waiting for a later time), so what an event set off has landed.
-    Returns the ids of the envs still firing when ``timeout`` ran out, empty when all settled."""
+    """Wait until no trigger still fires (bar one waiting for a later time) and no deferred call the clock has reached
+    is still to make, so what an event set off has landed. Returns the ids of the envs still firing when ``timeout``
+    ran out, empty when all settled."""
     deadline = time.monotonic() + timeout
     waiting = {i for i, env in enumerate(envs) if env.supports(TRIGGERS, "state")}
     while waiting and time.monotonic() < deadline:
@@ -160,7 +165,7 @@ async def _settle(turn, envs, timeout):
             now = _utc(clock["virtual_time"])
             if state.get("next_event_at") is not None and _utc(state["next_event_at"]) <= now:
                 await _advance(env, now)
-            elif not any(_busy(row, now) for row in state["triggers"]):
+            elif not any(_busy(row, now) for row in state["triggers"]) and not due_deferred_calls(state):
                 waiting.discard(i)
         if waiting:
             turn.heartbeat()

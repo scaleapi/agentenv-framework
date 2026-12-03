@@ -6,7 +6,9 @@
 env overrides `deploy`; this pins the base behavior a custom env inherits.
 
 The card helpers read only the stored env card: capabilities and child envs come from it,
-and invoke calls the endpoint and verb it advertises, joined onto the card's address.
+and invoke calls the endpoint and verb it advertises, joined onto the card's address. readiness
+asks each site the card, or the card the env serves now for a record without one, advertises
+website/v1's ready on, through the protocol's env_readiness.
 """
 
 from __future__ import annotations
@@ -21,8 +23,9 @@ from agentenv_protocol import client as protocol_v1
 
 from agent_env.env.env import (
     _GATEWAY_ONLY_FIELDS, DeployedEnv, DeployedGatewayEnv, DeployedSandboxEnv, Env, EnvCapabilityUnsupported, EnvNeedsGateway,
-    EnvNeedsSandbox, gateway_url_of, require_gateway_url, require_sandbox,
+    EnvNeedsSandbox, gateway_url_of, require_gateway_url, require_sandbox, website_child,
 )
+from agent_env.env.gateway.console_session import ConsoleSession
 from agent_env.env.gateway.constants import (
     EXT_CHANGES_URI, EXT_CLOCK_URI, EXT_DISABLE_TOOL_URI, EXT_ENABLE_TOOL_URI, EXT_STATE_URI, EXT_STEP_URI, EXT_TRAJECTORY_URI, EXT_TRIGGERS_URI,
     WELL_KNOWN_PATH,
@@ -71,8 +74,7 @@ def composed() -> dict:
 
 def _record(card: dict | None, base: str = _BASES[0]) -> DeployedEnv:
     return DeployedGatewayEnv(
-        env_id="multi", env_version=1, gateway_url=base, mcp_url=f"{base.rstrip('/')}/mcp", db_web_url=None,
-        sandbox_id="sb-1", instance_id="inst-1", environment_card_url=f"{base}{WELL_KNOWN_PATH}", environment_card=card,
+        env_id="multi", env_version=1, gateway_url=base, mcp_url=f"{base.rstrip('/')}/mcp", sandbox_id="sb-1", instance_id="inst-1", environment_card_url=f"{base}{WELL_KNOWN_PATH}", environment_card=card,
     )
 
 
@@ -126,8 +128,15 @@ async def test_a_record_with_a_control_token_sends_it_on_each_extension_call_onl
     assert [deployed.control_headers_for(url) for url in (env, f"{env}/svc/clock/agentenv", f"{env}0/x",
                                                           "https://override/trajectory")] == [
         {"Authorization": "Bearer t0ken"}] * 2 + [{}] * 2
+    assert [deployed.control_headers_or_grant(url) for url in (env, "https://override/trajectory")] == [
+        {"Authorization": "Bearer t0ken"}, None]
+    prefixed = _record(composed, _BASES[2])
+    prefixed.control_token = "t0ken"
+    assert [prefixed.control_headers_for(f"{prefixed.environment_url}{path}") for path in (
+        "/svc/clock/../x", "/svc/clock/../../../sb-other/x")] == [{"Authorization": "Bearer t0ken"}, {}]
     assert DeployedEnv.from_dict(dataclasses.asdict(deployed)).control_token == "t0ken"
     assert _record(composed).control_headers == {} and _record(composed).control_headers_for(env) == {}
+    assert _record(composed).control_headers_or_grant(env) is None
 
 
 def test_child_env_cards_come_from_the_card_by_name(composed):
@@ -145,6 +154,49 @@ def test_a_leaf_card_is_its_own_only_child_env_and_a_composed_one_with_a_data_pl
     assert _record(desk).get_child_env_card("desk") is desk and _record(desk).get_child_env_card("mail") is mail
     alone = {**desk, "children_environments": [{**mail, "name": "desk"}]}
     assert _record(alone).get_child_env_card("desk") is alone
+
+
+def test_a_child_whose_card_is_named_otherwise_is_found_by_the_environment_name_its_gateway_states():
+    """A card the SDK didn't build can carry another name than the env's; the gateway states the env's beside it, and
+    a website served at /svc/<environment_name> is still told from an MCP server by its route."""
+    notes = {"name": "Notes App", "url": "/svc/notes/agentenv", "environment_name": "notes"}
+    mail = {"name": "Mail", "url": "/svc/mcp-mail/agentenv", "environment_name": "mail"}
+    deployed = _record({"name": "office", "children_environments": [notes, mail]})
+    assert deployed.get_child_env_card("notes") is notes and deployed.get_child_env_card("Notes App") is None
+    assert deployed.child_env("notes", mcp=False).card is notes and deployed.child_env("mail", mcp=True).card is mail
+    assert website_child(deployed.child_env("notes")) and not website_child(deployed.child_env("mail"))
+    # A card from a gateway that states none is found by its own name, as before.
+    assert _record({"name": "office", "children_environments": [{"name": "notes", "url": "/svc/notes/agentenv"}]}
+                   ).get_child_env_card("notes")["url"] == "/svc/notes/agentenv"
+
+
+_SITE_MAIL = {"name": "mail", "url": "/svc/mail/agentenv",
+              "capabilities": {"extensions": [{"uri": "urn:agentenv:website/v1", "params": {}}]}}
+_MCP_MAIL = {"name": "mail", "url": "/svc/mcp-mail/agentenv"}
+
+
+def test_children_sharing_a_name_are_told_apart_by_kind_and_refused_without_it():
+    deployed = _record({"name": "office", "children_environments": [_SITE_MAIL, _MCP_MAIL]})
+    assert deployed.get_child_env_card("mail", mcp=False) is _SITE_MAIL
+    assert deployed.get_child_env_card("mail", mcp=True) is _MCP_MAIL
+    assert deployed.child_env("mail", mcp=True).base_url(deployed.environment_url) == "https://gw.example/svc/mcp-mail"
+    with pytest.raises(protocol_v1.AmbiguousChildError, match="2 child envs of env 'multi' are named 'mail'"):
+        deployed.get_child_env_card("mail")
+    twice = _record({"name": "office", "children_environments": [_SITE_MAIL, {**_SITE_MAIL, "url": "/svc/mail2/agentenv"}]})
+    with pytest.raises(protocol_v1.AmbiguousChildError):
+        twice.get_child_env_card("mail", mcp=False)
+    alone = _record({"name": "office", "children_environments": [{**_MCP_MAIL, "url": "/svc/mail/agentenv"}]})
+    assert alone.get_child_env_card("mail", mcp=True)["url"] == "/svc/mail/agentenv"
+
+
+@pytest.mark.asyncio
+async def test_invoke_calls_the_child_given_as_its_own_card_advertises_it(sent):
+    site = {**_SITE_MAIL, "capabilities": {"extensions": [_ext(EXT_STEP_URI, "/svc/mail/agentenv/ext/step", "step")]}}
+    deployed = _record({"name": "office", "children_environments": [_MCP_MAIL, site]})
+
+    await deployed.invoke(EXT_STEP_URI, "step", {}, child=protocol_v1.child_at(deployed.environment_card, "/svc/mail"))
+
+    assert [request.url.path for request in sent] == ["/svc/mail/agentenv/ext/step"]
 
 
 @pytest.mark.asyncio
@@ -229,10 +281,13 @@ def test_a_card_without_a_name_leaves_the_server_name_unset():
     ({"env_provider_type": "newer", "sandbox_id": "sb"}, DeployedSandboxEnv, "newer"),
     ({"sandbox_id": "sb"}, DeployedSandboxEnv, None),
     ({"gateway_url": None, "db_web_url": "https://pg/", "sandbox_id": "sb"}, DeployedGatewayEnv, "gateway"),
+    ({"gateway_url": None, "db_web_gateway_url": "https://gw/svc/pgweb/", "sandbox_id": "sb"}, DeployedGatewayEnv,
+     "gateway"),
     ({}, DeployedSandboxEnv, None),
     ({"env_provider_type": "newer"}, DeployedEnv, "newer"),
 ], ids=["gateway", "gateway-type-without-its-url", "before-the-type", "null-type", "newer-type-with-a-gateway", "newer-type-with-a-sandbox",
-        "sandbox-shape", "gateway-data-without-its-url", "untyped-without-a-sandbox", "newer-type-without-a-sandbox"])
+        "sandbox-shape", "gateway-data-without-its-url", "gateway-console-without-its-url",
+        "untyped-without-a-sandbox", "newer-type-without-a-sandbox"])
 def test_a_stored_record_loads_as_its_type_or_else_its_shape_keeping_every_field(doc, cls, provider_type):
     record = DeployedEnv.from_dict({"env_id": "e", "env_version": 1, "mcp_url": "https://m/mcp", "unknown_key": 1, **doc})
     assert (type(record), record.env_provider_type, record.mcp_url) == (cls, provider_type, "https://m/mcp")
@@ -242,7 +297,7 @@ def test_a_stored_record_loads_as_its_type_or_else_its_shape_keeping_every_field
 def test_a_gateway_record_is_filled_the_way_it_always_was():
     record = DeployedEnv.from_dict({"env_id": "e", "env_version": 1, "mcp_url": "https://m/mcp", "gateway_url": "https://gw", "sandbox_id": "sb",
                                     "sandbox_ids": None, "env_state_instance_ids": None})
-    assert (record.gateway_mode, record.sandbox_ids, record.env_state_instance_ids, record.db_web_url) == ("performance", {}, [], None)
+    assert (record.gateway_mode, record.sandbox_ids, record.env_state_instance_ids, record.db_web_gateway_url) == ("performance", {}, [], None)
 
 
 @pytest.mark.parametrize("record", [
@@ -250,7 +305,9 @@ def test_a_gateway_record_is_filled_the_way_it_always_was():
     DeployedSandboxEnv(env_id="e", env_version=1, env_provider_type="server", sandbox_id="srv", sandbox_type="modal",
                        sandbox_ids={"mcp_server": {"slack": "srv"}}, environment_card_url=_CARD_URL, environment_card=_CARD),
     DeployedGatewayEnv(env_id="e", env_version=1, gateway_url="https://gw.example/sb/x", gateway_mode="consistent", sandbox_id="gw",
-                       sandbox_type="modal_vm", sandbox_ids={"gateway_server": "gw"}, db_web_url="https://pg/", db_mcp_url="https://dm/mcp",
+                       sandbox_type="modal_vm", sandbox_ids={"gateway_server": "gw"},
+                       db_web_gateway_url="https://gw.example/sb/x/svc/pgweb/",
+                       db_mcp_gateway_url="https://gw.example/sb/x/svc/db-mcp/mcp",
                        website_frontend_urls={"shop": "https://gw/shop/"}, vnc_url="https://vnc", env_state_instance_ids=["st-1"],
                        environment_card_url=_CARD_URL, environment_card=_CARD, environment_card_read_at_utc="2026-09-28T00:00:00+00:00",
                        metadata={"k": "v"}, instance_id="i1", created_at_utc="c", expires_at_utc="x"),
@@ -267,6 +324,19 @@ def test_each_record_class_loads_every_one_of_its_fields(cls):
 def test_the_gateway_only_fields_are_the_gateway_classs_own():
     own = {f.name for f in dataclasses.fields(DeployedGatewayEnv)} - {f.name for f in dataclasses.fields(DeployedSandboxEnv)}
     assert set(_GATEWAY_ONLY_FIELDS) == own - {"gateway_mode", "env_provider_type"}
+
+
+def test_a_record_an_older_deploy_wrote_keeps_its_console_tunnels():
+    """A gateway deployed before the consoles moved behind it is still alive, or is reused by id, and its record names
+    the consoles only at their tunnels, which a consumer reads until that gateway is gone."""
+    old = {"env_id": "e", "env_version": 1, "env_provider_type": "gateway", "sandbox_id": "sb-1",
+           "gateway_url": "https://gw.example", "db_web_url": "https://pg.example/",
+           "db_mcp_url": "https://db-mcp.example/mcp"}
+    record = DeployedEnv.from_dict(old)
+    assert isinstance(record, DeployedGatewayEnv)
+    assert (record.db_web_url, record.db_mcp_url) == ("https://pg.example/", "https://db-mcp.example/mcp")
+    stored = dataclasses.asdict(record)
+    assert (stored["db_web_url"], stored["db_mcp_url"]) == ("https://pg.example/", "https://db-mcp.example/mcp")
 
 
 def test_only_a_gateway_record_has_a_gateway_url():
@@ -286,3 +356,112 @@ def test_only_a_record_in_our_sandboxes_has_a_sandbox():
     with pytest.raises(EnvNeedsSandbox, match="^run_code needs a sandbox; env 'e' runs outside agent-env's sandboxes$") as raised:
         require_sandbox(hosted, "run_code")
     assert (raised.value.what, raised.value.env_id) == ("run_code", "e")
+
+
+def _site(name: str) -> dict:
+    """A site's own card, as the website SDK serves it, readiness at website/v1's ready."""
+    return {"name": name, "url": "/agentenv", "capabilities": {"extensions": [
+        {"uri": "urn:agentenv:website/v1", "params": {"domains": [f"{name}.test"], "health": "/api/health", "methods": {
+            "ready": {"method": "GET", "endpoint": "/agentenv/ext/website/ready"}}}}]}}
+
+
+@pytest.fixture(scope="module")
+def sites() -> dict:
+    """The real gateway's composed card over two sites, mail and shop, and mcp-slack, which serves no ready."""
+    gw = Gateway(host="127.0.0.1", port=0, server_name="env1234", internal_mcp_servers=[],
+                 rest_proxy_urls={"mail": "http://mail:8000", "shop": "http://shop:8000", "mcp-slack": "http://slack:18765"})
+
+    async def fetch(client, key, base_url):
+        return gw._rewrite_child_card(key, _SLACK if key == "mcp-slack" else _site(key))
+
+    gw._fetch_child_card = fetch
+    return json.loads(asyncio.run(gw._serve_env_card()).body)
+
+
+def _gateway(monkeypatch, card: dict, answers: dict[str, object]) -> list[httpx.Request]:
+    """The requests the protocol client sends to a stubbed gateway serving ``card`` and, by path, ``answers``."""
+    requests, real = [], httpx.AsyncClient
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith(WELL_KNOWN_PATH):
+            return httpx.Response(200, json=card)
+        answer = answers.get(request.url.path)
+        return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
+
+    monkeypatch.setattr(protocol_v1.httpx, "AsyncClient", lambda *a, **k: real(transport=httpx.MockTransport(handle)))
+    return requests
+
+
+@pytest.mark.asyncio
+async def test_readiness_asks_each_site_on_the_stored_card_with_the_control_headers_naming_each_ones_problems(
+        monkeypatch, sites):
+    sent = _gateway(monkeypatch, sites, {"/svc/mail/agentenv/ext/website/ready": {"ready": True, "problems": []},
+                                         "/svc/shop/agentenv/ext/website/ready": {"ready": False, "problems": ["seeded"]}})
+    deployed = _record(sites)
+    deployed.control_token = "t0ken"
+
+    readiness = await deployed.readiness()
+
+    assert (readiness.ready, readiness.problems) == (False, ["shop: seeded"])
+    assert sorted(r.url.path for r in sent) == ["/svc/mail/agentenv/ext/website/ready",
+                                                "/svc/shop/agentenv/ext/website/ready"]
+    assert {r.headers.get("authorization") for r in sent} == {"Bearer t0ken"}
+
+
+@pytest.mark.asyncio
+async def test_readiness_of_a_record_without_its_card_reads_the_card_the_env_serves_now(monkeypatch, sites):
+    sent = _gateway(monkeypatch, sites, {"/svc/mail/agentenv/ext/website/ready": {"ready": True},
+                                         "/svc/shop/agentenv/ext/website/ready": httpx.Response(503, text="down")})
+
+    readiness = await _record(None).readiness()
+
+    assert not readiness.ready and readiness.problems[0].startswith("shop: ready could not be read: ExtensionCallError")
+    assert sent[0].url.path == WELL_KNOWN_PATH
+
+
+@pytest.mark.asyncio
+async def test_readiness_of_an_env_with_no_site_is_ready_with_no_problems_and_asks_nothing(monkeypatch, composed):
+    sent = _gateway(monkeypatch, composed, {})
+
+    readiness = await _record(composed).readiness()
+
+    assert (readiness.ready, readiness.problems, sent) == (True, [], [])
+
+
+@pytest.mark.asyncio
+async def test_readiness_of_a_record_with_no_card_url_cannot_be_asked(sent, sites):
+    with pytest.raises(EnvCapabilityUnsupported, match="does not offer 'ready' on urn:agentenv:website/v1"):
+        await dataclasses.replace(_record(sites), environment_card_url=None).readiness()
+    assert sent == []
+
+
+def test_a_pgweb_link_opens_the_gateways_pgweb_once_and_carries_no_token():
+    record = dataclasses.replace(_record(None), db_web_gateway_url="https://gw.example/svc/pgweb/", control_token="t0k")
+    url = record.pgweb_link(60)
+    base, _, link = url.partition("?pgweb_link=")
+    assert base == "https://gw.example/svc/pgweb/" and "t0k" not in url
+    session = ConsoleSession("t0k")
+    assert session.opens(link) and not session.opens(link)
+
+
+@pytest.mark.parametrize("changes", [{"db_web_gateway_url": None, "control_token": "t0k"},
+                                     {"db_web_gateway_url": "https://gw.example/svc/pgweb/", "control_token": None}],
+                         ids=["no-pgweb", "no-token"])
+def test_a_record_without_pgweb_at_its_gateway_or_a_token_has_no_pgweb_link(changes):
+    assert dataclasses.replace(_record(None), **changes).pgweb_link() is None
+
+
+def test_a_gateway_record_grants_each_childs_route_its_own_token_and_everything_else_the_gateways():
+    """A step reaching a multi env's computer through any gateway sends the computer's own token, not the env's."""
+    gateway = DeployedGatewayEnv(env_id="multi", env_version=1, gateway_url="https://gw.example", sandbox_id="gw",
+                                 environment_card_url=f"https://gw.example{WELL_KNOWN_PATH}", control_token="env-token",
+                                 child_envs={"desktop": {"control_token": "desk-own"}, "laptop": {}})
+    urls = ["https://gw.example/svc/desktop/agentenv/ext/computer-exec", "https://gw.example/svc/desktop",
+            "https://gw.example/svc/desktop-2/agentenv", "https://gw.example/svc/laptop/agentenv",
+            "https://gw.example/svc/pgweb/", "https://elsewhere/svc/desktop/agentenv"]
+    assert [gateway.control_headers_for(url) for url in urls] == [
+        {"Authorization": "Bearer desk-own"}] * 2 + [{"Authorization": "Bearer env-token"}] * 3 + [{}]
+    with protocol_v1.authorized(gateway.control_grants):
+        assert protocol_v1.request_headers(urls[0]) == {"Authorization": "Bearer desk-own"}
+        assert protocol_v1.request_headers(urls[4]) == {"Authorization": "Bearer env-token"}

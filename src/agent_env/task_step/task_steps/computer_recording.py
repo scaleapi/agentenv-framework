@@ -12,59 +12,87 @@ import logging
 import uuid
 from typing import ClassVar, Optional
 
+from agentenv_protocol.computer.annotate import AnnotateOptions, options_problem
 from agentenv_protocol.computer.card import COMPUTER_RECORDING
 from agentenv_protocol.computer.manifest import ManifestSegment, RecordingManifest
 from agentenv_protocol.computer.recording import MANIFEST
 from agentenv_protocol.client import find_extension
+from pydantic import ValidationError
 
-from agent_env.a2a_agent.object_transfer import ObjectLimits, namespace_grant
 from agent_env.artifact import FileArtifact
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
 from agent_env.artifact.store import get_artifact_store
 from agent_env.config import get_config
 from agent_env.entity.refs import EntityRef
 from agent_env.env.env import EnvCapabilityUnsupported
-from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
-from agent_env.store.base import GrantUnavailableError
 from agent_env.store.ids import derive_id, is_local_id, validate_local_id
-from agent_env.store.object_store.object_store import issues_grants_to
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.recordings import (
+    ERROR_CHARS,
+    end_open,
+    recording_grant,
+    recording_namespace,
+    refuse_no_network,
+    register_open,
+    why,
+)
 
 logger = logging.getLogger(__name__)
 
 #: ``context.metadata[RECORDINGS_KEY][name]``: each recording a run started, open or ended.
 RECORDINGS_KEY = "computer_recordings"
 _KEY_PREFIX = "agentenv-recordings"
-#: How much longer than the env's ``max_duration_s`` a recording's grant lasts.
-GRANT_MARGIN_S = 600
 _MAX_SEGMENT_BYTES = 5 << 30
 #: The segments a grant takes: a recording also rolls over early, on a size change or after a gap.
 MAX_SEGMENTS = 10_000
 MAX_RECORDING_BYTES = 64 << 30
 
 
+class AnnotationSettings(AnnotateOptions):
+    """``start_computer_recording``'s ``annotation_settings``: whether the recording draws its inputs, as it does
+    unless ``is_enabled`` is false, and the options its driver's ``annotate`` takes, which the step passes on."""
+
+    is_enabled: bool = True
+
+
 class StartComputerRecordingTaskStep(TaskStep):
-    """Start recording a deployed env's display, or its child env ``environment_name``'s, under ``name``. Best effort
-    by default."""
+    """Start recording a deployed env's display, or its child env ``environment_name``'s, under ``name``, its driver
+    drawing each input over the frames unless ``annotation_settings`` says ``is_enabled: false``; a driver that
+    can't, as one composed before agent-env drew inputs, records it plain. Best effort by default."""
 
     type: ClassVar[str] = "start_computer_recording"
     entity_refs = (EntityRef.env("env_id"),)
 
     def __init__(self, id: str, version: Optional[int], env_id: str, name: str, fps: Optional[int] = None,
                  max_edge: Optional[int] = None, cursor: bool = True, environment_name: Optional[str] = None,
-                 depends_on: Optional[list[TaskStepDependency]] = None, fail_task_on_error: bool = False):
+                 annotation_settings: Optional[dict] = None, depends_on: Optional[list[TaskStepDependency]] = None,
+                 fail_task_on_error: bool = False):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
         if not env_id or not name:
             raise ValueError("start_computer_recording needs an env_id and a name for the recording")
         self.env_id, self.name, self.fps, self.max_edge, self.cursor = env_id, name, fps, max_edge, cursor
         self.environment_name = environment_name
+        self.annotation_settings = annotation_settings
+        try:
+            self.annotation = AnnotationSettings.model_validate({} if annotation_settings is None else
+                                                                annotation_settings)
+        except ValidationError as e:
+            raise ValueError(f"start_computer_recording's annotation_settings: "
+                             f"{options_problem(e, AnnotationSettings)}") from None
+
+    @property
+    def annotates(self) -> bool:
+        """Whether the recording draws each input, as it does unless its settings turn it off."""
+        return self.annotation.is_enabled
 
     def to_dict(self) -> dict:
         data = {**super().to_dict(), "env_id": self.env_id, "name": self.name, "fps": self.fps,
                 "max_edge": self.max_edge, "cursor": self.cursor}
         if self.environment_name is not None:  # left out otherwise, so a step without one serializes as before
             data["environment_name"] = self.environment_name
+        if self.annotation_settings is not None:  # left out otherwise, so a step without them serializes as before
+            data["annotation_settings"] = self.annotation_settings
         return data
 
     @classmethod
@@ -73,7 +101,8 @@ class StartComputerRecordingTaskStep(TaskStep):
         base["fail_task_on_error"] = data.get("fail_task_on_error", False)
         return cls(**base, env_id=data["env_id"], name=data["name"], fps=data.get("fps"),
                    max_edge=data.get("max_edge"), cursor=data.get("cursor", True),
-                   environment_name=data.get("environment_name"))
+                   environment_name=data.get("environment_name"),
+                   annotation_settings=data.get("annotation_settings"))
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
         recordings = context.metadata.setdefault(RECORDINGS_KEY, {})
@@ -88,21 +117,28 @@ class StartComputerRecordingTaskStep(TaskStep):
         request_id = f"{context.instance_id}:{self.id}" if context.instance_id else uuid.uuid4().hex
         try:
             deployed = _deployed(context, self.env_id)
-            _refuse_no_network(deployed)
-            namespace = _namespace(request_id)
+            refuse_no_network(deployed)
+            namespace = recording_namespace(request_id, _KEY_PREFIX)
             grant = _grant(deployed, namespace, self.environment_name)
+            annotated = self.annotates and _annotates(deployed, self.environment_name)
+            if self.annotates and not annotated:
+                logger.warning("start_computer_recording %s on %s: its driver can't draw inputs, its card listing no "
+                               "annotate, as a computer composed before agent-env drew them; recording it plain",
+                               self.name, self.env_id)
+            options = self.annotation.model_dump(exclude={"is_enabled"}, exclude_unset=True)
             started = await deployed.invoke(COMPUTER_RECORDING, "start", {
                 "request_id": request_id, "fps": self.fps, "max_edge": self.max_edge, "cursor": self.cursor,
-                "upload": grant}, environment_name=self.environment_name)
+                "upload": grant, **({"annotate": options} if annotated else {})},
+                environment_name=self.environment_name)
         except Exception as e:
-            recordings[self.name] = {"env_id": self.env_id, "state": "failed", "error": f"{type(e).__name__}: {e}"[:500]}
+            recordings[self.name] = {"env_id": self.env_id, "state": "failed", "error": why(e)}
             logger.warning("start_computer_recording %s on %s: %s", self.name, self.env_id, e)
             if self.fail_task_on_error:
                 raise
             return context
         recordings[self.name] = {
             "env_id": self.env_id, "recording_id": started["recording_id"], "started_at": started["started_at"],
-            "namespace": namespace, "state": "open"}
+            "namespace": namespace, "state": "open", "annotated": annotated}
         if self.environment_name is not None:
             recordings[self.name]["environment_name"] = self.environment_name
         logger.info("start_computer_recording %s on %s: %s", self.name, self.env_id, started["recording_id"])
@@ -148,9 +184,7 @@ class EndComputerRecordingTaskStep(TaskStep):
 async def end_open_recordings(context: TaskStepContext, env_ids: Optional[list[str]] = None) -> None:
     """End and register every recording still open in ``context`` (of ``env_ids`` only, when given), each with a fresh
     grant, before its computer is torn down, whatever env serves it; ``end_recording`` says what happened to each."""
-    for name, entry in list((context.metadata.get(RECORDINGS_KEY) or {}).items()):
-        if entry.get("state") == "open" and (env_ids is None or entry["env_id"] in env_ids):
-            await end_recording(context, name, "teardown")
+    await end_open(context, RECORDINGS_KEY, env_ids, end_recording)
 
 
 def register_open_recordings(context: TaskStepContext, env_ids: Optional[list[str]] = None) -> None:
@@ -158,15 +192,7 @@ def register_open_recordings(context: TaskStepContext, env_ids: Optional[list[st
     holds: the manifest its driver uploaded when its env ended it, or else the segments alone. Teardown calls it once
     the envs have closed, for one ``end_open_recordings`` didn't end in time. Never raises: each entry says what
     happened."""
-    for name, entry in list((context.metadata.get(RECORDINGS_KEY) or {}).items()):
-        if entry.get("state") == "open" and (env_ids is None or entry["env_id"] in env_ids):
-            try:
-                manifest = _from_namespace(entry)
-            except Exception as e:
-                logger.warning("recording %s: listing its namespace failed: %s", name, e)
-                entry["state"], entry["error"] = "failed", f"{type(e).__name__}: {e}"[:500]
-                continue
-            _registered(context, name, entry, manifest)
+    register_open(context, RECORDINGS_KEY, env_ids, _from_namespace, _registered, "recording")
 
 
 async def end_recording(context: TaskStepContext, name: str, reason: str) -> None:
@@ -183,12 +209,12 @@ async def end_recording(context: TaskStepContext, name: str, reason: str) -> Non
             "reason": reason}, environment_name=environment_name))
     except Exception as e:
         logger.warning("end_computer_recording %s: %s; registering what its namespace holds", name, e)
-        entry["error"] = f"{type(e).__name__}: {e}"[:500]
+        entry["error"] = why(e)
         try:
             manifest = _from_namespace(entry)
         except Exception as listing:
             logger.warning("end_computer_recording %s: listing its namespace failed: %s", name, listing)
-            entry["state"], entry["error"] = "failed", f"{entry['error']}; then {type(listing).__name__}: {listing}"[:500]
+            entry["state"], entry["error"] = "failed", f"{entry['error']}; then {why(listing)}"[:ERROR_CHARS]
             return
     _registered(context, name, entry, manifest)
 
@@ -199,11 +225,13 @@ def _registered(context: TaskStepContext, name: str, entry: dict, manifest: Reco
         entry["artifact"] = _register(context, name, entry["namespace"], manifest)
     except Exception as e:
         logger.warning("recording %s: registering it failed: %s", name, e)
-        entry["state"], entry["error"] = "failed", f"{type(e).__name__}: {e}"[:500]
+        entry["state"], entry["error"] = "failed", why(e)
         return
     uploaded = [s for s in manifest.segments if s.uploaded]
     entry.update(state="ended", ended_by=manifest.ended_by, segments=len(uploaded),
                  missing_segments=len(manifest.segments) - len(uploaded))
+    if manifest.source is not None:  # the driver's own says whether it drew; one rebuilt from segments can't
+        entry["annotated"] = manifest.annotate is not None
     logger.info("recording %s: %d segments, ended by %s", name, len(uploaded), manifest.ended_by)
 
 
@@ -214,43 +242,25 @@ def _deployed(context: TaskStepContext, env_id: str):
     return deployed
 
 
-def _refuse_no_network(deployed) -> None:
-    """A computer deployed with no network can't reach the store its recording's segments upload to."""
-    network = ((deployed.metadata or {}).get("computer") or {}).get("network")
-    if network and NetworkPolicy.from_dict(network).closed:
-        raise RuntimeError(f"env {deployed.env_id!r} was deployed with no network, so its computer can't upload a "
-                           "recording's segments")
-
-
-def _namespace(request_id: str) -> str:
-    """Where a recording's segments go: named by its start's request id, so a retried start uploads alongside."""
-    config = get_config()
-    key = uuid.uuid5(uuid.NAMESPACE_URL, request_id).hex
-    return config.get_object_store().object_url(f"{config.get_artifact_key_prefix()}{_KEY_PREFIX}/{key}")
-
-
 def _grant(deployed, namespace: str, environment_name: Optional[str] = None, method: str = "start") -> dict:
-    """A grant that uploads under ``namespace``, lasting the recorded env's ``max_duration_s`` and a margin, or the
-    longest the store issues. EnvCapabilityUnsupported when the env's card, or its child's, declares no recording."""
-    card = deployed.environment_card if environment_name is None else deployed.get_child_env_card(environment_name)
-    extension = find_extension(card or {}, COMPUTER_RECORDING)
+    """A grant for a computer recording's segments and manifest. EnvCapabilityUnsupported when the env's card, or its
+    child's, declares no recording."""
+    extension = _recording_extension(deployed, environment_name)
     if extension is None:
         raise EnvCapabilityUnsupported(COMPUTER_RECORDING, method, deployed.env_id,
                                        getattr(deployed, "instance_id", None), environment_name)
-    params = extension.get("params") or {}
-    store = get_config().get_object_store()
-    sandbox_type = getattr(deployed, "sandbox_type", None)
-    if not issues_grants_to(store, sandbox_type):
-        raise RuntimeError(f"the object store issues no upload grant that reaches env {deployed.env_id}'s sandbox "
-                           f"({sandbox_type or 'unknown'}), so its recording couldn't upload")
-    duration = params["max_duration_s"]
-    cap = min(store.max_single_upload_bytes or _MAX_SEGMENT_BYTES, _MAX_SEGMENT_BYTES)
-    limits = ObjectLimits(max_objects=MAX_SEGMENTS + 1, max_object_bytes=cap, max_total_bytes=MAX_RECORDING_BYTES)
-    try:
-        grant = namespace_grant(store, namespace, limits=limits, expires_in=duration + GRANT_MARGIN_S)
-    except GrantUnavailableError:
-        grant = namespace_grant(store, namespace, limits=limits, expires_in=store.grant_lifetime_seconds)
-    return grant.model_dump(mode="json")
+    return recording_grant(deployed, extension.get("params") or {}, namespace, MAX_SEGMENTS + 1, _MAX_SEGMENT_BYTES,
+                           MAX_RECORDING_BYTES)
+
+
+def _recording_extension(deployed, environment_name: Optional[str]) -> Optional[dict]:
+    card = deployed.environment_card if environment_name is None else deployed.get_child_env_card(environment_name)
+    return find_extension(card or {}, COMPUTER_RECORDING)
+
+
+def _annotates(deployed, environment_name: Optional[str]) -> bool:
+    """Whether the env's driver, or its child's, draws inputs over a recording's frames: its card lists annotate."""
+    return "annotate" in ((_recording_extension(deployed, environment_name) or {}).get("params") or {})
 
 
 def _from_namespace(entry: dict) -> RecordingManifest:

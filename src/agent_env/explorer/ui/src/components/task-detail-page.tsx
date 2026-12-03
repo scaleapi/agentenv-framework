@@ -27,7 +27,10 @@ import {
   type RubricCriterion,
   type VerificationResults,
 } from './rubric-grading-results';
-import { selectFinalScore } from '../lib/verifier-classification';
+import {
+  isRubricsVerifierStep,
+  selectFinalScore,
+} from '../lib/verifier-classification';
 import { TaskInstanceViewer, type TaskStepRef } from './task-instance-viewer';
 import { RunGroupStepFunnel } from './run-group-step-funnel';
 import { StepsPipeline } from './steps-pipeline';
@@ -947,7 +950,7 @@ export function TaskDetailPage({
   }, [versionFilter, runGroupsPageSize]);
 
   const steps = (task?.steps ?? []) as Record<string, unknown>[];
-  const rubricsStep = steps.find(s => s.type === 'rubrics_verifier') as
+  const rubricsStep = steps.find(isRubricsVerifierStep) as
     | Record<string, unknown>
     | undefined;
   const rubricsCriteria = rubricsStep?.criteria as
@@ -1087,7 +1090,15 @@ export function TaskDetailPage({
           )}/cancel-run?workflow_id=${encodeURIComponent(workflowId)}`,
           { method: 'POST' },
         );
-        if (!res.ok) throw new Error(`Cancel failed (${res.status})`);
+        if (!res.ok) {
+          // A refusal says why (an episode is stopped by the trainer that plays it); show that, not just the status.
+          const body = (await res.json().catch(() => null)) as { detail?: unknown } | null;
+          throw new Error(
+            typeof body?.detail === 'string'
+              ? body.detail
+              : `Cancel failed (${res.status})`,
+          );
+        }
         // Cancel endpoint flips Mongo to `cancelled` synchronously; refresh
         // so the row transitions without waiting for the next background poll.
         fetchRunGroups();

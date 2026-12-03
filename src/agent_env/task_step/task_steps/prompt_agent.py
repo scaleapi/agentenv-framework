@@ -10,39 +10,56 @@ import time
 import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
-from typing import Any, ClassVar, Optional
+from collections.abc import Mapping
+from typing import Any, ClassVar, NamedTuple, Optional
 import httpx
 from a2a.types import TaskState
 from agentenv_protocol.a2a_agent import card_request_accepts
+from agentenv_protocol.atif import FORMAT as ATIF_FORMAT
 
 from agent_env.a2a_agent import A2AAgent, conversation_store
 from agent_env.a2a_agent import protocol
 from agent_env.a2a_agent.object_transfer import (
+    TrajectoryFormats,
     TrajectoryUpload,
     fetch_trajectory,
     send_and_wait,
     trajectory_mode,
 )
 from agent_env.a2a_agent.staging import draining, staged_changelogs, transfer_store
-from agent_env.a2a_agent.trajectory_follower import live_trajectory_endpoint
-from agent_env.config.model import MODEL_PARAMS_RESERVED
+from agent_env.a2a_agent.trajectory_follower import live_reads_take_cursors, live_trajectory_endpoint
+from agent_env.config.model import MODEL_PARAMS_RESERVED, ModelRole, resolve_model, run_model
 from agent_env.env.gateway.constants import (
     DEFAULT_ROLE,
+    DEFERRED_CALL_PENDING,
     EXT_CLOCK_URI,
     EXT_NOTIFICATIONS_URI,
     EXT_TRIGGERS_URI,
     TRIGGER_IN_FLIGHT_STATUSES,
+    due_deferred_calls,
 )
 from agent_env.store import DuplicateKeyError, get_config
 from agent_env.store.object_store import ObjectStore
-from agent_env.task_step.context import DeployedAgent, PromptResponse, TaskStepContext
+from agent_env.task_step.context import (
+    DeployedAgent,
+    PromptResponse,
+    StepContextError,
+    TaskStepContext,
+    TurnTrajectory,
+)
+from agent_env.task_step.usage import StepUsage
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
-from agent_env.task_step.task_step import RetryConfig, TaskStep, TaskStepDependency
-from agent_env.task_step.task_steps.notification_delivery import delivered_parts, next_message, take_due
+from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.notification_delivery import delivered_parts, labels_zone, next_message, take_due
 from agent_env.task_step.task_steps.post_turn_hooks import PostTurnHooks, run_post_turn_hooks, validate_hook_specs
+from agent_env.task_step.task_steps.user_sim_gate import UserSimGate, judge_call_config, run_gate
+from agent_env.task_step.task_steps.agent import user_sim_versions
+from agent_env.task_step.task_steps.agent.user_sim_common import iso, person_of, task_zone, utc
+from agent_env.task_step.task_steps.agent.user_sim_common import attached, for_agent, opening_text, recorded_opening
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import (
     agent_error_text,
+    ended_turn_error,
     fetch_container_logs,
 )
 from agent_env.task_step.snapshot_utils.agent_state_capture import (
@@ -50,7 +67,8 @@ from agent_env.task_step.snapshot_utils.agent_state_capture import (
     trajectory_object_url,
     trajectory_prefix_key,
 )
-from agent_env.task_step.snapshot_utils.live_trajectory import LiveTurns
+from agent_env.task_step.snapshot_utils.atif_copies import AtifCopies
+from agent_env.task_step.snapshot_utils.live_trajectory import LiveAtif, LiveTurns
 from agent_env.task_step.snapshot_utils.snapshot_series import SnapshotConfig, SnapshotSeries
 
 logger = logging.getLogger(__name__)
@@ -95,6 +113,10 @@ def _parse_structured_output(text: str) -> Optional[dict]:
     return last
 
 
+class _ConversationClosed(Exception):
+    """The store refused the turn because someone closed the conversation, so the message is not sent."""
+
+
 def _duplicates_prompt_text(parts: list[dict], prompt_text: Optional[str]) -> bool:
     """True when ``parts`` is exactly the single text part already persisted as
     ``PromptResponse.prompt_text`` — i.e. the first conversation turn of a
@@ -105,6 +127,28 @@ def _duplicates_prompt_text(parts: list[dict], prompt_text: Optional[str]) -> bo
     if prompt_text is None:
         return False
     return parts == [{"kind": "text", "text": prompt_text}]
+
+
+def apply_seed(parts: list[dict], seed: dict) -> list[dict]:
+    """Return a deep-copied parts list with seed substitutions applied.
+    `<key>` placeholders are replaced inside text parts' `text` and inside
+    file parts' `uri`/`name` (so tasks-as-templates with an object URL
+    ending `seeds/<seed_id>/x.png` resolve per-run)."""
+    if not seed:
+        return parts
+    out = copy.deepcopy(parts)
+    for p in out:
+        kind = p.get("kind")
+        if kind == "text":
+            for k, v in seed.items():
+                p["text"] = p["text"].replace(f"<{k}>", str(v))
+        elif kind == "file":
+            f = p.get("file") or {}
+            for field in ("uri", "name"):
+                if field in f and isinstance(f[field], str):
+                    for k, v in seed.items():
+                        f[field] = f[field].replace(f"<{k}>", str(v))
+    return out
 
 
 def _file_uris(parts: list[dict]) -> list[str]:
@@ -130,6 +174,7 @@ _DEFAULT_USER_SIM_OUTPUT_FORMAT: dict[str, Any] = {
 
 class PromptAgentTaskStep(TaskStep):
     type: ClassVar[str] = "prompt_agent"
+    step_role = StepRole.AGENT
     DEFAULT_USER_AGENT_NAME: ClassVar[str] = "human_agent"
     entity_refs = (
         EntityRef.env("snapshot_config.env_id"),
@@ -138,10 +183,21 @@ class PromptAgentTaskStep(TaskStep):
     )
     # user_a2a_url stays the task's: setting it is also what tells a human counterpart from a simulator.
     field_scopes = {**TaskStep.field_scopes, **dict.fromkeys(
-        ("model", "model_params", "effort", "max_thinking_tokens", "harness", "user_model", "trajectory_output_prefix"),
+        ("model", "model_params", "effort", "max_thinking_tokens", "max_output_tokens", "harness", "user_model",
+         "trajectory_output_prefix"),
         FieldScope.USER)}
     DEFAULT_PROMPT_TIMEOUT_SECONDS: ClassVar[int] = 600
     DEFAULT_POLL_INTERVAL_SECONDS: ClassVar[int] = 2
+    # Whether this step type applies user_sim_gate. None: it does when it keeps prompt_agent's conversation; a
+    # subclass that runs its own loop sets True once that loop calls user_sim_gate.run_gate.
+    USER_SIM_GATE_SUPPORTED: ClassVar[Optional[bool]] = None
+    _CONVERSATION_METHODS: ClassVar[tuple[str, ...]] = ("_execute", "_execute_conversation", "_converse")
+
+    @classmethod
+    def applies_user_sim_gate(cls) -> bool:
+        if cls.USER_SIM_GATE_SUPPORTED is not None:
+            return cls.USER_SIM_GATE_SUPPORTED
+        return all(getattr(cls, m) is getattr(PromptAgentTaskStep, m) for m in cls._CONVERSATION_METHODS)
 
     def __init__(
         self,
@@ -159,6 +215,8 @@ class PromptAgentTaskStep(TaskStep):
         max_turns: Optional[int] = None,
         output_format: Optional[dict[str, Any]] = None,
         max_thinking_tokens: Optional[int] = None,
+        max_output_tokens: Optional[int] = None,
+        context_window: Optional[int] = None,
         effort: Optional[str] = None,
         harness: Optional[str] = None,
         agentenv_tools: Optional[list[str]] = None,
@@ -177,6 +235,7 @@ class PromptAgentTaskStep(TaskStep):
         snapshot_config: Optional[SnapshotConfig] = None,
         live_trajectory: bool = False,
         post_turn_hooks: Optional[list[dict]] = None,
+        user_sim_gate: Optional[UserSimGate | dict] = None,
     ):
         # `prompt` is the legacy text-only field; `parts` is the multimodal
         # form that's the authoritative A2A wire shape. Exactly one must be set:
@@ -190,6 +249,9 @@ class PromptAgentTaskStep(TaskStep):
             self._validate_parts(parts)
         if max_conversation_turns < 1:
             raise ValueError("max_conversation_turns must be >= 1")
+        if context_window is not None and (isinstance(context_window, bool) or not isinstance(context_window, int)
+                                           or context_window <= 0):
+            raise ValueError(f"context_window must be a positive number of tokens, not {context_window!r}")
         if post_turn_hooks is not None:
             validate_hook_specs(post_turn_hooks)
         if model_params:
@@ -209,6 +271,8 @@ class PromptAgentTaskStep(TaskStep):
         self.max_turns = max_turns
         self.output_format = output_format
         self.max_thinking_tokens = max_thinking_tokens
+        self.max_output_tokens = max_output_tokens
+        self.context_window = context_window
         self.effort = effort
         self.harness = harness
         self.agentenv_tools = agentenv_tools
@@ -223,6 +287,15 @@ class PromptAgentTaskStep(TaskStep):
         self.snapshot_config = snapshot_config
         self.live_trajectory = live_trajectory
         self.post_turn_hooks = post_turn_hooks
+        # Checks each user-sim message before the agent gets it (user_sim_gate.py). A dict is accepted
+        # too, as JSON task files and the kwargs form of put() carry it.
+        self.user_sim_gate = (UserSimGate.from_dict(user_sim_gate) if isinstance(user_sim_gate, dict)
+                              else user_sim_gate)
+        if self.user_sim_gate is not None and not type(self).applies_user_sim_gate():
+            raise ValueError(
+                f"{type(self).__name__} '{id}': user_sim_gate is applied by prompt_agent's own conversation, which "
+                f"this step type replaces; it would be ignored. Call user_sim_gate.run_gate from its loop and set "
+                f"USER_SIM_GATE_SUPPORTED = True, or leave user_sim_gate out")
 
     @staticmethod
     def _validate_parts(parts: list[dict]) -> None:
@@ -249,25 +322,7 @@ class PromptAgentTaskStep(TaskStep):
         return [{"kind": "text", "text": self.prompt}]
 
     def _apply_seed(self, parts: list[dict], seed: dict) -> list[dict]:
-        """Return a deep-copied parts list with seed substitutions applied.
-        `<key>` placeholders are replaced inside text parts' `text` and inside
-        file parts' `uri`/`name` (so tasks-as-templates with an object URL
-        ending `seeds/<seed_id>/x.png` resolve per-run)."""
-        if not seed:
-            return parts
-        out = copy.deepcopy(parts)
-        for p in out:
-            kind = p.get("kind")
-            if kind == "text":
-                for k, v in seed.items():
-                    p["text"] = p["text"].replace(f"<{k}>", str(v))
-            elif kind == "file":
-                f = p.get("file") or {}
-                for field in ("uri", "name"):
-                    if field in f and isinstance(f[field], str):
-                        for k, v in seed.items():
-                            f[field] = f[field].replace(f"<{k}>", str(v))
-        return out
+        return apply_seed(parts, seed)
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -283,6 +338,8 @@ class PromptAgentTaskStep(TaskStep):
         base["max_turns"] = self.max_turns
         base["output_format"] = self.output_format
         base["max_thinking_tokens"] = self.max_thinking_tokens
+        base["max_output_tokens"] = self.max_output_tokens
+        base["context_window"] = self.context_window
         base["effort"] = self.effort
         base["harness"] = self.harness
         base["agentenv_tools"] = self.agentenv_tools
@@ -300,6 +357,8 @@ class PromptAgentTaskStep(TaskStep):
             base["live_trajectory"] = True
         if self.post_turn_hooks is not None:
             base["post_turn_hooks"] = self.post_turn_hooks
+        if self.user_sim_gate is not None:
+            base["user_sim_gate"] = self.user_sim_gate.to_dict()
         return base
 
     @classmethod
@@ -319,6 +378,8 @@ class PromptAgentTaskStep(TaskStep):
             max_turns=data.get("max_turns"),
             output_format=data.get("output_format"),
             max_thinking_tokens=data.get("max_thinking_tokens"),
+            max_output_tokens=data.get("max_output_tokens"),
+            context_window=data.get("context_window"),
             effort=data.get("effort"),
             harness=data.get("harness"),
             agentenv_tools=data.get("agentenv_tools"),
@@ -337,6 +398,7 @@ class PromptAgentTaskStep(TaskStep):
             ),
             live_trajectory=data.get("live_trajectory", False),
             post_turn_hooks=data.get("post_turn_hooks"),
+            user_sim_gate=data.get("user_sim_gate"),
         )
 
     def _trajectory_prefix(self) -> str:
@@ -384,16 +446,64 @@ class PromptAgentTaskStep(TaskStep):
         """Model and effort for this run: this step's ``step_overrides`` win over the run-wide ``agent_model`` / ``agent_effort`` and the stored values."""
         step_overrides = self.step_param_overrides(context)
         overrides = context.metadata.get("user_overrides", {})
-        model = step_overrides.get("model") or context.agent_model or self.model or context.default_agent_model
+        model = resolve_model(ModelRole.SOLVER, step_params=step_overrides.get("model"), run=context.agent_model,
+                              step=self.model, agent=context.default_agent_model).model
         effort = step_overrides.get("effort") or overrides.get("agent_effort") or self.effort
         return model, effort
 
     def _resolve_user_model(self, context: TaskStepContext) -> Optional[str]:
         """The user simulator's model for this run: this step's ``step_overrides``, then the run's ``user_model``, the
         stored value, and the config's ``user`` role when it names one."""
-        return (self.step_param_overrides(context).get("user_model")
-                or context.metadata.get("user_overrides", {}).get("user_model") or self.user_model
-                or get_config().get_model_for_role("user", or_default=False))
+        return get_config().resolve_model(
+            ModelRole.USER_SIMULATOR, step_params=self.step_param_overrides(context).get("user_model"),
+            run=run_model(ModelRole.USER_SIMULATOR, context.metadata.get("user_overrides", {})),
+            step=self.user_model).model
+
+    def _built_in_user_sim(self, context: TaskStepContext) -> Optional[tuple[dict, str]]:
+        """The user deploy_user_sim_agent deployed, when it is this step's user, and their time zone; None for any other
+        user. Refuses one this step can't run as deployed, before anything starts."""
+        from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY
+        if self.user_a2a_url is not None or not any(a.agent_name == self.user_agent_name
+                                                    for a in context.deployed_agents):
+            return None
+        record = (context.metadata.get(USER_SIMS_KEY) or {}).get(self.user_agent_name)
+        if record is None:
+            return None
+        where = f"prompt_agent '{self.id}': its user '{self.user_agent_name}' was deployed by deploy_user_sim_agent"
+        if record.get("multi_day") is not False:
+            raise ValueError(f"{where} with multi_day {record.get('multi_day')!r}, so its prompt says the week goes "
+                             "on after done; prompt_agent is one sitting, so set multi_day false on that step")
+        if self.user_output_format is not None:
+            raise ValueError(f"{where}, which set its answer format; drop user_output_format from this step")
+        if self.user_model is not None:
+            raise ValueError(f"{where}, which set its model; drop user_model from this step and set model there")
+        if self.step_param_overrides(context).get("user_model"):
+            raise ValueError(f"{where}, which set its model; drop user_model from this step's step_params and set "
+                             "model there")
+        if any(r.get("agent_name") == self.user_agent_name for r in context.metadata.get("agent_trigger_registrations", [])):
+            # TODO(FD-5702): a trigger's line would reach the agent as the user's, and the user sim would never see it.
+            raise ValueError(f"{where}, and agent triggers are registered for it; scripted user lines with the "
+                             "built-in user sim aren't supported yet (FD-5702), so drop that register_agent_triggers step")
+        timed = [k for k in ("schedule", "response_times") if record.get(k)]
+        if timed:
+            raise ValueError(f"{where} with persona {' and '.join(timed)}, which one sitting ignores (the user reads "
+                             "each reply at once); drop them from that step's persona")
+        seed = context.metadata.get("seed", {})
+        parts = self._apply_seed(self._effective_parts(), seed)
+        deployed_with = self._apply_seed(recorded_opening(record), seed)
+        # TODO(FD-5495): the first message is written twice, here and as the user sim's opening_prompt; write it once.
+        if (_joined_text(parts) or "").strip() != opening_text(deployed_with).strip():
+            # Its prompt quotes the opening it was deployed with as what the user sent; another one would contradict it.
+            raise ValueError(f"prompt_agent '{self.id}': its prompt isn't the opening_prompt its user "
+                             f"'{self.user_agent_name}' was deployed with; give both the same text")
+        mine, theirs = _files(parts), _files(deployed_with)
+        if mine != theirs:
+            # The user's prompt says what they attached; the agent must be sent those files, in that order.
+            raise ValueError(f"prompt_agent '{self.id}': its prompt's files ({_described(mine)}) aren't the files of "
+                             f"the opening_prompt its user '{self.user_agent_name}' was deployed with "
+                             f"({_described(theirs)}); give both the same files in the same order")
+        clocks = context.metadata.get("clock_configurations") or []
+        return record, task_zone(record, clocks, f"prompt_agent '{self.id}'")
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
         # A changelog staged on the agent moves into the store while it works, and the rest when it is done.
@@ -401,6 +511,8 @@ class PromptAgentTaskStep(TaskStep):
             return await self._execute(context)
 
     async def _execute(self, context: TaskStepContext) -> TaskStepContext:
+        # Refused here (always_on has its own), so a bad setting leaves no conversation, capture or model call.
+        self._built_in_user_sim(context)
         # Minted here, not in `_execute_conversation`, so the series can address the
         # same session before the first turn.
         a2a_context_id = self.context_id or uuid.uuid4().hex
@@ -452,9 +564,11 @@ class PromptAgentTaskStep(TaskStep):
     ) -> TaskStepContext:
         agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
         if agent is None:
-            raise RuntimeError(f"Agent with name '{self.agent_name}' not found in context.deployed_agents")
+            raise StepContextError(f"Agent with name '{self.agent_name}' not found in context.deployed_agents")
         target_url = agent.a2a_url or agent.api_url
         user_sim = next((a for a in context.deployed_agents if a.agent_name == self.user_agent_name), None)
+        # A user deployed by deploy_user_sim_agent answers always_on's reads, so the user side reads it that way.
+        built_in = self._built_in_user_sim(context)
         user_url = self.user_a2a_url or (
             (user_sim.a2a_url or user_sim.api_url) if user_sim else None
         )
@@ -470,45 +584,67 @@ class PromptAgentTaskStep(TaskStep):
             for key, value in seed.items():
                 system_prompt = system_prompt.replace(f"<{key}>", str(value))
         initial_parts = self._apply_seed(self._effective_parts(), seed)
+        if built_in is not None:  # a file part's description, copied from the opening_prompt, is for the user sim
+            initial_parts = [for_agent(p) for p in initial_parts]
         prompt_text = initial_parts[0]["text"] if self.prompt is not None else None
 
         model, effort = self._resolve_model_and_effort(context)
         harness = context.agent_harness or self.harness
         overrides = context.metadata.get("user_overrides", {})
         max_thinking_tokens = overrides.get("agent_max_thinking_tokens") or self.max_thinking_tokens
+        max_output_tokens = overrides.get("agent_max_output_tokens") or self.max_output_tokens
+        context_window = overrides.get("agent_context_window") or self.context_window
         max_turns = overrides.get("agent_max_turns") or self.max_turns
 
         card = agent.a2a_card or {}
         desired_config = {
             "model": model, "system_prompt": system_prompt, "effort": effort,
             "harness": harness, "max_turns": max_turns,
-            "max_thinking_tokens": max_thinking_tokens,
+            "max_thinking_tokens": max_thinking_tokens, "max_output_tokens": max_output_tokens,
+            "context_window": context_window,
             "output_format": self.output_format, "timeout_seconds": self.timeout_seconds,
             "task_id": context.metadata.get("task_id"),
             "agentenv_tools": self.agentenv_tools,
-            # Again each turn, so an agent that restarted since deploy_agent sent it doesn't get its own tools back.
-            "builtin_tools": card.get("builtin_tools"),
+            # Again, so an agent that restarted since deploy_agent sent them doesn't get its tools back.
+            **A2AAgent.tool_settings(card),
         }
         desired_config = {k: v for k, v in desired_config.items() if v is not None}
+        if context_window is None and "context_window" in A2AAgent.nullable_config_fields(card):
+            desired_config["context_window"] = None
         model_params = get_config().get_model_params(self.model_params)
         if model_params:
             desired_config["model_params"] = model_params
         negotiated = A2AAgent.negotiate_agent_config(card, desired_config)
         if negotiated:
-            await protocol.post_agent_config(target_url + negotiated.endpoint, negotiated.fields)
+            await protocol.post_agent_config(target_url + negotiated.endpoint, negotiated.fields,
+                                             headers=agent.control_headers)
+        await prescribe_formats(context, self.id, agent, target_url)
         # A model the agent's card doesn't accept is never sent, and the agent runs its own.
-        context.record_model("solver", self.id, negotiated.fields.get("model") if negotiated else None)
+        solver_model = negotiated.fields.get("model") if negotiated else None
+        context.record_model(ModelRole.SOLVER.record_key, self.id, solver_model)
+        usage = StepUsage(context, self.id)
+        usage.start(ModelRole.SOLVER, solver_model, agent)
 
         is_user_sim = user_sim is not None and self.user_a2a_url is None
-        if is_user_sim:
+        if built_in is not None:  # deploy_user_sim_agent set its model and answer format
+            await resend_tool_settings(user_sim, user_url)
+            context.record_model(ModelRole.USER_SIMULATOR.record_key, self.id, built_in[0].get("model"))
+            usage.start(ModelRole.USER_SIMULATOR, built_in[0].get("model"), user_sim)
+        elif is_user_sim:
             user_output_format = self.user_output_format or _DEFAULT_USER_SIM_OUTPUT_FORMAT
             user_model = self._resolve_user_model(context)
-            user_config = {k: v for k, v in {"output_format": user_output_format, "model": user_model}.items() if v is not None}
-            negotiated = A2AAgent.negotiate_agent_config(user_sim.a2a_card or {}, user_config)
+            user_card = user_sim.a2a_card or {}
+            # Its own tools and peer tools as deploy_agent set them, again, as for the agent above.
+            user_config = {k: v for k, v in {"output_format": user_output_format, "model": user_model}.items()
+                           if v is not None} | A2AAgent.tool_settings(user_card)
+            negotiated = A2AAgent.negotiate_agent_config(user_card, user_config)
             if negotiated:
-                await protocol.post_agent_config(user_url + negotiated.endpoint, negotiated.fields)
+                await protocol.post_agent_config(user_url + negotiated.endpoint, negotiated.fields,
+                                                 headers=user_sim.control_headers)
                 logger.info(f"Configured user-sim '{self.user_agent_name}' with structured output_format for done-signal")
-            context.record_model("user simulator", self.id, negotiated.fields.get("model") if negotiated else None)
+            user_model = negotiated.fields.get("model") if negotiated else None
+            context.record_model(ModelRole.USER_SIMULATOR.record_key, self.id, user_model)
+            usage.start(ModelRole.USER_SIMULATOR, user_model, user_sim)
 
         triggers_registered = is_user_sim and any(
             r.get("agent_name") == self.user_agent_name
@@ -532,48 +668,69 @@ class PromptAgentTaskStep(TaskStep):
             conversation_id = f"{self.context_id}-{run_component}-{len(run_component)}"
         else:
             conversation_id = solver_context_id
-        try:
-            conversation_store.create_conversation(
-                conversation_id=conversation_id,
-                task_instance_id=context.instance_id or "",
-                source_agent_name=self.user_agent_name,
-                target_agent_name=self.agent_name,
-            )
-        except DuplicateKeyError:
-            # reuse a pre-existing conversation on retry/resume (store raises agent_env.store.DuplicateKeyError, not pymongo's)
-            logger.info(f"Reusing existing conversation {conversation_id} on re-run")
-        context.metadata.setdefault("a2a_conversations", {})[self.id] = conversation_id
-        logger.info(
-            f"Started multi-turn conversation {conversation_id} (max {self.max_conversation_turns} turns) "
-            f"between {self.user_agent_name} and {self.agent_name}"
-        )
-
         current_user_parts = initial_parts
         clock_envs = [d for d in context.deployed_envs if d.supports(EXT_CLOCK_URI, "state")]
         # What comes due for the agent's role on these envs (notifications/v1) opens its next message.
         notification_envs = [d for d in context.deployed_envs if d.supports(EXT_NOTIFICATIONS_URI, "take")]
         recipient = agent.role or DEFAULT_ROLE
+        zone = built_in[1] if built_in else labels_zone(context.metadata.get("clock_configurations") or [])
         final_terminal = protocol.TerminalResponse(response_text="")
         # Each turn's terminal reports only that turn's tool calls, so the conversation's count is
         # their sum. None until a turn reports one, so agents that don't report it stay None.
         conversation_tool_call_count: Optional[int] = None
         final_task_id = ""
         per_turn_trajectory_urls: list[str | None] = []
+        hook_trajectory_urls: list[str | None] = []  # what post-turn hooks read: native while the run's copies wait
+        per_turn_trajectories: list[TurnTrajectory] = []
         source_agent_per_turn_prompt_parts: list[list[dict] | None] = []
         traj_ext_cached = A2AAgent.find_extension(card, A2AAgent.EXT_TRAJECTORY)
+        formats = TrajectoryFormats.of(traj_ext_cached)
+        atif_copies = AtifCopies(context, agent, target_url, traj_ext_cached,
+                                 prescribed=ATIF_FORMAT in prescribed_formats(context))
         live = self._live_trajectory_target(context, card, target_url, trajectory_output_prefix)
+        live_atif = LiveAtif(atif_copies.pull_live_media, atif_copies.folder, cursors=live_reads_take_cursors(card)) \
+            if atif_copies.replaces_native else None
         live_turns = (
-            LiveTurns(*live, poll_interval_seconds=self.poll_interval_seconds) if live is not None else None
+            LiveTurns(*live, poll_interval_seconds=self.poll_interval_seconds, headers=agent.control_headers,
+                      format=formats.native, atif=live_atif)
+            if live is not None else None
         )
         final_state: str = TaskState.completed.value
         trajectory_url: Optional[str] = None
         # What the target has been sent: of the files its replies name, the only ones a user-sim is made able
         # to read, so a reply naming any other object a store owns can't read it out through the user-sim.
         sent_to_target: set[str] = set()
+        sim = await _BuiltInUserSim.start(self, context, *built_in, initial_parts, clock_envs) if built_in else None
         user_side = _UserSide(
             self, context, url=user_url, user_sim=user_sim, is_user_sim=is_user_sim, conversation_id=conversation_id,
             decide_url=decide_url, shareable=sent_to_target,
             decides_quietly=card_request_accepts(decide_method.get("request") or {}, _QUIET_DECIDE),
+            opening_text="\n".join(p.get("text", "") for p in initial_parts if p.get("kind") == "text"),
+            built_in=sim, usage=usage,
+        )
+        if self.user_sim_gate is not None and not is_user_sim:
+            logger.warning(f"prompt_agent '{self.id}': user_sim_gate is set but the user side isn't a user-sim "
+                           "agent-env deployed; no message is checked")
+        # Set by a user's done with a message: the agent answers it, then the conversation ends for this reason.
+        end_after: Optional[str] = None
+
+        # A re-run under the same instance id (a retry) takes back the conversation its earlier run closed.
+        if conversation_store.reopen(conversation_id) is not None:
+            logger.info(f"Reusing existing conversation {conversation_id} on re-run")
+        else:
+            try:
+                conversation_store.create_conversation(
+                    conversation_id=conversation_id,
+                    task_instance_id=context.instance_id or "",
+                    source_agent_name=self.user_agent_name,
+                    target_agent_name=self.agent_name,
+                )
+            except DuplicateKeyError:  # another run created it after our reopen found none
+                conversation_store.reopen(conversation_id)
+        context.metadata.setdefault("a2a_conversations", {})[self.id] = conversation_id
+        logger.info(
+            f"Started multi-turn conversation {conversation_id} (max {self.max_conversation_turns} turns) "
+            f"between {self.user_agent_name} and {self.agent_name}"
         )
 
         try:
@@ -587,14 +744,16 @@ class PromptAgentTaskStep(TaskStep):
                 # The turn records the objects' own URLs, and only once the parts are ready to send, so an
                 # object the agent can't be sent leaves no turn waiting.
                 def record_turn() -> None:
-                    sent_to_target.update(_file_uris(current_user_parts))
-                    conversation_store.add_a2a_task(
+                    recorded = conversation_store.add_a2a_task(
                         conversation_id=conversation_id,
                         parts=current_user_parts,
                         a2a_task_id=target_a2a_task_id,
                         role="user",
                         **sent_clock,
                     )
+                    if recorded is None:
+                        raise _ConversationClosed()
+                    sent_to_target.update(_file_uris(current_user_parts))
                     # Turn 0 of a prompt-mode step re-sends exactly the text already
                     # persisted as PromptResponse.prompt_text; store a None placeholder
                     # instead of a second copy so the doc doesn't carry the prompt twice.
@@ -607,17 +766,28 @@ class PromptAgentTaskStep(TaskStep):
 
                 following = live_turns.following(target_a2a_task_id) if live_turns is not None else nullcontext(None)
                 async with following as live_turn:
-                    sent_task_id, result = await send_and_wait(
-                        target_url, current_user_parts, agent=agent, message_id=target_a2a_task_id,
-                        context_id=solver_context_id, timeout_seconds=self.timeout_seconds,
-                        poll_interval_seconds=self.poll_interval_seconds, before_send=record_turn,
-                        on_sent=live_turn.follow if live_turn else None,
-                    )
-                    target_state = result["status"]["state"]
+                    try:
+                        agent_turn = await send_and_wait(
+                            target_url, current_user_parts, agent=agent, message_id=target_a2a_task_id,
+                            context_id=solver_context_id, timeout_seconds=self.timeout_seconds,
+                            poll_interval_seconds=self.poll_interval_seconds, before_send=record_turn,
+                            on_sent=live_turn.follow if live_turn else None,
+                        )
+                    except _ConversationClosed:
+                        if turn == 0:
+                            raise RuntimeError(
+                                f"conversation {conversation_id} was closed before the first turn; "
+                                "nothing was sent to the agent") from None
+                        logger.info(f"Conversation {conversation_id} was closed before turn {turn+1}; ending multi-turn")
+                        break
+                    except (TimeoutError, asyncio.CancelledError):
+                        usage.cut_off(ModelRole.SOLVER)
+                        raise
+                    usage.turn(ModelRole.SOLVER, agent_turn.reply)
+                    sent_task_id, status_msg, final_terminal = agent_turn.task_id, agent_turn.message, agent_turn.reply
+                    target_state = agent_turn.state
                     if live_turn:
                         live_turn.ended(target_state)
-                status_msg = (result.get("status") or {}).get("message") or {}
-                final_terminal = protocol.TerminalResponse.from_message(status_msg)
                 if final_terminal.tool_call_count is not None:
                     conversation_tool_call_count = (conversation_tool_call_count or 0) + final_terminal.tool_call_count
                 agent_response_parts = status_msg.get("parts") or [{"kind": "text", "text": final_terminal.response_text}]
@@ -626,19 +796,36 @@ class PromptAgentTaskStep(TaskStep):
                     conversation_id=conversation_id,
                     parts=agent_response_parts,
                     role="agent",
+                    state=target_state,
                     **(await self._env_clock(clock_envs)),
                 )
 
                 if traj_ext_cached:
-                    turn_traj_uri: str | None = None
-                    try:
-                        turn_traj_uri = await self._fetch_trajectory(
-                            target_url, traj_ext_cached, sent_task_id, trajectory_output_prefix,
-                            target_a2a_task_id, card=card, sandbox_type=agent.sandbox_type,
-                        )
-                    except Exception as e:
-                        logger.warning(f"Turn {turn+1} trajectory fetch failed (continuing): {e}")
-                    per_turn_trajectory_urls.append(turn_traj_uri)
+                    read_native = functools.partial(
+                        fetch_native_trajectory, target_url, traj_ext_cached, sent_task_id, trajectory_output_prefix,
+                        target_a2a_task_id, card=card, sandbox_type=agent.sandbox_type, headers=agent.control_headers,
+                    )
+                    stored = StoredTrajectory()
+                    hook_url = None
+                    if not atif_copies.replaces_native:  # the run's copy, read off the turn's path, replaces native
+                        try:
+                            stored = await read_native()
+                        except Exception as e:
+                            logger.warning(f"Turn {turn+1} trajectory fetch failed (continuing): {e}")
+                        hook_url = stored.url
+                    elif hooks is not None:
+                        # The run's copies arrive after the conversation; hooks judge this turn's work now, so they get
+                        # its native trajectory. The step's record keeps the copies.
+                        try:
+                            hook_url = (await read_native()).url
+                        except Exception as e:
+                            logger.warning(f"Turn {turn+1} trajectory fetch for post-turn hooks failed (continuing): {e}")
+                    per_turn_trajectory_urls.append(stored.url)
+                    hook_trajectory_urls.append(hook_url)
+                    turn_record = TurnTrajectory(format=stored.format, atif=None)
+                    per_turn_trajectories.append(turn_record)
+                    atif_copies.turn(len(per_turn_trajectory_urls) - 1, sent_task_id, target_a2a_task_id, turn_record,
+                                     native=read_native)
 
                 final_task_id = sent_task_id
                 final_state = target_state
@@ -647,7 +834,10 @@ class PromptAgentTaskStep(TaskStep):
                 if target_state == TaskState.failed:
                     conversation_store.mark_closed(conversation_id)
                     break
-                last = turn == self.max_conversation_turns - 1
+                if end_after is not None:
+                    # The hooks still see this turn, as the last one; the user isn't asked again.
+                    logger.info(f"Turn {turn+1}: the agent answered the user's last message; ending multi-turn ({end_after})")
+                last = turn == self.max_conversation_turns - 1 or end_after is not None
                 if last and hooks is None:
                     break
 
@@ -669,6 +859,7 @@ class PromptAgentTaskStep(TaskStep):
                         agent_parts=agent_response_parts,
                         ask_user=functools.partial(user_side.ask, turn + 1, reply, agent_response_parts),
                         user_triggers=functools.partial(user_side.triggers, turn + 1, reply),
+                        trajectory_urls=hook_trajectory_urls,
                     )
                 if answer is None and not last:
                     answer = await user_side.ask(turn + 1, final_terminal.response_text, agent_response_parts)
@@ -684,26 +875,35 @@ class PromptAgentTaskStep(TaskStep):
                 # The conversation goes on: what came due for the agent goes first, the user side's reply after it.
                 # An answer that ended it, or the last turn, takes nothing, so what is due stays queued on the env.
                 due = await take_due(notification_envs, recipient) if notification_envs else []
-                current_user_parts = next_message(delivered_parts(due), answer["message"])
+                current_user_parts = next_message(delivered_parts(due, zone), answer["message"])
+                end_after = answer.get("end_after")
                 if not current_user_parts:  # a hook said nothing ([]) and nothing came due
                     logger.info(f"Turn {turn+1}: nothing to send the agent; ending multi-turn (nothing_to_send)")
                     conversation_store.mark_closed(conversation_id)
                     break
+        except BaseException:
+            atif_copies.cancel()
+            raise
         finally:
+            # Before any await, so a cancellation landing in this cleanup can't skip it.
+            try:
+                final_conv = conversation_store.get_conversation(conversation_id)
+                if final_conv and final_conv.get("status") == "active":
+                    conversation_store.mark_closed(conversation_id)
+            except Exception:
+                logger.warning(f"Could not close conversation {conversation_id}", exc_info=True)
             # On failure too, so a reader of the last turn knows no other follows.
             if live_turns is not None:
                 await live_turns.end()
+        for index, url in (await atif_copies.join()).items():
+            per_turn_trajectory_urls[index] = url
 
         await self._persist_env_trigger_state(context)
-
-        final_conv = conversation_store.get_conversation(conversation_id)
-        if final_conv and final_conv.get("status") == "active":
-            conversation_store.mark_closed(conversation_id)
 
         if trig_ext and triggers_registered:  # best-effort firing-log readback (provenance only; never fails the run)
             try:
                 async with httpx.AsyncClient() as client:
-                    r = await client.get(state_url, timeout=15)
+                    r = await client.get(state_url, headers=user_sim.control_headers, timeout=15)
                     r.raise_for_status()
                     context.metadata.setdefault("agent_trigger_state", {})[self.id] = r.json().get("firing_log", [])
             except Exception as e:
@@ -744,6 +944,16 @@ class PromptAgentTaskStep(TaskStep):
             else _parse_structured_output(final_terminal.response_text)
         )
 
+        error_type = final_terminal.error_type
+        if not error_type and sim is not None and sim.error:
+            # As always_on marks it: verifiers skip the run instead of grading the agent's latest draft as its answer.
+            error_type = "user_sim_error"
+            final_error_for_response = final_error_for_response or f"The user simulator failed: {sim.error}"
+        if not error_type and user_side.gate_failure is not None:
+            # The gate cut the conversation off: a failed user sim, as above, so the run is redone.
+            error_type = "user_sim_error"
+            final_error_for_response = (final_error_for_response
+                                        or f"The user simulator failed: user_sim_gate: {user_side.gate_failure}")
         context.prompt_responses.append(PromptResponse(
             prompt_id=self.prompt_id,
             response=final_terminal.response_text,
@@ -751,10 +961,11 @@ class PromptAgentTaskStep(TaskStep):
             agent_trajectory_object_url=trajectory_url,
             agent_trajectory_object_prefix=trajectory_output_prefix,
             target_agent_per_turn_trajectory_object_urls=per_turn_trajectory_urls or None,
+            target_agent_per_turn_trajectories=per_turn_trajectories or None,
             source_agent_per_turn_prompt_parts=source_agent_per_turn_prompt_parts or None,
             tool_call_count=conversation_tool_call_count,
             model=model,
-            error_type=final_terminal.error_type,
+            error_type=error_type,
             error_code=final_terminal.error_code,
             error_message=final_error_for_response,
             agent_session_id=final_task_id,
@@ -762,7 +973,12 @@ class PromptAgentTaskStep(TaskStep):
             agent_name=self.agent_name,
             step_id=self.id,
             structured_output=structured_output,
+            usage=usage.entries(),
         ))
+
+        if user_side.gate_failure is not None:
+            # Recorded above as a failed user sim; raising lets retry_config redo the run and fail_task_on_error apply.
+            raise RuntimeError(f"user_sim_gate: {user_side.gate_failure}")
 
         if final_state == TaskState.failed:
             detail_parts = []
@@ -810,29 +1026,6 @@ class PromptAgentTaskStep(TaskStep):
             return None
         return endpoint, store, prefix_key
 
-    async def _fetch_trajectory(
-        self, a2a_url: str, traj_ext: dict, a2a_server_task_id: str, trajectory_output_prefix: str,
-        target_a2a_task_id: str, *, sandbox_type: str | None, card: dict | None = None,
-    ) -> str | None:
-        get_method, get_path = A2AAgent.operation(traj_ext, "get")
-        store = transfer_store(get_config().get_object_store(), a2a_url, card, sandbox_type=sandbox_type)
-        mode = trajectory_mode(get_method, store, by="task_id", sandbox_type=sandbox_type)
-        if mode is None:
-            raise RuntimeError(
-                "Agent advertises no trajectory get form this object store can serve"
-            )
-        # Fetched by a2a_server_task_id, the id the A2A server produced; stored under
-        # target_a2a_task_id, the client message id persisted on the conversation as
-        # a2a_task_id, so the FE can resolve it.
-        upload = None
-        if mode == "objects":
-            upload = await asyncio.to_thread(
-                TrajectoryUpload.to,
-                store, trajectory_object_url(trajectory_output_prefix, name=target_a2a_task_id, store=store),
-            )
-        fetched = await fetch_trajectory(a2a_url + get_path, {"task_id": a2a_server_task_id}, upload=upload, store=store)
-        return await asyncio.to_thread(store_trajectory, fetched, trajectory_output_prefix, name=target_a2a_task_id)
-
     async def _env_clock(self, envs: list) -> dict:
         """``{"env_clock": [...]}``, each armed env clock for a conversation message, or {} when no clock is armed."""
         if not envs:
@@ -865,12 +1058,12 @@ class PromptAgentTaskStep(TaskStep):
         return env_triggers
 
     async def _decide(self, decide_url: str, turn: int, solver_message: str, context_id: str, env_triggers: dict,
-                      **quiet: bool) -> dict:
+                      *, headers: Mapping[str, str], **quiet: bool) -> dict:
         """Call the usersim's /decide for the triggers that should fire this turn."""
         payload = {"turn": turn, "solver_message": solver_message, "context_id": context_id,
                    "env_triggers": env_triggers, **quiet}
         async with httpx.AsyncClient() as client:
-            resp = await client.post(decide_url, json=payload, timeout=self.user_agent_timeout_seconds)
+            resp = await client.post(decide_url, json=payload, headers=headers, timeout=self.user_agent_timeout_seconds)
             if resp.status_code >= 400:
                 raise RuntimeError(f"agent-trigger /decide failed (HTTP {resp.status_code}): {resp.text}")
             return resp.json()
@@ -964,9 +1157,12 @@ class PromptAgentTaskStep(TaskStep):
 
     @staticmethod
     def _is_settling(state: dict) -> bool:
-        """Whether a trigger still has fire work outstanding.
+        """Whether a trigger still has fire work outstanding, or a deferred call the gateway clock has reached is still
+        to make (it and the triggers it provokes are under way); one not yet due is not waited for.
 
         An unbounded recurrence is excluded: it re-enters ``firing`` every arrival and never settles."""
+        if due_deferred_calls(state):
+            return True
         for t in state.get("triggers", []):
             # `pending` too: the queue itself, not a label, so it outlives a status we do not know.
             if t.get("status") not in TRIGGER_IN_FLIGHT_STATUSES and not t.get("pending"):
@@ -990,10 +1186,13 @@ class PromptAgentTaskStep(TaskStep):
         """Whether the record can still change after this capture; None when not determinable.
 
         An older gateway has no ``type``, so an unresolved event-anchored trigger is
-        indistinguishable from an action trigger — claiming completeness there would be a false signal."""
+        indistinguishable from an action trigger — claiming completeness there would be a false signal.
+        A deferred call still to make will change it too, though settling never waits for one."""
         rows = state.get("triggers", [])
         if any("type" not in t for t in rows):
             return None
+        if any(c.get("status") == DEFERRED_CALL_PENDING for c in state.get("deferred_calls", [])):
+            return False
         return not any(t.get("status") in TRIGGER_IN_FLIGHT_STATUSES or t.get("pending")
                        or (t["type"] == "time" and t.get("status") == "armed") for t in rows)
 
@@ -1026,13 +1225,21 @@ class PromptAgentTaskStep(TaskStep):
         raise RuntimeError(f"could not read /triggers/state for env '{deployed.env_id}': {last_exc}")
 
 
+# How a post-turn hook's note reaches a peer user sim: one more text part after the agent's reply.
+PEER_NOTE = ("[Only you see this; the assistant doesn't. What you found when you checked its work yourself: {note}]")
+
+
 class _UserSide:
     """Who answers the agent between turns: agent triggers first, then the LLM user simulator or a human peer."""
 
     def __init__(self, step: PromptAgentTaskStep, context: TaskStepContext, *, url: Optional[str],
                  user_sim: Optional[DeployedAgent], is_user_sim: bool, conversation_id: str,
-                 decide_url: Optional[str], decides_quietly: bool, shareable: set[str]) -> None:
+                 decide_url: Optional[str], decides_quietly: bool, shareable: set[str],
+                 opening_text: str = "", built_in: Optional[_BuiltInUserSim] = None,
+                 usage: Optional[StepUsage] = None) -> None:
         self._step = step
+        self._built_in = built_in
+        self._usage = usage
         self._context = context
         self._url = url
         self._user_sim = user_sim
@@ -1041,21 +1248,121 @@ class _UserSide:
         self._decide_url = decide_url
         self._decides_quietly = decides_quietly
         self._shareable = shareable
+        # The conversation as the user-sim gate reads it: (role, text), role "user" or "assistant".
+        self._history: list[tuple[str, str]] = [("user", opening_text)] if opening_text else []
+        self._gate = step.user_sim_gate if is_user_sim else None
+        self._gate_call_config = None
+        # Set once a user-sim message fails the gate after its rewrites, with on_fail "fail".
+        self.gate_failure: Optional[str] = None
+        self._end_after: Optional[str] = None
 
-    async def ask(self, number: int, solver_message: str, agent_parts: list[dict]) -> dict:
-        """The user side's answer: ``{"message": parts}``, or ``{"end": reason}`` with any closing message to record."""
+    async def ask(self, number: int, solver_message: str, agent_parts: list[dict], note: Optional[str] = None) -> dict:
+        """The user side's answer: ``{"message": parts}``, or ``{"end": reason}`` with any closing message to record. A
+        user deployed by deploy_user_sim_agent may add ``end_after``: the agent answers the message, then the
+        conversation ends for that reason, and every later ask gets that end without asking anyone. ``note`` (from a
+        post-turn hook) is shown to an LLM user sim with the reply, as something only it sees, and recorded in
+        ``metadata["user_side_notes"]``; a human peer gets none. Nobody sees it either when an agent trigger answers
+        the turn, or once ``end_after`` has ended the conversation. It goes with the first message only, never with a
+        user-sim gate's rewrite request, and the gate's judge is shown it."""
+        self._history.append(("assistant", solver_message or ""))
+        answer = await self._answer(number, agent_parts, solver_message, note)
+        if "message" in answer and "end" not in answer:
+            self._history.append(("user", "\n".join(p.get("text", "") for p in answer["message"]
+                                                     if p.get("kind") == "text")))
+        return answer
+
+    async def _answer(self, number: int, agent_parts: list[dict], solver_message: str,
+                      note: Optional[str] = None) -> dict:
+        if self._end_after is not None:
+            return {"end": self._end_after}
         if self._decide_url is not None:
             env_triggers = await self._step._read_env_triggers(self._context)
             self._record("env_trigger_snapshots", {"turn": number, "envs": env_triggers})
             resp = await self._step._decide(self._decide_url, number, solver_message, self._conversation_id,
-                                            env_triggers)
+                                            env_triggers, headers=self._user_sim.control_headers)
             self._record("agent_trigger_firings", {"turn": number, "fired": resp.get("fired", [])})
             logger.info(f"Turn {number} agent-trigger decide: fired={resp.get('fired', [])} done={resp.get('done')}")
             answer = _trigger_answer(resp)
             if answer is not None:
                 return answer
             # no trigger fired -> fall through to the LLM user-sim for this turn (hybrid)
-        return await self._ask_peer(number, agent_parts)
+        if self._built_in is not None:
+            if note is not None:  # where the peer path records it too: one place for what the user sim was told
+                self._record("user_side_notes", {"turn": number, "note": note})
+            answer = await self._built_in.ask(number, _agent_text(solver_message, agent_parts), self._ask_built_in,
+                                              note=note)
+            keep = note is not None and self._built_in.person.get("preset") == "milestone"
+            if keep:
+                answer = await self._keep_replying(number, answer)
+            if self._gate is not None and "message" in answer:
+                async def rewrite_built_in(why: str) -> dict:  # the gate's request alone: the hook's note went once
+                    got = await self._built_in.rewrite(number, why, self._ask_built_in)
+                    # A rewrite is still a turn with the note in play: a milestone user doesn't leave by no_reply here.
+                    return await self._keep_replying(number, got) if keep else got
+
+                answer = await self._gated(number, answer, rewrite_built_in, hook_note=note)
+            self._end_after = answer.get("end_after")
+            return answer
+        return await self._ask_peer(number, agent_parts, note)
+
+    async def _keep_replying(self, number: int, answer: dict) -> dict:
+        """A milestone user sim stays in the conversation while a hook's note is in play: a no_reply to a turn that
+        carried a note is asked again, up to ``NOTE_REPLY_TRIES`` times, in the same session (each try is listed under
+        the read's ``gate_rewrites``). A user sim that still won't reply ends the run as a user-sim error, so verifiers
+        skip it and it is redone, rather than grading the agent on a conversation the user abandoned mid-milestone."""
+        for _ in range(NOTE_REPLY_TRIES):
+            if answer.get("end") != "user_no_reply":
+                return answer
+            self._record("user_sim_note_retries", {"turn": number})
+            answer = await self._built_in.rewrite(number, NOTE_NO_REPLY, self._ask_built_in)
+        if answer.get("end") == "user_no_reply":
+            self._built_in.error = ("the milestone user sim answered no_reply to a turn that carried a hook's note, "
+                                    f"{NOTE_REPLY_TRIES + 1} times")
+            return {"end": "user_sim_error"}
+        return answer
+
+    async def _ask_built_in(self, text: str) -> dict:
+        """One turn of the user sim deploy_user_sim_agent deployed, in this conversation's session: ``{"text",
+        "structured", "trajectory_url"}``, or ``{"text": None, "error"}``."""
+        step = self._step
+        message_id = uuid.uuid4().hex
+        try:
+            turn = await send_and_wait(
+                self._url, [{"kind": "text", "text": text}],
+                agent=self._user_sim if self._user_sim.sandbox_id else None,
+                message_id=message_id, context_id=self._conversation_id,
+                timeout_seconds=step.user_agent_timeout_seconds, poll_interval_seconds=step.poll_interval_seconds,
+            )
+        except asyncio.CancelledError:
+            self._cut_off()
+            raise
+        except TimeoutError as e:
+            self._cut_off()
+            return {"text": None, "error": f"timeout: {e}"}
+        self._record_usage(turn.reply)
+        if turn.state != TaskState.completed:
+            return {"text": None, "error": ended_turn_error(turn.state, turn.reply)}
+        term = turn.reply
+        raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
+        return {"text": raw, "structured": term.structured_output if isinstance(term.structured_output, dict) else None,
+                "trajectory_url": await self._user_sim_trajectory(turn.task_id, message_id)}
+
+    async def _user_sim_trajectory(self, task_id: str, message_id: str) -> Optional[str]:
+        """The user sim's trajectory for one turn, stored where always_on stores it; None when its card offers none."""
+        card = self._user_sim.a2a_card or {}
+        ext = A2AAgent.find_extension(card, A2AAgent.EXT_TRAJECTORY)
+        if not ext:
+            return None
+        try:
+            stored = await asyncio.wait_for(
+                fetch_native_trajectory(self._url, ext, task_id, self._step._trajectory_prefix() + "user_sim/",
+                                        message_id, card=card, sandbox_type=self._user_sim.sandbox_type,
+                                        headers=self._user_sim.control_headers),
+                _USER_SIM_TRAJECTORY_FETCH_SECONDS)
+            return stored.url
+        except Exception as e:
+            logger.warning(f"user sim trajectory fetch failed (continuing): {e}")
+            return None
 
     async def triggers(self, number: int, solver_message: str) -> Optional[dict]:
         """Agent triggers alone: their answer, recorded as ``ask`` records it, or None, recording nothing."""
@@ -1067,7 +1374,7 @@ class _UserSide:
                                "agentenv-framework-protocol whose triggers/v1 decide takes record_unfired")
         env_triggers = await self._step._read_env_triggers(self._context)
         resp = await self._step._decide(self._decide_url, number, solver_message, self._conversation_id, env_triggers,
-                                        record_unfired=False)
+                                        headers=self._user_sim.control_headers, record_unfired=False)
         logger.info(f"Turn {number} agent-trigger decide: fired={resp.get('fired', [])} done={resp.get('done')}")
         answer = _trigger_answer(resp)
         if answer is not None:
@@ -1075,32 +1382,87 @@ class _UserSide:
             self._record("agent_trigger_firings", {"turn": number, "fired": resp.get("fired", [])})
         return answer
 
-    async def _ask_peer(self, number: int, agent_parts: list[dict]) -> dict:
+    async def _ask_peer(self, number: int, agent_parts: list[dict], note: Optional[str] = None) -> dict:
+        answer = await self._send_to_peer(number, agent_parts, note)
+        if self._gate is None or "end" in answer:
+            return answer
+
+        async def rewrite_peer(why: str) -> dict:  # the gate's request alone: the hook's note went with the first send
+            return await self._send_to_peer(number, [{"kind": "text", "text": why}])
+
+        return await self._gated(number, answer, rewrite_peer, hook_note=note)
+
+    async def _gated(self, number: int, answer: dict, ask_rewrite, hook_note: Optional[str] = None) -> dict:
+        """Check the user-sim's message; while it fails, ask for a rewrite with ``ask_rewrite(note)``, which returns an
+        answer shaped as ``ask``'s, up to the gate's limit (``run_gate``). The judge is shown ``hook_note``, what a
+        post-turn hook told the user sim it found, so a message reporting that check reads as the user's."""
+        gate = self._gate
+        if self._gate_call_config is None and gate.judge_model:  # a judge that can't be set up fails the step
+            self._gate_call_config = judge_call_config(gate, self._context.metadata.get("user_overrides", {}))
+        latest = {"answer": answer}
+
+        async def rewrite(note: str) -> Optional[str]:
+            reply = await ask_rewrite(note)
+            latest["answer"] = reply
+            return None if "end" in reply else _text_of(reply["message"])
+
+        def on_verdict(attempt: int, text: str, verdict) -> None:
+            self._record("user_sim_gate", {"turn": number, "attempt": attempt, "chars": len(text), **verdict.to_dict()})
+            if not verdict.passed:
+                logger.warning(f"Turn {number}: user-sim message failed the gate (attempt {attempt + 1}/"
+                               f"{gate.max_rewrites + 1}): {'; '.join(verdict.reasons())[:300]}")
+
+        outcome = await run_gate(gate, _text_of(answer["message"]), self._history, rewrite,
+                                 call_config=self._gate_call_config, on_verdict=on_verdict, user_note=hook_note,
+                                 instructions=self._built_in.instructions if self._built_in is not None else None,
+                                 on_call=self._judge_call if self._usage is not None else None)
+        if not outcome.invalid:
+            return latest["answer"]
+        self._context.metadata.setdefault("user_sim_invalid", {})[self._step.id] = {
+            "turn": number, "reasons": outcome.reasons()}
+        if self._built_in is not None:
+            self._built_in.withhold()
+        if gate.on_fail == "fail":
+            self.gate_failure = (f"user-sim message at turn {number} still reads as the assistant's after "
+                                 f"{gate.max_rewrites} rewrite(s): {'; '.join(outcome.reasons())[:500]}")
+        return {"end": "user_sim_invalid"}
+
+    def _judge_call(self, reply) -> None:
+        self._usage.reply(ModelRole.JUDGE, reply)
+
+    async def _send_to_peer(self, number: int, agent_parts: list[dict], note: Optional[str] = None) -> dict:
         step = self._step
+        if note is not None and self._is_user_sim:
+            # after the reply, so the sim reads it as its own check of the work; the agent never sees this message
+            agent_parts = [*agent_parts, {"kind": "text", "text": PEER_NOTE.format(note=note.strip())}]
+            self._record("user_side_notes", {"turn": number, "note": note})
         if self._url is None:
             self._url = get_config().get_default_human_a2a_url()
         user_a2a_task_id = uuid.uuid4().hex
         try:
             # A user-sim runs in a sandbox agent-env deployed; a human peer, registered or named by
             # user_a2a_url, has none and reads the store itself.
-            _, user_result = await send_and_wait(
+            user_turn = await send_and_wait(
                 self._url, agent_parts,
                 agent=self._user_sim if self._is_user_sim and self._user_sim.sandbox_id else None,
                 shareable=self._shareable, message_id=user_a2a_task_id, context_id=self._conversation_id,
                 timeout_seconds=step.user_agent_timeout_seconds,
                 poll_interval_seconds=step.poll_interval_seconds,
             )
+        except asyncio.CancelledError:
+            self._cut_off()
+            raise
         except TimeoutError as e:
             logger.warning(f"user_a2a_url timeout for conversation {self._conversation_id} ({e}); marking abandoned")
+            self._cut_off()
             return {"end": "user_timeout"}
 
-        user_state = (user_result.get("status") or {}).get("state")
-        if user_state != TaskState.completed:
-            logger.info(f"user_a2a_url returned state={user_state}; ending multi-turn")
+        self._record_usage(user_turn.reply)
+        if user_turn.state != TaskState.completed:
+            logger.info(f"user_a2a_url returned state={user_turn.state}; ending multi-turn")
             return {"end": "user_not_completed"}
 
-        user_msg = (user_result.get("status") or {}).get("message") or {}
-        parts = user_msg.get("parts") or []
+        parts = user_turn.message.get("parts") or []
         if not parts:
             logger.warning("user_a2a_url returned no parts; ending multi-turn")
             return {"end": "user_no_parts"}
@@ -1126,6 +1488,338 @@ class _UserSide:
     def _record(self, key: str, entry: dict) -> None:
         self._context.metadata.setdefault(key, {}).setdefault(self._step.id, []).append(entry)
 
+    def _record_usage(self, reply: protocol.TerminalResponse) -> None:
+        """A user sim's turn, recorded as it ends; a human peer's has no usage to record."""
+        if self._usage is not None:
+            self._usage.turn(ModelRole.USER_SIMULATOR, reply)
+
+    def _cut_off(self) -> None:
+        """A user sim's turn sent but never answered, its usage unknown; a human peer's has none to record."""
+        if self._usage is not None:
+            self._usage.cut_off(ModelRole.USER_SIMULATOR)
+
+
+def _text_of(parts: list[dict]) -> str:
+    return "\n".join(p.get("text", "") for p in parts if p.get("kind") == "text")
+
+
+# A milestone user sim that answers no_reply while a hook's note is in play is asked again this many times.
+NOTE_REPLY_TRIES = 2
+NOTE_NO_REPLY = ("[Conversation system note, not from the assistant.] The chat isn't over: what you found checking its "
+                 "work still needs answering. Reply to the assistant about it, in your own words and no more "
+                 "specifically than your note. Answer in JSON: " + user_sim_versions.ANSWER_LINE)
+
+
+class _BuiltInUserSim:
+    """The user deployed by deploy_user_sim_agent, read as always_on reads it, in one sitting: each agent reply is one
+    read, done ends the conversation, and there is no phone."""
+
+    def __init__(self, step: PromptAgentTaskStep, context: TaskStepContext, person: dict, opening: Optional[dict],
+                 clock_envs: list) -> None:
+        self._step = step
+        self._context = context
+        self.person = person
+        self._you_sent = [opening] if opening else []
+        self._clock_envs = clock_envs
+        self.history: list[dict] = []
+        self._max_replies = person.get("max_replies")
+        self.replies = 0
+        self.error: Optional[str] = None  # the user sim's error, once a read ended on one
+        self.instructions: Optional[str] = None  # its system prompt, as the user-sim gate's judge reads it
+        # The last read stored whole: its object key and what was stored, so a rewrite can store what replaced it.
+        self._stored: Optional[tuple[str, dict]] = None
+
+    @classmethod
+    async def start(cls, step: PromptAgentTaskStep, context: TaskStepContext, record: dict, zone: str,
+                    initial_parts: list[dict], clock_envs: list) -> _BuiltInUserSim:
+        """The user ``record`` describes, already checked by ``_built_in_user_sim``, in time zone ``zone``."""
+        text = _joined_text(initial_parts)
+        # What the user attached, as their prompt says: the opening's files, with their descriptions, which
+        # _built_in_user_sim checked are the ones this step sends.
+        files = attached(step._apply_seed(recorded_opening(record), context.metadata.get("seed", {})))
+        opening = ({"at": await _clock_now(step, clock_envs), "text": text, **({"files": files} if files else {})}
+                   if text else None)
+        person = {**person_of(record), "max_replies": record.get("max_replies"), "time_zone": zone,
+                  "opening": opening, "done_ends_run": True}
+        sim = cls(step, context, person, opening, clock_envs)
+        if step.user_sim_gate is not None and step.user_sim_gate.judge_model:
+            from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import recorded_instructions
+            sim.instructions = recorded_instructions(record, context.metadata.get("seed") or {})
+        return sim
+
+    async def ask(self, number: int, reply: str, ask_user_sim, note: Optional[str] = None) -> dict:
+        """The user's answer to the agent's ``reply``: ``{"message": parts}``, with ``end_after`` when the agent's answer
+        to it ends the conversation, or ``{"end": reason}``. ``note`` goes in the read as ``user_note``: what the user
+        found checking the work themselves."""
+        now = await _clock_now(self._step, self._clock_envs)
+        read = {"time": now, "assistant_messages": [{"at": now, "text": reply}], "phone": [],
+                "you_sent": self._you_sent, "done_ends_run": True, **({"user_note": note.strip()} if note else {})}
+        self._you_sent = []
+        calls: list[dict] = []
+
+        async def ask(text: str) -> dict:
+            got = await ask_user_sim(text)
+            calls.append(got)
+            return got
+
+        ans = await user_sim_versions.answer(user_sim_versions.VERSION, self.person, self.history, read, ask)
+        self.history.append({"read": read, "answer": ans})
+        error = calls[-1].get("error") if calls else None
+        await self._record(number, read, ans, calls, error)
+        outcome, said = ans.get("outcome"), (ans.get("message") or "").strip()
+        logger.info(f"Turn {number} user sim: outcome={outcome} error={error}")
+        if error:
+            self.error = error
+            return {"end": "user_sim_error"}
+        if outcome == "reply" and said:
+            self.replies += 1
+            if self._max_replies and self.replies >= int(self._max_replies):
+                # As in always_on: this last reply is delivered, then the user stops reading.
+                logger.info(f"Turn {number} user sim: reply {self.replies} of max_replies {self._max_replies}")
+                return {"message": [{"kind": "text", "text": ans["message"]}], "end_after": "user_gave_up"}
+            return {"message": [{"kind": "text", "text": ans["message"]}]}
+        if outcome == "done" and said:
+            return {"message": [{"kind": "text", "text": ans["message"]}], "end_after": "user_done"}
+        return {"end": "user_done" if outcome == "done" else "user_no_reply"}
+
+    def withhold(self) -> None:
+        """The gate held the read's answer back for good (its rewrites failed too): as in always_on, the read's record
+        becomes a no_reply with no message, keeping ``first_message`` and ``gate_rewrites``."""
+        reads = self._context.metadata.get("user_sim_reads", {}).get(self._step.id) or []
+        if reads:
+            reads[-1].setdefault("first_message", reads[-1].get("message"))
+            reads[-1].update(outcome="no_reply", message="", used=None)
+
+    async def rewrite(self, number: int, note: str, ask_user_sim) -> dict:
+        """The user's answer again, after the user-sim gate held its message back with ``note``, in the same session;
+        shaped as ``ask``'s. It replaces the held answer in the reply count, so ``max_replies`` holds whichever answer is
+        sent. As always_on's does, the read's record holds the answer delivered (``outcome``, ``message``, ``used``,
+        ``schema_errors`` are the latest rewrite's), keeps what the user sim first answered as ``first_message``, and
+        lists each rewrite under ``gate_rewrites``."""
+        got = await ask_user_sim(note)
+        ans = user_sim_versions.allowed(self.person, user_sim_versions.parse(
+            got["structured"] if isinstance(got.get("structured"), dict) else got.get("text")))
+        if ans["schema_errors"] and not got.get("error"):  # as an ordinary answer: one retry in the answer's format
+            got = await ask_user_sim(user_sim_versions.retry_line(self.person))
+            ans = user_sim_versions.allowed(self.person, user_sim_versions.parse(
+                got["structured"] if isinstance(got.get("structured"), dict) else got.get("text")))
+        error = got.get("error")
+        rewrite = {k: ans.get(k) for k in ("outcome", "message", "used", "schema_errors")}
+        rewrite.update(user_sim_error=error, user_sim_trajectory_url=got.get("trajectory_url"))
+        reads = self._context.metadata.get("user_sim_reads", {}).get(self._step.id) or []
+        if reads:
+            reads[-1].setdefault("first_message", reads[-1].get("message"))
+            reads[-1].setdefault("gate_rewrites", []).append(rewrite)
+            reads[-1].update({k: v for k, v in rewrite.items() if k in ("outcome", "message", "used", "schema_errors")})
+            await self._restore(reads[-1])
+        outcome, said = ans.get("outcome"), (ans.get("message") or "").strip()
+        if self.history:
+            held = self.history[-1]["answer"]
+            # ask counted the held answer if it was a reply; count this one in its place.
+            held_counted = held.get("outcome") == "reply" and bool((held.get("message") or "").strip())
+            self.replies += int(outcome == "reply" and bool(said) and not error) - int(held_counted)
+            # What the user is shown later counts this answer as hers: the one that reached the agent.
+            self.history[-1]["answer"] = {**held, **ans}
+        logger.info(f"Turn {number} user sim rewrite: outcome={outcome} error={error}")
+        if error:
+            self.error = error
+            return {"end": "user_sim_error"}
+        if outcome == "reply" and said:
+            if self._max_replies and self.replies >= int(self._max_replies):
+                logger.info(f"Turn {number} user sim: reply {self.replies} of max_replies {self._max_replies}")
+                return {"message": [{"kind": "text", "text": ans["message"]}], "end_after": "user_gave_up"}
+            return {"message": [{"kind": "text", "text": ans["message"]}]}
+        if outcome == "done" and said:
+            return {"message": [{"kind": "text", "text": ans["message"]}], "end_after": "user_done"}
+        return {"end": "user_done" if outcome == "done" else "user_no_reply"}
+
+    async def _restore(self, summary: dict) -> None:
+        """Store the read again with the answer a rewrite put in its summary, and point the summary's ``object_url`` at
+        it, so the stored read, which the user-sim judge reads over the summary, holds the message that reached the
+        agent, as always_on's does. The store is write-once: the read as first stored stays at its own key."""
+        if self._stored is None or self._stored[1].get("turn") != summary.get("turn"):
+            return
+        full = self._stored[1]
+        full.update({k: summary[k] for k in ("outcome", "message", "used", "schema_errors", "first_message",
+                                              "gate_rewrites") if k in summary})
+        try:
+            key = self._read_key(full["turn"])
+            summary["object_url"] = await asyncio.to_thread(
+                get_config().get_object_store().put, key, json.dumps(full, indent=1, default=str).encode(),
+                content_type="application/json")
+            self._stored = (key, full)
+        except Exception as e:
+            logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {full['turn']} again: {e}")
+            summary["store_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+
+    def _read_key(self, number: int) -> str:
+        """A fresh object key for read ``number`` of this step."""
+        return (f"{get_config().get_artifact_key_prefix()}prompt_agent_user_sim_reads/"
+                f"instance_id={self._context.instance_id or 'adhoc'}/{self._step.id}-{number}-{uuid.uuid4().hex[:8]}.json")
+
+    async def _record(self, number: int, read: dict, ans: dict, calls: list[dict], error: Optional[str]) -> None:
+        """Record the read as always_on does: a summary in ``metadata["user_sim_reads"][step_id]``, the whole read (what
+        the user sim was shown, and its raw answers) in the object store at the summary's ``object_url``."""
+        full = {"turn": number, "read": read, "user_sim_error": error,
+                **{k: ans.get(k) for k in ("outcome", "message", "used", "score", "schema_errors", "raw", "input",
+                                           "retried", "first_answer")},
+                "user_sim_turns": ans.get("turns", len(calls)),
+                "user_sim_trajectory_urls": [c.get("trajectory_url") for c in calls]}
+        summary = {k: v for k, v in full.items() if k not in ("read", "raw", "input", "first_answer")}
+        if ans.get("first_answer"):  # its raw answer is in the stored read
+            summary["first_answer"] = {"schema_errors": ans["first_answer"].get("schema_errors")}
+        try:
+            key = self._read_key(number)
+            summary["object_url"] = await asyncio.to_thread(
+                get_config().get_object_store().put, key, json.dumps(full, indent=1, default=str).encode(),
+                content_type="application/json")
+            self._stored = (key, full)
+        except Exception as e:
+            logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {number}: {e}")
+            summary["store_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+        self._context.metadata.setdefault("user_sim_reads", {}).setdefault(self._step.id, []).append(summary)
+
+
+# How long one user sim trajectory fetch may take, as in always_on.
+_USER_SIM_TRAJECTORY_FETCH_SECONDS = 120.0
+#: How long an agent may take to answer a trajectory prescription, and how often one that can't be reached is tried,
+#: the wait growing by this many seconds each time.
+_PRESCRIBE_TIMEOUT_SECONDS = 30.0
+_PRESCRIBE_ATTEMPTS = 3
+_PRESCRIBE_RETRY_SECONDS = 1.0
+#: Where each step records the trajectory formats it prescribed and what its agent said it builds.
+TRAJECTORY_FORMATS_KEY = "trajectory_formats"
+
+
+def prescribed_formats(context: TaskStepContext) -> tuple[str, ...]:
+    """The trajectory formats beside native the run prescribes to each agent whose trajectory it reads: its
+    ``user_overrides.trajectory_formats``, else ``[trajectories] formats``; none means native only."""
+    formats = context.metadata.get("user_overrides", {}).get("trajectory_formats")
+    if formats is None:
+        return get_config().get_trajectory_formats()
+    if not isinstance(formats, list) or not all(isinstance(format, str) for format in formats):
+        raise StepContextError(f"user_overrides.trajectory_formats must be a list of format names, got {formats!r}")
+    return tuple(formats)
+
+
+async def prescribe_formats(context: TaskStepContext, step_id: str, agent: DeployedAgent, a2a_url: str, *,
+                            formats: tuple[str, ...] | None = None) -> None:
+    """Have the agent build ``formats``, by default the run's (``prescribed_formats``), beside native for the
+    conversations it starts from now on, when its card offers the trajectory extension's ``prescribe``; an agent whose
+    SDK predates it builds what it always has. What was prescribed and what the agent builds go into
+    ``metadata["trajectory_formats"][step_id]``, and a prescribed format the agent can't build is warned of.
+
+    A connection error is retried; after a failure the agent builds what it was last prescribed, native only unless an
+    earlier step prescribed more, and the run goes on: a turn whose prescribed copy the agent didn't build has its
+    native trajectory read in its place."""
+    formats = prescribed_formats(context) if formats is None else formats
+    extension = A2AAgent.find_extension(agent.a2a_card or {}, A2AAgent.EXT_TRAJECTORY)
+    method, path = A2AAgent.operation(extension, "prescribe")
+    offered = TrajectoryFormats.of(extension).formats
+    record: dict[str, Any] = {"agent": agent.agent_name, "prescribed": list(formats), "built": None}
+    context.metadata.setdefault(TRAJECTORY_FORMATS_KEY, {})[step_id] = record
+    unbuildable = [format for format in formats if format not in offered]
+    if unbuildable:
+        logger.warning(f"agent '{agent.agent_name}' can't build {unbuildable}, which the run prescribes: it builds "
+                       f"{list(offered) if offered else 'only its native trajectory'}")
+    if method is None or path is None:
+        return
+    wanted = [format for format in formats if format in offered]
+    for attempt in range(1, _PRESCRIBE_ATTEMPTS + 1):
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(a2a_url + path, json={"formats": wanted}, headers=agent.control_headers,
+                                             timeout=_PRESCRIBE_TIMEOUT_SECONDS)
+            protocol.raise_for_extension_status(response, operation="trajectory prescribe")
+            record["built"] = response.json()["formats"]
+            return
+        except httpx.TransportError as e:
+            if attempt < _PRESCRIBE_ATTEMPTS:
+                await asyncio.sleep(_PRESCRIBE_RETRY_SECONDS * attempt)
+                continue
+            failure: Exception = e
+        except (httpx.HTTPError, ValueError, KeyError) as e:
+            failure = e
+        record["error"] = f"{type(failure).__name__}: {failure}"
+        logger.warning(f"agent '{agent.agent_name}': prescribing trajectory formats {wanted} failed, so it builds what "
+                       f"it was last prescribed (continuing): {failure}")
+        return
+
+
+async def resend_tool_settings(agent: DeployedAgent, url: str) -> None:
+    """Send ``agent`` its own-tool and peer-tools settings again, as deploy_agent stamped them on its card, for a user
+    sim whose model and prompt deploy_user_sim_agent already set; nothing when it has none, or its card takes neither."""
+    card = agent.a2a_card or {}
+    negotiated = A2AAgent.negotiate_agent_config(card, A2AAgent.tool_settings(card))
+    if negotiated:
+        await protocol.post_agent_config(url + negotiated.endpoint, negotiated.fields, headers=agent.control_headers)
+
+
+class StoredTrajectory(NamedTuple):
+    """Where a turn's native trajectory was stored, None when the agent returned none, and the format its answer
+    named, None when it named none."""
+
+    url: str | None = None
+    format: str | None = None
+
+
+async def fetch_native_trajectory(
+    a2a_url: str, traj_ext: dict, a2a_server_task_id: str, trajectory_output_prefix: str, target_a2a_task_id: str,
+    *, sandbox_type: str | None, headers: Mapping[str, str], card: dict | None = None,
+) -> StoredTrajectory:
+    """A turn's native trajectory, read by ``a2a_server_task_id`` and stored under ``target_a2a_task_id``. A card that
+    offers formats is asked for its native one by name, so a run that prescribes none reads native whatever the card's
+    default; one that offers none gets the read it always has."""
+    get_method, get_path = A2AAgent.operation(traj_ext, "get")
+    store = transfer_store(get_config().get_object_store(), a2a_url, card, sandbox_type=sandbox_type)
+    mode = trajectory_mode(get_method, store, by="task_id", sandbox_type=sandbox_type)
+    if mode is None:
+        raise RuntimeError(
+            "Agent advertises no trajectory get form this object store can serve"
+        )
+    # Fetched by a2a_server_task_id, the id the A2A server produced; stored under
+    # target_a2a_task_id, the client message id persisted on the conversation as
+    # a2a_task_id, so the FE can resolve it.
+    upload = None
+    if mode == "objects":
+        upload = await asyncio.to_thread(
+            TrajectoryUpload.to,
+            store, trajectory_object_url(trajectory_output_prefix, name=target_a2a_task_id, store=store),
+        )
+    fetched = await fetch_trajectory(a2a_url + get_path, {"task_id": a2a_server_task_id}, upload=upload, store=store,
+                                     headers=headers, format=TrajectoryFormats.of(traj_ext).native)
+    url = await asyncio.to_thread(store_trajectory, fetched, trajectory_output_prefix, name=target_a2a_task_id)
+    return StoredTrajectory(url, fetched.format)
+
+
+def _agent_text(solver_message: str, agent_parts: Optional[list[dict]]) -> str:
+    """Every text part the agent sent, joined, not only the last one solver_message keeps."""
+    return _joined_text(agent_parts or []) or solver_message
+
+
+def _files(parts: list[dict]) -> list[dict]:
+    """The file parts' files, in order, as the match check on the user's opening compares them."""
+    return [p.get("file") or {} for p in parts if p.get("kind") == "file"]
+
+
+def _described(files: list[dict]) -> str:
+    """Files named for an error: each one's name, address and type, or its size when it is sent inline."""
+    def one(f: dict) -> str:
+        where = f.get("uri") or (f"{len(f['bytes'])} bytes inline" if isinstance(f.get("bytes"), str) else "?")
+        return " ".join(x for x in (f.get("name"), f"<{where}>", f.get("mimeType") or f.get("mime_type")) if x)
+    return "; ".join(map(one, files)) or "none"
+
+
+def _joined_text(parts: list[dict]) -> Optional[str]:
+    """The prompt's text parts joined, as always_on reads them; None when there are none."""
+    return "\n".join(p.get("text", "") for p in parts if p.get("kind") == "text") or None
+
+
+async def _clock_now(step: PromptAgentTaskStep, clock_envs: list) -> str:
+    """The task clock's time when one is armed (the earliest, as always_on reads it), else now; RFC 3339 UTC."""
+    clocks = (await step._env_clock(clock_envs)).get("env_clock") or []
+    return iso(min((utc(c["virtual_time"]) for c in clocks), default=datetime.now(timezone.utc)))
+
 
 def _trigger_answer(resp: dict) -> Optional[dict]:
     """An agent-trigger decide's answer: it ended the conversation, it speaks for the user, or None when none fired."""
@@ -1134,3 +1828,40 @@ def _trigger_answer(resp: dict) -> Optional[dict]:
     if resp.get("fired"):
         return {"message": resp.get("parts") or []}
     return None
+
+
+def is_prompt_step(step: Any) -> bool:
+    """Whether ``step`` prompts an agent: a prompt_agent step or a subclass of one, such as always_on. A step dict, or
+    anything else with a ``type``, is looked up by that type in the step registry."""
+    if isinstance(step, PromptAgentTaskStep):
+        return True
+    from agent_env.task_step.registry import get_task_step_registry  # its built-ins import this module
+
+    kind = step.get("type") if isinstance(step, dict) else getattr(step, "type", None)
+    cls = get_task_step_registry().get(kind) if isinstance(kind, str) else None
+    return isinstance(cls, type) and issubclass(cls, PromptAgentTaskStep)
+
+
+def user_sim_agents(steps: Any) -> set[str]:
+    """The agents a task's prompting steps talk to as their user: an always_on step's ``user_sim``, a prompt_agent
+    step's ``user_agent_name`` (its default when unset). ``steps`` are steps or step dicts; a name that isn't a string
+    names no agent."""
+    return {name for step in steps if is_prompt_step(step)
+            if isinstance(name := _field(step, "user_sim") or _field(step, "user_agent_name")
+                          or PromptAgentTaskStep.DEFAULT_USER_AGENT_NAME, str)}
+
+
+def solver_agents(steps: Any) -> set[str]:
+    """The agents a task's prompting steps talk to as the agent under test, not as its user (``user_sim_agents``): the
+    solver's. ``steps`` are steps or step dicts; a name that isn't a string names no agent."""
+    prompted = {name for step in steps if is_prompt_step(step) if isinstance(name := agent_name_of(step), str)}
+    return prompted - user_sim_agents(steps)
+
+
+def agent_name_of(step: Any) -> Any:
+    """The agent ``step``, a step or a step dict, names: its ``agent_name``, else the default agent's name."""
+    return _field(step, "agent_name") or PromptAgentTaskStep.DEFAULT_AGENT_NAME
+
+
+def _field(step: Any, name: str) -> Any:
+    return step.get(name) if isinstance(step, dict) else getattr(step, name, None)

@@ -22,7 +22,15 @@ from agent_env.explorer.entity_ids import EntityId
 from agent_env.explorer.routers.common import PaginatedResponse, docs
 from agent_env.runner.runner import IdempotencyConflict, RunStatus
 from agent_env.store import Filter
-from agent_env.task.store import TaskStepStatus, count_task_instances, find_task_instance, task_instances
+from agent_env.task.store import (
+    RUN_LOCKS_KEY,
+    RUNTIMES_KEY,
+    TaskInstance,
+    TaskStepStatus,
+    count_task_instances,
+    find_task_instance,
+    task_instances,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +245,17 @@ async def start_runs(task_id: EntityId, body: StartRunsRequest | None = None) ->
 
 @router.post("/{task_id}/cancel-run")
 async def cancel_run(task_id: EntityId, workflow_id: str = Query(...)) -> dict:
-    canceled = await get_runner().cancel(workflow_id)
+    """Cancel a run of the configured runner. A run another process records, such as an episode a trainer plays, is
+    refused with 409: only the process running it can stop it, so asking this runner would silently do nothing."""
+    from agent_env.runner import store as run_store
+
+    runner = get_runner()
+    record = run_store.get_run(workflow_id)
+    if record is not None and record.runner != runner.type:
+        raise HTTPException(status_code=409, detail=(
+            f"run {workflow_id} is run by {record.runner!r}, not by this explorer's {runner.type!r} runner: stop it "
+            "where it runs (an episode, from the trainer that plays it)"))
+    canceled = await runner.cancel(workflow_id)
     return {"workflow_id": workflow_id, "canceled": canceled}
 
 
@@ -266,8 +284,8 @@ def list_instances(
 ) -> PaginatedResponse:
     items = task_instances(task_id, task_version=task_version, limit=limit, offset=offset)
     total = count_task_instances(task_id, task_version=task_version)
-    return PaginatedResponse(items=[dataclasses.asdict(i) for i in items], total=total, limit=limit, offset=offset,
-                             has_more=offset + len(items) < total)
+    return PaginatedResponse(items=[_instance_view(i, records=False) for i in items], total=total, limit=limit,
+                             offset=offset, has_more=offset + len(items) < total)
 
 
 @router.get("/{task_id}/instances/{instance_id}")
@@ -275,7 +293,18 @@ def get_instance(task_id: EntityId, instance_id: EntityId) -> dict:
     instance = find_task_instance(instance_id)
     if instance is None:
         raise HTTPException(status_code=404, detail=f"instance {instance_id} not found")
-    return dataclasses.asdict(instance)
+    return _instance_view(instance, records=True)
+
+
+def _instance_view(instance: TaskInstance, *, records: bool) -> dict:
+    """An instance as the API gives it, its run records as they're stored (``to_dict``); a listing leaves them out,
+    since each attempt's reads would come with every row."""
+    view = dataclasses.asdict(dataclasses.replace(instance, runtimes=[], run_locks=[]))
+    del view[RUNTIMES_KEY], view[RUN_LOCKS_KEY]
+    if records:
+        view[RUNTIMES_KEY] = [runtime.to_dict() for runtime in instance.runtimes]
+        view[RUN_LOCKS_KEY] = [lock.to_dict() for lock in instance.run_locks]
+    return view
 
 
 # --- run groups -------------------------------------------------------------

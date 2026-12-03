@@ -103,7 +103,7 @@ def test_a_bridge_exception_is_an_infra_error_with_its_partial_trajectory(codex,
         "error_code": "infra_error",
         "error_message": "codex CLI event limit exceeded",
     }
-    assert trajectory.json() == {"trajectory": [{"type": "thread.started", "thread_id": "tid-raise"}]}
+    assert trajectory.json() == {"trajectory": [{"type": "thread.started", "thread_id": "tid-raise"}], "format": a2a_server.TRAJECTORY_FORMAT}
     assert codex.agent.session_ref_for_context("ctx-raise") == "tid-raise"
 
 
@@ -122,7 +122,7 @@ def test_agent_config_reaches_the_cli(codex, calls):
         async with codex.client() as client:
             await client.post(AGENT_CONFIG_PATH, json={
                 "model": "gpt-x", "effort": "high", "system_prompt": "be brief",
-                "output_format": schema, "timeout_seconds": 42,
+                "output_format": schema, "timeout_seconds": 42, "max_turns": 45,
                 "project_id": "p-1", "task_id": "t-1",
             })
             await codex.send(client, "line one", context_id="ctx-cfg")
@@ -133,8 +133,8 @@ def test_agent_config_reaches_the_cli(codex, calls):
     call.pop("event_callback")
     assert call == {
         "prompt": "line one", "thread_id": None, "model": "gpt-x", "effort": "high",
-        "system_prompt": "be brief", "output_format": schema, "timeout_s": 42,
-        "project_id": "p-1", "task_id": "t-1", "config_overrides": [],
+        "system_prompt": "be brief", "output_format": schema, "timeout_s": 42, "max_turns": 45,
+        "project_id": "p-1", "task_id": "t-1", "config_overrides": [], "mcp_urls": [], "aux_callback": None,
     }
 
 

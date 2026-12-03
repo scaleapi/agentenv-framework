@@ -1,6 +1,7 @@
 """Recording a computer's display, computer-recording/v1: the base class runs each recording from the driver's
 ``@record`` stream, or by polling ``@capture`` where the driver has none, encodes frames as H.264 segments, uploads
-each segment as it closes and seals the recording at ``end`` with its manifest."""
+each segment as it closes and seals the recording at ``end`` with its manifest. ``Video`` is that recording, from any
+source of frames, which a website browser's recordings (browser-recording/v1) use too."""
 from __future__ import annotations
 
 import asyncio
@@ -27,6 +28,8 @@ from PIL import ImageDraw
 from pydantic import ValidationError
 
 from ..transfers import NamespaceUploader, WriteNamespaceGrant
+from . import annotate as annotating
+from .dataplane import RECORDINGS_DIR
 from .errors import InvalidArgument, LimitExceeded, Unsupported
 from .frames import to_pil
 from .manifest import ManifestSegment, RecordingManifest
@@ -35,8 +38,6 @@ if TYPE_CHECKING:
     from .runtime import ComputerRuntime
 
 MP4 = "video/mp4; codecs=avc1"
-#: Where segments are written, relative to the session user's home, and kept when there is no grant.
-RECORDINGS_DIR = ".agentenv-recordings"
 SCOPES = ("display", "window")
 REASONS = ("end", "reset", "teardown")
 #: What an ended recording's manifest is uploaded as, under its id beside its segments.
@@ -52,6 +53,8 @@ FAILING_S = 60.0
 GAP_S = 2.0
 #: How long a stream that stopped or failed waits before it is started again.
 RETRY_S = 1.0
+#: How long a recording's start waits for its first frame, so a recording a start answered for is recording.
+FIRST_FRAME_S = 5.0
 #: How often free disk is checked while frames arrive.
 DISK_CHECK_S = 5.0
 KEEP_ENDED = 64
@@ -123,29 +126,35 @@ def recording_params(recording: Recording, streams: bool) -> dict:
     most = recording.max_fps if streams else min(recording.max_fps, MAX_POLLED_FPS)
     return {"formats": [MP4], "scopes": ["display"], "fps": {"default": min(DEFAULT_FPS, most), "max": most},
             "cursor": True, "source": "stream" if streams else "capture", "max_segment_s": recording.max_segment_s,
-            "max_concurrent": recording.max_concurrent, "max_duration_s": recording.max_duration_s}
+            "max_concurrent": recording.max_concurrent, "max_duration_s": recording.max_duration_s,
+            "annotate": {"options": list(annotating.AnnotateOptions.model_fields)}}
 
 
 class Recordings:
-    """The recordings of one driver: started by request id, open ones counted against ``max_concurrent``, ended
-    ones kept with their manifests so a repeated ``end`` answers the same."""
+    """The recordings of one driver: started by request id, each start answering once its recording is recording, open
+    ones counted against ``max_concurrent``, ended ones kept with their manifests so a repeated ``end`` answers the
+    same."""
 
     def __init__(self, runtime: ComputerRuntime) -> None:
         self.runtime = runtime
-        self.running: dict[str, _Recording] = {}
+        self.running: dict[str, Video] = {}
         self.ended: OrderedDict[str, dict] = OrderedDict()
         self.started: OrderedDict[str, dict] = OrderedDict()
         self._lock = asyncio.Lock()
 
     async def start(self, request_id: str, scope: str, window: Optional[str], fps: Optional[int],
-                    max_edge: Optional[int], cursor: bool, upload: Optional[dict]) -> dict:
+                    max_edge: Optional[int], cursor: bool, upload: Optional[dict],
+                    annotate: Optional[dict] = None) -> dict:
         features: Recording = self.runtime.driver.recording
         if not (isinstance(request_id, str) and request_id):
             raise InvalidArgument("request_id is a non-empty string")
         async with self._lock:
             if request_id in self.started:
-                return self.started[request_id]
+                answer = self.started[request_id]
+                await self._live(self.running.get(answer["recording_id"]))
+                return answer
             hints, grant = self._hints(features, scope, window, fps, max_edge, cursor, upload)
+            annotate = annotating.check_annotate(annotate)
             stopped = [rid for rid, r in self.running.items() if r.done]
             for rid in stopped[:max(0, len(stopped) - KEEP_ENDED)]:  # stopped by itself and never ended
                 self.running.pop(rid)
@@ -156,15 +165,25 @@ class Recordings:
             root = Path.home() / RECORDINGS_DIR
             hints = dataclasses.replace(hints, directory=root / recording_id)
             hints.directory.mkdir(parents=True, exist_ok=True)
-            recording = _Recording(recording_id, hints, features, root, grant, self.runtime)
+            streams, runtime = self.runtime.has("record"), self.runtime
+            cursor = hints.cursor if streams else hints.cursor and runtime.has("pointer")
+            source = (lambda hints: runtime.stream(hints)) if streams else \
+                (lambda hints: _poll(runtime, hints, cursor))
+            recording = Video(recording_id, hints, features, root, grant, source, streams=streams, cursor=cursor,
+                              annotate=annotate)
             self.running[recording_id] = recording
-            recording.task = asyncio.create_task(recording.run())
-            recording.timer = asyncio.get_running_loop().call_later(features.max_duration_s, recording.expire)
+            recording.begin()
             answer = {"recording_id": recording_id, "started_at": _iso(recording.requested_at), "format": MP4}
             self.started[request_id] = answer
             while len(self.started) > KEEP_STARTED:
                 self.started.popitem(last=False)
+            await self._live(recording)
             return answer
+
+    @staticmethod
+    async def _live(recording: Optional[Video]) -> None:
+        if recording is not None:
+            await recording.until_live()
 
     async def end(self, recording_id: str, upload: Optional[dict], reason: str) -> dict:
         if reason not in REASONS:
@@ -181,6 +200,22 @@ class Recordings:
         while len(self.ended) > KEEP_ENDED:
             self.ended.popitem(last=False)
         return manifest
+
+    async def listed(self) -> list[dict]:
+        """Each recording still recording, by id and start time: the ones counted against ``max_concurrent``."""
+        async with self._lock:
+            return [{"recording_id": rid, "started_at": _iso(r.requested_at)}
+                    for rid, r in self.running.items() if not r.done]
+
+    def annotating(self) -> bool:
+        """Whether any recording still recording draws its inputs."""
+        return any(r.annotations is not None and not r.done for r in self.running.values())
+
+    def note(self, marks: list[annotating.Mark]) -> None:
+        """Draw ``marks`` on every recording still recording that draws its inputs."""
+        for recording in self.running.values():
+            if recording.annotations is not None and not recording.done:
+                recording.annotations.add(marks)
 
     async def end_all(self, reason: str) -> list[dict]:
         """End every recording not yet ended, each uploading under the grant it was started with; their manifests."""
@@ -202,23 +237,38 @@ class Recordings:
         return RecordHints(scope, fps, max_edge, bool(cursor), features.max_segment_s, Path()), grant
 
 
-class _Recording:
+class Video:
+    """One recording's video: frames or segments from ``source(hints)``, encoded as H.264 segments in
+    ``hints.directory``, each uploaded under ``grant`` as it closes, at ``<prefix>/<index>.mp4``, ``prefix`` its id by
+    default; sealed by ``end``, which answers its manifest and, with ``manifest``, uploads it beside the segments.
+    ``streams`` says the source streams rather than polls, ``cursor`` that its frames draw the pointer, and
+    ``annotate``, when given, that each frame draws the inputs it shows (``annotate.Annotations``); a segment a native
+    recorder finished is kept as it came, so a recording that took one names no ``annotate`` in its manifest."""
+
     def __init__(self, recording_id: str, hints: RecordHints, features: Recording, root: Path,
-                 grant: Optional[WriteNamespaceGrant], runtime: ComputerRuntime) -> None:
+                 grant: Optional[WriteNamespaceGrant], source: Callable[[RecordHints], AsyncIterator], *,
+                 streams: bool, cursor: bool, prefix: Optional[str] = None, manifest: bool = True,
+                 annotate: Optional[dict] = None) -> None:
         self.id = recording_id
         self.hints = hints
         self.features = features
         self.root = root
-        self.runtime = runtime
+        self.source = source
+        self.prefix = prefix or recording_id
+        self.uploads_manifest = manifest
         self.uploader = NamespaceUploader(grant) if grant is not None else None
         self.requested_at = datetime.now(timezone.utc)
-        self.streams = runtime.has("record")
-        self.cursor = hints.cursor if self.streams else hints.cursor and runtime.has("pointer")
+        self.streams = streams
+        self.cursor = cursor
+        self.annotate = annotate
+        self.annotations = annotating.Annotations(pointer=hints.cursor and not cursor) if annotate is not None else None
+        self.native = False
         self.segments: list[_Segment] = []
         self.encoder: Optional[_Encoder] = None
         self.ended_by: Optional[str] = None
         self.error: Optional[str] = None
         self.done = False
+        self.live = asyncio.Event()
         self.task: Optional[asyncio.Task] = None
         self.timer: Optional[asyncio.TimerHandle] = None
         self.released: Optional[asyncio.Future] = None
@@ -227,8 +277,22 @@ class _Recording:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"computer-{recording_id}")
         self._last_disk_check = 0.0
 
+    def begin(self) -> None:
+        """Recording from now, until ``end`` or ``max_duration_s``."""
+        self.task = asyncio.create_task(self.run())
+        self.timer = asyncio.get_running_loop().call_later(self.features.max_duration_s, self.expire)
+
+    async def until_live(self) -> None:
+        """Wait up to FIRST_FRAME_S for it, still running, to have its first frame."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.live.wait(), FIRST_FRAME_S)
+
     async def run(self) -> None:
+        """Frames or segments from the source, recorded until the recording ends; ``live`` once it's recording: a
+        stream from its start, the fallback's polling from its first frame, which a busy computer is slow to take."""
         failing_since: Optional[float] = None
+        if self.streams:
+            self.live.set()
         try:
             while True:
                 try:
@@ -255,6 +319,7 @@ class _Recording:
                 await self._close()
             finally:
                 self.done = True
+                self.live.set()
                 self.released = asyncio.ensure_future(self._release())
 
     def expire(self) -> None:
@@ -270,9 +335,7 @@ class _Recording:
         self.executor.shutdown(wait=False)
 
     def _source(self) -> AsyncIterator:
-        if self.streams:
-            return self.runtime.stream(self.hints)
-        return _poll(self.runtime, self.hints, self.cursor)
+        return self.source(self.hints)
 
     async def end(self, reason: str, grant: Optional[WriteNamespaceGrant]) -> dict:
         if self.timer is not None:
@@ -298,15 +361,17 @@ class _Recording:
             recording_id=self.id, scope=self.hints.scope, format=MP4, fps=self.hints.fps, cursor=self.cursor,
             source="stream" if self.streams else "capture", started_at=entries[0].started_at if entries else None,
             ended_at=entries[-1].ended_at if entries else None, ended_by=self.ended_by, segments=entries,
-            error=self.error if self.ended_by == "error" else None).wire()
-        if uploader is not None:  # beside the segments, so a reader who didn't end the recording finds it
-            with contextlib.suppress(Exception):
-                await uploader.upload(f"{self.id}/{MANIFEST}", json.dumps(manifest).encode())
+            error=self.error if self.ended_by == "error" else None,
+            annotate=None if self.native else self.annotate).wire()
+        if uploader is not None and self.uploads_manifest:  # beside the segments, so a reader who didn't end the
+            with contextlib.suppress(Exception):  # recording finds it
+                await uploader.upload(f"{self.prefix}/{MANIFEST}", json.dumps(manifest).encode())
         return manifest
 
     async def _add_frame(self, item: RecordedFrame) -> None:
-        frame = await self._in_thread(_video_frame, item.image, self.hints.max_edge)
         at = item.captured_at
+        marks = self.annotations.next_frame(at) if self.annotations is not None else []
+        frame = await self._in_thread(_video_frame, item.image, self.hints.max_edge, marks)
         if self.encoder is not None and ((frame.width, frame.height) != self.encoder.size
                                          or (at - self.encoder.last_at).total_seconds() > GAP_S
                                          or (at - self.encoder.started_at).total_seconds() >= self.hints.max_segment_s):
@@ -315,9 +380,11 @@ class _Recording:
             path = self.hints.directory / f"{len(self.segments):04d}.mp4"
             self.encoder = await self._in_thread(_Encoder, path, frame.width, frame.height, self.hints.fps, at)
         await self._in_thread(self.encoder.add, frame, at)
+        self.live.set()
         self._check_disk()
 
     async def _add_segment(self, item: RecordedSegment) -> None:
+        self.native = True
         index = len(self.segments)
         target = self.hints.directory / f"{index:04d}.mp4"
         if Path(item.path) != target:
@@ -353,7 +420,7 @@ class _Recording:
                       frames: int) -> None:
         size, digest = await asyncio.to_thread(_digest, path)
         segment = _Segment(ManifestSegment(
-            index=len(self.segments), path=f"{self.id}/{path.name}", started_at=_iso(started_at),
+            index=len(self.segments), path=f"{self.prefix}/{path.name}", started_at=_iso(started_at),
             ended_at=_iso(ended_at), width=width, height=height, frames=frames, bytes=size, sha256=digest,
             uploaded=False), path)
         self.segments.append(segment)
@@ -484,8 +551,10 @@ def _draw_pointer(image: PILImage.Image, x: float, y: float) -> None:
     ImageDraw.Draw(image).polygon([(x + dx, y + dy) for dx, dy in arrow], fill=(0, 0, 0), outline=(255, 255, 255))
 
 
-def _video_frame(image: Any, max_edge: Optional[int]) -> Any:
-    """``image`` as a ``yuv420p`` frame of even size, its longer edge at most ``max_edge``."""
+def _video_frame(image: Any, max_edge: Optional[int], marks: list = ()) -> Any:
+    """``image`` as a ``yuv420p`` frame of even size, its longer edge at most ``max_edge``, with ``marks`` drawn."""
+    if marks:
+        image = annotating.draw(image, marks)
     frame = image if isinstance(image, av.VideoFrame) else av.VideoFrame.from_image(image.convert("RGB"))
     width, height = frame.width, frame.height
     if max_edge is not None and max(width, height) > max_edge:

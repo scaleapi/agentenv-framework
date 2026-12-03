@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
@@ -28,19 +29,28 @@ from agent_env.providers.sandbox_providers.sandbox_provider import (
     get_env_sandbox_provider,
     get_sandbox_provider,
 )
+from agent_env.store.routing import run_scope
 from agent_env.task.interrupts import tearing_down
+from agent_env.task.store import get_task_instance_store
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps.computer_recording import end_open_recordings, register_open_recordings
+from agent_env.task_step.task_steps.browser.recording import (end_open_browser_recordings,
+                                                             register_open_browser_recordings)
 
 logger = logging.getLogger(__name__)
 
 PROVIDER_CLOSE_TIMEOUT_SECONDS = 5
 
 TERMINATE_TIMEOUT_SECONDS = 120
+#: How often ``record_teardown`` tries its write, backing off from the first wait, in seconds.
+_RECORD_ATTEMPTS, _RECORD_BACKOFF_SECONDS = 3, 0.5
 
 #: ``context.metadata[TORN_DOWN_KEY]``: the ids of the sandboxes a run has terminated, since its ``deployed_*``
 #: records stay (context list fields persist additions only).
 TORN_DOWN_KEY = "torn_down_sandbox_ids"
+#: ``context.metadata[LEFT_UP_KEY]``: the ids of the sandboxes the run's last teardown left up, as a run keeps it on its
+#: instance (``record_teardown``): those it didn't reach or terminate, and those whose local folder it couldn't remove.
+LEFT_UP_KEY = "left_up_sandbox_ids"
 
 
 class RecordedSandbox(NamedTuple):
@@ -64,6 +74,13 @@ class TeardownReport:
     def skipped(cls, context: TaskStepContext) -> TeardownReport:
         """A teardown that didn't start: everything ``context`` records that's still up is left."""
         return cls(left=_pending(context, recorded_sandboxes(context)))
+
+
+def recorded_still_up(context: TaskStepContext) -> tuple[RecordedSandbox, ...]:
+    """Every sandbox ``context`` records that may still be up: not torn down, or left up by its last teardown."""
+    left = set(context.metadata.get(LEFT_UP_KEY) or [])
+    return tuple(sandbox for sandbox in recorded_sandboxes(context)
+                 if sandbox in _pending(context, [sandbox]) or sandbox.sandbox_id in left)
 
 
 def recorded_sandboxes(context: TaskStepContext) -> tuple[RecordedSandbox, ...]:
@@ -116,8 +133,8 @@ async def teardown_run(context: TaskStepContext, *, timeout: float = TERMINATE_T
 
 async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbox], envs: Sequence[DeployedEnv], *,
                     timeout: float) -> TeardownReport:
-    """End the recordings the run left open on ``envs`` with fresh grants, close each env still up, register any
-    recording still open from its namespace, then terminate each of ``sandboxes`` by id, all at once and each within
+    """End the recordings the run left open on ``envs``, its computers' and its browsers', with fresh grants, close each
+    env still up, register any recording still open from its namespace, then terminate each of ``sandboxes`` by id, all at once and each within
     ``timeout`` seconds, and remove a local one's work folder once it's down. A close that fails is logged: its env's sandboxes are terminated by id regardless, which leaves one the
     close took down as it is. Cancelling it returns what it reached, with the rest in ``left``."""
     pending = _pending(context, sandboxes)
@@ -127,11 +144,13 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
         try:
             async with asyncio.timeout(timeout):
                 await end_open_recordings(context, env_ids)
+                await end_open_browser_recordings(context, env_ids)
         except TimeoutError:
             logger.warning("teardown: the run's open recordings weren't all ended within %gs", timeout)
         await asyncio.gather(*(_close(env, timeout) for env in envs
                                if any(sandbox_id in up for sandbox_id, _ in env_sandbox_ids(env))))
         await asyncio.to_thread(register_open_recordings, context, env_ids)
+        await asyncio.to_thread(register_open_browser_recordings, context, env_ids)
     except asyncio.CancelledError:
         return TeardownReport(left=pending)
     terminated, failed = [], []
@@ -161,6 +180,36 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
         pass
     reached = {sandbox.sandbox_id for sandbox in terminated} | {sandbox.sandbox_id for sandbox, _ in failed}
     return TeardownReport(tuple(terminated), tuple(failed), tuple(s for s in pending if s.sandbox_id not in reached))
+
+
+def record_teardown(instance_id: str, context: TaskStepContext, report: TeardownReport, attempt_epoch: int) -> None:
+    """Keep on ``instance_id``, where its run's records go, the context its teardown ended with and what that left up
+    (``LEFT_UP_KEY``), so ``agent-env task teardown`` finds what's still up, unless a later attempt owns the instance
+    (``record_teardown_sync``). Retried, and a write that keeps failing is logged, not raised."""
+    context.metadata[LEFT_UP_KEY] = [sandbox.sandbox_id for sandbox in report.still_up]
+    for attempt in range(_RECORD_ATTEMPTS):
+        try:
+            with run_scope(instance_id):
+                get_task_instance_store().record_teardown_sync(instance_id, context, attempt_epoch)
+            return
+        except Exception as e:  # noqa: BLE001
+            if attempt + 1 == _RECORD_ATTEMPTS:
+                logger.warning("teardown: what instance %s left up wasn't recorded: %s", instance_id, _described(e))
+            else:
+                time.sleep(_RECORD_BACKOFF_SECONDS * 2 ** attempt)
+
+
+def attempt_epoch(instance_id: Optional[str]) -> Optional[int]:
+    """``instance_id``'s attempt epoch now, which a teardown about to start fences ``record_teardown`` with; None,
+    leaving the teardown unrecorded, when there's no instance or it can't be read, which never stops the teardown."""
+    if instance_id is None:
+        return None
+    try:
+        return get_task_instance_store().get(instance_id).attempt_epoch
+    except Exception as e:  # noqa: BLE001
+        logger.warning("teardown: instance %s couldn't be read, so what its teardown leaves won't be recorded: %s",
+                       instance_id, _described(e))
+        return None
 
 
 async def before_teardown(context: TaskStepContext, within: float, agent_names: Optional[list[str]] = None) -> None:
@@ -236,11 +285,21 @@ async def _remove_folder(sandbox: RecordedSandbox) -> str | None:
 def _sandbox_ids_of(
     sandbox_id: Optional[str], sandbox_type: Optional[str], sandbox_ids: Optional[dict],
 ) -> list[tuple[str, Optional[str]]]:
-    ids = [(sandbox_id, sandbox_type)] if sandbox_id else []
+    backends = {key for key in sandbox_ids or {} if _is_backend(key)}
+    return [(i, key if key in backends else sandbox_type) for key, _, i in env_record_ids(sandbox_id, sandbox_ids)]
+
+
+def env_record_ids(
+    sandbox_id: Optional[str], sandbox_ids: Optional[dict],
+) -> list[tuple[Optional[str], Optional[str], str]]:
+    """The ``(key, service, id)`` of each sandbox an env record names: ``(None, None, sandbox_id)``, then each
+    ``sandbox_ids`` key with its id, or with each ``{service: id}`` it holds. A value of any other shape names none."""
+    ids = [(None, None, sandbox_id)] if sandbox_id else []
     for key, value in (sandbox_ids or {}).items():
-        entry_type = key if _is_backend(key) else sandbox_type
-        values = [value] if isinstance(value, str) else [v for v in value.values() if isinstance(v, str)]
-        ids.extend((v, entry_type) for v in values)
+        if isinstance(value, str):
+            ids.append((key, None, value))
+        elif isinstance(value, dict):
+            ids.extend((key, service, v) for service, v in value.items() if isinstance(v, str))
     return ids
 
 

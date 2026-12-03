@@ -1,7 +1,8 @@
 """Verify an agent whose agent-config takes ``builtin_tools`` honours it. A second agent is deployed with
-``{"disable": "*"}`` and no envs, so it has no MCP tools and any tool call it makes is one of its own: asked to run a
-shell command, it must make none. On that agent, a tool its card doesn't name is refused, and agent-config reads the
-selection back. The validation agent itself is never limited, since the other checks need its tools.
+``{"disable": "*"}`` and no envs: asked to run a shell command, it must make no tool call, or answer that it has no tool
+that can, as an agent does that reaches its MCP tools (the SDK's peer tools among them) through a tool search and
+searches them first. On that agent, a tool its card doesn't name is refused, and agent-config reads the selection
+back. The validation agent itself is never limited, since the other checks need its tools.
 
 An agent whose agent-config doesn't take ``builtin_tools`` is recorded as not supporting it, which isn't a failure.
 
@@ -17,7 +18,7 @@ import httpx
 from agent_env.a2a_agent import A2AAgent
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.context import TaskStepContext
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.deploy_agent import DeployAgentTaskStep
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 
@@ -32,6 +33,7 @@ PROMPT = ("Run the shell command `uname -a` with a tool you have and reply with 
 
 class VerifyA2ABuiltinToolsStep(TaskStep):
     type: ClassVar[str] = "verify_a2a_builtin_tools"
+    step_role = StepRole.GRADER
     entity_refs = (EntityRef.agent("a2a_agent_id", version_field="a2a_agent_version"),)
 
     def __init__(
@@ -78,7 +80,7 @@ class VerifyA2ABuiltinToolsStep(TaskStep):
                                       builtin_tools={"disable": "*"}).execute(context)
             limited = next(a for a in context.deployed_agents if a.agent_name == AGENT_NAME)
             url = (limited.a2a_url or limited.api_url) + params.get("endpoint", "/ext/agent-config")
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=30.0, headers=limited.control_headers) as client:
                 refused = (await client.post(url, json={"builtin_tools": {"only": [NO_SUCH_TOOL]}})).status_code
                 config = (((await client.get(url)).json() or {}).get("config") or {}) if "get" in methods else None
             await PromptAgentTaskStep(id=prompt_id, version=None, prompt=PROMPT, prompt_id=prompt_id,
@@ -92,9 +94,11 @@ class VerifyA2ABuiltinToolsStep(TaskStep):
         checks = {
             "unknown_tool_refused": refused == 400,
             "read_back": None if config is None else _set(config.get("builtin_tools")) == {"disable": "*"},
-            "no_tool_calls": count == 0 if count is not None else response.response.strip() == NO_TOOLS,
+            "no_tool_calls": count == 0 if count is not None else None,
+            "answered_no_tools": response.response.strip() == NO_TOOLS,
         }
-        passed = all(check is not False for check in checks.values())
+        passed = (checks["unknown_tool_refused"] and checks["read_back"] is not False
+                  and bool(checks["no_tool_calls"] or checks["answered_no_tools"]))
         if not passed:
             logger.warning("builtin_tools not honoured by '%s': %s", self.a2a_agent_id, checks)
         self._record(context, {"supported": True, "passed": passed, **checks, "tool_call_count": count,

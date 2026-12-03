@@ -11,6 +11,8 @@ import subprocess
 import tarfile
 import urllib.parse
 
+import httpx
+
 from agentenv_protocol.computer import AppDeclaration, DriverDeclaration
 from agentenv_protocol.computer.conformance import CheckResult, ProbeReport
 
@@ -27,6 +29,9 @@ from agent_env.utils.docker.build import DockerBuildError
 from tst.util.oci_registry import UBUNTU_LAYER, Registry
 
 OS = {"type": "linux", "distribution": "ubuntu", "version": "24.04", "display": "x11"}
+
+
+DISK_FORM = {"init": "supervisord", "input_channel": "nocloud", "min_disk_gb": 16}
 
 
 CONFIG = {"resolution": {"default": "1280x800", "phase": "deploy"}, "timezone": {"default": "UTC", "phase": "deploy"},
@@ -53,7 +58,8 @@ class FakeDocker:
     def __init__(self, registry: Registry):
         self.registry, self.builds, self.fail, self.emulates, self.labels = registry, [], {}, {"linux/amd64"}, {}
         self.probed, self.probe_fails, self.resolved, self.timeouts = [], {}, [], {}
-        self.writes, self.saved = {}, []
+        self.probe_drops: dict[str, int] = {}
+        self.writes, self.saved, self.disk_builds, self.disk_sizes = {}, [], [], {}
 
     def resolve(self, request, context, source, arch, work):
         """The resolver in the base: each apt package as one .deb, each venv's requirements as one wheel."""
@@ -81,9 +87,13 @@ class FakeDocker:
             return (resolve or self.resolve)(request, on.work / builder.CONTEXT, source, arch, on.work / builder.RESOLVED)
         return resolving
 
-    async def probe(self, links, env, driver, image):
+    async def probe(self, links, env, driver, image, form="container"):
         arch = self._arch(self.registry.manifests[image.rpartition("@")[2]]["config"]["digest"])
-        self.probed.append((arch, image))
+        self.probed.append((arch, image) if form == "container" else (form, arch, image))
+        if self.probe_drops.get(arch):
+            self.probe_drops[arch] -= 1
+            raise ExceptionGroup("unhandled errors in a TaskGroup", [
+                httpx.RemoteProtocolError("Server disconnected without sending a response.")])
         if arch in self.probe_fails:
             checks = [CheckResult(check="P4", name="clicks show their effect", status="failed", detail=self.probe_fails[arch])]
         else:
@@ -96,6 +106,12 @@ class FakeDocker:
             return
         if platform in self.fail:
             raise DockerBuildError(self.fail[platform])
+        if build_args is not None or context.name == "tools":
+            self.disk_builds.append({"platform": platform, "tag": tag, "dockerfile": dockerfile.read_text(),
+                                     "args": build_args, "context": context.name, "labels": labels})
+            args = build_args or {}
+            self.disk_sizes[tag] = int(args["SIZE_GB"]) if "SIZE_GB" in args else self.disk_sizes.get(args.get("ESP"), 16)
+            return
         self.builds.append({"platform": platform, "tag": tag, "dockerfile": dockerfile.read_text(),
                             "files": sorted(p.relative_to(context).as_posix() for p in context.rglob("*") if p.is_file()),
                             "conf": next(context.glob("agentenv-*.conf")).read_text(),
@@ -111,7 +127,7 @@ class FakeDocker:
         layers = [(None, {"etc/os-release": b"ubuntu"})]
         for line in dockerfile.splitlines():
             instruction, _, rest = line.partition(" ")
-            command = rest.removeprefix("--network=none ")
+            command = re.sub(r"^(--\S+ )+", "", rest)  # BuildKit records a RUN without its flags
             if instruction == "RUN":
                 layers.append((f"RUN /bin/sh -c {command} # buildkit", {
                     path: content for key, files in self.writes.items() if key in command for path, content in files.items()}))
@@ -122,8 +138,11 @@ class FakeDocker:
         saved_image(path, layers)
 
     def push(self, local, ref, store):
-        self.registry.tags[ref] = self.registry.image(UBUNTU_LAYER, arch=local.rsplit("-", 1)[1],
-                                                      labels=self.labels.get(local))
+        layer = disk_layer(self.disk_sizes.get(local, 16) << 30) if "-disk-" in local else UBUNTU_LAYER
+        self.registry.tags[ref] = self.registry.image(layer, arch=local.rsplit("-", 1)[1], labels=self.labels.get(local))
+
+    def image_config(self, tag):
+        return {"Env": ["PATH=/usr/bin"], "Entrypoint": ["/usr/bin/tini", "--"], "User": "user", "Labels": {"tag": tag}}
 
     def joined(self, index, images, auth):
         self.registry.tags[index] = self.registry.index(**{
@@ -131,6 +150,20 @@ class FakeDocker:
 
     def _arch(self, config_digest):
         return json.loads(self.registry.blobs[config_digest])["architecture"]
+
+
+def disk_layer(virtual_size=16 << 30, owner=107, path="disk/disk.img"):
+    """A disk form's one layer, gzipped: its folder, then a qcow2 of ``virtual_size`` owned by ``owner``."""
+    head = b"QFI\xfb" + bytes(20) + virtual_size.to_bytes(8, "big") + bytes(480)
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        folder = tarfile.TarInfo(path.rpartition("/")[0])
+        folder.type = tarfile.DIRTYPE
+        tar.addfile(folder)
+        disk = tarfile.TarInfo(path)
+        disk.size, disk.uid = len(head), owner
+        tar.addfile(disk, io.BytesIO(head))
+    return buffer.getvalue()
 
 
 def saved_image(path, layers):
@@ -175,7 +208,8 @@ def _base(image, **changes):
                                                   "init": "supervisord", "input_channel": "env"}}, **changes})
 
 
-def _driver(folder, requirements="mss>=9,<11\n", supports=None, services=None, install=True, extra=None):
+def _driver(folder, requirements="mss>=9,<11\n", supports=None, services=None, install=True, extra=None,
+            features=None, known_failures=None):
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "driver.py").write_text("class Desk: ...\n")
     (folder / "requirements.txt").write_text(requirements)
@@ -185,12 +219,13 @@ def _driver(folder, requirements="mss>=9,<11\n", supports=None, services=None, i
         files = FileArtifactUniverse.put(files.id, file_artifacts={**files.get_file_artifacts(), **extra})
     supports = supports or [{"os": {"type": "linux", "display": ["x11"]}, "arch": ["amd64", "arm64"]}]
     platforms = [{"platform": {"os": "linux", "arch": arch, "display": "x11"}, "provides": [], "tools": TOOLS,
-                  "features": {}} for arch in ("amd64", "arm64")]
+                  "features": features or {}} for arch in ("amd64", "arm64")]
     services = services or [Service(name="driver", command=SERVE)]
     return ComputerDriverEnv.put(
         id="@local/~/kit/desk", module="driver.py:Desk", files=files,
         declaration=DriverDeclaration.model_validate({"name": "desk", "supports": supports, "platforms": platforms}),
-        install={"linux": Install(python="requirements.txt", services=services)} if install else {}, port=18765)
+        install={"linux": Install(python="requirements.txt", services=services)} if install else {}, port=18765,
+        known_failures=known_failures)
 
 
 def _put(base, driver, compose=True, **changes):
@@ -320,16 +355,18 @@ MAIL_BUILD = {"properties": {"edition": {"default": "home", "enum": ["home", "pr
 #: The program of the mail app's own server.
 MAIL_SERVER = ("[program:app-mail]\ncommand=/opt/agentenv/apps/mail/venv/bin/python -m "
                "agentenv_protocol.computer.serve_app app.py:Mail\ndirectory=/opt/agentenv/apps/mail\n"
-               "environment=ENVIRONMENT_NAME=\"mail\"\nautorestart=true\nredirect_stderr=true\n"
+               "environment=ENVIRONMENT_NAME=\"mail\",AGENTENV_REAL_TIME=\"1\"\nautorestart=true\nredirect_stderr=true\n"
                "stdout_logfile=/var/log/agentenv/app-mail.log\n")
 
 
 def _app(base, driver, folder, compose=True, supports=None, install=None, settings=MAIL_SETTINGS, launch=None,
-         extra=None, steps=(), build=MAIL_BUILD, linux_settings=None, name="mail", paths=None, **changes):
+         extra=None, steps=(), build=MAIL_BUILD, linux_settings=None, name="mail", paths=None, defaults=None,
+         browser=None, **changes):
     """A mail app on ``base`` and ``driver``, which serves IMAP from a venv of its requirements; ``extra`` files beside
     them, by name, ``steps``, its install steps by name, scope and the OS types they run on, ``build``, the schema of
     its build settings, ``linux_settings``, that of its settings on Linux, ``name``, its id's last part and its
-    environment name, and ``paths``, where it keeps its data on Linux."""
+    environment name, ``paths``, where it keeps its data on Linux, ``defaults``, its env's ``[settings]``, and
+    ``browser``, whether it declares itself a website browser."""
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "app.py").write_text("class Mail: ...\n")
     (folder / "requirements.txt").write_text("agentenv-framework-protocol\n")
@@ -342,9 +379,10 @@ def _app(base, driver, folder, compose=True, supports=None, install=None, settin
         "supports": supports or [{"os": {"type": "linux", "display": ["x11"]}, "arch": ["amd64", "arm64"]}],
         "permissions": [], "settings": settings, "build_settings": build, "skill": None,
         "data": [], "install_steps": [{"name": name, "scope": scope, "os": os or None} for name, scope, *os in steps],
-        "ready_checks": [], "os": {"linux": {
+        "ready_checks": [], **({"browser": browser} if browser is not None else {}), "os": {"linux": {
             "launch": launch, "settings": linux_settings, "paths": paths, "install": install or {
                 "python": "requirements.txt", "services": [{"name": "imap", "command": "venv/bin/python imap.py"}]}}}})
     return ComputerAppEnv.put(**{"id": f"@local/~/kit/{name}", "environment_name": name, "module": "app.py:Mail",
                                  "files": files, "declaration": declaration, "computer": base, "driver": driver,
-                                 "compose": compose, **changes})
+                                 "compose": compose, **({"settings": defaults} if defaults is not None else {}),
+                                 **changes})

@@ -14,7 +14,7 @@ import shutil
 import tarfile
 import tempfile
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +55,8 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from pydantic_ai_atif import PydanticAIAtif, counted
+
 PYDANTIC_AI_VERSION: Final[str] = "2.61.0"
 TRAJECTORY_FORMAT: Final[str] = "pydantic-ai-messages/v1"
 # The model when agent-config sets none, as for a peer that other agents message directly.
@@ -93,6 +95,11 @@ INSTALL_COMMANDS: Final[list[str]] = [
     # The KEY='VALUE' lines pointing TLS clients at the local transfer CA, which start.sh applies.
     "AGENT_TRUST_ENV={trust_env}\n"
     "PYDANTIC_AI_A2A_ENV",
+    # agent-env's control token for the agent, which the runner exports when it has one (install/v1 optional_params),
+    # the same way: expanded by the install's shell into the heredoc, empty without one, which leaves the agent open.
+    f"{_DOCKER} exec -i {{container}} sh -c 'cat >> {INSTALL_DIR}/{ENV_FILE}' <<PYDANTIC_AI_A2A_TOKEN\n"
+    "AGENTENV_CONTROL_TOKEN=${{AGENTENV_CONTROL_TOKEN:-}}\n"
+    "PYDANTIC_AI_A2A_TOKEN",
     f"{_DOCKER} exec -d -e A2A_PORT={{a2a_port}} {{container}} sh {INSTALL_DIR}/start.sh",
 ]
 
@@ -102,6 +109,8 @@ class PydanticAIConfig(AgentConfig):
     system_prompt: str | None = None
     effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     request_limit: int = 500
+    # Its own tools have no web search or fetch, so false leaves them as they are.
+    web_tools: bool = True
     timeout_seconds: int = 1800
 
 
@@ -150,6 +159,8 @@ class Turn:
     on_event: Callable[[dict[str, Any]], None]
     # What a run that was cancelled had spent by then.
     on_usage: Callable[[Usage], None]
+    # Feeds the atif/1 copy's aux files, set only while the task builds one.
+    on_aux: Callable[[str, dict[str, Any]], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +169,38 @@ class Outcome:
     usage: Usage
     error_code: str | None = None
     error_type: Literal["agent_error", "infra_error"] = "agent_error"
+
+
+def turn_usage(responses: Iterable[Any], *, tool_calls: int, requests: int) -> Usage:
+    """A turn's usage from the usage Pydantic AI kept of each model response (its ``RequestUsage``), each counted as
+    the atif/1 copy counts its step (``pydantic_ai_atif.counted``), so the steps sum to it. A response that kept no
+    usage at all, as a streamed Claude answer through a LiteLLM proxy, is counted in ``unreported_calls`` instead of as
+    nothing used."""
+    calls, unreported = [], 0
+    for usage in responses:
+        counts = counted(usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_write_tokens,
+                         usage.details or {})
+        if counts is None:
+            unreported += 1
+        else:
+            calls.append(counts)
+    return _summed(calls, tool_calls, {"requests": requests, **({"unreported_calls": unreported} if unreported else {})})
+
+
+def effort_sent(effort: str | None, profile: Mapping[str, Any]) -> str | None:
+    """The effort a model's requests carry: Pydantic AI passes its ``thinking`` setting on only to a model whose profile
+    takes it (``Model._thinking_applies``) and drops it otherwise, as for Claude through an OpenAI-compatible endpoint."""
+    return effort if profile.get("supports_thinking") or profile.get("thinking_always_enabled") else None
+
+
+def _summed(calls: list[tuple[int, ...]], tool_calls: int, details: dict[str, Any]) -> Usage:
+    """The calls' counts summed: none at all when no call reported usage, the flag unknown when a call's can't be."""
+    if not calls:
+        return Usage(tool_call_count=tool_calls, provider_details=details)
+    input_tokens, output_tokens, read, write, settled = (sum(column) for column in zip(*calls))
+    return Usage(tool_call_count=tool_calls, input_tokens=input_tokens, output_tokens=output_tokens,
+                 total_tokens=input_tokens + output_tokens, cache_read_tokens=read, cache_write_tokens=write,
+                 input_includes_cache=True if settled == len(calls) else None, provider_details=details)
 
 
 @dataclass(slots=True)
@@ -342,7 +385,8 @@ def _stage_conversation(
     lifespan=_turns_stop_with_the_server,
     extensions=(
         MCP_CONFIG_V1,
-        enable(TRAJECTORY_V1, live=True, description="The task's Pydantic AI messages, also while it runs."),
+        enable(TRAJECTORY_V1, live=True, native=TRAJECTORY_FORMAT, atif=PydanticAIAtif,
+               description="The task's Pydantic AI messages, also while it runs; atif/1 when the run prescribes it."),
         enable(
             SNAPSHOT_V1,
             description=(
@@ -354,6 +398,7 @@ def _stage_conversation(
         enable(
             INSTALL_V1,
             install_commands=INSTALL_COMMANDS,
+            optional_params=["control_token"],
             required_params=[
                 "container", "agent_ctx_tar", "a2a_port", "litellm_api_key", "litellm_base_url",
                 "litellm_extra_headers", "trust_env",
@@ -412,6 +457,12 @@ class PydanticAIAgent(AgentEnvAgent):
             with suppress(RuntimeError):
                 request.trajectory.append(event)
 
+        def on_aux(name: str, record: dict[str, Any]) -> None:
+            with suppress(RuntimeError):
+                request.trajectory.aux(name, record)
+
+        builds_atif = request.trajectory.builds_atif
+
         conversation = conversation_id(request.context_id)
         # Bound before the run starts, so a live trajectory read or a mid-turn snapshot finds the conversation.
         self.set_session_ref_for_context(request.context_id, conversation)
@@ -436,6 +487,7 @@ class PydanticAIAgent(AgentEnvAgent):
                         endpoint=self.endpoint,
                         on_event=on_event,
                         on_usage=spent.append,
+                        on_aux=on_aux if builds_atif else None,
                     ))
             except TimeoutError:
                 message = f"Pydantic AI did not finish within {config.timeout_seconds}s"
@@ -579,3 +631,7 @@ def _entry_holding(directory: Path, path: Path) -> str | None:
         return path.resolve().relative_to(directory.resolve()).parts[0]
     except (ValueError, IndexError):
         return None
+
+
+# The pydantic-ai-harness version whose Coder was checked to bundle no web tools, so web_tools False changes nothing.
+NO_WEB_TOOLS_HARNESS_VERSION = "0.61.0"

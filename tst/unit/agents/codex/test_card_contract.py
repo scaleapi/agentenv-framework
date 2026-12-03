@@ -53,7 +53,9 @@ def test_extensions_are_the_same_set_in_the_same_order(codex):
 def test_descriptions(codex):
     assert {uri: ext["description"] for uri, ext in _extensions(codex).items()} == {
         "urn:agentenv:agent-config/v1": "Set or read agent configuration such as model and role.",
-        "urn:agentenv:trajectory/v1": "Retrieve a task's Codex --json trajectory, also while it runs.",
+        "urn:agentenv:trajectory/v1": (
+            "Retrieve a task's Codex --json trajectory, also while it runs; atif/1 when the run prescribes it."
+        ),
         "urn:agentenv:attribution-probe/v1": (
             "Read back the LiteLLM attribution headers the agent most recently emitted on an outbound "
             "LLM call. Used by the agent-env runtime attribution validator."
@@ -87,7 +89,9 @@ def test_endpoints_and_verbs(codex):
     }
     assert routes == {
         "urn:agentenv:agent-config/v1": ("/ext/agent-config", {"set": ("POST", None), "get": ("GET", None)}),
-        "urn:agentenv:trajectory/v1": ("/ext/trajectory", {"get": ("POST", None)}),
+        "urn:agentenv:trajectory/v1": ("/ext/trajectory", {
+            "get": ("POST", None), "prescribe": ("POST", "/ext/trajectory/prescribe"),
+            "media": ("POST", "/ext/trajectory/media")}),
         "urn:agentenv:attribution-probe/v1": ("/ext/attribution-probe", {"probe": ("POST", None)}),
         "urn:agentenv:mcp-config/v1": ("/ext/mcp-config", {"add": ("POST", None), "list": ("GET", None)}),
         "urn:agentenv:skill-config/v1": ("/ext/skill-config", {"add": ("POST", None), "list": ("GET", None)}),
@@ -105,18 +109,19 @@ def test_request_and_response_contracts(codex):
     methods = {uri: ext["params"].get("methods", {}) for uri, ext in _extensions(codex).items()}
     config = methods["urn:agentenv:agent-config/v1"]
     assert config["set"]["request"]["supported"] == [
-        "description", "effort", "model", "name", "output_format", "project_id",
-        "role", "system_prompt", "task_id", "timeout_seconds",
+        "builtin_tools", "description", "effort", "max_turns", "model", "name", "output_format", "project_id",
+        "role", "system_prompt", "task_id", "timeout_seconds", "web_tools",
     ]
     assert set(config["set"]["request"]["schema"]["properties"]) == set(config["set"]["request"]["supported"])
     assert config["get"] == {"method": "GET", "response": {"required": ["config"]}}
     assert methods["urn:agentenv:trajectory/v1"]["get"]["request"] == {
+        "optional": ["format"],
         "oneOf": [
             {"required": ["task_id"]},
             {"required": ["task_id", "objects"]},
             {"required": ["context_id"]},
             {"required": ["context_id", "objects"]},
-            {"required": ["task_id", "after"], "optional": ["limit"]},
+            {"required": ["task_id", "after"], "optional": ["limit", "header_digest", "subagent_cursors"]},
             {"required": ["context_id", "after"], "optional": ["limit"]},
         ],
     }
@@ -169,9 +174,10 @@ def test_request_and_response_contracts(codex):
 def test_install_params(codex):
     params = _extensions(codex)["urn:agentenv:install/v1"]["params"]
     assert list(params) == [
-        "install_commands", "a2a_port", "required_params", "install_commands_host", "required_params_host",
-        "workdir_host", "user_host",
+        "install_commands", "a2a_port", "optional_params", "required_params", "install_commands_host",
+        "optional_params_host", "required_params_host", "workdir_host", "user_host",
     ]
+    assert params["optional_params"] == params["optional_params_host"] == ["control_token"]
     assert params["a2a_port"] == 8000
     endpoint = ["litellm_api_key", "litellm_base_url", "litellm_extra_headers", "trust_env"]
     assert params["required_params"] == ["container", "work_dir", "agent_ctx_tar", "a2a_port", *endpoint]
@@ -192,3 +198,9 @@ def test_the_card_and_health_are_served(codex):
     assert legacy.json() == current.json()
     assert legacy.json()["name"] == "Codex"
     assert health.json() == {"status": "ok"}
+
+
+def test_the_card_offers_atif_beside_exec_json_which_stays_the_default(codex):
+    params = _extensions(codex)["urn:agentenv:trajectory/v1"]["params"]
+    assert params["formats"] == ["codex-exec-json/1", "atif/1"]
+    assert params["native"] == params["default"] == "codex-exec-json/1"

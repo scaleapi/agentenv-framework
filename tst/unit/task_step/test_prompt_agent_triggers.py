@@ -29,7 +29,7 @@ def _env(env_id: str, gateway_url: str, *uris: str):
     """A record whose stored card is the gateway's, offering only `uris` when given."""
     extensions = [e for e in GATEWAY_EXTENSIONS if not uris or e["uri"] in uris]
     return DeployedGatewayEnv(env_id=env_id, env_version=1, gateway_url=gateway_url, mcp_url="",
-                       db_web_url=None, sandbox_id="sb", environment_card_url=f"{gateway_url}{WELL_KNOWN_PATH}",
+                       sandbox_id="sb", environment_card_url=f"{gateway_url}{WELL_KNOWN_PATH}",
                        environment_card={"capabilities": {"extensions": extensions}})
 
 
@@ -137,14 +137,14 @@ async def test_triggers_state_is_read_at_the_stored_cards_address():
 async def test_decide_request_body_and_parse():
     captured = {}
 
-    async def fake_post(self, url, json, timeout):
+    async def fake_post(self, url, json, timeout, headers=None):
         captured["url"] = url
         captured["json"] = json
         return _resp(200, {"parts": [{"kind": "text", "text": "[Julia]: re-sweep"}], "done": False, "fired": ["re-sweep"]}, "POST")
 
     with patch.object(httpx.AsyncClient, "post", fake_post):
         out = await _step()._decide("http://sk/ext/triggers/decide", 3, "solver said X",
-                                    "conv-1", {"env-a": {"v6-rate": "fired"}})
+                                    "conv-1", {"env-a": {"v6-rate": "fired"}}, headers={})
 
     assert captured["url"] == "http://sk/ext/triggers/decide"
     assert captured["json"] == {"turn": 3, "solver_message": "solver said X",
@@ -154,12 +154,12 @@ async def test_decide_request_body_and_parse():
 
 @pytest.mark.asyncio
 async def test_decide_4xx_raises():
-    async def fake_post(self, url, json, timeout):
+    async def fake_post(self, url, json, timeout, headers=None):
         return _resp(400, {"error": "bad turn"}, "POST")
 
     with patch.object(httpx.AsyncClient, "post", fake_post):
         with pytest.raises(RuntimeError, match="agent-trigger /decide failed"):
-            await _step()._decide("http://sk/ext/triggers/decide", 1, "", "c", {})
+            await _step()._decide("http://sk/ext/triggers/decide", 1, "", "c", {}, headers={})
 
 
 # ---- _persist_env_trigger_state ---------------------------------------------
@@ -482,6 +482,36 @@ def test_settle_poll_does_not_wait_out_a_delay_or_working_hours():
                              "when": {"type": "action", "tool": "x"}}]}
     assert PromptAgentTaskStep._is_settling(waiting) is False
     assert PromptAgentTaskStep._capture_is_final(waiting) is False
+
+
+def test_settle_poll_does_not_wait_for_a_deferred_call_the_gateway_has_yet_to_make():
+    """A server's deferred call may be due hours of virtual time on, so until the clock reaches it it keeps the capture
+    waiting no more than an armed trigger does."""
+    state = {"triggers": [{"id": "t", "type": "action", "status": "armed", "when": {"type": "action", "tool": "x"}}],
+             "deferred_calls": [{"key": "m1", "at": "2026-07-06T19:03:00Z", "tool": "deliver", "role": "default",
+                                 "status": "pending", "attempts": 0, "due": False}]}
+    assert PromptAgentTaskStep._is_settling(state) is False
+
+
+def test_settle_poll_waits_for_a_deferred_call_the_clock_has_reached_until_the_gateway_makes_it():
+    """Once due, the call and the triggers it provokes are under way, as a trigger firing is."""
+    call = {"key": "m1", "at": "2026-07-06T19:03:00Z", "tool": "deliver", "role": "default", "status": "pending",
+            "attempts": 1, "due": True}
+    rows = [{"id": "t", "type": "action", "status": "armed", "when": {"type": "action", "tool": "x"}}]
+    assert PromptAgentTaskStep._is_settling({"triggers": rows, "deferred_calls": [call]}) is True
+    assert PromptAgentTaskStep._is_settling(
+        {"triggers": rows, "deferred_calls": [{**call, "status": "done", "due": False}]}) is False
+
+
+def test_a_deferred_call_still_to_make_keeps_the_capture_from_being_final():
+    """Settling aside, the call and any trigger it provokes will still change the record."""
+    rows = [{"id": "t", "type": "action", "status": "armed", "when": {"type": "action", "tool": "x"}}]
+    pending = {"key": "m1", "at": "2026-07-06T19:03:00Z", "tool": "deliver", "role": "default", "status": "pending",
+               "attempts": 0}
+    assert PromptAgentTaskStep._capture_is_final({"triggers": rows, "deferred_calls": [pending]}) is False
+    assert PromptAgentTaskStep._capture_is_final(
+        {"triggers": rows, "deferred_calls": [{**pending, "status": "done"}, {**pending, "status": "failed"}]}) is True
+    assert PromptAgentTaskStep._capture_is_final({"triggers": rows}) is True
 
 
 @pytest.mark.asyncio

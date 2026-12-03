@@ -24,7 +24,7 @@ START_TIMEOUT_S=120
 STOP_TIMEOUT_S=10
 dockerfile_arg() { sed -n "s/^ARG $1=//p" "$here/Dockerfile"; }
 NODE_VERSION=$(dockerfile_arg NODE_VERSION)
-AGENT_FILES="a2a_server.py codex_bridge.py codex_config.py codex_kit.py requirements.txt run.sh"
+AGENT_FILES="a2a_server.py codex_atif.py codex_bridge.py codex_config.py codex_date.py codex_kit.py codex_rollout.py requirements.txt run.sh agent_clock/agent_egress.py clock/clockpage.py model_relay/model_relay.py tail_follow/tail_follow.py"
 
 # put SRC DEST replaces DEST by a rename, so a binary an earlier install's agent still runs can be replaced; put_dir SRC
 # DEST copies a folder to DEST, which isn't there.
@@ -78,7 +78,8 @@ if ! on 'command -v bash >/dev/null'; then
 fi
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
-fetch() { curl -fsSL --retry 3 "$1" -o "$2"; }
+# One more go when curl fails: --retry passes over some transient failures, such as a reset HTTP/2 stream (exit 92).
+fetch() { curl -fsSL --retry 3 "$1" -o "$2" || { sleep 2; curl -fsSL --retry 3 "$1" -o "$2"; }; }
 checked() {  # checked FILE SHA256: FILE is what was published, or the install stops
   [ "$(sha256 "$1")" = "$2" ] || { echo "$(basename "$1") doesn't match its published checksum" >&2; exit 1; }
 }
@@ -122,6 +123,7 @@ case ${AGENT_TRUST_ENV:-} in *SSL_CERT_FILE=*) needs_cas= ;; esac
     printf '%s=%s\n' "$name" "$(quoted "${!name:-}")"
   done
   [ -z "${AGENT_TRUST_ENV:-}" ] || printf '%s\n' "$AGENT_TRUST_ENV"
+  [ -z "${AGENTENV_CONTROL_TOKEN:-}" ] || printf 'AGENTENV_CONTROL_TOKEN=%s\n' "$(quoted "$AGENTENV_CONTROL_TOKEN")"
   [ -z "$needs_cas" ] || printf 'SSL_CERT_FILE=%s\n' "$(quoted "$certifi")"
   printf 'A2A_PORT=%s\nCODEX_HOME=%s\nCODEX_WORKSPACE_DIR=%s\n' \
     "$(quoted "$port")" "$(quoted "$root/codex")" "$(quoted "$workspace")"
@@ -142,7 +144,7 @@ put "$stage/agent.env" "$root/agent.env"
 put "$here/package.json" "$root/npm/package.json"
 put "$here/package-lock.json" "$root/npm/package-lock.json"
 for file in $AGENT_FILES; do
-  put "$here/$file" "$root/app/$file"
+  put "$here/$file" "$root/app/${file##*/}"
 done
 on "chmod 0600 $r/agent.env && chmod 0755 $r/bin/uv $r/bin/codex $r/bin/mcp-remote $r/app/run.sh"
 

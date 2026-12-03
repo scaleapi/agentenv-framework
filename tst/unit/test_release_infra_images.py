@@ -21,9 +21,11 @@ RECORD = str(RELEASE_FILE.relative_to(REPO))
 # What installs or runs agent-env and its dependencies in a job.
 _RUNS_DEPENDENCIES = re.compile(r"\buv (sync|run)\b|infra_images\.py")
 # What reads the shipped bundles' folders: an image's tag, its build, and the wheel.
-_READS_SHIPPED_SOURCES = re.compile(r"infra_images\.py (plan|write)|docker build\b|uv build --no-sources --out-dir dist")
+_READS_SHIPPED_SOURCES = re.compile(
+    r"infra_images\.py (plan|write)|infra_build\.py build\b|docker build\b|uv build --no-sources --out-dir dist")
 # The pin command, and not pin-pyproject, which pins the framework's own requirement.
 _PIN = re.compile(r"python3 \.github/scripts/shipped_bundles\.py pin(?![\w-])")
+_SCRIPT = "python3 .github/scripts/infra_build.py"
 
 
 def _runs(job: str) -> list[str]:
@@ -48,6 +50,33 @@ def _finished(job: str) -> str:
     return f"""contains(fromJSON('["success", "skipped"]'), needs.{job}.result)"""
 
 
+# What a job's own env can read; a step's can read the runner too (docs.github.com, "Context availability").
+_JOB_ENV_CONTEXTS = {"github", "inputs", "matrix", "needs", "secrets", "strategy", "vars"}
+
+
+def _job_env_contexts(jobs: dict) -> set[tuple[str, str]]:
+    """Each (job, context) a job's own env reads: in each of its expressions, with their quoted strings left out, every
+    name that opens a property path, not one that follows a dot or is part of a hyphened id (``needs.infra-plan``)."""
+    return {(name, context) for name, body in jobs.items() for value in (body.get("env") or {}).values()
+            for expression in re.findall(r"\$\{\{(.*?)\}\}", str(value))
+            for context in re.findall(r"(?<![\w.-])([A-Za-z_][\w-]*)\.", re.sub(r"'[^']*'", "''", expression))}
+
+
+def test_every_context_an_expression_reads_is_found_however_it_is_written():
+    jobs = {"j": {"env": {"A": "${{ needs.build.outputs.path || runner.temp }}", "B": "${{ format('{0}.x', vars.y) }}",
+                          "C": "plain.text ${{ matrix.arch }}", "D": "${{ needs.infra-plan.outputs.missing }}"}}}
+
+    assert _job_env_contexts(jobs) == {("j", "needs"), ("j", "runner"), ("j", "vars"), ("j", "matrix")}
+
+
+@pytest.mark.parametrize("path", sorted((REPO / ".github" / "workflows").glob("*.yml")), ids=lambda path: path.name)
+def test_a_jobs_own_env_reads_only_the_contexts_a_job_has(path):
+    """GitHub refuses the whole workflow file otherwise, so a release tag starts no run at all."""
+    read = _job_env_contexts(yaml.safe_load(path.read_text()).get("jobs", {}))
+
+    assert {(name, context) for name, context in read if context not in _JOB_ENV_CONTEXTS} == set()
+
+
 @pytest.mark.parametrize("job", sorted(JOBS))
 def test_a_job_that_installs_agent_env_holds_no_token_that_writes(job):
     """Then a dependency's code never runs where a token can push an image, publish to PyPI or edit the repository."""
@@ -56,36 +85,46 @@ def test_a_job_that_installs_agent_env_holds_no_token_that_writes(job):
 
 
 def test_the_jobs_that_push_or_publish_check_what_they_are_handed():
-    build = "\n".join(_runs("infra-build"))
-    publish = "\n".join(_runs("infra-publish"))
-
-    assert 'infra_build.py check "$ENTRY"' in build and 'infra_build.py check "$entry"' in publish
-    assert build.index("infra_build.py check") < build.index("docker build")
-    assert publish.index("infra_build.py check") < publish.index("imagetools create")
+    """The script's wanted, build and publish check each entry before anything else (``test_infra_build_script``)."""
+    assert _step("infra-build", "wanted")["run"] == f'{_SCRIPT} wanted "$ENTRY"'
+    assert f'{_SCRIPT} build "$ENTRY" "$ARCH"' in _runs("infra-build")
+    assert _runs("infra-publish")[-1] == f'{_SCRIPT} publish "$MISSING"'
     assert "infra_build.py verify-record " + RECORD in _step("framework", "record")["run"]
 
 
-def test_a_published_tag_is_never_built_again_or_moved():
-    wanted = _step("infra-build", "wanted")["run"]
-    publish = "\n".join(_runs("infra-publish"))
+@pytest.mark.parametrize("job", ["infra-build", "agent-build", "disk-build"])
+def test_a_published_tag_is_never_built_again(job):
+    """Nor moved: publish leaves a tag the registry serves as it is (``test_infra_build_script``)."""
+    steps = JOBS[job]["steps"]
 
-    assert 'infra_build.py exists "$REF"' in wanted
     assert all(step.get("if") == "steps.wanted.outputs.build == 'true'"
-               for step in JOBS["infra-build"]["steps"] if step.get("name") in ("Build", "Check that it runs",
-                                                                               "Push it under its tag and platform"))
-    assert publish.index('infra_build.py exists "$ref"') < publish.index("imagetools create")
+               for step in steps[steps.index(_step(job, "wanted")) + 1:])
 
 
-@pytest.mark.parametrize(("agent_job", "infra_job"), [("agent-build", "infra-build"), ("agent-publish", "infra-publish")])
-def test_the_agent_image_jobs_are_the_infra_image_jobs_on_the_agents_list(agent_job, infra_job):
-    """So each check here on how the infra images are built, pushed and tagged holds for the agents' images too."""
-    def body(job: str) -> dict:
-        return {key: value for key, value in JOBS[job].items() if key not in ("needs", "if")}
+@pytest.mark.parametrize(("job", "infra_job", "listed"), [("agent-build", "infra-build", "missing_agents"),
+                                                          ("agent-publish", "infra-publish", "missing_agents"),
+                                                          ("disk-publish", "infra-publish", "missing_disks")])
+def test_the_agent_and_disk_image_jobs_are_the_infra_image_jobs_on_their_lists(job, infra_job, listed):
+    """So each check here on how the infra images are built, pushed and tagged holds for the agents' images and the
+    disk forms too."""
+    def body(name: str) -> dict:
+        return {key: value for key, value in JOBS[name].items() if key not in ("needs", "if")}
 
-    assert yaml.safe_load(yaml.safe_dump(body(infra_job)).replace("missing_infra", "missing_agents")) == body(agent_job)
+    assert yaml.safe_load(yaml.safe_dump(body(infra_job)).replace("missing_infra", listed)) == body(job)
 
 
-@pytest.mark.parametrize("job", ["infra-build", "infra-publish", "agent-build", "agent-publish"])
+def test_the_disk_build_is_the_infra_build_but_for_the_launcher_it_pulls_builds_and_boots_the_disk_in():
+    infra, disk = JOBS["infra-build"], JOBS["disk-build"]
+    own = re.compile(r"mirror_base_images\.py|infra_build\.py smoke")
+
+    assert {key: disk[key] for key in ("runs-on", "timeout-minutes", "permissions", "env")} == {
+        key: infra[key] for key in ("runs-on", "timeout-minutes", "permissions", "env")}
+    assert [step for step in disk["steps"] if step in infra["steps"]] == [
+        step for step in infra["steps"] if not own.search(step.get("run", ""))]
+
+
+@pytest.mark.parametrize("job", ["infra-build", "infra-publish", "agent-build", "agent-publish", "disk-build",
+                                 "disk-publish"])
 def test_nothing_is_pushed_before_mains_ci_passes(job):
     """A condition with ``!cancelled()`` runs whatever the jobs it needs ended as, so it checks main-ci's itself."""
     assert "main-ci" in JOBS[job]["needs"]
@@ -113,7 +152,7 @@ def test_the_framework_waits_for_every_image_job():
     assert _condition("framework").startswith("!cancelled()")
     assert ("(needs.infra-plan.result == 'skipped' || (needs.infra-plan.result == 'success' "
             "&& needs.infra-record.result == 'success'))") in _condition("framework")
-    for image_job in ("infra-build", "infra-publish", "agent-build", "agent-publish"):
+    for image_job in ("infra-build", "infra-publish", "agent-build", "agent-publish", "disk-build", "disk-publish"):
         assert image_job in JOBS["infra-record"]["needs"] and _finished(image_job) in _condition("infra-record")
 
 
@@ -121,7 +160,7 @@ def test_every_job_that_reads_the_shipped_bundles_pins_the_protocol_first():
     """The pin is a source of the shipped envs: a job without it would tag, build, record or ship other sources."""
     readers = {job: "\n".join(_runs(job)) for job in JOBS if _READS_SHIPPED_SOURCES.search("\n".join(_runs(job)))}
 
-    assert set(readers) == {"infra-plan", "infra-build", "agent-build", "infra-record", "framework"}
+    assert set(readers) == {"infra-plan", "infra-build", "agent-build", "disk-build", "infra-record", "framework"}
     for job, runs in readers.items():
         pins = [pin.start() for pin in _PIN.finditer(runs)]
         assert len(pins) == 1 and pins[0] < _READS_SHIPPED_SOURCES.search(runs).start(), job
@@ -186,23 +225,39 @@ def test_a_build_pulls_its_base_images_from_the_mirror_first():
 
     assert step["run"] == 'python3 .github/scripts/mirror_base_images.py "$DOCKERFILE"'
     assert step["if"] == "steps.wanted.outputs.build == 'true'"
-    assert build.index("mirror_base_images.py") < build.index("docker build")
+    assert build.index("mirror_base_images.py") < build.index("infra_build.py build")
 
 
 def test_what_a_registry_can_rate_limit_is_tried_again():
-    """A 429 on a base image's pull would fail the build, and with it the release's PyPI jobs."""
+    """A 429 on a base image's pull would fail the build, and with it the release's PyPI jobs; the script's build and
+    publish try again themselves (``test_infra_build_script``)."""
     build = "\n".join(_runs("infra-build"))
-    publish = "\n".join(_runs("infra-publish"))
 
-    assert re.search(r"infra_build\.py retry \\\s+docker build", build)
     assert 'infra_build.py retry docker push "$BUILT"' in build
-    assert "infra_build.py retry docker buildx imagetools create" in publish
     assert JOBS["infra-build"]["strategy"]["max-parallel"] <= 4
+
+
+def test_the_folders_a_computers_compose_writes_are_made_before_docker_mounts_one():
+    """Docker makes a missing folder it mounts root's, and the compose then can't write its record beside it, as
+    v0.9.1544's couldn't."""
+    (start,) = [run for run in _runs("computer-build") if "--name registry" in run]
+
+    made = 'mkdir -p "$RUNNER_TEMP/computers/registry" "$RUNNER_TEMP/computers/composed"'
+    assert made in start and start.index(made) < start.index("docker run")
+
+
+def test_the_computers_compose_is_tried_again_in_fresh_stores_while_pypi_doesnt_list_the_protocol():
+    """Its resolve asks PyPI for the protocol the release published moments earlier, as v0.9.1543's did, too soon."""
+    (compose,) = [run for run in _runs("computer-build") if "release_computers.py compose" in run]
+    tried = "python3 .github/scripts/infra_build.py retry sh -c 'rm -rf \"$XDG_STATE_HOME\" &&"
+
+    assert tried in compose and compose.index(tried) < compose.index("release_computers.py compose")
 
 
 def test_every_infra_image_pins_its_bases_by_digest_and_dependabot_bumps_them():
     """A release rebuilds an image only when its sources change, so a base behind a bare tag never picks up its
-    fixes; pinned, the pin is a source, and Dependabot bumping it is what rebuilds and republishes the image."""
+    fixes; pinned, the pin is a source, and Dependabot bumping it is what rebuilds and republishes the image. A base a
+    build arg names is another published image, whose tag is a source of this one's."""
     dependabot = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text())
     (docker,) = [update for update in dependabot["updates"] if update["package-ecosystem"] == "docker"]
 
@@ -210,7 +265,7 @@ def test_every_infra_image_pins_its_bases_by_digest_and_dependabot_bumps_them():
         text = image.dockerfile.read_text()
         stages = set(re.findall(r"^FROM\s+\S+\s+AS\s+(\S+)", text, re.IGNORECASE | re.MULTILINE))
         bases = [ref for ref in re.findall(r"^FROM\s+(?:--\S+\s+)*(\S+)", text, re.IGNORECASE | re.MULTILINE)
-                 if ref not in stages]
+                 if ref not in stages and ref != "scratch" and not ref.startswith("${")]
         assert bases and all(re.search(r"@sha256:[0-9a-f]{64}$", ref) for ref in bases), (image.name, bases)
         assert f"/{image.dockerfile.parent.relative_to(REPO)}" in docker["directories"], image.name
 
@@ -223,3 +278,15 @@ def test_dependabot_proposes_a_bases_fixes_and_never_an_upgrade():
 
     assert {"dependency-name": "*", "update-types": ["version-update:semver-major", "version-update:semver-minor"]} in (
         docker["ignore"])
+
+
+def test_a_disk_form_is_built_over_its_bases_published_image_with_the_published_tools_and_booted_before_its_push():
+    """Its base's image, an agent image, and the disk tools, an infra image, are published first; its build is checked
+    and pushed as the infra images' are."""
+    build = "\n".join(_runs("disk-build"))
+
+    assert {"infra-publish", "agent-publish"} <= set(JOBS["disk-build"]["needs"])
+    assert all(_finished(job) in _condition("disk-build") for job in ("infra-publish", "agent-publish"))
+    assert (build.index(f'{_SCRIPT} build "$ENTRY" "$ARCH"') < build.index("docker build -q -t agentenv-qemu-launcher ")
+            < build.index(f'{_SCRIPT} smoke "$NAME" "$BUILT" --launcher agentenv-qemu-launcher')
+            < build.index('docker push "$BUILT"'))

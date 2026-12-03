@@ -6,6 +6,7 @@ import dataclasses
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self
 
 from agent_env.task_step.context import TaskStepContext
@@ -40,13 +41,23 @@ def dependencies(raw: Any) -> list[TaskStepDependency] | None:
     return [dep if isinstance(dep, TaskStepDependency) else TaskStepDependency.from_dict(dep) for dep in raw]
 
 
-def attach_retry_config(step: "TaskStep", data: dict[str, Any]) -> "TaskStep":
-    """Hydrate ``retry_config`` after ``step_cls.from_dict`` at the generic
-    parse sites, so the field survives round-trips on step types whose
-    ``__init__`` doesn't accept it. No-op if already set or absent."""
+class StepRole(StrEnum):
+    """What a step contributes to a run, so a tolerated failure says what the run lost."""
+
+    GRADER = "grader"
+    EVIDENCE = "evidence"
+    AGENT = "agent"
+    OTHER = "other"
+
+
+def attach_base_fields(step: "TaskStep", data: dict[str, Any]) -> "TaskStep":
+    """Hydrate the base fields most step ``__init__``s don't accept (``retry_config``, ``step_role``) after
+    ``step_cls.from_dict`` at the generic parse sites, so they survive round-trips on every step type."""
     raw = data.get("retry_config")
     if raw is not None and getattr(step, "retry_config", None) is None:
         step.retry_config = RetryConfig.from_dict(raw)
+    if data.get("step_role") is not None:
+        step.step_role = StepRole(data["step_role"])
     return step
 
 
@@ -66,6 +77,11 @@ class RetryConfig:
 
     retry_from_step_id: str
     max_retries: int = 1
+    # A step type's own default (``TaskStep.default_retry_config``), never written into the stored task.
+    implied: bool = dataclasses.field(default=False, compare=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"retry_from_step_id": self.retry_from_step_id, "max_retries": self.max_retries}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RetryConfig":
@@ -91,15 +107,23 @@ class TaskStep(ABC):
     DEFAULT_AGENT_NAME: ClassVar[str] = "default-agent"
     # Fields holding env, A2A agent or artifact ids; None means undeclared.
     entity_refs: ClassVar[tuple[EntityRef, ...] | None] = None
+    # Fields holding paths into a run's context (``context_path_segments``), as dotted keys with ``[]`` / ``{}`` for each
+    # element or value; a bundle rewrites the ids in them as it does entity_refs'.
+    context_paths: ClassVar[tuple[str, ...]] = ()
     # Each field of a scope other than the task's, by its path in the stored step; any other field is task-scoped. A
     # subclass merges its parent's. Such a field is optional, so a step written out without it still builds and runs.
     field_scopes: ClassVar[Mapping[str, FieldScope]] = {"metadata.attribution": FieldScope.USER}
+    # A step type declares its role; one step overrides it in config, e.g. a run_code step that grades. Not
+    # ``role``: deploy_agent and modify_env_tool_access already use that name for their own config.
+    step_role: StepRole = StepRole.OTHER
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         # Never inherited: a subclass may add id fields its parent's declaration misses.
         if "entity_refs" not in vars(cls):
             cls.entity_refs = None
+        if "context_paths" not in vars(cls):
+            cls.context_paths = ()
 
     def __init__(
         self,
@@ -122,6 +146,11 @@ class TaskStep(ABC):
         """Execute this task step."""
         pass
 
+    def deploys_env(self) -> Optional[tuple[str, Optional[int]]]:
+        """The env id this step deploys and the version it pins, None for its latest, which the preflights of the
+        steps after it read that env at; None for a step that deploys no env."""
+        return None
+
     def preflight(self) -> list[str]:
         """Config problems detectable before a run, one message each; empty when fine.
 
@@ -134,6 +163,21 @@ class TaskStep(ABC):
         ``preflight`` is, and also for a step whose preflight a dry run skips."""
         return []
 
+    def config_warnings(self) -> list[str]:
+        """Doubts about this step's own fields that don't stop it running, found without reading a store; empty when
+        fine. Task lint reports them as warnings, as it reports ``config_problems`` as errors."""
+        return []
+
+    def default_retry_config(self, ancestors: list["TaskStep"]) -> Optional["RetryConfig"]:
+        """The retry a step of this type takes when its task gives it none (``ancestors``: the steps it depends on,
+        directly or not, in task order); None for no retry. A task's own ``retry_config`` always wins."""
+        return None
+
+    def task_problems(self, steps: list["TaskStep"]) -> list[str]:
+        """Problems this step has with the task's other steps (``steps``: all of them, this one included, in order),
+        found without reading a store; empty when fine. A task with any is refused when it loads."""
+        return []
+
     def step_param_overrides(self, context: TaskStepContext) -> dict[str, Any]:
         """Per-run overrides for this step's params, from a run's ``step_overrides``.
 
@@ -142,12 +186,21 @@ class TaskStep(ABC):
         """
         return (context.metadata.get("user_overrides") or {}).get("step_params", {}).get(self.id) or {}
 
+    def run_fields(self, context: TaskStepContext) -> dict[str, Any]:
+        """This step's fields as a run with ``context`` reads its ``entity_refs``: its stored fields with the run's
+        ``step_params`` over them. A step whose overrides follow other rules, as an agent id overridden without a
+        version reads its latest, applies them here with the method its run uses, so a plan resolves the refs its runs
+        read."""
+        return {**self.to_dict(), **self.step_param_overrides(context)}
+
     def to_dict(self) -> dict[str, Any]:
         base: dict[str, Any] = {"id": self.id, "type": self.type, "version": self.version, "fail_task_on_error": self.fail_task_on_error}
         if self.depends_on is not None:
             base["depends_on"] = [dataclasses.asdict(d) for d in self.depends_on]
-        if self.retry_config is not None:
-            base["retry_config"] = dataclasses.asdict(self.retry_config)
+        if self.retry_config is not None and not self.retry_config.implied:
+            base["retry_config"] = self.retry_config.to_dict()
+        if self.step_role != type(self).step_role:
+            base["step_role"] = self.step_role.value
         return base
 
     @classmethod
@@ -173,13 +226,11 @@ class TaskStep(ABC):
         from .store import get_task_step_store
 
         kwargs.setdefault("version", None)
-        # Most step __init__s don't accept retry_config (it lives on the base but
-        # subclasses don't forward it); construct without it, then hydrate so a
-        # retry_config on any step type round-trips through the step store.
-        retry_config_raw = kwargs.pop("retry_config", None)
+        # Most step __init__s don't accept the base-only fields; construct without
+        # them, then hydrate so they round-trip through the step store on any type.
+        base_fields = {k: kwargs.pop(k) for k in ("retry_config", "step_role") if k in kwargs}
         instance = cls(**kwargs)
-        if retry_config_raw is not None:
-            attach_retry_config(instance, {"retry_config": retry_config_raw})
+        attach_base_fields(instance, base_fields)
         return get_task_step_store().put_document(instance)
 
     @classmethod
