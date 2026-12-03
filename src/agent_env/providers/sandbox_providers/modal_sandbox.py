@@ -305,8 +305,6 @@ class ModalSandboxProvider(SandboxProvider):
         environment_name: Optional[str] = None,
         idle_timeout: Optional[int] = None,
     ):
-        """``idle_timeout`` (``[sandbox.providers.modal.config]``) ends each sandbox once it has been idle that many
-        seconds, with no connection open and no command running; unset, a sandbox lasts until its ``timeout``."""
         self._app_name = _resolve_app_base_name(app_name)
         self._ecr_pull_secret_name = ecr_pull_secret_name
         self._environment_name = environment_name
