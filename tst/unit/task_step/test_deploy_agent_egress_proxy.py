@@ -259,7 +259,7 @@ async def test_the_envs_the_agent_is_registered_with_are_reached_without_the_pro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["HTTPS_PROXY", "https_proxy", "all_proxy"])
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "https_proxy", "all_proxy", "Https_Proxy"])
 async def test_a_step_that_sets_its_own_proxy_is_refused_before_anything_is_deployed(name):
     run = _Run()
     with pytest.raises(ValueError, match=rf"must not set \['{name}'\]"):
@@ -274,3 +274,16 @@ async def test_the_model_endpoint_and_the_steps_no_proxy_stay_direct_even_when_t
                      egress_proxy={"sandbox_name": "proxy", "port": 8080}, env_vars={"no_proxy": "internal.example"})
     direct = run.kwargs["env_vars"]["NO_PROXY"].split(",")
     assert "models.example" in direct and "internal.example" in direct
+
+
+@pytest.mark.asyncio
+async def test_a_live_env_the_agent_is_registered_with_is_reached_without_the_proxy():
+    run = _Run()
+    with patch("agent_env.task_step.task_steps.deploy_agent.Env.get",
+               return_value=SimpleNamespace(mcp_url="https://live-env.example/mcp")):
+        await run.deploy(network_policy=ALLOW, egress_proxy={"sandbox_name": "proxy", "port": 8080}, env_ids=["live"])
+    assert "live-env.example" in run.kwargs["env_vars"]["NO_PROXY"].split(",")
+
+
+def test_a_mixed_case_no_proxy_of_the_step_is_kept():
+    assert "internal.example" in proxying.proxy_env(PROXY_URL, [], {"No_Proxy": "internal.example"})["NO_PROXY"]

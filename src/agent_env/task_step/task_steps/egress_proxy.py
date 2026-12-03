@@ -87,9 +87,9 @@ def direct_hosts(urls: list[str], proxy: str) -> list[str]:
 
 def proxy_env(url: str, direct: list[str], env_vars: Mapping[str, str]) -> dict[str, str]:
     """Proxy variables for the agent, ``direct`` and the step's own NO_PROXY hosts excepted; refuses a step's proxy."""
-    if set_by_step := sorted(n for b in PROXY_VARS for n in (b, b.lower()) if n in env_vars):
+    if set_by_step := sorted(n for n in env_vars if n.upper() in PROXY_VARS):
         raise ValueError(f"egress_proxy sets the agent's proxy; the step's env_vars must not set {set_by_step}")
-    own = [h.strip() for n in ("NO_PROXY", "no_proxy") for h in (env_vars.get(n) or "").split(",")]
+    own = [h.strip() for n, v in env_vars.items() if n.upper() == "NO_PROXY" for h in (v or "").split(",")]
     hosts = ",".join(dict.fromkeys(filter(None, [*DIRECT_HOSTS, *direct, *own])))
     return {**{name: url for base in PROXY_VARS for name in (base, base.lower())},
             "NO_PROXY": hosts, "no_proxy": hosts, "NODE_USE_ENV_PROXY": "1"}

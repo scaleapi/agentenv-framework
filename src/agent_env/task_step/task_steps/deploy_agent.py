@@ -96,6 +96,12 @@ def _choose_mcp_url(agent, env) -> str:
     return reachable_url(env.mcp_url, from_sandbox_type=env.sandbox_type, to_sandbox_type=agent.sandbox_type)
 
 
+def _env_endpoints(env_deployments: Mapping[str, Optional[DeployedEnv]]) -> dict[str, str]:
+    """Each env's MCP URL before a sandbox's rewrite: its deployment's, else the live endpoint the env names. The one
+    source for both the agent's registrations and the hosts egress_proxy keeps off the proxy."""
+    return {env_id: d.mcp_url if d is not None else live_mcp_url(env_id) for env_id, d in env_deployments.items()}
+
+
 def live_mcp_url(env_id: str) -> str:
     """The MCP URL of an env that is referenced by id but never deployed here.
 
@@ -464,8 +470,7 @@ class DeployAgentTaskStep(TaskStep):
             policy = proxying.restricted_to(
                 NetworkPolicy.from_dict(resolved_policy) if resolved_policy is not None else None, proxy_url)
             resolved_policy = policy.to_dict()
-            reached = [agent.model_base_url(env_vars, config) or "",
-                       *(d.mcp_url for d in env_deployments.values() if d is not None and getattr(d, "mcp_url", None))]
+            reached = [agent.model_base_url(env_vars, config) or "", *_env_endpoints(env_deployments).values()]
             env_vars = {**env_vars, **proxying.proxy_env(
                 proxy_url, proxying.direct_hosts(reached, proxy_url), env_vars)}
             ca = await proxying.read_ca(context, self.egress_proxy) if self.egress_proxy.ca_cert_path else None
@@ -500,6 +505,7 @@ class DeployAgentTaskStep(TaskStep):
 
         mcp_ext = A2AAgent.find_extension(card, A2AAgent.EXT_MCP_CONFIG)
         registrations: list[tuple[str, dict]] = []
+        endpoints = _env_endpoints(env_deployments)
         for env_id in self.env_ids:
             deployed_env = env_deployments[env_id]
             if deployed_env is not None:
@@ -508,7 +514,7 @@ class DeployAgentTaskStep(TaskStep):
                 if not card_name:
                     logger.warning(f"Env {env_id} has no env card name; the agent will pick its own MCP alias")
             else:
-                url = host_url_for(live_mcp_url(env_id), deployed.sandbox_type)
+                url = host_url_for(endpoints[env_id], deployed.sandbox_type)
                 card_name = None
             if mcp_ext:
                 body = _mcp_add_body(mcp_ext, url, sandbox_request_headers_for_url(url), card_name, self.role)
