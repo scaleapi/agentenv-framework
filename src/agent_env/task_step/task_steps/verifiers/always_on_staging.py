@@ -88,11 +88,13 @@ _IDENTITY = frozenset({"event", "wake", "at", "call", "turn", "tool", "kind", "s
                        "step", "subagent", "compaction", "guard", "failure", "internal", "cut_off", "cut_off_notice",
                        "failed_turn_notice", "limit"})
 # The parts of an identity field that say what its note is: a guard's action and the wake and call it ran before, who
-# wrote a compaction's summary and whether it ran inside a wake. ``fit`` moves the field's other parts as it moves the
-# line's own fields: a guard's lists of the results it hid or cut (hundreds long for a mask or a refused call's retry),
-# a compaction's or its save turn's error (the provider's own text).
+# wrote a compaction's summary and whether it ran inside a wake, the kind of a failed wake's failure. ``fit`` moves the
+# field's other parts as it moves the line's own fields: a guard's lists of the results it hid or cut (hundreds long
+# for a mask or a refused call's retry), a compaction's or its save turn's error (the provider's own text), what a
+# failed wake was running.
 _IDENTIFYING_PARTS = {"guard": frozenset({"action", "wake", "call"}),
-                      "compaction": frozenset({"written_by", "mid_wake"})}
+                      "compaction": frozenset({"written_by", "mid_wake"}),
+                      "failure": frozenset({"kind"})}
 # What is left of a line that goes whole to a file of its own (``fit``'s last step), besides that file's name.
 _KEPT = frozenset({"event", "wake"})
 
@@ -333,7 +335,8 @@ class _Stager:
                 failure = e.get("failure")
                 if failure:
                     self.harness_failures.append({"wake": w.n, "kind": failure.get("kind")})
-                    # Its message is in the note's text, which moves to a file when long; ``failure`` stays inline.
+                    # Its message is already in the note's text. The rest stays in ``failure``, whose kind is always
+                    # inline; ``fit`` moves a long part of it to a file (``_IDENTIFYING_PARTS``).
                     failure = {k: v for k, v in failure.items() if k != "message"}
                 lines.append(_line("harness_note", w.n, turn=which, step=e.get("step"), compaction=e.get("compaction"),
                                    guard=e.get("guard"), failure=failure, text=e["text"]))

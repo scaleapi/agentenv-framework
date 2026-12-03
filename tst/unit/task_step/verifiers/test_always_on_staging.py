@@ -746,3 +746,26 @@ def test_a_line_of_dozens_of_short_fields_goes_whole_to_a_file_of_its_own():
     assert ('keeps a preview of each, shortened or left out when the line needs it; a line that is only "event", '
             '"wake" and "line_file" was too long to show, and its file holds the whole line.') in (
         staged.files[INDEX_FILE])   # index.md says how to read it
+
+
+def test_a_failure_note_keeps_its_kind_and_its_text_inline_while_a_long_part_of_its_failure_moves_aside():
+    """A failed wake's note says why in its text, and its "failure" keeps its kind inline: the kind says what the note
+    is. Any other part of the failure is moved like a field of the line's own, the longest first, so a long one (what
+    was running when the wake failed) goes to a file before the text the judge reads does."""
+    message = "APIStatusError: Error code: 502 - Bad Gateway; " + "the gateway said the upstream was gone. " * 12
+    during = ",".join(f"mcp__orders__orders_get_{n}" for n in range(80))
+    span = {"name": "harness.error", "start_time": "9", "end_time": "9", "parent_id": None,
+            "status": {"status_code": "ERROR"},
+            "attributes": {"gen_ai.agent.name": "harness", "gen_ai.main_agent.name": "Orchestrator",
+                           "harness.error.kind": "gateway", "harness.error.class": "APIStatusError",
+                           "harness.error.message": message, "harness.error.http_status": 502,
+                           "harness.error.during": during}}
+    staged = _one_wake(turn_events(json.dumps([span])).events)
+
+    _no_line_over_the_limit(staged.files)
+    [note] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line.get("failure")]
+    assert note["failure"]["kind"] == "gateway" and note["failure"]["http_status"] == 502
+    assert "during" not in note["failure"] and _whole(staged.files, note["failure"]["during_file"]) == during
+    assert note["text"].startswith("The harness says this wake failed: gateway") and message in note["text"]
+    assert ("- error: the harness says the wake failed (gateway); an infrastructure failure isn't the assistant's "
+            "doing (wakes/wake_001.jsonl:") in staged.files[INDEX_FILE]
