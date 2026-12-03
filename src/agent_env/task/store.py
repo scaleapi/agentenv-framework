@@ -945,6 +945,22 @@ class TaskInstanceStore:
         return compare_and_swap(docs or self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
                                 _mutate, counter_field=_RUN_RECORDS_REV) is not None
 
+    def fail_unless_held_sync(self, instance_id: str, error: str, completed_at_utc: str, *,
+                              held: Callable[[], bool]) -> bool:
+        """End a ``running`` instance ``failed``, unless ``held()`` says a live run may hold it. ``held()`` is asked
+        first, then again on each read of the document the write would land on. Whether no live run held it."""
+        free = not held()
+
+        def owns(doc: dict) -> bool:
+            nonlocal free
+            free = not held()
+            return free and doc.get("status") == "running"
+
+        if free:
+            self._end_write(instance_id, [], lambda doc: {"status": "failed", "error": error,
+                                                          "completed_at_utc": completed_at_utc}, owns=owns)
+        return free
+
     def record_teardown_sync(self, instance_id: str, context: "TaskStepContext", attempt_epoch: int) -> None:
         """Keep the context a run's teardown ended with: what the run deployed, writes of a step a signal cut short
         included, and what the teardown took down and left up, unless an attempt later than ``attempt_epoch``, the
