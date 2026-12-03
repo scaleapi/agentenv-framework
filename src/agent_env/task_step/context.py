@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional, TypedDict
+from typing import Any, Literal, NamedTuple, NotRequired, Optional, TypedDict
 
 from agentenv_protocol import client as protocol_v1
 
@@ -26,7 +26,7 @@ ENTITY_IDS_KEY = "entity_ids"
 # The context.metadata keys whose entries name a deployed env by its id, each with the index of the path segment that
 # names it: env_skills is keyed by agent name, then env id.
 ENV_KEYED_METADATA = {"env_trigger_state": 1, "env_changes": 1, "env_trajectory": 1, "live_websites": 1,
-                      "env_skills": 2}
+                      "server_fault_logs": 1, "env_skills": 2}
 
 
 def run_entity_id(metadata: dict, entity_id: str) -> str:
@@ -286,18 +286,33 @@ class TurnTrajectory(TypedDict):
     that url, as its answer named it (None from an agent that names none), and its atif/1 copy, None when the run
     doesn't prescribe atif/1. In a run that prescribes atif/1 to an agent that offers it, the url is the copy's
     document and the format ``atif/1``; a turn whose copy couldn't be had, or whose copy's media didn't all arrive, has
-    its native trajectory there instead."""
+    its native trajectory there instead. An always_on step's turn also says which it is, since its per-turn lists hold
+    a wake's nudge turn beside the wakes and turn k need not be wake k: ``wake``, the wake it is part of, and ``nudge``,
+    True for the short turn the step gives a wake that ended on closing text alone. Other steps' turns have neither."""
 
     format: Optional[str]
     atif: Optional[AtifRecord]
+    wake: NotRequired[int]
+    nudge: NotRequired[bool]
 
 
 def turn_trajectories(records: Optional[list[dict[str, Any]]]) -> Optional[list[TurnTrajectory]]:
-    """Stored per-turn records as TurnTrajectory, an older record's ``native_format`` read as its format."""
+    """Stored per-turn records as TurnTrajectory, an older record's ``native_format`` read as its format, and an
+    always_on turn's ``wake`` and ``nudge`` kept when it has them."""
     if records is None:
         return None
-    return [TurnTrajectory(format=record.get("format", record.get("native_format")), atif=record.get("atif"))
+    return [TurnTrajectory(format=record.get("format", record.get("native_format")), atif=record.get("atif"),
+                           **{key: record[key] for key in ("wake", "nudge") if key in record})
             for record in records]
+
+
+class TurnTrajectoryUrl(NamedTuple):
+    """One of a response's distinct trajectories: the 1-based turn of its per-turn list it is the trajectory of, and
+    its url. A url several turns stored is the last such turn's, since an atif/1 document is rewritten each turn and so
+    holds that turn's copy. ``turn`` is None for a response url the list lacks."""
+
+    turn: Optional[int]
+    url: str
 
 
 @dataclass
@@ -319,13 +334,31 @@ class PromptResponse:
     agent_name: str | None = None
     step_id: str | None = None
     structured_output: Any = None
+    # The last AVAILABLE trajectory only: the last turn's unless its upload failed, then the latest earlier turn's that
+    # stored one. On a step of several turns (a multi-turn prompt_agent step, an always_on step) that is one turn's
+    # alone: each turn's is in ``target_agent_per_turn_trajectory_object_urls``, and
+    # ``distinct_trajectory_object_urls()`` reads the whole run.
     agent_trajectory_object_url: str | None = None
     agent_trajectory_object_prefix: str | None = None
+    # One trajectory per turn, in turn order, None for a turn that stored none: a prompt_agent step's turns, or an
+    # always_on step's wakes with their nudges.
     target_agent_per_turn_trajectory_object_urls: list[str | None] | None = None
     # The step's usage, one entry per role that ran turns in it (``task_step.usage``); None before it was recorded.
     usage: list[dict] | None = None
     # Each turn's ``TurnTrajectory``, beside ``target_agent_per_turn_trajectory_object_urls``.
     target_agent_per_turn_trajectories: list[TurnTrajectory] | None = None
+
+    def distinct_trajectory_object_urls(self) -> list[TurnTrajectoryUrl]:
+        """The whole run's distinct trajectories in turn order, each with its turn: turns that stored none are skipped,
+        a url several turns stored (an atif/1 run's turns share one document) is listed once, at the last such turn,
+        then ``agent_trajectory_object_url`` (the last available trajectory alone), with no turn, when the list lacks
+        it. A response with no per-turn list has just that one. The explorer's ``runTrajectoryUrls`` reads the same."""
+        last_turn = {url: turn for turn, url in enumerate(self.target_agent_per_turn_trajectory_object_urls or [], 1)
+                     if url}
+        urls = [TurnTrajectoryUrl(turn, url) for url, turn in sorted(last_turn.items(), key=lambda item: item[1])]
+        if self.agent_trajectory_object_url and self.agent_trajectory_object_url not in last_turn:
+            urls.append(TurnTrajectoryUrl(None, self.agent_trajectory_object_url))
+        return urls
 
     def to_dict(self) -> dict[str, Any]:
         """The stored form: every field, plus the legacy key of each renamed one."""

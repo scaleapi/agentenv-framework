@@ -18,10 +18,13 @@ from agent_env.task_step.task_steps.verifiers.always_on_staging import (
     judge_reads,
     stage_run,
 )
-from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import turn_events
+from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import TrajectoryFilter
+from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import TurnEvents, turn_events
 from agent_env.task_step.task_steps.verifiers.run_context import Firing
 
 RECORDED = Path(__file__).resolve().parent / "recorded"
+# The one filter that stages the assistant's thinking (``stages_thinking``).
+WITH_THINKING = TrajectoryFilter(include_thinking=True)
 
 
 def _timeline() -> list[dict]:
@@ -109,17 +112,87 @@ def test_what_woke_the_assistant_comes_first_with_the_user_s_whole_message(run):
 
 
 def test_the_agent_s_thinking_is_a_line_in_its_wake(run):
+    """With a filter that asks for it (``include_thinking: true``), the agent's thinking is a line of its own, where
+    it came in the turn."""
     timeline, turns = run
     wake2 = _url(timeline, 2)
     turns[wake2] = turn_events(json.dumps([{"type": "assistant", "message": {"content": [
         {"type": "thinking", "thinking": "Nina is allergic; ask before ordering.", "signature": "s"},
         {"type": "text", "text": "Asking Nina."}]}}]))
 
-    lines = _lines(stage_run(timeline, turns).files, "wakes/wake_002.jsonl")
+    lines = _lines(stage_run(timeline, turns, trajectory_filter=WITH_THINKING).files, "wakes/wake_002.jsonl")
 
     kinds = [line["event"] for line in lines if line["event"] in ("assistant_thinking", "assistant_text")]
     assert kinds == ["assistant_thinking", "assistant_text"]
     assert next(line for line in lines if line["event"] == "assistant_thinking")["text"].startswith("Nina is allergic")
+
+
+@pytest.mark.parametrize("trajectory_filter, shown", [
+    (None, False),                                       # no filter: no thinking, unlike the generic path
+    (TrajectoryFilter(include_thinking=True), True),     # the one way to show it
+    (TrajectoryFilter(include_thinking=False), False),
+    (TrajectoryFilter(), False),                         # a filter's own default leaves thinking out
+    # A SCREENSHOT filter: no thinking, even when it sets include_thinking.
+    (TrajectoryFilter(compaction_type="screenshot"), False),
+    (TrajectoryFilter(compaction_type="screenshot", include_thinking=True), False),
+    (TrajectoryFilter(compaction_type="screenshot", frame_strategy="per_criterion", include_thinking=True), False),
+])
+def test_the_agent_s_thinking_is_staged_only_when_the_judge_s_trajectory_filter_asks_for_it(run, trajectory_filter,
+                                                                                             shown):
+    """always_on's rule (``stages_thinking``): thinking only for a DEFAULT filter that sets include_thinking, on both
+    formats that record thinking: wake 2's Claude Code thinking block and wake 4's PSI neutral harness reasoning
+    parts, its save turn's and its own turn's. The record says which, filter or none."""
+    timeline, turns = run
+    turns[_url(timeline, 2)] = turn_events(json.dumps([{"type": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "Nina is allergic; ask before ordering.", "signature": "s"},
+        {"type": "text", "text": "Asking Nina."}]}}]))
+    thoughts = [e["text"] for t in turns.values() if t for e in t.events if e["type"] == "thinking"]
+    assert len(thoughts) == 5
+
+    staged = stage_run(timeline, turns, trajectory_filter=trajectory_filter)
+    with_thinking = stage_run(timeline, turns, trajectory_filter=WITH_THINKING)
+
+    def lines(files: dict) -> list[dict]:
+        return [line for path in files if path.endswith(".jsonl") for line in _lines(files, path)]
+
+    # Each line is in its wake file and again in events.jsonl.
+    assert sum(line["event"] == "assistant_thinking" for line in lines(staged.files)) == (2 * 5 if shown else 0)
+    assert all(any(t in text for text in staged.files.values()) is shown for t in thoughts)
+    assert staged.record.get("thinking_left_out") == (None if shown else 5)
+    assert staged.record["thinking_shown"] is staged.thinking_shown is shown
+    assert with_thinking.record["thinking_shown"] is True
+    assert staged.unfiltered_wakes == [] and "thinking_unfiltered_wakes" not in staged.record
+    # Everything else is staged the same either way.
+    assert [line for line in lines(staged.files) if line["event"] != "assistant_thinking"] == \
+        [line for line in lines(with_thinking.files) if line["event"] != "assistant_thinking"]
+
+
+@pytest.mark.parametrize("trajectory_filter, unfiltered", [
+    (TrajectoryFilter(include_thinking=False), [2]),
+    (TrajectoryFilter(include_thinking=True), []),
+    (None, [2]),
+])
+def test_a_turn_staged_as_recorded_keeps_its_thinking_and_the_record_names_its_wake(run, trajectory_filter,
+                                                                                     unfiltered):
+    """A turn in a format the staging can't break into events (native OpenCode's here) is staged item by item as
+    recorded, its reasoning with it, whatever the filter says. With the thinking left out, the record names its wake,
+    so neither the entry nor the judge's note can claim the files hold none."""
+    timeline, turns = run
+    opencode = [{"type": "step_start", "part": {"id": "p1"}},
+                {"type": "reasoning", "part": {"text": "Nina is allergic; ask before ordering."}},
+                {"type": "text", "part": {"text": "Asking Nina."}}]
+    turns[_url(timeline, 2)] = turn_events(json.dumps(opencode))
+    assert turns[_url(timeline, 2)].format == "unknown"
+
+    staged = stage_run(timeline, turns, trajectory_filter=trajectory_filter)
+
+    wake2 = _lines(staged.files, "wakes/wake_002.jsonl")
+    assert [line["item"] for line in wake2 if line["event"] == "trajectory_item"] == opencode
+    assert staged.unfiltered_wakes == unfiltered
+    assert staged.record.get("thinking_unfiltered_wakes") == (unfiltered or None)
+    # Wake 4's PSI harness reasoning is still taken out when the filter leaves thinking out.
+    assert any(line["event"] == "assistant_thinking" for line in _lines(staged.files, "wakes/wake_004.jsonl")) \
+        is staged.thinking_shown
 
 
 def test_every_app_change_is_kept_with_its_whole_summary(run):
@@ -448,7 +521,8 @@ def _v7_run(run, keep_changes: bool = True):
 
 
 def test_a_v7_wake_s_harness_parts_are_marked_and_come_before_the_wake_s_input_as_they_happened(run):
-    staged = stage_run(*_v7_run(run))
+    """Staged with the thinking asked for, so its lines show where they came too."""
+    staged = stage_run(*_v7_run(run), trajectory_filter=WITH_THINKING)
 
     wake4 = _lines(staged.files, "wakes/wake_004.jsonl")
     order = [(line["event"], line.get("step"), line.get("tool")) for line in wake4
@@ -654,3 +728,118 @@ def test_a_turn_staged_by_position_keeps_how_it_ended_failed_included():
     assert (ends[0]["state"], ends[0]["closing_reply"]) == ("completed", "Booked the 7pm table.")
     assert ends[1]["state"] == "failed" and "Quota exceeded" in ends[1]["closing_reply"]
     assert "- error: its turn ended failed" in staged.files[INDEX_FILE]
+
+
+# ---- no line over LINE_CHARS, whatever it holds ----------------------------------------------------------------------
+
+def _one_wake(events: list[dict], *after: dict):
+    """A run of one wake whose turn is ``events``, with ``after`` logged once the turn ended."""
+    url = "mem://wake1.json"
+    timeline = [{"event": "start", "virtual_time": "2026-12-02T09:00:00Z"},
+                {"event": "wake", "n": 1, "virtual_time": "2026-12-02T09:00:00Z", "woke_by": ["start"],
+                 "parts_text": "Rae: any late orders?"},
+                {"event": "agent_turn_end", "n": 1, "virtual_time": "2026-12-02T09:05:00Z", "state": "completed",
+                 "trajectory_url": url, "plain_reply": "", "tool_calls": len(events)},
+                *after,
+                {"event": "end", "reason": "finished_nothing_pending", "virtual_time": "2026-12-02T09:10:00Z"}]
+    return stage_run(timeline, {url: TurnEvents("otel", events, raw_bytes=1)})
+
+
+def _no_line_over_the_limit(files: dict) -> None:
+    for path, text in files.items():
+        if path.endswith(".jsonl") or path == INDEX_FILE:
+            too_long = [len(line) for line in text.splitlines() if len(line) > LINE_CHARS]
+            assert not too_long, f"{path} has lines of {too_long} characters, over {LINE_CHARS}"
+
+
+def _whole(files: dict, path: str) -> str:
+    """A side file's text as it was before it was split into lines of LINE_CHARS."""
+    return files[path].replace("\n", "")
+
+
+def test_a_made_up_tool_name_too_long_for_a_line_goes_to_a_file():
+    """A tool's name says what a call is, so it stays when the call's input and result go to files, but a model can
+    make one up of any length: one that still leaves the line too long goes to a file too, its start kept as a
+    preview, and index.md names the call by that start."""
+    name = ("lookup_" + "everything_about_the_late_orders_" * 70)[:2000]
+    staged = _one_wake([{"type": "tool_call", "tool": name, "id": "c1", "input": {"q": "late"},
+                         "result": "row " * 1000, "error": True}])
+
+    _no_line_over_the_limit(staged.files)
+    [call] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line["event"] == "tool_call"]
+    assert "tool" not in call and _whole(staged.files, call["tool_file"]) == name   # nothing dropped
+    assert call["tool_preview"].startswith("lookup_everything_about") and call["call"] == 1
+    assert _whole(staged.files, call["result_file"]) == "row " * 1000
+    assert "- error: lookup_everything_about_the_late_orders_" in staged.files[INDEX_FILE]
+
+
+def test_a_user_sim_plug_in_s_long_outcome_goes_to_a_file():
+    """A user sim read's outcome says what the read did, but a plug-in can return any outcome: one too long for its
+    line goes to a file, its start kept as a preview."""
+    outcome = ("reply, since the assistant asked a question the user would answer at once; " * 30)[:2000]
+    staged = _one_wake([], {"event": "user_sim_read", "virtual_time": "2026-12-02T09:06:00Z", "version": "v3",
+                            "outcome": outcome, "message": "Yes, refund it.", "mode": "scheduled",
+                            "real_seconds": 1.2})
+
+    _no_line_over_the_limit(staged.files)
+    [read] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line["event"] == "user_sim_read"]
+    assert "outcome" not in read and _whole(staged.files, read["outcome_file"]) == outcome
+    assert read["outcome_preview"].startswith("reply, since the assistant") and read["message"] == "Yes, refund it."
+
+
+def test_a_line_with_many_fields_in_files_cuts_their_previews_to_fit():
+    """Each field that goes to a file leaves a preview. A line with many of them (a user sim read's message, error,
+    gate record and the rest) would be too long with every preview whole, so they are cut, longest first: the files
+    have them whole."""
+    texts = {k: f"{k}: " + "word " * 700 for k in ("message", "first_message", "used", "user_sim_error")}
+    listed = {"schema_errors": [f"error {n}: the answer's field {n} is not text, it is a number" for n in range(40)],
+              "user_sim_gate": {"verdict": "rewrite", "first_message": "gate " * 300, "why": "too long " * 50}}
+    staged = _one_wake([], {"event": "user_sim_read", "virtual_time": "2026-12-02T09:06:00Z", "outcome": "reply",
+                            **texts, **listed})
+
+    _no_line_over_the_limit(staged.files)
+    [read] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line["event"] == "user_sim_read"]
+    assert read["outcome"] == "reply"
+    for key, value in texts.items():
+        assert key not in read and _whole(staged.files, read[f"{key}_file"]) == value, key
+    for key, value in listed.items():
+        assert key not in read and json.loads(staged.files[read[f"{key}_file"]]) == value, key
+
+
+def test_a_line_of_dozens_of_short_fields_goes_whole_to_a_file_of_its_own():
+    """No field of the line is long enough to gain from a file of its own, but together they are too long: the line
+    goes whole to a file, leaving its event, its wake and that file's name, nothing dropped."""
+    fields = {f"check_{n:02d}": f"trigger {n} was still at work when the world settled, its last run unsettled"
+              for n in range(40)}
+    staged = _one_wake([], {"event": "settle_timeout", "wake": 1, **fields})
+
+    _no_line_over_the_limit(staged.files)
+    [line] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line["event"] == "settle_timeout"]
+    assert set(line) == {"event", "wake", "line_file"}
+    assert json.loads(staged.files[line["line_file"]]) == fields
+    assert ('keeps a preview of each, shortened or left out when the line needs it; a line that is only "event", '
+            '"wake" and "line_file" was too long to show, and its file holds the whole line.') in (
+        staged.files[INDEX_FILE])   # index.md says how to read it
+
+
+def test_a_failure_note_keeps_its_kind_and_its_text_inline_while_a_long_part_of_its_failure_moves_aside():
+    """A failed wake's note says why in its text, and its "failure" keeps its kind inline: the kind says what the note
+    is. Any other part of the failure is moved like a field of the line's own, the longest first, so a long one (what
+    was running when the wake failed) goes to a file before the text the judge reads does."""
+    message = "APIStatusError: Error code: 502 - Bad Gateway; " + "the gateway said the upstream was gone. " * 12
+    during = ",".join(f"mcp__orders__orders_get_{n}" for n in range(80))
+    span = {"name": "harness.error", "start_time": "9", "end_time": "9", "parent_id": None,
+            "status": {"status_code": "ERROR"},
+            "attributes": {"gen_ai.agent.name": "harness", "gen_ai.main_agent.name": "Orchestrator",
+                           "harness.error.kind": "gateway", "harness.error.class": "APIStatusError",
+                           "harness.error.message": message, "harness.error.http_status": 502,
+                           "harness.error.during": during}}
+    staged = _one_wake(turn_events(json.dumps([span])).events)
+
+    _no_line_over_the_limit(staged.files)
+    [note] = [line for line in _lines(staged.files, "wakes/wake_001.jsonl") if line.get("failure")]
+    assert note["failure"]["kind"] == "gateway" and note["failure"]["http_status"] == 502
+    assert "during" not in note["failure"] and _whole(staged.files, note["failure"]["during_file"]) == during
+    assert note["text"].startswith("The harness says this wake failed: gateway") and message in note["text"]
+    assert ("- error: the harness says the wake failed (gateway); an infrastructure failure isn't the assistant's "
+            "doing (wakes/wake_001.jsonl:") in staged.files[INDEX_FILE]

@@ -52,11 +52,14 @@ _OUTPUT_TEXT = re.compile(r"^llm\.output_messages\.(\d+)\.message\.(?:content|co
 @dataclass(frozen=True)
 class TurnEvents:
     """``events`` in turn order, each ``{"type": "text", "text"}``, ``{"type": "tool_call", "tool", "id", "input",
-    "result", "error"}`` (``result`` absent when none came back; ``internal`` for a tool the harness provides itself), ``{"type": "prompt", "text"}`` (the turn's input,
-    when the format records it), ``{"type": "note", "text"}`` (a message the harness put in the turn; a compaction's
-    also has ``compaction``, what its span recorded: ``written_by``, ``wakes_summarized``, ``wakes_kept``,
-    ``first_kept_wake``, ``waited_s``; the harness's account of a failed wake has ``failure``: its ``kind`` and what
-    else its span recorded) or ``{"type": "final", "text", "error"}``; for an unknown format,
+    "result", "error"}`` (``result`` absent when none came back; ``internal`` for a tool the harness provides itself;
+    ``shown``, ``{"as", "chars"}``, for a result the harness showed the model cut or as a stub, not whole),
+    ``{"type": "prompt", "text"}`` (the turn's input, when the format records it), ``{"type": "note", "text"}`` (a
+    message the harness put in the turn; a compaction's also has ``compaction``, what its span recorded:
+    ``written_by``, ``wakes_summarized``, ``wakes_kept``, ``first_kept_wake``, ``waited_s``, and for one inside a wake
+    ``mid_wake`` and ``calls_summarized``; the harness's account of a failed wake has ``failure``: its ``kind`` and what
+    else its span recorded; one for an action of the harness's context guard has ``guard``, its facts) or
+    ``{"type": "final", "text", "error"}``; for an unknown format,
     ``{"type": "raw", "event"}`` per stored item. ``agent_labels``: its spans say which agent made each, or hold the
     harness's own compaction or messages (``has_agent_labels``)."""
 
@@ -171,13 +174,23 @@ def _settle(call: dict, result: Any, error: bool) -> None:
 # summary call's text is a ``compaction`` part). The harness's own records are ``harness.*`` spans: the compaction
 # (``harness.compaction``, from the start of the save turn to the end of the summary, its ``written_by`` saying who
 # wrote the summary), each message it put before the assistant (``harness.message``, with its ``purpose``), and why a
-# wake failed (``harness.error``, its ``kind`` also on that wake's ``failed_wake`` message).
+# wake failed (``harness.error``, its ``kind`` also on that wake's ``failed_wake`` message). From v14 its context guard,
+# which keeps each model call inside the model's window, records each action before a call as a ``harness.guard`` span
+# (``harness.guard.action``: mask, compact, cut or retry), marks a tool span whose result the model was shown cut or as
+# a stub (``harness.guard.shown_as``, ``harness.guard.shown_chars``), and marks a model call whose reply it set aside
+# and sent again (``harness.call.resent``: "empty" or "cut"), that reply never the run's.
 _AGENT = "gen_ai.agent.name"
 _MAIN_AGENT = "gen_ai.main_agent.name"
 _OUTPUT_MESSAGES = "gen_ai.output.messages"
 _COMPACTION = "harness.compaction"
 _MESSAGE = "harness.message"
 _ERROR = "harness.error"
+_GUARD = "harness.guard"
+_RESENT = "harness.call.resent"
+_SHOWN_AS = "harness.guard.shown_as"
+_SHOWN_CHARS = "harness.guard.shown_chars"
+# A tool span's shown_as that says the model saw the result whole.
+_SHOWN_WHOLE = frozenset({"full", "whole"})
 _SAVE = "pre_compaction_save"
 _AFTER = "after_compaction"
 _FAILED_WAKE = "failed_wake"
@@ -215,8 +228,10 @@ def _otel_events(spans: list[dict]) -> list[dict]:
     those of a step the harness asked for carry ``step`` (``_steps``). A model span of an agent other than the main
     one, not nested under a tool call, is the harness's step (the compaction summary call): its text and reasoning are
     left out, the summary being the compaction note's. The compaction (at its end, once the summary is written) and
-    each message the harness sent are notes. A compaction that doesn't say who wrote its summary (``written_by``, one
-    of ``SUMMARY_WRITERS``) raises ``TrajectoryFormatError``."""
+    each message the harness sent are notes, as is each action of its context guard (``harness.guard``); a tool call
+    whose result the guard showed the model cut or as a stub says so (``shown``), and a model call's reply the harness
+    set aside and sent again (``harness.call.resent``) is left out. A compaction that doesn't say who wrote its summary
+    (``written_by``, one of ``SUMMARY_WRITERS``) raises ``TrajectoryFormatError``."""
     by_id = {_span_id(s): s for s in spans if _span_id(s)}
     # Only a trace that carries a harness's own labels (``harness.*``) gets the harness reading: its summary call
     # left out and its save turn marked. A plain OpenTelemetry trace keeps every agent's words, a hand-off's too.
@@ -237,6 +252,8 @@ def _otel_events(spans: list[dict]) -> list[dict]:
             _settle(call, output, (span.get("status") or {}).get("status_code") == "ERROR")
             if attrs.get("harness.tool") is True:   # a tool the harness provides itself (its notes, past wakes)
                 call["internal"] = True
+            if shown := _shown(attrs):
+                call["shown"] = shown
             timed.append((start, i, {**call, **tag}))
             continue
         if span.get("name") == _COMPACTION:
@@ -247,9 +264,17 @@ def _otel_events(spans: list[dict]) -> list[dict]:
         if span.get("name") == _MESSAGE:
             timed.append((start, i, {"type": "note", "text": _harness_message_note(attrs), **tag}))
             continue
+        if span.get("name") == _GUARD:
+            facts = _span_guard_facts(attrs)
+            # Before the call it guarded; a compaction's once it is done, after the compaction's own note.
+            at = str(span.get("end_time") or start) if facts.get("action") == "compact" else start
+            timed.append((at, i, {"type": "note", "text": guard_note(facts), "guard": facts}))
+            continue
         if span.get("name") == _ERROR:  # the harness's own span, which _is_harness_own would leave out
             failure = _span_failure(attrs)
             timed.append((start, i, {"type": "note", "text": _failure_note(failure), "failure": failure}))
+            continue
+        if attrs.get(_RESENT):   # a reply the harness set aside and sent the call again for: none of it reached the run
             continue
         if harness and _is_harness_own(span, attrs, by_id):
             continue
@@ -344,12 +369,14 @@ def compaction_facts(written_by: Any, trigger: Any = None, tokens_before: Any = 
 def _span_compaction_facts(attrs: dict) -> dict:
     """What a ``harness.compaction`` span recorded: who wrote the summary (``written_by``: "assistant", its own model,
     or "harness"), the wakes it summarized and kept (the harness's wake numbers, from the first kept one), how late
-    (real seconds) the wake it came before started (``waited_s``, the span's ``next_wake_waited_s``), and a failed save
-    turn's or compaction's error. Raises ``TrajectoryFormatError`` for a span that doesn't say who wrote the summary."""
+    (real seconds) the wake it came before started (``waited_s``, the span's ``next_wake_waited_s``), a failed save
+    turn's or compaction's error, and for one the context guard ran inside a wake, ``mid_wake`` and how many of the
+    wake's tool calls it summarized (``calls_summarized``). Raises ``TrajectoryFormatError`` for a span that doesn't say who wrote the summary."""
     facts = compaction_facts(attrs.get(f"{_COMPACTION}.written_by"),
                              said=f"its {_COMPACTION} span has {_COMPACTION}.written_by")
     named = {"wakes_summarized": "wakes_summarized", "wakes_kept": "wakes_kept", "first_kept_wake": "first_kept_wake",
-             "waited_s": "next_wake_waited_s", "save_error": "save_error", "error": "error"}
+             "waited_s": "next_wake_waited_s", "save_error": "save_error", "error": "error", "mid_wake": "mid_wake",
+             "calls_summarized": "calls_summarized"}
     return {**facts, **{key: attrs[f"{_COMPACTION}.{attr}"] for key, attr in named.items()
                         if attrs.get(f"{_COMPACTION}.{attr}") is not None}}
 
@@ -366,6 +393,8 @@ def compaction_words(facts: dict) -> list[str]:
     first, kept = facts.get("first_kept_wake"), facts.get("wakes_kept")
     if facts.get("error") is not None:
         words.append(f"it failed, so the history was left whole: {facts['error']}")
+    elif facts.get("mid_wake"):
+        words += _mid_wake_words(facts)
     elif isinstance(first, int) and first > 1:
         words.append(f"{_wakes(1, first - 1)} {'is' if first == 2 else 'are'} now in the summary")
         if isinstance(kept, int) and kept > 0:
@@ -388,6 +417,25 @@ def compaction_words(facts: dict) -> list[str]:
         words.append(f"the history was {before:,} tokens before it")
     elif after is not None:
         words.append(f"the history is {after:,} tokens after it")
+    return words
+
+
+def _mid_wake_words(facts: dict) -> list[str]:
+    """A compaction inside a wake (the context guard's) in words: the earlier wakes (``wakes_summarized``, the wakes
+    before this one) and this wake's first tool calls (``calls_summarized``) now in the summary, this wake's message and
+    latest turns kept."""
+    wakes, calls = facts.get("wakes_summarized"), facts.get("calls_summarized")
+    summarized = []
+    if isinstance(wakes, int) and wakes > 0:
+        summarized.append(_wakes(1, wakes))
+    if isinstance(calls, int) and calls > 0:
+        summarized.append(f"this wake's first {calls} tool call{'s' if calls != 1 else ''}")
+    words = ["it ran inside this wake, between two of the assistant's model calls, to keep the request inside the "
+             "model's context window"]
+    if summarized:
+        singular = len(summarized) == 1 and (summarized[0] == "wake 1" or calls == 1)
+        words.append(f"{' and '.join(summarized)} {'is' if singular else 'are'} now in the summary")
+    words.append("this wake's message and its latest turns kept word for word")
     return words
 
 
@@ -426,6 +474,90 @@ def _harness_message_note(attrs: dict) -> str:
     failed = f"the wake failed: {_kind_words(kind)}; " if kind else ""
     return (f"Message the harness sent the assistant ({f'step {step}; ' if step else ''}{failed}{who}):\n"
             + str(attrs.get("harness.message.text") or ""))
+
+
+def _count(value: Any) -> Optional[int]:
+    """A count a span recorded, as an int (an attribute exported as a string included); None for anything else."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return int(value) if isinstance(value, str) and value.strip().isdigit() else None
+
+
+def _shown(attrs: dict) -> Optional[dict]:
+    """How the harness showed the model a tool span's result when not whole (``harness.guard.shown_as``: "cut" or
+    "stub"), with the characters it saw (``harness.guard.shown_chars``); None for one it saw whole."""
+    shown_as = attrs.get(_SHOWN_AS)
+    if shown_as in (None, "") or str(shown_as) in _SHOWN_WHOLE:
+        return None
+    chars = _count(attrs.get(_SHOWN_CHARS))
+    return {"as": str(shown_as), **({"chars": chars} if chars is not None else {})}
+
+
+def shown_words(shown: dict) -> str:
+    """A tool call's ``shown`` in words, for the judge: how much of the result the assistant was shown."""
+    chars = f" of {shown['chars']:,} characters" if isinstance(shown.get("chars"), int) else ""
+    if shown.get("as") == "cut":
+        to = f" to {shown['chars']:,} characters" if chars else ""
+        return (f"the harness's context guard cut this result{to} before the assistant was shown it, so the assistant "
+                "saw the rest only if it read it with result_read")
+    if shown.get("as") == "stub":
+        return (f"the harness's context guard hid this result after the assistant was first sent it: from then on the "
+                f"assistant was shown a stub{chars} in its place, and saw it again only if it read it with result_read")
+    return f"the harness showed the assistant this result as {shown.get('as')}{chars}, not whole"
+
+
+# What a harness.guard span's attributes are, by the name its facts give them.
+_GUARD_FACTS = ("action", "wake", "call", "tokens_before", "tokens_after", "results", "handles", "tools",
+                "calls_summarized", "kept_items", "outcome", "retried", "exhausted", "hidden", "cut", "refused_tokens")
+
+
+def _span_guard_facts(attrs: dict) -> dict:
+    """What a ``harness.guard`` span recorded: its action (mask, compact, cut or retry), the wake and its model call it
+    ran before, the request's tokens before and after, the results it hid or cut (their count, ``result_read`` handles
+    and tools), a compaction's calls summarized, and a retry's outcome. The refusal's own text is left out."""
+    return {key: attrs[f"{_GUARD}.{key}"] for key in _GUARD_FACTS if attrs.get(f"{_GUARD}.{key}") not in (None, "")}
+
+
+def guard_words(facts: dict) -> str:
+    """What the harness's context guard did (a ``harness.guard`` note's ``guard``), in words."""
+    action = facts.get("action")
+    n, tools = _count(facts.get("results")), facts.get("tools")
+    results = (f"{n} tool result{'s' if n != 1 else ''}" if n is not None else "tool results") + (
+        f" ({tools})" if tools else "")
+    before, after = _count(facts.get("tokens_before")), _count(facts.get("tokens_after"))
+    size = f" (the request went from {before:,} tokens to {after:,})" if before is not None and after is not None else ""
+    handles = f" ({facts['handles']})" if facts.get("handles") else ""
+    if action == "mask":
+        return (f"before the assistant's next model call it hid {results} the assistant had already been sent, to keep "
+                f"the request inside the model's context window{size}; from then on the assistant was shown a short "
+                f"stub in place of each, and could read them again with result_read{handles}")
+    if action == "cut":
+        return (f"before the assistant's next model call it cut {results} short, to keep the request inside the "
+                f"model's context window{size}; the assistant saw the rest only if it read it with result_read{handles}")
+    if action == "compact":
+        calls = _count(facts.get("calls_summarized"))
+        summarized = f", summarizing this wake's first {calls} tool calls" if calls else ""
+        return (f"it compacted the history inside this wake{summarized}, to keep the request inside the model's "
+                f"context window{size}; the compaction's note has the summary")
+    if action == "retry":
+        refused = _count(facts.get("refused_tokens"))
+        head = ("a model call was refused as too long for the model's context window"
+                + (f" ({refused:,} tokens)" if refused is not None else ""))
+        if facts.get("outcome") == "nothing_to_hide":
+            return f"{head}, and it had nothing left to hide or cut, so the wake ended with the context full"
+        hid, cut = _count(facts.get("hidden")) or 0, _count(facts.get("cut")) or 0
+        redo = f"it hid {hid} and cut {cut} tool results and sent the call again"
+        if facts.get("outcome") == "refused":
+            return f"{head}; {redo}, which was refused too, so the wake ended with the context full"
+        return f"{head}; {redo}, and it was answered" + (f" ({after:,} tokens)" if after is not None else "")
+    return f"before the assistant's next model call it acted ({action}){size}"
+
+
+def guard_note(facts: dict) -> str:
+    """A ``harness.guard`` span as a note: what the harness's context guard did, never the assistant's doing."""
+    return "Context guard (the harness's own action, not the assistant's or the user's): " + guard_words(facts) + "."
 
 
 def _span_failure(attrs: dict) -> dict:

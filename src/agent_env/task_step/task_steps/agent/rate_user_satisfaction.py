@@ -30,9 +30,9 @@ and ``tagged_lines`` (``{"S1": line, ...}``, the lines the ask tagged, so ``used
 the deploy record's ``tagged_lines``), the whole ask and raw answers in the object store at its ``object_url``. It never reaches the
 agent, the graded conversation, or the verifications.
 
-Not rated, recorded with ``skipped`` and why: a run that ended on an error (always_on's error end reasons; a
-prompt_agent run whose agent turn or user sim failed; a run step that failed), and a run whose user sim agent is no
-longer deployed. A rating that fails or runs past ``timeout_seconds`` (by default one always_on read's worst case) is
+Not rated, recorded with ``skipped`` and why: a run that ended on an error (always_on's error end reasons but its
+agent's own failures, a run its failed turns ended being rated as any run is; a prompt_agent run whose agent turn or
+user sim failed; a run step that failed), and a run whose user sim agent is no longer deployed. A rating that fails or runs past ``timeout_seconds`` (by default one always_on read's worst case) is
 recorded with its error; the step fails only when it can't find the run or its user, and by default
 (``fail_task_on_error`` false) that doesn't fail the task.
 """
@@ -61,13 +61,13 @@ from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS
 from agent_env.task_step.task_steps.agent.user_sim_common import SATISFACTION_KEY, iso, person_of, task_zone, utc
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
 from agent_env.task_step.task_steps.always_on import (
-    ALWAYS_ON_KEY,
     ERROR_ENDS,
     READ_ASKS,
     TRAJECTORY_FETCH_SECONDS,
     TURN_GRACE_SECONDS,
     AlwaysOnTaskStep,
 )
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, record_ended_on_agent_failure
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep, fetch_native_trajectory, is_prompt_step
 from agent_env.task_step.usage import StepUsage
 
@@ -349,7 +349,8 @@ def _always_on_session(record: dict) -> _Session:
     sim = record.get("user_sim") or {}
     session = _Session("always_on record", user_sim=sim.get("name"), context_id=sim.get("context_id"),
                        time_zone=record.get("time_zone"))
-    if record.get("end_reason") in ERROR_ENDS:
+    if record.get("end_reason") in ERROR_ENDS and not record_ended_on_agent_failure(record):
+        # A run its agent's own failure ended is rated as any run is: she rates the job it did.
         session.skipped = f"the run ended on {record['end_reason']}"
         return session
     timeline = record.get("timeline_tail") or []
