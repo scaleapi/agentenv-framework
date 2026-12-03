@@ -22,6 +22,8 @@ PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
 DIRECT_HOSTS = ("localhost", "127.0.0.1", "::1")
 TRUST_FILES = (f"{LOCAL_TRUST_DIR}/ca.pem", f"{LOCAL_TRUST_DIR}/ca-bundle.pem")
 CA_MAX_BYTES = 16 << 10
+MAX_PORT = 65535
+ERROR_TAIL = 300  # the most of a command's stderr an error repeats
 _PEM_CERT = b"-----BEGIN CERTIFICATE-----"
 
 
@@ -42,7 +44,7 @@ class EgressProxy:
         name, port = data.get("sandbox_name"), data.get("port")
         if not isinstance(name, str) or not name:
             raise ValueError("egress_proxy needs the sandbox_name of a deploy_sandbox step")
-        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port <= MAX_PORT:
             raise ValueError(f"egress_proxy port must be a port number, not {port!r}")
         container, path = data.get("container_name"), data.get("ca_cert_path")
         if container is not None and (not isinstance(container, str) or not container):
@@ -123,7 +125,7 @@ async def read_ca(context: TaskStepContext, spec: EgressProxy) -> tuple[bytes, s
         args = ("sudo", "cat", spec.ca_cert_path) if ds.sandbox_mode == SANDBOX_MODE_VM else ("cat", spec.ca_cert_path)
     code, out, err = await sandbox.exec_with_output(*args)
     if code != 0:
-        raise RuntimeError(f"egress_proxy could not read {spec.ca_cert_path} in '{spec.sandbox_name}': {err[-300:]}")
+        raise RuntimeError(f"egress_proxy could not read {spec.ca_cert_path} in '{spec.sandbox_name}': {err[-ERROR_TAIL:]}")
     return checked_ca(out.encode())
 
 
@@ -140,4 +142,4 @@ async def trust_ca(sandbox, container: Optional[str], pem: bytes) -> None:
         args = ("sh", "-c", script)
     code, _, err = await sandbox.exec_with_output(*args)
     if code != 0:
-        raise RuntimeError(f"egress_proxy could not add the proxy's CA to the agent's trust files: {err[-300:]}")
+        raise RuntimeError(f"egress_proxy could not add the proxy's CA to the agent's trust files: {err[-ERROR_TAIL:]}")
