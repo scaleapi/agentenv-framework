@@ -5,6 +5,7 @@ bookkeeping, bounded concurrency, real cancellation, and orphan reconciliation o
 """
 
 import asyncio
+import os
 import socket
 import subprocess
 import sys
@@ -259,6 +260,21 @@ async def test_cancel_racing_completion_reports_completed(docs, monkeypatch):
     assert ran == [1]                                     # the work actually finished
 
 
+def _exited_pid() -> int:
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    return gone.pid
+
+
+def _insert_owned_run(docs, run_id, runner, instance_id, pid, host=None, seen=None, task_id="t", renews=None):
+    record = RunRecord(run_id=run_id, runner=runner, task_id=task_id, task_version=1, instance_id=instance_id,
+                       status=RunStatus.RUNNING)
+    owner = {"host": host or socket.gethostname(), "pid": pid, **({"seen": seen.isoformat()} if seen else {})}
+    if renews if renews is not None else runner == run_store.EPISODE_RUNNER:
+        owner[run_store.OWNER_RENEWS] = True
+    docs.insert(run_store.RUNS_COLLECTION, {**record.to_dict(), "owner": owner})
+
+
 @pytest.mark.asyncio
 async def test_start_fails_a_run_left_running_by_a_previous_process(docs):
     # A run the prior process left mid-flight: a fresh process can't be executing it.
@@ -281,11 +297,7 @@ async def test_start_spares_the_runs_a_live_runner_owns_and_fails_a_dead_process
         await asyncio.sleep(30)
 
     _install_task(monkeypatch, _FakeTask(on_run=on_run))
-    gone = subprocess.Popen([sys.executable, "-c", "pass"])
-    gone.wait()
-    orphan = RunRecord(run_id="orphan", runner="local", task_id="t", task_version=1, instance_id="i",
-                       status=RunStatus.RUNNING)
-    docs.insert(run_store.RUNS_COLLECTION, {**orphan.to_dict(), "owner": {"host": socket.gethostname(), "pid": gone.pid}})
+    _insert_owned_run(docs, "orphan", "local", "i", _exited_pid())
     owner = LocalRunner(workers=1)
     handle = await owner.submit("t1", 1)
     await asyncio.wait_for(started.wait(), 5)
@@ -751,3 +763,139 @@ async def test_what_a_teardown_couldnt_close_is_named_with_the_command_that_does
 
     assert "2 sandbox(es) may still be up: sb-vm, sb-judge" in caplog.text
     assert "agent-env task teardown --instance inst-1 --force" in caplog.text
+
+
+async def _reconcile_once():
+    runner = LocalRunner(workers=1)
+    await runner.start()
+    await runner.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", ["local", "episode"])
+async def test_a_dead_processes_run_and_its_instance_both_end_failed(docs, runner):
+    from agent_env.task.store import find_task_instance, register_task_instance
+
+    register_task_instance("t", 1, 2, instance_id="t-orphaned")
+    _insert_owned_run(docs, f"{runner}-orphaned", runner, "t-orphaned", _exited_pid())
+
+    await _reconcile_once()
+
+    assert run_store.get_run(f"{runner}-orphaned").status is RunStatus.FAILED
+    assert find_task_instance("t-orphaned").status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_an_instance_a_live_run_resumed_is_ended_only_once_that_run_ends_too(docs):
+    from agent_env.task.store import find_task_instance, register_task_instance
+
+    register_task_instance("t", 1, 2, instance_id="t-resumed")
+    _insert_owned_run(docs, "first", "local", "t-resumed", _exited_pid())
+    _insert_owned_run(docs, "resume", "local", "t-resumed", os.getpid())
+
+    await _reconcile_once()
+    assert find_task_instance("t-resumed").status == "running"
+    assert run_store.get_run("resume").status is RunStatus.RUNNING
+
+    run_store.mark_terminal("resume", RunStatus.FAILED, error="ValueError: a run of another version")
+    await _reconcile_once()
+    assert run_store.get_run("first").status is RunStatus.FAILED
+    assert find_task_instance("t-resumed").status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_dead_run_submitted_for_another_tasks_instance_leaves_that_instances_live_run_alone(docs):
+    from agent_env.task.store import find_task_instance, register_task_instance
+
+    register_task_instance("t", 1, 2, instance_id="t-claimed")
+    _insert_owned_run(docs, "live", "local", "t-claimed", os.getpid())
+    _insert_owned_run(docs, "wrong-task", "local", "t-claimed", _exited_pid(), task_id="other")
+
+    await _reconcile_once()
+
+    assert find_task_instance("t-claimed").status == "running"
+    assert run_store.get_run("live").status is RunStatus.RUNNING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", ["local", "episode"])
+async def test_a_run_whose_owner_marks_it_seen_after_the_reconciler_listed_it_is_left_running(docs, monkeypatch,
+                                                                                              runner):
+    from agent_env.task.store import find_task_instance, register_task_instance
+
+    register_task_instance("t", 1, 2, instance_id="t-stalled")
+    lapsed = datetime.now(timezone.utc) - timedelta(seconds=LocalRunner.OWNER_LEASE_SECONDS + 10)
+    _insert_owned_run(docs, "stalled", runner, "t-stalled", 1, host="elsewhere", seen=lapsed)
+    listed = run_store.active_runs
+
+    def active_runs_then_the_owner_marks_seen(runner, *args, **kwargs):
+        records = listed(runner, *args, **kwargs)
+        if any(record.run_id == "stalled" for record in records):
+            run_store.see("stalled")
+        return records
+
+    monkeypatch.setattr(run_store, "active_runs", active_runs_then_the_owner_marks_seen)
+    await _reconcile_once()
+
+    assert run_store.get_run("stalled").status is RunStatus.RUNNING
+    assert find_task_instance("t-stalled").status == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner", ["local", "episode"])
+async def test_a_run_on_this_host_name_whose_pid_is_not_visible_but_seen_lately_is_left_running(docs, runner):
+    from agent_env.task.store import find_task_instance, register_task_instance
+
+    register_task_instance("t", 1, 2, instance_id="t-other-namespace")
+    _insert_owned_run(docs, "other-namespace", runner, "t-other-namespace", _exited_pid(),
+                      seen=datetime.now(timezone.utc))
+
+    await _reconcile_once()
+
+    assert run_store.get_run("other-namespace").status is RunStatus.RUNNING
+    assert find_task_instance("t-other-namespace").status == "running"
+
+
+@pytest.mark.asyncio
+async def test_a_dead_processes_run_is_failed_but_its_instance_that_already_ended_is_left_alone(docs):
+    from agent_env.store import Filter, UpdateSpec
+    from agent_env.task.store import TASK_INSTANCES_COLLECTION, find_task_instance, register_task_instance
+
+    register_task_instance("t", 1, 2, instance_id="t-completed")
+    docs.update(TASK_INSTANCES_COLLECTION, Filter.of(instance_id="t-completed"), UpdateSpec(set={"status": "completed"}))
+    _insert_owned_run(docs, "ended", "local", "t-completed", _exited_pid())
+
+    await _reconcile_once()
+
+    assert run_store.get_run("ended").status is RunStatus.FAILED
+    assert find_task_instance("t-completed").status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_dead_looking_episode_from_a_version_that_never_renews_its_lease_is_left_running(docs):
+    from agent_env.task.store import find_task_instance, register_task_instance
+
+    register_task_instance("t", 1, 2, instance_id="t-old-episode")
+    lapsed = datetime.now(timezone.utc) - timedelta(seconds=LocalRunner.OWNER_LEASE_SECONDS + 10)
+    _insert_owned_run(docs, "old-episode", "episode", "t-old-episode", 1, host="elsewhere", seen=lapsed,
+                      renews=False)
+
+    await _reconcile_once()
+
+    assert run_store.get_run("old-episode").status is RunStatus.RUNNING
+    assert find_task_instance("t-old-episode").status == "running"
+
+
+@pytest.mark.asyncio
+async def test_an_instance_an_episode_from_a_version_that_never_renews_is_in_flight_on_is_left_running(docs):
+    from agent_env.task.store import find_task_instance, register_task_instance
+
+    register_task_instance("t", 1, 2, instance_id="t-shared")
+    lapsed = datetime.now(timezone.utc) - timedelta(seconds=LocalRunner.OWNER_LEASE_SECONDS + 10)
+    _insert_owned_run(docs, "dead", "local", "t-shared", _exited_pid())
+    _insert_owned_run(docs, "old-episode", "episode", "t-shared", 1, host="elsewhere", seen=lapsed, renews=False)
+
+    await _reconcile_once()
+
+    assert run_store.get_run("dead").status is RunStatus.RUNNING
+    assert find_task_instance("t-shared").status == "running"

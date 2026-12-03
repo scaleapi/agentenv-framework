@@ -19,9 +19,16 @@ from agent_env.task.task import substitute_seed_in_steps
 from agent_env.task_step.context import TaskStepContext
 
 POLL_SECONDS = 2.0
-#: How long reading the runs may keep failing before following them gives up (and, for a ``LocalRunner``, stops and
-#: tears them down). A network blip mid-run must not end runs that are still working.
+#: How long a network outage may last before following the runs gives up.
 OUTAGE_SECONDS = 600.0
+
+
+def _network_error(e: BaseException) -> bool:
+    if isinstance(e, (ConnectionError, TimeoutError)):
+        return True
+    names = {f"{c.__module__.split('.')[0]}.{c.__name__}" for c in type(e).__mro__}
+    return bool(names & {"httpx.TransportError", "pymongo.AutoReconnect", "pymongo.ServerSelectionTimeoutError",
+                         "pymongo.NetworkTimeout"})
 
 
 @dataclass
@@ -83,6 +90,8 @@ async def _follow(runner, submit, pending, runs: list[SubmittedRun], limit, step
         try:
             await _poll(runner, runs, step_lines)
         except Exception as e:
+            if not _network_error(e):
+                raise
             now = asyncio.get_running_loop().time()
             if failing_since is None:
                 failing_since = now

@@ -172,6 +172,7 @@ from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
+from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
 from agent_env.task_step.task_steps.prompt_agent import (
     PromptAgentTaskStep,
     fetch_native_trajectory,
@@ -1590,7 +1591,8 @@ class _Run:
         await self._read_changes("after_turn")
         await self._schedule_read()
 
-    async def _trajectory(self, task_id: str, msg_id: str, turn: str) -> tuple[Optional[str], dict]:
+    async def _trajectory(self, task_id: str, msg_id: str, turn: str, *, nudge: bool = False,
+                          ) -> tuple[Optional[str], dict]:
         """The agent turn's trajectory, its url and record joining the run's per-turn lists. When the run prescribes
         atif/1 and the agent offers it, the turn's copy is read off the turn's path, and its url and record are filled
         in when the run ends (``_settle_copies``); otherwise its native one is read within one fetch cap
@@ -1598,7 +1600,7 @@ class _Run:
         timeline field that says which turn it is."""
         step, card = self.step, self.agent.a2a_card or {}
         extension = A2AAgent.find_extension(card, A2AAgent.EXT_TRAJECTORY)
-        record = TurnTrajectory(format=None, atif=None)
+        record = TurnTrajectory(format=None, atif=None, wake=self.wakes, nudge=nudge)  # which turn: k needn't be wake k
         native = functools.partial(fetch_native_trajectory, self.target_url, extension, task_id,
                                    step._trajectory_prefix(), msg_id, card=card, sandbox_type=self.agent.sandbox_type,
                                    headers=self.agent.control_headers) if extension else _no_trajectory
@@ -1686,7 +1688,7 @@ class _Run:
         cut_off = TIME_LIMIT if stopped is not None else self._limit_reached(state, term)
         messages, quiet = await self._take_messages()
         await self._read_changes("nudge")
-        traj, which = await self._trajectory(task_id, msg_id, f"nudge after wake {self.wakes}")
+        traj, which = await self._trajectory(task_id, msg_id, f"nudge after wake {self.wakes}", nudge=True)
         self.final_task_id = task_id
         plain = term.response_text or ""
         outcome = "message_user" if messages else "stay_quiet" if quiet else "neither"
@@ -2105,6 +2107,7 @@ class _Run:
         if conv and conv.get("status") == "active":
             conversation_store.mark_closed(self.conversation_id)
         await step._persist_env_trigger_state(ctx)
+        await capture_server_fault_logs(ctx, step.id)
         counts = {
             "wakes": self.wakes,
             "messages_to_user": len(self.all_messages),

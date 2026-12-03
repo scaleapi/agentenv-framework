@@ -314,8 +314,8 @@
  },
  "always_on_staged": {
   "prompt": {
-   "sha256": "41fa2ae5c6b981e264cd98282d5f6b0f1db7a0b5f3fc3a444eb746157da5c094",
-   "chars": 11478
+   "sha256": "d5335985351c37a774291b92ea270e40ebf54a17c0e639320c0fb5e040fc347d",
+   "chars": 11676
   },
   "files": {
    "/tmp/always_on_run/<run>/events.jsonl": {
@@ -323,8 +323,8 @@
     "chars": 28641
    },
    "/tmp/always_on_run/<run>/index.md": {
-    "sha256": "4786e4997880fadbf4e666e39c9cb7709a315063780e136236da99dd483d53de",
-    "chars": 5043
+    "sha256": "d44506530e44f44b7944a6102a34b165f2d37234f429d268dbf52011a5cb0f11",
+    "chars": 5206
    },
    "/tmp/always_on_run/<run>/triggers.jsonl": "",
    "/tmp/always_on_run/<run>/wakes/results/wake_002_call_001_gmail_get_thread.json": {
@@ -2517,8 +2517,8 @@
  },
  "always_on_atif_staged": {
   "prompt": {
-   "sha256": "c8a6d9f3f591187eb809f8a5213938b0b90ebf63312819a3041d41727ce0aeb5",
-   "chars": 11475
+   "sha256": "97f36d5449620dfc68e95f32a6f8dee9d8e5eea44c2a5fdccfadada9a4ae98ec",
+   "chars": 11673
   },
   "files": {
    "/tmp/always_on_run/<run>/events.jsonl": {
@@ -2526,8 +2526,8 @@
     "chars": 25890
    },
    "/tmp/always_on_run/<run>/index.md": {
-    "sha256": "dc8f6dee6fc89bcec35543803b03c2209603f21a7be598fa51b4ab135e52744d",
-    "chars": 4946
+    "sha256": "b249e3e50388e5336dad9b896c09315f1172a5b00ffddc1d148c65a84bbe1713",
+    "chars": 5109
    },
    "/tmp/always_on_run/<run>/triggers.jsonl": "",
    "/tmp/always_on_run/<run>/wakes/wake_001.jsonl": {
