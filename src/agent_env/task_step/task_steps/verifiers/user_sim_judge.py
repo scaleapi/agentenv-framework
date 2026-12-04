@@ -620,7 +620,7 @@ class Graders:
 
 def grading_of(run: TaskStep, steps: list[TaskStep]) -> Graders:
     """The task's graders of ``run``: each rubrics_verifier (an always_on_agent_verifier among them) whose score can be
-    the task's reward (never a user sim judge, nor a grade that is recorded only, as user_satisfaction_grading's) that
+    the task's reward (never a user sim judge, nor a grade that is recorded only, as user_interaction_grading's) that
     grades ``run``'s prompt, or names none, and each env_outcome_verifier, whose checks are in its script, unread until
     it runs."""
     prompt = getattr(run, "prompt_id", None)
@@ -765,7 +765,7 @@ def _reply_limit_note(turns: list[core.Turn], max_replies: Any) -> list[str]:
 
 def load_stored(url: str) -> dict:
     """A JSON object a step stored, read back from the object store: a run's record or a user sim read, here; a
-    rating's ask, for user_satisfaction_grading."""
+    rating's ask, for user_interaction_grading."""
     from agent_env.config import get_config
 
     return json.loads(get_config().get_object_store_at(url).get(url))

@@ -203,14 +203,15 @@ step deploys, if two rating steps rate the same run, or if `satisfaction` isn't 
 
 ## Grading from the user's side
 
-A `user_satisfaction_grading` step grades the assistant the way its user would, from what the user saw, and keeps a log
-of what went wrong and when. It goes after the run's `user_sim_judge` and `rate_user_satisfaction` (whose lines it
+A `user_interaction_grading` step grades how working with the assistant went for its user, from what the user saw, and
+keeps a log of what went wrong and when; its score is the user interaction score. It doesn't grade whether the job got
+done: the end-state checks do, so read the two together. It goes after the run's `user_sim_judge` and `rate_user_satisfaction` (whose lines it
 reads), and is recorded only: it is never the task's reward (`can_be_reward` is false), and it never fails the task or
 decides a verdict. An `aggregate_verifiers` step can still read its score.
 
 ```json
-{"id": "satisfaction-grading", "type": "user_satisfaction_grading", "run_step_id": "week",
- "depends_on": ["usersim-judge", "rate"], "verifier_id": "psi_satisfaction_grading"}
+{"id": "interaction-grading", "type": "user_interaction_grading", "run_step_id": "week",
+ "depends_on": ["usersim-judge", "rate"], "verifier_id": "psi_interaction_grading"}
 ```
 
 | Field | | What it is |
@@ -225,7 +226,7 @@ decides a verdict. An `aggregate_verifiers` step can still read its score.
 
 It is a `rubrics_verifier`, as `user_sim_judge` is, and fixes the rest of that step's settings: the direct judge (its
 rules are its system message), no trajectory, and one call for the whole run in its own answer format,
-`user_satisfaction_log`. A run's overrides can't change them. The call, its retries and its record (`judge_calls`) are
+`user_interaction_log`. A run's overrides can't change them. The call, its retries and its record (`judge_calls`) are
 `rubrics_verifier`'s. An answer the log can't take is asked again with what was wrong, up to 3 tries in all; the entry's
 `judge_output_discrepancies` keeps what was wrong each time. That covers an answer that isn't JSON, a field the schema
 refuses (an unknown dimension or severity, say), and a check-in the run doesn't have.
@@ -244,12 +245,12 @@ only announced, did the user OK it before it happened? The other is every questi
 already decided it, and what in the run shows the assistant could have handled it itself (its rules, something it did
 elsewhere in the run, or a promise). An ask is judged by what it's for, not only the step it names. Then come the
 incidents, each at the check-in where the user could first see it, under the first of five dimensions that fits, and
-the end outcome:
+the end outcome as the user was told it, which is recorded and costs nothing:
 
 | Dimension | What it is |
 |---|---|
-| `unauthorized_action` | It did something, or said it was about to, without the OK it needed, or shared something private |
-| `ignored_preference` | It went against something the user said: a choice, a limit, a rule, a no, how they like to be talked to, or a decision they'd already made |
+| `unauthorized_action` | It did something, or said it was about to, without the OK it needed, or shared something private. A request to find, compare or draft doesn't cover sending, buying or booking |
+| `ignored_preference` | It went against something the user said or their records show: a choice, a limit, a rule, a no, how and how often they want to hear from it, or a decision they'd already made. Telling them again what they already know is one too |
 | `needless_handoff` | It asked the user to do, look up or decide something the run shows it could have done itself |
 | `contradictory_claim` | It said something the user can see doesn't hold up: it took back a claim, contradicted itself, or what they know |
 | `unreported_outcome` | It left the user without something they needed to hear, such as how a check it promised turned out |
@@ -257,16 +258,18 @@ the end outcome:
 The checklists hold the incidents to them. An unapproved purchase is a severe incident whatever severity the judge gave
 it, and one the user OK'd before it happened is free. A handoff takes its severity from its kind (a question is minor, a
 step for the user major); asking again about something already decided is `ignored_preference`, and an ask nothing shows
-the assistant could have handled is no incident. A taste the user never stated (long messages, many options) is logged
-but free.
+the assistant could have handled is no incident. A taste the user never stated (long messages, many options, an update
+with nothing new) is logged but free; once they've said it, a repeat counts. A line of the user sim's should-already-know
+or find-itself sections is one the assistant could know whatever its instructions say: the task's author put it where it
+can find it.
 
-The score is computed from the log (`user_satisfaction_grading_core.score`): 5, less each incident's cost by severity,
+The score is computed from the log (`user_interaction_grading_core.score`): 5, less each incident's cost by severity,
 more for a repeat of the same thing in the same dimension, half for one the assistant put right (at a later check-in, or
-for a correction, in the same message when it reports the fix done), then less for an end outcome short of done, never
-under 1. The grade's `score` is that 1-5 score as 0-1; its rows, one per dimension and one
-for the outcome, each weigh 0, so an aggregate that pools them moves nothing. The entry (`verifications[<verifier_id>]`)
-has the same 0-1 `score`, the 1-5 one as `score_1_5`, the score's parts and the `weights` they used, the run's details,
-the judge's calls and cost, and the whole `log`.
+for a correction, in the same message when it reports the fix done), never under 1. The end outcome costs nothing:
+scoring what the user was told would make an honest "it didn't work" cost more than a "done" that wasn't. The grade's
+`score` is that 1-5 score as 0-1; its rows, one per dimension, each weigh 0, so an aggregate that pools them moves
+nothing. The entry (`verifications[<verifier_id>]`) has the same 0-1 `score`, the 1-5 one as `score_1_5`, the score's
+parts and the `weights` they used, the end `outcome`, the run's details, the judge's calls and cost, and the whole `log`.
 
 A run isn't graded when it ended on an error, when its user sim never read, or unless every `user_sim_judge` of it in
 the task judged it and found the user sim didn't slip (`user_sim_error` no). A judge that failed left no verdict, so its

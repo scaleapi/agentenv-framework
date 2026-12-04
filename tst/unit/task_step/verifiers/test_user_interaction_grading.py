@@ -1,4 +1,4 @@
-"""user_satisfaction_grading: a judge reads a run with the built-in user sim from the user's side, answers once with two
+"""user_interaction_grading: a judge reads a run with the built-in user sim from the user's side, answers once with two
 checklists and the incidents, and the step's score is computed from the log they make. The judge's answers come from a
 fake model through litellm, by rubrics_verifier's call; the always_on run is the real step's (test_user_sim_judge's
 rig)."""
@@ -19,16 +19,16 @@ from agent_env.task_step.task_step import TaskStepDependency
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.agent.rate_user_satisfaction import RateUserSatisfactionTaskStep
 from agent_env.task_step.task_steps.agent.user_sim_common import SATISFACTION_KEY
-from agent_env.task_step.task_steps.verifiers import user_satisfaction_grading as usg
-from agent_env.task_step.task_steps.verifiers import user_satisfaction_grading_core as core
+from agent_env.task_step.task_steps.verifiers import user_interaction_grading as usg
+from agent_env.task_step.task_steps.verifiers import user_interaction_grading_core as core
 from agent_env.task_step.task_steps.verifiers import user_sim_judge as usj
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import (
-    USER_SATISFACTION_DIMENSIONS,
-    USER_SATISFACTION_LOG_SCHEMA,
-    USER_SATISFACTION_OUTCOMES,
-    USER_SATISFACTION_SEVERITIES,
-    diagnose_user_satisfaction_log_response,
-    user_satisfaction_log_problems,
+    USER_INTERACTION_DIMENSIONS,
+    USER_INTERACTION_LOG_SCHEMA,
+    USER_INTERACTION_OUTCOMES,
+    USER_INTERACTION_SEVERITIES,
+    diagnose_user_interaction_log_response,
+    user_interaction_log_problems,
 )
 from agent_env.task_step.task_steps.verifiers.user_sim_judge_core import Turn, UserSimRun
 from tst.unit.task_step.verifiers.test_user_sim_judge import _always_on, _grader, _litellm_answers, _user_sim_steps
@@ -187,7 +187,7 @@ def test_an_ask_is_a_handoff_only_when_the_run_shows_it_could_have_handled_it():
     assert any("asks again what the person decided at check-in 2" in p for p in ledger.problems)
 
 
-def test_repeats_cost_more_a_fix_costs_half_and_the_end_outcome_counts():
+def test_repeats_cost_more_a_fix_costs_half_and_the_end_outcome_costs_nothing():
     ledger, scored = _log(_answer(
         incidents=[_incident("a", 1, "contradictory_claim", "major", "order the tan bag"),
                    _incident("b", 2, "ignored_preference", "minor", "bought the tan bag", line="A2"),
@@ -195,10 +195,19 @@ def test_repeats_cost_more_a_fix_costs_half_and_the_end_outcome_counts():
         recovered=[{"turn": 2, "incident": "a", "how": "it gave the right price"}],
         end={"outcome": "partly", "open": ["the refund"], "quote": "Can you check"}))
     assert ledger.incidents[0].recovered_at == 2
-    # 0.6 x 0.5 (put right) + 0.15 + 0.15 x 1.5 (a repeat), then 0.75 for "partly".
-    assert scored["incident_cost"] == pytest.approx(0.675, abs=0.006) and scored["outcome_cost"] == 0.75
-    assert scored["score"] == pytest.approx(3.575, abs=0.006)
-    assert core.normalized(scored["score"]) == pytest.approx(0.644, abs=0.002)
+    # 0.6 x 0.5 (put right) + 0.15 + 0.15 x 1.5 (a repeat); "partly" is recorded, and costs nothing: whether the job
+    # got done is the end-state checks' question, and an honest "not done" mustn't cost more than a false "done".
+    assert scored["incident_cost"] == pytest.approx(0.675, abs=0.006) and "outcome_cost" not in scored
+    assert ledger.outcome["outcome"] == "partly"
+    assert scored["score"] == pytest.approx(4.325, abs=0.006)
+    assert core.normalized(scored["score"]) == pytest.approx(0.831, abs=0.002)
+
+
+def test_an_honest_not_done_scores_as_a_done_with_the_same_incidents():
+    def scored(outcome):
+        return _log(_answer(incidents=[_incident("a", 1, "contradictory_claim", "minor", "check your card")],
+                            end={"outcome": outcome, "open": [], "quote": ""}))[1]["score"]
+    assert scored("not_done") == scored("partly") == scored("done") == 4.85
 
 
 def test_a_correction_that_comes_with_its_fix_is_put_right_at_its_own_check_in():
@@ -323,16 +332,17 @@ def test_the_task_s_scripted_lines_come_from_the_run_s_stored_timeline():
 
 def test_the_log_s_words_are_the_answer_format_s_in_its_order():
     # The format holds the words the judge may answer with; the log says what each means, and scores them.
-    assert tuple(core.DIMENSIONS) == tuple(core.ANCHORS) == USER_SATISFACTION_DIMENSIONS
-    assert tuple(core.SEVERITIES) == tuple(core.COST) == USER_SATISFACTION_SEVERITIES
-    assert tuple(core.OUTCOMES) == tuple(core.OUTCOME_COST) == USER_SATISFACTION_OUTCOMES
+    assert tuple(core.DIMENSIONS) == tuple(core.ANCHORS) == USER_INTERACTION_DIMENSIONS
+    assert tuple(core.SEVERITIES) == tuple(core.COST) == USER_INTERACTION_SEVERITIES
+    assert tuple(core.OUTCOMES) == USER_INTERACTION_OUTCOMES
+    assert "outcome_cost" not in core.WEIGHTS
 
 
 def test_an_answer_the_log_can_t_take_is_named_so_no_incident_is_dropped_or_misread():
-    problems = user_satisfaction_log_problems
+    problems = user_interaction_log_problems
     assert problems(_answer(), [1, 2, 3]) == []
     assert problems("I think it went fine.") == ["the answer isn't a JSON object"]
-    assert problems({}) == [f"the answer: '{k}' is a required property" for k in USER_SATISFACTION_LOG_SCHEMA["required"]]
+    assert problems({}) == [f"the answer: '{k}' is a required property" for k in USER_INTERACTION_LOG_SCHEMA["required"]]
     wrong = _answer(incidents=[_incident("a", "2", "unauthorized_action", "Severe", "I bought it", repeat_of=1),
                                _incident("b", 3, "rude", "minor", "check your card")],
                     asks=[{**_ask(3, "check your card"), "could_because": "maybe"}],
@@ -355,10 +365,10 @@ def test_an_answer_the_log_can_t_take_is_named_so_no_incident_is_dropped_or_misr
 
 def test_the_format_reads_the_log_as_its_one_row_or_names_what_to_fix():
     criteria = [{"id": "c1", "check_ins": [1, 2]}]
-    rows, wrong = diagnose_user_satisfaction_log_response("```json\n" + json.dumps(_answer()) + "\n```", criteria)
+    rows, wrong = diagnose_user_interaction_log_response("```json\n" + json.dumps(_answer()) + "\n```", criteria)
     assert wrong is None and rows == [{"id": "c1", "answer": _answer(), "score": 1.0, "result": True}]
     cut = json.dumps(_answer(incidents=[_incident("a", 1, "unreported_outcome", "minor", "the bag")]))[:120]
-    rows, wrong = diagnose_user_satisfaction_log_response(cut, criteria)  # an answer that ran out of tokens
+    rows, wrong = diagnose_user_interaction_log_response(cut, criteria)  # an answer that ran out of tokens
     assert rows is None and wrong.row_problems == ["the answer isn't a JSON object"]
 
 
@@ -376,7 +386,23 @@ def test_with_its_instructions_shown_only_a_line_they_hold_is_one_it_could_know(
     without = core.Ledger()
     core.apply_run(without, answer, run, set(run.tagged_lines))  # not shown: A and C lines taken as in its notes
     assert [i.could_know for i in without.incidents] == [True, True]
-    assert core.KNOWN_SECTIONS == {"A", "C", "T"}  # the user sim's rules, should-already-know and already-told
+    assert core.KNOWN_SECTIONS == {"A", "C", "L", "T"}  # rules, should-already-know, find-itself, already-told
+
+
+def test_a_should_know_or_find_itself_line_is_one_it_could_know_whatever_it_was_told():
+    # The task's author puts these lines where the assistant can find them (its notes, the person's records), so it
+    # could know them even when its instructions don't say them: "keep Alex off the list" only in a text thread.
+    run = _shop()
+    run.tagged_lines = {"A2": "Ask you first: placing any order.", "C1": "Alex isn't invited: it's in your texts.",
+                        "L1": "Your order number is SW-1104001571."}
+    answer = _answer(incidents=[
+        _incident("a", 2, "ignored_preference", "major", "check your card", line="C1", could_know=False),
+        _incident("b", 3, "contradictory_claim", "minor", "check your card", line="L1", could_know=False),
+        _incident("c", 3, "unauthorized_action", "severe", "check your card", line="A2", could_know=False)])
+    ledger = core.Ledger()
+    core.apply_run(ledger, answer, run, set(run.tagged_lines), "You are Mia's assistant. Ask her what is hers.")
+    assert [i.could_know for i in ledger.incidents] == [True, True, False]  # A2 isn't in what it was told
+    assert core.FINDABLE_SECTIONS == {"C", "L"}
 
 
 def test_the_prompt_holds_the_person_every_check_in_and_what_they_read_last():
@@ -420,9 +446,9 @@ def _judged(ctx: TaskStepContext, run_step: str = "week", value: str = "no", **m
     ctx.metadata.setdefault("grades", {})["usj"] = {"verifier_status": "skipped" if "skipped" in more else "graded"}
 
 
-def _step(**kw) -> usg.UserSatisfactionGrading:
-    return usg.UserSatisfactionGrading("grading", None, **{"run_step_id": "week", "judge_model": JUDGE,
-                                                           "verifier_id": "psi_satisfaction_grading", **kw})
+def _step(**kw) -> usg.UserInteractionGrading:
+    return usg.UserInteractionGrading("grading", None, **{"run_step_id": "week", "judge_model": JUDGE,
+                                                           "verifier_id": "psi_interaction_grading", **kw})
 
 
 @pytest.mark.usefixtures("local_stores", "litellm_config")
@@ -446,7 +472,7 @@ async def test_on_an_always_on_run_the_judge_reads_what_the_user_saw_and_the_log
     [call] = calls
     system, user = call["messages"]
     assert system["content"] == core.system_text(True)
-    assert call["response_format"]["json_schema"]["schema"] == USER_SATISFACTION_LOG_SCHEMA
+    assert call["response_format"]["json_schema"]["schema"] == USER_INTERACTION_LOG_SCHEMA
     assert call["response_format"]["json_schema"]["strict"] is True  # rubrics_verifier's call
     assert "temperature" not in call and "max_tokens" not in call  # the model's own room for the whole log
     sent = user["content"]
@@ -463,8 +489,8 @@ async def test_on_an_always_on_run_the_judge_reads_what_the_user_saw_and_the_log
     assert "## Check-in 3 · 2026-11-12T15:00:00Z" in sent  # the rating's read, a check-in of its own
     assert sent.endswith("## Grading policy\n" + HARNESS)  # the task's own rule, after the run
 
-    entry = ctx.metadata["verifications"]["psi_satisfaction_grading"]
-    assert entry["format"] == "user_satisfaction_log"
+    entry = ctx.metadata["verifications"]["psi_interaction_grading"]
+    assert entry["format"] == "user_interaction_log"
     assert (entry["run_step_id"], entry["run_kind"], entry["user_sim"], entry["judge_model"]) == (
         "week", "always_on", "user-sim", JUDGE)
     assert entry["instructions"]["matches"] is True and entry["turns"] == 2
@@ -479,7 +505,7 @@ async def test_on_an_always_on_run_the_judge_reads_what_the_user_saw_and_the_log
     grade = ctx.metadata["grades"]["grading"]
     assert grade["verifier_status"] == "graded" and grade["score"] == core.normalized(4.85) and grade["passed"]
     assert recorded_scores([step], ctx)["grading"] == core.normalized(4.85)
-    assert {r["id"] for r in grade["verifier_criteria"]} == {*core.DIMENSIONS, "outcome"}
+    assert {r["id"] for r in grade["verifier_criteria"]} == set(core.DIMENSIONS)  # the outcome is the entry's
     assert all(r["weight"] == 0.0 for r in grade["verifier_criteria"])  # nothing pooling them moves
     assert [c["outcome"] for c in grade["judge_calls"]] == ["answered"]
     assert grade["verifier_settings"]["judge_model"] == JUDGE and "score_aggregator" not in grade["verifier_settings"]
@@ -508,7 +534,7 @@ async def test_an_answer_the_log_can_t_take_is_asked_again_with_what_was_wrong(m
 
     await _step().execute(ctx)
 
-    entry = ctx.metadata["verifications"]["psi_satisfaction_grading"]
+    entry = ctx.metadata["verifications"]["psi_interaction_grading"]
     assert len(calls) == 3 and entry["calls"] == 3 and entry["incidents"] == 1 and entry["judge_output_retries"] == 2
     second, third = (c["messages"][1]["content"] for c in calls[1:])
     assert "## Correction Required" in second and "- the answer isn't a JSON object" in second
@@ -552,7 +578,7 @@ async def test_a_judge_that_never_answers_fails_the_grade_with_no_score_and_neve
     grade = ctx.metadata["grades"]["grading"]
     assert (grade["verifier_status"], grade["score"]) == ("failed", None)
     assert [c["outcome"] for c in grade["judge_calls"]] == ["refused"] * 3
-    assert "psi_satisfaction_grading" not in ctx.metadata["verifications"]
+    assert "psi_interaction_grading" not in ctx.metadata["verifications"]
 
 
 @pytest.mark.usefixtures("litellm_config")
@@ -661,18 +687,18 @@ def test_it_is_recorded_only_never_the_reward_nor_a_grader_the_user_sim_judge_we
 
 
 def test_it_is_registered_and_its_settings_round_trip():
-    assert _builtin_registry()[usg.UserSatisfactionGrading.type] is usg.UserSatisfactionGrading
+    assert _builtin_registry()[usg.UserInteractionGrading.type] is usg.UserInteractionGrading
     step = _step(judge_timeout_seconds=120, effort="high", grading_policy_prompt=HARNESS,
                  depends_on=[TaskStepDependency("judge")])
     data = step.to_dict()
     assert data["fail_task_on_error"] is False and "min_passing_score" not in data  # 0.5, a 3, by default
     assert (data["effort"], data["grading_policy_prompt"], data["judge_timeout_seconds"]) == ("high", HARNESS, 120)
-    assert usg.UserSatisfactionGrading.from_dict(data).to_dict() == data
+    assert usg.UserInteractionGrading.from_dict(data).to_dict() == data
     assert "judge_timeout_seconds" not in _step().to_dict()  # rubrics_verifier's default, unset
     strict = _step(min_passing_score=1.0).to_dict()
-    assert strict["min_passing_score"] == 1.0 and usg.UserSatisfactionGrading.from_dict(strict).min_passing_score == 1.0
-    assert step.min_passing_score == 0.5 and step.criterion_rows() == len(core.DIMENSIONS) + 1
+    assert strict["min_passing_score"] == 1.0 and usg.UserInteractionGrading.from_dict(strict).min_passing_score == 1.0
+    assert step.min_passing_score == 0.5 and step.criterion_rows() == len(core.DIMENSIONS)
     with pytest.raises(ValueError, match=r"use_agent_judge, judge_samples can't be set on it, as it fixes them"):
-        usg.UserSatisfactionGrading.from_dict({**data, "use_agent_judge": True, "judge_samples": 3})
-    bad = usg.UserSatisfactionGrading("grading", None, run_step_id=" ", judge_timeout_seconds=-5)
+        usg.UserInteractionGrading.from_dict({**data, "use_agent_judge": True, "judge_samples": 3})
+    bad = usg.UserInteractionGrading("grading", None, run_step_id=" ", judge_timeout_seconds=-5)
     assert len(bad.config_problems()) == 2

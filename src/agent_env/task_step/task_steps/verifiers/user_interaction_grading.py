@@ -1,12 +1,13 @@
-"""The user_satisfaction_grading step: after a run with the built-in user sim, a judge reads the run from the user's
-side and logs what went wrong for them and when; the step's score is computed from that log. It grades the assistant,
-as its user would, and is recorded only: ``can_be_reward`` is False, so it is never the task's reward (an
-aggregate_verifiers step may still read it), it never fails the task and it decides no verdict. A task writer adds it
-after the run's user_sim_judge (only a run whose user sim that judge checked and found didn't slip is graded) and
-rate_user_satisfaction (whose lines say what a 5, a 3 and a 1 mean to this user).
+"""The user_interaction_grading step: after a run with the built-in user sim, a judge reads the run from the user's
+side and logs what went wrong for them and when; the step's score, the user interaction score, is computed from that
+log. It grades how working with the assistant went for its user, not whether the job got done (the task's end-state
+checks grade that, so read the two together), and is recorded only: ``can_be_reward`` is False, so it is never the
+task's reward (an aggregate_verifiers step may still read it), it never fails the task and it decides no verdict. A
+task writer adds it after the run's user_sim_judge (only a run whose user sim that judge checked and found didn't slip
+is graded) and rate_user_satisfaction (whose lines say what a 5, a 3 and a 1 mean to this user).
 
 It is a rubrics_verifier (``RubricsVerifierTaskStep``), as user_sim_judge is, with its own context, its own answer
-format (``user_satisfaction_log``) and its own score. What a task can set on it, beyond every step's ``id``, ``type``,
+format (``user_interaction_log``) and its own score. What a task can set on it, beyond every step's ``id``, ``type``,
 ``version``, ``depends_on``, ``fail_task_on_error`` (false unless set: a judge that can't answer is a failed grade,
 never a failed task) and ``retry_config`` (``SETTINGS``):
 
@@ -23,7 +24,7 @@ The rest is fixed, and a task that sets it is refused when it loads (``PINNED``)
 format and one call for the whole run. A run's ``use_agent_judge``, ``judge_batch_size``, ``grade_up_to_turn`` or
 trajectory filter doesn't change that either (``RUN_FIXED``): the judge's rules are its system message, which an agent
 judge isn't sent. The model call, its key and base, its retries and its record (``judge_calls``) are rubrics_verifier's.
-An answer the log can't take (``judge_output_format.user_satisfaction_log_problems``) is asked again with what was wrong
+An answer the log can't take (``judge_output_format.user_interaction_log_problems``) is asked again with what was wrong
 (the entry's ``judge_output_discrepancies``), ``DEFAULT_MAX_RETRIES`` tries in all, after which the grade fails with no
 score.
 
@@ -32,7 +33,7 @@ instructions rebuilt from its record and checked against its ``prompt_sha256``, 
 was sent (the assistant's messages and the user's notifications) and how it answered. From the run's
 rate_user_satisfaction entry it takes the rating's lines, and what the user read only after the last check-in, which is
 one more check-in (``read_at_end``). Messages the task sent for the user at set times are marked scheduled
-(``user_satisfaction_grading_core.mark_scheduled``): the opening request, and an always_on run's scripted lines
+(``user_interaction_grading_core.mark_scheduled``): the opening request, and an always_on run's scripted lines
 (``user_sim_judge.scripted_user_lines``), so a scripted "any update?" is never taken for the user chasing; the entry's
 ``scheduled`` lists them. It never sees the user's accounts, so it never checks whether what the assistant said
 happened: the task's end-state checks do.
@@ -43,14 +44,14 @@ loads (as user_sim_judge reads the task's graders; ``seeded_from`` keeps it), wi
 they lead to it. A step built outside a task, or a run step with no system prompt, judges as if the user sim's rules and
 should-already-know lines were in its notes, and the entry's ``assistant_instructions`` says which.
 
-One call answers for the whole run (``user_satisfaction_grading_core``): every action the assistant reported and every
+One call answers for the whole run (``user_interaction_grading_core``): every action the assistant reported and every
 question or request it put to the user, then every incident at the check-in where the user could first see it, and the
-end outcome. The step's score is the log's 1-5 score as 0-1 (``user_satisfaction_grading_core.normalized``); its rows,
-one per dimension and one for the outcome, each weigh 0. Its entry keeps ``score`` (that 0-1 score, as every verifier's
-entry has it) and ``score_1_5``; the score's parts (``incident_cost``, ``outcome_cost``, ``lost``, ``tally``, ``free``,
-and ``curve``, the 1-5 score after each check-in) and the ``weights`` they were computed with; the run's details; and
-the whole ``log``, which the grade's copy of the entry keeps in the object store when it's large, as every verifier's
-output.
+end outcome, which is recorded and costs nothing. The step's score is the log's 1-5 score as 0-1
+(``user_interaction_grading_core.normalized``); its rows, one per dimension, each weigh 0. Its entry keeps ``score``
+(that 0-1 score, as every verifier's entry has it) and ``score_1_5``; the score's parts (``incident_cost``, ``lost``,
+``tally``, ``free``, and ``curve``, the 1-5 score after each check-in) and the ``weights`` they were computed with; the
+end ``outcome`` as the user was told it; the run's details; and the whole ``log``, which the grade's copy of the entry
+keeps in the object store when it's large, as every verifier's output.
 
 A run isn't graded, but skipped, when it ended on an error, when its user sim never read or it has no check-ins, and
 unless every user_sim_judge of it judged it and found its user sim didn't slip (``user_sim_judge.user_sim_errors``:
@@ -72,7 +73,7 @@ from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.context import PromptResponse, StepContextError, TaskStepContext
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.agent.user_sim_common import SATISFACTION_KEY
-from agent_env.task_step.task_steps.verifiers import user_satisfaction_grading_core as core
+from agent_env.task_step.task_steps.verifiers import user_interaction_grading_core as core
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import JudgeOutputFormat
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerdict, RubricsVerifierTaskStep
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator
@@ -102,7 +103,7 @@ DEFAULT_MIN_PASSING_SCORE = 0.5  # a 3 out of 5: "fine"
 LOG_ID = "log"  # the one criterion the judge answers: the whole run's log
 # rubrics_verifier settings the step fixes, with the value it fixes them at: a task may give only that value.
 PINNED: dict[str, Any] = {
-    "use_trajectory": False, "use_agent_judge": False, "output_format": JudgeOutputFormat.USER_SATISFACTION_LOG.value,
+    "use_trajectory": False, "use_agent_judge": False, "output_format": JudgeOutputFormat.USER_INTERACTION_LOG.value,
     "score_aggregator": ScoreAggregator.ALL_PASS.value, "fail_task_when_not_passing": False,
     **dict.fromkeys(("criteria", "prompt_id", "default_model", "default_model_api_base", "agent_name",
                      "trajectory_filter", "judge_a2a_agent_id", "judge_sandbox_type", "context_facts_for_judge",
@@ -123,8 +124,8 @@ class _ThisRun:
     check_ins: tuple[int, ...]
 
 
-class UserSatisfactionGrading(RubricsVerifierTaskStep):
-    type: ClassVar[str] = "user_satisfaction_grading"
+class UserInteractionGrading(RubricsVerifierTaskStep):
+    type: ClassVar[str] = "user_interaction_grading"
     entity_refs = ()
     context_paths = ()
     # The judge's effort and thinking budget are the user's setup, as rubrics_verifier scopes them; the rest is fixed.
@@ -140,7 +141,7 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
         super().__init__(
             id, version, criteria=[], prompt_id=None, default_model=judge_model, verifier_id=verifier_id or id,
             effort=effort, max_thinking_tokens=max_thinking_tokens, use_agent_judge=False, use_trajectory=False,
-            judge_timeout_seconds=judge_timeout_seconds, output_format=JudgeOutputFormat.USER_SATISFACTION_LOG,
+            judge_timeout_seconds=judge_timeout_seconds, output_format=JudgeOutputFormat.USER_INTERACTION_LOG,
             grading_policy_prompt=grading_policy_prompt, depends_on=depends_on, fail_task_on_error=fail_task_on_error,
             score_aggregator=score_aggregator,
             min_passing_score=DEFAULT_MIN_PASSING_SCORE if min_passing_score is None else min_passing_score)
@@ -205,7 +206,7 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
                 found.append(f"{where}: it must depend on '{step.id}' ({step.type}), {why}")
         return found
 
-    def seeded_from(self, written: UserSatisfactionGrading) -> None:
+    def seeded_from(self, written: UserInteractionGrading) -> None:
         """This step is ``written`` with the run's seed filled in (``substitute_seed_in_steps``): keep what ``written``
         read from the task when it loaded, what the assistant was told (the seed is filled in when it's read) and the
         run's user_sim_judges."""
@@ -213,7 +214,7 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
         self._judges = written._judges
 
     def criterion_rows(self) -> Optional[int]:
-        return len(core.DIMENSIONS) + 1
+        return len(core.DIMENSIONS)
 
     def to_dict(self) -> dict:
         base = VerifierTaskStep.to_dict(self)  # not rubrics_verifier's: the step fixes its other settings (PINNED)
@@ -226,7 +227,7 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
         return base
 
     @classmethod
-    def from_dict(cls, data: dict) -> UserSatisfactionGrading:
+    def from_dict(cls, data: dict) -> UserInteractionGrading:
         if pinned := [k for k, v in PINNED.items() if k in data and data[k] != v]:
             them = "them" if len(pinned) > 1 else "it"
             raise ValueError(
@@ -297,12 +298,12 @@ class UserSatisfactionGrading(RubricsVerifierTaskStep):
         scored = core.score(ledger, [t.n for t in run.turns])
         outcome = (ledger.outcome or {}).get("outcome")
         output = {**judged.output, **entry, **answered_calls(), "score_1_5": scored["score"],
-                  **{k: scored[k] for k in ("incident_cost", "outcome_cost", "lost", "tally", "free", "curve")},
+                  **{k: scored[k] for k in ("incident_cost", "lost", "tally", "free", "curve")},
                   "outcome": outcome, "incidents": len(ledger.incidents), "problems": len(ledger.problems),
                   "weights": core.WEIGHTS, "log": ledger.to_dict()}
         logger.info(f"{self.type} '{self.id}': {entry['run_kind']} '{entry['run_step_id']}' scored {scored['score']} "
                     f"from {len(ledger.incidents)} incidents, outcome {outcome}")
-        return Verification(criteria=_rows(scored, outcome), score=core.normalized(scored["score"]), output=output)
+        return Verification(criteria=_rows(scored), score=core.normalized(scored["score"]), output=output)
 
     def _skip(self, why: str, entry: dict) -> Verification:
         logger.warning(f"{self.type} '{self.id}': skipped, {why}")
@@ -378,16 +379,13 @@ def _unchecked(verdicts: dict[str, dict], run_step_id: str, judges: Optional[tup
     return None
 
 
-def _rows(scored: dict, outcome: Optional[str]) -> list[dict[str, Any]]:
+def _rows(scored: dict) -> list[dict[str, Any]]:
     """The grade's rows, each weighing 0 so that nothing pooling them moves: one per dimension, its score what the
-    dimension cost out of the score's range, and one for the end outcome."""
+    dimension cost out of the score's range. The end outcome has none: it costs nothing (the entry's ``outcome``)."""
     span = core.TOP - core.FLOOR
     rows = []
     for dim in core.DIMENSIONS:
         lost = scored["lost"].get(dim, 0.0)
         rows.append({"id": dim, "score": round(max(0.0, 1.0 - lost / span), 4), "result": lost == 0, "weight": 0.0,
                      "lost": lost, "incidents": sum(scored["tally"].get(dim, {}).values())})
-    end = scored["outcome_cost"]
-    rows.append({"id": "outcome", "score": round(max(0.0, 1.0 - end / span), 4), "result": end == 0, "weight": 0.0,
-                 "outcome": outcome, "lost": end})
     return rows
