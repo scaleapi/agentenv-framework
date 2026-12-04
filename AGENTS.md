@@ -496,7 +496,7 @@ orchestrators call it the same way. What callers rely on:
   records; never a path) and `RunLock` (its `intent`, the task's content hash, a hash of its steps as run, the
   trajectory formats it prescribes, its pins, each role's model and endpoint host as this process resolves them, the
   overrides without secrets and the result rules version, computed as the eval plan computes its own, `eval/intent.py`;
-  each verifier's settings and version at the start and as graded, by the grades, not failed, whose `attempt_epoch` is
+  each verifier's settings and version at the start and as graded, by the grades that graded, neither failed nor skipped, whose `attempt_epoch` is
   this attempt's or a retry's within it; every entity version the run read, each image with its `image_identity`; and
   the steps it ran, `steps_run`, and whether each reached its end, a verdict included, `completed`, from what `Task.run`
   notes as it dispatches each step, `step_dispatched` and `step_ended`). Each is written `started` and then `finished`,

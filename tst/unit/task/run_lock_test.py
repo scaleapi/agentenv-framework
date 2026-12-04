@@ -316,16 +316,23 @@ def test_a_retry_within_a_resume_that_reruns_an_earlier_step_records_it_as_run()
     assert (resumed.steps_run, resumed.completed) == (["early", "flaky"], True)
 
 
-def test_a_grade_that_failed_records_no_settings_it_graded_with(monkeypatch):
-    """Its calls hadn't filled in what they fill in, so its settings aren't those a grade that graded has."""
+@pytest.mark.parametrize("verdict, status", [
+    (RuntimeError("the judge couldn't be reached"), "failed"),
+    (Verification(skipped="its wake failed for infrastructure"), "skipped"),
+], ids=["failed", "skipped"])
+def test_a_grade_that_didnt_grade_records_no_settings_it_graded_with(monkeypatch, verdict, status):
+    """Its calls hadn't filled in what they fill in, if they were made, so its settings aren't those a grade that graded
+    has."""
     async def verify(self, context):
-        raise RuntimeError("the judge couldn't be reached")
+        if isinstance(verdict, Exception):
+            raise verdict
+        return verdict
 
     monkeypatch.setattr(_Score, "verify", verify)
     _, context = _run(_task(_Score(id="score", version=None, verifier_id="score", fail_task_on_error=False)))
 
     [lock] = find_task_instance(context.instance_id).run_locks
-    assert context.metadata["grades"]["score"]["verifier_status"] == "failed"
+    assert context.metadata["grades"]["score"]["verifier_status"] == status
     assert lock.verifiers["score"].graded_settings is None
 
 

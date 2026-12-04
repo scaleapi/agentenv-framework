@@ -163,9 +163,9 @@ def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], 
                      ran: Optional[StepsRan] = None, steps: Sequence[TaskStep] = (),
                      stopped: bool = False) -> tuple[RunRuntime, RunLock]:
     """The attempt's records once its run ends: in its lock, ``reads``, every entity version it read; each verifier
-    that graded, its grade not failed, with the settings its grade records (``graded_settings``), which a judge
-    completes as it calls; and, from ``ran``, the steps it ran in the order of ``steps`` and whether each reached its
-    end, which it didn't when the block was ``stopped`` (an exception other than a verdict, or a cancel), both left
+    whose grade graded, neither failed nor skipped, with the settings its grade records (``graded_settings``), which a
+    judge completes as it calls; and, from ``ran``, the steps it ran in the order of ``steps`` and whether each reached
+    its end, which it didn't when the block was ``stopped`` (an exception other than a verdict, or a cancel), both left
     None when no step was noted and the block wasn't stopped, as for a worker that doesn't note its steps. In its
     runtime, the types of the envs, artifacts and providers it used."""
     reads = list(reads)
@@ -191,10 +191,11 @@ def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], 
 
 
 def _graded_in(grade: Any, attempt_epoch: int) -> bool:
-    """Whether ``grade`` was written by the attempt that started under ``attempt_epoch`` or a retry within it, which
-    runs under a later epoch; not one a resume restored from an earlier attempt, nor one that names no epoch."""
-    if not isinstance(grade, dict) or grade.get("verifier_status") == VerifierStatus.FAILED.value:
-        return False  # a failed grade records only the settings its calls had filled in by then
+    """Whether ``grade`` graded and was written by the attempt that started under ``attempt_epoch`` or a retry within
+    it, which runs under a later epoch; not one a resume restored from an earlier attempt, nor one that names no epoch.
+    A grade that failed or was skipped records only the settings its calls had filled in, if any, by then."""
+    if not isinstance(grade, dict) or grade.get("verifier_status") != VerifierStatus.GRADED.value:
+        return False
     epoch = grade.get("attempt_epoch")
     return isinstance(epoch, int) and epoch >= attempt_epoch
 
