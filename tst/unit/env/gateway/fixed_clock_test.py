@@ -1,5 +1,5 @@
-"""Work mode (FD-7183): a frozen clock moved on by a fixed charge for each answered tool call the agent makes, so the
-world lives through the agent's work. Clock.advance_by, the /clock/work switch, the work windows the agent-running
+"""Fixed mode (FD-7183): a frozen clock moved on by a fixed charge for each answered tool call the agent makes, so the
+world lives through the agent's work. Clock.advance_by, the /clock/fixed switch, the work windows the agent-running
 steps open for the agent's roles, the charge on every call path inside a window and on no one else's, and the hold
 until the world's work runnable now has landed."""
 from __future__ import annotations
@@ -24,7 +24,7 @@ from tst.unit.env.gateway.triggers_time_test import FakeNow
 
 T0 = "2026-11-08T17:00:00Z"
 GW = "http://gateway.test"
-CONTROL_TOKEN = "work-clock-test-token"
+CONTROL_TOKEN = "fixed-clock-test-token"
 
 
 # ---- Clock.advance_by -----------------------------------------------------------------------------------------------
@@ -125,22 +125,22 @@ async def _arm(client: httpx.AsyncClient) -> None:
     assert r.status_code == 200, r.text
 
 
-async def _work(client: httpx.AsyncClient, on: bool = True) -> httpx.Response:
-    return await client.put("/clock/work", json={"on": on})
+async def _fixed(client: httpx.AsyncClient, on: bool = True) -> httpx.Response:
+    return await client.put("/clock/fixed", json={"on": on})
 
 
 async def _open(client: httpx.AsyncClient, roles=("default",), window: str = "turn-1") -> httpx.Response:
-    return await client.put("/clock/work/window", json={"window": window, "roles": list(roles)})
+    return await client.put("/clock/fixed/window", json={"window": window, "roles": list(roles)})
 
 
 async def _close(client: httpx.AsyncClient, window: str = "turn-1") -> httpx.Response:
-    return await client.request("DELETE", "/clock/work/window", json={"window": window})
+    return await client.request("DELETE", "/clock/fixed/window", json={"window": window})
 
 
 async def _working(client: httpx.AsyncClient, roles=("default",)) -> None:
-    """Armed frozen, work mode on and a window open for ``roles``: the agent's turn, as the steps set it up."""
+    """Armed frozen, fixed mode on and a window open for ``roles``: the agent's turn, as the steps set it up."""
     await _arm(client)
-    assert (await _work(client)).status_code == 200
+    assert (await _fixed(client)).status_code == 200
     r = await _open(client, roles)
     assert r.status_code == 200, r.text
 
@@ -164,8 +164,8 @@ async def _now(client: httpx.AsyncClient) -> str:
     return (await client.get("/clock/time")).json()["virtual_time"]
 
 
-async def _work_state(client: httpx.AsyncClient) -> dict:
-    return (await client.get("/clock/state")).json()["work"]
+async def _fixed_state(client: httpx.AsyncClient) -> dict:
+    return (await client.get("/clock/state")).json()["fixed"]
 
 
 def _logged(gateway: Gateway, event_type: str) -> list[dict]:
@@ -175,16 +175,16 @@ def _logged(gateway: Gateway, event_type: str) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_state_shows_work_mode_off_until_turned_on(gw):
+async def test_state_shows_fixed_mode_off_until_turned_on(gw):
     async with _client(gw) as client:
         await _arm(client)
-        assert await _work_state(client) == {"on": False, "seconds_per_call": 60.0, "windows": [],
+        assert await _fixed_state(client) == {"on": False, "seconds_per_call": 60.0, "windows": [],
                                              "calls": 0, "virtual_seconds": 0.0, "by_role": {}}
-        r = await _work(client)
+        r = await _fixed(client)
         assert r.status_code == 200, r.text
-        assert r.json()["work"]["on"] is True
-        assert (await _work_state(client))["on"] is True
-        assert (await _work(client, on=False)).json()["work"]["on"] is False
+        assert r.json()["fixed"]["on"] is True
+        assert (await _fixed_state(client))["on"] is True
+        assert (await _fixed(client, on=False)).json()["fixed"]["on"] is False
 
 
 @pytest.mark.asyncio
@@ -195,57 +195,57 @@ async def test_state_shows_work_mode_off_until_turned_on(gw):
 async def test_a_bad_body_is_refused_and_changes_nothing(gw, body):
     async with _client(gw) as client:
         await _arm(client)
-        assert (await _work(client)).status_code == 200
-        r = await client.put("/clock/work", content=json.dumps(body))
+        assert (await _fixed(client)).status_code == 200
+        r = await client.put("/clock/fixed", content=json.dumps(body))
         assert r.status_code == 400, r.text
-        assert (await _work_state(client))["on"] is True
-        assert (await client.put("/clock/work", content=b"not json")).status_code == 400
+        assert (await _fixed_state(client))["on"] is True
+        assert (await client.put("/clock/fixed", content=b"not json")).status_code == 400
 
 
 @pytest.mark.asyncio
 async def test_turning_it_on_needs_an_armed_frozen_clock_and_keeps_the_clocks_version(gw):
     async with _client(gw) as client:
-        r = await _work(client)
+        r = await _fixed(client)
         assert r.status_code == 400 and "armed" in r.json()["error"]
-        assert (await _work(client, on=False)).status_code == 200  # off needs no clock
+        assert (await _fixed(client, on=False)).status_code == 200  # off needs no clock
         r = await client.put("/clock/set-time", json={"virtual_time": T0, "virtual_seconds_per_real_second": 1})
         assert r.status_code == 200
-        r = await _work(client)
+        r = await _fixed(client)
         assert r.status_code == 400 and "rate 0" in r.json()["error"]
         await _arm(client)
         version = (await client.get("/clock/state")).json()["version"]
-        assert (await _work(client)).status_code == 200
+        assert (await _fixed(client)).status_code == 200
         assert (await _open(client)).status_code == 200
         assert (await _close(client)).status_code == 200
         assert (await client.get("/clock/state")).json()["version"] == version
 
 
 @pytest.mark.asyncio
-async def test_set_time_set_rate_and_clear_leave_work_mode_and_advance_doesnt(gw):
+async def test_set_time_set_rate_and_clear_leave_fixed_mode_and_advance_doesnt(gw):
     async with _client(gw) as client:
         for leave in (lambda: client.put("/clock/set-rate", json={"virtual_seconds_per_real_second": 0}),
                       lambda: client.put("/clock/set-time", json={"virtual_time": T0,
                                                                   "virtual_seconds_per_real_second": 0}),
                       lambda: client.post("/clock/clear")):
             await _arm(client)
-            assert (await _work(client)).status_code == 200
+            assert (await _fixed(client)).status_code == 200
             assert (await _open(client)).status_code == 200
             assert (await client.put("/clock/advance", json={"virtual_time": "2026-11-08T18:00:00Z"})).status_code == 200
-            assert (await _work_state(client))["on"] is True
+            assert (await _fixed_state(client))["on"] is True
             assert (await leave()).status_code == 200
-            work = await _work_state(client)
-            assert work["on"] is False and work["windows"] == []
+            fixed = await _fixed_state(client)
+            assert fixed["on"] is False and fixed["windows"] == []
             assert (await _close(client)).status_code == 200  # the turn's own close still gets its totals
-        # A write the clock refuses changes nothing, work mode included.
+        # A write the clock refuses changes nothing, fixed mode included.
         await _arm(client)
-        await _work(client)
+        await _fixed(client)
         assert (await client.put("/clock/set-rate", json={"virtual_seconds_per_real_second": -1})).status_code == 400
-        assert (await _work_state(client))["on"] is True
+        assert (await _fixed_state(client))["on"] is True
 
 
 @pytest.mark.asyncio
-async def test_a_set_time_that_fails_after_arming_still_leaves_work_mode(gw, monkeypatch):
-    """set_time arms the clock, then registers get_time: work mode is off before the second step can fail."""
+async def test_a_set_time_that_fails_after_arming_still_leaves_fixed_mode(gw, monkeypatch):
+    """set_time arms the clock, then registers get_time: fixed mode is off before the second step can fail."""
     async with _client(gw) as client:
         await _working(client)
 
@@ -255,33 +255,33 @@ async def test_a_set_time_that_fails_after_arming_still_leaves_work_mode(gw, mon
         with pytest.raises(ValueError):
             await client.put("/clock/set-time", json={"virtual_time": T0, "virtual_seconds_per_real_second": 1})
         assert gw._clock.rate == 1
-        assert (await _work_state(client))["on"] is False
+        assert (await _fixed_state(client))["on"] is False
 
 
-def test_the_card_offers_work_and_its_windows():
+def test_the_card_offers_fixed_and_its_windows():
     clock_ext = next(e for e in GATEWAY_EXTENSIONS if e["uri"] == EXT_CLOCK_URI)
     methods = clock_ext["params"]["methods"]
-    work = methods["work"]
-    assert (work["method"], work["endpoint"]) == ("PUT", "/clock/work")
-    assert set(work["request"]["properties"]) == {"on"} and work["request"]["required"] == ["on"]
+    fixed = methods["fixed"]
+    assert (fixed["method"], fixed["endpoint"]) == ("PUT", "/clock/fixed")
+    assert set(fixed["request"]["properties"]) == {"on"} and fixed["request"]["required"] == ["on"]
     opened, closed = methods["open_work_window"], methods["close_work_window"]
-    assert (opened["method"], opened["endpoint"]) == ("PUT", "/clock/work/window")
+    assert (opened["method"], opened["endpoint"]) == ("PUT", "/clock/fixed/window")
     assert set(opened["request"]["required"]) == {"window", "roles"}
-    assert (closed["method"], closed["endpoint"]) == ("DELETE", "/clock/work/window")
+    assert (closed["method"], closed["endpoint"]) == ("DELETE", "/clock/fixed/window")
     assert closed["request"]["required"] == ["window"]
-    assert "work" in clock_ext["description"] and "window" in clock_ext["description"]
+    assert "fixed" in clock_ext["description"] and "window" in clock_ext["description"]
 
 
-def test_the_work_routes_are_control_routes():
-    assert {"/clock/work", "/clock/work/window"} <= CONTROL_ROUTES
+def test_the_fixed_routes_are_control_routes():
+    assert {"/clock/fixed", "/clock/fixed/window"} <= CONTROL_ROUTES
 
 
 @pytest.mark.asyncio
-async def test_the_work_routes_take_the_control_token(guarded):
+async def test_the_fixed_routes_take_the_control_token(guarded):
     async with _client(guarded, guarded=True) as anyone, _client(guarded, guarded=True, token=True) as harness:
         await _arm(harness)
-        assert (await _work(anyone)).status_code == 401
-        assert (await _work(harness)).status_code == 200
+        assert (await _fixed(anyone)).status_code == 401
+        assert (await _fixed(harness)).status_code == 200
         assert (await _open(anyone)).status_code == 401
         assert (await _open(harness)).status_code == 200
         assert (await _close(anyone)).status_code == 401
@@ -299,26 +299,26 @@ async def test_the_work_routes_take_the_control_token(guarded):
 async def test_opening_a_window_needs_an_id_and_some_roles(gw, body):
     async with _client(gw) as client:
         await _arm(client)
-        await _work(client)
-        r = await client.put("/clock/work/window", content=json.dumps(body))
+        await _fixed(client)
+        r = await client.put("/clock/fixed/window", content=json.dumps(body))
         assert r.status_code == 400, r.text
-        assert (await _work_state(client))["windows"] == []
+        assert (await _fixed_state(client))["windows"] == []
     assert _logged(gw, "work_window") == []
 
 
 @pytest.mark.asyncio
-async def test_a_window_opens_only_in_work_mode_and_again_only_with_the_same_roles(gw):
+async def test_a_window_opens_only_in_fixed_mode_and_again_only_with_the_same_roles(gw):
     async with _client(gw) as client:
         await _arm(client)
         r = await _open(client, ["solver"])
-        assert r.status_code == 409 and "work mode" in r.json()["error"]
-        await _work(client)
+        assert r.status_code == 409 and "fixed mode" in r.json()["error"]
+        await _fixed(client)
         r = await _open(client, ["solver", "solver"])
         assert r.status_code == 200, r.text
         assert r.json()["window"] == {"window": "turn-1", "roles": ["solver"], "calls": 0, "virtual_seconds": 0.0}
         assert (await _open(client, ["solver"])).status_code == 200  # a retried open
         assert (await _open(client, ["planner"])).status_code == 409
-        assert (await _work_state(client))["windows"] == [
+        assert (await _fixed_state(client))["windows"] == [
             {"window": "turn-1", "roles": ["solver"], "calls": 0, "virtual_seconds": 0.0}]
 
 
@@ -331,11 +331,11 @@ async def test_closing_a_window_answers_what_it_charged_and_a_retry_answers_the_
         r = await _close(client)
         assert r.status_code == 200, r.text
         assert r.json()["window"] == {"window": "turn-1", "roles": ["solver"], "calls": 2, "virtual_seconds": 120.0}
-        assert r.json()["work"]["windows"] == []
+        assert r.json()["fixed"]["windows"] == []
         again = await _close(client)
         assert again.status_code == 200 and again.json()["window"] == r.json()["window"]
         assert (await _close(client, "no-such-window")).status_code == 404
-        assert (await client.request("DELETE", "/clock/work/window", json={})).status_code == 400
+        assert (await client.request("DELETE", "/clock/fixed/window", json={})).status_code == 400
         # Closed, the agent's calls are charged no more.
         await _call(client, "app_lookup", "solver")
         assert await _now(client) == "2026-11-08T17:02:00Z"
@@ -346,14 +346,14 @@ async def test_closing_a_window_answers_what_it_charged_and_a_retry_answers_the_
 
 
 @pytest.mark.asyncio
-async def test_a_window_work_mode_ended_still_answers_its_close(gw):
+async def test_a_window_fixed_mode_ended_still_answers_its_close(gw):
     async with _client(gw) as client:
         await _working(client)
         await _call(client, "app_lookup")
         await client.put("/clock/set-rate", json={"virtual_seconds_per_real_second": 0})  # a hook, say
         r = await _close(client)
         assert r.status_code == 200
-        assert (r.json()["window"]["calls"], r.json()["work"]["on"]) == (1, False)
+        assert (r.json()["window"]["calls"], r.json()["fixed"]["on"]) == (1, False)
 
 
 @pytest.mark.asyncio
@@ -364,9 +364,9 @@ async def test_two_windows_each_count_their_own_roles(gw):
         await _call(client, "app_lookup", "solver")
         await _call(client, "app_lookup", "planner")
         assert await _now(client) == "2026-11-08T17:02:00Z"  # each call charged once, whatever windows name it
-        work = await _work_state(client)
-        assert [(w["window"], w["calls"]) for w in work["windows"]] == [("turn-1", 1), ("turn-2", 2)]
-        assert work["by_role"] == {"solver": {"calls": 1, "virtual_seconds": 60.0},
+        fixed = await _fixed_state(client)
+        assert [(w["window"], w["calls"]) for w in fixed["windows"]] == [("turn-1", 1), ("turn-2", 2)]
+        assert fixed["by_role"] == {"solver": {"calls": 1, "virtual_seconds": 60.0},
                                    "planner": {"calls": 1, "virtual_seconds": 60.0}}
 
 
@@ -381,10 +381,10 @@ async def test_each_answered_call_in_a_window_moves_the_clock_a_minute(gw):
         r = await _call(client, "app_refuses")  # an error result is an answered call
         assert r.status_code == 200 and r.json()["isError"] is True
         assert await _now(client) == "2026-11-08T17:02:00Z"
-        work = await _work_state(client)
-        assert (work["calls"], work["virtual_seconds"], work["by_role"]) == (
+        fixed = await _fixed_state(client)
+        assert (fixed["calls"], fixed["virtual_seconds"], fixed["by_role"]) == (
             2, 120.0, {"default": {"calls": 2, "virtual_seconds": 120.0}})
-    first, second = _logged(gw, "work_clock_charge")
+    first, second = _logged(gw, "fixed_clock_charge")
     calls = {e["event_id"]: e for e in _logged(gw, "tool_call")}
     assert {k: first[k] for k in ("tool", "role", "seconds", "virtual_time_before", "virtual_time_after", "due",
                                   "windows")} == {
@@ -393,7 +393,7 @@ async def test_each_answered_call_in_a_window_moves_the_clock_a_minute(gw):
     assert first["call_real_s"] >= 0
     assert calls[first["tool_call_event_id"]]["tool_call"]["function_name"] == "app_lookup"
     assert (second["tool"], second["seconds"]) == ("app_refuses", 60.0)
-    holds = _logged(gw, "work_clock_hold")
+    holds = _logged(gw, "fixed_clock_hold")
     assert [(h["tool_call_event_id"], h["still_running"], h["cancelled"]) for h in holds] == [
         (first["tool_call_event_id"], [], False), (second["tool_call_event_id"], [], False)]
     assert all(h["held_s"] >= 0 for h in holds)
@@ -418,7 +418,7 @@ async def test_a_header_less_call_outside_the_agents_window_is_free_and_fires_no
     async with _client(gw) as client:
         await _arm(client)
         _reply_at(gw)  # due a minute in: a charge would set it going
-        await _work(client)
+        await _fixed(client)
         if when == "after the agent finished":
             await _open(client)
             await _close(client)
@@ -427,8 +427,8 @@ async def test_a_header_less_call_outside_the_agents_window_is_free_and_fires_no
         await _mcp(gw, "app_lookup")
         assert await _now(client) == T0
         assert replies == [] and _trigger(gw)["status"] == "armed"
-        assert (await _work_state(client))["calls"] == 0
-    assert _logged(gw, "work_clock_charge") == []
+        assert (await _fixed_state(client))["calls"] == 0
+    assert _logged(gw, "fixed_clock_charge") == []
 
 
 @pytest.mark.asyncio
@@ -454,13 +454,13 @@ async def test_no_one_but_the_windows_roles_is_charged(gw, path):
             await call("app_lookup", role)
         r = await _call(client, "app_lookup", "assistant", source="post_turn_hook", hook_artifact_id="next-event")
         assert r.status_code == 200
-        assert await _now(client) == T0 and _logged(gw, "work_clock_charge") == []
+        assert await _now(client) == T0 and _logged(gw, "fixed_clock_charge") == []
 
         await call("app_lookup", "assistant")  # the agent's call, whose trigger's own tool action is free
         assert await _now(client) == "2026-11-08T17:01:00Z"
         mirror = next(t for t in gw._trigger_engine.state()["triggers"] if t["id"] == "mirror")
         assert mirror["fire_count"] == 2  # the hook's call made as the agent provokes it too; its action ran
-    assert [(e["tool"], e["role"]) for e in _logged(gw, "work_clock_charge")] == [("app_lookup", "assistant")]
+    assert [(e["tool"], e["role"]) for e in _logged(gw, "fixed_clock_charge")] == [("app_lookup", "assistant")]
 
 
 @pytest.mark.asyncio
@@ -473,7 +473,7 @@ async def test_an_agents_call_outside_its_window_is_free_and_logged(gw):
         await _call(client, "get_time", "solver")  # free anyway: not logged
         await _call(client, "app_lookup", "verifier")  # never a window's role: not logged
         assert await _now(client) == T0
-    (outside,) = _logged(gw, "work_clock_outside_window")
+    (outside,) = _logged(gw, "fixed_clock_outside_window")
     assert (outside["tool"], outside["role"]) == ("app_lookup", "solver") and outside["tool_call_event_id"]
 
 
@@ -488,7 +488,7 @@ async def test_a_call_to_a_backing_server_is_charged(gw, monkeypatch):
         await _working(client)
         assert (await _call(client, "svc_send")).status_code == 200
         assert await _now(client) == "2026-11-08T17:01:00Z"
-    assert [e["tool"] for e in _logged(gw, "work_clock_charge")] == ["svc_send"]
+    assert [e["tool"] for e in _logged(gw, "fixed_clock_charge")] == ["svc_send"]
 
 
 @pytest.mark.asyncio
@@ -517,8 +517,8 @@ async def test_what_the_agent_does_that_is_not_charged(gw, monkeypatch):
         assert (await _call(client, "app_lookup")).status_code == 403
         assert (await _call(client, "get_time")).status_code == 200
         assert await _now(client) == T0
-        assert (await _work_state(client))["calls"] == 0
-        assert _logged(gw, "work_clock_charge") == []
+        assert (await _fixed_state(client))["calls"] == 0
+        assert _logged(gw, "fixed_clock_charge") == []
 
 
 @pytest.mark.asyncio
@@ -536,7 +536,7 @@ async def test_stay_quiet_is_free_and_message_user_is_charged(gw):
 
 @pytest.mark.asyncio
 async def test_a_backing_servers_tool_named_like_a_free_one_is_charged(gw, monkeypatch):
-    """Free means the gateway's own get_time and stay_quiet; a backing server's tool of that name is work."""
+    """Free means the gateway's own get_time and stay_quiet; a backing server's tool of that name is charged."""
     gw._tool_server_urls["stay_quiet"] = "http://svc:8000/mcp"
 
     async def child(url, tool, arguments, **kw):
@@ -566,7 +566,7 @@ async def test_a_post_turn_hooks_call_is_free_only_with_the_control_token(guarde
         assert await _now(harness) == T0
         assert (await _call(anyone, tool, "solver", **hook)).status_code == 200  # a claim without the token
         assert await _now(harness) == "2026-11-08T17:01:00Z"
-    (charge,) = _logged(guarded, "work_clock_charge")
+    (charge,) = _logged(guarded, "fixed_clock_charge")
     assert (charge["tool"], charge["role"]) == (tool, "solver")
 
 
@@ -583,15 +583,15 @@ async def test_parallel_calls_each_pay(gw):
 async def test_a_charge_on_a_clock_disarmed_under_it_is_skipped_and_records_nothing(gw):
     async with _client(gw) as client:
         await _working(client)
-        gw._clock.clear()  # disarmed without the route, which would also have left work mode
+        gw._clock.clear()  # disarmed without the route, which would also have left fixed mode
         assert (await _call(client, "app_lookup")).status_code == 200
-        work = gw._work_clock.state()
-        assert (work["calls"], work["virtual_seconds"], work["by_role"]) == (0, 0.0, {})
-        assert work["windows"][0]["calls"] == 0
-    (skipped,) = _logged(gw, "work_clock_skipped")
+        fixed = gw._fixed_clock.state()
+        assert (fixed["calls"], fixed["virtual_seconds"], fixed["by_role"]) == (0, 0.0, {})
+        assert fixed["windows"][0]["calls"] == 0
+    (skipped,) = _logged(gw, "fixed_clock_skipped")
     assert (skipped["tool"], skipped["role"], skipped["seconds"]) == ("app_lookup", "default", 60.0)
     assert "armed" in skipped["reason"]
-    assert _logged(gw, "work_clock_charge") == []
+    assert _logged(gw, "fixed_clock_charge") == []
 
 
 @pytest.mark.asyncio
@@ -612,8 +612,8 @@ async def test_a_charge_whose_trigger_check_fails_is_still_recorded_and_wakes_th
         followers.clear()
         assert (await _call(client, "app_lookup")).status_code == 200  # fail-open
         assert await _now(client) == "2026-11-08T17:01:00Z"
-        work = await _work_state(client)
-        assert (work["calls"], work["windows"][0]["calls"]) == (1, 1)
+        fixed = await _fixed_state(client)
+        assert (fixed["calls"], fixed["windows"][0]["calls"]) == (1, 1)
     assert woken and followers
 
 
@@ -648,13 +648,13 @@ async def test_a_trigger_the_charge_made_due_lands_before_the_call_is_answered(g
     async with _client(gw) as client:
         await _arm(client)
         _reply_at(gw)
-        await _work(client)
+        await _fixed(client)
         await _open(client)
         assert (await _call(client, "app_lookup")).status_code == 200
         assert replies == ["2026-11-08T17:01:00Z"]
         assert (_trigger(gw)["status"], _trigger(gw)["fire_count"]) == ("fired", 1)
-    (charge,) = _logged(gw, "work_clock_charge")
-    (hold,) = _logged(gw, "work_clock_hold")
+    (charge,) = _logged(gw, "fixed_clock_charge")
+    (hold,) = _logged(gw, "fixed_clock_hold")
     assert charge["due"] == ["sellout"] and hold["still_running"] == []
     assert hold["held_s"] >= 0.25
 
@@ -714,7 +714,7 @@ async def test_parallel_calls_are_both_held_for_a_fire_either_set_going(gw, monk
     async with _client(gw) as client:
         await _arm(client)
         _reply_at(gw)
-        await _work(client)
+        await _fixed(client)
         await _open(client)
         await asyncio.gather(call(), call())
         assert await _now(client) == "2026-11-08T17:02:00Z"
@@ -748,12 +748,12 @@ async def test_a_deferred_call_the_charge_made_due_is_held_for_with_what_it_sets
             "watch_roles": ["default"], "executors": {"bob": {"a2a_url": "http://bob", "role": "bob"}},
             "triggers": [{"id": "reply", "when": {"type": "action", "tool": "svc_post"},
                           "actions": [{"type": "nl", "executor": "bob", "instruction": "reply"}]}]})
-        await _work(client)
+        await _fixed(client)
         await _open(client)
         assert (await _call(client, "svc_schedule")).status_code == 200
         # Delivered at 17:01, the charge's end, and bob's reply to it written, before the agent heard back.
         assert posted == ["posted"] and replies == ["2026-11-08T17:01:00Z"]
-    (hold,) = _logged(gw, "work_clock_hold")
+    (hold,) = _logged(gw, "fixed_clock_hold")
     assert hold["still_running"] == []
 
 
@@ -779,7 +779,7 @@ async def test_a_deferred_call_due_at_a_later_task_time_doesnt_hold_the_call(gw)
         started = time.monotonic()
         assert (await _call(client, "svc_schedule")).status_code == 200
         assert time.monotonic() - started < 2 and posted == []
-    (hold,) = _logged(gw, "work_clock_hold")
+    (hold,) = _logged(gw, "fixed_clock_hold")
     assert hold["still_running"] == []
     await gw._deferred.cancel()
 
@@ -790,12 +790,12 @@ async def test_a_fire_waiting_on_later_task_time_doesnt_hold_the_call(gw, monkey
     async with _client(gw) as client:
         await _arm(client)
         _reply_at(gw, delay="PT1H")
-        await _work(client)
+        await _fixed(client)
         await _open(client)
         assert (await _call(client, "app_lookup")).status_code == 200
         assert replies == [] and _trigger(gw)["waiting"] is True
-        (charge,) = _logged(gw, "work_clock_charge")
-        (hold,) = _logged(gw, "work_clock_hold")
+        (charge,) = _logged(gw, "fixed_clock_charge")
+        (hold,) = _logged(gw, "fixed_clock_hold")
         assert (charge["due"], hold["still_running"]) == (["sellout"], [])
         assert hold["held_s"] < 2
         await gw._trigger_engine.cancel_scheduled()
@@ -808,10 +808,10 @@ async def test_the_hold_gives_up_after_hold_seconds(gw, monkeypatch):
     async with _client(gw) as client:
         await _arm(client)
         _reply_at(gw)
-        await _work(client)
+        await _fixed(client)
         await _open(client)
         assert (await _call(client, "app_lookup")).status_code == 200
-        (hold,) = _logged(gw, "work_clock_hold")
+        (hold,) = _logged(gw, "fixed_clock_hold")
         assert hold["still_running"] == ["sellout"]
         assert 0.15 <= hold["held_s"] < 5
         await gw._trigger_engine.cancel_scheduled()
@@ -837,7 +837,7 @@ async def test_the_barrier_wait_and_the_hold_share_one_budget(gw, monkeypatch):
         started = time.monotonic()
         assert (await _call(client, "app_lookup")).status_code == 200
         took = time.monotonic() - started
-        (hold,) = _logged(gw, "work_clock_hold")
+        (hold,) = _logged(gw, "fixed_clock_hold")
         assert hold["still_running"] == ["sellout"]
         assert 0.5 <= took < 0.95  # 0.6 s in all, not 0.4 s of barrier plus a fresh 0.6 s of hold
         await gw._trigger_engine.cancel_scheduled()
@@ -866,7 +866,7 @@ async def test_a_barriers_own_longer_timeout_is_the_calls_budget(gw, monkeypatch
         await _working(client)
         assert (await _call(client, "app_lookup")).status_code == 200
         assert sorted(replies) == ["ack", "reply"]
-    (hold,) = _logged(gw, "work_clock_hold")
+    (hold,) = _logged(gw, "fixed_clock_hold")
     assert hold["still_running"] == []
 
 
@@ -896,7 +896,7 @@ async def test_a_call_cancelled_during_its_hold_still_leaves_its_charge_in_the_t
     async with _client(gw) as client:
         await _arm(client)
         _reply_at(gw)
-        await _work(client)
+        await _fixed(client)
         await _open(client)
         task = asyncio.create_task(_mcp(gw, "app_lookup"))
         await asyncio.sleep(0.3)
@@ -905,10 +905,10 @@ async def test_a_call_cancelled_during_its_hold_still_leaves_its_charge_in_the_t
             await task
         await asyncio.sleep(0.05)
         assert await _now(client) == "2026-11-08T17:01:00Z"
-        assert (await _work_state(client))["calls"] == 1
+        assert (await _fixed_state(client))["calls"] == 1
         await gw._trigger_engine.cancel_scheduled()
-    (charge,) = _logged(gw, "work_clock_charge")
-    (hold,) = _logged(gw, "work_clock_hold")
+    (charge,) = _logged(gw, "fixed_clock_charge")
+    (hold,) = _logged(gw, "fixed_clock_hold")
     assert (charge["tool"], charge["due"]) == ("app_lookup", ["sellout"])
     assert hold["cancelled"] is True and hold["held_s"] >= 0.25
 
@@ -920,7 +920,7 @@ async def test_a_call_cancelled_again_while_its_hold_is_written_still_leaves_it(
     async with _client(gw) as client:
         await _arm(client)
         _reply_at(gw)
-        await _work(client)
+        await _fixed(client)
         await _open(client)
         task = asyncio.create_task(_mcp(gw, "app_lookup"))
         await asyncio.sleep(0.3)
@@ -932,5 +932,5 @@ async def test_a_call_cancelled_again_while_its_hold_is_written_still_leaves_it(
                 await task
         await asyncio.sleep(0.05)
         await gw._trigger_engine.cancel_scheduled()
-    (hold,) = _logged(gw, "work_clock_hold")
+    (hold,) = _logged(gw, "fixed_clock_hold")
     assert hold["cancelled"] is True

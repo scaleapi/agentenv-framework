@@ -63,7 +63,7 @@ _DROP = object()  # an unresolved `${x?}` used as a whole value: drop the key / 
 _VIRTUAL_RECHECK_S = 5.0
 # The clock's resolution: virtual times are microseconds.
 _VIRTUAL_RESOLUTION_S = 1e-6
-# Real seconds between looks at the work a work-mode hold waits for (Gateway._settle_world), to see a fire start
+# Real seconds between looks at the work a fixed-mode hold waits for (Gateway._settle_world), to see a fire start
 # waiting on a later task time.
 _SETTLE_POLL_S = 0.02
 # Seconds an executor call waits to connect, and for a task poll's answer.
@@ -1192,7 +1192,7 @@ class TriggerEngine:
 
     def at_work(self) -> dict[str, list[asyncio.Task]]:
         """Each trigger with a fire at work now (``_at_work``: running, and not only waiting on a task time still
-        ahead), with its fire tasks: what work mode holds a charged call's answer on (Gateway._settle_world)."""
+        ahead), with its fire tasks: what fixed mode holds a charged call's answer on (Gateway._settle_world)."""
         return {tid: self._fire_tasks(trig) for tid, trig in self._triggers.items() if self._at_work(tid)}
 
     def _at_work(self, tid: str) -> bool:

@@ -1,8 +1,8 @@
-"""Work mode (urn:agentenv:clock/v1 ``work``, FD-7183): task time that passes as the agent works.
+"""Fixed mode (urn:agentenv:clock/v1 ``fixed``, FD-7183): task time that passes as the agent works.
 
 A task whose clock is frozen (rate 0) lives through none of the agent's work otherwise: a turn takes no task time, and a
-trigger due in the middle of one waits for the next. In work mode the clock stays frozen and the gateway moves it on by
-``WORK_SECONDS_PER_CALL`` for each tool call the agent makes, once the call is answered, an error result included.
+trigger due in the middle of one waits for the next. In fixed mode the clock stays frozen and the gateway moves it on by
+``FIXED_SECONDS_PER_CALL`` for each tool call the agent makes, once the call is answered, an error result included.
 The gateway's own ``get_time`` and ``stay_quiet`` cost nothing. A call refused as disabled, or one that raised, costs
 nothing, and neither do model latency, thinking or retries, so every model sees the same world for the same work.
 
@@ -11,9 +11,9 @@ and closes it after (prompt_agent around its conversation, always_on around each
 charged only while a window naming its role is open. Every other caller, a setup script, a verifier, collect_artifacts,
 a user sim, a contact, a trigger's own tool action or a post-turn hook that shows the control token, is never charged,
 and neither is the agent's own call outside its window (a late call of a turn cut off), which the trajectory records as
-``work_clock_outside_window``.
+``fixed_clock_outside_window``.
 
-The task's clock step turns the mode on (``sync_env_clock`` or ``set_env_clock_rate`` with ``clock_mode: "work"``), on
+The task's clock step turns the mode on (``sync_env_clock`` or ``set_env_clock_rate`` with ``clock_mode: "fixed"``), on
 an armed clock at rate 0; any later set_time, set_rate or clear turns it off, ending every open window, so a task
 without clock_mode runs as it always has. The gateway charges a call with Clock.advance_by, through
 ``Gateway._change_clock``, then holds its answer until the world's work runnable now has landed (``Gateway._settle_world``:
@@ -27,7 +27,7 @@ from collections import OrderedDict
 from typing import Any
 
 from .clock import ClockError
-from .constants import WORK_SECONDS_PER_CALL
+from .constants import FIXED_SECONDS_PER_CALL
 from .get_time import GET_TIME_TOOL_NAME
 from .user_chat import STAY_QUIET_TOOL_NAME
 
@@ -39,8 +39,8 @@ FREE_TOOLS = frozenset({GET_TIME_TOOL_NAME, STAY_QUIET_TOOL_NAME})
 CLOSED_KEPT = 64
 
 
-class WorkModeOff(ClockError):
-    """A window asked for while work mode is off (409)."""
+class FixedModeOff(ClockError):
+    """A window asked for while fixed mode is off (409)."""
 
 
 class WindowConflict(ClockError):
@@ -51,15 +51,15 @@ class NoSuchWindow(ClockError):
     """A close naming a window the gateway never opened, or no longer remembers (404)."""
 
 
-def parse_work_body(body) -> bool:
-    """Whether a ``work`` request turns work mode on: a JSON object holding ``on``, true or false, and nothing else.
+def parse_fixed_body(body) -> bool:
+    """Whether a ``fixed`` request turns fixed mode on: a JSON object holding ``on``, true or false, and nothing else.
     Raises ClockError for anything else."""
     if not isinstance(body, dict):
         raise ClockError("body must be a JSON object")
     unknown = sorted(set(body) - {"on"})
     if unknown:
-        raise ClockError(f"unknown work setting(s) {unknown}: work takes only 'on' (the charge per call is fixed at "
-                         f"{WORK_SECONDS_PER_CALL:g} s)")
+        raise ClockError(f"unknown fixed mode setting(s) {unknown}: fixed takes only 'on' (the charge per call is fixed at "
+                         f"{FIXED_SECONDS_PER_CALL:g} s)")
     if not isinstance(body.get("on"), bool):
         raise ClockError("on must be true or false")
     return body["on"]
@@ -85,8 +85,8 @@ def parse_window_body(body, *, opening: bool) -> tuple[str, list[str]]:
     return window, list(dict.fromkeys(r.strip() for r in roles))
 
 
-class WorkClock:
-    """The gateway's work mode: whether it is on, the windows open (each the roles it charges and what it charged),
+class FixedClock:
+    """The gateway's fixed mode: whether it is on, the windows open (each the roles it charges and what it charged),
     and what it has charged, in all and by role, since the gateway started."""
 
     def __init__(self) -> None:
@@ -107,9 +107,9 @@ class WorkClock:
 
     def open(self, window: str, roles: list[str]) -> dict:
         """Open ``window`` charging ``roles``; opening it again with the same roles answers it as it stands. Raises
-        WorkModeOff with the mode off, WindowConflict for an open one with other roles."""
+        FixedModeOff with the mode off, WindowConflict for an open one with other roles."""
         if not self.on:
-            raise WorkModeOff("work mode is off: the clock step turns it on (clock_mode 'work'), and set_time, "
+            raise FixedModeOff("fixed mode is off: the clock step turns it on (clock_mode 'fixed'), and set_time, "
                               "set_rate or clear turn it off")
         mine = self._windows.get(window)
         if mine is not None:
@@ -135,7 +135,7 @@ class WorkClock:
         off, the gateway's own free tool (``native``), or no open window naming the role."""
         if not self.on or (native and tool in FREE_TOOLS) or not self.windows_of(role):
             return None
-        return WORK_SECONDS_PER_CALL
+        return FIXED_SECONDS_PER_CALL
 
     def windows_of(self, role: str) -> list[str]:
         """The open windows that charge ``role``."""
@@ -163,7 +163,7 @@ class WorkClock:
     def state(self) -> dict:
         """Whether it is on, its charge per call, the windows open, then what it has charged (``calls``,
         ``virtual_seconds``), in all and by role."""
-        return {"on": self.on, "seconds_per_call": WORK_SECONDS_PER_CALL,
+        return {"on": self.on, "seconds_per_call": FIXED_SECONDS_PER_CALL,
                 "windows": [self._view(w, mine) for w, mine in self._windows.items()],
                 "calls": self.calls, "virtual_seconds": round(self.virtual_seconds, 6),
                 "by_role": {role: {"calls": t["calls"], "virtual_seconds": round(t["virtual_seconds"], 6)}

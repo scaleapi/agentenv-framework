@@ -69,7 +69,7 @@ class DeferredCalls:
 
     def due(self) -> dict[str, asyncio.Task]:
         """Each call still to make whose time the gateway clock has reached, by key, with the task making it: what a
-        work-mode hold waits for, as ``state``'s ``due`` marks it (Gateway._settle_world)."""
+        fixed-mode hold waits for, as ``state``'s ``due`` marks it (Gateway._settle_world)."""
         now = _now(self._gw._clock)
         return {key: call.task for (_, key), call in self._calls.items()
                 if call.task is not None and call.status == DEFERRED_CALL_PENDING

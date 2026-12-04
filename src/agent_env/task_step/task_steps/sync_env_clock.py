@@ -13,7 +13,7 @@ their modification times, which stay real, would take a fresh file for one as ol
 Non-advertisers are skipped when tolerate_missing_sync_time (default True), and websites always. Place right
 before prompt_agent so the virtual timeline starts at agent-start; when setup needs the clock armed, arm it at rate 0
 and start it with set_env_clock_rate right before prompt_agent.
-With clock_mode "work" (``clock_mode.py``), the clock is armed frozen and the gateway's work mode turned on, so each
+With clock_mode "fixed" (``clock_mode.py``), the clock is armed frozen and the gateway's fixed mode turned on, so each
 tool call the agent makes inside its work window (prompt_agent's, always_on's) moves task time on by a fixed charge; a
 nonzero rate with it is an error.
 """
@@ -35,7 +35,7 @@ from agent_env.env.gateway.constants import EXT_CLOCK_URI
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
-from agent_env.task_step.task_steps.clock_mode import clock_mode_rate, require_work, start_work
+from agent_env.task_step.task_steps.clock_mode import clock_mode_rate, require_fixed, start_fixed
 from agent_env.task_step.task_steps.deploy_agent import bound_deployment
 
 if TYPE_CHECKING:
@@ -94,7 +94,7 @@ class SyncEnvClockTaskStep(TaskStep):
         """virtual_seconds_per_real_second = clock speed (1.0 real time, the default, 0 frozen, 86400 cap =
         1 real s -> 1 virtual day). For ~V virtual seconds over an ~R-real-second task, pass V/R.
 
-        clock_mode = unset, the default, for a clock that runs at its rate, as it always has; "work" for work mode: the
+        clock_mode = unset, the default, for a clock that runs at its rate, as it always has; "fixed" for fixed mode: the
         clock frozen (rate 0, the rate's default in it; any other rate is an error) and moved on by a fixed charge for
         each tool call the agent makes inside the work window the step running it opens (``clock_mode.py``).
 
@@ -170,7 +170,7 @@ class SyncEnvClockTaskStep(TaskStep):
         if deployed is None:
             raise StepContextError(f"Env '{self.env_id}' not found in context.deployed_envs")
         if self.clock_mode is not None:
-            require_work(deployed, self.env_id)
+            require_fixed(deployed, self.env_id)
         try:
             await deployed.invoke(EXT_CLOCK_URI, "set_time",
                                   {"virtual_time": self.armed_virtual_time, "virtual_seconds_per_real_second": self.virtual_seconds_per_real_second,
@@ -187,7 +187,7 @@ class SyncEnvClockTaskStep(TaskStep):
                                    "deploy it in a multi env, whose gateway it follows") from e
         state = await deployed.invoke(EXT_CLOCK_URI, "state", timeout=self.timeout_seconds)
         env_get_time_url = state.get("env_get_time_url")
-        work = await start_work(deployed, self.env_id, self.timeout_seconds) if self.clock_mode is not None else None
+        fixed = await start_fixed(deployed, self.env_id, self.timeout_seconds) if self.clock_mode is not None else None
         if self.timezone is not None and state.get("time_zone") != self.timezone:
             logger.warning(f"sync_env_clock env={self.env_id}: its gateway's clock didn't take time zone "
                            f"{self.timezone!r}, so get_time answers agents in UTC alone; a gateway image from before "
@@ -219,7 +219,7 @@ class SyncEnvClockTaskStep(TaskStep):
             configuration.update(timezone=self.timezone, armed_at=self.armed_virtual_time,
                                  get_time_zone=state.get("time_zone"))
         if self.clock_mode is not None:
-            configuration.update(clock_mode=self.clock_mode, work=work)
+            configuration.update(clock_mode=self.clock_mode, fixed=fixed)
         context.metadata.setdefault("clock_configurations", []).append(configuration)
         mode = f" in {self.clock_mode} mode" if self.clock_mode else ""
         logger.info(f"sync_env_clock env={self.env_id}: armed rate={self.virtual_seconds_per_real_second}{mode}; "

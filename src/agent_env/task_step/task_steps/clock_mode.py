@@ -1,18 +1,18 @@
 """The clock setup steps' ``clock_mode`` (sync_env_clock, set_env_clock_rate), and the work window the steps that run
 the agent open in it, FD-7183.
 
-Unset, the default, the clock runs at the step's rate, as it always has. ``"work"`` is work mode: the clock is frozen
+Unset, the default, the clock runs at the step's rate, as it always has. ``"fixed"`` is fixed mode: the clock is frozen
 (rate 0) and the gateway moves it on by a fixed charge for each tool call the agent makes inside a work window (clock/v1
-``work``, ``agent_env.env.gateway.work_clock``), so the agent's work takes task time and thinking or model latency take
+``fixed``, ``agent_env.env.gateway.fixed_clock``), so the agent's work takes task time and thinking or model latency take
 none. A rate other than 0 with it is an error. A later set_time or set_rate without it (sync_env_clock, or
-set_env_clock_rate to 0 after the agent's last prompt_agent) leaves work mode.
+set_env_clock_rate to 0 after the agent's last prompt_agent) leaves fixed mode.
 
 The clock step only turns the mode on; who the agent is, the step that runs it says. prompt_agent opens a window for
 its agent's role around its conversation (``agent_work_window``) and always_on one around each of the agent's turns, so
 a setup script, a verifier, collect_artifacts or a user sim calling the same gateway before, between or after is never
 charged. A window that can't be closed fails the step as an infrastructure error (``WorkWindowError``), since it
-would charge whoever calls after. Which env is in work mode the run's ``clock_configurations`` say
-(``work_mode_envs``), so a task that never names the mode makes no window call at all. One env in work mode at most: two clocks charged for the same calls would
+would charge whoever calls after. Which env is in fixed mode the run's ``clock_configurations`` say
+(``fixed_mode_envs``), so a task that never names the mode makes no window call at all. One env in fixed mode at most: two clocks charged for the same calls would
 drift apart, and their totals would match neither.
 """
 from __future__ import annotations
@@ -24,56 +24,56 @@ from typing import Any, AsyncIterator, Optional
 
 import httpx
 
-from agent_env.env.gateway.constants import CLOCK_WORK_MODE, EXT_CLOCK_URI, WORK_SECONDS_PER_CALL
+from agent_env.env.gateway.constants import CLOCK_FIXED_MODE, EXT_CLOCK_URI, FIXED_SECONDS_PER_CALL
 from agent_env.task_step.context import AgentTurnInfraError, StepContextError
 
 logger = logging.getLogger(__name__)
 
-CLOCK_MODES = (CLOCK_WORK_MODE,)
-WORK_METHODS = ("work", "open_work_window", "close_work_window")
+CLOCK_MODES = (CLOCK_FIXED_MODE,)
+FIXED_METHODS = ("fixed", "open_work_window", "close_work_window")
 WORK_WINDOWS_KEY = "work_windows"  # context.metadata: each window a step opened, with what it charged
 _WINDOW_TIMEOUT_S = 30
 _MAX_ERROR_CHARS = 300
 
 
 def clock_mode_rate(step_type: str, clock_mode: Any, rate: Any, default: Optional[float]) -> Any:
-    """The rate a clock step runs the clock at: ``rate``, or when it is None, 0 in work mode and else ``default``.
-    Raises ValueError for a clock_mode other than None or ``"work"``, and for work mode with a rate other than 0."""
+    """The rate a clock step runs the clock at: ``rate``, or when it is None, 0 in fixed mode and else ``default``.
+    Raises ValueError for a clock_mode other than None or ``"fixed"``, and for fixed mode with a rate other than 0."""
     if clock_mode is not None and (not isinstance(clock_mode, str) or clock_mode not in CLOCK_MODES):
         raise ValueError(f"{step_type}: clock_mode must be {' or '.join(repr(m) for m in CLOCK_MODES)}, or left out "
                          f"for a clock that runs at its rate; got {clock_mode!r}")
     if rate is None:
-        return 0 if clock_mode == CLOCK_WORK_MODE else default
-    if clock_mode == CLOCK_WORK_MODE and (isinstance(rate, bool) or not isinstance(rate, (int, float)) or rate != 0):
-        raise ValueError(f"{step_type}: clock_mode 'work' runs the clock at rate 0, moving it on "
-                         f"{WORK_SECONDS_PER_CALL:g} s for each of the agent's tool calls; got "
+        return 0 if clock_mode == CLOCK_FIXED_MODE else default
+    if clock_mode == CLOCK_FIXED_MODE and (isinstance(rate, bool) or not isinstance(rate, (int, float)) or rate != 0):
+        raise ValueError(f"{step_type}: clock_mode 'fixed' runs the clock at rate 0, moving it on "
+                         f"{FIXED_SECONDS_PER_CALL:g} s for each of the agent's tool calls; got "
                          f"virtual_seconds_per_real_second={rate!r}: leave it out or set 0")
     return rate
 
 
-def require_work(deployed, env_id: str) -> None:
-    """Refuse, before the clock is touched, work mode on a gateway whose stored card offers no clock/v1 work or work
+def require_fixed(deployed, env_id: str) -> None:
+    """Refuse, before the clock is touched, fixed mode on a gateway whose stored card offers no clock/v1 fixed or work
     windows. A record that kept no card is left to the clock call, which says so."""
-    missing = [m for m in WORK_METHODS if not deployed.supports(EXT_CLOCK_URI, m)] if deployed.environment_card else []
+    missing = [m for m in FIXED_METHODS if not deployed.supports(EXT_CLOCK_URI, m)] if deployed.environment_card else []
     if missing:
-        raise StepContextError(f"env '{env_id}': clock_mode 'work' needs its gateway's {EXT_CLOCK_URI} "
+        raise StepContextError(f"env '{env_id}': clock_mode 'fixed' needs its gateway's {EXT_CLOCK_URI} "
                                f"{', '.join(missing)}, which its card does not offer; put the gateway env again "
                                "(agent-env env gateway put) and redeploy")
 
 
-async def start_work(deployed, env_id: str, timeout: int) -> dict:
-    """Turn work mode on at ``deployed``'s gateway, its clock armed at rate 0; the gateway's work block."""
+async def start_fixed(deployed, env_id: str, timeout: int) -> dict:
+    """Turn fixed mode on at ``deployed``'s gateway, its clock armed at rate 0; the gateway's fixed block."""
     try:
-        answer = await deployed.invoke(EXT_CLOCK_URI, "work", {"on": True}, timeout=timeout)
+        answer = await deployed.invoke(EXT_CLOCK_URI, "fixed", {"on": True}, timeout=timeout)
     except httpx.HTTPStatusError as e:
-        raise RuntimeError(f"env '{env_id}': turning work mode on failed (HTTP {e.response.status_code}): "
+        raise RuntimeError(f"env '{env_id}': turning fixed mode on failed (HTTP {e.response.status_code}): "
                            f"{e.response.text[:_MAX_ERROR_CHARS]}") from e
-    return (answer or {}).get("work") or {}
+    return (answer or {}).get("fixed") or {}
 
 
-def work_mode_envs(context) -> list:
-    """The deployed envs whose clock the run left in work mode: those whose latest clock step, by env and deployment,
-    put it there (``clock_mode: "work"``). A clock step's record that names no deployment counts for every deployment
+def fixed_mode_envs(context) -> list:
+    """The deployed envs whose clock the run left in fixed mode: those whose latest clock step, by env and deployment,
+    put it there (``clock_mode: "fixed"``). A clock step's record that names no deployment counts for every deployment
     of its env."""
     configurations = context.metadata.get("clock_configurations") or []
     envs = []
@@ -83,18 +83,18 @@ def work_mode_envs(context) -> list:
         for c in configurations:
             if c.get("env_id") == deployed.env_id and c.get("deploy_step_id") in (None, step):
                 latest = c
-        if latest is not None and latest.get("clock_mode") == CLOCK_WORK_MODE:
+        if latest is not None and latest.get("clock_mode") == CLOCK_FIXED_MODE:
             envs.append(deployed)
     return envs
 
 
-def one_work_mode_env(context, step: str) -> Optional[Any]:
-    """The deployed env in work mode, or None; StepContextError for more than one."""
-    envs = work_mode_envs(context)
+def one_fixed_mode_env(context, step: str) -> Optional[Any]:
+    """The deployed env in fixed mode, or None; StepContextError for more than one."""
+    envs = fixed_mode_envs(context)
     if len(envs) > 1:
-        raise StepContextError(f"{step}: work mode is on at more than one env's clock "
+        raise StepContextError(f"{step}: fixed mode is on at more than one env's clock "
                                f"({', '.join(e.env_id for e in envs)}), each charged the agent's tool calls: their task "
-                               "times would drift apart and no total would match either; put one clock in work mode")
+                               "times would drift apart and no total would match either; put one clock in fixed mode")
     return envs[0] if envs else None
 
 
@@ -107,13 +107,13 @@ class WorkWindowError(AgentTurnInfraError):
 
 @asynccontextmanager
 async def agent_work_window(context, step_id: str, roles: list[str]) -> AsyncIterator[Optional[str]]:
-    """A work window naming ``roles`` held open on the env in work mode, if there is one, around the agent's work:
-    yields the window's id, or None with no env in work mode, or with work mode already ended there (409, logged).
+    """A work window naming ``roles`` held open on the env in fixed mode, if there is one, around the agent's work:
+    yields the window's id, or None with no env in fixed mode, or with fixed mode already ended there (409, logged).
     Closed however the work ends, and what it charged recorded under ``context.metadata["work_windows"]``. Fails
     closed: a close that still fails after a retry raises WorkWindowError once the agent's work is done; when the work
     itself raised, that error stays the one raised, the close's failure logged and noted on it. Refuses more than one
-    env in work mode."""
-    env = one_work_mode_env(context, step_id)
+    env in fixed mode."""
+    env = one_fixed_mode_env(context, step_id)
     if env is None:
         yield None
         return
@@ -157,8 +157,8 @@ async def _close_window(context, env, step_id: str, window: str, roles: list[str
     context.metadata.setdefault(WORK_WINDOWS_KEY, []).append({
         "step_id": step_id, "env_id": env.env_id, "window": window, "roles": list(roles),
         "calls": mine.get("calls", 0), "virtual_seconds": mine.get("virtual_seconds", 0.0)})
-    if not ((answer or {}).get("work") or {}).get("on", True):
-        logger.warning(f"{step_id}: env '{env.env_id}' left work mode during the agent's work; the window counts what "
+    if not ((answer or {}).get("fixed") or {}).get("on", True):
+        logger.warning(f"{step_id}: env '{env.env_id}' left fixed mode during the agent's work; the window counts what "
                        "it charged until then")
 
 

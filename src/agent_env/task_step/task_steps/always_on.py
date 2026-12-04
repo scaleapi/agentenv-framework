@@ -34,17 +34,17 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   time limit is the one it was registered with (register_env_triggers' ``executor_timeout_seconds``), and one
   trigger's replies run side by side (``contact_replies_in_parallel``). What comes due in the same minute wakes the
   agent once.
-- When the task's clock is in work mode (sync_env_clock or set_env_clock_rate with ``clock_mode: "work"``, FD-7183),
+- When the task's clock is in fixed mode (sync_env_clock or set_env_clock_rate with ``clock_mode: "fixed"``, FD-7183),
   task time passes as the agent works: the clock stays frozen and the gateway moves it on by a fixed charge for each
   tool call the agent makes inside its work window, so thinking and model latency cost nothing, and what that makes due
   lands before the call is answered. The step opens the window, naming the agent's role, around each of the agent's
   turns, nudges included, and closes it when the turn ends, so a user sim, a contact, a setup script or a verifier is
   never charged, nor the agent between its turns. Each turn's ``agent_turn_end`` (and ``nudge``) records what its work
-  took (``work``, the window's totals) beside the agent's ``output_tokens``, the record's ``counts["work_clock"]`` sums
-  it, ``settings["clock"]["work"]`` names the clock in work mode, and the judge reads each wake's, its nudge's included.
-  Work mode ended mid-run (a hook's set_rate, say) is logged once (``work_mode_off``) and no window is opened after.
+  took (``work``, the window's totals) beside the agent's ``output_tokens``, the record's ``counts["fixed_clock"]`` sums
+  it, ``settings["clock"]["fixed"]`` names the clock in fixed mode, and the judge reads each wake's, its nudge's included.
+  Fixed mode ended mid-run (a hook's set_rate, say) is logged once (``fixed_mode_off``) and no window is opened after.
   A window that can't be opened or closed ends the run as an infrastructure error (``WorkWindowError``): one left open
-  would charge calls made after the turn. More than one clock in work mode is refused at setup: their task times would
+  would charge calls made after the turn. More than one clock in fixed mode is refused at setup: their task times would
   drift apart.
 - The agent can schedule its own wake-ups (scheduled checks) when the run is multi-day, at least
   ``scheduled_check_min_interval`` apart; ``scheduled_checks`` turns them on or off whatever the run's length. A
@@ -567,8 +567,8 @@ class _Run:
         self.folded: Optional[dict] = None
         self.clock: dict = {}                  # the task's clock rate, and whether the step freezes it between turns
         self.clock_rates: list[tuple[Any, float]] = []  # (env, the task's rate) for each clock the step freezes
-        self.work_env: Any = None              # the clock in work mode, charging the agent's calls in its turns' windows
-        self.work_off = False                  # work mode ended there mid-run (logged once): no window is opened after
+        self.fixed_env: Any = None              # the clock in fixed mode, charging the agent's calls in its turns' windows
+        self.fixed_off = False                  # fixed mode ended there mid-run (logged once): no window is opened after
         self.turn_window: Optional[str] = None  # the work window of the turn in progress, while it is open
         self.turn_work: Optional[dict] = None  # what the last turn's work cost: calls charged, task seconds
         self.work_total = {"calls": 0, "virtual_seconds": 0.0}
@@ -830,14 +830,14 @@ class _Run:
         turns, so a slow contact reply or user sim read doesn't move the task's time. With clock/v1 ``set_rate``,
         which keeps the clock's marks (a re-arm with set_time, as sync_env_clock arms it, would re-anchor every
         relative or recurring time trigger); the task's rate is put back at the end. A clock already frozen (rate 0)
-        is left alone; a gateway without set_rate keeps running between turns, as the record says. A clock in work mode
+        is left alone; a gateway without set_rate keeps running between turns, as the record says. A clock in fixed mode
         (frozen, its gateway charging the agent's tool calls in its window) is the one each turn's window opens on
-        (``_configure_work``); more than one is refused, before any clock is touched."""
-        envs, work = [], []
+        (``_configure_fixed``); more than one is refused, before any clock is touched."""
+        envs, fixed = [], []
         for env in await self._armed():
             state = await _call(env, EXT_CLOCK_URI, "state")
-            if (state.get("work") or {}).get("on"):
-                work.append((env, state["work"]))
+            if (state.get("fixed") or {}).get("on"):
+                fixed.append((env, state["fixed"]))
             rate = float(state.get("virtual_seconds_per_real_second") or 0)
             if rate <= 0:
                 continue
@@ -847,17 +847,17 @@ class _Run:
                 continue
             self.clock_rates.append((env, rate))
             envs.append({"env_id": env.env_id, "rate": rate, "frozen_between_turns": True})
-        if len(work) > 1:
+        if len(fixed) > 1:
             self.clock_rates = []
-            raise ValueError(f"always_on: work mode is on at more than one env's clock "
-                             f"({', '.join(env.env_id for env, _ in work)}), each charged the agent's tool calls: their "
-                             "task times would drift apart and no total would match either; put one clock in work mode")
+            raise ValueError(f"always_on: fixed mode is on at more than one env's clock "
+                             f"({', '.join(env.env_id for env, _ in fixed)}), each charged the agent's tool calls: their "
+                             "task times would drift apart and no total would match either; put one clock in fixed mode")
         if self.clock_rates:
             self.undo.append(("the clock's rate", lambda: self._clock_runs(True)))
             await self._clock_runs(False)
         self.clock = {"envs": envs}
-        if work:
-            self._configure_work(*work[0])
+        if fixed:
+            self._configure_fixed(*fixed[0])
 
     async def _clock_runs(self, running: bool) -> None:
         """Run each clock the step freezes at the task's rate (``running``), or freeze it."""
@@ -865,48 +865,48 @@ class _Run:
             await _call(env, EXT_CLOCK_URI, "set_rate", {"virtual_seconds_per_real_second": rate if running else 0},
                         attempts=3)
 
-    def _configure_work(self, env, block: dict) -> None:
-        """The clock in work mode (``env``, its state's work block): the gateway charges the agent's tool calls while a
-        window naming its role is open (clock/v1 work, FD-7183), so each turn opens one and records what it charged."""
-        self.work_env = env
-        self.clock["work"] = {"seconds_per_call": block.get("seconds_per_call"), "envs": [env.env_id]}
+    def _configure_fixed(self, env, block: dict) -> None:
+        """The clock in fixed mode (``env``, its state's fixed block): the gateway charges the agent's tool calls while a
+        window naming its role is open (clock/v1 fixed, FD-7183), so each turn opens one and records what it charged."""
+        self.fixed_env = env
+        self.clock["fixed"] = {"seconds_per_call": block.get("seconds_per_call"), "envs": [env.env_id]}
 
     async def _open_window(self) -> None:
-        """Open the turn's work window, naming the agent's role, on the clock in work mode: ``turn_window``. Work mode
+        """Open the turn's work window, naming the agent's role, on the clock in fixed mode: ``turn_window``. Fixed mode
         ended there since (409) is logged once, and the turn's work takes no task time; another failure ends the run
         (WorkWindowError)."""
-        if self.work_env is None or self.work_off:
+        if self.fixed_env is None or self.fixed_off:
             return
         window = f"{self.step.id}:wake-{self.wakes}:{uuid.uuid4().hex[:8]}"
         try:
-            await _call(self.work_env, EXT_CLOCK_URI, "open_work_window", {"window": window, "roles": [self.recipient]},
+            await _call(self.fixed_env, EXT_CLOCK_URI, "open_work_window", {"window": window, "roles": [self.recipient]},
                         answers=(409,))
         except httpx.HTTPStatusError as e:
             if e.response.status_code != 409:
                 raise WorkWindowError(f"always_on: wake {self.wakes}: opening the agent's work window on "
-                                      f"{self.work_env.env_id} failed (HTTP {e.response.status_code})") from e
-            self._work_mode_off()
+                                      f"{self.fixed_env.env_id} failed (HTTP {e.response.status_code})") from e
+            self._fixed_mode_off()
             return
         except Exception as e:
             raise WorkWindowError(f"always_on: wake {self.wakes}: opening the agent's work window on "
-                                  f"{self.work_env.env_id} failed: {type(e).__name__}: {e}") from e
+                                  f"{self.fixed_env.env_id} failed: {type(e).__name__}: {e}") from e
         self.turn_window = window
 
     async def _close_window(self, failed: Optional[BaseException] = None) -> None:
         """Close the turn's work window: what it charged, in ``turn_work`` and the run's ``work_total``. Within a short
         budget, so a struggling gateway can't stall the turn's cleanup. Fails closed: a window that can't be closed
         would charge whoever calls with the agent's role after the turn, so the run ends with WorkWindowError, the
-        turn's own error (``failed``) named in it; a run being cancelled stays cancelled, the failure logged. Work mode
-        found ended is logged once (``_work_mode_off``)."""
+        turn's own error (``failed``) named in it; a run being cancelled stays cancelled, the failure logged. Fixed mode
+        found ended is logged once (``_fixed_mode_off``)."""
         window, self.turn_window = self.turn_window, None
         if window is None:
             return
         try:
-            answer = await _call(self.work_env, EXT_CLOCK_URI, "close_work_window", {"window": window}, attempts=2,
+            answer = await _call(self.fixed_env, EXT_CLOCK_URI, "close_work_window", {"window": window}, attempts=2,
                                  timeout=10) or {}
         except Exception as e:
             error = WorkWindowError(
-                f"always_on: wake {self.wakes}: closing the agent's work window on {self.work_env.env_id} failed "
+                f"always_on: wake {self.wakes}: closing the agent's work window on {self.fixed_env.env_id} failed "
                 f"({type(e).__name__}: {e}): it may still charge calls made after the turn, so the run is not graded"
                 + (f"; the turn itself had failed ({type(failed).__name__}: {failed})" if failed is not None else ""))
             if isinstance(failed, asyncio.CancelledError):
@@ -919,21 +919,21 @@ class _Run:
         self.turn_work = work
         self.work_total = {"calls": self.work_total["calls"] + work["calls"],
                            "virtual_seconds": round(self.work_total["virtual_seconds"] + work["virtual_seconds"], 3)}
-        if not (answer.get("work") or {}).get("on", True):
-            self._work_mode_off()
+        if not (answer.get("fixed") or {}).get("on", True):
+            self._fixed_mode_off()
 
-    def _work_mode_off(self) -> None:
-        """Work mode ended on the clock mid-run (a hook's set_rate, say): logged once, so the turns after report no
+    def _fixed_mode_off(self) -> None:
+        """Fixed mode ended on the clock mid-run (a hook's set_rate, say): logged once, so the turns after report no
         work rather than none done."""
-        if not self.work_off:
-            self.work_off = True
-            self.log("work_mode_off", env_id=self.work_env.env_id, wake=self.wakes)
-            logger.warning(f"always_on: wake {self.wakes}: the clock of {self.work_env.env_id} left work mode; the "
+        if not self.fixed_off:
+            self.fixed_off = True
+            self.log("fixed_mode_off", env_id=self.fixed_env.env_id, wake=self.wakes)
+            logger.warning(f"always_on: wake {self.wakes}: the clock of {self.fixed_env.env_id} left fixed mode; the "
                            "agent's work takes no task time from here")
 
     async def _agent_turn(self, parts: list[dict], msg_id: str, record) -> AgentTurn:
         """One turn of the agent on ``parts``: the task's clock runs at its rate while the agent works, and is frozen
-        again after; a clock in work mode stays frozen, moved on by the agent's tool calls inside the turn's work
+        again after; a clock in fixed mode stays frozen, moved on by the agent's tool calls inside the turn's work
         window, closed once the clock is frozen, and what they took is read from it. The turn's usage is recorded as its
         reply arrives, before the clock is frozen. The agent's task id for the turn is ``turn_task_id`` once it accepts
         the message."""
@@ -1765,7 +1765,7 @@ class _Run:
         return kept
 
     def _work_fields(self, term: Optional[protocol.TerminalResponse] = None) -> dict:
-        """What a turn's end records of its cost: the output tokens its agent reported, and with a clock in work mode what
+        """What a turn's end records of its cost: the output tokens its agent reported, and with a clock in fixed mode what
         its work took (``work``: calls charged, task seconds)."""
         tokens = term.usage.output_tokens if term is not None and term.usage is not None else None
         return {**({"output_tokens": tokens} if tokens is not None else {}),
@@ -2255,8 +2255,8 @@ class _Run:
                                              and e.get("stay_quiet_calls"))
         if step.continue_after_wake_limit:
             counts["cut_off_wakes"] = len(self.cut_offs)
-        if self.work_env is not None:
-            counts["work_clock"] = dict(self.work_total)  # the agent's tool calls charged, and the task time they took
+        if self.fixed_env is not None:
+            counts["fixed_clock"] = dict(self.work_total)  # the agent's tool calls charged, and the task time they took
         record = {"step_id": step.id, "end_reason": self.end_reason, "end_note": self.end_note,
                   "reached_scheduled_end": self.end_reason in SCHEDULED_ENDS, "error": self.error,
                   "error_type": self.error_type, "error_code": self.error_code, "counts": counts,
