@@ -13,6 +13,8 @@ their modification times, which stay real, would take a fresh file for one as ol
 Non-advertisers are skipped when tolerate_missing_sync_time (default True), and websites always. Place right
 before prompt_agent so the virtual timeline starts at agent-start; when setup needs the clock armed, arm it at rate 0
 and start it with set_env_clock_rate right before prompt_agent.
+With clock_mode "work" (``clock_mode.py``), the clock is armed frozen and the gateway's work mode turned on, so each
+tool call the agent makes moves task time on by a fixed charge; a nonzero rate with it is an error.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from agent_env.env.gateway.constants import EXT_CLOCK_URI
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.clock_mode import clock_mode_rate, require_work, start_work
 from agent_env.task_step.task_steps.deploy_agent import bound_deployment
 
 if TYPE_CHECKING:
@@ -76,7 +79,7 @@ class SyncEnvClockTaskStep(TaskStep):
         version: Optional[int],
         env_id: str,
         virtual_time: str,
-        virtual_seconds_per_real_second: float = 1.0,
+        virtual_seconds_per_real_second: Optional[float] = None,
         tolerate_missing_sync_time: bool = True,
         env_step_id: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
@@ -85,9 +88,14 @@ class SyncEnvClockTaskStep(TaskStep):
         timezone: Optional[str] = None,
         require_agent_clock: bool = False,
         agent_clock: bool = False,
+        clock_mode: Optional[str] = None,
     ):
-        """virtual_seconds_per_real_second = clock speed (1.0 real time, 0 frozen, 86400 cap =
+        """virtual_seconds_per_real_second = clock speed (1.0 real time, the default, 0 frozen, 86400 cap =
         1 real s -> 1 virtual day). For ~V virtual seconds over an ~R-real-second task, pass V/R.
+
+        clock_mode = unset, the default, for a clock that runs at its rate, as it always has; "work" for work mode: the
+        clock frozen (rate 0, the rate's default in it; any other rate is an error) and moved on by a fixed charge for
+        each tool call the agent makes (``clock_mode.py``).
 
         timezone = optional IANA name. Unset keeps today's behaviour. Set, a wall-clock virtual_time is local time in
         that zone, the gateway's clock is armed in it, so its get_time answers in it too, and every synced server is
@@ -105,7 +113,8 @@ class SyncEnvClockTaskStep(TaskStep):
         self.env_id = env_id
         self.env_step_id = env_step_id
         self.virtual_time = virtual_time
-        self.virtual_seconds_per_real_second = virtual_seconds_per_real_second
+        self.virtual_seconds_per_real_second = clock_mode_rate(self.type, clock_mode, virtual_seconds_per_real_second, 1.0)
+        self.clock_mode = clock_mode
         self.tolerate_missing_sync_time = tolerate_missing_sync_time
         self.require_agent_clock = require_agent_clock
         self.agent_clock = agent_clock or require_agent_clock
@@ -127,6 +136,8 @@ class SyncEnvClockTaskStep(TaskStep):
             base["require_agent_clock"] = True
         if self.agent_clock:
             base["agent_clock"] = True
+        if self.clock_mode is not None:
+            base["clock_mode"] = self.clock_mode
         return base
 
     @classmethod
@@ -136,12 +147,13 @@ class SyncEnvClockTaskStep(TaskStep):
             env_id=data["env_id"],
             env_step_id=data.get("env_step_id"),
             virtual_time=data["virtual_time"],
-            virtual_seconds_per_real_second=data.get("virtual_seconds_per_real_second", 1.0),
+            virtual_seconds_per_real_second=data.get("virtual_seconds_per_real_second"),
             tolerate_missing_sync_time=data.get("tolerate_missing_sync_time", True),
             timeout_seconds=data.get("timeout_seconds", 30),
             timezone=data.get("timezone"),
             require_agent_clock=data.get("require_agent_clock", False),
             agent_clock=data.get("agent_clock", False),
+            clock_mode=data.get("clock_mode"),
         )
 
     async def _backing_servers(self, deployed) -> list[BackingServer]:
@@ -156,6 +168,8 @@ class SyncEnvClockTaskStep(TaskStep):
         deployed = bound_deployment(context, self.env_id, env_step_id=self.env_step_id, step_id=self.id)
         if deployed is None:
             raise StepContextError(f"Env '{self.env_id}' not found in context.deployed_envs")
+        if self.clock_mode is not None:
+            require_work(deployed, self.env_id)
         try:
             await deployed.invoke(EXT_CLOCK_URI, "set_time",
                                   {"virtual_time": self.armed_virtual_time, "virtual_seconds_per_real_second": self.virtual_seconds_per_real_second,
@@ -172,6 +186,7 @@ class SyncEnvClockTaskStep(TaskStep):
                                    "deploy it in a multi env, whose gateway it follows") from e
         state = await deployed.invoke(EXT_CLOCK_URI, "state", timeout=self.timeout_seconds)
         env_get_time_url = state.get("env_get_time_url")
+        work = await start_work(deployed, self.env_id, self.timeout_seconds) if self.clock_mode is not None else None
         if self.timezone is not None and state.get("time_zone") != self.timezone:
             logger.warning(f"sync_env_clock env={self.env_id}: its gateway's clock didn't take time zone "
                            f"{self.timezone!r}, so get_time answers agents in UTC alone; a gateway image from before "
@@ -202,8 +217,11 @@ class SyncEnvClockTaskStep(TaskStep):
         if self.timezone is not None:
             configuration.update(timezone=self.timezone, armed_at=self.armed_virtual_time,
                                  get_time_zone=state.get("time_zone"))
+        if self.clock_mode is not None:
+            configuration.update(clock_mode=self.clock_mode, work=work)
         context.metadata.setdefault("clock_configurations", []).append(configuration)
-        logger.info(f"sync_env_clock env={self.env_id}: armed rate={self.virtual_seconds_per_real_second}; "
+        mode = f" in {self.clock_mode} mode" if self.clock_mode else ""
+        logger.info(f"sync_env_clock env={self.env_id}: armed rate={self.virtual_seconds_per_real_second}{mode}; "
                     f"synced={[s['service'] for s in synced]} skipped={[s['service'] for s in skipped]} "
                     f"agents={[(a['agent'], a['synced']) for a in agents]}")
         if not synced:

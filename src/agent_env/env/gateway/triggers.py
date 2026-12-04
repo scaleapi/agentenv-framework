@@ -63,6 +63,8 @@ _DROP = object()  # an unresolved `${x?}` used as a whole value: drop the key / 
 _VIRTUAL_RECHECK_S = 5.0
 # The clock's resolution: virtual times are microseconds.
 _VIRTUAL_RESOLUTION_S = 1e-6
+# Real seconds between looks at the fires settle_due waits for, to see one start waiting on a later task time.
+_SETTLE_POLL_S = 0.02
 # Seconds an executor call waits to connect, and for a task poll's answer.
 _EXECUTOR_HTTP_TIMEOUT_S = 30.0
 # An allowlist, not a size bound: identifier/metadata keys only, since bodies and addresses are PII.
@@ -1105,6 +1107,11 @@ class TriggerEngine:
     def _executor_roles(self) -> set[str]:
         return {e["role"] for e in self._executors.values()}
 
+    def agent_roles(self) -> set[str]:
+        """The agent's roles: those whose calls provoke triggers (watch_roles, ``default`` before any registration) less
+        every executor's, as ``_provoked_by`` reads them. Work mode charges calls by these alone (work_clock.py)."""
+        return (self._watch_roles if self._config_set else {DEFAULT_ROLE}) - self._executor_roles
+
     def _mark_detected(self, tid: str, trig: dict, provoking: dict, ctx: dict | None = None) -> asyncio.Task | None:
         ctx = ctx if ctx is not None else {}
         since = self._gw._clock.elapsed()  # a delay runs from the provoking call, not from when its turn comes
@@ -1186,6 +1193,42 @@ class TriggerEngine:
         _VIRTUAL_RECHECK_S real seconds (minutes of virtual time) late."""
         self._clock_moved.set()
         self._clock_moved = asyncio.Event()
+
+    async def settle_due(self, tids: list[str], timeout_s: float) -> list[str]:
+        """Wait, up to ``timeout_s`` real seconds, until no fire of the triggers ``tids`` (the ones a clock advance made
+        due) is at work: each has ended, or waits on a task time still ahead (a delay, its executor's hours), which only
+        more task time reaches. Work mode holds a call's answer on it, so the agent's next call sees what they
+        did. The ids still at work when it gave up."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        tids = list(dict.fromkeys(tids))
+        while True:
+            busy = [tid for tid in tids if self._at_work(tid)]
+            left = deadline - loop.time()
+            if not busy or left <= 0:
+                return busy
+            # A fire ending wakes this; one starting to wait sets nothing to wake on, so it is polled.
+            tasks = {t for tid in busy for t in self._fire_tasks(self._triggers[tid]) if not t.done()}
+            pause = min(left, _SETTLE_POLL_S)
+            if tasks:
+                await asyncio.wait(tasks, timeout=pause, return_when=asyncio.FIRST_COMPLETED)
+            else:
+                await asyncio.sleep(pause)
+
+    def _at_work(self, tid: str) -> bool:
+        """Whether a fire of trigger ``tid`` is at work: more fires running than waiting on a task time ahead."""
+        trig = self._triggers.get(tid)
+        if trig is None or not trig["running"]:
+            return False
+        now = self._gw._clock.now()
+        ahead = sum(1 for w in trig["waits"].values()
+                    if now is not None and (at := self._wait_resumes(w)) is not None
+                    and (at - now).total_seconds() >= _VIRTUAL_RESOLUTION_S)
+        return trig["running"] > ahead
+
+    @staticmethod
+    def _fire_tasks(trig: dict) -> list[asyncio.Task]:
+        return [t for t in [trig["task"], *trig["alongside"]] if t is not None]
 
     def _resolve_first_mark(self, trig: dict, now: datetime) -> None:
         """Stamp the first mark for a non-anchored time-trigger; event-anchored ones wait for _resolve_dependents."""

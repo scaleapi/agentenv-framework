@@ -117,6 +117,7 @@ from .triggers import TriggerEngine, TriggerError
 from .notifications import CHECK_TOOL_NAMES, NotificationError, Notifications, build_check_tools
 from .user_chat import MESSAGE_USER_TOOL_NAME, UserChat, UserChatError, build_user_chat_tool
 from .user_chat import STAY_QUIET_TOOL_NAME, build_stay_quiet_tool
+from .work_clock import HOLD_SECONDS, WorkClock, parse_work_body
 
 logger = logging.getLogger(__name__)
 
@@ -285,6 +286,7 @@ class Gateway:
             )
         self._clock = Clock()
         self._clock_followers = ClockFollowers(lambda: self._clock, clock_followers or {})
+        self._work_clock = WorkClock(lambda: self._trigger_engine.agent_roles())
         self._notifications = Notifications(lambda: self._clock)
         self._user_chat = UserChat(lambda: self._clock)
         self._env_get_time_url_cache: str | None = None
@@ -406,14 +408,16 @@ class Gateway:
                 state = self._clock.set_time(body.get("virtual_time"), body.get("virtual_seconds_per_real_second"),
                                              body.get("time_zone"))
                 self._register_get_time_tool()
-                return state
+                return self._out_of_work_mode(state)
 
             return await self._clock_write(request, arm)
 
         @self._mcp.custom_route("/clock/set-rate", methods=["PUT"])
         async def clock_set_rate(request: Request) -> Response:
-            return await self._clock_write(
-                request, lambda body: self._clock.set_rate(body.get("virtual_seconds_per_real_second")))
+            def rate(body: dict) -> dict:
+                return self._out_of_work_mode(self._clock.set_rate(body.get("virtual_seconds_per_real_second")))
+
+            return await self._clock_write(request, rate)
 
         @self._mcp.custom_route("/clock/advance", methods=["PUT"])
         async def clock_advance(request: Request) -> Response:
@@ -423,9 +427,28 @@ class Gateway:
         async def clock_clear(request: Request) -> Response:
             def disarm(body: dict) -> dict:
                 self._unregister_get_time_tool()
-                return self._clock.clear()
+                return self._out_of_work_mode(self._clock.clear())
 
             return await self._clock_write(request, disarm, body_optional=True)
+
+        @self._mcp.custom_route("/clock/work", methods=["PUT"])
+        async def clock_work(request: Request) -> Response:
+            # A mode, not a clock change: the clock's version stays, and no follower is waited for.
+            try:
+                body = await request.json()
+            except Exception:
+                return self._json_response({"ok": False, "error": "Invalid JSON body"}, 400)
+            try:
+                on = parse_work_body(body)
+                if on and not self._clock.armed:
+                    raise ClockError("work mode moves the clock, which is not armed: set_time first")
+                if on and self._clock.rate:
+                    raise ClockError(f"work mode runs the clock at rate 0, and it runs at {self._clock.rate:g}: "
+                                     "set_rate 0 first")
+            except ClockError as e:
+                return self._json_response({"ok": False, "error": str(e)}, 400)
+            self._work_clock.on = on
+            return self._json_response({"ok": True, "work": self._work_clock.state()}, 200)
 
         @self._mcp.custom_route(CLOCK_WATCH_PATH, methods=["GET"])
         async def clock_watch(request: Request) -> Response:
@@ -472,7 +495,8 @@ class Gateway:
             st = self._clock.state()
             if st.get("armed"):
                 st["env_get_time_url"] = await self._env_get_time_url()
-            return self._json_response({**st, "followers": self._clock_followers.state()}, 200)
+            return self._json_response({**st, "work": self._work_clock.state(),
+                                        "followers": self._clock_followers.state()}, 200)
 
         async def _notifications_write(request: Request, method) -> Response:
             try:
@@ -812,11 +836,14 @@ class Gateway:
                 raise ToolError(f"Tool '{name}' is disabled for role '{role}'")
             native = name not in self._tool_server_urls
             event_id = await self._log_native_tool_call(name, arguments, role) if native else None
+            started = time.monotonic()
             result = await original_call_tool(name, arguments, context=context, convert_result=convert_result)
+            call_real_s = time.monotonic() - started
             if native:
                 await self._log_native_tool_result(event_id, result)
             barrier_tasks, barrier_timeout_s = self._fire_triggers(role, name, arguments, result)
             await self._await_barriers(barrier_tasks, barrier_timeout_s)
+            await self._charge_work(role, name, call_real_s)
             return result
 
         tm.list_tools = filtered_list_tools
@@ -849,6 +876,50 @@ class Gateway:
                                        "at": "provoking_call", "trigger_ids": trigger_ids, "timeout_s": timeout})
         except Exception:
             logger.exception("Awaiting trigger barriers failed (fail-open)")
+
+    def _out_of_work_mode(self, state: dict) -> dict:
+        """A set_time, set_rate or clear leaves work mode (work_clock.py): the clock runs as that write set it."""
+        self._work_clock.on = False
+        return state
+
+    async def _charge_work(self, role: str, name: str, call_real_s: float) -> None:
+        """Work mode's charge for an answered tool call (work_clock.py), made once its barriers have settled: the clock
+        moved on by the call's cost, then the answer held until the time triggers that made due have landed, up to
+        HOLD_SECONDS. Recorded in the trajectory (``work_clock_charge``: the virtual time before and after, what came
+        due, how long the answer was held, what was still running, and the call's own real seconds), or as
+        ``work_clock_skipped`` when the clock can't be moved. Fail-open: a charge that fails never fails the call."""
+        try:
+            seconds = self._work_clock.cost(role, name)
+            if seconds is None:
+                return
+            charge = {"source": "work_clock", "tool": name, "role": role, "seconds": seconds}
+            before: dict = {}
+
+            def advance() -> dict:
+                before["at"] = self._clock.now()
+                return self._clock.advance_by(seconds)
+
+            try:
+                if not self._clock.armed:
+                    raise ClockError("the clock is not armed")
+                state, _ = await self._change_clock(advance)
+            except ClockError as e:
+                await self._log_event({"event_type": "work_clock_skipped", **charge, "reason": str(e)})
+                return
+            self._work_clock.record(role, seconds)
+            due = list(state.get("due") or [])
+            held_from = time.monotonic()
+            still_running = await self._trigger_engine.settle_due(due, HOLD_SECONDS) if due else []
+            held_s = time.monotonic() - held_from
+            if still_running:
+                logger.warning(f"work mode: fire(s) {still_running} still running after {HOLD_SECONDS:g}s; "
+                               "answering the call")
+            await self._log_event({"event_type": "work_clock_charge", **charge,
+                                   "virtual_time_before": _iso(before["at"]), "virtual_time_after": state["virtual_time"],
+                                   "due": due, "held_s": round(held_s, 3), "still_running": still_running,
+                                   "call_real_s": round(call_real_s, 3)})
+        except Exception:
+            logger.exception(f"Work mode charge for '{name}' failed (fail-open)")
 
     async def _clock_write(self, request: Request, change, *, body_optional: bool = False) -> Response:
         """A clock write route: its JSON object body (none at all when ``body_optional``) applied by ``change`` through
@@ -1455,12 +1526,14 @@ class Gateway:
         try:
             async with self._tool_call_guard():
                 changelog_before = self._query_changelog_id()
+                started = time.monotonic()
                 try:
                     result = await self._call_child_tool(server_url, tool_name, arguments, caller=Caller(role=role),
                                                          report=True)
                 except Exception as e:
                     await self._log_failed_call(tool_call_event_id, changelog_before, e, **source)
                     raise
+                call_real_s = time.monotonic() - started
                 changelog_id = self._query_changelog_id()
 
             await self._log_event({
@@ -1473,6 +1546,8 @@ class Gateway:
             })
             barrier_tasks, barrier_timeout_s = self._fire_triggers(role, tool_name, arguments, result)
             await self._await_barriers(barrier_tasks, barrier_timeout_s)
+            if source == _STEP_API:  # a post-turn hook's call is the harness's, never the agent's work
+                await self._charge_work(role, tool_name, call_real_s)
             response_data = result.model_dump(mode="json", exclude_none=True)
             response_data["changelog_id"] = changelog_id
             return self._json_response(response_data, 200)
@@ -1499,10 +1574,12 @@ class Gateway:
             async with self._tool_call_guard():
                 # bound as the MCP path binds it, so a tool that acts for its caller (schedule_check) reads the role
                 token = Caller(role=role, session=Caller.current().session).bind()
+                started = time.monotonic()
                 try:
                     result = await tool.run(arguments)
                 finally:
                     Caller.reset(token)
+                call_real_s = time.monotonic() - started
                 changelog_id = self._query_changelog_id()
             if isinstance(result, CallToolResult):
                 response_data = result.model_dump(mode="json", exclude_none=True)
@@ -1519,6 +1596,8 @@ class Gateway:
             })
             barrier_tasks, barrier_timeout_s = self._fire_triggers(role, tool_name, arguments, result)
             await self._await_barriers(barrier_tasks, barrier_timeout_s)
+            if source == _STEP_API:
+                await self._charge_work(role, tool_name, call_real_s)
             response_data["changelog_id"] = changelog_id
             return self._json_response(response_data, 200)
         except Exception as e:

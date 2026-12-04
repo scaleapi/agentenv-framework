@@ -34,6 +34,13 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   time limit is the one it was registered with (register_env_triggers' ``executor_timeout_seconds``), and one
   trigger's replies run side by side (``contact_replies_in_parallel``). What comes due in the same minute wakes the
   agent once.
+- When the task's clock is in work mode (sync_env_clock or set_env_clock_rate with ``clock_mode: "work"``, FD-7183),
+  task time passes as the agent works: the clock stays frozen and the gateway moves it on by a fixed charge for each
+  tool call the agent makes, so thinking and model latency cost nothing, and what that makes due lands before the call
+  is answered. The step only reports it, as the gateway's ``/clock/state`` says: each turn's ``agent_turn_end`` records
+  what its work took (``work``) beside the agent's ``output_tokens``, the record's ``counts["work_clock"]`` sums it,
+  ``settings["clock"]["work"]`` names the clocks in work mode, and the judge reads each wake's. The agent's role must be
+  one the gateway charges (``work.roles``: a role its triggers watch, and no executor's), else the run fails at setup.
 - The agent can schedule its own wake-ups (scheduled checks) when the run is multi-day, at least
   ``scheduled_check_min_interval`` apart; ``scheduled_checks`` turns them on or off whatever the run's length. A
   check's wake counts toward ``max_wakes``.
@@ -553,6 +560,10 @@ class _Run:
         self.folded: Optional[dict] = None
         self.clock: dict = {}                  # the task's clock rate, and whether the step freezes it between turns
         self.clock_rates: list[tuple[Any, float]] = []  # (env, the task's rate) for each clock the step freezes
+        self.work_envs: list = []              # the clocks in work mode, each charging the agent's tool calls
+        self.work_seen: Optional[dict] = None  # what they had charged the agent when last read: calls, task seconds
+        self.turn_work: Optional[dict] = None  # what the last turn's work cost: calls charged, task seconds
+        self.work_total = {"calls": 0, "virtual_seconds": 0.0}
         self.undo: list[tuple[str, Any]] = []  # (what, coroutine function): the gateway settings to put back at the end
         self.rules_in_system_prompt = False   # whether the agent took the rules in its system prompt
         self.turn_task_id: Optional[str] = None  # the agent's A2A task for the turn in progress, once it accepted it
@@ -811,10 +822,13 @@ class _Run:
         turns, so a slow contact reply or user sim read doesn't move the task's time. With clock/v1 ``set_rate``,
         which keeps the clock's marks (a re-arm with set_time, as sync_env_clock arms it, would re-anchor every
         relative or recurring time trigger); the task's rate is put back at the end. A clock already frozen (rate 0)
-        is left alone; a gateway without set_rate keeps running between turns, as the record says."""
-        envs = []
+        is left alone; a gateway without set_rate keeps running between turns, as the record says. A clock in work mode
+        (frozen, its gateway charging the agent's tool calls) is reported on (``_configure_work``)."""
+        envs, work = [], []
         for env in await self._armed():
             state = await _call(env, EXT_CLOCK_URI, "state")
+            if (state.get("work") or {}).get("on"):
+                work.append((env, state["work"]))
             rate = float(state.get("virtual_seconds_per_real_second") or 0)
             if rate <= 0:
                 continue
@@ -828,6 +842,9 @@ class _Run:
             self.undo.append(("the clock's rate", lambda: self._clock_runs(True)))
             await self._clock_runs(False)
         self.clock = {"envs": envs}
+        if work:
+            self._configure_work(work)
+            self.work_seen = await self._work_totals()
 
     async def _clock_runs(self, running: bool) -> None:
         """Run each clock the step freezes at the task's rate (``running``), or freeze it."""
@@ -835,12 +852,54 @@ class _Run:
             await _call(env, EXT_CLOCK_URI, "set_rate", {"virtual_seconds_per_real_second": rate if running else 0},
                         attempts=3)
 
+    def _configure_work(self, work: list[tuple[Any, dict]]) -> None:
+        """Report on the clocks in work mode (each ``(env, its state's work block)``): the agent's tool calls move them on,
+        charged by the gateway (clock/v1 work, FD-7183), so each turn records what its work took. Refuses a run whose
+        agent's role a clock in work mode doesn't charge, which would take no task time for its work."""
+        uncounted = [env.env_id for env, block in work if self.recipient not in (block.get("roles") or [])]
+        if uncounted:
+            raise ValueError(f"always_on: the clock of {', '.join(uncounted)} is in work mode, which charges the tool "
+                             f"calls of the roles its triggers watch, and the agent's role {self.recipient!r} is not "
+                             "one: register its triggers with watch_roles naming it")
+        self.work_envs = [env for env, _ in work]
+        self.clock["work"] = {"seconds_per_call": work[0][1].get("seconds_per_call"),
+                              "envs": [env.env_id for env in self.work_envs]}
+
+    async def _work_totals(self) -> dict:
+        """What the clocks in work mode have charged the agent's role so far, summed: calls, task seconds."""
+        total = {"calls": 0, "virtual_seconds": 0.0}
+        for env in self.work_envs:
+            mine = (((await _call(env, EXT_CLOCK_URI, "state")).get("work") or {}).get("by_role") or {}).get(
+                self.recipient) or {}
+            total["calls"] += mine.get("calls", 0)
+            total["virtual_seconds"] += mine.get("virtual_seconds", 0.0)
+        return total
+
+    async def _work_done(self) -> None:
+        """What the agent's work took since it was last read, the turn just ended's: in ``turn_work`` and the run's
+        ``work_total``. A late call of an earlier turn cut off counts here. A failed read is logged, not raised."""
+        if self.work_seen is None:
+            return
+        try:
+            now = await self._work_totals()
+        except Exception as e:
+            logger.warning(f"always_on: reading what the agent's work took failed: {e}")
+            return
+        work = {"calls": now["calls"] - self.work_seen["calls"],
+                "virtual_seconds": round(now["virtual_seconds"] - self.work_seen["virtual_seconds"], 3)}
+        self.work_seen = now
+        self.turn_work = work
+        self.work_total = {"calls": self.work_total["calls"] + work["calls"],
+                           "virtual_seconds": round(self.work_total["virtual_seconds"] + work["virtual_seconds"], 3)}
+
     async def _agent_turn(self, parts: list[dict], msg_id: str, record) -> AgentTurn:
         """One turn of the agent on ``parts``: the task's clock runs at its rate while the agent works, and is frozen
-        again after. The turn's usage is recorded as its reply arrives, before the clock is frozen. The agent's task id
-        for the turn is ``turn_task_id`` once it accepts the message."""
+        again after; a clock in work mode stays frozen, moved on by the agent's tool calls, and what they took is read
+        after. The turn's usage is recorded as its reply arrives, before the clock is frozen. The agent's task id for
+        the turn is ``turn_task_id`` once it accepts the message."""
         step = self.step
         self.turn_task_id = None
+        self.turn_work = None
 
         def accepted(task_id: str) -> None:
             self.turn_task_id = task_id
@@ -861,7 +920,10 @@ class _Run:
             self.usage.turn(ModelRole.SOLVER, turn.reply)
             return turn
         finally:
-            await self._clock_runs(False)
+            try:
+                await self._work_done()
+            finally:
+                await self._clock_runs(False)
 
     async def _stopped_at_time_limit(self, error: TimeoutError) -> Optional[dict]:
         """A turn that ran out of time, with continue_after_wake_limit on: its A2A task as the agent confirms it ended
@@ -1554,7 +1616,7 @@ class _Run:
             if ended is None:
                 state = self._no_answer(e, "wake")
                 self.log("agent_turn_end", n=self.wakes, state=state, real_seconds=round(time.time() - t, 1),
-                         **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
+                         **self._work_fields(), **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
             turn, stopped = self._stopped_turn(ended, f"agent turn timed out after {step.timeout_seconds}s: {e}")
         task_id, state, term = turn.task_id, turn.state, turn.reply
@@ -1571,7 +1633,8 @@ class _Run:
         self.log("agent_turn_end", n=self.wakes, state=str(state), virtual_time=_iso(ended),
                  virtual_seconds=round((ended - sent_at).total_seconds()), real_seconds=round(time.time() - t, 1),
                  tool_calls=term.tool_call_count, plain_reply=plain, messages_to_user=len(messages),
-                 trajectory_url=traj, **which, **extra, **({"cut_off": cut_off} if cut_off else {}))
+                 trajectory_url=traj, **which, **extra, **self._work_fields(term),
+                 **({"cut_off": cut_off} if cut_off else {}))
         self._sent(messages)
         if cut_off or _completed(state):
             self.failed_in_a_row = 0
@@ -1657,6 +1720,13 @@ class _Run:
             kept.append(part)
         return kept
 
+    def _work_fields(self, term: Optional[protocol.TerminalResponse] = None) -> dict:
+        """What a turn's end records of its cost: the output tokens its agent reported, and with a clock in work mode what
+        its work took (``work``: calls charged, task seconds)."""
+        tokens = term.usage.output_tokens if term is not None and term.usage is not None else None
+        return {**({"output_tokens": tokens} if tokens is not None else {}),
+                **({"work": self.turn_work} if self.turn_work is not None else {})}
+
     async def _nudge(self, closing: str) -> None:
         """The wake ended with closing text and neither message_user nor stay_quiet, so give the agent one more short
         turn with ``nudge_text``; record what the closing text was and what it did after."""
@@ -1678,7 +1748,7 @@ class _Run:
             if ended is None:
                 state = self._no_answer(e, "nudge")
                 self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
-                         state=state, outcome=state, real_seconds=round(time.time() - t, 1),
+                         state=state, outcome=state, real_seconds=round(time.time() - t, 1), **self._work_fields(),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
             turn, stopped = self._stopped_turn(ended, f"agent nudge turn timed out after {step.timeout_seconds}s: {e}")
@@ -1695,7 +1765,7 @@ class _Run:
         self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
                  state=str(state), outcome=outcome, messages_to_user=len(messages), stay_quiet_calls=len(quiet),
                  plain_reply_after=plain, tool_calls=term.tool_call_count, real_seconds=round(time.time() - t, 1),
-                 trajectory_url=traj, **which, **({"cut_off": cut_off} if cut_off else {}))
+                 trajectory_url=traj, **which, **self._work_fields(term), **({"cut_off": cut_off} if cut_off else {}))
         self._sent(messages, after_nudge=True)
         if cut_off or _completed(state):
             self.failed_in_a_row = 0
@@ -2141,6 +2211,8 @@ class _Run:
                                              and e.get("stay_quiet_calls"))
         if step.continue_after_wake_limit:
             counts["cut_off_wakes"] = len(self.cut_offs)
+        if self.work_envs:
+            counts["work_clock"] = dict(self.work_total)  # the agent's tool calls charged, and the task time they took
         record = {"step_id": step.id, "end_reason": self.end_reason, "end_note": self.end_note,
                   "reached_scheduled_end": self.end_reason in SCHEDULED_ENDS, "error": self.error,
                   "error_type": self.error_type, "error_code": self.error_code, "counts": counts,
@@ -2269,6 +2341,8 @@ def render_for_judge(record: dict) -> str:
         turn = turns.get(n) or {}
         sent = (turn.get("messages_to_user") or 0) + (nudges.get(n, {}).get("messages_to_user") or 0)
         calls = f" · {turn['tool_calls']} tool calls" if turn.get("tool_calls") is not None else ""
+        if (turn.get("work") or {}).get("virtual_seconds"):
+            calls += f" · its work took {_task_time_text(turn['work']['virtual_seconds'])} of task time"
         state = f" · its turn {turn['state']}" if turn.get("state") not in (None, "completed", "TaskState.completed") \
             else ""
         cut = turn.get("cut_off") or nudges.get(n, {}).get("cut_off")
@@ -2344,6 +2418,15 @@ async def _call(env, uri: str, method: str, params: Optional[dict] = None, *, at
                                f"{e}); retry {attempt + 1}/{attempts - 1}")
                 await asyncio.sleep(min(2 ** attempt, CALL_RETRY_MAX_SLEEP_SECONDS))
     raise last
+
+
+def _task_time_text(seconds: float) -> str:
+    """Task seconds in words for a judge: 45 s, 4.5 min, 1.2 h."""
+    if seconds < 60:
+        return f"{round(seconds, 1):g} s"
+    if seconds < 3600:
+        return f"{round(seconds / 60, 1):g} min"
+    return f"{round(seconds / 3600, 1):g} h"
 
 
 def _task_zone(us: dict, clocks: list[dict]) -> str:

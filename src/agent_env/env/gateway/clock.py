@@ -1,7 +1,8 @@
 """Wall-clock-derived virtual clock for the env gateway (urn:agentenv:clock/v1).
 
-Reads compute t0 + real_elapsed * rate, so virtual time advances on its own (independent of
-tool calls) and reads never mutate it. Off by default: an unarmed clock 404s.
+Reads compute t0 + real_elapsed * rate, so virtual time advances on its own and reads never
+mutate it; work mode (work_clock.py) can also move it on by a fixed charge per agent tool call
+(advance_by). Off by default: an unarmed clock 404s.
 """
 from __future__ import annotations
 
@@ -235,6 +236,25 @@ class Clock:
                 raise ClockError(f"advance only moves forward: {virtual_time!r} is before the current {_iso(current)}")
             self._ahead += jump
             self._lived += jump
+            self._count += 1
+        return self.state()
+
+    def advance_by(self, seconds) -> dict:
+        """Move the time on by ``seconds`` (a finite number, 0 or more) in one step, keeping t0, rate and generation as
+        advance does: work mode's charge for one tool call, so calls charged at once each add theirs."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            raise ClockError(f"seconds must be a number, got {type(seconds).__name__}")
+        # As in _parse_rate: only a float can be NaN or infinite, and math.isfinite on an int past a float's range raises.
+        if (isinstance(seconds, float) and not math.isfinite(seconds)) or seconds < 0:
+            raise ClockError(f"seconds must be a finite number, 0 or more, got {seconds}")
+        with self._lock:
+            if not self._armed or self._t0 is None:
+                raise ClockError("clock is not armed")
+            current = _advance(self._t0, (self._now() - self._anchor) * self._rate + self._ahead)
+            if seconds > (_MAX_T0 - current).total_seconds() - _OVERFLOW_HORIZON_S * self._rate:
+                raise ClockError(f"advancing {seconds:g} s at rate {self._rate:g} would overflow datetime near the max")
+            self._ahead += seconds
+            self._lived += seconds
             self._count += 1
         return self.state()
 
