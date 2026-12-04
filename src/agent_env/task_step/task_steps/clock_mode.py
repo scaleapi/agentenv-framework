@@ -169,10 +169,18 @@ async def _close_window(context, env, step_id: str, window: str, roles: list[str
                        "it charged until then")
 
 
+def work_window_failed(response) -> bool:
+    """Whether ``response`` was saved as its agent's work window failing (error_type infra_error,
+    ``WORK_WINDOW_ERROR_CODE``): the gateway's failure, not the agent's, so a verifier leaves the run ungraded
+    (``always_on.ended_on_infra_failure``) rather than scoring it 0 as any other failed prompt_agent turn."""
+    return response is not None and (response.error_type, response.error_code) == (INFRA_ERROR, WORK_WINDOW_ERROR_CODE)
+
+
 def _saved_as_infra(context, step_id: str, message: str) -> None:
     """The responses ``step_id`` saved, marked an infrastructure failure (error_type infra_error,
-    ``WORK_WINDOW_ERROR_CODE``) as prompt_agent marks its agent's own: what the agent said stands, but no verifier
-    checks it against a world its window may have moved on. An agent error the response had is kept in the message."""
+    ``WORK_WINDOW_ERROR_CODE``): what the agent said stands, but a verifier leaves it ungraded
+    (``work_window_failed``) rather than check it against a world its window may have moved on. An agent error the
+    response had is kept in the message."""
     for response in context.prompt_responses:
         if response.step_id != step_id:
             continue

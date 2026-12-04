@@ -20,6 +20,7 @@ from agent_env.task_step.context import (
     INFRA_ERROR,
     AgentTurnInfraError,
     DeployedAgent,
+    PromptResponse,
     StepContextError,
     TaskStepContext,
 )
@@ -31,6 +32,7 @@ from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
 from agent_env.task_step.task_steps.verifiers.agent_prompt_response_verifier import (
     AgentPromptResponseVerifierTaskStep,
 )
+from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep
 
 T0 = "2026-11-09T14:00:00Z"
 GATEWAY = "http://gateway.test"
@@ -520,10 +522,10 @@ async def test_prompt_agent_fails_as_infra_when_its_window_cant_be_closed(world,
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("local_stores")
-async def test_prompt_agent_whose_window_cant_be_closed_saves_its_response_as_an_infra_failure(world, monkeypatch):
+async def test_prompt_agent_whose_window_cant_be_closed_is_left_ungraded_by_its_verifiers(world, monkeypatch):
     """A task that goes on past the failed step (fail_task_on_error off) reaches its verifiers: the response the agent
-    gave is saved as an infrastructure failure (error_type infra_error), as an agent's own infra_error is, so no
-    verifier checks what it says."""
+    gave is saved as an infrastructure failure (error_type infra_error, error_code agent_env.work_window_failed), the
+    gateway's failure, not the agent's, so a verifier leaves the run ungraded rather than scoring it 0."""
     async def turn():
         await world.call(role="solver")
 
@@ -542,7 +544,36 @@ async def test_prompt_agent_whose_window_cant_be_closed_saves_its_response_as_an
                                                    criteria=[{"type": "response_contains", "needles": ["done"]}])
     await verifier.execute(context)
     checked = context.metadata["verifications"]["words"]
-    assert checked["score"] == 0 and [r["id"] for r in checked["results"]] == ["prompt_error"]
+    assert (checked["score"], checked["results"]) == (None, []) and "work_window" in checked["skipped"]
+    assert context.metadata["grades"]["check"]["verifier_status"] == "skipped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_code,ungraded", [("agent_env.work_window_failed", True), ("psi.gateway", False)],
+                         ids=["its window failed", "another infra error"])
+async def test_a_prompt_agent_response_whose_window_failed_is_left_ungraded_and_another_infra_error_scores_0(
+        error_code, ungraded):
+    """Only a prompt_agent response saved as its agent's work window failing is left ungraded, by the response check
+    and the judge alike; any other infra_error a prompt_agent turn ended on still scores 0 unchecked (a prompt_error
+    row), as it always has."""
+    def context() -> TaskStepContext:
+        return TaskStepContext(prompt_responses=[PromptResponse(
+            prompt_id="p1", response="done", prompt_text="do it", step_id="solve", error_type=INFRA_ERROR,
+            error_code=error_code, error_message="the gateway failed")])
+
+    checked_ctx = context()
+    await AgentPromptResponseVerifierTaskStep("check", None, prompt_id="p1", verifier_id="words", criteria=[
+        {"type": "response_contains", "needles": ["done"]}]).execute(checked_ctx)
+    judged_ctx = context()
+    judge = RubricsVerifierTaskStep(id="judge", version=1, prompt_id="p1", verifier_id="vt", use_agent_judge=False,
+                                    use_trajectory=False, criteria=[{"id": "done", "title": "Did it", "check": "done"}])
+    await judge.execute(judged_ctx)
+
+    for entry in (checked_ctx.metadata["verifications"]["words"], judged_ctx.metadata["verifications"]["vt"]):
+        if ungraded:
+            assert (entry["score"], entry["results"]) == (None, []) and error_code in entry["skipped"]
+        else:
+            assert entry["score"] == 0 and [r["id"] for r in entry["results"]] == ["prompt_error"]
 
 
 @pytest.mark.asyncio

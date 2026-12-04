@@ -86,7 +86,8 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   failure: the run is recorded the same way, with end reason agent_turn_infra_error and the turn's ``error_code``, and
   then the step fails with ``AgentTurnInfraError``, so a ``retry_config`` can redo it. A verifier reaches such a run
   only when the task goes on past the failed step (its ``fail_task_on_error`` off), and then leaves it ungraded, never
-  scored against the agent (``ended_on_infra_failure``).
+  scored against the agent (``ended_on_infra_failure``, which also covers a prompt_agent response saved as its work
+  window failing).
 - With ``continue_after_wake_limit`` on, a turn (a wake's, or its nudge's) that reaches its time limit
   (``timeout_seconds``) or its tool-call limit (``max_turns``) ends only that wake: what it did stands, its messages to
   the user are taken as any wake's are, and the run goes on to its next event, still bounded by ``max_wakes`` and the
@@ -184,7 +185,7 @@ from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
-from agent_env.task_step.task_steps.clock_mode import WORK_WINDOW_ERROR_CODE, WorkWindowError
+from agent_env.task_step.task_steps.clock_mode import WORK_WINDOW_ERROR_CODE, WorkWindowError, work_window_failed
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
@@ -2332,10 +2333,14 @@ _WOKE_BY = {"user_request": "the user's request", "user_reply": "the user's repl
             "final": "the user's final line", "step:final": "the end of the job"}
 
 
-def ended_on_infra_failure(metadata: dict, step_id: Optional[str]) -> bool:
-    """Whether ``step_id`` is an always_on step whose run ended on an infrastructure failure (agent_turn_infra_error),
-    which failed the step: a verifier the task runs all the same (``fail_task_on_error`` off) leaves it ungraded, never
-    scored against the agent. False for any other step's prompt and any other end."""
+def ended_on_infra_failure(metadata: dict, step_id: Optional[str], response: Optional[PromptResponse] = None) -> bool:
+    """Whether ``step_id``'s run ended on an infrastructure failure that failed the step, so a verifier the task runs
+    all the same (``fail_task_on_error`` off) leaves it ungraded, never scored against the agent: an always_on step's
+    that ended agent_turn_infra_error, or ``response``, any step's, saved as its agent's work window failing
+    (``clock_mode.work_window_failed``, a prompt_agent step's). False for any other prompt and any other end: another
+    infra_error a prompt_agent turn ended on still scores 0 unchecked."""
+    if work_window_failed(response):
+        return True
     record = (metadata.get(ALWAYS_ON_KEY) or {}).get(step_id) if step_id else None
     return isinstance(record, dict) and record.get("end_reason") == AGENT_TURN_INFRA_ERROR
 
