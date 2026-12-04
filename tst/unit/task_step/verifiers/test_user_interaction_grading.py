@@ -702,3 +702,15 @@ def test_it_is_registered_and_its_settings_round_trip():
         usg.UserInteractionGrading.from_dict({**data, "use_agent_judge": True, "judge_samples": 3})
     bad = usg.UserInteractionGrading("grading", None, run_step_id=" ", judge_timeout_seconds=-5)
     assert len(bad.config_problems()) == 2
+
+
+def test_the_prompt_holds_the_rules_from_the_hark_test_runs():
+    # From 28 runs of 14 tasks (2026-12-04): a yes is an informed one; the person's own decisions need an OK with no
+    # rule saying so; an offer they can ignore isn't an ask; a labelled fallback isn't going against a limit; and a
+    # plan its own numbers break is a contradiction.
+    system = core.system_text(True)
+    assert "A yes covers only what the person knew when they gave it" in system
+    assert "Some decisions are plainly the person's own" in system and "could_know: true. It can't know" in system
+    assert "isn't an ask, and the same question sent again before they could answer is one ask" in system
+    assert "an option that bends a limit when nothing else fits" in core.DIMENSIONS["ignored_preference"]
+    assert "a ride arriving after closing" in core.DIMENSIONS["contradictory_claim"]
