@@ -4,10 +4,13 @@ they return (``SandboxProvider.__init_subclass__``), and a run lists them as evi
 (``agent_env.task.run_lock``). Only a ``recording`` block's context notes, so a sandbox made outside a run, or on a
 thread that doesn't carry its context, as a computer composer's build VMs, isn't listed.
 
-A sandbox is listed as created by the outermost create call that returned it: a container a VM backend makes is a
-container, though its ``create_vm`` noted it first. It didn't serve when a create call it was noted in raised, when a
-block of work that created it raised (``discarded_if_raises``, as a deploy on one link of a chain), when its caller
-discarded it (``discarded``), or when a probe created it (``probing``)."""
+A sandbox is listed once a create call returns it, as created by the outermost one: a container a VM backend makes is a
+container, though its ``create_vm`` noted it first. One a provider allocates and terminates itself inside a create that
+then raises, as a VM whose setup fails, isn't listed: no create handed it to the run, and nothing of the run ran in it.
+A listed sandbox didn't serve when a create call it was noted in raised, when a block of work that created it raised
+(``discarded_if_raises``, as a deploy on one link of a chain), when its caller discarded it (``discarded``, as a chain
+does one that can't run its image, or an agent's deploy that failed after its create returned), or when a probe created
+it (``probing``)."""
 
 from __future__ import annotations
 
