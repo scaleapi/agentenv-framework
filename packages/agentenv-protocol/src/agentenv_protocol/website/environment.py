@@ -260,11 +260,13 @@ class WebsiteEnvironment(AgentEnvEnvironment):
         raise TypeError(f"{type(self).__name__} builds its own app with create_app(); set app = ... to serve more")
 
     def serve(self) -> None:
-        """Serve the site on ``PORT`` (8000 by default) with uvicorn, of the ``agent`` or ``app`` extra."""
+        """Serve the site on ``PORT`` (8000 by default) with uvicorn, of the ``website`` extra, which brings the
+        WebSocket library uvicorn needs to answer a page's WebSocket rather than serve the upgrade as a plain request."""
         try:
             import uvicorn
         except ImportError as e:
-            raise ImportError("WebsiteEnvironment.serve needs uvicorn: pip install 'uvicorn>=0.30'") from e
+            raise ImportError("WebsiteEnvironment.serve needs uvicorn: pip install "
+                              "'agentenv-framework-protocol[website]'") from e
         uvicorn.run(self.asgi or self.create_app(), host=os.environ.get("HOST", "0.0.0.0"),
                     port=int(os.environ.get("PORT", "8000")))
 
