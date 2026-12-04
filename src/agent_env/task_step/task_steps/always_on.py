@@ -1303,9 +1303,9 @@ class _Run:
             await self._final(now, reason="time_budget")
             return False
         # 1. the user's answer that is due: she reads what the agent sent by its time and answers at once; one that
-        # came due during the agent's turn is written at its time (one due only at or past end_time is the last read,
-        # after the final check-in)
-        if self.answer_at is not None and self.answer_at <= now and (self.end is None or self.answer_at < self.end):
+        # came due during the agent's turn is written at its time. One due by now is read even past end_time, so it
+        # reaches the agent with the final check-in, as a reply due by then always did.
+        if self.answer_at is not None and self.answer_at <= now:
             await self.read(self.answer_at)
             return True
         # 1b. her look that is due: she answers at once, or once her response time is up (``_look``)
@@ -1374,12 +1374,18 @@ class _Run:
 
     async def _final(self, now: datetime, reason: str = "end_time") -> None:
         """The final check-in: at end_time, the user's ``final`` line, else ``FINAL_DEFAULT_TEXT`` (a line from the
-        step, not the user); with whatever else is due, and the last-turn notice. A reply held past now stays held,
-        to be recorded as pending."""
+        step, not the user); with whatever else is due, and the last-turn notice. At end_time, the user's answer due by
+        then comes with it; else it is her last read, recorded as pending."""
         step = self.step
         if reason == "end_time" and self.end > now and await self._armed():  # with no clock, the check-in is now
             await self.advance(self.end, reason="end_time")
         now = await self.now()
+        if reason == "end_time" and self.answer_at is not None and self.answer_at <= now:
+            # her answer due by the check-in (at end_time itself) comes with it, as a reply due by then always did. Not
+            # at the time budget's closing: the closing's worst case has room for one read, her last read after it.
+            await self.read(self.answer_at)
+            if self.end_reason is not None:  # the read ended the run (a user sim error, a blank done): no check-in
+                return
         self.final_sent = True
         lines = await self._take_user_says()
         replies = [h for h in self.held if h["deliver_at"] <= now]
@@ -1395,19 +1401,22 @@ class _Run:
     async def _last_read(self) -> None:
         """After the agent's last turn, the user sim reads what it sent since her last read, at the time she would
         answer (the world's clock stays where the run ended), so her reaction to its wrap-up is recorded; a reply she
-        gives is held and recorded as pending, never delivered. First the answer she was already waiting to give, with
-        what was sent by its time; then, for anything sent after it, her next look and her response time. Not after done
-        ends a one-sitting run, after she gave up, or when the run ended on an error."""
-        if not self.unread or self.signed_off or self.gave_up or self.end_reason in ERROR_ENDS:
+        gives is held and recorded as pending, never delivered. One read, within the closing's room for one: at the
+        answer she was waiting to give when nothing came after its time; else, from her look at the rest (one due during
+        the last turn, which went on sending, from now), everything at once when her response time is up. Not after done
+        ends a one-sitting run (with or without a message), after she gave up, when the user sim gate ended the run, or
+        when the run ended on an error."""
+        if not self.unread or self.signed_off or self.gave_up \
+                or self.end_reason in (*ERROR_ENDS, "user_done", "user_sim_invalid"):
             return
-        if self.answer_at is not None:
+        if self.answer_at is not None and not _by_then(self.unread, self.answer_at)[1]:
             await self.read(self.answer_at, last=True)
-            if not self.unread or self.signed_off or self.gave_up:
-                return
+            return
+        self.answer_at = None
         await self._schedule_read()
         now = await self.now()
         at = self.read_at or now
-        if at < now:  # she'd have looked during the last turn, which went on sending: she looks at it all, from now
+        if at < now:
             at, self.read_mode = self._available(now)
         self.looked_at = at
         await self.read(at + self._latency(self.read_mode), last=True)
@@ -2089,9 +2098,9 @@ class _Run:
         return out
 
     async def _pending_at_end(self) -> dict:
-        """What was still pending when the run ended: her replies held for their response time, the agent's messages
-        she never read, user lines and alerts for the agent never delivered, its scheduled checks not yet due, and
-        contact replies still in progress."""
+        """What was still pending when the run ended: her replies written but never delivered (her last read's), the
+        agent's messages she never read (with those she looked at but hadn't answered yet), user lines and alerts for
+        the agent never delivered, its scheduled checks not yet due, and contact replies still in progress."""
         alerts, checks = [], []
         for st in await self._notes_state(self.recipient):
             alerts += [{k: n.get(k) for k in ("at", "channel", "text", "trigger_id")}

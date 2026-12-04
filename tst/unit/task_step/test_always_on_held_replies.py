@@ -161,57 +161,98 @@ def _quiet_turn_runs_to(until):
     return play
 
 
-# (t0, the first turn, a later alert's time or None, the alert's turn, her schedule, the wake that carries her answer,
-# its stamp). Each holds before FD-7185's change and after it: only what the user sim reads moves, not what the agent
-# gets or when.
-ONE_MESSAGE = {
-    "work": ("2026-11-09T14:00:00Z", _asks, None, None, WORK_HOUR,
-             "2026-11-09T15:00:00Z", "[Mon Nov 9, 10:00 AM EST] Linda: the blue one"),
-    "free": ("2026-11-09T23:30:00Z", _asks, None, None, WORK_HOUR,
-             "2026-11-10T00:00:00Z", "[Mon Nov 9, 7:00 PM EST] Linda: the blue one"),
-    "night_then_morning": ("2026-11-10T05:00:00Z", _asks, None, None, WORK_HOUR,
-                           "2026-11-10T12:45:00Z", "[Tue Nov 10, 7:45 AM EST] Linda: the blue one"),
-    "busy_block": ("2026-11-09T14:00:00Z", _asks, None, None,
-                   {**WORK_HOUR, "schedule": {**WORK_HOUR["schedule"],
-                                              "busy": [{"start": "2026-11-09T09:00", "end": "2026-11-09T11:00"}]}},
-                   "2026-11-09T17:00:00Z", "[Mon Nov 9, 12:00 PM EST] Linda: the blue one"),
-    "answer_lands_after_bedtime": ("2026-11-10T04:15:00Z", _asks, None, None, WORK_HOUR,
-                                   "2026-11-10T04:45:00Z", "[Mon Nov 9, 11:45 PM EST] Linda: the blue one"),
-    "the_asking_turn_runs_on": ("2026-11-09T14:00:00Z", _turn_runs_to("2026-11-09T14:40:00Z"), None, None, WORK_HOUR,
-                                "2026-11-09T15:40:00Z", "[Mon Nov 9, 10:40 AM EST] Linda: the blue one"),
-    "a_quiet_turn_spans_her_answer": ("2026-11-09T14:00:00Z", _asks, "2026-11-09T14:50:00Z",
-                                      _quiet_turn_runs_to("2026-11-09T15:20:00Z"), WORK_HOUR,
-                                      "2026-11-09T15:20:00Z", "[Mon Nov 9, 10:00 AM EST] Linda: the blue one"),
-    "no_response_times": ("2026-11-09T14:00:00Z", _asks, None, None, {"schedule": WORK_HOUR["schedule"]},
-                          "2026-11-09T14:00:00Z", "[Mon Nov 9, 9:00 AM EST] Linda: the blue one"),
-    "an_alert_in_the_same_minute_comes_with_it": ("2026-11-09T14:00:00Z", _asks, "2026-11-09T15:00:30Z", _quiet,
-                                                  WORK_HOUR, "2026-11-09T15:00:30Z",
-                                                  "[Mon Nov 9, 10:00 AM EST] Linda: the blue one"),
+def _wakes(*pairs):
+    return [(f"2026-11-{at}:00Z", woke_by) for at, woke_by in pairs]
+
+
+BLUE = "Linda: the blue one"
+# The agent's first turn (default: it asks), a later alert and the turn it starts (default: a quiet one), her schedule,
+# the step's settings; then every wake the agent got (time and cause), the label on her answer (none when it never
+# reaches the agent), what was left pending and the end reason. Each case was run on main (fb5a5a65) and on this change
+# and is the same on both, down to every text the agent got: only what the user sim reads, and when, moves.
+SAME_AS_BEFORE = {
+    "work": dict(wakes=_wakes(("09T14:00", ["user_request"]), ("09T15:00", ["user_reply"])),
+                 stamped="[Mon Nov 9, 10:00 AM EST] " + BLUE),
+    "free": dict(t0="2026-11-09T23:30:00Z", wakes=_wakes(("09T23:30", ["user_request"]), ("10T00:00", ["user_reply"])),
+                 stamped="[Mon Nov 9, 7:00 PM EST] " + BLUE),
+    "night_then_morning": dict(t0="2026-11-10T05:00:00Z",
+                               wakes=_wakes(("10T05:00", ["user_request"]), ("10T12:45", ["user_reply"])),
+                               stamped="[Tue Nov 10, 7:45 AM EST] " + BLUE),
+    "busy_block": dict(user={**WORK_HOUR, "schedule": {**WORK_HOUR["schedule"], "busy": [
+                           {"start": "2026-11-09T09:00", "end": "2026-11-09T11:00"}]}},
+                       wakes=_wakes(("09T14:00", ["user_request"]), ("09T17:00", ["user_reply"])),
+                       stamped="[Mon Nov 9, 12:00 PM EST] " + BLUE),
+    "answer_lands_after_bedtime": dict(t0="2026-11-10T04:15:00Z",
+                                       wakes=_wakes(("10T04:15", ["user_request"]), ("10T04:45", ["user_reply"])),
+                                       stamped="[Mon Nov 9, 11:45 PM EST] " + BLUE),
+    "the_asking_turn_runs_on": dict(first=_turn_runs_to("2026-11-09T14:40:00Z"),
+                                    wakes=_wakes(("09T14:00", ["user_request"]), ("09T15:40", ["user_reply"])),
+                                    stamped="[Mon Nov 9, 10:40 AM EST] " + BLUE),
+    "a_quiet_turn_spans_her_answer": dict(alert="2026-11-09T14:50:00Z", second=_quiet_turn_runs_to("2026-11-09T15:20:00Z"),
+                                          wakes=_wakes(("09T14:00", ["user_request"]),
+                                                       ("09T14:50", ["notification:Gmail"]),
+                                                       ("09T15:20", ["user_reply"])),
+                                          stamped="[Mon Nov 9, 10:00 AM EST] " + BLUE),
+    "no_response_times": dict(user={"schedule": WORK_HOUR["schedule"]},
+                              wakes=_wakes(("09T14:00", ["user_request"]), ("09T14:00", ["user_reply"])),
+                              stamped="[Mon Nov 9, 9:00 AM EST] " + BLUE),
+    "an_alert_in_the_same_minute_comes_with_it": dict(
+        alert="2026-11-09T15:00:30Z",
+        wakes=[("2026-11-09T14:00:00Z", ["user_request"]), ("2026-11-09T15:00:30Z", ["notification:Gmail", "user_reply"])],
+        stamped="[Mon Nov 9, 10:00 AM EST] " + BLUE),
+    "her_answer_at_end_time_comes_with_the_check_in": dict(
+        step={"end_time": "2026-11-09T15:00:00Z"}, end="end_time",
+        wakes=_wakes(("09T14:00", ["user_request"]), ("09T15:00", ["user_reply", "step:final"])),
+        stamped="[Mon Nov 9, 10:00 AM EST] " + BLUE),
+    "a_turn_past_the_end_and_her_answer_gets_it_with_the_check_in": dict(
+        alert="2026-11-09T14:50:00Z", second=_quiet_turn_runs_to("2026-11-09T15:10:00Z"),
+        step={"end_time": "2026-11-09T14:55:00Z"}, end="end_time",
+        wakes=_wakes(("09T14:00", ["user_request"]), ("09T14:50", ["notification:Gmail"]),
+                     ("09T15:10", ["user_reply", "step:final"])),
+        stamped="[Mon Nov 9, 10:00 AM EST] " + BLUE),
+    "her_answer_before_end_time": dict(
+        alert="2026-11-09T14:20:00Z", step={"end_time": "2026-11-09T15:30:00Z"}, end="end_time",
+        wakes=_wakes(("09T14:00", ["user_request"]), ("09T14:20", ["notification:Gmail"]),
+                     ("09T15:00", ["user_reply"]), ("09T15:30", ["step:final"])),
+        stamped="[Mon Nov 9, 10:00 AM EST] " + BLUE),
+    "her_answer_after_end_time": dict(
+        step={"end_time": "2026-11-09T14:30:00Z"}, end="end_time",
+        wakes=_wakes(("09T14:00", ["user_request"]), ("09T14:30", ["step:final"])),
+        held=[("2026-11-09T15:00:00Z", "the blue one")]),
+    "the_final_turn_runs_quietly_past_her_answer": dict(
+        second=_quiet_turn_runs_to("2026-11-09T15:10:00Z"), step={"end_time": "2026-11-09T14:50:00Z"}, end="end_time",
+        wakes=_wakes(("09T14:00", ["user_request"]), ("09T14:50", ["step:final"])),
+        held=[("2026-11-09T15:00:00Z", "the blue one")]),
+    "max_wakes": dict(
+        alert="2026-11-09T14:20:00Z", step={"max_wakes": 2}, end="max_wakes",
+        wakes=_wakes(("09T14:00", ["user_request"]), ("09T14:20", ["notification:Gmail"])),
+        held=[("2026-11-09T15:00:00Z", "the blue one")]),
 }
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("t0,first,alert_at,alert_turn,user,woke_at,stamped", ONE_MESSAGE.values(),
-                         ids=ONE_MESSAGE.keys())
-async def test_a_single_message_gets_its_answer_at_the_same_time_as_before(monkeypatch, tmp_path, t0, first, alert_at,
-                                                                           alert_turn, user, woke_at, stamped):
-    plays = {1: first, **({2: alert_turn} if alert_turn else {})}
-
-    def agent(n, texts, rig):
-        return plays.get(n, _quiet)(rig)
-
-    rig = Rig(monkeypatch, tmp_path, t0=t0, agent=agent, answers=[{"outcome": "reply", "message": "the blue one"}])
+@pytest.mark.parametrize("case", SAME_AS_BEFORE.values(), ids=SAME_AS_BEFORE.keys())
+async def test_a_single_message_gets_its_answer_at_the_same_time_as_before(monkeypatch, tmp_path, case):
+    plays = {1: case.get("first", _asks), 2: case.get("second", _quiet)}
+    rig = Rig(monkeypatch, tmp_path, t0=case.get("t0", "2026-11-09T14:00:00Z"),
+              agent=lambda n, texts, rig: plays.get(n, _quiet)(rig),
+              answers=[{"outcome": "reply", "message": "the blue one"}])
     await rig.arm()
-    if alert_at:
-        rig.triggers(rig.notify_at("alert", alert_at, "Airbnb: a new listing", channel="Gmail"))
-    ctx = await rig.run(rig.step(), rig.context(user=user))
+    if case.get("alert"):
+        rig.triggers(rig.notify_at("alert", case["alert"], "Airbnb: a new listing", channel="Gmail"))
+    ctx = await rig.run(rig.step(**case.get("step", {})), rig.context(user=case.get("user", WORK_HOUR)))
 
-    [(n, at)] = [(i, t) for i, (t, w) in enumerate(_woke(ctx, rig)) if "user_reply" in w]
-    assert at == woke_at
-    assert stamped in rig.sent[n]
-    [delivered] = rig.events(ctx, "user_reply_delivered")
-    assert delivered["text"] == "the blue one"
-    assert len(rig.reads) == 1 and rig.record(ctx)["end_reason"] == "finished_nothing_pending"
+    assert _woke(ctx, rig) == case["wakes"]
+    got_it = [n for n, texts in enumerate(rig.sent) if any(BLUE in t for t in texts)]
+    if case.get("stamped"):
+        [n] = got_it
+        assert "user_reply" in case["wakes"][n][1] and case["stamped"] in rig.sent[n]
+    else:
+        assert got_it == []
+    record = rig.record(ctx)
+    assert [(h["at"], h["text"]) for h in record["pending_at_end"]["held_replies"]["items"]] == case.get("held", [])
+    assert record["end_reason"] == case.get("end", "finished_nothing_pending")
+    assert len(rig.reads) == 1
 
 
 @pytest.mark.asyncio
@@ -396,10 +437,10 @@ async def test_a_wrap_up_sent_before_her_answer_time_is_read_with_the_message_sh
 
 
 @pytest.mark.asyncio
-async def test_an_answer_due_during_the_final_turn_is_written_then_and_her_reaction_to_the_wrap_up_after(monkeypatch,
-                                                                                                         tmp_path):
-    """The final turn runs past her answer time and sends its wrap-up after it: she answers what she had at 10:00, and
-    her reaction to the wrap-up is still recorded, from her next look."""
+async def test_an_answer_due_during_the_final_turn_is_read_once_with_the_wrap_up_sent_after_it(monkeypatch, tmp_path):
+    """The final turn runs past her answer time and sends its wrap-up after it. The closing has room for one read, so
+    she reads both once, from her look when the turn ended and her response time: her reaction to the wrap-up is
+    recorded, and the step stays within the closing's worst case."""
     def agent(n, texts, rig):
         if n == 1:
             return _asks(rig)
@@ -410,21 +451,94 @@ async def test_an_answer_due_during_the_final_turn_is_written_then_and_her_react
             return "done"
         return _quiet(rig)
 
-    rig = Rig(monkeypatch, tmp_path, agent=agent, answers=[{"outcome": "reply", "message": "blue"},
-                                                           {"outcome": "reply", "message": "thanks!"}])
+    rig = Rig(monkeypatch, tmp_path, agent=agent, answers=[{"outcome": "reply", "message": "blue, thanks!"}])
     await rig.arm()
     ctx = await rig.run(rig.step(end_time="2026-11-09T14:50:00Z"), rig.context(user=WORK_HOUR))
 
-    first, second = rig.reads
-    assert first["time"] == "2026-11-09T15:00:00Z"
-    assert [m["text"] for m in first["assistant_messages"]] == ["blue house or green?"]
-    assert second["time"] == "2026-11-09T16:10:00Z"  # her look at 10:10, when the turn ended, and her hour
-    assert [m["text"] for m in second["assistant_messages"]] == ["wrap-up: blue house on hold till Friday"]
-    assert [e["last_read"] for e in rig.events(ctx, "user_sim_read")] == [True, True]
+    [read] = rig.reads
+    assert read["time"] == "2026-11-09T16:10:00Z"  # her look at 10:10, when the turn ended, and her hour
+    assert [m["text"] for m in read["assistant_messages"]] == ["blue house or green?",
+                                                               "wrap-up: blue house on hold till Friday"]
+    [event] = rig.events(ctx, "user_sim_read")
+    assert event["last_read"] is True and event["looked_at"] == "2026-11-09T15:10:00Z"
     held = rig.record(ctx)["pending_at_end"]["held_replies"]["items"]
-    assert [(h["at"], h["text"]) for h in held] == [("2026-11-09T15:00:00Z", "blue"),
-                                                    ("2026-11-09T16:10:00Z", "thanks!")]
+    assert [(h["at"], h["text"]) for h in held] == [("2026-11-09T16:10:00Z", "blue, thanks!")]
     assert rig.record(ctx)["pending_at_end"]["unread_by_user"]["count"] == 0
+    assert rig.record(ctx)["end_reason"] == "end_time"
+
+
+@pytest.mark.asyncio
+async def test_at_the_time_budget_s_closing_an_answer_due_is_her_last_read_not_part_of_the_closing(monkeypatch,
+                                                                                                    tmp_path):
+    """The closing's worst case has room for one read: her last read, after the closing turn. So an answer due when the
+    budget closes the run is written then, and recorded as pending, rather than read before the closing wake."""
+    rig = Rig(monkeypatch, tmp_path, agent=lambda n, texts, rig: _asks(rig) if n == 1 else _quiet(rig),
+              answers=[{"outcome": "reply", "message": "the blue one"}])
+
+    def spent(run):  # an hour a turn, and the budget is up once the clock reaches her answer time
+        due = run.answer_at is not None and run.answer_at <= ao._utc(rig.gw._clock.read()["virtual_time"])
+        return 3600.0 * len(rig.sent) + (9000.0 if due else 0.0)
+
+    monkeypatch.setattr(ao._Run, "spent", spent)
+    await rig.arm()
+    ctx = await rig.run(rig.step(time_budget_seconds=12120), rig.context(user=WORK_HOUR))
+
+    record = rig.record(ctx)
+    assert record["end_reason"] == "time_budget"
+    assert _woke(ctx, rig) == _wakes(("09T14:00", ["user_request"]), ("09T15:00", ["step:final"]))
+    assert not any(BLUE in t for texts in rig.sent for t in texts)
+    [event] = rig.events(ctx, "user_sim_read")
+    assert event["last_read"] is True and event["virtual_time"] == "2026-11-09T15:00:00Z"
+    assert [(h["at"], h["text"]) for h in record["pending_at_end"]["held_replies"]["items"]] == [
+        ("2026-11-09T15:00:00Z", "the blue one")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer,gate,end", [
+    ({"outcome": "done", "message": ""}, None, "user_done"),
+    ({"outcome": "reply", "message": _SWAP}, {"patterns": True, "judge_model": "judge", "max_rewrites": 0,
+                                              "on_fail": "end"}, "user_sim_invalid"),
+], ids=["a_done_with_no_message", "the_user_sim_gate"])
+@pytest.mark.usefixtures("pattern_judge")
+async def test_an_answer_that_ends_the_run_is_her_last_read_even_with_messages_sent_after_its_time(
+        monkeypatch, tmp_path, answer, gate, end):
+    """Her answer, due during a turn that went on sending, ends the run: she has no further read, so the record holds
+    the end she chose and the message she never read, not a second reaction."""
+    def agent(n, texts, rig):
+        if n == 1:
+            return _asks(rig)
+        if n == 2:  # an alert at 9:50; the turn runs to 10:10 and writes again at 10:05
+            rig.gw._clock.advance("2026-11-09T15:05:00Z")
+            rig.message("also: dinner at 8?")
+            rig.gw._clock.advance("2026-11-09T15:10:00Z")
+            return "sent"
+        return _quiet(rig)
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent, answers=[answer])
+    await rig.arm()
+    rig.triggers(rig.notify_at("alert", "2026-11-09T14:50:00Z", "Airbnb: a new listing", channel="Gmail"))
+    ctx = await rig.run(rig.step(**({"user_sim_gate": gate} if gate else {})), rig.context(user=WORK_HOUR))
+
+    record = rig.record(ctx)
+    assert record["end_reason"] == end
+    [event] = rig.events(ctx, "user_sim_read")
+    assert event["virtual_time"] == "2026-11-09T15:00:00Z" and not event.get("last_read")
+    assert [m["text"] for m in record["pending_at_end"]["unread_by_user"]["items"]] == ["also: dinner at 8?"]
+
+
+@pytest.mark.asyncio
+async def test_a_done_with_no_message_due_at_end_time_ends_the_run_without_the_check_in(monkeypatch, tmp_path):
+    """Her answer due at end_time is read before the check-in; a done with no message ends the run there, so the agent
+    gets no final check-in after she signed off."""
+    rig = Rig(monkeypatch, tmp_path, agent=lambda n, texts, rig: _asks(rig) if n == 1 else _quiet(rig),
+              answers=[{"outcome": "done", "message": ""}])
+    await rig.arm()
+    ctx = await rig.run(rig.step(end_time="2026-11-09T15:00:00Z"), rig.context(user=WORK_HOUR))
+
+    assert _woke(ctx, rig) == _wakes(("09T14:00", ["user_request"]))
+    [event] = rig.events(ctx, "user_sim_read")
+    assert event["virtual_time"] == "2026-11-09T15:00:00Z" and event["outcome"] == "done"
+    assert rig.record(ctx)["end_reason"] == "user_done"
 
 
 @pytest.mark.asyncio
