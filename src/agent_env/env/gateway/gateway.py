@@ -105,6 +105,7 @@ from .rest_proxy import (
     lowered,
     operations,
     reaches_child_mcp,
+    read_child_card,
     refuse_websocket,
     relay_websocket,
     rewrite_child_card,
@@ -162,6 +163,7 @@ class Gateway:
     STARTUP_DISCOVERY_TIMEOUT_S = 60.0  # startup discovery past it fails open, like a failed one; uvicorn must come up
     BARRIER_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024  # a larger sized body held by a barrier streams, its window to the last byte
     TRIGGER_BARRIER_TIMEOUT_S = 30.0  # a barrier may ask for less; past it the call is answered anyway
+    SERVER_CONFIG_TIMEOUT_S = 30.0  # one config extension call, as long as apply_server_config gives one by default
     # Must be >= the largest timeout any client can ask for, or the proxy severs a load the
     # client was still legitimately waiting on -- the ordering this module's constants file
     # documents (client add_data >= gateway REST proxy >= actual load time). Clients now
@@ -1222,6 +1224,54 @@ class Gateway:
             "children_environments": children,
         }
         return self._json_response(card, 200)
+
+    async def _configure_servers(self, service: str, uri: str, args: dict, *, tolerate: bool) -> list[dict]:
+        """Invoke config extension ``uri`` on the server ``service`` names (an MCP server before a website) or on each for
+        ``*``, at its own address: never through the gateway's routes, which a bundle's lock may have closed."""
+        if service == WILDCARD:
+            keys = list(self.rest_proxy_urls)
+        else:
+            named = [key for key in self.rest_proxy_urls if self._environment_name(key) == service]
+            keys = [next((key for key in named if key not in self.website_urls), named[0])] if named else []
+        if not keys:
+            detail = "the env has no backing servers" if service == WILDCARD else f"no backing server is named {service!r}"
+            return [{"service": service, "outcome": "failed", "detail": detail}]
+        async with httpx.AsyncClient() as client:
+            return list(await asyncio.gather(*(self._configure_server(client, key, uri, args, broadcast=service == WILDCARD,
+                                                                      tolerate=tolerate) for key in keys)))
+
+    async def _configure_server(self, client: httpx.AsyncClient, key: str, uri: str, args: dict, *, broadcast: bool,
+                                tolerate: bool) -> dict:
+        """One server's outcome, applied, skipped or failed, as apply_server_config decides it for a directive."""
+        website = key in self.website_urls
+        lenient = tolerate or (broadcast and website)
+        outcome = {"service": self._environment_name(key), **({"website": True} if website else {})}
+        base = self.rest_proxy_urls[key].rstrip("/")
+        try:
+            card = await read_child_card(client, base)
+            if card is None and lenient:
+                return {**outcome, "outcome": "skipped", "reason": "no_env_card"}
+            if card is None:
+                raise ValueError(f"it serves no env card, so it advertises no {uri!r}")
+            ext = next((e for e in (card.get("capabilities") or {}).get("extensions") or []
+                        if isinstance(e, dict) and e.get("uri") == uri), None)
+            if ext is None and lenient:
+                return {**outcome, "outcome": "skipped", "reason": "extension_not_advertised"}
+            if ext is None:
+                raise ValueError(f"its card does not advertise {uri!r}")
+            ops = operations(ext["params"]) if isinstance(ext.get("params"), dict) else []
+            if not ops:
+                raise ValueError(f"its card names no endpoint for {uri!r}")
+            _, _, _, verb, endpoint = ops[0]
+            body = {"params": args} if verb == "GET" else {"json": args}
+            response = await client.request(verb, f"{base}{endpoint}", timeout=self.SERVER_CONFIG_TIMEOUT_S, **body)
+            if response.status_code >= 400:
+                raise ValueError(f"{uri!r} answered HTTP {response.status_code}: {response.text[:200]}")
+        except httpx.HTTPStatusError as e:
+            return {**outcome, "outcome": "failed", "detail": f"its card answered HTTP {e.response.status_code}"}
+        except Exception as e:  # any one server's failure is its outcome, so a broadcast still tries every other
+            return {**outcome, "outcome": "failed", "detail": (str(e) or type(e).__name__)[:300]}
+        return {**outcome, "outcome": "applied"}
 
     def _jsonrpc_error(self, request_id: Any, code: int, message: str) -> Response:
         return self._json_response({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}, 200)
