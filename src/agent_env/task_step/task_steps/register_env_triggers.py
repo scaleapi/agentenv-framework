@@ -21,6 +21,7 @@ from agent_env.env.gateway.constants import (
     TRIGGER_NAMED_EXECUTORS,
     TRIGGER_NOTIFY,
     TRIGGER_PROVOKING_ROLES,
+    TRIGGER_SERVER_CONFIG,
     TRIGGER_UNLESS,
     TRIGGER_WEBSITE,
     TRIGGER_WEBSITE_OP,
@@ -165,8 +166,8 @@ class RegisterEnvTriggersStep(TaskStep):
                 TRIGGER_WEBSITE_OP: any(isinstance(t.get("when"), dict) and t["when"].get("type") == "website"
                                         and t["when"].get("op") is not None for t in self.triggers),
                 TRIGGER_EXECUTOR_HOURS_TIME_ZONE: _hours_in_a_time_zone(self.executor_hours),
-                TRIGGER_NOTIFY: any(a.get("type") == "notify" for t in self.triggers
-                                          for a in t.get("actions") or [] if isinstance(a, dict))}
+                TRIGGER_NOTIFY: _acts(self.triggers, "notify"),
+                TRIGGER_SERVER_CONFIG: _acts(self.triggers, "server_config")}
         missing = [feature for feature, needed in used.items() if needed and feature not in _trigger_features(deployed)]
         if missing:
             raise RuntimeError(
@@ -274,6 +275,11 @@ def _named_executors(triggers: list[dict]) -> list[str]:
 
 def _when_has(triggers: list[dict], key: str) -> bool:
     return any(isinstance(trigger.get("when"), dict) and trigger["when"].get(key) for trigger in triggers)
+
+
+def _acts(triggers: list[dict], action_type: str) -> bool:
+    return any(isinstance(action, dict) and action.get("type") == action_type
+               for trigger in triggers for action in trigger.get("actions") or [])
 
 
 def _delays(triggers: list[dict]) -> bool:
