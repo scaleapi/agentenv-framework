@@ -24,7 +24,7 @@ from typing import Optional
 from agent_env.runner import store as run_store
 from agent_env.runner.runner import KEEP_KEY, RunHandle, RunRecord, Runner, RunStatus, run_outcome
 from agent_env.task.store import get_task_instance_store, new_instance_id
-from agent_env.task.teardown import TERMINATE_TIMEOUT_SECONDS, teardown_run
+from agent_env.task.teardown import TERMINATE_TIMEOUT_SECONDS, TORN_DOWN_KEY, _remove_folder, teardown_run, terminate
 
 logger = logging.getLogger(__name__)
 ORPHANED_ERROR = "the process running it is gone, as after a restart"
@@ -36,9 +36,13 @@ class LocalRunner(Runner):
     type = "local"
     runs_outlive_submitter = False
     retries_infra = False
+    # Backoff for re-terminating sandboxes a network drop kept up.
+    RETRY_WAITS_SECONDS = (5, 10, 20, 40)
+    RETRY_TERMINATE_SECONDS = 30
     # How long a run's teardown may take, from when it starts: each sandbox gets TERMINATE_TIMEOUT_SECONDS,
-    # and the folder of a local one is removed after that, outside it.
-    TEARDOWN_WAIT_SECONDS = 2 * TERMINATE_TIMEOUT_SECONDS
+    # and the folder of a local one is removed after that, outside it; then the retries.
+    TEARDOWN_WAIT_SECONDS = (2 * TERMINATE_TIMEOUT_SECONDS + sum(RETRY_WAITS_SECONDS)
+                             + len(RETRY_WAITS_SECONDS) * RETRY_TERMINATE_SECONDS)
     # How long stop() gives a cancelled run to unwind its steps and reach its teardown.
     STOP_WAIT_SECONDS = 60
     # After those waits, how long stop() gives a run it cancels again before shutting down without it.
@@ -268,21 +272,46 @@ class LocalRunner(Runner):
                             await self._tear_down(record.run_id, context)
                     except TimeoutError:
                         logger.warning("Run %s: stopped waiting for its teardown after %ss; what it hadn't "
-                                       "removed is still up", record.run_id, self.TEARDOWN_WAIT_SECONDS)
+                                       "removed is still up. %s", record.run_id, self.TEARDOWN_WAIT_SECONDS,
+                                       _teardown_hint(context))
             finally:
                 self._tearing_down.discard(record.run_id)
                 self._abandoned.discard(record.run_id)
                 self._contexts.pop(record.run_id, None)
                 self._inflight.pop(record.run_id, None)
 
-    @staticmethod
-    async def _tear_down(run_id: str, context) -> None:
-        """Remove what the run deployed, however it ended: nothing resumes from a local run's sandboxes."""
+    @classmethod
+    async def _tear_down(cls, run_id: str, context) -> None:
+        """Remove what the run deployed, however it ended: nothing resumes from a local run's sandboxes. Sandboxes
+        left up are retried, then named."""
         report = await teardown_run(context)
         for sandbox, why in report.failed:
             logger.warning("Run %s: couldn't tear down %s: %s", run_id, sandbox.sandbox_id, why)
-        for sandbox in report.left:
-            logger.warning("Run %s: %s is still up", run_id, sandbox.sandbox_id)
+        torn = set(context.metadata.get(TORN_DOWN_KEY) or [])
+        retry = [sandbox for sandbox, _ in report.failed if sandbox.sandbox_id not in torn]
+        async def retry_one(sandbox) -> bool:
+            try:
+                async with asyncio.timeout(cls.RETRY_TERMINATE_SECONDS):
+                    on_this_machine = await terminate(sandbox)
+            except Exception as e:  # noqa: BLE001 - try it again after the next wait
+                logger.debug("Run %s: %s still not terminated: %s", run_id, sandbox.sandbox_id, e)
+                return False
+            if on_this_machine and (why := await _remove_folder(sandbox)):
+                logger.warning("Run %s: couldn't remove %s's folder: %s", run_id, sandbox.sandbox_id, why)
+            context.metadata[TORN_DOWN_KEY] = [*context.metadata.get(TORN_DOWN_KEY, []), sandbox.sandbox_id]
+            logger.info("Run %s: terminated %s on a retry", run_id, sandbox.sandbox_id)
+            return True
+
+        for wait in cls.RETRY_WAITS_SECONDS:
+            if not retry:
+                break
+            await asyncio.sleep(wait)
+            done = await asyncio.gather(*(retry_one(sandbox) for sandbox in retry))
+            retry = [sandbox for sandbox, ok in zip(retry, done) if not ok]
+        up = [sandbox.sandbox_id for sandbox in (*retry, *report.left)]
+        if up:
+            logger.warning("Run %s: %d sandbox(es) may still be up: %s. %s", run_id, len(up), ", ".join(up),
+                           _teardown_hint(context))
 
     def _finish(self, run_id: str, context, *, exc: Optional[BaseException] = None) -> None:
         """Persist the terminal state of a finished Task.run(), by ``run_outcome``."""
@@ -308,6 +337,13 @@ class LocalRunner(Runner):
         context.metadata["instance_id"] = record.instance_id
         context.metadata["runner"] = self.type
         return context
+
+
+def _teardown_hint(context) -> str:
+    """The command that removes what a run left up, once the stores and the sandbox backend can be reached again."""
+    instance_id = context.metadata.get("instance_id")
+    return (f"Stop them with: agent-env task teardown --instance {instance_id} --force" if instance_id
+            else "Stop them with: agent-env task teardown --instance <the run's instance> --force")
 
 
 def _may_still_run(record: RunRecord, owned: tuple[str, ...]) -> bool:
