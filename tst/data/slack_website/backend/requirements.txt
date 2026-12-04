@@ -1,4 +1,6 @@
 fastapi>=0.104.0
+# 1.46 takes get_logger's version by keyword only, and fastapi 0.165.1 passes it by position: every request fails.
+opentelemetry-api<1.46
 uvicorn[standard]>=0.24.0
 pydantic>=2.0.0
 # 2.1 makes psycopg 3 the default driver for postgresql:// URLs; these images install psycopg2.
