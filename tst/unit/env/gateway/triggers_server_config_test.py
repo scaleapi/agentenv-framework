@@ -205,8 +205,8 @@ async def test_a_named_server_that_cannot_take_it_fails_the_action_unless_tolera
 @pytest.mark.parametrize("card, reply, detail", [
     (500, 200, "its card answered HTTP 500"), ("down", 200, "connection refused"), ({"not": "a card"}, 200, "does not advertise"),
     ({"capabilities": {"extensions": [{"uri": SET_ERRORS}]}}, 200, f"its card names no endpoint for {SET_ERRORS!r}"),
-    (_card(SET_ERRORS), 422, "answered HTTP 422")],
-    ids=["card-500", "card-unreachable", "no-extensions", "no-endpoint", "refused"])
+    (_card(SET_ERRORS), 422, "answered HTTP 422"), (_card(SET_ERRORS), 307, "answered HTTP 307")],
+    ids=["card-500", "card-unreachable", "no-extensions", "no-endpoint", "refused", "redirected"])
 async def test_a_server_whose_card_cannot_be_read_or_that_refuses_the_args_fails_even_when_tolerated(
         tmp_path, monkeypatch, card, reply, detail):
     _Servers(monkeypatch, {"mail": card}, replies={"mail": reply})

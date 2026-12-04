@@ -164,6 +164,8 @@ class Gateway:
     BARRIER_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024  # a larger sized body held by a barrier streams, its window to the last byte
     TRIGGER_BARRIER_TIMEOUT_S = 30.0  # a barrier may ask for less; past it the call is answered anyway
     SERVER_CONFIG_TIMEOUT_S = 30.0  # one config extension call, as long as apply_server_config gives one by default
+    SERVER_CONFIG_REPLY_EXCERPT_CHARS = 200
+    SERVER_CONFIG_DETAIL_MAX_CHARS = 300
     # Must be >= the largest timeout any client can ask for, or the proxy severs a load the
     # client was still legitimately waiting on -- the ordering this module's constants file
     # documents (client add_data >= gateway REST proxy >= actual load time). Clients now
@@ -1265,12 +1267,14 @@ class Gateway:
             _, _, _, verb, endpoint = ops[0]
             body = {"params": args} if verb == "GET" else {"json": args}
             response = await client.request(verb, f"{base}{endpoint}", timeout=self.SERVER_CONFIG_TIMEOUT_S, **body)
-            if response.status_code >= 400:
-                raise ValueError(f"{uri!r} answered HTTP {response.status_code}: {response.text[:200]}")
+            if not response.is_success:
+                excerpt = response.text[:self.SERVER_CONFIG_REPLY_EXCERPT_CHARS]
+                raise ValueError(f"{uri!r} answered HTTP {response.status_code}: {excerpt}")
         except httpx.HTTPStatusError as e:
             return {**outcome, "outcome": "failed", "detail": f"its card answered HTTP {e.response.status_code}"}
         except Exception as e:  # any one server's failure is its outcome, so a broadcast still tries every other
-            return {**outcome, "outcome": "failed", "detail": (str(e) or type(e).__name__)[:300]}
+            detail = str(e) or type(e).__name__
+            return {**outcome, "outcome": "failed", "detail": detail[:self.SERVER_CONFIG_DETAIL_MAX_CHARS]}
         return {**outcome, "outcome": "applied"}
 
     def _jsonrpc_error(self, request_id: Any, code: int, message: str) -> Response:
