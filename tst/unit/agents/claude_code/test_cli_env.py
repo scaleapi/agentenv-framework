@@ -54,15 +54,14 @@ def test_the_cli_offers_its_tools_up_front_unless_tool_search_is_asked_for():
     assert claude_bridge.cli_env({**GATEWAY, "ENABLE_TOOL_SEARCH": "auto"})["ENABLE_TOOL_SEARCH"] == "auto"
 
 
-def test_background_work_may_use_what_the_turn_can_spare_after_the_model_answers():
-    env = claude_bridge.cli_env(GATEWAY, turn_budget_s=1800)
+def test_background_work_may_use_the_whole_turn_after_the_model_answers():
+    """The CLI's wait counts from when the model first goes idle, so the turn's budget always outlasts the turn; a
+    short turn gets less than the CLI's own 10 min, which it couldn't use."""
+    for budget in (1800, 300):
+        env = claude_bridge.cli_env(GATEWAY, turn_budget_s=budget)
 
-    assert env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == str((1800 - 120) * 1000)
-    assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS" not in env
-
-
-def test_a_short_turn_keeps_the_clis_own_wait_for_background_work():
-    assert claude_bridge.cli_env(GATEWAY, turn_budget_s=300)["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "600000"
+        assert env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == str(budget * 1000)
+        assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS" not in env
 
 
 def test_a_wait_already_set_is_kept_and_none_is_set_without_a_turn_budget():
@@ -234,4 +233,4 @@ def test_a_spawned_cli_waits_for_background_work_as_its_attempts_budget_allows(m
     with pytest.raises(RuntimeError, match="not starting the CLI"):
         asyncio.run(claude_bridge._spawn_claude("hi", "s", False, timeout_s=3600, web_tools=True))
 
-    assert spawned["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == str((3600 - 120) * 1000)
+    assert spawned["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "3600000"
