@@ -128,11 +128,6 @@ jobs:
   integration-local:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    services:
-      registry:
-        image: mirror.gcr.io/library/registry:2
-        ports:
-          - 5000:5000
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -148,6 +143,11 @@ jobs:
       # the archive to that mirror.
       - name: Resolve Ubuntu's archive to Azure's mirror
         run: bash .github/scripts/ubuntu_archive_dns.sh
+      - name: Start the local registry
+        run: |
+          python3 .github/scripts/infra_build.py retry docker pull --quiet mirror.gcr.io/library/registry:2
+          docker run --detach --name registry --publish 5000:5000 mirror.gcr.io/library/registry:2
+          timeout 30 sh -c 'until curl -sf http://localhost:5000/v2/ >/dev/null; do sleep 1; done'
       # loadscope keeps a module's or class's tests on one worker, so its fixtures run once, as make int-test-fast does.
       - name: Integration tier on the local defaults
         run: |
@@ -215,6 +215,7 @@ jobs:
           restore-keys: packages-${{ matrix.shard }}-${{ steps.week.outputs.week }}-
       - name: Start the local registry
         run: |
+          python3 .github/scripts/infra_build.py retry docker pull --quiet mirror.gcr.io/library/registry:2
           docker run --detach --name registry --publish 5000:5000 mirror.gcr.io/library/registry:2
           timeout 30 sh -c 'until curl -sf http://localhost:5000/v2/ >/dev/null; do sleep 1; done'
       # x64 hosted runners have /dev/kvm; the disk form's tests boot under it, and skip without it, which fails below.
@@ -297,6 +298,7 @@ jobs:
         run: bash .github/scripts/ubuntu_archive_dns.sh
       - name: Start the local registry
         run: |
+          python3 .github/scripts/infra_build.py retry docker pull --quiet mirror.gcr.io/library/registry:2
           docker run --detach --name registry --publish 5000:5000 mirror.gcr.io/library/registry:2
           timeout 30 sh -c 'until curl -sf http://localhost:5000/v2/ >/dev/null; do sleep 1; done'
       - name: Slow integration tier on the local defaults
