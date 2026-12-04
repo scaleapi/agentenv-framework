@@ -16,6 +16,7 @@ from agent_env.env.env import Env
 from agent_env.env.envs.computer.utils import boot
 from agent_env.env.envs.computer.utils.composed import Record, failed, now
 from agent_env.env.envs.computer.utils.install import for_os, platform_of
+from agent_env.providers.sandbox_providers.created import probing
 from agent_env.store.ids import derive_id
 from agent_env.store.local_state import awaiting_lock
 
@@ -165,10 +166,11 @@ async def _probe(links: list[SandboxProvider], env: ComputerEnv, driver: Compute
     problems = []
     for link in links:
         try:
-            booted = await boot.boot(link, image=image, port=driver.port, environment=environment, token=token,
-                                     card=None, network_policy=None, timeout=_PROBE_TTL_S, attribution=None,
-                                     ready_s=boot.ready_timeout(env.composed_apps(), platform_of(env.computer.os)),
-                                     form=form, platform=platform_of(env.computer.os), shm_mb=env.shm_mb())
+            with probing():
+                booted = await boot.boot(link, image=image, port=driver.port, environment=environment, token=token,
+                                         card=None, network_policy=None, timeout=_PROBE_TTL_S, attribution=None,
+                                         ready_s=boot.ready_timeout(env.composed_apps(), platform_of(env.computer.os)),
+                                         form=form, platform=platform_of(env.computer.os), shm_mb=env.shm_mb())
         except Exception as e:
             problems.append(f"{type(link).__name__}: {e}")
             continue

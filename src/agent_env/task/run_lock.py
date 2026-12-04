@@ -14,9 +14,9 @@ returns, and the two may land in either order: the store keeps the finished one 
 
 ``Task.run`` records them through ``run_recorded``; a worker that runs a task's steps itself enters ``run_recorded``
 around them the same way, once per attempt, in the process that runs all of the attempt's steps: a second block on the
-same attempt replaces the first's finished records. Reads made on a thread that doesn't carry the run's context, as the
-computer composer's pool, aren't listed, nor is the sandbox provider of a sandbox a step makes and keeps to itself, out
-of the context's deployments, as an agent judge's or a sandbox verifier's.
+same attempt replaces the first's finished records. Its evidence is every sandbox it created, each with the step that
+created it and its provider, a judge's own included (``providers.sandbox_providers.created``). Reads made, and sandboxes
+created, on a thread that doesn't carry the run's context, as the computer composer's pool, aren't listed.
 """
 
 from __future__ import annotations
@@ -47,6 +47,8 @@ from agent_env.plugins import (
     installed_plugins,
 )
 from agent_env.plugins._requirements import CORE, installed
+from agent_env.providers.sandbox_providers.created import Created, in_step
+from agent_env.providers.sandbox_providers.created import recording as recording_sandboxes
 from agent_env.task.record_writer import write_record
 from agent_env.task.result import RESULT_RULES_VERSION
 from agent_env.task.run_records import (
@@ -55,6 +57,7 @@ from agent_env.task.run_records import (
     RunIntent,
     RunLock,
     RunRuntime,
+    SandboxRecord,
     Stage,
     VerifierRecord,
     registry_name,
@@ -90,7 +93,9 @@ _STEPS_RAN: contextvars.ContextVar[Optional[StepsRan]] = contextvars.ContextVar(
 
 def step_dispatched(step_id: str) -> None:
     """Note that the attempt the running ``run_recorded`` block records dispatched ``step_id``, again for a retry. A
-    worker that runs a task's steps itself calls this and ``step_ended`` around each, as ``Task.run`` does."""
+    worker that runs a task's steps itself calls this and ``step_ended`` around each, as ``Task.run`` does, in the task
+    that runs the step, whose sandboxes it then attributes to it."""
+    in_step(step_id)
     if (ran := _STEPS_RAN.get()) is not None:
         ran.dispatched.add(step_id)
         ran.ended.discard(step_id)
@@ -98,6 +103,7 @@ def step_dispatched(step_id: str) -> None:
 
 def step_ended(step_id: str, raised: Optional[BaseException] = None) -> None:
     """Note how ``step_id``'s dispatch ended: it reached its end unless it ``raised`` other than a verdict."""
+    in_step(None)
     if (ran := _STEPS_RAN.get()) is not None and (raised is None or isinstance(raised, VERDICTS)):
         ran.ended.add(step_id)
 
@@ -160,20 +166,22 @@ def steps_hash(steps: Sequence[TaskStep]) -> str:
 
 
 def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], context: TaskStepContext,
-                     ran: Optional[StepsRan] = None, steps: Sequence[TaskStep] = (),
-                     stopped: bool = False) -> tuple[RunRuntime, RunLock]:
+                     ran: Optional[StepsRan] = None, steps: Sequence[TaskStep] = (), stopped: bool = False,
+                     sandboxes: Optional[Iterable[Created]] = None) -> tuple[RunRuntime, RunLock]:
     """The attempt's records once its run ends: in its lock, ``reads``, every entity version it read; each verifier
     whose grade graded, neither failed nor skipped, with the settings its grade records (``graded_settings``), which a
     judge completes as it calls; and, from ``ran``, the steps it ran in the order of ``steps`` and whether each reached
     its end, which it didn't when the block was ``stopped`` (an exception other than a verdict, or a cancel), both left
-    None when no step was noted and the block wasn't stopped, as for a worker that doesn't note its steps. In its
-    runtime, the types of the envs, artifacts and providers it used."""
+    None when no step was noted and the block wasn't stopped, as for a worker that doesn't note its steps; and, as its
+    evidence, the ``sandboxes`` it created. In its runtime, the types of the envs, artifacts and providers it used,
+    every sandbox's provider among them."""
     reads = list(reads)
+    created = None if sandboxes is None else list(sandboxes)
     types = {group: dict(found) for group, found in runtime.types.items()}
     for read in reads:
         if (group := _READ_KINDS.get(str(read.kind))) and read.type and read.cls is not None:
             types.setdefault(group, {})[read.type] = distribution_of(read.cls)
-    for group, used in ((registry_name(SANDBOX_PROVIDERS), _sandbox_types(context)),
+    for group, used in ((registry_name(SANDBOX_PROVIDERS), _sandbox_types(context, created or ())),
                         (registry_name(ENV_PROVIDERS), _env_provider_types(context))):
         for name, impl in used.items():
             types.setdefault(group, {})[name] = distribution_of(impl) if impl is not None else None
@@ -187,7 +195,8 @@ def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], 
         completed = not stopped and ran.dispatched <= ran.ended
     return (dataclasses.replace(runtime, types=types, stage=Stage.FINISHED),
             dataclasses.replace(lock, verifiers=verifiers, reads=read_records(reads), steps_run=steps_run,
-                                completed=completed, stage=Stage.FINISHED))
+                                completed=completed, sandboxes=None if created is None else sandbox_records(created),
+                                stage=Stage.FINISHED))
 
 
 def _graded_in(grade: Any, attempt_epoch: int) -> bool:
@@ -208,13 +217,18 @@ def read_records(reads: Iterable[Read]) -> list[ReadRecord]:
     return sorted(records, key=lambda record: (record.kind, record.id, record.version))
 
 
+def sandbox_records(created: Iterable[Created]) -> list[SandboxRecord]:
+    """The records of the sandboxes an attempt ``created``, in the order each was created."""
+    return [SandboxRecord(c.step, c.type, c.mode, c.platform, c.sandbox_id, c.served) for c in created]
+
+
 @contextlib.asynccontextmanager
 async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence[TaskStep],
                        context: TaskStepContext, attempt_epoch: int) -> AsyncIterator[None]:
-    """Record the attempt's start on ``instance_id``, list every entity the block reads and every step it notes
-    (``step_dispatched``, ``step_ended``), and record those when the block ends, however it ends. Without an instance,
-    as when registering the run failed, the block runs unrecorded. Neither write is awaited, so the block's cancel and
-    its end are the run's own."""
+    """Record the attempt's start on ``instance_id``, list every entity the block reads, every sandbox it creates and
+    every step it notes (``step_dispatched``, ``step_ended``), and record those when the block ends, however it ends.
+    Without an instance, as when registering the run failed, the block runs unrecorded. Neither write is awaited, so the
+    block's cancel and its end are the run's own."""
     started = _started(instance_id, task, steps, context, attempt_epoch) if instance_id else None
     if started is None:
         yield
@@ -223,7 +237,7 @@ async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence
     _write(instance_id, runtime, lock)
     ran, stopped = StepsRan(), True
     token = _STEPS_RAN.set(ran)
-    with recording() as reads:
+    with recording() as reads, recording_sandboxes() as sandboxes:
         try:
             yield
             stopped = False
@@ -233,7 +247,7 @@ async def run_recorded(instance_id: Optional[str], task: "Task", steps: Sequence
         finally:
             _STEPS_RAN.reset(token)
             try:
-                runtime, lock = finished_records(runtime, lock, reads, context, ran, steps, stopped)
+                runtime, lock = finished_records(runtime, lock, reads, context, ran, steps, stopped, sandboxes)
             except Exception:
                 logger.warning("The reads of attempt %s of %s couldn't be recorded", attempt_epoch, instance_id,
                                exc_info=True)
@@ -266,12 +280,13 @@ def _started(instance_id: str, task: "Task", steps: Sequence[TaskStep], context:
         return None
 
 
-def _sandbox_types(context: TaskStepContext) -> dict[str, Any]:
-    """The sandbox types of the deployments the run's context records, each with its provider's ``module:Class`` or
-    class as its registry holds it; None for one this process doesn't register. A sandbox a step keeps to itself, as an
-    agent judge's, isn't among them."""
+def _sandbox_types(context: TaskStepContext, created: Iterable[Created]) -> dict[str, Any]:
+    """The sandbox types of the sandboxes the run ``created`` and of the deployments its context records, as a resume's
+    from an earlier attempt, each with its provider's ``module:Class`` or class as its registry holds it; None for one
+    this process doesn't register."""
     names = {d.sandbox_type for d in [*context.deployed_sandboxes, *context.deployed_agents] if d.sandbox_type}
     names |= {d.sandbox_type for d in context.deployed_envs if getattr(d, "sandbox_type", None)}
+    names |= {c.type for c in created}
     registry = get_config().sandbox_registry()
     return {name: (registry.get(name) or {}).get("impl") for name in sorted(names)}
 

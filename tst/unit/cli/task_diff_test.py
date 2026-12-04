@@ -4,6 +4,7 @@ names what it can't compare."""
 import asyncio
 import importlib
 import json
+from dataclasses import replace
 
 import pytest
 from click.testing import CliRunner
@@ -14,7 +15,7 @@ from agent_env.env.env import Env
 from agent_env.eval.lock import RoleModel
 from agent_env.task import Task
 from agent_env.task.record_writer import flush_run_records
-from agent_env.task.run_records import RunIntent, RunLock, RunRuntime, Stage, VerifierRecord
+from agent_env.task.run_records import RunIntent, RunLock, RunRuntime, SandboxRecord, Stage, VerifierRecord
 from agent_env.task.store import get_task_instance_store
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
@@ -67,8 +68,9 @@ def stores(local_stores):
     yield
 
 
-def _instance(*attempts) -> str:
-    """An instance whose attempts recorded the judge model and the threshold of each of ``attempts``."""
+def _instance(*attempts, sandboxes=()) -> str:
+    """An instance whose attempts recorded the judge model and the threshold of each of ``attempts``, and created
+    ``sandboxes``."""
     store = get_task_instance_store()
     instance_id = store.create_instance("t", 1, 1).instance_id
     for epoch, (judge, threshold) in enumerate(attempts):
@@ -77,7 +79,7 @@ def _instance(*attempts) -> str:
         verifiers = {"score": VerifierRecord("grade", "agentenv-framework", "1.0", {"threshold": threshold})}
         store.record_run_records_sync(
             instance_id, RunRuntime(epoch, {"agentenv-framework": "1.0"}, "3.12.4", stage=Stage.FINISHED),
-            RunLock(epoch, intent, verifiers, reads=[], stage=Stage.FINISHED))
+            RunLock(epoch, intent, verifiers, reads=[], sandboxes=list(sandboxes), stage=Stage.FINISHED))
     return instance_id
 
 
@@ -124,6 +126,19 @@ def test_the_comparison_as_json():
     assert (result.exit_code, printed["like_for_like"], printed["regrade"]) == (1, False, False)
     assert printed["differences"] == [{"row": "role model", "key": ["judge"], "old": "j", "new": "k", "drift": "hard",
                                        "regrade": False}]
+
+
+def test_a_deploy_a_fallback_served_on_another_provider_is_listed_and_ran_the_same_thing():
+    local = SandboxRecord("deploy", "local", "container", None, "first")
+    tried = SandboxRecord("deploy", "modal", "container", "linux/amd64", "m", served=False)
+
+    result = _diff(_instance(("j", 0.5), sandboxes=[local]),
+                   _instance(("j", 0.5), sandboxes=[tried, replace(local, sandbox_id="second")]))
+
+    assert result.exit_code == 0, result.output
+    assert ('never  sandboxes created deploy: ["local container"] -> '
+            '["local container", "modal container linux/amd64 (discarded)"]') in result.output
+    assert "0 hard, 0 soft, 1 never: the same thing ran" in result.output
 
 
 @pytest.mark.parametrize("args, message", [
