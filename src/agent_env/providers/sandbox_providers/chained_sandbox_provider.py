@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from agent_env.attribution import Attribution
+from agent_env.providers.sandbox_providers.created import discarded
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, NetworkPolicyUnsupportedError, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 
@@ -97,6 +98,7 @@ class ChainedSandboxProvider(SandboxProvider):
             if image is not None and (problem := p.sandbox_problem(sandbox, image)):
                 logger.warning(f"{problem}; trying next provider")
                 errors.append((name, ValueError(problem)))
+                discarded(sandbox)
                 try:
                     await sandbox.terminate()
                 except Exception as e:

@@ -36,6 +36,7 @@ from agent_env.a2a_agent.object_transfer import (
 )
 from agent_env.a2a_agent.staging import transfer_store
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
+from agent_env.providers.sandbox_providers.created import discarded
 from agent_env.providers.sandbox_providers.local_docker.provider import LOCAL_TRUST_ENV, local_grant_trust, start_trusting
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
@@ -597,6 +598,7 @@ class A2AAgent:
         else:
             provider = skip_refusing(provider, functools.partial(self._refusal, image), what=f"agent {self.id!r}")
 
+        created = None
         try:
             if provider is not None:
                 logger.info(f"Provisioning sandbox for A2A agent '{self.id}' via {type(provider).__name__}...")
@@ -607,7 +609,7 @@ class A2AAgent:
                     attribution=attribution,
                     network_policy=network_policy,
                 )
-                self._owns_sandbox = True
+                self._owns_sandbox, created = True, self._sandbox
                 logger.info(f"Sandbox created: {self._sandbox.sandbox_id} (mode={self._sandbox.mode})")
                 if problem := provider.sandbox_problem(self._sandbox, image):
                     raise ValueError(problem)
@@ -651,7 +653,9 @@ class A2AAgent:
             deployed = get_a2a_agent_instance_store().create_instance(deployed, ttl_seconds)
             logger.info(f"A2A agent '{self.id}' deployed at {a2a_url} (instance={deployed.instance_id})")
             return deployed
-        except BaseException:  # a cancelled deploy closes its sandbox too
+        except BaseException:  # a cancelled deploy closes its sandbox too, which served nothing
+            if created is not None:
+                discarded(created)
             await self.close()
             raise
 

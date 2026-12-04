@@ -15,6 +15,7 @@ from agent_env.env.env import DeployedEnv
 from agent_env.env.gateway.constants import WELL_KNOWN_PATH
 from agent_env.plugins import _registration
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
+from agent_env.providers.sandbox_providers.created import discarded_if_raises
 from agent_env.providers.sandbox_providers.sandbox import Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
 
@@ -177,7 +178,8 @@ class _SandboxEnvironmentProvider(EnvironmentProvider):
         start = time.monotonic()
         provider_name = type(sandbox_provider).__name__
         try:
-            result = await attempt(sandbox_provider)
+            with discarded_if_raises():
+                result = await attempt(sandbox_provider)
             logger.info(f"env_deploy_provider_attempt env_id={env_id or 'unknown'} provider={provider_name} status=success duration_s={time.monotonic() - start:.1f}")
         except Exception as e:
             logger.warning(f"env_deploy_provider_attempt env_id={env_id or 'unknown'} provider={provider_name} status=failure duration_s={time.monotonic() - start:.1f} error_type={type(e).__name__} error={e!r}")

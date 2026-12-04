@@ -17,12 +17,14 @@ from agent_env.task.run_records import (
     RunIntent,
     RunLock,
     RunRuntime,
+    SandboxRecord,
     Stage,
     VerifierRecord,
 )
 from agent_env.task.store import TaskInstance
 
-RECORD_CLASSES = (RunRuntime, InstalledPlugin, RunLock, RunIntent, RoleModel, VerifierRecord, ReadRecord)
+RECORD_CLASSES = (RunRuntime, InstalledPlugin, RunLock, RunIntent, RoleModel, VerifierRecord, ReadRecord,
+                  SandboxRecord)
 HARD, SOFT, NEVER = Drift.HARD, Drift.SOFT, Drift.NEVER
 
 
@@ -31,7 +33,9 @@ def _records(instance_id="first", epoch=0) -> Records:
     runtime = RunRuntime(attempt_epoch=epoch,
                          packages={"agentenv-framework": "1.0", "agentenv-framework-protocol": "1.0"},
                          python="3.12.4", plugins={"acme-steps": InstalledPlugin("1.2.0", "index")},
-                         config_selected_by="discovered", types={"task_steps": {"grade": "acme-steps"}},
+                         config_selected_by="discovered",
+                         types={"task_steps": {"grade": "acme-steps"},
+                                "sandbox_providers": {"local": "agentenv-framework"}},
                          stage=Stage.FINISHED)
     intent = RunIntent(task_id="t", task_version=1, content_hash="sha256:c", steps_hash="sha256:s",
                        trajectory_formats=["atif/1"], pins={"env": {"office": 1}},
@@ -51,8 +55,10 @@ def _records(instance_id="first", epoch=0) -> Records:
              ReadRecord("agent", "solver", 2, "a2a_agent", latest=True),
              ReadRecord("artifact", "solver-image", 1, "docker_image", image_identity="registry:sha256:h1"),
              ReadRecord("artifact", "macos-15", 1, "computer")]
+    sandboxes = [SandboxRecord("deploy", "local", "container", None, f"{instance_id}-1"),
+                 SandboxRecord("score", "local", "container", None, f"{instance_id}-2")]
     return Records(instance_id, runtime, RunLock(epoch, intent, verifiers, reads, steps_run=["deploy", "score"],
-                                                 completed=True, stage=Stage.FINISHED))
+                                                 completed=True, sandboxes=sandboxes, stage=Stage.FINISHED))
 
 
 def _changed(change: Callable[[Records], None]) -> Records:
@@ -66,8 +72,9 @@ def _read(records: Records, entity_id: str, **fields) -> None:
 
 
 def _unfinished(records: Records) -> None:
-    """As a killed attempt leaves its records: started, its reads not recorded."""
+    """As a killed attempt leaves its records: started, its reads and sandboxes not recorded."""
     records.lock.reads, records.lock.steps_run, records.lock.completed = None, None, None
+    records.lock.sandboxes = None
     records.lock.stage = records.runtime.stage = Stage.STARTED
 
 
@@ -156,6 +163,8 @@ CASES = (
     Case("type's package", lambda r: r.runtime.types["task_steps"].update(grade="acme-grades"),
          ("task_steps", "grade"), SOFT),
     Case("config found by", _set("runtime.config_selected_by", "environment"), (), NEVER),
+    Case("sandboxes created", lambda r: r.lock.sandboxes.__setitem__(1, replace(r.lock.sandboxes[1], type="modal")),
+         ("score",), NEVER),
 )
 
 
@@ -439,7 +448,7 @@ def test_a_verifier_one_attempt_didnt_grade_is_compared_by_its_starting_settings
 def test_an_attempt_that_didnt_finish_is_compared_without_its_reads_and_the_types_beyond_its_steps():
     """As a killed run leaves it: started records, its step types alone and no reads."""
     def change(records):
-        records.lock.reads = None
+        records.lock.reads = records.lock.sandboxes = None
         records.lock.stage = records.runtime.stage = Stage.STARTED
         records.runtime.types = {"task_steps": dict(records.runtime.types["task_steps"])}
     first = _records()
@@ -450,6 +459,69 @@ def test_an_attempt_that_didnt_finish_is_compared_without_its_reads_and_the_type
     assert comparison.differences == []
     assert comparison.not_compared == ["attempt 0 of second didn't finish, so what it read and the types it used "
                                        "beyond its steps' aren't recorded"]
+
+
+def test_a_fallback_that_served_on_another_link_is_where_it_ran_never_drift():
+    """The second attempt's deploy tried modal first, which gave a sandbox that couldn't run the image, and served on
+    local: each step's sandboxes and the provider only it used are listed, and they ran the same thing."""
+    def change(records):
+        records.lock.sandboxes.insert(0, SandboxRecord("deploy", "modal", "container", "linux/amd64", "m-1", False))
+        records.runtime.types["sandbox_providers"]["modal"] = "agentenv-framework"
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.key, d.old, d.new, d.drift) for d in comparison.differences] == [
+        ("type's package", ("sandbox_providers", "modal"), None, "agentenv-framework", NEVER),
+        ("sandboxes created", ("deploy",), ("local container",),
+         ("local container", "modal container linux/amd64 (discarded)"), NEVER)]
+    assert comparison.like_for_like and comparison.not_compared == []
+
+
+def test_a_sandbox_providers_package_both_used_is_soft_and_one_only_one_used_is_never_whatever_steps_they_ran():
+    def change(records):
+        records.lock.completed = False
+        records.runtime.types["sandbox_providers"] = {"local": "acme-sandboxes", "e2b": "agentenv-framework"}
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.key, d.drift) for d in comparison.differences] == [
+        ("completed its steps", (), NEVER), ("type's package", ("sandbox_providers", "e2b"), NEVER),
+        ("type's package", ("sandbox_providers", "local"), SOFT)]
+    assert comparison.not_compared == []
+
+
+def test_a_type_only_one_attempt_used_is_a_difference_though_neither_can_name_its_package():
+    """A provider configuration registers comes from no installed package, which its records keep as None."""
+    def change(records):
+        records.runtime.types["sandbox_providers"]["kitflaky"] = None
+        records.runtime.types["envs"] = {"office": None}
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.key, d.old, d.new, d.drift) for d in comparison.differences] == [
+        (("envs", "office"), None, "unknown", SOFT), (("sandbox_providers", "kitflaky"), None, "unknown", NEVER)]
+
+
+def test_sandboxes_are_compared_by_where_each_step_ran_not_by_their_ids_or_the_order_they_were_created_in():
+    """Each attempt creates its sandboxes anew, and concurrent deploys create theirs in either order."""
+    def change(records):
+        records.lock.sandboxes.append(SandboxRecord("deploy", "local", "vm", None, "third"))
+    first = _records()
+    first.lock.sandboxes.insert(0, SandboxRecord("deploy", "local", "vm", None, "zeroth"))
+
+    assert compare(first, _changed(change)).differences == []
+
+
+def test_an_attempt_recorded_before_sandboxes_were_is_compared_without_them():
+    def change(records):
+        records.lock.sandboxes = None
+        records.runtime.types.pop("sandbox_providers")
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.key, d.drift) for d in comparison.differences] == [
+        ("type's package", ("sandbox_providers", "local"), NEVER)]
+    assert comparison.like_for_like
 
 
 @pytest.mark.parametrize("gap, change, row", [

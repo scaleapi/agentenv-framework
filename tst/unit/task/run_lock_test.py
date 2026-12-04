@@ -22,6 +22,8 @@ from agent_env.eval.intent import content_hash
 from agent_env.eval.lock import RoleModel
 from agent_env.plugins import _provenance
 from agent_env.plugins._requirements import installed
+from agent_env.providers.sandbox_providers.sandbox import Sandbox
+from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 from agent_env.store.document_store import UpdateSpec, compare_and_swap
 from agent_env.store.query import Filter
 from agent_env.store.routing import namespace_routing
@@ -33,6 +35,7 @@ from agent_env.task.run_records import (
     RunIntent,
     RunLock,
     RunRuntime,
+    SandboxRecord,
     Stage,
     VerifierRecord,
 )
@@ -124,9 +127,54 @@ class _Score(VerifierTaskStep):
         return Verification(score=1.0)
 
 
+class _Box(Sandbox):
+    type = "run_lock_test_box"
+
+    def __init__(self, sandbox_id: str):
+        self.sandbox_id, self.tunnel_urls, self.vnc_url, self.mode = sandbox_id, {}, None, "container"
+
+    async def terminate(self) -> None:
+        pass
+
+
+class _Boxes(SandboxProvider):
+    made = 0
+
+    async def create_sandbox(self, **kwargs) -> Sandbox:
+        _Boxes.made += 1
+        return _Box(f"box-{_Boxes.made}")
+
+
+class _Deploys(TaskStep):
+    """Creates a sandbox, as a deploy does, keeping it in the context."""
+
+    type = "run_lock_test_deploys"
+    entity_refs = ()
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data))
+
+    async def execute(self, context):
+        await _Boxes().create_sandbox()
+        return context
+
+
+class _JudgesInItsOwnSandbox(VerifierTaskStep):
+    """Grades in a sandbox it creates and keeps to itself, as an agent judge does."""
+
+    type = "run_lock_test_judges"
+    entity_refs = ()
+
+    async def verify(self, context):
+        await _Boxes().create_sandbox()
+        return Verification(score=1.0)
+
+
 @pytest.fixture(autouse=True)
 def registries(monkeypatch, local_stores):
-    steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score, _Flaky.type: _Flaky}
+    steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score, _Flaky.type: _Flaky,
+             _Deploys.type: _Deploys, _JudgesInItsOwnSandbox.type: _JudgesInItsOwnSandbox}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
     entities.office(source_digest=SOURCE, agent_id=None)
     entities.agent("solver", image_digest=DIGEST)
@@ -174,6 +222,17 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
     assert {r.id: r.image_identity for r in lock.reads if r.kind == "artifact"} == {
         "crm-image": f"source:{SOURCE}", "desk-image": f"source:{SOURCE}", "solver-image": f"registry:{DIGEST}",
         "data": None}
+
+
+def test_an_attempt_records_each_sandbox_it_created_by_the_step_that_created_it_a_judges_own_included():
+    _, context = _run(_task(_Deploys(id="deploy", version=None),
+                            _JudgesInItsOwnSandbox(id="judge", version=None, verifier_id="judge")))
+    instance = find_task_instance(context.instance_id)
+
+    [runtime], [lock] = instance.runtimes, instance.run_locks
+    assert [(s.step, s.type, s.mode, s.served) for s in lock.sandboxes] == [
+        ("deploy", "run_lock_test_box", "container", True), ("judge", "run_lock_test_box", "container", True)]
+    assert runtime.types["sandbox_providers"] == {"run_lock_test_box": None}
 
 
 @pytest.mark.parametrize("overrides, formats", [({}, []), ({"trajectory_formats": ["atif/1"]}, ["atif/1"]),
@@ -466,14 +525,18 @@ def test_every_field_of_the_records_survives_a_round_trip():
                               graded_settings={"a": 2})
     read = ReadRecord(kind="env", id="office", version=2, type="multi", latest=True, alias=True,
                       image_identity="source:sha256:x")
+    sandbox = SandboxRecord(step="deploy", type="modal", mode="container", platform="linux/arm64", sandbox_id="sb-1",
+                            served=False)
     lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read],
-                   steps_run=["reads", "score"], completed=True, stage=Stage.FINISHED, record_version=7)
-    for sample in (plugin, runtime, intent, verifier, read, lock):
+                   steps_run=["reads", "score"], completed=True, sandboxes=[sandbox], stage=Stage.FINISHED,
+                   record_version=7)
+    for sample in (plugin, runtime, intent, verifier, read, sandbox, lock):
         for f in dataclasses.fields(sample):
             default = f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
             assert default is dataclasses.MISSING or getattr(sample, f.name) != default, (type(sample), f.name)
         assert type(sample).from_dict(json.loads(json.dumps(sample.to_dict()))) == sample
     assert RunLock.from_dict({**lock.to_dict(), "stage": "from-a-newer-version"}).stage == "from-a-newer-version"
+    assert RunLock.from_dict({k: v for k, v in lock.to_dict().items() if k != "evidence"}).sandboxes is None
 
 
 def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):

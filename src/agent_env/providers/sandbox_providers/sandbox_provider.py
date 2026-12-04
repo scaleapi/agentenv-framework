@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
 import os
 import shlex
@@ -16,6 +18,7 @@ from agent_env.config import runtime
 from agent_env.config import ENV_REF_PREFIX
 from agent_env.config.errors import ConfigError
 from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM
+from agent_env.providers.sandbox_providers.created import discarded, discarded_if_raises, note as note_created
 from agent_env.providers.sandbox_providers.sandbox import (
     NetworkPolicy,
     NetworkPolicyUnsupportedError,
@@ -32,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 SANDBOX_MODE_VM = "vm"
 SANDBOX_MODE_CONTAINER = "container"
+# The methods that create a sandbox, each of which notes what it returns as created (``created``).
+_CREATE_METHODS = ("create_sandbox", "create_vm", "create_container")
 
 
 class SandboxProviderTypeError(ConfigError):
@@ -255,6 +260,9 @@ class SandboxProvider(ABC):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        for name in _CREATE_METHODS:
+            if (method := cls.__dict__.get(name)) is not None and inspect.iscoroutinefunction(method):
+                setattr(cls, name, _noting(method))
         cls.SUPPORTED_SANDBOX_MODES = frozenset(
             mode for mode, method in ((SANDBOX_MODE_CONTAINER, "create_sandbox"), (SANDBOX_MODE_VM, "create_vm"))
             if getattr(cls, method) is not getattr(SandboxProvider, method))
@@ -362,6 +370,28 @@ class SandboxProvider(ABC):
         if policy is None:
             return NetworkPolicy()
         return policy.with_hosts(all_sandbox_egress_hosts())
+
+
+def _noting(create):
+    """``create``, a provider's method that creates a sandbox, noting the sandbox it returns as created by the run it
+    serves, if any; one it noted in a nested call is discarded when it raises."""
+    if getattr(create, "_notes_created", False):
+        return create
+
+    @functools.wraps(create)
+    async def noting(self, *args, **kwargs):
+        with discarded_if_raises():
+            sandbox = await create(self, *args, **kwargs)
+            if sandbox is not None:
+                note_created(sandbox)
+        return sandbox
+
+    noting._notes_created = True
+    return noting
+
+
+for _name in _CREATE_METHODS:
+    setattr(SandboxProvider, _name, _noting(SandboxProvider.__dict__[_name]))
 
 
 # --- Provider registry: built-ins + config.toml [sandbox.providers] ---
@@ -703,6 +733,7 @@ def _install_sandbox_type_guard(provider: SandboxProvider, name: str) -> Sandbox
             sandbox = await method(*args, **kwargs)
             if sandbox is not None and sandbox.type != name:
                 actual = sandbox.type
+                discarded(sandbox)
                 try:
                     await sandbox.terminate()
                 except Exception as e:

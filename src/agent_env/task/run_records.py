@@ -1,6 +1,6 @@
 """The records each attempt of a run keeps on its task instance (``agent_env.task.run_lock`` makes them): ``RunRuntime``,
-the code that ran it, and ``RunLock``, what it was asked to do and what it read. Every field is declared here, so a
-comparison of two runs can name each one it reads.
+the code that ran it, and ``RunLock``, what it was asked to do, what it read and, as evidence, the sandboxes it created.
+Every field is declared here, so a comparison of two runs can name each one it reads.
 
 Each record is written twice by the process that runs the attempt, ``started`` and then ``finished`` (``Stage``), and
 names the ``attempt_epoch`` it started under. Reading is lenient, since a newer version may have written the record to a
@@ -193,13 +193,37 @@ class ReadRecord:
                    image_identity=data.get("image_identity"))
 
 
+@dataclass(frozen=True)
+class SandboxRecord:
+    """A sandbox an attempt created (``providers.sandbox_providers.created``): the step whose work created it, None
+    outside a step; its provider's type, mode and platform, its id, and whether it ``served`` the deploy that created
+    it, which it didn't when that deploy, a fallback chain or a probe discarded it."""
+
+    step: Optional[str]
+    type: str
+    mode: Optional[str] = None
+    platform: Optional[str] = None
+    sandbox_id: Optional[str] = None
+    served: bool = True
+
+    def to_dict(self) -> dict:
+        return {"step": self.step, "type": self.type, "mode": self.mode, "platform": self.platform,
+                "sandbox_id": self.sandbox_id, "served": self.served}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> SandboxRecord:
+        return cls(step=data.get("step"), type=data["type"], mode=data.get("mode"), platform=data.get("platform"),
+                   sandbox_id=data.get("sandbox_id"), served=data.get("served", True) is not False)
+
+
 @dataclass
 class RunLock:
     """What an attempt was asked to do (``intent``) and what it resolved: each verifier's record by step id, and, once
     ``finished``, every entity version it read (``reads``), children included; the ids of the steps it ran
     (``steps_run``), in the task's order, a retry's included, as a resume runs only the rest; and whether it
     ``completed`` them, each reaching its end, a verdict that fails its step included; each None while ``started``,
-    and the last two for a record without them."""
+    and the last two for a record without them. Its evidence, once ``finished``, is every sandbox it created
+    (``sandboxes``), in the order each was created; None while ``started`` and for a record without it."""
 
     attempt_epoch: int
     intent: RunIntent
@@ -207,6 +231,7 @@ class RunLock:
     reads: Optional[list[ReadRecord]] = None
     steps_run: Optional[list[str]] = None
     completed: Optional[bool] = None
+    sandboxes: Optional[list[SandboxRecord]] = None
     stage: Stage | str = Stage.STARTED
     record_version: int = RUN_RECORD_VERSION
 
@@ -226,12 +251,16 @@ class RunLock:
                 "steps_run": None if self.steps_run is None else list(self.steps_run),
                 "completed": self.completed,
             },
+            "evidence": {
+                "sandboxes": None if self.sandboxes is None else [sandbox.to_dict() for sandbox in self.sandboxes],
+            },
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> RunLock:
         resolved = data.get("resolved") or {}
         reads = resolved.get("reads")
+        sandboxes = (data.get("evidence") or {}).get("sandboxes")
         return cls(
             attempt_epoch=data["attempt_epoch"],
             intent=RunIntent.from_dict(data["intent"]),
@@ -240,6 +269,7 @@ class RunLock:
             reads=None if reads is None else [ReadRecord.from_dict(read) for read in reads],
             steps_run=None if resolved.get("steps_run") is None else list(resolved["steps_run"]),
             completed=resolved.get("completed"),
+            sandboxes=None if sandboxes is None else [SandboxRecord.from_dict(sandbox) for sandbox in sandboxes],
             stage=_stage(data.get("stage", Stage.STARTED)),
             record_version=data.get("record_version", RUN_RECORD_VERSION),
         )
