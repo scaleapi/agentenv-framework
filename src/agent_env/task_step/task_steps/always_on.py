@@ -43,7 +43,9 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   took (``work``, the window's totals) beside the agent's ``output_tokens``, the record's ``counts["work_clock"]`` sums
   it, ``settings["clock"]["work"]`` names the clock in work mode, and the judge reads each wake's, its nudge's included.
   Work mode ended mid-run (a hook's set_rate, say) is logged once (``work_mode_off``) and no window is opened after.
-  More than one clock in work mode is refused at setup: their task times would drift apart.
+  A window that can't be opened or closed ends the run as an infrastructure error (``WorkWindowError``): one left open
+  would charge calls made after the turn. More than one clock in work mode is refused at setup: their task times would
+  drift apart.
 - The agent can schedule its own wake-ups (scheduled checks) when the run is multi-day, at least
   ``scheduled_check_min_interval`` apart; ``scheduled_checks`` turns them on or off whatever the run's length. A
   check's wake counts toward ``max_wakes``.
@@ -181,6 +183,7 @@ from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
+from agent_env.task_step.task_steps.clock_mode import WorkWindowError
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
@@ -870,7 +873,8 @@ class _Run:
 
     async def _open_window(self) -> None:
         """Open the turn's work window, naming the agent's role, on the clock in work mode: ``turn_window``. Work mode
-        ended there since (409) is logged once, and the turn's work takes no task time; another failure is raised."""
+        ended there since (409) is logged once, and the turn's work takes no task time; another failure ends the run
+        (WorkWindowError)."""
         if self.work_env is None or self.work_off:
             return
         window = f"{self.step.id}:wake-{self.wakes}:{uuid.uuid4().hex[:8]}"
@@ -879,14 +883,20 @@ class _Run:
                         answers=(409,))
         except httpx.HTTPStatusError as e:
             if e.response.status_code != 409:
-                raise
+                raise WorkWindowError(f"always_on: wake {self.wakes}: opening the agent's work window on "
+                                      f"{self.work_env.env_id} failed (HTTP {e.response.status_code})") from e
             self._work_mode_off()
             return
+        except Exception as e:
+            raise WorkWindowError(f"always_on: wake {self.wakes}: opening the agent's work window on "
+                                  f"{self.work_env.env_id} failed: {type(e).__name__}: {e}") from e
         self.turn_window = window
 
-    async def _close_window(self) -> None:
+    async def _close_window(self, failed: Optional[BaseException] = None) -> None:
         """Close the turn's work window: what it charged, in ``turn_work`` and the run's ``work_total``. Within a short
-        budget, so a struggling gateway can't stall the turn's cleanup; a failed close is logged, not raised. Work mode
+        budget, so a struggling gateway can't stall the turn's cleanup. Fails closed: a window that can't be closed
+        would charge whoever calls with the agent's role after the turn, so the run ends with WorkWindowError, the
+        turn's own error (``failed``) named in it; a run being cancelled stays cancelled, the failure logged. Work mode
         found ended is logged once (``_work_mode_off``)."""
         window, self.turn_window = self.turn_window, None
         if window is None:
@@ -895,9 +905,15 @@ class _Run:
             answer = await _call(self.work_env, EXT_CLOCK_URI, "close_work_window", {"window": window}, attempts=2,
                                  timeout=10) or {}
         except Exception as e:
-            logger.warning(f"always_on: wake {self.wakes}: closing the agent's work window failed, so what its work "
-                           f"took is not known: {type(e).__name__}: {e}")
-            return
+            error = WorkWindowError(
+                f"always_on: wake {self.wakes}: closing the agent's work window on {self.work_env.env_id} failed "
+                f"({type(e).__name__}: {e}): it may still charge calls made after the turn, so the run is not graded"
+                + (f"; the turn itself had failed ({type(failed).__name__}: {failed})" if failed is not None else ""))
+            if isinstance(failed, asyncio.CancelledError):
+                logger.error(str(error))
+                failed.add_note(str(error))
+                return
+            raise error from e
         mine = answer.get("window") or {}
         work = {"calls": mine.get("calls", 0), "virtual_seconds": round(mine.get("virtual_seconds", 0.0), 3)}
         self.turn_work = work
@@ -929,6 +945,7 @@ class _Run:
             self.turn_task_id = task_id
 
         await self._clock_runs(True)
+        failed: Optional[BaseException] = None
         try:
             await self._open_window()
             # Cut off past its limit and grace, whatever send_and_wait's own retries do: a TimeoutError, as its own.
@@ -938,8 +955,10 @@ class _Run:
                               poll_interval_seconds=step.poll_interval_seconds, before_send=record,
                               on_sent=accepted),
                 step.timeout_seconds + TURN_GRACE_SECONDS)
-        except (TimeoutError, asyncio.CancelledError):
-            self.usage.cut_off(ModelRole.SOLVER)
+        except BaseException as e:
+            failed = e
+            if isinstance(e, (TimeoutError, asyncio.CancelledError)):
+                self.usage.cut_off(ModelRole.SOLVER)
             raise
         else:
             self.usage.turn(ModelRole.SOLVER, turn.reply)
@@ -948,7 +967,7 @@ class _Run:
             try:
                 await self._clock_runs(False)
             finally:
-                await self._close_window()
+                await self._close_window(failed)
 
     async def _stopped_at_time_limit(self, error: TimeoutError) -> Optional[dict]:
         """A turn that ran out of time, with continue_after_wake_limit on: its A2A task as the agent confirms it ended

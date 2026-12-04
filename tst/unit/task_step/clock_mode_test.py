@@ -16,8 +16,9 @@ from agent_env.env.env import DeployedGatewayEnv
 from agent_env.env.gateway import gateway as gw_mod
 from agent_env.env.gateway.constants import AGENT_ENV_ROLE_HEADER, EXT_STEP_URI, WELL_KNOWN_PATH
 from agent_env.env.gateway.gateway import Gateway
-from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
+from agent_env.task_step.context import AgentTurnInfraError, DeployedAgent, StepContextError, TaskStepContext
 from agent_env.task_step.task_steps import prompt_agent as pa_mod
+from agent_env.task_step.task_steps.clock_mode import WorkWindowError
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.task_steps.set_env_clock_rate import SetEnvClockRateTaskStep
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
@@ -432,3 +433,117 @@ async def test_prompt_agent_refuses_more_than_one_env_in_work_mode(world, monkey
     with pytest.raises(StepContextError, match="work mode.*e1.*e2"):
         await _prompt().execute(context)
     assert sent == [] and not [p for _, p, _ in world.clock_calls() if p.startswith("/clock/work")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_opens_the_window_on_the_deployment_in_work_mode_only(world, monkeypatch):
+    """An env deployed twice: the clock step's deployment is in work mode, the other one isn't."""
+    async def turn():
+        await world.call(role="solver")
+
+    _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context())
+    other = await world.deployed()
+    other.metadata = {"deploy_step_id": "deploy-b"}
+    context.deployed_envs.append(other)
+    await _sync(clock_mode="work", env_step_id="deploy").execute(context)
+    world.forget()
+
+    await _prompt().execute(context)
+
+    assert [m for m, p, _ in world.clock_calls() if p == "/clock/work/window"] == ["PUT", "DELETE"]
+    (record,) = context.metadata["work_windows"]
+    assert (record["env_id"], record["calls"]) == ("e1", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_runs_without_a_window_when_work_mode_ended_outside_the_steps(world, monkeypatch):
+    """Work mode turned off at the gateway behind the clock steps' backs (a restarted gateway, say): the window is
+    refused (409), which is logged, and the agent still runs."""
+    async def turn():
+        await world.call(role="solver")
+
+    sent = _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context())
+    await _sync(clock_mode="work").execute(context)
+    async with world.http() as client:
+        await client.put("/clock/work", json={"on": False})
+
+    await _prompt().execute(context)
+
+    assert sent and "work_windows" not in context.metadata
+    assert (await world.state())["virtual_time"] == T0
+
+
+def _close_fails(monkeypatch) -> list[str]:
+    """The gateway unreachable for the window's close: each try is returned."""
+    tries: list[str] = []
+    real = DeployedGatewayEnv.invoke
+
+    async def invoke(self, uri, method, params=None, **kw):
+        if method == "close_work_window":
+            tries.append(method)
+            raise httpx.ConnectError("the gateway is gone")
+        return await real(self, uri, method, params, **kw)
+    monkeypatch.setattr(DeployedGatewayEnv, "invoke", invoke)
+    return tries
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_fails_as_infra_when_its_window_cant_be_closed(world, monkeypatch):
+    """A window left open would charge the verifier's and collect_artifacts' reads: the step fails closed."""
+    async def turn():
+        await world.call(role="solver")
+
+    _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context())
+    await _sync(clock_mode="work").execute(context)
+    tries = _close_fails(monkeypatch)
+
+    with pytest.raises(WorkWindowError, match="closing the agent's work window") as failed:
+        await _prompt().execute(context)
+    assert isinstance(failed.value, AgentTurnInfraError) and tries == ["close_work_window"] * 2
+    assert "work_windows" not in context.metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_keeps_the_agents_own_error_when_its_window_cant_be_closed_either(world, monkeypatch):
+    async def turn():
+        await world.call(role="solver")
+        raise RuntimeError("the agent's sandbox died")
+
+    _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context())
+    await _sync(clock_mode="work").execute(context)
+    _close_fails(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="sandbox died") as failed:
+        await _prompt().execute(context)
+    assert not isinstance(failed.value, WorkWindowError)
+    assert any("closing the agent's work window" in note for note in failed.value.__notes__)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_fails_as_infra_before_the_agent_starts_when_its_window_cant_be_opened(world, monkeypatch):
+    async def turn():
+        await world.call(role="solver")
+
+    sent = _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context())
+    await _sync(clock_mode="work").execute(context)
+    real = DeployedGatewayEnv.invoke
+
+    async def invoke(self, uri, method, params=None, **kw):
+        if method == "open_work_window":
+            raise httpx.ConnectError("the gateway is gone")
+        return await real(self, uri, method, params, **kw)
+    monkeypatch.setattr(DeployedGatewayEnv, "invoke", invoke)
+
+    with pytest.raises(WorkWindowError, match="opening the agent's work window"):
+        await _prompt().execute(context)
+    assert sent == []

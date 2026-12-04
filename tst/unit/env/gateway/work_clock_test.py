@@ -758,6 +758,33 @@ async def test_a_deferred_call_the_charge_made_due_is_held_for_with_what_it_sets
 
 
 @pytest.mark.asyncio
+async def test_a_deferred_call_due_at_a_later_task_time_doesnt_hold_the_call(gw):
+    gw._tool_server_urls["svc_schedule"] = "http://svc:8000/mcp"
+    posted: list[str] = []
+
+    class Sessions:
+        async def call(self, url, tool, arguments, meta, *, timeout):
+            if tool == "svc_schedule":
+                return CallToolResult(content=[TextContent(type="text", text="scheduled")], _meta={
+                    AGENT_ENV_DEFERRED_CALLS_META_KEY: [{
+                        "key": "post-1", "at": "2026-11-08T17:30:00Z",
+                        "call": {"tool": "svc_post", "arguments": {}},
+                        "report_as": {"tool": "svc_post", "arguments": {}}}]})
+            posted.append("posted")
+            return CallToolResult(content=[TextContent(type="text", text="posted")])
+    gw._sessions = Sessions()
+
+    async with _client(gw) as client:
+        await _working(client)
+        started = time.monotonic()
+        assert (await _call(client, "svc_schedule")).status_code == 200
+        assert time.monotonic() - started < 2 and posted == []
+    (hold,) = _logged(gw, "work_clock_hold")
+    assert hold["still_running"] == []
+    await gw._deferred.cancel()
+
+
+@pytest.mark.asyncio
 async def test_a_fire_waiting_on_later_task_time_doesnt_hold_the_call(gw, monkeypatch):
     replies = _executor(monkeypatch, 0)
     async with _client(gw) as client:
@@ -817,6 +844,53 @@ async def test_the_barrier_wait_and_the_hold_share_one_budget(gw, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_barriers_own_longer_timeout_is_the_calls_budget(gw, monkeypatch):
+    """A barrier given more time than HOLD_SECONDS gives the hold after it that long too: bob's reply, set going by
+    the same call, lands before the answer, though the barrier alone outlasted HOLD_SECONDS."""
+    replies: list[str] = []
+
+    async def executor(engine, ex, instruction, context_id):
+        await asyncio.sleep(0.4 if instruction == "ack" else 0.6)
+        replies.append(instruction)
+        return "replied"
+    monkeypatch.setattr(TriggerEngine, "_call_executor", executor)
+    monkeypatch.setattr(gw_mod, "HOLD_SECONDS", 0.2)
+    gw._trigger_engine.register({
+        "watch_roles": ["default"], "executors": {"bob": {"a2a_url": "http://bob", "role": "bob"}},
+        "triggers": [{"id": "ack", "when": {"type": "action", "tool": "app_lookup"},
+                      "barrier": {"at": "provoking_call", "timeout_seconds": 2},
+                      "actions": [{"type": "nl", "executor": "bob", "instruction": "ack"}]},
+                     {"id": "reply", "when": {"type": "action", "tool": "app_lookup"},
+                      "actions": [{"type": "nl", "executor": "bob", "instruction": "reply"}]}]})
+    async with _client(gw) as client:
+        await _working(client)
+        assert (await _call(client, "app_lookup")).status_code == 200
+        assert sorted(replies) == ["ack", "reply"]
+    (hold,) = _logged(gw, "work_clock_hold")
+    assert hold["still_running"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_call_answered_after_its_window_closed_counts_in_a_retried_close(gw, monkeypatch):
+    """The window open when the call was answered counts its charge, even once closed: a close retried after answers
+    it (the turn's own close, made while the call waited on its barrier, came first)."""
+    _executor(monkeypatch, 0.4)
+    gw._trigger_engine.register({
+        "watch_roles": ["default"], "executors": {"bob": {"a2a_url": "http://bob", "role": "bob"}},
+        "triggers": [{"id": "ack", "when": {"type": "action", "tool": "app_lookup"},
+                      "barrier": {"at": "provoking_call"},
+                      "actions": [{"type": "nl", "executor": "bob", "instruction": "ack"}]}]})
+    async with _client(gw) as client:
+        await _working(client)
+        call = asyncio.create_task(_call(client, "app_lookup"))
+        await asyncio.sleep(0.2)
+        first = (await _close(client)).json()["window"]
+        assert (await call).status_code == 200
+        retried = (await _close(client)).json()["window"]
+    assert (first["calls"], retried["calls"], retried["virtual_seconds"]) == (0, 1, 60.0)
+
+
+@pytest.mark.asyncio
 async def test_a_call_cancelled_during_its_hold_still_leaves_its_charge_in_the_trajectory(gw, monkeypatch):
     _executor(monkeypatch, 5)
     async with _client(gw) as client:
@@ -837,3 +911,26 @@ async def test_a_call_cancelled_during_its_hold_still_leaves_its_charge_in_the_t
     (hold,) = _logged(gw, "work_clock_hold")
     assert (charge["tool"], charge["due"]) == ("app_lookup", ["sellout"])
     assert hold["cancelled"] is True and hold["held_s"] >= 0.25
+
+
+@pytest.mark.asyncio
+async def test_a_call_cancelled_again_while_its_hold_is_written_still_leaves_it(gw, monkeypatch):
+    """The hold's record waits on another event being written; a second cancel then doesn't drop it."""
+    _executor(monkeypatch, 5)
+    async with _client(gw) as client:
+        await _arm(client)
+        _reply_at(gw)
+        await _work(client)
+        await _open(client)
+        task = asyncio.create_task(_mcp(gw, "app_lookup"))
+        await asyncio.sleep(0.3)
+        async with gw._event_lock:  # another event being written
+            task.cancel()
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await asyncio.sleep(0.05)
+        await gw._trigger_engine.cancel_scheduled()
+    (hold,) = _logged(gw, "work_clock_hold")
+    assert hold["cancelled"] is True

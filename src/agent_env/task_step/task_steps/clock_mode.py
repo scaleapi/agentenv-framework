@@ -10,8 +10,9 @@ set_env_clock_rate to 0 after the agent's last prompt_agent) leaves work mode.
 The clock step only turns the mode on; who the agent is, the step that runs it says. prompt_agent opens a window for
 its agent's role around its conversation (``agent_work_window``) and always_on one around each of the agent's turns, so
 a setup script, a verifier, collect_artifacts or a user sim calling the same gateway before, between or after is never
-charged. Which env is in work mode the run's ``clock_configurations`` say (``work_mode_envs``), so a task that never
-names the mode makes no window call at all. One env in work mode at most: two clocks charged for the same calls would
+charged. A window that can't be closed fails the step as an infrastructure error (``WorkWindowError``), since it
+would charge whoever calls after. Which env is in work mode the run's ``clock_configurations`` say
+(``work_mode_envs``), so a task that never names the mode makes no window call at all. One env in work mode at most: two clocks charged for the same calls would
 drift apart, and their totals would match neither.
 """
 from __future__ import annotations
@@ -24,7 +25,7 @@ from typing import Any, AsyncIterator, Optional
 import httpx
 
 from agent_env.env.gateway.constants import CLOCK_WORK_MODE, EXT_CLOCK_URI, WORK_SECONDS_PER_CALL
-from agent_env.task_step.context import StepContextError
+from agent_env.task_step.context import AgentTurnInfraError, StepContextError
 
 logger = logging.getLogger(__name__)
 
@@ -97,12 +98,21 @@ def one_work_mode_env(context, step: str) -> Optional[Any]:
     return envs[0] if envs else None
 
 
+class WorkWindowError(AgentTurnInfraError):
+    """The agent's work window could not be opened, or, worse, closed: one left open would charge whoever calls with
+    its roles after the agent (a verifier's or collect_artifacts' header-less reads, for the default role) and move the
+    world on under the grading, so the run says nothing about the agent. An infrastructure failure, which a
+    retry_config can redo."""
+
+
 @asynccontextmanager
 async def agent_work_window(context, step_id: str, roles: list[str]) -> AsyncIterator[Optional[str]]:
     """A work window naming ``roles`` held open on the env in work mode, if there is one, around the agent's work:
-    yields the window's id, or None with no env in work mode, or with work mode already ended there (logged). Closed
-    however the work ends; what it charged is recorded under ``context.metadata["work_windows"]``. A close that fails
-    is logged, not raised, so it never replaces the agent's own error. Refuses more than one env in work mode."""
+    yields the window's id, or None with no env in work mode, or with work mode already ended there (409, logged).
+    Closed however the work ends, and what it charged recorded under ``context.metadata["work_windows"]``. Fails
+    closed: a close that still fails after a retry raises WorkWindowError once the agent's work is done; when the work
+    itself raised, that error stays the one raised, the close's failure logged and noted on it. Refuses more than one
+    env in work mode."""
     env = one_work_mode_env(context, step_id)
     if env is None:
         yield None
@@ -112,36 +122,55 @@ async def agent_work_window(context, step_id: str, roles: list[str]) -> AsyncIte
         await _window_call(env, "open_work_window", {"window": window, "roles": list(roles)})
     except httpx.HTTPStatusError as e:
         if e.response.status_code != 409:
-            raise RuntimeError(f"env '{env.env_id}': opening the agent's work window failed (HTTP "
-                               f"{e.response.status_code}): {e.response.text[:_MAX_ERROR_CHARS]}") from e
+            raise WorkWindowError(f"{step_id}: opening the agent's work window on env '{env.env_id}' failed (HTTP "
+                                  f"{e.response.status_code}): {e.response.text[:_MAX_ERROR_CHARS]}") from e
         logger.warning(f"{step_id}: env '{env.env_id}' refused the agent's work window "
                        f"({e.response.text[:_MAX_ERROR_CHARS]}); the agent's work takes no task time")
         yield None
         return
+    except Exception as e:
+        raise WorkWindowError(f"{step_id}: opening the agent's work window on env '{env.env_id}' failed: "
+                              f"{type(e).__name__}: {str(e)[:_MAX_ERROR_CHARS]}") from e
     try:
         yield window
-    finally:
+    except BaseException as error:
         try:
-            answer = await _window_call(env, "close_work_window", {"window": window})
-        except Exception as e:
-            logger.warning(f"{step_id}: closing the agent's work window {window!r} on env '{env.env_id}' failed: "
-                           f"{type(e).__name__}: {str(e)[:_MAX_ERROR_CHARS]}")
-        else:
-            mine = (answer or {}).get("window") or {}
-            context.metadata.setdefault(WORK_WINDOWS_KEY, []).append({
-                "step_id": step_id, "env_id": env.env_id, "window": window, "roles": list(roles),
-                "calls": mine.get("calls", 0), "virtual_seconds": mine.get("virtual_seconds", 0.0)})
-            if not ((answer or {}).get("work") or {}).get("on", True):
-                logger.warning(f"{step_id}: env '{env.env_id}' left work mode during the agent's work; the window "
-                               "counts what it charged until then")
+            await _close_window(context, env, step_id, window, roles)
+        except WorkWindowError as close_error:
+            logger.error(str(close_error))
+            error.add_note(str(close_error))
+        raise
+    await _close_window(context, env, step_id, window, roles)
+
+
+async def _close_window(context, env, step_id: str, window: str, roles: list[str]) -> None:
+    """Close ``window`` and record what it charged; WorkWindowError when it can't be closed, a retry included."""
+    try:
+        answer = await _window_call(env, "close_work_window", {"window": window})
+    except Exception as e:
+        detail = (f"HTTP {e.response.status_code}: {e.response.text[:_MAX_ERROR_CHARS]}"
+                  if isinstance(e, httpx.HTTPStatusError) else f"{type(e).__name__}: {str(e)[:_MAX_ERROR_CHARS]}")
+        raise WorkWindowError(f"{step_id}: closing the agent's work window {window!r} on env '{env.env_id}' failed "
+                              f"({detail}): it may still charge calls made after the agent, so the run is not "
+                              "graded") from e
+    mine = (answer or {}).get("window") or {}
+    context.metadata.setdefault(WORK_WINDOWS_KEY, []).append({
+        "step_id": step_id, "env_id": env.env_id, "window": window, "roles": list(roles),
+        "calls": mine.get("calls", 0), "virtual_seconds": mine.get("virtual_seconds", 0.0)})
+    if not ((answer or {}).get("work") or {}).get("on", True):
+        logger.warning(f"{step_id}: env '{env.env_id}' left work mode during the agent's work; the window counts what "
+                       "it charged until then")
 
 
 async def _window_call(env, method: str, params: dict) -> Any:
-    """A window call, made once more after a failure that isn't the gateway's answer: both are safe to repeat."""
+    """A window call, made once more after a failure that isn't the gateway's own answer to it (a 4xx): both are safe
+    to repeat."""
     try:
         return await env.invoke(EXT_CLOCK_URI, method, params, timeout=_WINDOW_TIMEOUT_S)
-    except httpx.HTTPStatusError:
-        raise
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code < 500:
+            raise
+        logger.warning(f"{method} on env '{env.env_id}' failed (HTTP {e.response.status_code}); trying once more")
     except Exception as e:
         logger.warning(f"{method} on env '{env.env_id}' failed ({type(e).__name__}: {e}); trying once more")
-        return await env.invoke(EXT_CLOCK_URI, method, params, timeout=_WINDOW_TIMEOUT_S)
+    return await env.invoke(EXT_CLOCK_URI, method, params, timeout=_WINDOW_TIMEOUT_S)

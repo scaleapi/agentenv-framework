@@ -9,12 +9,15 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from agent_env.env.env import DeployedGatewayEnv
 from agent_env.env.gateway.constants import EXT_CLOCK_URI, GATEWAY_EXTENSIONS, WELL_KNOWN_PATH
 from agent_env.env.gateway.triggers import TriggerEngine
+from agent_env.task_step.context import AgentTurnInfraError
 from agent_env.task_step.task_steps import always_on as ao
+from agent_env.task_step.task_steps.clock_mode import WorkWindowError
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
 from tst.unit.task_step.always_on_harness import GATEWAY, ROLE, Rig
 
@@ -230,6 +233,74 @@ async def test_work_mode_ended_mid_run_is_logged_not_read_as_no_work(monkeypatch
     assert first["work"] == {"calls": 1, "virtual_seconds": 60.0}
     assert "work" not in second  # nothing to read once work mode is off
     assert rig.now() == "2026-11-09T14:01:00Z"
+
+
+@pytest.mark.asyncio
+async def test_a_window_that_cant_be_closed_ends_the_run_as_an_infra_error(monkeypatch, tmp_path):
+    """Closing the turn's window is tried twice, 10 s each at most, so a struggling gateway can't stall the turn's
+    cleanup; a window still open would charge calls made after the turn, so the run fails rather than go on."""
+    async def agent(n, texts, rig):
+        await rig.call("market_search")
+        rig.message("Chicago has 2 seats")
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent, answers=({"outcome": "reply", "message": "great"},))
+    rig.tool("market_search")
+    ctx = rig.context()
+    await _work_mode(monkeypatch, rig, ctx)
+    tries: list[int] = []
+
+    class Struggling:
+        env_id = "world"
+
+        async def invoke(self, uri, method, params=None, *, timeout):
+            tries.append(timeout)
+            raise httpx.ConnectError("the gateway is struggling")
+    real_call = ao._call
+
+    async def call(env, uri, method, params=None, **kw):
+        return await real_call(Struggling() if method == "close_work_window" else env, uri, method, params, **kw)
+    monkeypatch.setattr(ao, "_call", call)
+    with pytest.raises(WorkWindowError, match="closing the agent's work window") as failed:
+        await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=2), ctx)
+    assert isinstance(failed.value, AgentTurnInfraError)
+    assert tries == [10, 10]
+    assert len(rig.events(ctx, "wake")) == 1  # no second wake on a window left open
+    (error,) = rig.events(ctx, "error")
+    assert "WorkWindowError" in error["error"]
+
+
+@pytest.mark.asyncio
+async def test_work_mode_ended_between_turns_is_found_at_the_next_window_at_once(monkeypatch, tmp_path):
+    """The gateway's refusal of the next turn's window (409) is its answer, not a failure to retry."""
+    async def agent(n, texts, rig):
+        await rig.call("market_search")
+        if n == 1:
+            rig.message("checked")
+        else:
+            rig.quiet()
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent, answers=({"outcome": "reply", "message": "ok"},))
+    rig.tool("market_search")
+    ctx = rig.context()
+    await _work_mode(monkeypatch, rig, ctx)
+    real_call = ao._call
+
+    async def call(env, uri, method, params=None, **kw):
+        answer = await real_call(env, uri, method, params, **kw)
+        if method == "close_work_window":  # behind the step's back, after the turn
+            async with rig.http() as client:
+                await client.put("/clock/work", json={"on": False})
+        return answer
+    monkeypatch.setattr(ao, "_call", call)
+    started = asyncio.get_running_loop().time()
+    await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=2), ctx)
+    assert asyncio.get_running_loop().time() - started < 5
+    (off,) = rig.events(ctx, "work_mode_off")
+    assert off["wake"] == 2
+    first, second = rig.events(ctx, "agent_turn_end")
+    assert first["work"] == {"calls": 1, "virtual_seconds": 60.0} and "work" not in second
 
 
 @pytest.mark.asyncio
