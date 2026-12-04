@@ -632,6 +632,8 @@ class ClaudeCodeAgent(DurableSessionRefs, AgentEnvAgent):
         data: dict[str, Any] = {"tool_call_count": result.tool_call_count}
         if result.attempts > 1:
             data["cli_attempts"] = result.attempts
+        if result.cut_at_deadline:
+            data["cut_at_deadline"] = True
         builder = TaskResult.builder()
         if result.error:
             builder.failed("cli_error", result.error[:_ERROR_MESSAGE_LIMIT])

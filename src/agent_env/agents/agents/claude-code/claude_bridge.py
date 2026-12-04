@@ -167,6 +167,9 @@ class ClaudeResult:
     subagent_calls: int = 0
     # The model calls of runs that ended without a `result`, by message id: their usage is unknown.
     unreported_calls: int = 0
+    # The turn had answered when its deadline cut off background work it was still waiting for: the answer is its
+    # last successful `result`, written before that work finished.
+    cut_at_deadline: bool = False
 
 
 def _attribution_headers(project_id: str | None, task_id: str | None) -> dict[str, str]:
@@ -202,11 +205,13 @@ def _api_root(url: str) -> str:
 
 def cli_env(environ: Mapping[str, str], *, model: str | None = None, project_id: str | None = None,
             task_id: str | None = None, max_thinking_tokens: int | None = None,
-            clock_armed: bool = False, mcp_urls: Iterable[str] = ()) -> dict[str, str]:
+            clock_armed: bool = False, mcp_urls: Iterable[str] = (),
+            turn_budget_s: int | None = None) -> dict[str, str]:
     """The CLI's environment: this process's, pointed at the endpoint agent-env configured (its key as a bearer
     token, so an API key too would conflict), with the endpoint's headers and the run's attribution, and the model's
-    aliases pinned to ``model`` on that endpoint. A variable already set is kept, LITELLM_* too, so a script the model
-    runs can call the endpoint."""
+    aliases pinned to ``model`` on that endpoint, and with the subagents and shells the model runs in the background
+    allowed as much of ``turn_budget_s`` as the turn can spare. A variable already set is kept, LITELLM_* too, so a
+    script the model runs can call the endpoint."""
     env = dict(environ)
     if not env.get("ANTHROPIC_AUTH_TOKEN") and env.get("LITELLM_API_KEY"):
         env["ANTHROPIC_AUTH_TOKEN"] = env["LITELLM_API_KEY"]
@@ -228,11 +233,21 @@ def cli_env(environ: Mapping[str, str], *, model: str | None = None, project_id:
         env["MAX_THINKING_TOKENS"] = str(max_thinking_tokens)
     # Left on, the CLI sends no MCP tool and only some of its own until the model searches for them.
     env.setdefault("ENABLE_TOOL_SEARCH", "false")
+    # The CLI runs subagents and shells in the background when the model asks, and the model may end its turn while
+    # they work. With stdin closed, a `-p` run then waits for them, waking the model as each finishes, but only for
+    # 10 min after it first goes idle; then it kills them, so their writes and reports are lost. Its wait counts from
+    # that idle moment, so a wait of the whole budget always outlasts the turn: the turn's deadline is what ends it,
+    # and a turn cut off there keeps the answer it had given.
+    if turn_budget_s:
+        env.setdefault(_PRINT_BG_WAIT_ENV, str(turn_budget_s * 1000))
     # Older CLIs prepend a changing attribution block to the system prompt on custom base URLs, which defeats the
     # provider's prefix cache.
     env["CLAUDE_CODE_ATTRIBUTION_HEADER"] = "0"
     env.update(egress_env(environ, [env.get("ANTHROPIC_BASE_URL", ""), *mcp_urls], armed=clock_armed))
     return env
+
+
+_PRINT_BG_WAIT_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
 
 
 _DEFAULT_API_ERROR_RETRIES = 2
@@ -375,6 +390,24 @@ def saved_session_tally(session_id: str) -> dict | None:
             tally = record["modelUsage"]
         called = called or record.get("type") == "assistant"
     return tally if tally is not None else (None if called else {})
+
+
+def _last_answer(trajectory: list[dict]) -> str | None:
+    """The text of the main agent's last message that ended a turn: one with text and no tool call. The CLI streams a
+    message one content block per event, under the message's id, and a turn that goes on to call a tool does so in
+    the same message."""
+    messages: dict[str, tuple[list[str], bool]] = {}
+    for event in trajectory:
+        message = event.get("message") or {}
+        if event.get("type") != "assistant" or event.get("parent_tool_use_id") or not message.get("id"):
+            continue
+        texts, called = messages.pop(message["id"], ([], False))
+        for block in message.get("content") or []:
+            if block.get("type") == "text" and block.get("text"):
+                texts.append(block["text"])
+            called = called or block.get("type") == "tool_use"
+        messages[message["id"]] = (texts, called)  # re-inserted, so the dict keeps the order messages last streamed
+    return next(("\n\n".join(texts) for texts, called in reversed(messages.values()) if texts and not called), None)
 
 
 def _ends_in_result(trajectory: list[dict]) -> bool:
@@ -1006,7 +1039,7 @@ async def _spawn_claude(
         stderr=asyncio.subprocess.PIPE,
         env=cli_env(os.environ, model=model, project_id=project_id, task_id=task_id,
                     max_thinking_tokens=max_thinking_tokens, clock_armed=clock_armed(),
-                    mcp_urls=[info["url"] for info in (mcp_servers or {}).values()]),
+                    mcp_urls=[info["url"] for info in (mcp_servers or {}).values()], turn_budget_s=timeout_s),
         cwd=WORKSPACE_DIR,
         start_new_session=True,
     ))
@@ -1072,10 +1105,22 @@ async def _spawn_claude(
         await _reap(proc)
         # A CLI that wrote its `result` and then hung keeps the usage it reported.
         used = _usage_of_run(trajectory)
-        return ClaudeResult(response="", tool_call_count=tool_count, session_id=session_id,
-                            error=f"claude CLI timed out after {timeout_s}s", run_usage=used.results,
-                            model_usage=used.model_usage, subagent_calls=used.subagent_calls,
-                            unreported_calls=used.unreported_calls)
+        usage = dict(run_usage=used.results, model_usage=used.model_usage, subagent_calls=used.subagent_calls,
+                     unreported_calls=used.unreported_calls)
+        # A `-p` run prints its `result` events only as it exits, so one still waiting on background work has none:
+        # its answer is the last turn the model ended.
+        answer = json.dumps(structured_output) if structured_output is not None else (
+            final_response if final_response is not None else _last_answer(trajectory))
+        if answer is None:
+            return ClaudeResult(response="", tool_call_count=tool_count, session_id=session_id,
+                                error=f"claude CLI timed out after {timeout_s}s", **usage)
+        # The model had answered and the CLI was waiting on background work, or the model was working on what that
+        # work had reported: the answer it gave stands.
+        logger.warning(f"claude CLI turn reached its {timeout_s}s deadline after answering; keeping its last answer")
+        response = answer
+        return ClaudeResult(response=response or "", tool_call_count=tool_count,
+                            session_id=cli_session_id or session_id, trajectory=trajectory,
+                            structured_output=structured_output, cut_at_deadline=True, **usage)
     except Exception:
         # Reading failed, as when an event_callback raises: the CLI mustn't keep running.
         _kill_cli(proc)
