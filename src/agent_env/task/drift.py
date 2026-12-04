@@ -63,6 +63,8 @@ _NOT_GRADING_SETTINGS = GRADING_EVIDENCE_SETTINGS | PLACEMENT_SETTINGS
 # The registry of the types an attempt records from its start, its steps'; the others it records once it finishes.
 _STEP_TYPES = registry_name(TASK_STEPS)
 _SANDBOX_PROVIDERS = registry_name(SANDBOX_PROVIDERS)
+# What a type's package compares as when its attempt couldn't name it.
+_UNKNOWN_PACKAGE = "unknown"
 _READ_FIELDS = ("version", "type", "image_identity", "latest", "alias")
 
 
@@ -313,7 +315,10 @@ def _version_drift(key: Key, a: Records, b: Records) -> Drift:
 
 
 def _types(records: Records) -> dict[Key, Any]:
-    return {(group, name): found for group, types in records.runtime.types.items() for name, found in types.items()}
+    """The package of each type the attempt used, by its registry and name; ``_UNKNOWN_PACKAGE`` for one it used whose
+    package it couldn't name, as a class configuration registers, which is still one only it used."""
+    return {(group, name): _UNKNOWN_PACKAGE if found is None else found
+            for group, types in records.runtime.types.items() for name, found in types.items()}
 
 
 def _types_recorded(key: Key, a: Records, b: Records) -> bool:

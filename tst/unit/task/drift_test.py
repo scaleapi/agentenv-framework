@@ -490,6 +490,18 @@ def test_a_sandbox_providers_package_both_used_is_soft_and_one_only_one_used_is_
     assert comparison.not_compared == []
 
 
+def test_a_type_only_one_attempt_used_is_a_difference_though_neither_can_name_its_package():
+    """A provider configuration registers comes from no installed package, which its records keep as None."""
+    def change(records):
+        records.runtime.types["sandbox_providers"]["kitflaky"] = None
+        records.runtime.types["envs"] = {"office": None}
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.key, d.old, d.new, d.drift) for d in comparison.differences] == [
+        (("envs", "office"), None, "unknown", SOFT), (("sandbox_providers", "kitflaky"), None, "unknown", NEVER)]
+
+
 def test_sandboxes_are_compared_by_where_each_step_ran_not_by_their_ids_or_the_order_they_were_created_in():
     """Each attempt creates its sandboxes anew, and concurrent deploys create theirs in either order."""
     def change(records):
