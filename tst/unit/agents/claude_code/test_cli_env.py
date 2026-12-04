@@ -54,38 +54,22 @@ def test_the_cli_offers_its_tools_up_front_unless_tool_search_is_asked_for():
     assert claude_bridge.cli_env({**GATEWAY, "ENABLE_TOOL_SEARCH": "auto"})["ENABLE_TOOL_SEARCH"] == "auto"
 
 
-def test_subagents_and_shells_finish_inside_the_turn_unless_background_tasks_are_asked_for():
-    assert claude_bridge.cli_env(GATEWAY)["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
-    assert claude_bridge.cli_env({**GATEWAY, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"})[
-        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "0"
-
-
-def test_a_foreground_bash_call_may_use_what_the_turn_can_spare_and_one_without_a_timeout_gets_ten_minutes():
+def test_background_work_may_use_what_the_turn_can_spare_after_the_model_answers():
     env = claude_bridge.cli_env(GATEWAY, turn_budget_s=1800)
 
-    assert (env["BASH_MAX_TIMEOUT_MS"], env["BASH_DEFAULT_TIMEOUT_MS"]) == (str((1800 - 120) * 1000), "600000")
+    assert env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == str((1800 - 120) * 1000)
+    assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS" not in env
 
 
-def test_a_short_turn_keeps_the_clis_own_bash_cap():
-    env = claude_bridge.cli_env(GATEWAY, turn_budget_s=300)
-
-    assert (env["BASH_MAX_TIMEOUT_MS"], env["BASH_DEFAULT_TIMEOUT_MS"]) == ("600000", "600000")
+def test_a_short_turn_keeps_the_clis_own_wait_for_background_work():
+    assert claude_bridge.cli_env(GATEWAY, turn_budget_s=300)["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "600000"
 
 
-def test_bash_timeouts_already_set_are_kept_and_the_default_never_passes_the_cap():
-    env = claude_bridge.cli_env({**GATEWAY, "BASH_MAX_TIMEOUT_MS": "300000"}, turn_budget_s=1800)
-    assert (env["BASH_MAX_TIMEOUT_MS"], env["BASH_DEFAULT_TIMEOUT_MS"]) == ("300000", "300000")
+def test_a_wait_already_set_is_kept_and_none_is_set_without_a_turn_budget():
+    env = claude_bridge.cli_env({**GATEWAY, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "1000"}, turn_budget_s=1800)
 
-    env = claude_bridge.cli_env({**GATEWAY, "BASH_DEFAULT_TIMEOUT_MS": "60000"}, turn_budget_s=1800)
-    assert env["BASH_DEFAULT_TIMEOUT_MS"] == "60000"
-
-
-@pytest.mark.parametrize("environ", [{}, {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0"}])
-def test_bash_keeps_the_clis_timeouts_with_no_turn_budget_or_with_background_tasks_on(environ):
-    budget = None if not environ else 1800
-    env = claude_bridge.cli_env({**GATEWAY, **environ}, turn_budget_s=budget)
-
-    assert "BASH_MAX_TIMEOUT_MS" not in env and "BASH_DEFAULT_TIMEOUT_MS" not in env
+    assert env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "1000"
+    assert "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" not in claude_bridge.cli_env(GATEWAY)
 
 
 @pytest.mark.parametrize("model, disabled", [
@@ -237,7 +221,7 @@ def test_the_cli_runs_in_the_workspace(spawned, monkeypatch, tmp_path):
     assert spawned["cwd"] == tmp_path / "repo" and (tmp_path / "repo").is_dir()
 
 
-def test_a_spawned_cli_gets_bash_timeouts_from_its_attempts_budget(monkeypatch, tmp_path):
+def test_a_spawned_cli_waits_for_background_work_as_its_attempts_budget_allows(monkeypatch, tmp_path):
     spawned = {}
 
     async def fake_exec(*cmd, env, **_):
@@ -250,4 +234,4 @@ def test_a_spawned_cli_gets_bash_timeouts_from_its_attempts_budget(monkeypatch, 
     with pytest.raises(RuntimeError, match="not starting the CLI"):
         asyncio.run(claude_bridge._spawn_claude("hi", "s", False, timeout_s=3600, web_tools=True))
 
-    assert spawned["BASH_MAX_TIMEOUT_MS"] == str((3600 - 120) * 1000)
+    assert spawned["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == str((3600 - 120) * 1000)

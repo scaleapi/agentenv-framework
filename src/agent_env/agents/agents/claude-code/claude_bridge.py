@@ -206,9 +206,9 @@ def cli_env(environ: Mapping[str, str], *, model: str | None = None, project_id:
             turn_budget_s: int | None = None) -> dict[str, str]:
     """The CLI's environment: this process's, pointed at the endpoint agent-env configured (its key as a bearer
     token, so an API key too would conflict), with the endpoint's headers and the run's attribution, and the model's
-    aliases pinned to ``model`` on that endpoint, and with background tasks off, a Bash call allowed as much of
-    ``turn_budget_s`` as the turn can spare. A variable already set is kept, LITELLM_* too, so a script the model
-    runs can call the endpoint."""
+    aliases pinned to ``model`` on that endpoint, and with the subagents and shells the model runs in the background
+    allowed as much of ``turn_budget_s`` as the turn can spare. A variable already set is kept, LITELLM_* too, so a
+    script the model runs can call the endpoint."""
     env = dict(environ)
     if not env.get("ANTHROPIC_AUTH_TOKEN") and env.get("LITELLM_API_KEY"):
         env["ANTHROPIC_AUTH_TOKEN"] = env["LITELLM_API_KEY"]
@@ -230,13 +230,11 @@ def cli_env(environ: Mapping[str, str], *, model: str | None = None, project_id:
         env["MAX_THINKING_TOKENS"] = str(max_thinking_tokens)
     # Left on, the CLI sends no MCP tool and only some of its own until the model searches for them.
     env.setdefault("ENABLE_TOOL_SEARCH", "false")
-    # Left on, the CLI runs subagents and shells in the background and tells the model to answer meanwhile; a `-p`
-    # run then ends its turn with them still working, and kills them 600 s later, so their writes and reports are
-    # lost. Off, an Agent or Bash call returns only when its work is done, even when the model asks for the
-    # background.
-    env.setdefault("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
-    if turn_budget_s and env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"].strip().lower() not in ("", "0", "false"):
-        env.update(_bash_timeouts(env, turn_budget_s))
+    # The CLI runs subagents and shells in the background when the model asks, and the model may end its turn while
+    # they work. With stdin closed, a `-p` run then waits for them, waking the model as each finishes, but only for
+    # 10 min after it first goes idle; then it kills them, so their writes and reports are lost.
+    if turn_budget_s:
+        env.setdefault(_PRINT_BG_WAIT_ENV, str(_background_wait_ms(turn_budget_s)))
     # Older CLIs prepend a changing attribution block to the system prompt on custom base URLs, which defeats the
     # provider's prefix cache.
     env["CLAUDE_CODE_ATTRIBUTION_HEADER"] = "0"
@@ -244,23 +242,18 @@ def cli_env(environ: Mapping[str, str], *, model: str | None = None, project_id:
     return env
 
 
-# The CLI's own Bash limits: a call gets 2 min unless the model asks for more, and at most 10 min.
-_CLI_BASH_MAX_TIMEOUT_MS = 600_000
-# What the turn keeps once a Bash call that may use the rest has timed out: time for the model to read the timeout and
-# answer before agent-env's deadline.
-_BASH_TURN_HEADROOM_S = 120
+_PRINT_BG_WAIT_ENV = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+# The CLI's own wait for background work after a `-p` turn ends.
+_CLI_PRINT_BG_WAIT_MS = 600_000
+# What the turn keeps once the wait ends: time for the model to read what the background work left and answer before
+# agent-env's deadline.
+_BACKGROUND_TURN_HEADROOM_S = 120
 
 
-def _bash_timeouts(env: Mapping[str, str], turn_budget_s: int) -> dict[str, str]:
-    """With background tasks off a Bash call runs in the foreground until its timeout, which the CLI caps at 10 min
-    and, unlike with them on, doesn't move to the background when it passes: so a long build or test suite would be
-    killed though the turn has time for it. The cap becomes what the turn can spare, and a call the model gives no
-    timeout gets the old cap, so one command left hanging can't hold the turn to its deadline. Values already set are
-    kept."""
-    max_ms = max(_CLI_BASH_MAX_TIMEOUT_MS, (turn_budget_s - _BASH_TURN_HEADROOM_S) * 1000)
-    max_ms = int(env.get("BASH_MAX_TIMEOUT_MS") or max_ms)
-    default_ms = env.get("BASH_DEFAULT_TIMEOUT_MS") or str(min(_CLI_BASH_MAX_TIMEOUT_MS, max_ms))
-    return {"BASH_MAX_TIMEOUT_MS": str(max_ms), "BASH_DEFAULT_TIMEOUT_MS": default_ms}
+def _background_wait_ms(turn_budget_s: int) -> int:
+    """How long a `-p` run waits for its background work: what the turn can spare, and never less than the CLI's own
+    wait."""
+    return max(_CLI_PRINT_BG_WAIT_MS, (turn_budget_s - _BACKGROUND_TURN_HEADROOM_S) * 1000)
 
 
 _DEFAULT_API_ERROR_RETRIES = 2
