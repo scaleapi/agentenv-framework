@@ -7,8 +7,9 @@ whose deployment's clock to change when the env is deployed more than once.
 
 With clock_mode "work" (``clock_mode.py``) as the step that starts the clock before prompt_agent, the rate is 0, its
 default in that mode (any other is an error), and the gateway's work mode is turned on, so each tool call the agent
-makes moves task time on by a fixed charge. Without it, the rate set leaves work mode, so a rate of 0 after the agent's
-last prompt_agent stops the clock for verifiers in either mode.
+makes inside its work window (prompt_agent's, always_on's) moves task time on by a fixed charge. Without it, the rate
+set leaves work mode, ending any window open, so a rate of 0 after the agent's last prompt_agent stops the clock for
+verifiers in either mode.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from agent_env.env.gateway.constants import EXT_CLOCK_URI
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.clock_mode import clock_mode_rate, require_work, start_work
-from agent_env.task_step.task_steps.deploy_agent import bound_deployment
+from agent_env.task_step.task_steps.deploy_agent import _deploy_step_of, bound_deployment
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,8 @@ class SetEnvClockRateTaskStep(TaskStep):
             "virtual_seconds_per_real_second": self.virtual_seconds_per_real_second,
             "virtual_time": state.get("virtual_time"),
         }
+        if self.clock_mode is not None or self.env_step_id:  # the deployment it names, for work_mode_envs
+            configuration["deploy_step_id"] = _deploy_step_of(deployed)
         if self.clock_mode is not None:
             configuration.update(clock_mode=self.clock_mode,
                                  work=await start_work(deployed, self.env_id, self.timeout_seconds))

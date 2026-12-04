@@ -99,10 +99,12 @@ CLOCK_WATCH_HOLD_S = 25.0
 # The longest a clock write's wait_followers_s may ask it to wait for the followers.
 CLOCK_MAX_WAIT_FOLLOWERS_S = 30.0
 # Work mode (clock/v1 work, work_clock.py, FD-7183): a task's clock step names it as its clock_mode, and the gateway then
-# moves the frozen clock on by WORK_SECONDS_PER_CALL for each tool call the agent makes. Fixed in agent-env, the same for
-# every task and every model.
+# moves the frozen clock on by WORK_SECONDS_PER_CALL for each tool call the agent makes inside a work window, which the
+# step running the agent opens for the agent's roles. Fixed in agent-env, the same for every task and every model.
 CLOCK_WORK_MODE = "work"
 WORK_SECONDS_PER_CALL = 60.0
+CLOCK_WORK_PATH = "/clock/work"
+CLOCK_WORK_WINDOW_PATH = "/clock/work/window"
 
 # Env/gateway-level extensions the gateway itself owns (tool gating + triggers).
 EXT_DISABLE_TOOL_URI = "urn:agentenv:disable-tool/v1"
@@ -235,7 +237,7 @@ CONTROL_ROUTES = frozenset({
     f"/tools/{TOOL_DISABLE_ACTION}", f"/tools/{TOOL_ENABLE_ACTION}",
     "/triggers/register", "/triggers/remove", "/triggers/clear",
     "/notifications/config", "/notifications/take", "/notifications/clear",
-    CLOCK_FOLLOWERS_PATH,
+    CLOCK_FOLLOWERS_PATH, CLOCK_WORK_PATH, CLOCK_WORK_WINDOW_PATH,
 })
 # The older REST routes a backing server serves beside its data plane, which reset, load or export its state.
 # Behind the proxy, /svc/<key>/ takes the control token for each, and anything under it, on a gateway that has one.
@@ -309,7 +311,7 @@ GATEWAY_EXTENSIONS = [
     },
     {
         "uri": EXT_CLOCK_URI,
-        "description": "Virtual clock (urn:agentenv:clock/v1): read the gateway's virtual time (wall-clock-derived, rate-scaled) via get_time; set_time/set_rate/advance/clear are the harness control path, each changing the clock's opaque version and, given wait_followers_s, answering 504 naming the followers that don't show it in time (set_rate keeps t0, as advance does, so time triggers keep their marks; rate 0 freezes the clock); declare_follower adds a follower after the gateway started (an agent the run deploys), with the read token its watches carry, and retire_follower removes one so writes stop waiting for it (an agent the run tears down); a follower follows it through watch, a long poll naming the version it shows and held up to hold_s; work turns work mode on or off (on needs an armed clock at rate 0; set_time, set_rate and clear turn it off): each answered tool call by the agent, a role whose calls provoke triggers and no executor's, moves the clock on by a fixed " f"{WORK_SECONDS_PER_CALL:g}" " s (get_time and stay_quiet are free), and its answer waits for the time triggers that made due to land; it changes no version, and state's work block shows it, the roles it counts and its totals; state's followers block is diagnostic, not part of the contract.",
+        "description": "Virtual clock (urn:agentenv:clock/v1): read the gateway's virtual time (wall-clock-derived, rate-scaled) via get_time; set_time/set_rate/advance/clear are the harness control path, each changing the clock's opaque version and, given wait_followers_s, answering 504 naming the followers that don't show it in time (set_rate keeps t0, as advance does, so time triggers keep their marks; rate 0 freezes the clock); declare_follower adds a follower after the gateway started (an agent the run deploys), with the read token its watches carry, and retire_follower removes one so writes stop waiting for it (an agent the run tears down); a follower follows it through watch, a long poll naming the version it shows and held up to hold_s; work turns work mode on or off (on needs an armed clock at rate 0; set_time, set_rate and clear turn it off, ending every window), and open_work_window and close_work_window open and close a window naming the roles whose calls it charges (the step running the agent opens one around the agent's turns; a close answers what the window charged, and again on a retry): each answered tool call by a role an open window names moves the clock on by a fixed " f"{WORK_SECONDS_PER_CALL:g}" " s (the gateway's own get_time and stay_quiet are free; a post-turn hook's call that shows the control token is not the agent's), and its answer waits, its barriers' wait included and up to the same budget, until the world's work runnable now has landed: every trigger fire at work and every deferred call the clock has reached; the switch and the windows change no version, each charge does, and state's work block shows the mode, the windows open and its totals; state's followers block is diagnostic, not part of the contract.",
         "params": {"endpoint": "/clock/time", "methods": {
             "get_time": {"method": "GET", "endpoint": "/clock/time"},
             "set_time": {"method": "PUT", "endpoint": "/clock/set-time", "request": {"type": "object", "properties": {"virtual_time": {"type": "string"}, "virtual_seconds_per_real_second": {"type": "number"}, "time_zone": {"type": "string"}, **_WAIT_FOLLOWERS}, "required": ["virtual_time"]}},
@@ -317,7 +319,9 @@ GATEWAY_EXTENSIONS = [
             "advance": {"method": "PUT", "endpoint": "/clock/advance", "request": {"type": "object", "properties": {"virtual_time": {"type": "string"}, **_WAIT_FOLLOWERS}, "required": ["virtual_time"]}},
             "clear": {"method": "POST", "endpoint": "/clock/clear", "request": {"type": "object", "properties": {**_WAIT_FOLLOWERS}}},
             "state": {"method": "GET", "endpoint": "/clock/state", "request": {"type": "object", "properties": {}}},
-            "work": {"method": "PUT", "endpoint": "/clock/work", "request": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"], "additionalProperties": False}},
+            "work": {"method": "PUT", "endpoint": CLOCK_WORK_PATH, "request": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"], "additionalProperties": False}},
+            "open_work_window": {"method": "PUT", "endpoint": CLOCK_WORK_WINDOW_PATH, "request": {"type": "object", "properties": {"window": {"type": "string", "minLength": 1}, "roles": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1}}, "required": ["window", "roles"], "additionalProperties": False}},
+            "close_work_window": {"method": "DELETE", "endpoint": CLOCK_WORK_WINDOW_PATH, "request": {"type": "object", "properties": {"window": {"type": "string", "minLength": 1}}, "required": ["window"], "additionalProperties": False}},
             "declare_follower": {"method": "PUT", "endpoint": CLOCK_FOLLOWERS_PATH, "request": {"type": "object", "properties": {"name": {"type": "string"}, "read_token": {"type": "string"}}, "required": ["name", "read_token"]}},
             "retire_follower": {"method": "DELETE", "endpoint": CLOCK_FOLLOWERS_PATH, "request": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
             "watch": {"method": "GET", "endpoint": CLOCK_WATCH_PATH, "hold_s": CLOCK_WATCH_HOLD_S, "request": {"type": "object", "properties": {"after": {"type": "string"}, "follower": {"type": "string"}}}}}},

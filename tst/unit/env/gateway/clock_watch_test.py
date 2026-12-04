@@ -80,7 +80,8 @@ def test_the_card_offers_every_clock_method_with_the_waits_bound_and_the_watchs_
     assert {name: (m["method"], m["endpoint"]) for name, m in methods.items()} == {
         "get_time": ("GET", "/clock/time"), "set_time": ("PUT", "/clock/set-time"), "set_rate": ("PUT", "/clock/set-rate"),
         "advance": ("PUT", "/clock/advance"), "clear": ("POST", "/clock/clear"), "state": ("GET", "/clock/state"),
-        "work": ("PUT", "/clock/work"), "declare_follower": ("PUT", "/clock/followers"), "retire_follower": ("DELETE", "/clock/followers"),
+        "work": ("PUT", "/clock/work"), "open_work_window": ("PUT", "/clock/work/window"),
+        "close_work_window": ("DELETE", "/clock/work/window"), "declare_follower": ("PUT", "/clock/followers"), "retire_follower": ("DELETE", "/clock/followers"),
         "watch": ("GET", "/clock/watch")}
     assert all(methods[name]["request"]["properties"]["wait_followers_s"] == wait
                for name in ("set_time", "set_rate", "advance", "clear"))

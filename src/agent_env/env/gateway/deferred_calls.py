@@ -7,9 +7,9 @@ import asyncio
 import hashlib
 import logging
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 
 from mcp.types import CallToolResult
 
@@ -67,6 +67,14 @@ class DeferredCalls:
                  "due": call.status == DEFERRED_CALL_PENDING and (call.at - now).total_seconds() < _VIRTUAL_RESOLUTION_S}
                 for (server, key), call in [*self._finished, *self._calls.items()]]
 
+    def due(self) -> dict[str, asyncio.Task]:
+        """Each call still to make whose time the gateway clock has reached, by key, with the task making it: what a
+        work-mode hold waits for, as ``state``'s ``due`` marks it (Gateway._settle_world)."""
+        now = _now(self._gw._clock)
+        return {key: call.task for (_, key), call in self._calls.items()
+                if call.task is not None and call.status == DEFERRED_CALL_PENDING
+                and (call.at - now).total_seconds() < _VIRTUAL_RESOLUTION_S}
+
     def in_state(self, state: dict) -> dict:
         """The trigger engine's ``state`` with the calls listed (GET /triggers/state), and the earliest still to make
         counted in its next_event_at, so a harness that jumps the clock to the next event stops at it."""
@@ -100,6 +108,7 @@ class DeferredCalls:
         record = _Call(at, call["tool"], call["arguments"], report_as, role, report)
         self._calls[(server_url, key)] = record
         task = asyncio.get_running_loop().create_task(self._make(key, record, server_url))
+        record.task = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
@@ -204,3 +213,4 @@ class _Call:
     report: bool
     status: str = DEFERRED_CALL_PENDING
     attempts: int = 0
+    task: Optional[asyncio.Task] = field(default=None, repr=False, compare=False)

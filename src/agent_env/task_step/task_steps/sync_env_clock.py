@@ -14,7 +14,8 @@ Non-advertisers are skipped when tolerate_missing_sync_time (default True), and 
 before prompt_agent so the virtual timeline starts at agent-start; when setup needs the clock armed, arm it at rate 0
 and start it with set_env_clock_rate right before prompt_agent.
 With clock_mode "work" (``clock_mode.py``), the clock is armed frozen and the gateway's work mode turned on, so each
-tool call the agent makes moves task time on by a fixed charge; a nonzero rate with it is an error.
+tool call the agent makes inside its work window (prompt_agent's, always_on's) moves task time on by a fixed charge; a
+nonzero rate with it is an error.
 """
 
 from __future__ import annotations
@@ -95,7 +96,7 @@ class SyncEnvClockTaskStep(TaskStep):
 
         clock_mode = unset, the default, for a clock that runs at its rate, as it always has; "work" for work mode: the
         clock frozen (rate 0, the rate's default in it; any other rate is an error) and moved on by a fixed charge for
-        each tool call the agent makes (``clock_mode.py``).
+        each tool call the agent makes inside the work window the step running it opens (``clock_mode.py``).
 
         timezone = optional IANA name. Unset keeps today's behaviour. Set, a wall-clock virtual_time is local time in
         that zone, the gateway's clock is armed in it, so its get_time answers in it too, and every synced server is

@@ -1,8 +1,8 @@
 """Work mode (FD-7183) in an always_on run. The task's clock step puts the clock in work mode (sync_env_clock with
-``clock_mode: "work"``): frozen, and moved on a minute by the gateway for each tool call the agent makes, so the world
-lives through the agent's work and what comes due mid-wake lands then. always_on only reports it, as the gateway's
-/clock/state says: each wake records what its work took, the run's record sums it, and the judge reads it. No one but
-the agent is charged, inside its turns or out."""
+``clock_mode: "work"``): frozen, and moved on a minute by the gateway for each tool call the agent makes inside a work
+window, so the world lives through the agent's work and what comes due mid-wake lands then. always_on opens the window
+for the agent's role around each turn, nudges included, and closes it at the turn's end: each wake records what its
+work took, the run's record sums it, and the judge reads it. No one but the agent is charged, inside its turns or out."""
 
 from __future__ import annotations
 
@@ -11,10 +11,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_env.env.env import DeployedGatewayEnv
+from agent_env.env.gateway.constants import EXT_CLOCK_URI, GATEWAY_EXTENSIONS, WELL_KNOWN_PATH
 from agent_env.env.gateway.triggers import TriggerEngine
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
-from tst.unit.task_step.always_on_harness import ROLE, Rig
+from tst.unit.task_step.always_on_harness import GATEWAY, ROLE, Rig
 
 pytestmark = pytest.mark.usefixtures("local_stores")
 
@@ -30,6 +32,13 @@ async def _work_mode(monkeypatch, rig: Rig, ctx) -> None:
 async def _work_state(rig: Rig) -> dict:
     async with rig.http() as client:
         return (await client.get("/clock/state")).json()["work"]
+
+
+async def _header_less(rig: Rig, tool: str) -> None:
+    """A /step call_tool with no AgentEnv-Role header, as collect_artifacts, a run_code script and a verifier make it."""
+    async with rig.http() as client:
+        r = await client.post("/step", json={"action": "call_tool", "tool_name": tool, "arguments": {}})
+        r.raise_for_status()
 
 
 @pytest.mark.asyncio
@@ -56,9 +65,10 @@ async def test_in_work_mode_each_wake_records_what_the_agents_work_took(monkeypa
     record = rig.record(ctx)
     assert record["counts"]["work_clock"] == {"calls": 3, "virtual_seconds": 180.0}
     assert record["settings"]["clock"] == {"envs": [], "work": {"seconds_per_call": 60.0, "envs": ["world"]}}
-    # always_on reports work mode and changes nothing of it: the clock is still in it after the run.
+    # always_on changes nothing of work mode: the clock is still in it after the run, every window closed.
     work = await _work_state(rig)
-    assert work["on"] is True and work["by_role"] == {ROLE: {"calls": 3, "virtual_seconds": 180.0}}
+    assert work["on"] is True and work["windows"] == []
+    assert work["by_role"] == {ROLE: {"calls": 3, "virtual_seconds": 180.0}}
 
 
 @pytest.mark.asyncio
@@ -90,11 +100,12 @@ async def test_what_comes_due_mid_wake_lands_before_the_agents_next_call(monkeyp
 
 @pytest.mark.asyncio
 async def test_no_one_but_the_agent_is_charged_inside_or_outside_its_turns(monkeypatch, tmp_path):
-    """A setup step's, a verifier's and a user sim's calls, a contact's (a trigger's executor), and a trigger's own
-    tool action, made before the run, during the agent's turn, between its turns and after the run, take no task time;
-    the agent's one call takes a minute."""
-    others = ("setup", "verifier", "user-sim", "contact-bob")
+    """A setup script's and a verifier's reads (no role header) before and after the run, a user sim's and a contact's
+    calls during the agent's turn and after it, and a trigger's own tool action take no task time; the agent's one call
+    takes a minute. (This agent is on the default role, which a call with no role header resolves to, so a header-less
+    call inside its turn would be its own: prompt_agent's test has an agent on a role of its own for that case.)"""
     turn = {"on": False}
+    turn_over = asyncio.Event()
     contact_in_turn: list[bool] = []
 
     async def agent(n, texts, rig):
@@ -102,18 +113,21 @@ async def test_no_one_but_the_agent_is_charged_inside_or_outside_its_turns(monke
         try:
             if n == 1:
                 await rig.call("market_search")  # the agent's own: it fires "echo"
-                for role in others:
+                for role in ("user-sim", "contact-bob"):
                     await rig.call("market_search", role=role)
+                await rig.call("get_time")  # free, so not held: bob's reply to it comes after the turn
                 rig.message("on it")
             else:
                 rig.quiet()
             return ""
         finally:
             turn["on"] = False
+            turn_over.set()
 
     async def contact(engine, executor, instruction, context_id):
-        await asyncio.sleep(0.05)  # past the end of the agent's turn
-        contact_in_turn.append(turn["on"])
+        if instruction == "reply after the turn":
+            await turn_over.wait()
+            contact_in_turn.append(turn["on"])
         await rig.call("market_search", role=executor["role"])
         return "replied"
 
@@ -125,18 +139,14 @@ async def test_no_one_but_the_agent_is_charged_inside_or_outside_its_turns(monke
     rig.triggers({"id": "echo", "when": {"type": "action", "tool": "market_search"},
                   "actions": [{"type": "tool", "tool": "market_search", "args": {}},
                               {"type": "nl", "executor": "bob", "instruction": "reply to the agent"}]},
+                 {"id": "later", "when": {"type": "action", "tool": "get_time"},
+                  "actions": [{"type": "nl", "executor": "bob", "instruction": "reply after the turn"}]},
                  executors={"bob": {"a2a_url": "http://bob.test", "role": "contact-bob"}})
-    for role in others:
-        await rig.call("market_search", role=role)
+    await _header_less(rig, "market_search")
     assert rig.now() == rig.t0
 
     await rig.run(rig.step(settle_timeout_seconds=0.5, max_wakes=2), ctx)
-    for _ in range(100):
-        if contact_in_turn:
-            break
-        await asyncio.sleep(0.01)
-    for role in others:
-        await rig.call("market_search", role=role)
+    await _header_less(rig, "market_search")
 
     assert contact_in_turn == [False]
     assert rig.now() == "2026-11-09T14:01:00Z"
@@ -146,20 +156,9 @@ async def test_no_one_but_the_agent_is_charged_inside_or_outside_its_turns(monke
 
 
 @pytest.mark.asyncio
-async def test_an_agent_whose_role_work_mode_doesnt_charge_is_refused(monkeypatch, tmp_path):
-    rig = Rig(monkeypatch, tmp_path)
-    ctx = rig.context()
-    await _work_mode(monkeypatch, rig, ctx)
-    rig.gw._trigger_engine.register({"watch_roles": ["assistant"], "triggers": []})
-    with pytest.raises(ValueError, match="work mode.*'default'"):
-        await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=1), ctx)
-
-
-@pytest.mark.asyncio
-async def test_the_judge_reads_what_each_wakes_work_took(monkeypatch, tmp_path):
+async def test_an_agent_on_a_role_no_trigger_watches_is_charged_in_its_turns(monkeypatch, tmp_path):
     async def agent(n, texts, rig):
-        for _ in range(3):
-            await rig.call("market_search")
+        await rig.call("market_search")
         rig.quiet()
         return ""
 
@@ -167,8 +166,96 @@ async def test_the_judge_reads_what_each_wakes_work_took(monkeypatch, tmp_path):
     rig.tool("market_search")
     ctx = rig.context()
     await _work_mode(monkeypatch, rig, ctx)
+    rig.gw._trigger_engine.register({"watch_roles": ["assistant"], "triggers": []})
     await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=1), ctx)
-    assert "· its work took 3 min of task time" in ao.render_for_judge(rig.record(ctx))
+    assert rig.now() == "2026-11-09T14:01:00Z"
+    (turn,) = rig.events(ctx, "agent_turn_end")
+    assert turn["work"] == {"calls": 1, "virtual_seconds": 60.0}
+
+
+@pytest.mark.asyncio
+async def test_stay_quiet_is_free_and_message_user_is_charged_through_the_agents_tools(monkeypatch, tmp_path):
+    async def agent(n, texts, rig):
+        if n == 1:
+            await rig.call("message_user", {"text": "Chicago has 2 seats"})
+        else:
+            await rig.call("stay_quiet")
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent, answers=({"outcome": "reply", "message": "great"},))
+    ctx = rig.context()
+    await _work_mode(monkeypatch, rig, ctx)
+    await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=2), ctx)
+    first, second = rig.events(ctx, "agent_turn_end")
+    assert (first["work"], second["work"]) == ({"calls": 1, "virtual_seconds": 60.0},
+                                               {"calls": 0, "virtual_seconds": 0.0})
+
+
+@pytest.mark.asyncio
+async def test_always_on_refuses_more_than_one_env_in_work_mode(monkeypatch, tmp_path):
+    """Two clocks charged for the same calls would drift apart, and the summed totals would match neither."""
+    rig = Rig(monkeypatch, tmp_path)
+    ctx = rig.context()
+    await _work_mode(monkeypatch, rig, ctx)
+    ctx.deployed_envs.append(DeployedGatewayEnv(
+        env_id="world-2", env_version=1, gateway_url=GATEWAY, mcp_url="", sandbox_id="sb-2",
+        environment_card_url=f"{GATEWAY}{WELL_KNOWN_PATH}",
+        environment_card={"capabilities": {"extensions": list(GATEWAY_EXTENSIONS)}},
+        metadata={"deploy_step_id": "deploy-2"}))
+    with pytest.raises(ValueError, match="work mode.*world.*world-2"):
+        await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=1), ctx)
+    assert (await _work_state(rig))["windows"] == []
+
+
+@pytest.mark.asyncio
+async def test_work_mode_ended_mid_run_is_logged_not_read_as_no_work(monkeypatch, tmp_path):
+    async def agent(n, texts, rig):
+        await rig.call("market_search")
+        if n == 1:  # a hook, say, sets the rate during the turn
+            async with rig.http() as client:
+                await client.put("/clock/set-rate", json={"virtual_seconds_per_real_second": 0})
+            rig.message("checked")
+        else:
+            rig.quiet()
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent, answers=({"outcome": "reply", "message": "ok"},))
+    rig.tool("market_search")
+    ctx = rig.context()
+    await _work_mode(monkeypatch, rig, ctx)
+    await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=2), ctx)
+    (off,) = rig.events(ctx, "work_mode_off")
+    assert off["env_id"] == "world" and off["wake"] == 1
+    first, second = rig.events(ctx, "agent_turn_end")
+    assert first["work"] == {"calls": 1, "virtual_seconds": 60.0}
+    assert "work" not in second  # nothing to read once work mode is off
+    assert rig.now() == "2026-11-09T14:01:00Z"
+
+
+@pytest.mark.asyncio
+async def test_the_judge_reads_what_each_wakes_work_took_its_nudge_included(monkeypatch, tmp_path):
+    async def agent(n, texts, rig):
+        if n == 1:
+            await rig.call("market_search")
+            return "I looked it up."  # neither message_user nor stay_quiet: a nudge follows
+        if n == 2:  # the nudge
+            for _ in range(4):
+                await rig.call("market_search")
+            rig.message("Chicago has 2 seats")
+            return ""
+        rig.quiet()
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent, answers=({"outcome": "no_reply", "message": ""},))
+    rig.tool("market_search")
+    ctx = rig.context()
+    await _work_mode(monkeypatch, rig, ctx)
+    await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=1), ctx)
+    record = rig.record(ctx)
+    assert record["counts"]["work_clock"] == {"calls": 5, "virtual_seconds": 300.0}
+    (nudge,) = rig.events(ctx, "nudge")
+    assert nudge["work"] == {"calls": 4, "virtual_seconds": 240.0}
+    assert "· its work took 5 min of task time" in ao.render_for_judge(record)
 
 
 @pytest.mark.asyncio
@@ -191,16 +278,43 @@ async def test_a_run_without_work_mode_is_as_before(monkeypatch, tmp_path):
     rig = Rig(monkeypatch, tmp_path, agent=agent)
     rig.tool("market_search")
     await rig.arm()
+    opened: list = []
+    real_call = ao._call
+
+    async def call(env, uri, method, params=None, **kw):
+        if method in ("open_work_window", "close_work_window"):
+            opened.append(method)
+        return await real_call(env, uri, method, params, **kw)
+    monkeypatch.setattr(ao, "_call", call)
     ctx = await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=1))
     (turn,) = rig.events(ctx, "agent_turn_end")
     assert "work" not in turn and turn["virtual_seconds"] == 0
     record = rig.record(ctx)
     assert "work_clock" not in record["counts"] and record["settings"]["clock"] == {"envs": []}
     assert "its work took" not in ao.render_for_judge(record)
-    assert rig.now() == rig.t0
+    assert rig.now() == rig.t0 and opened == []
 
 
-def test_always_on_takes_no_work_setting_of_its_own(monkeypatch, tmp_path):
-    """Work mode is the clock step's to choose; always_on has no field for it."""
-    with pytest.raises(TypeError):
-        Rig(monkeypatch, tmp_path).step(work_clock={"seconds_per_call": 60})
+@pytest.mark.asyncio
+async def test_a_gateway_whose_clock_state_has_no_work_block_runs_as_before(monkeypatch, tmp_path):
+    """A gateway image from before work mode: /clock/state says nothing of it."""
+    async def agent(n, texts, rig):
+        await rig.call("market_search")
+        rig.quiet()
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    rig.tool("market_search")
+    await rig.arm()
+    real_call = ao._call
+
+    async def call(env, uri, method, params=None, **kw):
+        answer = await real_call(env, uri, method, params, **kw)
+        if uri == EXT_CLOCK_URI and method == "state":
+            answer = {k: v for k, v in answer.items() if k != "work"}
+        return answer
+    monkeypatch.setattr(ao, "_call", call)
+    ctx = await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=1))
+    (turn,) = rig.events(ctx, "agent_turn_end")
+    assert "work" not in turn
+    assert "work_clock" not in rig.record(ctx)["counts"]

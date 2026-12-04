@@ -1,7 +1,8 @@
 """The clock setup steps' ``clock_mode`` (FD-7183): ``"work"`` arms the clock frozen (rate 0) and turns on the
-gateway's work mode, where each tool call the agent makes moves task time on by a fixed charge, so a frozen world
-still lives through the agent's work. sync_env_clock and set_env_clock_rate both take it, each driving a real
-in-process gateway here. Without clock_mode, either step does exactly what it did before."""
+gateway's work mode, where each tool call the agent makes inside a work window moves task time on by a fixed charge,
+so a frozen world still lives through the agent's work. sync_env_clock and set_env_clock_rate both take it, and
+prompt_agent opens the window around the agent's turns, each driving a real in-process gateway here. Without
+clock_mode, every step does exactly what it did before."""
 from __future__ import annotations
 
 import json
@@ -9,12 +10,15 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from a2a.types import TaskState
 
 from agent_env.env.env import DeployedGatewayEnv
 from agent_env.env.gateway import gateway as gw_mod
-from agent_env.env.gateway.constants import AGENT_ENV_ROLE_HEADER, WELL_KNOWN_PATH
+from agent_env.env.gateway.constants import AGENT_ENV_ROLE_HEADER, EXT_STEP_URI, WELL_KNOWN_PATH
 from agent_env.env.gateway.gateway import Gateway
-from agent_env.task_step.context import StepContextError, TaskStepContext
+from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
+from agent_env.task_step.task_steps import prompt_agent as pa_mod
+from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.task_steps.set_env_clock_rate import SetEnvClockRateTaskStep
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
 
@@ -54,12 +58,12 @@ class World:
         monkeypatch.setattr("agent_env.env.env.Env.get",
                             lambda *a, **k: SimpleNamespace(mcp_server_envs=[], website_envs=[]))
 
-    async def deployed(self, card: dict | None = None) -> DeployedGatewayEnv:
+    async def deployed(self, card: dict | None = None, env_id: str = "e1") -> DeployedGatewayEnv:
         if card is None:
             card = json.loads((await self.gw._serve_env_card()).body)
-        return DeployedGatewayEnv(env_id="e1", env_version=1, gateway_url=GATEWAY, mcp_url=f"{GATEWAY}/mcp",
+        return DeployedGatewayEnv(env_id=env_id, env_version=1, gateway_url=GATEWAY, mcp_url=f"{GATEWAY}/mcp",
                                   sandbox_id="sb-1", environment_card_url=f"{GATEWAY}{WELL_KNOWN_PATH}",
-                                  environment_card=card)
+                                  environment_card=card, metadata={"deploy_step_id": "deploy"})
 
     async def context(self, card: dict | None = None) -> TaskStepContext:
         return TaskStepContext(deployed_envs=[await self.deployed(card)])
@@ -69,7 +73,7 @@ class World:
             return (await client.get("/clock/state")).json()
 
     async def call(self, tool: str = "lookup", role: str | None = None) -> None:
-        """A tool call through the gateway's /step, as the agent (no role header: the default role) or ``role``."""
+        """A tool call through the gateway's /step as ``role``, or with no role header (the default role)."""
         async with self.http() as client:
             r = await client.post("/step", json={"action": "call_tool", "tool_name": tool, "arguments": {}},
                                   headers={AGENT_ENV_ROLE_HEADER: role} if role else {})
@@ -115,9 +119,10 @@ async def test_sync_env_clock_in_work_mode_arms_frozen_then_turns_work_on(world)
     assert state["work"]["on"] is True and state["work"]["seconds_per_call"] == 60
     record = context.metadata["clock_configurations"][0]
     assert record["clock_mode"] == "work" and record["virtual_seconds_per_real_second"] == 0
+    assert record["work"]["on"] is True and record["deploy_step_id"] == "deploy"
 
-    await world.call()
-    assert (await world.state())["virtual_time"] == "2026-11-09T14:01:00Z"
+    await world.call()  # no agent's turn has opened a work window yet: setup's calls take no time
+    assert (await world.state())["virtual_time"] == T0
 
 
 @pytest.mark.asyncio
@@ -150,15 +155,23 @@ def test_sync_env_clock_work_mode_round_trips_and_a_plain_step_has_no_clock_mode
 
 
 @pytest.mark.asyncio
-async def test_sync_env_clock_work_mode_on_a_gateway_without_work_fails_before_arming(world):
-    card = json.loads((await world.gw._serve_env_card()).body)
-    for ext in card["capabilities"]["extensions"]:
-        (ext.get("params") or {}).get("methods", {}).pop("work", None)  # a gateway image from before work mode
+@pytest.mark.parametrize("missing", [("work", "open_work_window", "close_work_window"),
+                                     ("open_work_window", "close_work_window")])
+async def test_sync_env_clock_work_mode_on_a_gateway_without_work_fails_before_arming(world, missing):
+    card = _card_without(json.loads((await world.gw._serve_env_card()).body), *missing)
 
     with pytest.raises(StepContextError, match="work"):
         await _sync(clock_mode="work").execute(await world.context(card))
     assert world.clock_calls() == []
     assert (await world.state())["armed"] is False
+
+
+def _card_without(card: dict, *methods: str) -> dict:
+    """``card`` with its clock/v1 offering none of ``methods``: a gateway image from before them."""
+    for ext in card["capabilities"]["extensions"]:
+        for method in methods:
+            (ext.get("params") or {}).get("methods", {}).pop(method, None)
+    return card
 
 
 # ---- set_env_clock_rate ---------------------------------------------------------------------------------------------
@@ -176,9 +189,10 @@ async def test_set_env_clock_rate_in_work_mode_freezes_the_clock_then_turns_work
         ("PUT", "/clock/work", {"on": True}),
     ]
     assert (await world.state())["work"]["on"] is True
-    assert context.metadata["clock_configurations"][0]["clock_mode"] == "work"
+    record = context.metadata["clock_configurations"][0]
+    assert (record["clock_mode"], record["deploy_step_id"]) == ("work", "deploy")
     await world.call()
-    assert (await world.state())["virtual_time"] == "2026-11-09T14:01:00Z"
+    assert (await world.state())["virtual_time"] == T0
 
 
 @pytest.mark.parametrize("rate", [1, 0.25, 86400])
@@ -198,17 +212,20 @@ def test_set_env_clock_rate_needs_a_rate_or_work_mode():
 
 
 @pytest.mark.asyncio
-async def test_set_env_clock_rate_to_zero_after_the_agent_ends_work_mode(world):
-    """The usual stop after the agent's last prompt_agent: a plain rate of 0 leaves work mode, so the harness's own
-    calls after it (verifiers, collecting artifacts) move nothing."""
-    await _sync(clock_mode="work").execute(await world.context())
-    await world.call()
+async def test_set_env_clock_rate_to_zero_ends_work_mode_and_the_agents_window(world, monkeypatch):
+    """A plain rate of 0 leaves work mode, the agent's open window with it."""
+    context = await world.context()
+    await _sync(clock_mode="work").execute(context)
+    async with world.http() as client:
+        await client.put("/clock/work/window", json={"window": "turn", "roles": ["solver"]})
+    await world.call(role="solver")
+    assert (await world.state())["virtual_time"] == "2026-11-09T14:01:00Z"
 
-    await _rate(0).execute(await world.context())
+    await _rate(0).execute(context)
 
     state = await world.state()
-    assert state["work"]["on"] is False
-    await world.call()
+    assert state["work"]["on"] is False and state["work"]["windows"] == []
+    await world.call(role="solver")
     assert (await world.state())["virtual_time"] == state["virtual_time"]
 
 
@@ -239,6 +256,18 @@ async def test_without_clock_mode_the_steps_send_what_they_always_sent(world):
 
 
 @pytest.mark.asyncio
+async def test_without_clock_mode_the_steps_work_against_a_gateway_without_work(world):
+    """A gateway image from before work mode: the plain steps never ask for it."""
+    card = _card_without(json.loads((await world.gw._serve_env_card()).body), "work", "open_work_window",
+                         "close_work_window")
+    context = await world.context(card)
+    await _sync(virtual_seconds_per_real_second=0).execute(context)
+    await _rate(0).execute(context)
+    assert [p for _, p, _ in world.clock_calls()] == ["/clock/set-time", "/clock/state", "/clock/set-rate"]
+    assert "clock_mode" not in context.metadata["clock_configurations"][1]
+
+
+@pytest.mark.asyncio
 async def test_without_clock_mode_agent_calls_move_no_time(world):
     await _sync(virtual_seconds_per_real_second=0).execute(await world.context())
     for _ in range(3):
@@ -256,3 +285,150 @@ async def test_a_plain_re_arm_leaves_work_mode(world):
     assert (await world.state())["work"]["on"] is False
     await world.call()
     assert (await world.state())["virtual_time"] == T0
+
+
+# ---- prompt_agent: the agent's work window ---------------------------------------------------------------------------
+
+SOLVER = "http://solver.test"
+
+
+def _agent(monkeypatch, world: World, turn) -> list[str]:
+    """The agent prompt_agent prompts: each turn runs ``turn()`` (its tool calls on the gateway) and ends completed.
+    The texts it was sent are returned."""
+    sent: list[str] = []
+
+    async def post_agent_config(url, fields, headers=None):
+        return None
+
+    async def send(url, parts, message_id, context_id, timeout):
+        sent.append(" ".join(p.get("text", "") for p in parts))
+        return f"task-{message_id}", None
+
+    async def poll(url, task_id, timeout, interval, **_):
+        await turn()
+        return {"status": {"state": TaskState.completed, "message": {"parts": [{"kind": "text", "text": "done"}]}}}
+
+    monkeypatch.setattr(pa_mod.protocol, "post_agent_config", post_agent_config)
+    monkeypatch.setattr(pa_mod.protocol, "send_a2a_message", send)
+    monkeypatch.setattr(pa_mod.protocol, "poll_a2a_task", poll)
+    return sent
+
+
+def _prompt(**kw) -> PromptAgentTaskStep:
+    return PromptAgentTaskStep(id="solve", version=None, prompt="sort the order out", agent_name="solver",
+                               max_conversation_turns=1, poll_interval_seconds=0, **kw)
+
+
+def _with_agent(context: TaskStepContext, role: str | None = "solver") -> TaskStepContext:
+    context.deployed_agents.append(DeployedAgent(agent_name="solver", api_url=SOLVER, a2a_url=SOLVER, a2a_card={},
+                                                 role=role))
+    return context
+
+
+async def _collect(deployed) -> None:
+    """A read through step/v1 exactly as collect_artifacts makes it: DeployedEnv.invoke, no role header."""
+    data = await deployed.invoke(EXT_STEP_URI, "step", {"action": "call_tool", "tool_name": "lookup", "arguments": {}},
+                                 timeout=600)
+    assert not data.get("isError"), data
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_charges_the_agent_in_its_window_and_not_the_harness_before_or_after(world, monkeypatch):
+    async def turn():
+        await world.call(role="solver")
+        await world.call(role="solver")
+        await world.call()  # a user sim or a setup script with no role, mid-turn: not the agent
+
+    _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context())
+    await _sync(clock_mode="work").execute(context)
+    deployed = context.deployed_envs[0]
+    await _collect(deployed)  # a run_code setup script's read, before the agent starts
+    world.forget()
+
+    await _prompt().execute(context)
+
+    windows = [(m, b) for m, p, b in world.clock_calls() if p == "/clock/work/window"]
+    assert [m for m, _ in windows] == ["PUT", "DELETE"]
+    opened = windows[0][1]
+    assert opened["roles"] == ["solver"] and windows[1][1] == {"window": opened["window"]}
+    state = await world.state()
+    assert state["virtual_time"] == "2026-11-09T14:02:00Z"
+    assert state["work"]["windows"] == [] and state["work"]["by_role"] == {
+        "solver": {"calls": 2, "virtual_seconds": 120.0}}
+    (record,) = context.metadata["work_windows"]
+    assert record == {"step_id": "solve", "env_id": "e1", "window": opened["window"], "roles": ["solver"],
+                      "calls": 2, "virtual_seconds": 120.0}
+
+    for _ in range(3):  # the verifier's and collect_artifacts' reads, after the agent
+        await _collect(deployed)
+    assert (await world.state())["virtual_time"] == "2026-11-09T14:02:00Z"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_closes_its_window_when_the_agent_fails(world, monkeypatch):
+    async def turn():
+        await world.call()  # an agent with no role sends no role header
+        raise RuntimeError("the agent's sandbox died")
+
+    _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context(), role=None)  # an agent with no role of its own: the default one
+    await _sync(clock_mode="work").execute(context)
+
+    with pytest.raises(RuntimeError, match="sandbox died"):
+        await _prompt().execute(context)
+    state = await world.state()
+    assert state["work"]["windows"] == []
+    assert state["work"]["by_role"] == {"default": {"calls": 1, "virtual_seconds": 60.0}}
+    await world.call()
+    assert (await world.state())["virtual_time"] == "2026-11-09T14:01:00Z"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_without_work_mode_opens_no_window(world, monkeypatch):
+    async def turn():
+        await world.call(role="solver")
+
+    _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context())
+    await _sync(virtual_seconds_per_real_second=0).execute(context)
+    world.forget()
+    await _prompt().execute(context)
+    assert not [p for _, p, _ in world.clock_calls() if p.startswith("/clock/work")]
+    assert "work_windows" not in context.metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_after_work_mode_was_ended_opens_no_window(world, monkeypatch):
+    """A later plain clock step ended work mode: the latest step on each env decides."""
+    async def turn():
+        await world.call(role="solver")
+
+    _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context())
+    await _sync(clock_mode="work").execute(context)
+    await _rate(0).execute(context)
+    world.forget()
+    await _prompt().execute(context)
+    assert not [p for _, p, _ in world.clock_calls() if p.startswith("/clock/work")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_refuses_more_than_one_env_in_work_mode(world, monkeypatch):
+    """Two clocks charged for the same calls would drift apart, and their summed totals would match neither."""
+    sent = _agent(monkeypatch, world, lambda: None)
+    context = _with_agent(await world.context())
+    context.deployed_envs.append(await world.deployed(env_id="e2"))
+    await _sync(clock_mode="work").execute(context)
+    await SyncEnvClockTaskStep(id="clock-2", version=1, env_id="e2", virtual_time=T0, depends_on=[],
+                               clock_mode="work").execute(context)
+    world.forget()
+
+    with pytest.raises(StepContextError, match="work mode.*e1.*e2"):
+        await _prompt().execute(context)
+    assert sent == [] and not [p for _, p, _ in world.clock_calls() if p.startswith("/clock/work")]
