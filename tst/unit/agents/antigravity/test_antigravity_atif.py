@@ -295,6 +295,59 @@ def test_a_refused_call_is_a_step_with_no_model_call_holding_its_error_before_it
     assert (retried["message"], retried["metrics"]["prompt_tokens"]) == ("5050", 1000)
 
 
+def test_a_refused_call_whitespace_was_taken_for_is_still_a_step_with_no_model_call():
+    """The bridge writes a step's line breaks as a record of their own, which may be taken for a refused call: nothing
+    of it shows in the step, so the call made no model call still."""
+    feed = Feed()
+    for index, text, status in ((1, "Running it.", 200), (2, "\n\n", 503), (3, "5050", 200)):
+        call = feed.request()
+        feed.native({"type": "Text", "step_index": index, "text": text}).end(call, status=status, counted=usage())
+    one, refused, retried = model_steps(run(feed.close()).document)
+
+    assert (refused["llm_call_count"], refused.get("message", ""), "metrics" in refused) == (0, "", False)
+    assert profile_of(refused)["error"]["kind"] == "infra_error"
+    assert (one["message"], retried["message"]) == ("Running it.", "5050")
+
+
+@pytest.mark.parametrize("late", ["Thought", "Text"])
+def test_a_refused_call_whose_content_comes_after_its_refusal_is_a_model_call_with_it(late):
+    """A refused call written as no model call may still take a thought or text of its step that comes after: the
+    step then counts the call, so it holds what came."""
+    feed = Feed()
+    first = feed.request()
+    feed.native({"type": "Text", "step_index": 1, "text": "Running it."}).end(first, counted=usage())
+    refused = feed.request()
+    feed.native({"type": "Text", "step_index": 2, "text": "\n\n"}).end(refused, status=503)
+    feed.native({"type": late, "step_index": 2, "text": "Retrying."})
+    last = feed.request()
+    feed.native({"type": "Text", "step_index": 3, "text": "5050"}).end(last, counted=usage())
+    one, refused, retried = model_steps(run(feed.close()).document)
+
+    shown = refused.get("reasoning_content") if late == "Thought" else refused.get("message")
+    assert (refused["llm_call_count"], shown, profile_of(refused)["error"]["kind"]) == (1, "Retrying.", "infra_error")
+    assert (one["message"], retried["message"]) == ("Running it.", "5050")
+
+
+def test_a_sub_agents_call_in_flight_when_its_spawn_claims_its_conversation_takes_what_it_streams():
+    """A sub-agent may call the model before its spawn streams: its calls held then go into it once the spawn claims
+    their conversation, and so does its call still in flight, whose thought is then its own."""
+    feed = Feed().answered(counted=usage(1000, 20))
+    feed.end(feed.request(other_messages(TASK)), status=503)
+    sub = feed.request(other_messages(TASK))
+    feed.tool("toolu_1", "invoke_subagent", 1, "started", args={})
+    feed.chunk(Thought(step_index=1, text="Looking for notes.txt.")).chunk(Text(step_index=1, text="Found it."))
+    root = feed.request()
+    feed.end(sub, counted=usage(400, 10)).end(root, counted=usage(1100, 5))
+    feed.chunk(Text(step_index=2, text="5050")).close()
+    document = run(feed).document
+
+    (trajectory,) = document["subagent_trajectories"]
+    refused, answered = agent_steps(trajectory)
+    assert (refused["llm_call_count"], answered["metrics"]["prompt_tokens"]) == (0, 400)
+    assert (answered["reasoning_content"], answered["message"]) == ("Looking for notes.txt.", "Found it.")
+    assert all("reasoning_content" not in step for step in agent_steps(document))
+
+
 def test_a_call_the_relay_refused_holds_the_relays_reason_and_a_turn_failed_there_is_failed():
     reason = "the model call isn't JSON this agent can read, so the model can't be told the env's time"
     feed = Feed()
