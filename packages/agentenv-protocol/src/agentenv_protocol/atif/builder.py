@@ -4,6 +4,8 @@ result in its call's step, writes usage in ATIF's terms, embeds sub-agents, hand
 every value is JSON. A live reader is served closed steps only, so nothing it has seen ever changes."""
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -46,6 +48,7 @@ _EXTENSIONS = {
     "text/csv": ".csv", "application/json": ".json", "application/zip": ".zip",
 }
 _TIME = re.compile(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d+))?([Zz]|[+-]\d{2}:?\d{2})$")
+_DATA_URL = re.compile(r"data:(?P<type>[\w.+-]+/[\w.+-]+);base64,(?P<data>.*)", re.S)
 _JOIN = "\n\n"
 _UNSET: Any = object()
 _KILOBYTE = 1000
@@ -76,11 +79,47 @@ def timestamp(value: str | datetime | None) -> str | None:
         except ValueError as exc:
             raise AtifError(f"{value!r}: {exc}") from exc
         moment = _utc(parsed, value)
-    text = (f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}T{moment.hour:02d}:{moment.minute:02d}:"
-            f"{moment.second:02d}")
+    text = _seconds(moment)
     if digits:
         text += f".{moment.microsecond // _US_PER_MS:03d}" if len(digits) <= 3 else f".{moment.microsecond:06d}"
     return text + "Z"
+
+
+def timestamp_ms(value: Any) -> str | None:
+    """A time given as an integer count of milliseconds since the Unix epoch, as ``timestamp`` writes a time to the
+    millisecond; None for any other value, and for a count past the years a datetime holds."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    seconds, millis = divmod(value, _MS_PER_SECOND)
+    try:
+        moment = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return f"{_seconds(moment)}.{millis:03d}Z"
+
+
+def decode_base64(value: Any) -> bytes | None:
+    """The bytes standard base64 text holds, read as ``base64.b64decode(value, validate=True)`` reads it: a character
+    outside the alphabet, or padding it refuses, is no bytes. None for any other value too."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def decode_data_url(value: Any) -> tuple[bytes, str] | None:
+    """The bytes and media type a ``data:<type>;base64,<data>`` URL holds; None for any other value, and for base64
+    that doesn't check strictly."""
+    found = _DATA_URL.fullmatch(value) if isinstance(value, str) else None
+    data = decode_base64(found["data"]) if found is not None else None
+    return None if data is None else (data, found["type"])
+
+
+def _seconds(moment: datetime) -> str:
+    return (f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}T{moment.hour:02d}:{moment.minute:02d}:"
+            f"{moment.second:02d}")
 
 
 def _utc(moment: datetime, value: Any) -> datetime:
@@ -255,6 +294,7 @@ class Document:
         self._root: _Trajectory | None = None
         self._subs: dict[str, _Trajectory] = {}
         self._call_home: dict[str, tuple[_Trajectory, _Step]] = {}
+        self._given: set[str] = set()
         self._spawned: dict[str, str] = {}
         self._unmatched: Counter[str] = Counter()
         self._unmatched_at_end: list[dict[str, int]] = []
@@ -375,6 +415,15 @@ class Document:
         step.calls.append(call)
         step.pending.add(call["tool_call_id"])
         self._call_home[call["tool_call_id"]] = (self._owner(step), step)
+
+    def reserve_call_id(self, native_id: Any) -> str:
+        _str(native_id, "tool_call_id", optional=False)
+        call_id, number = native_id, 1
+        while call_id in self._call_home or call_id in self._given:
+            number += 1
+            call_id = f"{native_id}#{number}"
+        self._given.add(call_id)
+        return call_id
 
     def result(self, call_id: str, content: Sequence[Any], status: str, exit_code: int | None,
                at: str | None) -> None:
@@ -820,6 +869,13 @@ class AtifTurn:
         target = self._doc.step_for(_key(step), agent)
         self._doc.call(target, call)
         self._touch(target, when)
+
+    def tool_call_id(self, native_id: str) -> str:
+        """The id to write a call the endpoint gave ``native_id`` under, reserved for it: ``native_id``, or, when the
+        document holds that id or gave it out already, as an endpoint can give an id again (vLLM numbers each
+        response's calls from zero, ``functions.<name>:<index>``), the first of ``<native_id>#2``, ``#3``, … it hasn't.
+        The call's result names the id this returns."""
+        return self._doc.reserve_call_id(native_id)
 
     def tool_result(self, *, source_call_id: str, text: str | None = None, content: Sequence[Any] | None = None,
                     status: str = "ok", exit_code: int | None = None, time: str | datetime | None = None) -> None:
