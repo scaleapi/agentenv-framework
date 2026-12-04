@@ -510,9 +510,9 @@ class TriggerEngine:
         for tid, spec in to_add:
             # `running` counts its fires in flight, `alongside` holds those run beside the first (concurrent_fires),
             # `waits` each fire waiting out a delay or its executor's hours, `calls` each executor call in progress,
-            # `recheck` the write that asked a state check under way to run again.
+            # `eval_task` the state check under way (`evaluating`), `recheck` the write that asked it to run again.
             self._triggers[tid] = {"spec": spec, "status": "armed", "detected_at": None,
-                                   "fired_at": None, "evaluating": False, "recheck": None,
+                                   "fired_at": None, "evaluating": False, "eval_task": None, "recheck": None,
                                    "next_mark": None, "resolved": False, "fire_count": 0,
                                    "failure_count": 0, "last_failure_at": None,
                                    "rng": _make_rng(spec), "mark_gen": None,
@@ -1078,7 +1078,7 @@ class TriggerEngine:
                 trig["recheck"] = provoking
                 continue
             trig["evaluating"] = True
-            self._schedule(self._eval_state(tid, trig, provoking))
+            trig["eval_task"] = self._schedule(self._eval_state(tid, trig, provoking))
 
     def may_hold_website_request(self, role: str, app: str, method: str, path: str, status: int,
                                  op: str | None = None) -> bool:
@@ -1191,9 +1191,12 @@ class TriggerEngine:
         self._clock_moved = asyncio.Event()
 
     def at_work(self) -> dict[str, list[asyncio.Task]]:
-        """Each trigger with a fire at work now (``_at_work``: running, and not only waiting on a task time still
-        ahead), with its fire tasks: what fixed mode holds a charged call's answer on (Gateway._settle_world)."""
-        return {tid: self._fire_tasks(trig) for tid, trig in self._triggers.items() if self._at_work(tid)}
+        """Each trigger at work now, with the tasks doing it: one checking its state after a write (``evaluating``), or
+        with a fire at work (``_at_work``: running, and not only waiting on a task time still ahead). What fixed mode
+        holds a charged call's answer on (Gateway._settle_world): a check that matches starts its fire before its task
+        ends, so the hold waits for that fire in turn, however long the check took."""
+        return {tid: self._work_tasks(trig) for tid, trig in self._triggers.items()
+                if trig["evaluating"] or self._at_work(tid)}
 
     def _at_work(self, tid: str) -> bool:
         """Whether a fire of trigger ``tid`` is at work: more fires running than waiting on a task time ahead."""
@@ -1207,8 +1210,10 @@ class TriggerEngine:
         return trig["running"] > ahead
 
     @staticmethod
-    def _fire_tasks(trig: dict) -> list[asyncio.Task]:
-        return [t for t in [trig["task"], *trig["alongside"]] if t is not None]
+    def _work_tasks(trig: dict) -> list[asyncio.Task]:
+        """``trig``'s fire tasks, and its state check's while one is under way."""
+        check = trig["eval_task"] if trig["evaluating"] else None
+        return [t for t in [trig["task"], *trig["alongside"], check] if t is not None]
 
     def _resolve_first_mark(self, trig: dict, now: datetime) -> None:
         """Stamp the first mark for a non-anchored time-trigger; event-anchored ones wait for _resolve_dependents."""

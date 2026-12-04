@@ -120,7 +120,8 @@ from .notifications import CHECK_TOOL_NAMES, NotificationError, Notifications, b
 from .user_chat import MESSAGE_USER_TOOL_NAME, UserChat, UserChatError, build_user_chat_tool
 from .user_chat import STAY_QUIET_TOOL_NAME, build_stay_quiet_tool
 from .fixed_clock import (
-    HOLD_SECONDS, NoSuchWindow, WindowConflict, FixedClock, FixedModeOff, parse_window_body, parse_fixed_body,
+    HOLD_SECONDS, ChargeLapsed, NoSuchWindow, Ticket, WindowConflict, FixedClock, FixedModeOff, parse_window_body,
+    parse_fixed_body,
 )
 
 logger = logging.getLogger(__name__)
@@ -938,28 +939,39 @@ class Gateway:
         if seconds is None:
             await self._await_barriers(barrier_tasks, barrier_timeout_s)
             return
-        windows = self._fixed_clock.windows_of(role)
+        ticket = (self._clock.generation, self._fixed_clock.ticket(role))
         budget = max(HOLD_SECONDS, barrier_timeout_s or self.TRIGGER_BARRIER_TIMEOUT_S) if barrier_tasks \
             else HOLD_SECONDS
         deadline = asyncio.get_running_loop().time() + budget
         await self._await_barriers(barrier_tasks, barrier_timeout_s)
-        await self._charge_call(role, name, seconds, windows, call_real_s, deadline, event_id)
+        await self._charge_call(role, name, seconds, ticket, call_real_s, deadline, event_id)
 
-    async def _charge_call(self, role: str, name: str, seconds: float, windows: list[str], call_real_s: float,
+    async def _charge_call(self, role: str, name: str, seconds: float, ticket: tuple[int, Ticket], call_real_s: float,
                            deadline: float, event_id: str | None) -> None:
-        """Fixed mode's charge for an answered tool call (fixed_clock.py), made once its barriers have settled: the clock
-        moved on by ``seconds``, counted for ``role`` and its ``windows``, then the answer held until the world's work
-        runnable now has landed, or the loop time ``deadline``. The trajectory records the charge before the hold
-        (``fixed_clock_charge``: the virtual time before and after, what came due, the windows, the call's own real
-        seconds), then the hold however it ends (``fixed_clock_hold``: how long, what was still at work, whether the
-        call was cancelled), or ``fixed_clock_skipped`` when the clock can't be moved. Fail-open: a charge that fails
-        never fails the call."""
+        """Fixed mode's charge for an answered tool call (fixed_clock.py), made once its barriers have settled, and only
+        in what it was decided in (``ticket``: the clock's generation, then fixed mode's session and the role's windows,
+        checked in the same step as the advance): the clock moved on by ``seconds``, counted for ``role`` and its
+        windows still open, then the answer held until the world's work runnable now has landed, or the loop time
+        ``deadline``. The trajectory records the charge before the hold (``fixed_clock_charge``: the virtual time before
+        and after, what came due, the windows, the call's own real seconds), then the hold however it ends
+        (``fixed_clock_hold``: how long, what was still at work, whether the call was cancelled), or
+        ``fixed_clock_skipped`` when the clock can't be moved, or the charge lapsed while the call waited on its barriers
+        (the clock re-armed, fixed mode ended, the window closed). Fail-open: a charge that fails never fails the
+        call."""
         charge = {"source": "fixed_clock", "tool": name, "role": role, "seconds": seconds,
                   **({"tool_call_event_id": event_id} if event_id else {})}
+        generation, tickets = ticket
+        windows: list[str] = []
         try:
             moved: dict = {}
 
             def advance() -> dict:
+                open_now, lapsed = self._fixed_clock.lapsed(tickets)
+                if self._clock.generation != generation:
+                    lapsed = "the clock was re-armed"
+                if lapsed:
+                    raise ChargeLapsed(f"{lapsed} while the call waited on its barriers")
+                windows[:] = open_now
                 at = self._clock.now()
                 state = self._clock.advance_by(seconds)  # ClockError, unarmed: nothing moved
                 moved["at"] = at

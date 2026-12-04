@@ -16,12 +16,21 @@ from agent_env.env.env import DeployedGatewayEnv
 from agent_env.env.gateway import gateway as gw_mod
 from agent_env.env.gateway.constants import AGENT_ENV_ROLE_HEADER, EXT_STEP_URI, WELL_KNOWN_PATH
 from agent_env.env.gateway.gateway import Gateway
-from agent_env.task_step.context import AgentTurnInfraError, DeployedAgent, StepContextError, TaskStepContext
+from agent_env.task_step.context import (
+    INFRA_ERROR,
+    AgentTurnInfraError,
+    DeployedAgent,
+    StepContextError,
+    TaskStepContext,
+)
 from agent_env.task_step.task_steps import prompt_agent as pa_mod
 from agent_env.task_step.task_steps.clock_mode import WorkWindowError
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.task_steps.set_env_clock_rate import SetEnvClockRateTaskStep
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
+from agent_env.task_step.task_steps.verifiers.agent_prompt_response_verifier import (
+    AgentPromptResponseVerifierTaskStep,
+)
 
 T0 = "2026-11-09T14:00:00Z"
 GATEWAY = "http://gateway.test"
@@ -507,6 +516,33 @@ async def test_prompt_agent_fails_as_infra_when_its_window_cant_be_closed(world,
         await _prompt().execute(context)
     assert isinstance(failed.value, AgentTurnInfraError) and tries == ["close_work_window"] * 2
     assert "work_windows" not in context.metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_whose_window_cant_be_closed_saves_its_response_as_an_infra_failure(world, monkeypatch):
+    """A task that goes on past the failed step (fail_task_on_error off) reaches its verifiers: the response the agent
+    gave is saved as an infrastructure failure (error_type infra_error), as an agent's own infra_error is, so no
+    verifier checks what it says."""
+    async def turn():
+        await world.call(role="solver")
+
+    _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context())
+    await _sync(clock_mode="fixed").execute(context)
+    _close_fails(monkeypatch)
+
+    with pytest.raises(WorkWindowError):
+        await _prompt().execute(context)
+    [response] = context.prompt_responses
+    assert (response.response, response.error_type, response.error_code) == (
+        "done", INFRA_ERROR, "agent_env.work_window_failed")
+    assert "closing the agent's work window" in response.error_message
+    verifier = AgentPromptResponseVerifierTaskStep("check", None, prompt_id=response.prompt_id, verifier_id="words",
+                                                   criteria=[{"type": "response_contains", "needles": ["done"]}])
+    await verifier.execute(context)
+    checked = context.metadata["verifications"]["words"]
+    assert checked["score"] == 0 and [r["id"] for r in checked["results"]] == ["prompt_error"]
 
 
 @pytest.mark.asyncio

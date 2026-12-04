@@ -17,13 +17,17 @@ The task's clock step turns the mode on (``sync_env_clock`` or ``set_env_clock_r
 an armed clock at rate 0; any later set_time, set_rate or clear turns it off, ending every open window, so a task
 without clock_mode runs as it always has. The gateway charges a call with Clock.advance_by, through
 ``Gateway._change_clock``, then holds its answer until the world's work runnable now has landed (``Gateway._settle_world``:
-every trigger fire at work, and every deferred call the clock has reached, with what each sets going), so the agent's
-next call sees the world they changed. The barrier wait and the hold share one budget per call, ``HOLD_SECONDS`` or a
-barrier's own longer timeout.
+every trigger fire at work, every state check a write set going, and every deferred call the clock has reached, with
+what each sets going), so the agent's next call sees the world they changed. The barrier wait and the hold share one
+budget per call, ``HOLD_SECONDS`` or a barrier's own longer timeout. A charge is decided as the call is answered and
+made once its barriers settle, only if the window it was decided in is still open as it was: fixed mode ended meanwhile
+(even if turned on again), the clock re-armed or the window closed (even if opened again by the same id) skips it
+(``fixed_clock_skipped``), so a call can't charge a clock its run has stopped, or a timeline it wasn't made on.
 """
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 from .clock import ClockError
@@ -49,6 +53,20 @@ class WindowConflict(ClockError):
 
 class NoSuchWindow(ClockError):
     """A close naming a window the gateway never opened, or no longer remembers (404)."""
+
+
+class ChargeLapsed(ClockError):
+    """A charge decided as a call was answered whose window is gone by the time its barriers settled: fixed mode ended
+    (set_time, set_rate, clear or turned off, even if turned on again since) or the window closed (even if opened again
+    by the same id). The clock is not moved."""
+
+
+@dataclass(frozen=True)
+class Ticket:
+    """What a charge decided as a call is answered must still find once the call's barriers settle: the mode's
+    session, and each window that charged the call's role, by the serial it was opened with."""
+    session: int
+    windows: dict[str, int]
 
 
 def parse_fixed_body(body) -> bool:
@@ -97,6 +115,8 @@ class FixedClock:
         self._windows: dict[str, dict] = {}
         self._closed: OrderedDict[str, dict] = OrderedDict()
         self._seen: set[str] = set()  # every role a window named since the mode came on
+        self._session = 0  # one more each time the mode is turned on or off
+        self._opened = 0  # the serial of the last window opened
 
     def turn(self, on: bool) -> None:
         """Turn the mode on or off. Either way every open window ends, its totals kept for its close."""
@@ -104,6 +124,7 @@ class FixedClock:
             self._end(window)
         self._seen.clear()
         self.on = on
+        self._session += 1
 
     def open(self, window: str, roles: list[str]) -> dict:
         """Open ``window`` charging ``roles``; opening it again with the same roles answers it as it stands. Raises
@@ -117,7 +138,8 @@ class FixedClock:
                 raise WindowConflict(f"window {window!r} is open for {mine['roles']}, not {roles}")
             return self._view(window, mine)
         self._closed.pop(window, None)
-        self._windows[window] = {"roles": roles, "calls": 0, "virtual_seconds": 0.0}
+        self._opened += 1
+        self._windows[window] = {"roles": roles, "calls": 0, "virtual_seconds": 0.0, "serial": self._opened}
         self._seen.update(roles)
         return self._view(window, self._windows[window])
 
@@ -141,14 +163,26 @@ class FixedClock:
         """The open windows that charge ``role``."""
         return [w for w, mine in self._windows.items() if role in mine["roles"]]
 
+    def ticket(self, role: str) -> Ticket:
+        """The session and the windows charging ``role`` now, for ``lapsed`` to check the charge against later."""
+        return Ticket(self._session, {w: mine["serial"] for w, mine in self._windows.items() if role in mine["roles"]})
+
+    def lapsed(self, ticket: Ticket) -> tuple[list[str], str | None]:
+        """The windows of ``ticket`` still open as they were opened, and why the charge has lapsed when none is: the
+        mode ended since (turned off, or off and on again), or each of them closed (or closed and opened again)."""
+        if not self.on or ticket.session != self._session:
+            return [], "fixed mode ended"
+        windows = [w for w, serial in ticket.windows.items()
+                   if (mine := self._windows.get(w)) is not None and mine["serial"] == serial]
+        return windows, None if windows else "the call's window closed"
+
     def outside(self, role: str, tool: str, native: bool) -> bool:
         """Whether a call costs nothing only for being outside its windows: a role a window named since the mode came
         on, its tool not free, and no window naming it open now (a late call of a turn cut off)."""
         return self.on and role in self._seen and not (native and tool in FREE_TOOLS) and not self.windows_of(role)
 
     def record(self, role: str, seconds: float, windows: list[str]) -> None:
-        """Count a charge, in all, for ``role`` and in each of ``windows``, the ones open when the call was answered: a
-        window closed since counts it in the totals its close answers."""
+        """Count a charge, in all, for ``role`` and in each of ``windows``, the ones it was made in (``lapsed``)."""
         self.calls += 1
         self.virtual_seconds += seconds
         mine = self.by_role.setdefault(role, {"calls": 0, "virtual_seconds": 0.0})

@@ -870,24 +870,102 @@ async def test_a_barriers_own_longer_timeout_is_the_calls_budget(gw, monkeypatch
     assert hold["still_running"] == []
 
 
-@pytest.mark.asyncio
-async def test_a_call_answered_after_its_window_closed_counts_in_a_retried_close(gw, monkeypatch):
-    """The window open when the call was answered counts its charge, even once closed: a close retried after answers
-    it (the turn's own close, made while the call waited on its barrier, came first)."""
-    _executor(monkeypatch, 0.4)
+def _ack_barrier(gw: Gateway) -> None:
+    """bob acknowledges each app_lookup, the call held at its barrier until he has."""
     gw._trigger_engine.register({
         "watch_roles": ["default"], "executors": {"bob": {"a2a_url": "http://bob", "role": "bob"}},
         "triggers": [{"id": "ack", "when": {"type": "action", "tool": "app_lookup"},
                       "barrier": {"at": "provoking_call"},
                       "actions": [{"type": "nl", "executor": "bob", "instruction": "ack"}]}]})
+
+
+async def _set_time_and_on_again(client: httpx.AsyncClient) -> None:
+    """A new timeline, fixed mode on again on it and the window opened again, the same id: a later run's setup."""
+    r = await client.put("/clock/set-time", json={"virtual_time": "2026-11-09T09:00:00Z",
+                                                  "virtual_seconds_per_real_second": 0})
+    assert r.status_code == 200, r.text
+    assert (await _fixed(client)).status_code == 200
+    assert (await _open(client)).status_code == 200
+
+
+async def _reopened(client: httpx.AsyncClient) -> None:
+    assert (await _close(client)).status_code == 200
+    assert (await _open(client)).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,now", [
+    (lambda client: client.put("/clock/set-rate", json={"virtual_seconds_per_real_second": 0}), T0),
+    (_set_time_and_on_again, "2026-11-09T09:00:00Z"),
+    (lambda client: _fixed(client, on=False), T0),
+    (_close, T0),
+    (_reopened, T0),
+], ids=["set_rate", "set_time then on again", "fixed off", "window closed", "window closed and opened again"])
+async def test_a_call_whose_window_ended_while_it_waited_on_its_barrier_is_not_charged(gw, monkeypatch, change, now):
+    """The charge is decided as the call is answered and made once its barriers settle: if, meanwhile, fixed mode
+    ended (a set_rate, a set_time, turned off) or the call's window closed, even to open again by the same id, the
+    window it was answered in is gone and the clock is not moved; the skip is logged."""
+    _executor(monkeypatch, 0.4)
+    _ack_barrier(gw)
     async with _client(gw) as client:
         await _working(client)
         call = asyncio.create_task(_call(client, "app_lookup"))
         await asyncio.sleep(0.2)
-        first = (await _close(client)).json()["window"]
+        await change(client)
         assert (await call).status_code == 200
-        retried = (await _close(client)).json()["window"]
-    assert (first["calls"], retried["calls"], retried["virtual_seconds"]) == (0, 1, 60.0)
+        assert await _now(client) == now
+        fixed = await _fixed_state(client)
+        assert (fixed["calls"], fixed["virtual_seconds"], fixed["by_role"]) == (0, 0.0, {})
+        assert all(w["calls"] == 0 for w in fixed["windows"])
+        assert (await _close(client)).json()["window"]["calls"] == 0
+    (skipped,) = _logged(gw, "fixed_clock_skipped")
+    assert (skipped["tool"], skipped["role"]) == ("app_lookup", "default")
+    assert "while the call waited" in skipped["reason"]
+    assert _logged(gw, "fixed_clock_charge") == [] and _logged(gw, "fixed_clock_hold") == []
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_window_stayed_open_through_its_barrier_is_charged_in_it(gw, monkeypatch):
+    """Another window opened and closed meanwhile changes nothing for the call's own."""
+    _executor(monkeypatch, 0.4)
+    _ack_barrier(gw)
+    async with _client(gw) as client:
+        await _working(client)
+        call = asyncio.create_task(_call(client, "app_lookup"))
+        await asyncio.sleep(0.2)
+        await _open(client, ("solver",), window="other")
+        await _close(client, "other")
+        assert (await call).status_code == 200
+        assert await _now(client) == "2026-11-08T17:01:00Z"
+        assert (await _close(client)).json()["window"]["calls"] == 1
+    assert _logged(gw, "fixed_clock_skipped") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check_s", [0.05, 0.6])
+async def test_a_state_trigger_the_call_sets_off_lands_before_the_answer_however_slow_its_check(gw, monkeypatch,
+                                                                                               check_s):
+    """A state trigger checks the world after the agent's write; the hold waits for the check, then for the fire it
+    starts, so bob's reply is written at the same task time, before the call is answered, for a fast check and a slow
+    one, and the agent's later calls can't move the clock under it."""
+    replies = _executor(monkeypatch, 0.05)
+
+    async def check(engine, check, ctx=None, role=None):
+        await asyncio.sleep(check_s)
+        return True
+    monkeypatch.setattr(TriggerEngine, "_run_check", check)
+    gw._trigger_engine.register({
+        "watch_roles": ["default"], "executors": {"bob": {"a2a_url": "http://bob", "role": "bob"}},
+        "triggers": [{"id": "restocked", "when": {"type": "state", "check": {"tool": "app_lookup",
+                                                                            "predicate": {"exists": True}}},
+                      "actions": [{"type": "nl", "executor": "bob", "instruction": "reply"}]}]})
+    async with _client(gw) as client:
+        await _working(client)
+        assert (await _call(client, "app_lookup")).status_code == 200
+        assert replies == ["2026-11-08T17:01:00Z"]
+        assert _trigger(gw, "restocked")["fire_count"] == 1
+    (hold,) = _logged(gw, "fixed_clock_hold")
+    assert hold["still_running"] == [] and hold["held_s"] >= check_s
 
 
 @pytest.mark.asyncio

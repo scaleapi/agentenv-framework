@@ -15,10 +15,13 @@ import pytest
 from agent_env.env.env import DeployedGatewayEnv
 from agent_env.env.gateway.constants import EXT_CLOCK_URI, GATEWAY_EXTENSIONS, WELL_KNOWN_PATH
 from agent_env.env.gateway.triggers import TriggerEngine
-from agent_env.task_step.context import AgentTurnInfraError
+from agent_env.task_step.context import INFRA_ERROR, AgentTurnInfraError
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.clock_mode import WorkWindowError
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
+from agent_env.task_step.task_steps.verifiers.agent_prompt_response_verifier import (
+    AgentPromptResponseVerifierTaskStep,
+)
 from tst.unit.task_step.always_on_harness import GATEWAY, ROLE, Rig
 
 pytestmark = pytest.mark.usefixtures("local_stores")
@@ -268,6 +271,52 @@ async def test_a_window_that_cant_be_closed_ends_the_run_as_an_infra_error(monke
     assert len(rig.events(ctx, "wake")) == 1  # no second wake on a window left open
     (error,) = rig.events(ctx, "error")
     assert "WorkWindowError" in error["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["open_work_window", "close_work_window"])
+async def test_a_window_that_fails_leaves_the_run_an_infra_failure_its_verifiers_leave_ungraded(monkeypatch, tmp_path,
+                                                                                               method):
+    """A task that goes on past the failed step (fail_task_on_error off) reaches its verifiers: a window that couldn't
+    be opened or closed is the gateway's failure, not the agent's, so the run is recorded as an infrastructure failure
+    (agent_turn_infra_error, its response's error_type infra_error) and each verifier leaves it ungraded."""
+    async def agent(n, texts, rig):
+        await rig.call("market_search")
+        rig.message("Chicago has 2 seats")
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent, answers=({"outcome": "reply", "message": "great"},))
+    rig.tool("market_search")
+    ctx = rig.context()
+    await _fixed_mode(monkeypatch, rig, ctx)
+
+    class Struggling:
+        env_id = "world"
+
+        async def invoke(self, uri, method, params=None, *, timeout):
+            raise httpx.ConnectError("the gateway is struggling")
+    real_call = ao._call
+
+    async def call(env, uri, called, params=None, **kw):
+        return await real_call(Struggling() if called == method else env, uri, called, params, **kw)
+    monkeypatch.setattr(ao, "_call", call)
+    monkeypatch.setattr(ao, "CALL_RETRY_MAX_SLEEP_SECONDS", 0)  # an open is retried as any call is: no need to wait
+    step = rig.step(settle_timeout_seconds=0.2, max_wakes=2)
+    with pytest.raises(WorkWindowError):
+        await rig.run(step, ctx)
+
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_type"], record["error_code"]) == (
+        ao.AGENT_TURN_INFRA_ERROR, INFRA_ERROR, "agent_env.work_window_failed")
+    assert "work window" in record["error"]
+    assert ao.ended_on_infra_failure(ctx.metadata, step.id)
+    [response] = ctx.prompt_responses
+    assert (response.error_type, response.error_code) == (INFRA_ERROR, "agent_env.work_window_failed")
+    verifier = AgentPromptResponseVerifierTaskStep("check", None, prompt_id="ask", verifier_id="words", criteria=[
+        {"type": "response_contains", "needles": ["Chicago"]}])
+    await verifier.execute(ctx)
+    checked = ctx.metadata["verifications"]["words"]
+    assert (checked["score"], checked["results"]) == (None, []) and "work_window" in checked["skipped"]
 
 
 @pytest.mark.asyncio

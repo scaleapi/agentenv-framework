@@ -25,7 +25,7 @@ from typing import Any, AsyncIterator, Optional
 import httpx
 
 from agent_env.env.gateway.constants import CLOCK_FIXED_MODE, EXT_CLOCK_URI, FIXED_SECONDS_PER_CALL
-from agent_env.task_step.context import AgentTurnInfraError, StepContextError
+from agent_env.task_step.context import INFRA_ERROR, AgentTurnInfraError, StepContextError
 
 logger = logging.getLogger(__name__)
 
@@ -98,11 +98,16 @@ def one_fixed_mode_env(context, step: str) -> Optional[Any]:
     return envs[0] if envs else None
 
 
+# The error_code of a run whose agent's work window couldn't be opened or closed, beside error_type infra_error.
+WORK_WINDOW_ERROR_CODE = "agent_env.work_window_failed"
+
+
 class WorkWindowError(AgentTurnInfraError):
     """The agent's work window could not be opened, or, worse, closed: one left open would charge whoever calls with
     its roles after the agent (a verifier's or collect_artifacts' header-less reads, for the default role) and move the
     world on under the grading, so the run says nothing about the agent. An infrastructure failure, which a
-    retry_config can redo."""
+    retry_config can redo; the run is recorded as one (error_type infra_error, ``WORK_WINDOW_ERROR_CODE``), so a
+    verifier the task runs all the same (``fail_task_on_error`` off) doesn't grade what the agent did."""
 
 
 @asynccontextmanager
@@ -110,9 +115,9 @@ async def agent_work_window(context, step_id: str, roles: list[str]) -> AsyncIte
     """A work window naming ``roles`` held open on the env in fixed mode, if there is one, around the agent's work:
     yields the window's id, or None with no env in fixed mode, or with fixed mode already ended there (409, logged).
     Closed however the work ends, and what it charged recorded under ``context.metadata["work_windows"]``. Fails
-    closed: a close that still fails after a retry raises WorkWindowError once the agent's work is done; when the work
-    itself raised, that error stays the one raised, the close's failure logged and noted on it. Refuses more than one
-    env in fixed mode."""
+    closed: a close that still fails after a retry saves the step's responses as an infrastructure failure
+    (``_saved_as_infra``) and raises WorkWindowError once the agent's work is done; when the work itself raised, that
+    error stays the one raised, the close's failure logged and noted on it. Refuses more than one env in fixed mode."""
     env = one_fixed_mode_env(context, step_id)
     if env is None:
         yield None
@@ -150,9 +155,11 @@ async def _close_window(context, env, step_id: str, window: str, roles: list[str
     except Exception as e:
         detail = (f"HTTP {e.response.status_code}: {e.response.text[:_MAX_ERROR_CHARS]}"
                   if isinstance(e, httpx.HTTPStatusError) else f"{type(e).__name__}: {str(e)[:_MAX_ERROR_CHARS]}")
-        raise WorkWindowError(f"{step_id}: closing the agent's work window {window!r} on env '{env.env_id}' failed "
-                              f"({detail}): it may still charge calls made after the agent, so the run is not "
-                              "graded") from e
+        error = WorkWindowError(f"{step_id}: closing the agent's work window {window!r} on env '{env.env_id}' failed "
+                                f"({detail}): it may still charge calls made after the agent, so the run is not "
+                                "graded")
+        _saved_as_infra(context, step_id, str(error))
+        raise error from e
     mine = (answer or {}).get("window") or {}
     context.metadata.setdefault(WORK_WINDOWS_KEY, []).append({
         "step_id": step_id, "env_id": env.env_id, "window": window, "roles": list(roles),
@@ -160,6 +167,19 @@ async def _close_window(context, env, step_id: str, window: str, roles: list[str
     if not ((answer or {}).get("fixed") or {}).get("on", True):
         logger.warning(f"{step_id}: env '{env.env_id}' left fixed mode during the agent's work; the window counts what "
                        "it charged until then")
+
+
+def _saved_as_infra(context, step_id: str, message: str) -> None:
+    """The responses ``step_id`` saved, marked an infrastructure failure (error_type infra_error,
+    ``WORK_WINDOW_ERROR_CODE``) as prompt_agent marks its agent's own: what the agent said stands, but no verifier
+    checks it against a world its window may have moved on. An agent error the response had is kept in the message."""
+    for response in context.prompt_responses:
+        if response.step_id != step_id:
+            continue
+        before = (f" (before it: {response.error_type}"
+                  + (f": {response.error_message}" if response.error_message else "") + ")") if response.error_type else ""
+        response.error_type, response.error_code = INFRA_ERROR, WORK_WINDOW_ERROR_CODE
+        response.error_message = message + before
 
 
 async def _window_call(env, method: str, params: dict) -> Any:

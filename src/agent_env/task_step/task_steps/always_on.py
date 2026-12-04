@@ -44,8 +44,9 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   it, ``settings["clock"]["fixed"]`` names the clock in fixed mode, and the judge reads each wake's, its nudge's included.
   Fixed mode ended mid-run (a hook's set_rate, say) is logged once (``fixed_mode_off``) and no window is opened after.
   A window that can't be opened or closed ends the run as an infrastructure error (``WorkWindowError``): one left open
-  would charge calls made after the turn. More than one clock in fixed mode is refused at setup: their task times would
-  drift apart.
+  would charge calls made after the turn. The run is recorded as agent_turn_infra_error (error_code
+  ``agent_env.work_window_failed``), so a verifier the task runs all the same leaves it ungraded. More than one clock
+  in fixed mode is refused at setup: their task times would drift apart.
 - The agent can schedule its own wake-ups (scheduled checks) when the run is multi-day, at least
   ``scheduled_check_min_interval`` apart; ``scheduled_checks`` turns them on or off whatever the run's length. A
   check's wake counts toward ``max_wakes``.
@@ -183,7 +184,7 @@ from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
-from agent_env.task_step.task_steps.clock_mode import WorkWindowError
+from agent_env.task_step.task_steps.clock_mode import WORK_WINDOW_ERROR_CODE, WorkWindowError
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
@@ -725,6 +726,8 @@ class _Run:
             await self.loop(now)
         except Exception as e:
             self.error = f"{type(e).__name__}: {e}"
+            if isinstance(e, WorkWindowError):  # the gateway's failure, not the agent's: recorded so, so none grades it
+                self._failed(INFRA_ERROR, self.error, WORK_WINDOW_ERROR_CODE)
             self.end_reason = self.end_reason or "step_error"
             self.log("error", error=self.error)
             raise
