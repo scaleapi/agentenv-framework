@@ -110,7 +110,7 @@ async def test_a9_every_message_since_her_last_read_arrives_in_one_read_oldest_f
     await rig.run(rig.step(), rig.context(user=DAY))
 
     [read] = rig.reads
-    assert read["time"] == "2026-11-10T12:30:00Z"
+    assert read["time"] == "2026-11-10T12:45:00Z"  # her look at 7:30 AM, then her morning response time
     assert [(m["at"], m["text"]) for m in read["assistant_messages"]] == [
         ("2026-11-10T05:00:00Z", "house: blue, $855"), ("2026-11-10T05:00:00Z", "dinner: La Ola"),
         ("2026-11-10T08:00:00Z", "flights held")]
@@ -224,7 +224,8 @@ async def test_c2_c4_a_reply_or_a_done_reaches_the_agent_after_her_reply_time(mo
     ctx = await rig.run(rig.step(end_time="P3D"), rig.context(user=DAY))
 
     [read] = rig.events(ctx, "user_sim_read")
-    assert read["virtual_time"] == "2026-11-09T14:00:00Z" and read["deliver_at"] == "2026-11-09T16:30:00Z"
+    assert read["looked_at"] == "2026-11-09T14:00:00Z"
+    assert read["virtual_time"] == "2026-11-09T16:30:00Z" and read["deliver_at"] == "2026-11-09T16:30:00Z"
     assert _woken_by_user(rig)[-1] == "[Mon Nov 9, 11:30 AM EST] Linda: blue, thanks!"
     assert rig.events(ctx, "wake")[1]["virtual_time"] == "2026-11-09T16:30:00Z"
 

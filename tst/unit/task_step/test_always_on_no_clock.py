@@ -69,13 +69,13 @@ class _ClockEnv:
 async def test_a_message_the_chat_env_couldn_t_time_is_read_on_the_task_s_clock(monkeypatch, tmp_path):
     rig = Rig(monkeypatch, tmp_path, agent=_asks_once, answers=[{"outcome": "reply", "message": "blue"}])
     ctx = rig.context(user=DAY)
-    task_time = datetime(2027, 3, 1, 15, 0, tzinfo=timezone.utc)  # Mon 10 AM in New York: she reads at once
+    task_time = datetime(2027, 3, 1, 15, 0, tzinfo=timezone.utc)  # Mon 10 AM in New York: she looks at once
     assert abs(datetime.now(timezone.utc) - task_time) > timedelta(days=30)
     ctx.deployed_envs.append(_ClockEnv(task_time))
     ctx = await asyncio.wait_for(rig.run(rig.step(), ctx), 10)
 
     [read] = rig.reads
     assert read["assistant_messages"][0]["at"] is None  # the chat env's clock is unarmed
-    assert read["time"] == "2027-03-01T15:00:00Z"
+    assert read["time"] == "2027-03-01T17:30:00Z"  # her look, then her response time at work
     [scheduled] = rig.events(ctx, "user_read_scheduled")
     assert scheduled["read_at"] == "2027-03-01T15:00:00Z"

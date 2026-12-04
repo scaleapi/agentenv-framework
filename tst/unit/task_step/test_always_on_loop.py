@@ -93,8 +93,8 @@ async def test_a_reply_is_held_for_the_reply_time_then_wakes_the_agent(monkeypat
     ctx = await rig.run(rig.step(), rig.context(user=LINDA_DAY))
 
     [read] = rig.events(ctx, "user_sim_read")
-    assert read["virtual_time"] == "2026-11-09T14:00:00Z" and read["mode"] == "work"
-    assert read["deliver_at"] == "2026-11-09T16:30:00Z"
+    assert read["looked_at"] == "2026-11-09T14:00:00Z" and read["mode"] == "work"
+    assert read["virtual_time"] == read["deliver_at"] == "2026-11-09T16:30:00Z"
     assert _woke(ctx, rig)[1] == ("2026-11-09T16:30:00Z", ["user_reply"])
     assert "[Mon Nov 9, 11:30 AM EST] Linda: the blue one" in rig.sent[1]
 
@@ -111,8 +111,8 @@ async def test_the_user_reads_once_awake_and_not_busy(monkeypatch, tmp_path):
     [scheduled, *_] = rig.events(ctx, "user_read_scheduled")
     assert scheduled["read_at"] == "2026-11-10T15:00:00Z"  # past the night and the 7-10 AM block
     [first, second] = rig.events(ctx, "user_sim_read")
-    assert first["virtual_time"] == "2026-11-10T15:00:00Z"
-    assert first["deliver_at"] == "2026-11-10T15:15:00Z"
+    assert first["looked_at"] == "2026-11-10T15:00:00Z"
+    assert first["virtual_time"] == first["deliver_at"] == "2026-11-10T15:15:00Z"
 
 
 @pytest.mark.asyncio
@@ -127,7 +127,7 @@ async def test_messages_sent_before_a_read_arrive_in_that_one_read(monkeypatch, 
     await rig.run(rig.step(), rig.context(user=LINDA_DAY))
 
     [read] = rig.reads
-    assert read["time"] == "2026-11-10T12:30:00Z"
+    assert read["time"] == "2026-11-10T12:45:00Z"  # her look at 7:30 AM, then her morning response time
     assert [m["text"] for m in read["assistant_messages"]] == ["house: the blue one, $855",
                                                                "dinner: La Ola, Saturday 8pm"]
 

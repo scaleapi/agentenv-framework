@@ -17,19 +17,22 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   ``stay_quiet`` on, no wake in Opus 5.5 and GPT 6.1 runs of Surprise 30th ended in a message left in closing text.
   The step takes only its agent's role's messages: another role's stay queued, and what the role sent before the run
   is recorded apart (``user_chat_before_run``), never read by the user.
-- The user sim is asked only after the agent sent something, at the time the user would read it (``schedule``), with
-  everything sent meanwhile in one read: the time, the agent's messages, what triggers sent the user's phone
-  (``notify`` to ``user_phone``) and the user's own lines (the opening request, ``user_says`` lines, ``final``).
-  Nothing meant for the agent is in it. Its answer is reply / no_reply / done; a reply, or a done with text, is held
-  for the response time. A schedule and response times are task time, so a user sim that sets either needs an armed
+- The user sim is asked only after the agent sent something. The user first looks when she is free (``schedule``);
+  her response time for that time of day (``response_times``) then runs, and when it is up she reads everything the
+  agent sent by then in one read and answers at once: the time, the agent's messages, what triggers sent the user's
+  phone (``notify`` to ``user_phone``) and the user's own lines (the opening request, ``user_says`` lines, ``final``),
+  each up to that time. So the wait holds the agent's messages, not her answer, and an answer never reaches the agent
+  after a message of its she hadn't read when she wrote it (FD-7185). Nothing meant for the agent is in it. Its answer
+  is reply / no_reply / done; a reply, or a done with text, reaches the agent as the user's message, labelled with the
+  time she wrote it. A schedule and response times are task time, so a user sim that sets either needs an armed
   clock (sync_env_clock): without one the step refuses to start. Done ends a one-sitting run (after the agent's turn on its text); a run whose end_time falls
   on a later day than its start goes on to end_time.
 - Scripted user lines are triggers' ``notify`` actions to the ``user_says`` recipient: sent to the agent as the
   user's message at their time.
 - The clock runs at the task's speed (sync_env_clock) only during the agent's turns: the step freezes it between them
   (clock/v1 set_rate), so settles and reads don't move it, and puts the task's rate back at the end. When nothing is
-  due, the step advances it to the earliest of: the next trigger event, the next notification, a held reply, a
-  pending read, or end_time, never past one; then waits for the world to settle. A contact's reply (an AI-played contact, a trigger's executor) counts as in
+  due, the step advances it to the earliest of: the next trigger event, the next notification, a reply to deliver,
+  the user's next look or answer, or end_time, never past one; then waits for the world to settle. A contact's reply (an AI-played contact, a trigger's executor) counts as in
   progress until it ends or its time limit passes; other trigger work gets ``settle_timeout_seconds``. A contact's
   time limit is the one it was registered with (register_env_triggers' ``executor_timeout_seconds``), and one
   trigger's replies run side by side (``contact_replies_in_parallel``). What comes due in the same minute wakes the
@@ -41,8 +44,8 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   when the task sets none. An agent's turn that ends past end_time is followed by it, with whatever came due (a read
   due before end_time goes first), never by an ordinary wake. The run's last wake, at end_time or the one
   ``max_wakes`` makes the last, carries the last-turn notice (``final_reminder``). After it the user sim reads what
-  the agent sent (its wrap-up), no earlier than the task's time when the run ended, and the user's reaction, and any
-  reply still held, are recorded; then the run ends.
+  the agent sent (its wrap-up), no earlier than the task's time when the run ended, and the user's reaction is
+  recorded, never delivered; then the run ends.
 - A real-time budget keeps the run inside the hub's 8-hour job (``effective_time_budget`` gives the rule): once one
   more wake might end past ``time_budget_seconds`` (7 h, lowered to fit the task's own timeouts), the agent gets its
   closing wake, with the step's wrap-up line and the last-turn notice, and the run ends with end reason time_budget.
@@ -503,10 +506,13 @@ class _Run:
         self.wakes = 0
         self.end_reason: Optional[str] = None
         self.unread: list[dict] = []          # the agent's messages the user hasn't read
-        self.read_at: Optional[datetime] = None
-        self.read_mode = "now"
-        self.held: list[dict] = []            # user replies held for their response time: {deliver_at, text}
+        self.read_at: Optional[datetime] = None    # when she next looks at them (``_schedule_read``)
+        self.read_mode = "now"                     # the time of day she looks in, for her response time
+        self.looked_at: Optional[datetime] = None  # when she looked, her response time running from then
+        self.answer_at: Optional[datetime] = None  # when she reads and answers, her response time up (``_look``)
+        self.held: list[dict] = []            # her answers not yet delivered: {deliver_at, text}; the last read's stay
         self.you_sent: list[dict] = []        # the user's own lines since their last read: {at, text}
+        self.phone_later: list[dict] = []     # phone alerts taken for a read but past its time: for her next read
         self.history: list[dict] = []         # every read and its answer, for the plug-in
         # The conversation as the user-sim gate reads it, (role, text); and the gate's judge settings, set up once.
         self.gate_history: list[tuple[str, str]] = []
@@ -515,7 +521,6 @@ class _Run:
         self.replies = 0
         self.gave_up = False
         self.final_sent = False
-        self.last_reply_at: Optional[datetime] = None
         self.per_turn_trajectory_urls: list[Optional[str]] = []
         self.per_turn_trajectories: list[TurnTrajectory] = []
         self.copies: Optional[AtifCopies] = None
@@ -1222,15 +1227,16 @@ class _Run:
         return timedelta(minutes=float(rt.get(mode, rt.get("free", 0))))
 
     async def _schedule_read(self) -> None:
-        if not self.unread or self.read_at is not None or self.gave_up or self.signed_off:
+        """When the user first looks at the agent's unread messages: once she's free after the first of them. Nothing
+        while she already waits to answer (``answer_at``): what the agent sends meanwhile joins that read."""
+        if not self.unread or self.read_at is not None or self.answer_at is not None or self.gave_up \
+                or self.signed_off:
             return
         # A message has no time when the chat env's clock is unarmed; the task's time (another env's clock, else the
         # computer's) stands in for it.
         first_at = min(_utc(m["at"]) for m in self.unread if m.get("at")) if any(m.get("at") for m in self.unread) \
             else await self.now()
         at, mode = self._available(first_at)
-        if self.last_reply_at and at < self.last_reply_at:
-            at, mode = self._available(self.last_reply_at)
         self.read_at, self.read_mode = at, mode
         self.log("user_read_scheduled", read_at=_iso(at), mode=mode, unread=len(self.unread))
 
@@ -1296,17 +1302,22 @@ class _Run:
                      time_budget_seconds=self.time_budget, wake_reserve_seconds=reserve)
             await self._final(now, reason="time_budget")
             return False
-        # 1. a read that is due: the user sim reads what the agent sent (one due only at or past end_time is the last
-        # read, after the final check-in)
+        # 1. the user's answer that is due: she reads what the agent sent by its time and answers at once; one that
+        # came due during the agent's turn is written at its time (one due only at or past end_time is the last read,
+        # after the final check-in)
+        if self.answer_at is not None and self.answer_at <= now and (self.end is None or self.answer_at < self.end):
+            await self.read(self.answer_at)
+            return True
+        # 1b. her look that is due: she answers at once, or once her response time is up (``_look``)
         if self.read_at is not None and self.read_at <= now and self.unread \
                 and (self.end is None or self.read_at < self.end):
-            if self.read_at < now:  # her time to read passed during the agent's turn: she reads now if she's free
+            if self.read_at < now:  # her time to look passed during the agent's turn: she looks now if she's free
                 at, self.read_mode = self._available(now)
-                if at > now:  # asleep or busy by now: she reads when she's next free
+                if at > now:  # asleep or busy by now: she looks when she's next free
                     self.read_at = at
                     self.log("user_read_scheduled", read_at=_iso(at), mode=self.read_mode, unread=len(self.unread))
                     return True
-            await self.read(now)
+            await self._look(now)
             return True
         # past end_time (the clock runs during the agent's turns, so one can end past it): the final check-in next, with
         # whatever else is due, rather than ordinary wakes that would use up max_wakes without one
@@ -1357,7 +1368,8 @@ class _Run:
                       "agent_notification": await self._next_due(self.recipient, now),
                       "user_says": await self._next_due(USER_SAYS, now),
                       "held_reply": min((h["deliver_at"] for h in self.held), default=None),
-                      "user_read": self.read_at if self.unread else None}
+                      "user_read": self.read_at if self.unread else None,
+                      "user_answer": self.answer_at}
         return {k: v for k, v in candidates.items() if v is not None and v > now}
 
     async def _final(self, now: datetime, reason: str = "end_time") -> None:
@@ -1382,17 +1394,23 @@ class _Run:
 
     async def _last_read(self) -> None:
         """After the agent's last turn, the user sim reads what it sent since her last read, at the time she would
-        (the world's clock stays where the run ended), so her reaction to its wrap-up is recorded; a reply she gives
-        is held and recorded as pending, never delivered. Not after done ends a one-sitting run, after she gave up, or
-        when the run ended on an error."""
+        answer (the world's clock stays where the run ended), so her reaction to its wrap-up is recorded; a reply she
+        gives is held and recorded as pending, never delivered. First the answer she was already waiting to give, with
+        what was sent by its time; then, for anything sent after it, her next look and her response time. Not after done
+        ends a one-sitting run, after she gave up, or when the run ended on an error."""
         if not self.unread or self.signed_off or self.gave_up or self.end_reason in ERROR_ENDS:
             return
+        if self.answer_at is not None:
+            await self.read(self.answer_at, last=True)
+            if not self.unread or self.signed_off or self.gave_up:
+                return
         await self._schedule_read()
         now = await self.now()
         at = self.read_at or now
-        if at < now:  # she'd have looked during the last turn, which went on sending: she reads it all, from now
+        if at < now:  # she'd have looked during the last turn, which went on sending: she looks at it all, from now
             at, self.read_mode = self._available(now)
-        await self.read(at, last=True)
+        self.looked_at = at
+        await self.read(at + self._latency(self.read_mode), last=True)
 
     def _prompt_parts(self) -> list[dict]:
         """The user's first message, the user sim's opening, as A2A parts, its seed applied."""
@@ -1839,19 +1857,25 @@ class _Run:
         return "timeout"
 
     async def read(self, now: datetime, last: bool = False) -> None:
-        """The user sim reads what the agent sent since her last read, at ``now``; ``last`` marks the read after the
-        run's last wake, whose answer can no longer change how the run ends."""
-        phone = []
+        """The user sim reads, at ``now``, what the agent sent since her last read, and answers; her answer reaches the
+        agent at once, her response time having run before the read (``_look``). ``now`` may be past: an answer that
+        came due during the agent's turn is written at its time, so what came after it (the agent's messages, her
+        phone's alerts, her own lines) waits for her next look. ``last`` marks the read after the run's last wake, whose
+        answer can no longer change how the run ends."""
+        phone = list(self.phone_later)
         if self.notification_envs:
             for it in await take_due(self.notification_envs, USER_PHONE):
                 phone.append({"at": it.get("at"), "channel": it["channel"],
                               "text": "\n\n".join(p["text"] for p in it["parts"] if p.get("kind") == "text")})
+        phone, self.phone_later = _by_then(phone, now)
         self.idle_jumps, self.idle_since = 0, None
-        seen = list(self.unread)
+        seen, self.unread = _by_then(self.unread, now)
+        you_sent, self.you_sent = _by_then(self.you_sent, now)
         read = {"time": _iso(now), "assistant_messages": [{"at": m.get("at"), "text": m["text"]} for m in seen],
                 "phone": phone,
-                "you_sent": list(self.you_sent), "done_ends_run": not self.multi_day}
-        self.unread, self.you_sent, self.read_at = [], [], None
+                "you_sent": you_sent, "done_ends_run": not self.multi_day}
+        looked_at = self.looked_at or now
+        self.read_at, self.looked_at, self.answer_at = None, None, None
         calls = []
         cap = self.step.read_cap_seconds()
         deadline = time.monotonic() + cap
@@ -1876,11 +1900,10 @@ class _Run:
             self.gate_history.append(("user", ans["message"]))
         self.history.append({"read": read, "answer": ans})
         mode = self.read_mode
-        latency = self._latency(mode)
         flagged = (len(ans.get("message") or "") > ASSISTANT_LIKE_MESSAGE_CHARS
                    or bool(re.search(r"^\s*(#|\|)", ans.get("message") or "", re.M)))
-        entry = self.log("user_sim_read", virtual_time=_iso(now), version=self.version, read=read,
-                         input=ans.get("input"), raw=ans.get("raw"), outcome=ans.get("outcome"),
+        entry = self.log("user_sim_read", virtual_time=_iso(now), looked_at=_iso(looked_at), version=self.version,
+                         read=read, input=ans.get("input"), raw=ans.get("raw"), outcome=ans.get("outcome"),
                          message=ans.get("message"), used=ans.get("used"), score=ans.get("score"),
                          schema_errors=ans.get("schema_errors"), mode=mode,
                          real_seconds=round(time.time() - t, 1), looks_like_assistant=flagged,
@@ -1898,7 +1921,7 @@ class _Run:
         hook = {"hook": HOOK_NAME, "turn": self.wakes, "read_at": _iso(now),
                 "wrote_at": min((m["at"] for m in seen if m.get("at")), default=None), "outcome": outcome}
         if outcome in ("reply", "done") and said:
-            deliver = now + latency
+            deliver = now
             reply_to = _reply_to(ans, seen)
             entry.update(deliver_at=_iso(deliver), reply_to=reply_to, reply_to_candidates=len(seen))
             # Not delivered until a wake carries it, which sets user_reads_at; one never delivered (her last read's
@@ -1907,7 +1930,6 @@ class _Run:
             hook.update(delivered=False, deliver_at=_iso(deliver), reply_to=_cut(reply_to))
             self.held.append({"deliver_at": deliver, "text": ans["message"], "done": outcome == "done",
                               "hook": hook})
-            self.last_reply_at = deliver
         self.hook_records.append(hook)
         if outcome == "reply" and said:
             self.replies += 1
@@ -1927,6 +1949,22 @@ class _Run:
                 self.end_reason = "user_done"
         if calls and calls[-1].get("error") and not last:
             self.end_reason = self.end_reason or "user_sim_error"
+        await self._schedule_read()  # what the agent sent after her answer's time: her next look
+
+    async def _look(self, now: datetime) -> None:
+        """The user looks at what the agent sent, at ``now``. With no response time for the time of day she looks in,
+        she reads and answers at once; else she answers once it is up (``answer_at``), and what the agent sends
+        meanwhile waits for that read too. So her answer is to everything it sent by then and reaches it at once, never
+        after a message she hadn't read; and a single message gets its answer when it always did, her response time
+        after her look."""
+        self.looked_at = now
+        latency = self._latency(self.read_mode)
+        if not latency:
+            await self.read(now)
+            return
+        self.read_at, self.answer_at = None, now + latency
+        self.log("user_answer_scheduled", virtual_time=_iso(now), answer_at=_iso(self.answer_at), mode=self.read_mode,
+                 unread=len(self.unread))
 
     async def _gate(self, ans: dict, ask) -> tuple[dict, dict]:
         """The user sim's answer after the user-sim gate (user_sim_gate.py): each failing message is held back and the
@@ -2434,6 +2472,13 @@ def _reply_to(answer: dict, seen: list[dict]) -> Optional[dict]:
     return None
 
 
+def _by_then(items: list[dict], t: datetime) -> tuple[list[dict], list[dict]]:
+    """``items`` (each with its ``at``) split, in order, into those at or before ``t`` and those after; one with no
+    time (a clock that wasn't armed) counts as before."""
+    before = [i for i in items if not i.get("at") or _utc(i["at"]) <= t]
+    return before, [i for i in items if i.get("at") and _utc(i["at"]) > t]
+
+
 def _cut(item: Optional[dict]) -> Optional[dict]:
     """``item`` with its text cut to PENDING_TEXT_CHARS, for what the run's metadata keeps."""
     if not item or len(item.get("text") or "") <= PENDING_TEXT_CHARS:
@@ -2466,9 +2511,9 @@ def _small(value: Any, depth: int = 0) -> Any:
 # The timeline fields the process log may show as they are: names, ids, times, states and settings, never what a person
 # or the agent wrote. Any other string is logged as its length, a list as its count, a dict as its keys' view.
 _LOGGED_AS_IS = frozenset({
-    "virtual_time", "from", "to", "reason", "state", "outcome", "mode", "read_at", "deliver_at", "end_time", "agent",
-    "agent_role", "user_sim", "version", "user_model", "time_zone", "kind", "trigger_id", "env_id", "phase",
-    "error_type", "matched_by", "at", "wake", "n", "trajectory_url", "object_url"})
+    "virtual_time", "from", "to", "reason", "state", "outcome", "mode", "read_at", "deliver_at", "looked_at",
+    "answer_at", "end_time", "agent", "agent_role", "user_sim", "version", "user_model", "time_zone", "kind",
+    "trigger_id", "env_id", "phase", "error_type", "matched_by", "at", "wake", "n", "trajectory_url", "object_url"})
 # Past this length even one of those fields is logged as its length.
 LOGGED_TEXT_CHARS = 200
 
