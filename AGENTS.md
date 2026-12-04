@@ -443,6 +443,20 @@ orchestrators call it the same way. What callers rely on:
   runner that doesn't set `ATTEMPT_EPOCH` writes entries with no attempt, kept by step and role alone: exact for a run
   without retries, a lower bound for one with. A runner that writes the instance some other way loses that spend
   from the ledger.
+- A run's trigger executors, the agents an env's gateway calls when a trigger fires, spend outside any prompt: the
+  gateway lists every such call as it starts, with the usage its final message reported once it ends (`GET
+  /triggers/usage`, under its own boot id and a version every change raises, kept through a `clear`), a reply past its
+  time limit still read for that usage in the background, for up to ten minutes more. `prompt_agent` and `always_on` as
+  they end, and the teardown, write the list as one `executor` entry per env and gateway boot
+  (`register_env_triggers.record_executor_usage`, from `DeployedEnv.executor_calls`), the teardown waiting up to
+  a minute, while it ends the run's recordings, for calls the gateway is still reading (`reading`), with no attempt,
+  under the `register_env_triggers` step that set the executors up, an env whose gateway doesn't list its calls counting
+  as one call of unknown usage; the ledger keeps it by `gateway_boot` too, so each write is the whole list and replaces
+  the last, a call counts once whichever step or attempt wrote it, and a gateway a retry redeployed is kept beside the
+  first. A step's completion takes the context's executor entries with its own, and the teardown writes its own through
+  `record_usage()`, which merges any finished entries into the ledger alone, so an embedder can record usage of its own
+  under a role it names. `executor` is no `[model.roles]` key; `summarize` lists it after the solver, user simulator and
+  judge, and any other role after that.
 - The runner writes its run identifier to `context.metadata["workflow_id"]` before calling `run()`;
   core stores it opaquely with the instance.
 - Each step runs under `protocol_v1.authorized` for the deployed envs in its context: a protocol-client

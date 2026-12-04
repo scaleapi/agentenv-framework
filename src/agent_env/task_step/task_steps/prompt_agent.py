@@ -52,6 +52,7 @@ from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, labels_zone, next_message, take_due
+from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.task_steps.post_turn_hooks import PostTurnHooks, run_post_turn_hooks, validate_hook_specs
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
 from agent_env.task_step.task_steps.user_sim_gate import UserSimGate, judge_call_config, run_gate
@@ -1074,7 +1075,8 @@ class PromptAgentTaskStep(TaskStep):
 
     async def _persist_env_trigger_state(self, context: TaskStepContext) -> None:
         """Snapshot each trigger-registered env's /triggers/state to the configured object store, plus a
-        metadata summary. Never raises and is bounded by _CAPTURE_BUDGET_SECONDS."""
+        metadata summary, bounded by _CAPTURE_BUDGET_SECONDS, then record what its executors have spent so far
+        (``record_executor_usage``). Never raises."""
         try:
             await asyncio.wait_for(
                 self._capture_env_trigger_state(context), timeout=self._CAPTURE_BUDGET_SECONDS)
@@ -1093,6 +1095,7 @@ class PromptAgentTaskStep(TaskStep):
                         "captured_at_utc": datetime.now(timezone.utc).isoformat(),
                         "capture_step_id": self.id,
                     }
+        await record_executor_usage(context, context.deployed_envs)
 
     @staticmethod
     def _registered_env_ids(context: TaskStepContext) -> set[str]:

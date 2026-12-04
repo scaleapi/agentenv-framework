@@ -5,13 +5,14 @@ step that raises keeps its finished turns. An entry's counts have ``Usage``'s ke
 from __future__ import annotations
 
 import operator
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict
 
 from agentenv_protocol.a2a_agent import SERVICE_LEVEL_FIELDS, Usage, agreed_service_level, ttl_sum
 
+from agent_env.a2a_agent.protocol import read_usage
 from agent_env.config.model import ModelRole
 from agent_env.config.model_pricing import (
     Cost, CostStatus, PriceSource, ReportedBy, Tokens, configured_prices, price,
@@ -30,6 +31,10 @@ _MODEL_COUNTS = ("calls", "input_tokens", "output_tokens", "cache_read_tokens", 
 # How many turns' unreadable values an entry keeps; ``unparsed_turns`` counts them all.
 _UNPARSED_TURNS_KEPT = 5
 
+
+# The role an env trigger's executor's usage is recorded under. No ``[model.roles]`` key configures it: an executor's
+# model is its agent's own.
+EXECUTOR_ROLE = "executor"
 
 class CostFields(TypedDict):
     """A cost as an entry or a model's row keeps it (``Cost.fields``)."""
@@ -88,6 +93,9 @@ class UsageEntry(CostFields):
     unreported_calls: NotRequired[int]
     unparsed: NotRequired[list[dict]]
     unparsed_turns: NotRequired[int]
+    env_id: NotRequired[str]
+    gateway_boot: NotRequired[str]
+    gateway_version: NotRequired[int]
 
 
 @dataclass
@@ -267,9 +275,36 @@ def _combined(costs: list[Cost]) -> Cost:
                 cache_write_ttl_tokens=ttl_sum(c.cache_write_ttl_tokens for c in priced))
 
 
-def _unreported() -> Usage:
+def older(entry: dict, than: dict) -> bool:
+    """Whether ``entry`` was read from an earlier copy of its gateway's executor calls than ``than`` was
+    (``gateway_version``); never for an entry that isn't an executor's."""
+    version, kept = entry.get("gateway_version"), than.get("gateway_version")
+    return isinstance(version, int) and isinstance(kept, int) and version < kept
+
+
+def unreported() -> Usage:
     """A turn or call whose usage never came back."""
     return Usage(provider_details={"unreported": True})
+
+
+def executor_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_version: int, env_id: str,
+                   endpoint_host: Optional[str], prices: PriceSource) -> Optional[UsageEntry]:
+    """One env gateway's executor calls as one ``executor`` entry: each call's usage read as its executor reported it
+    (``read_usage``), one still running or that reported none counted as a call of unknown usage, which makes the entry
+    a lower bound, never $0; priced as any role's turns are, by model where the executors gave their counts by model.
+    It has no attempt, since it holds the gateway's calls whichever attempt made them, and it keeps the version of the
+    list it was read from (``older``). None when there were no calls."""
+    role = RoleUsage(EXECUTOR_ROLE, endpoint_host=endpoint_host, attempt=None)
+    for call in calls:
+        usage, unparsed = read_usage(call.get("usage"))
+        role.add(usage if usage is not None else unreported(), unparsed)
+    if not role.turns:
+        return None
+    entry = role.entry(prices)
+    entry["env_id"] = env_id
+    entry["gateway_boot"] = gateway_boot
+    entry["gateway_version"] = gateway_version
+    return entry
 
 
 def _unreported_calls(usage: Usage) -> int:
@@ -304,8 +339,8 @@ class StepUsage:
             usage.add(reply.usage, reply.usage_unparsed)
             self.entries()
 
-    def call(self, role: ModelRole, usage: Optional[Usage], *, model: Optional[str], endpoint_host: Optional[str],
-             reported_by: ReportedBy = ReportedBy.HARNESS) -> None:
+    def call(self, role: ModelRole, usage: Optional[Usage], *, model: Optional[str],
+             endpoint_host: Optional[str], reported_by: ReportedBy = ReportedBy.HARNESS) -> None:
         """One model call of ``role`` that isn't an agent's turn, as a judge's, written at once. The role starts at its
         first call, with the model and the endpoint host that call reached; ``reported_by`` says whose figure a call's
         ``cost_usd`` is, and the role keeps its first call's."""
@@ -338,7 +373,7 @@ class StepUsage:
         started, a human peer's, is skipped."""
         usage = self._roles.get(role)
         if usage is not None:
-            usage.add(_unreported())
+            usage.add(unreported())
             self.entries()
 
     def cut_off_call(self, role: ModelRole, *, model: Optional[str], endpoint_host: Optional[str],
@@ -346,10 +381,10 @@ class StepUsage:
         """A model call of ``role`` that was sent but never answered, cut off by a time limit or a cancel: a call of
         unknown usage, marking the role's entry a lower bound as ``cut_off`` marks a turn's, recorded as ``call``
         records one, so it starts the role when it's the first."""
-        self._add_call(role, _unreported(), model, endpoint_host, reported_by)
+        self._add_call(role, unreported(), model, endpoint_host, reported_by)
 
-    def _add_call(self, role: ModelRole, usage: Optional[Usage], model: Optional[str], endpoint_host: Optional[str],
-                  reported_by: ReportedBy) -> None:
+    def _add_call(self, role: ModelRole, usage: Optional[Usage], model: Optional[str],
+                  endpoint_host: Optional[str], reported_by: ReportedBy) -> None:
         self._role_for_call(role, model, endpoint_host, reported_by).add(usage)
         self.entries()
 

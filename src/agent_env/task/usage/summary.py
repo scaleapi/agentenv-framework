@@ -14,12 +14,13 @@ from typing import TYPE_CHECKING, Any
 
 from agent_env.config.model import ModelRole
 from agent_env.config.model_pricing import Assumed, Errs
+from agent_env.task_step.usage import EXECUTOR_ROLE
 
 if TYPE_CHECKING:
     from agent_env.task_step.usage import ModelEntry, UsageEntry
 
 # The order roles are shown in; any other comes after them.
-_ROLES = tuple(role.value for role in ModelRole)
+_ROLES = (*(role.value for role in ModelRole), EXECUTOR_ROLE)
 
 
 class Bound(StrEnum):
@@ -151,7 +152,8 @@ def summarize(ledger: Iterable[UsageEntry]) -> UsageSummary | None:
             if part.get("cost_usd") is not None and part.get("cost_source"):
                 sources.add(part["cost_source"])
     ordered = sorted(shares.values(), key=lambda share: (_rank(share.role), share.role, share.model or ""))
-    return UsageSummary(shares=tuple(ordered), attempts=len({entry.get("attempt") for entry in entries}),
+    numbered = {entry.get("attempt") for entry in entries if entry.get("attempt") is not None}
+    return UsageSummary(shares=tuple(ordered), attempts=len(numbered) or 1,
                         sources=tuple(sorted(sources)))
 
 

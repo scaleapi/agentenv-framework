@@ -396,6 +396,10 @@ class Gateway:
         async def triggers_state(request: Request) -> Response:
             return self._json_response(self._deferred.in_state(self._trigger_engine.state()), 200)
 
+        @self._mcp.custom_route("/triggers/usage", methods=["GET"])
+        async def triggers_usage(request: Request) -> Response:
+            return self._json_response(self._trigger_engine.usage(), 200)
+
         @self._mcp.custom_route("/clock/set-time", methods=["PUT"])
         async def clock_set_time(request: Request) -> Response:
             if GET_TIME_TOOL_NAME in self._tool_server_urls:
