@@ -17,7 +17,9 @@ from agent_env.env.gateway.constants import EXT_CLOCK_URI, GATEWAY_EXTENSIONS, W
 from agent_env.env.gateway.triggers import TriggerEngine
 from agent_env.task_step.context import INFRA_ERROR, AgentTurnInfraError
 from agent_env.task_step.task_steps import always_on as ao
+from agent_env.task_step.task_steps import clock_mode
 from agent_env.task_step.task_steps.clock_mode import WorkWindowError
+from agent_env.task_step.task_steps.mcp_cli_builder.codegen import DEFAULT_CLI_ROLE
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
 from agent_env.task_step.task_steps.verifiers.agent_prompt_response_verifier import (
     AgentPromptResponseVerifierTaskStep,
@@ -438,3 +440,114 @@ async def test_a_gateway_whose_clock_state_has_no_fixed_block_runs_as_before(mon
     (turn,) = rig.events(ctx, "agent_turn_end")
     assert "work" not in turn
     assert "fixed_clock" not in rig.record(ctx)["counts"]
+
+
+@pytest.mark.asyncio
+async def test_a_role_less_agents_cli_calls_are_charged_in_its_turns(monkeypatch, tmp_path):
+    """The rig's agent has no role: its MCP calls are the default role's, and the generated MCP CLI, which deploy_agent
+    gives no AGENT_ENV_ROLE then, sends its own default role, ``cli``. Each turn's window names both."""
+    async def agent(n, texts, rig):
+        await rig.call("market_search", role=DEFAULT_CLI_ROLE)
+        await rig.call("market_search")
+        rig.quiet()
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    rig.tool("market_search")
+    ctx = rig.context()
+    await _fixed_mode(monkeypatch, rig, ctx)
+    await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=1), ctx)
+    (turn,) = rig.events(ctx, "agent_turn_end")
+    assert turn["work"] == {"calls": 2, "virtual_seconds": 120.0}
+    assert (await _fixed_state(rig))["by_role"] == {DEFAULT_CLI_ROLE: {"calls": 1, "virtual_seconds": 60.0},
+                                                    ROLE: {"calls": 1, "virtual_seconds": 60.0}}
+
+
+@pytest.mark.asyncio
+async def test_a_window_whose_open_lost_its_answer_is_closed_and_the_run_is_an_infra_failure(monkeypatch, tmp_path):
+    """The gateway opened the turn's window, but its answer never came back: the run ends as an infrastructure failure,
+    and the window is closed first, so it charges no one after the run (a verifier's header-less reads)."""
+    rig = Rig(monkeypatch, tmp_path)
+    rig.tool("market_search")
+    ctx = rig.context()
+    await _fixed_mode(monkeypatch, rig, ctx)
+    real_call = ao._call
+
+    async def call(env, uri, method, params=None, **kw):
+        if method == "open_work_window":
+            await env.invoke(uri, method, params, timeout=60)
+            raise httpx.ReadError("the answer was lost")
+        return await real_call(env, uri, method, params, **kw)
+    monkeypatch.setattr(ao, "_call", call)
+    step = rig.step(settle_timeout_seconds=0.2, max_wakes=1)
+
+    with pytest.raises(WorkWindowError, match="opening the agent's work window"):
+        await rig.run(step, ctx)
+
+    assert rig.sent == []
+    assert rig.record(ctx)["end_reason"] == ao.AGENT_TURN_INFRA_ERROR
+    assert (await _fixed_state(rig))["windows"] == []
+    await _header_less(rig, "market_search")
+    assert (await _fixed_state(rig))["by_role"] == {}
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_turn_whose_window_cant_be_closed_leaves_the_run_an_infra_failure(monkeypatch, tmp_path):
+    """The run is cancelled mid-turn and the turn's window can't be closed: the run stays cancelled, but it is recorded
+    as an infrastructure failure, as a window that can't be closed is otherwise, so its verifiers leave it ungraded."""
+    async def agent(n, texts, rig):
+        await rig.call("market_search")
+        raise asyncio.CancelledError()
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    rig.tool("market_search")
+    ctx = rig.context()
+    await _fixed_mode(monkeypatch, rig, ctx)
+
+    class Struggling:
+        env_id = "world"
+
+        async def invoke(self, uri, method, params=None, *, timeout):
+            raise httpx.ConnectError("the gateway is struggling")
+    real_call = ao._call
+
+    async def call(env, uri, method, params=None, **kw):
+        return await real_call(Struggling() if method == "close_work_window" else env, uri, method, params, **kw)
+    monkeypatch.setattr(ao, "_call", call)
+    step = rig.step(settle_timeout_seconds=0.2, max_wakes=2)
+
+    with pytest.raises(asyncio.CancelledError) as cancelled:
+        await rig.run(step, ctx)
+
+    assert any("closing the agent's work window" in note for note in cancelled.value.__notes__)
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_type"], record["error_code"]) == (
+        ao.AGENT_TURN_INFRA_ERROR, INFRA_ERROR, "agent_env.work_window_failed")
+    assert ao.ended_on_infra_failure(ctx.metadata, step.id)
+    [response] = ctx.prompt_responses
+    assert (response.error_type, response.error_code) == (INFRA_ERROR, "agent_env.work_window_failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left_by", ["an earlier step", "an earlier attempt of this step"])
+async def test_a_window_left_open_before_the_run_is_closed_before_its_first_turn(monkeypatch, tmp_path, left_by):
+    """A window an earlier step couldn't close (its record in the run's metadata), or one an earlier attempt of this
+    step left open (its record gone with a retry's rollback or a dead worker, but the gateway shows it under the
+    step's id), is closed before the run's first window opens, so it charges no one during the run or after it."""
+    rig = Rig(monkeypatch, tmp_path)
+    rig.tool("market_search")
+    ctx = rig.context()
+    await _fixed_mode(monkeypatch, rig, ctx)
+    window = "solve:0123456789ab" if left_by == "an earlier step" else "week:wake-1:0123abcd"
+    async with rig.http() as client:
+        r = await client.put("/clock/fixed/window", json={"window": window, "roles": [ROLE]})
+        r.raise_for_status()
+    if left_by == "an earlier step":
+        clock_mode.record_left_open(ctx, "solve", ctx.deployed_envs[0], window, "the gateway was gone")
+
+    await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=1), ctx)
+
+    assert (await _fixed_state(rig))["windows"] == []
+    assert not ctx.metadata.get(clock_mode.LEFT_OPEN_KEY)
+    await _header_less(rig, "market_search")
+    assert (await _fixed_state(rig))["by_role"] == {}

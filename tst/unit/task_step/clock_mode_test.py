@@ -26,6 +26,7 @@ from agent_env.task_step.context import (
 )
 from agent_env.task_step.task_steps import prompt_agent as pa_mod
 from agent_env.task_step.task_steps.clock_mode import WorkWindowError
+from agent_env.task_step.task_steps.mcp_cli_builder.codegen import DEFAULT_CLI_ROLE
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.task_steps.set_env_clock_rate import SetEnvClockRateTaskStep
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
@@ -326,8 +327,8 @@ def _agent(monkeypatch, world: World, turn) -> list[str]:
     return sent
 
 
-def _prompt(**kw) -> PromptAgentTaskStep:
-    return PromptAgentTaskStep(id="solve", version=None, prompt="sort the order out", agent_name="solver",
+def _prompt(step_id: str = "solve", **kw) -> PromptAgentTaskStep:
+    return PromptAgentTaskStep(id=step_id, version=None, prompt="sort the order out", agent_name="solver",
                                max_conversation_turns=1, poll_interval_seconds=0, **kw)
 
 
@@ -614,3 +615,152 @@ async def test_prompt_agent_fails_as_infra_before_the_agent_starts_when_its_wind
     with pytest.raises(WorkWindowError, match="opening the agent's work window"):
         await _prompt().execute(context)
     assert sent == []
+
+
+# ---- a role-less agent's CLI ----------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_charges_a_role_less_agents_cli_calls_in_its_window(world, monkeypatch):
+    """An agent deployed with no role sends its MCP calls with no role header (the default role), and the generated MCP
+    CLI, which deploy_agent gives no AGENT_ENV_ROLE then, sends its own default role, ``cli``: the window names both."""
+    async def turn():
+        await world.call(role=DEFAULT_CLI_ROLE)
+        await world.call()
+
+    _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context(), role=None)
+    await _sync(clock_mode="fixed").execute(context)
+    world.forget()
+
+    await _prompt().execute(context)
+
+    opened = next(b for m, p, b in world.clock_calls() if (m, p) == ("PUT", "/clock/fixed/window"))
+    assert opened["roles"] == ["default", DEFAULT_CLI_ROLE]
+    state = await world.state()
+    assert state["virtual_time"] == "2026-11-09T14:02:00Z"
+    assert state["fixed"]["by_role"] == {DEFAULT_CLI_ROLE: {"calls": 1, "virtual_seconds": 60.0},
+                                         "default": {"calls": 1, "virtual_seconds": 60.0}}
+    await world.call(role=DEFAULT_CLI_ROLE)  # after the agent's window: free
+    assert (await world.state())["virtual_time"] == "2026-11-09T14:02:00Z"
+
+
+# ---- windows left open ----------------------------------------------------------------------------------------------
+
+def _flaky(monkeypatch, method: str, *, reaches: bool) -> dict:
+    """``method`` fails while ``flaky["on"]``: its answer lost on the way back (``reaches``: the gateway did it), or the
+    gateway gone (it never got it). Each try is counted in ``flaky["tries"]``."""
+    flaky = {"on": True, "tries": 0}
+    real = DeployedGatewayEnv.invoke
+
+    async def invoke(self, uri, called, params=None, **kw):
+        if called == method and flaky["on"]:
+            flaky["tries"] += 1
+            if reaches:
+                await real(self, uri, called, params, **kw)
+            raise httpx.ReadError("the answer was lost" if reaches else "the gateway is gone")
+        return await real(self, uri, called, params, **kw)
+    monkeypatch.setattr(DeployedGatewayEnv, "invoke", invoke)
+    return flaky
+
+
+def _window_calls(world: World) -> list[tuple[str, str]]:
+    return [(m, b["window"]) for m, p, b in world.clock_calls() if p == "/clock/fixed/window"]
+
+
+async def _role_less_run(world: World, monkeypatch) -> tuple[TaskStepContext, list[str]]:
+    """A role-less agent, whose window names the default role a verifier's header-less reads have too, in fixed mode;
+    each of its turns makes one call. The context and the texts the agent was sent."""
+    async def turn():
+        await world.call()
+
+    sent = _agent(monkeypatch, world, turn)
+    context = _with_agent(await world.context(), role=None)
+    await _sync(clock_mode="fixed").execute(context)
+    return context, sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_prompt_agent_closes_a_window_whose_open_lost_its_answer(world, monkeypatch):
+    """The gateway opened the window, but its answer never came back: the step fails as infra before the agent starts,
+    and closes the window first, so it charges no one after it (a verifier's header-less reads)."""
+    context, sent = await _role_less_run(world, monkeypatch)
+    _flaky(monkeypatch, "open_work_window", reaches=True)
+
+    with pytest.raises(WorkWindowError, match="opening the agent's work window"):
+        await _prompt().execute(context)
+
+    assert sent == []
+    assert (await world.state())["fixed"]["windows"] == []
+    await _collect(context.deployed_envs[0])
+    assert (await world.state())["virtual_time"] == T0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_a_window_a_failed_step_left_open_is_closed_before_the_next_step_opens_its_own(world, monkeypatch):
+    """The step's close failed twice, the gateway unreachable then, so its window may still be open; the task goes on
+    (fail_task_on_error off) to another prompt_agent step once the gateway is back, which closes it before opening its
+    own, so it charges nothing after, the verifier's header-less reads included."""
+    context, _ = await _role_less_run(world, monkeypatch)
+    gone = _flaky(monkeypatch, "close_work_window", reaches=False)
+    with pytest.raises(WorkWindowError, match="closing the agent's work window"):
+        await _prompt().execute(context)
+    (left,) = (await world.state())["fixed"]["windows"]
+    gone["on"] = False
+    world.forget()
+
+    await _prompt("solve-2").execute(context)
+
+    (_, closed_first), (_, opened), (_, closed) = _window_calls(world)
+    assert closed_first == left["window"] and opened == closed != left["window"]
+    assert [m for m, _ in _window_calls(world)] == ["DELETE", "PUT", "DELETE"]
+    assert (await world.state())["fixed"]["windows"] == []
+    await _collect(context.deployed_envs[0])
+    assert (await world.state())["virtual_time"] == "2026-11-09T14:02:00Z"  # the two agent calls, nothing else
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_a_retry_closes_the_window_its_failed_attempt_left_open_with_the_attempts_record_gone(world, monkeypatch):
+    """A retry of the step (retry_config) runs on a context rolled back to before it, and a worker that died took the
+    failed attempt's context with it: what the attempt recorded is gone, but the gateway still shows the window it
+    opened, under the step's id, and the retry closes it before opening its own."""
+    context, _ = await _role_less_run(world, monkeypatch)
+    gone = _flaky(monkeypatch, "close_work_window", reaches=False)
+    with pytest.raises(WorkWindowError):
+        await _prompt().execute(context)
+    (left,) = (await world.state())["fixed"]["windows"]
+    gone["on"] = False
+    retry = _with_agent(await world.context(), role=None)  # rolled back: what the clock step wrote, nothing after
+    retry.metadata["clock_configurations"] = context.metadata["clock_configurations"]
+    world.forget()
+
+    await _prompt().execute(retry)
+
+    assert [m for m, _ in _window_calls(world)] == ["DELETE", "PUT", "DELETE"]
+    assert _window_calls(world)[0][1] == left["window"]
+    assert (await world.state())["fixed"]["windows"] == []
+    await _collect(retry.deployed_envs[0])
+    assert (await world.state())["virtual_time"] == "2026-11-09T14:02:00Z"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_stores")
+async def test_a_window_left_open_that_still_cant_be_closed_keeps_the_next_agent_from_starting(world, monkeypatch):
+    """Fails closed: a window left open that can't be closed now either would go on charging beside the next one."""
+    context, sent = await _role_less_run(world, monkeypatch)
+    _flaky(monkeypatch, "close_work_window", reaches=False)
+    with pytest.raises(WorkWindowError):
+        await _prompt().execute(context)
+    (left,) = (await world.state())["fixed"]["windows"]
+    before = list(sent)
+    world.forget()
+
+    with pytest.raises(WorkWindowError, match="left open"):
+        await _prompt("solve-2").execute(context)
+
+    assert sent == before
+    assert not [m for m, _ in _window_calls(world) if m == "PUT"]
+    assert (await world.state())["fixed"]["windows"] == [left]

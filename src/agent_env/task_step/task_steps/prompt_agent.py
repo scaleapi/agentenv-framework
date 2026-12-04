@@ -51,7 +51,7 @@ from agent_env.task_step.usage import StepUsage
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
-from agent_env.task_step.task_steps.clock_mode import agent_work_window, one_fixed_mode_env
+from agent_env.task_step.task_steps.clock_mode import agent_window_roles, agent_work_window, one_fixed_mode_env
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, labels_zone, next_message, take_due
 from agent_env.task_step.task_steps.post_turn_hooks import PostTurnHooks, run_post_turn_hooks, validate_hook_specs
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
@@ -553,7 +553,7 @@ class PromptAgentTaskStep(TaskStep):
         hooks = await PostTurnHooks.load(self.post_turn_hooks, self.id) if self.post_turn_hooks else None
         agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
         # In fixed mode, the agent's calls are charged only while its window is open: none before or after (clock_mode).
-        window = agent_work_window(context, self.id, [agent.role or DEFAULT_ROLE]) if agent else nullcontext()
+        window = agent_work_window(context, self.id, agent_window_roles(agent)) if agent else nullcontext()
         try:
             async with window:
                 return await self._converse(context, a2a_context_id=a2a_context_id, series=series, hooks=hooks)

@@ -37,16 +37,19 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
 - When the task's clock is in fixed mode (sync_env_clock or set_env_clock_rate with ``clock_mode: "fixed"``, FD-7183),
   task time passes as the agent works: the clock stays frozen and the gateway moves it on by a fixed charge for each
   tool call the agent makes inside its work window, so thinking and model latency cost nothing, and what that makes due
-  lands before the call is answered. The step opens the window, naming the agent's role, around each of the agent's
-  turns, nudges included, and closes it when the turn ends, so a user sim, a contact, a setup script or a verifier is
-  never charged, nor the agent between its turns. Each turn's ``agent_turn_end`` (and ``nudge``) records what its work
+  lands before the call is answered. The step opens the window, naming the agent's role (an agent with none: the
+  default role and its MCP CLI's, ``clock_mode.agent_window_roles``), around each of the agent's turns, nudges
+  included, and closes it when the turn ends, so a user sim, a contact, a setup script or a verifier is never charged,
+  nor the agent between its turns. Each turn's ``agent_turn_end`` (and ``nudge``) records what its work
   took (``work``, the window's totals) beside the agent's ``output_tokens``, the record's ``counts["fixed_clock"]`` sums
   it, ``settings["clock"]["fixed"]`` names the clock in fixed mode, and the judge reads each wake's, its nudge's included.
   Fixed mode ended mid-run (a hook's set_rate, say) is logged once (``fixed_mode_off``) and no window is opened after.
-  A window that can't be opened or closed ends the run as an infrastructure error (``WorkWindowError``): one left open
-  would charge calls made after the turn. The run is recorded as agent_turn_infra_error (error_code
-  ``agent_env.work_window_failed``), so a verifier the task runs all the same leaves it ungraded. More than one clock
-  in fixed mode is refused at setup: their task times would drift apart.
+  A window that can't be opened or closed ends the run as an infrastructure error (``WorkWindowError``), a cancelled
+  run's included: one left open would charge calls made after the turn, so it is recorded for the next step's window
+  to close first, as each turn's window first closes one an earlier step or attempt left open (``clock_mode``). The run
+  is recorded as agent_turn_infra_error (error_code ``agent_env.work_window_failed``), so a verifier the task runs all
+  the same leaves it ungraded. More than one clock in fixed mode is refused at setup: their task times would drift
+  apart.
 - The agent can schedule its own wake-ups (scheduled checks) when the run is multi-day, at least
   ``scheduled_check_min_interval`` apart; ``scheduled_checks`` turns them on or off whatever the run's length. A
   check's wake counts toward ``max_wakes``.
@@ -185,7 +188,16 @@ from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
-from agent_env.task_step.task_steps.clock_mode import WORK_WINDOW_ERROR_CODE, WorkWindowError, work_window_failed
+from agent_env.task_step.task_steps.clock_mode import (
+    WORK_WINDOW_ERROR_CODE,
+    WorkWindowError,
+    agent_window_roles,
+    close_left_open,
+    close_unsure_open,
+    record_left_open,
+    windows_in,
+    work_window_failed,
+)
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
@@ -572,6 +584,7 @@ class _Run:
         self.fixed_env: Any = None              # the clock in fixed mode, charging the agent's calls in its turns' windows
         self.fixed_off = False                  # fixed mode ended there mid-run (logged once): no window is opened after
         self.turn_window: Optional[str] = None  # the work window of the turn in progress, while it is open
+        self.windows_at_start: list[str] = []   # the windows open on that clock as the run began, until the first turn
         self.turn_work: Optional[dict] = None  # what the last turn's work cost: calls charged, task seconds
         self.work_total = {"calls": 0, "virtual_seconds": 0.0}
         self.undo: list[tuple[str, Any]] = []  # (what, coroutine function): the gateway settings to put back at the end
@@ -874,34 +887,48 @@ class _Run:
         window naming its role is open (clock/v1 fixed, FD-7183), so each turn opens one and records what it charged."""
         self.fixed_env = env
         self.clock["fixed"] = {"seconds_per_call": block.get("seconds_per_call"), "envs": [env.env_id]}
+        self.windows_at_start = windows_in(block)
+
+    async def _close_call(self, window: str) -> Any:
+        """Close ``window`` on the clock in fixed mode, within a short budget; a 404 (no such window) is the gateway's
+        answer, raised at once."""
+        return await _call(self.fixed_env, EXT_CLOCK_URI, "close_work_window", {"window": window}, attempts=2,
+                           timeout=10, answers=(404,))
 
     async def _open_window(self) -> None:
-        """Open the turn's work window, naming the agent's role, on the clock in fixed mode: ``turn_window``. Fixed mode
-        ended there since (409) is logged once, and the turn's work takes no task time; another failure ends the run
-        (WorkWindowError)."""
+        """Open the turn's work window, naming the agent's roles (``agent_window_roles``), on the clock in fixed mode:
+        ``turn_window``. Each window left open on that clock is closed first (``close_left_open``): those the run
+        recorded, and, at the first turn, those an earlier attempt of this step left. Fixed mode ended there since
+        (409) is logged once, and the turn's work takes no task time; another failure ends the run (WorkWindowError),
+        once the window is closed in case the gateway opened it all the same (``close_unsure_open``)."""
         if self.fixed_env is None or self.fixed_off:
             return
+        found, self.windows_at_start = self.windows_at_start, []
+        await close_left_open(self.ctx, self.fixed_env, self.step.id, found, self._close_call)
         window = f"{self.step.id}:wake-{self.wakes}:{uuid.uuid4().hex[:8]}"
         try:
-            await _call(self.fixed_env, EXT_CLOCK_URI, "open_work_window", {"window": window, "roles": [self.recipient]},
-                        answers=(409,))
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code != 409:
-                raise WorkWindowError(f"always_on: wake {self.wakes}: opening the agent's work window on "
-                                      f"{self.fixed_env.env_id} failed (HTTP {e.response.status_code})") from e
-            self._fixed_mode_off()
-            return
+            await _call(self.fixed_env, EXT_CLOCK_URI, "open_work_window",
+                        {"window": window, "roles": agent_window_roles(self.agent)}, answers=(409,))
         except Exception as e:
-            raise WorkWindowError(f"always_on: wake {self.wakes}: opening the agent's work window on "
-                                  f"{self.fixed_env.env_id} failed: {type(e).__name__}: {e}") from e
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 409:
+                self._fixed_mode_off()
+                return
+            detail = (f"HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError)
+                      else f"{type(e).__name__}: {e}")
+            error = WorkWindowError(f"always_on: wake {self.wakes}: opening the agent's work window on "
+                                    f"{self.fixed_env.env_id} failed ({detail})")
+            await close_unsure_open(self.ctx, self.fixed_env, self.step.id, window, error, self._close_call)
+            raise error from e
         self.turn_window = window
 
     async def _close_window(self, failed: Optional[BaseException] = None) -> None:
         """Close the turn's work window: what it charged, in ``turn_work`` and the run's ``work_total``. Within a short
         budget, so a struggling gateway can't stall the turn's cleanup. Fails closed: a window that can't be closed
-        would charge whoever calls with the agent's role after the turn, so the run ends with WorkWindowError, the
-        turn's own error (``failed``) named in it; a run being cancelled stays cancelled, the failure logged. Fixed mode
-        found ended is logged once (``_fixed_mode_off``)."""
+        would charge whoever calls with the agent's role after the turn, so it is recorded as left open
+        (``record_left_open``), for the next step's window to close first, and the run ends with WorkWindowError, the
+        turn's own error (``failed``) named in it; a run being cancelled stays cancelled, the failure logged and the
+        run recorded as an infrastructure failure all the same. Fixed mode found ended is logged once
+        (``_fixed_mode_off``)."""
         window, self.turn_window = self.turn_window, None
         if window is None:
             return
@@ -913,9 +940,11 @@ class _Run:
                 f"always_on: wake {self.wakes}: closing the agent's work window on {self.fixed_env.env_id} failed "
                 f"({type(e).__name__}: {e}): it may still charge calls made after the turn, so the run is not graded"
                 + (f"; the turn itself had failed ({type(failed).__name__}: {failed})" if failed is not None else ""))
+            record_left_open(self.ctx, self.step.id, self.fixed_env, window, str(error))
             if isinstance(failed, asyncio.CancelledError):
                 logger.error(str(error))
                 failed.add_note(str(error))
+                self._failed(INFRA_ERROR, f"{type(error).__name__}: {error}", WORK_WINDOW_ERROR_CODE)
                 return
             raise error from e
         mine = answer.get("window") or {}
