@@ -445,7 +445,7 @@ orchestrators call it the same way. What callers rely on:
   /triggers/usage`, under its own boot id and a version every change raises, kept through a `clear`), a reply past its
   time limit still read for that usage in the background, for up to ten minutes more. `prompt_agent` and `always_on` as
   they end, and the teardown, write the list as one `executor` entry per env and gateway boot
-  (`register_env_triggers.record_executor_usage`, from `DeployedGatewayEnv.executor_calls`), the teardown waiting up to
+  (`register_env_triggers.record_executor_usage`, from `DeployedEnv.executor_calls`), the teardown waiting up to
   a minute, while it ends the run's recordings, for calls the gateway is still reading (`reading`), with no attempt,
   under the `register_env_triggers` step that set the executors up, an env whose gateway doesn't list its calls counting
   as one call of unknown usage; the ledger keeps it by `gateway_boot` too, so each write is the whole list and replaces

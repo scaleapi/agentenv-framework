@@ -12,7 +12,7 @@ import httpx
 from agentenv_protocol import client as protocol_v1
 
 from agent_env.config.model_pricing import configured_prices
-from agent_env.env.env import DeployedEnv, DeployedGatewayEnv, DeployedSandboxEnv
+from agent_env.env.env import DeployedEnv, DeployedSandboxEnv
 from agent_env.env.gateway.constants import (
     EXT_TRIGGERS_URI,
     TRIGGER_ACTION_DELAY,
@@ -299,7 +299,7 @@ _UNLISTED_BOOT = "unlisted"
 async def record_executor_usage(context: TaskStepContext, envs: Sequence[DeployedEnv], *,
                                 wait_seconds: float = 0) -> list[dict]:
     """Write what each of ``envs``' trigger executors spent so far, the calls its gateway made to them
-    (``DeployedGatewayEnv.executor_calls``) as one ``executor`` entry (``executor_entry``), into ``context``'s step
+    (``DeployedEnv.executor_calls``) as one ``executor`` entry (``executor_entry``), into ``context``'s step
     usage under the step of this type that set those executors up, and return them as ledger entries naming that step.
     A step that reads the env's triggers as it ends (``prompt_agent``, ``always_on``) and the run's teardown call it;
     every step's completion takes the context's executor entries into the ledger with its own, and the teardown writes
@@ -308,8 +308,7 @@ async def record_executor_usage(context: TaskStepContext, envs: Sequence[Deploye
     one whose gateway can't list its calls counts as one call of unknown usage, said once per run. Never raises."""
     registrations = _executor_registrations(context)
     found = await asyncio.gather(*(_executor_usage(context, env, registrations[env.env_id], wait_seconds)
-                                   for env in envs
-                                   if env.env_id in registrations and isinstance(env, DeployedGatewayEnv)))
+                                   for env in envs if env.env_id in registrations))
     written = []
     for registration, entry in (pair for pair in found if pair is not None):
         _keep_executor_entry(context, registration["step_id"], entry)
@@ -317,7 +316,7 @@ async def record_executor_usage(context: TaskStepContext, envs: Sequence[Deploye
     return written
 
 
-async def _executor_usage(context: TaskStepContext, env: DeployedGatewayEnv, registration: dict,
+async def _executor_usage(context: TaskStepContext, env: DeployedEnv, registration: dict,
                           wait_seconds: float) -> Optional[tuple[dict, UsageEntry]]:
     """``env``'s executor entry; None when it had no calls or its list couldn't be read."""
     if env.lists_executor_calls:

@@ -17,7 +17,7 @@ from agent_env.env import env as env_module
 from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import RetryConfig, TaskStep
-from tst.unit.env.gateway_executor_calls_test import _call, _Gateway
+from tst.unit.env.executor_calls_test import _call, _Gateway
 
 
 @pytest.fixture

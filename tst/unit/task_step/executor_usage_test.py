@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import logging
 
+import httpx
 import pytest
 
 from agent_env.config.model_pricing import configured_prices
 from agent_env.env import env as env_module
 from agent_env.env.env import DeployedEnv
+from agent_env.env.gateway.constants import GATEWAY_EXTENSIONS, WELL_KNOWN_PATH
 from agent_env.task_step.context import DeployedAgent, TaskStepContext
 from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.usage import executor_entry
-from tst.unit.env.gateway_executor_calls_test import _call, _Gateway
+from tst.unit.env.executor_calls_test import _call, _Gateway
 
 
 def _entry(calls: list[dict]):
@@ -98,13 +100,31 @@ async def test_a_redeployed_gateways_calls_are_kept_beside_the_first_ones():
 
 
 @pytest.mark.asyncio
-async def test_an_env_without_executors_or_a_gateway_is_skipped_and_a_failed_read_is_logged(caplog):
-    context = _context("office", "lab")
+async def test_a_gateway_outside_our_sandboxes_is_read_through_its_card(monkeypatch):
+    listed = {"boot": "x1", "version": 1, "reading": 0, "calls": [_call()]}
+    reads = []
+
+    async def fake_get(self, url, timeout=None, params=None, headers=None, **kwargs):
+        reads.append(url)
+        return httpx.Response(200, json=listed, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    outside = DeployedEnv(env_id="office", env_version=1, environment_card_url=f"http://gw.example{WELL_KNOWN_PATH}",
+                          environment_card={"capabilities": {"extensions": GATEWAY_EXTENSIONS}})
+
+    [entry] = await record_executor_usage(_context("office"), [outside])
+
+    assert (entry["gateway_boot"], entry["turns"], entry["step_id"]) == ("x1", 1, "triggers-office")
+    assert reads == ["http://gw.example/triggers/usage"]
+
+
+@pytest.mark.asyncio
+async def test_an_env_without_executors_is_skipped_and_a_failed_read_is_logged(caplog):
+    context = _context("office")
     unregistered, failing = _Gateway("garage", [_call()]), _Gateway("office", error=TimeoutError("no answer"))
-    no_gateway = DeployedEnv(env_id="lab", env_version=1)
 
     with caplog.at_level(logging.WARNING, logger="agent_env.env.env"):
-        assert await record_executor_usage(context, [unregistered, failing, no_gateway]) == []
+        assert await record_executor_usage(context, [unregistered, failing]) == []
 
     assert (unregistered.reads, failing.reads) == (0, 1)
     assert "step_usage" not in context.metadata
@@ -113,13 +133,14 @@ async def test_an_env_without_executors_or_a_gateway_is_skipped_and_a_failed_rea
 
 @pytest.mark.asyncio
 async def test_an_env_whose_gateway_doesnt_list_its_calls_makes_the_cost_a_lower_bound_and_says_so_once(caplog):
-    context, unlisted = _context("lab"), _Gateway("lab", [_call()], lists=False)
+    context, unlisted, bare = _context("lab", "shed"), _Gateway("lab", [_call()], lists=False), DeployedEnv(
+        env_id="shed", env_version=1)
 
     with caplog.at_level(logging.WARNING, logger="agent_env.task_step.task_steps.register_env_triggers"):
-        [first] = await record_executor_usage(context, [unlisted])
-        [again] = await record_executor_usage(context, [unlisted])
+        first = await record_executor_usage(context, [unlisted, bare])
+        again = await record_executor_usage(context, [unlisted, bare])
 
-    assert (first["gateway_boot"], first["turns"], first["partial"], first["cost_status"]) == (
-        "unlisted", 1, True, "unpriced")
+    assert [(e["env_id"], e["gateway_boot"], e["turns"], e["partial"], e["cost_status"]) for e in first] == [
+        ("lab", "unlisted", 1, True, "unpriced"), ("shed", "unlisted", 1, True, "unpriced")]
     assert again == first and unlisted.reads == 0
-    assert len([record for record in caplog.records if "lab" in record.getMessage()]) == 1
+    assert [len([r for r in caplog.records if env in r.getMessage()]) for env in ("lab", "shed")] == [1, 1]

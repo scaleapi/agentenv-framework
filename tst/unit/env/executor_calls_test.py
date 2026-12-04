@@ -1,5 +1,5 @@
-"""A gateway-fronted env's list of the calls its gateway made to its triggers' executors
-(``DeployedGatewayEnv.executor_calls``), read from ``GET /triggers/usage``."""
+"""A deployed env's list of the calls the gateway serving its triggers made to their executors
+(``DeployedEnv.executor_calls``), read from ``GET /triggers/usage`` wherever its card offers it."""
 from __future__ import annotations
 
 import logging
@@ -7,7 +7,7 @@ import logging
 import pytest
 
 from agent_env.env import env as env_module
-from agent_env.env.env import DeployedGatewayEnv
+from agent_env.env.env import DeployedEnv
 from agent_env.env.gateway.constants import EXT_TRIGGERS_URI
 
 
@@ -16,14 +16,14 @@ def _call(model: str = "gpt-4.1-mini", input_tokens: int = 1000, output_tokens: 
         {"model": model, "input_tokens": input_tokens, "output_tokens": output_tokens}]}}
 
 
-class _Gateway(DeployedGatewayEnv):
+class _Gateway(DeployedEnv):
     """A gateway that lists ``calls`` under ``boot``, or fails a read past the first ``fails_after`` with ``error``;
     with ``reading`` calls still being read, each read after the first takes one off, and the last one off lists
     ``arriving``."""
 
     def __init__(self, env_id: str = "office", calls=(), *, boot: str = "b1", lists: bool = True, error=None,
                  reading: int = 0, arriving=()):
-        super().__init__(env_id=env_id, env_version=1, gateway_url=f"http://{env_id}", sandbox_id="sb")
+        super().__init__(env_id=env_id, env_version=1)
         self.calls, self.boot, self.lists, self.error, self.reads = list(calls), boot, lists, error, 0
         self.reading, self.arriving, self.fails_after = reading, list(arriving), 0
 
