@@ -58,7 +58,17 @@ from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_steps.verifiers.run_context import Run, load_run_context, render_run_context
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, aggregate_score
-from agent_env.task_step.task_steps.verifiers.verifier import VERIFICATIONS_KEY, Verification, VerifierTaskStep
+from agent_env.task_step.task_steps.verifiers.verifier import (
+    JUDGE_ENDPOINT_HOST_SETTING,
+    JUDGE_SANDBOX_TYPE_SETTING,
+    OVERRIDDEN_SETTING,
+    TRAJECTORY_FORMATS_READ_SETTING,
+    TRAJECTORY_SOURCES_SETTING,
+    VERIFICATIONS_KEY,
+    Verification,
+    VerifierTaskStep,
+    trajectory_formats_read,
+)
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import (
     agent_error_text,
     fetch_container_logs,
@@ -992,7 +1002,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             "judge_batch_concurrency": _override_or(overrides, "judge_batch_concurrency", self.judge_batch_concurrency),
             "judge_samples": _override_or(overrides, "judge_samples", self.judge_samples),
             "min_judge_agreement": _override_or(overrides, "min_judge_agreement", self.min_judge_agreement),
-            "judge_sandbox_type": (overrides.get("agent_sandbox") or self.judge_sandbox_type)
+            JUDGE_SANDBOX_TYPE_SETTING: (overrides.get("agent_sandbox") or self.judge_sandbox_type)
             if use_agent_judge and self.agent_name is None else self.judge_sandbox_type,
         }
 
@@ -1031,9 +1041,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             if judge.not_sent:
                 settings["not_sent"] = dict(judge.not_sent)
             if judge.endpoint_host:
-                settings["judge_endpoint_host"] = judge.endpoint_host
+                settings[JUDGE_ENDPOINT_HOST_SETTING] = judge.endpoint_host
         if judge is not None and judge.sources:
-            settings["trajectory_sources"] = list(judge.sources)
+            settings[TRAJECTORY_SOURCES_SETTING] = list(judge.sources)
+            settings[TRAJECTORY_FORMATS_READ_SETTING] = trajectory_formats_read(judge.sources)
         asked, bar = values.get("judge_samples"), values.get("min_judge_agreement")
         if not self._spec().samplable:
             # A run-wide judge_samples reaches every judge; one whose format can't take it grades once.
@@ -1046,7 +1057,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 settings["not_sent"] = {**(settings.get("not_sent") or {}), **refused}
         elif isinstance(asked, int) and asked > 1:
             settings["min_judge_agreement"] = judge_samples_rule.DEFAULT_MIN_AGREEMENT if bar is None else bar
-        return {**settings, "overridden": overridden}
+        return {**settings, OVERRIDDEN_SETTING: overridden}
 
     def grade_fields(self, context: TaskStepContext) -> dict[str, Any]:
         """``judge_calls``, the record of each model call the run's judge made, when it made any."""
