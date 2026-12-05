@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 from agentenv_protocol import client as protocol_v1
 
@@ -138,6 +138,30 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
     step objects, so it executes exactly what the original run executed."""
     if not seed:
         return list(steps)
+    fill = _seed_filler(seed)
+
+    from agent_env.task_step.task_step import attach_base_fields
+
+    out: list["TaskStep"] = []
+    for step in steps:
+        data = fill(step.to_dict())
+        seeded = attach_base_fields(type(step).from_dict(data), data)
+        if (keep := getattr(seeded, "seeded_from", None)) is not None:  # a step that keeps something as written
+            keep(step)
+        out.append(seeded)
+    return out
+
+
+def substitute_seed(value: Any, seed: dict) -> Any:
+    """``value`` with each ``<key>`` placeholder of ``seed`` replaced in every string leaf, as
+    ``substitute_seed_in_steps`` fills a step's settings: for what a step keeps beside them, such as a run step's
+    prompt read when the task loads."""
+    return _seed_filler(seed)(value) if seed else value
+
+
+def _seed_filler(seed: dict) -> Callable[[Any], Any]:
+    """Replaces ``seed``'s placeholders in every string leaf of a value, in one left-to-right pass so substituted text
+    is never re-scanned. ``seed`` is not empty."""
     placeholders = re.compile("|".join(re.escape(f"<{key}>") for key in seed))
 
     def _sub(value):
@@ -149,16 +173,7 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
             return {k: _sub(v) for k, v in value.items()}
         return value
 
-    from agent_env.task_step.task_step import attach_base_fields
-
-    out: list["TaskStep"] = []
-    for step in steps:
-        data = _sub(step.to_dict())
-        seeded = attach_base_fields(type(step).from_dict(data), data)
-        if (keep := getattr(seeded, "seeded_from", None)) is not None:  # a step that keeps something as written
-            keep(step)
-        out.append(seeded)
-    return out
+    return _sub
 
 
 def _dependency_ids(steps: list["TaskStep"]) -> dict[str, set[str]]:
