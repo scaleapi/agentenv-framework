@@ -53,8 +53,9 @@ end outcome, which is recorded and costs nothing. The step's score is the log's 
 end ``outcome`` as the user was told it; the run's details; and the whole ``log``, which the grade's copy of the entry
 keeps in the object store when it's large, as every verifier's output.
 
-A run isn't graded, but skipped, when it ended on an error, when its user sim never read or it has no check-ins, and
-unless every user_sim_judge of it judged it and found its user sim didn't slip (``user_sim_judge.user_sim_errors``:
+A run isn't graded, but skipped, when it ended on an error (but for an always_on run its agent's own failure ended,
+graded as user_sim_judge judges it), when its user sim never read or it has no check-ins, and unless every
+user_sim_judge of it judged it and found its user sim didn't slip (``user_sim_judge.user_sim_errors``:
 ``user_sim_error`` no). That is each user_sim_judge of the run the task has, found when it loads: one that failed left
 only a failed grade, and one that never ran no grade, so neither left a verdict, and the run is skipped. When the task
 loads it is refused without ``run_step_id``, when that step isn't an always_on or prompt_agent step the built-in user
@@ -72,6 +73,7 @@ from typing import Any, ClassVar, Optional
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.context import PromptResponse, StepContextError, TaskStepContext
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.always_on_ends import ended_on_agent_failure
 from agent_env.task_step.task_steps.agent.user_sim_common import SATISFACTION_KEY
 from agent_env.task_step.task_steps.verifiers import user_interaction_grading_core as core
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import JudgeOutputFormat
@@ -345,6 +347,11 @@ class UserInteractionGrading(RubricsVerifierTaskStep):
     def _resolved_criteria(self, context: TaskStepContext) -> list[dict]:
         """One criterion, the whole run's log, with the run's check-in numbers, which every turn it names must be."""
         return [{"id": LOG_ID, "check_ins": list(self._this().check_ins)}]
+
+    def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """A run ``find_run`` didn't skip for its error is graded, as user_sim_judge judges it: an always_on run its
+        agent's own failure ended. rubrics_verifier's call would otherwise skip it as a ``prompt_error``."""
+        return ended_on_agent_failure(context.metadata, prompt_response.step_id)
 
     async def judge_trajectory_content(self, context: TaskStepContext, prompt_response: PromptResponse) -> str:
         return self._this().text

@@ -31,6 +31,7 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format im
     user_interaction_log_problems,
 )
 from agent_env.task_step.task_steps.verifiers.user_sim_judge_core import Turn, UserSimRun
+from tst.unit.task_step.always_on_harness import Fail
 from tst.unit.task_step.verifiers.test_user_sim_judge import _always_on, _grader, _litellm_answers, _user_sim_steps
 from tst.util.config import install_model_config
 
@@ -510,6 +511,34 @@ async def test_on_an_always_on_run_the_judge_reads_what_the_user_saw_and_the_log
     assert [c["outcome"] for c in grade["judge_calls"]] == ["answered"]
     assert grade["verifier_settings"]["judge_model"] == JUDGE and "score_aggregator" not in grade["verifier_settings"]
     assert ctx.metadata["models"]["judge"]["grading"] == JUDGE
+
+
+@pytest.mark.usefixtures("local_stores", "litellm_config")
+@pytest.mark.asyncio
+async def test_an_always_on_run_its_agent_s_failed_turns_ended_is_graded_as_its_user_sim_judge_judges_it(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(ao, "FAILED_TURNS_IN_A_ROW_MAX", 2)  # wake 2 and the final check-in
+
+    def agent(n, texts, rig):
+        if n == 1:
+            rig.message("Saturday is Saltwater Shack, a seafood place. Keep it?")
+            return "sent"
+        return Fail("Max turns (150) exceeded", error_type="agent_error", error_code="psi.model")
+
+    rig, ctx, _ = await _always_on(monkeypatch, tmp_path, agent=agent)
+    assert (rig.record(ctx)["end_reason"], ctx.prompt_responses[-1].error_type) == ("agent_turn_failed", "agent_error")
+    _put_rating(ctx, "week", [])
+    _judged(ctx)
+    answer = _answer(incidents=[_incident("I1", 1, "unreported_outcome", "major", "Keep it?")],
+                     end={"outcome": "not_done", "open": ["the booking"], "quote": ""})
+    calls = _litellm_answers(monkeypatch, lambda kwargs: json.dumps(answer))
+
+    await _step().execute(ctx)
+
+    entry = ctx.metadata["verifications"]["psi_interaction_grading"]
+    assert len(calls) == 1 and entry.get("skipped") is None and entry["run_kind"] == "always_on"
+    assert (entry["score_1_5"], entry["incidents"]) == (4.4, 1)
+    assert ctx.metadata["grades"]["grading"]["verifier_status"] == "graded"
 
 
 def _chat(monkeypatch, run: UserSimRun) -> TaskStepContext:
