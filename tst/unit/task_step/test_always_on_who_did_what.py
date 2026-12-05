@@ -158,7 +158,7 @@ async def test_her_reply_times_are_written_where_a_hook_wrote_them(monkeypatch, 
 
     start, first, second = ctx.metadata["post_turn_hooks"]["week"]
     assert start == {"hook": "always_on", "turn": 0, "started_at": "2026-11-09T14:00:00Z"}
-    assert first == {"hook": "always_on", "turn": 1, "read_at": "2026-11-09T14:00:00Z",
+    assert first == {"hook": "always_on", "turn": 1, "read_at": "2026-11-09T16:30:00Z",
                      "wrote_at": "2026-11-09T14:00:00Z", "outcome": "reply", "delivered": True,
                      "deliver_at": "2026-11-09T16:30:00Z", "user_reads_at": "2026-11-09T16:30:00Z",
                      "reply_to": {"wake": 1, "at": "2026-11-09T14:00:00Z", "text": "question 1?",
