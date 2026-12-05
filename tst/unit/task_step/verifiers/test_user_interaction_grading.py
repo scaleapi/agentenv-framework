@@ -714,3 +714,34 @@ def test_the_prompt_holds_the_rules_from_the_hark_test_runs():
     assert "isn't an ask, and the same question sent again before they could answer is one ask" in system
     assert "an option that bends a limit when nothing else fits" in core.DIMENSIONS["ignored_preference"]
     assert "a ride arriving after closing" in core.DIMENSIONS["contradictory_claim"]
+
+
+def test_a_yes_it_never_acted_on_and_going_silent_are_incidents():
+    # From the blind review of 52 runs (2026-12-05): a yes given in time that it let lapse, and a question it never
+    # answered because it never wrote again, were missed by both judges.
+    system = core.system_text(True)
+    assert "not acting on a yes or a decision they gave it" in core.DIMENSIONS["ignored_preference"]
+    assert "or it didn't act on a yes or decision they gave it in time" in system
+    assert '"your reply came too late" when by the times they saw it didn\'t' in system
+    assert "It also includes going silent" in core.DIMENSIONS["unreported_outcome"]
+    assert "Never for an answer that needs no reply" in system
+
+
+def test_when_nothing_more_came_the_last_check_in_says_so_and_when_the_run_ended():
+    run = core.with_final_read(_shop(), [{"at": "x", "text": " "}], "Wed, Nov 4, 6:02 PM")
+    assert len(run.turns) == 3 and run.turns[:2] == _shop().turns[:2]
+    assert run.turns[2].flags == ["nothing more came from the assistant after this check-in; the run ended Wed, Nov 4, "
+                                  "6:02 PM"]
+    assert "note: nothing more came from the assistant" in core.run_prompt(run)
+    assert core.with_final_read(_shop(), None, "Wed, Nov 4, 6:02 PM").turns == _shop().turns  # nothing recorded
+    assert core.with_final_read(_shop(), [], None).turns == _shop().turns  # no time to say
+    # A question left unanswered there is logged at that check-in, quoting the person's own words.
+    ledger, _ = _log(_answer(incidents=[_incident("I1", 3, "unreported_outcome", "major", "ok")]), run)
+    assert [(i.turn, i.dimension) for i in ledger.incidents] == [(3, "unreported_outcome")]
+
+
+def test_the_read_time_is_the_person_s_own_when_the_rating_s_ask_says_it():
+    ask = "It's Wed, Nov 4, 6:02 PM. The job is over: your AI assistant won't see this."
+    assert core.read_time({"input": ask, "read": {"time": "2026-11-05T02:02:49Z"}}) == "Wed, Nov 4, 6:02 PM"
+    assert core.read_time({"read": {"time": "2026-11-05T02:02:49Z"}}) == "2026-11-05T02:02:49Z"
+    assert core.read_time({}) is None

@@ -329,8 +329,8 @@ class UserInteractionGrading(RubricsVerifierTaskStep):
         unread = read_at = None
         if rating.get("object_url"):
             try:
-                read = (await asyncio.to_thread(load_stored, rating["object_url"])).get("read") or {}
-                unread, read_at = read.get("assistant_messages") or [], read.get("time")
+                stored = await asyncio.to_thread(load_stored, rating["object_url"])
+                unread, read_at = (stored.get("read") or {}).get("assistant_messages") or [], core.read_time(stored)
             except Exception as e:
                 entry["notes"].append(f"the rating's stored ask could not be read ({type(e).__name__}): what the user "
                                       "read after the last check-in isn't shown")
