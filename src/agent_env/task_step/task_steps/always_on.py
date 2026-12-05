@@ -37,6 +37,23 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   time limit is the one it was registered with (register_env_triggers' ``executor_timeout_seconds``), and one
   trigger's replies run side by side (``contact_replies_in_parallel``). What comes due in the same minute wakes the
   agent once.
+- When the task's clock is in fixed mode (sync_env_clock or set_env_clock_rate with ``clock_mode: "fixed"``, FD-7183),
+  task time passes as the agent works: the clock stays frozen and the gateway moves it on by a charge for each tool call
+  the agent makes inside its work window (60 s by default; the clock step may set it, and
+  ``settings["clock"]["fixed"]["seconds_per_call"]`` records it), so thinking and model latency cost nothing, and what
+  that makes due lands before the call is answered. The step opens the window, naming the agent's role (an agent with
+  none: the default role and its MCP CLI's, ``clock_mode.agent_window_roles``), around each of the agent's turns, nudges
+  included, and closes it when the turn ends, so a user sim, a contact, a setup script or a verifier is never charged,
+  nor the agent between its turns. Each turn's ``agent_turn_end`` (and ``nudge``) records what its work
+  took (``work``, the window's totals) beside the agent's ``output_tokens``, the record's ``counts["fixed_clock"]`` sums
+  it, ``settings["clock"]["fixed"]`` names the clock in fixed mode, and the judge reads each wake's, its nudge's included.
+  Fixed mode ended mid-run (a hook's set_rate, say) is logged once (``fixed_mode_off``) and no window is opened after.
+  A window that can't be opened or closed ends the run as an infrastructure error (``WorkWindowError``), a cancelled
+  run's included: one left open would charge calls made after the turn, so it is recorded for the next step's window
+  to close first, as each turn's window first closes one an earlier step or attempt left open (``clock_mode``). The run
+  is recorded as agent_turn_infra_error (error_code ``agent_env.work_window_failed``), so a verifier the task runs all
+  the same leaves it ungraded. More than one clock in fixed mode is refused at setup: their task times would drift
+  apart.
 - The agent can schedule its own wake-ups (scheduled checks) when the run is multi-day, at least
   ``scheduled_check_min_interval`` apart; ``scheduled_checks`` turns them on or off whatever the run's length. A
   check's wake counts toward ``max_wakes``.
@@ -76,7 +93,8 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   failure: the run is recorded the same way, with end reason agent_turn_infra_error and the turn's ``error_code``, and
   then the step fails with ``AgentTurnInfraError``, so a ``retry_config`` can redo it. A verifier reaches such a run
   only when the task goes on past the failed step (its ``fail_task_on_error`` off), and then leaves it ungraded, never
-  scored against the agent (``ended_on_infra_failure``).
+  scored against the agent (``ended_on_infra_failure``, which also covers a prompt_agent response saved as its work
+  window failing).
 - With ``continue_after_wake_limit`` on, a turn (a wake's, or its nudge's) that reaches its time limit
   (``timeout_seconds``) or its tool-call limit (``max_turns``) ends only that wake: what it did stands, its messages to
   the user are taken as any wake's are, and the run goes on to its next event, still bounded by ``max_wakes`` and the
@@ -139,6 +157,7 @@ from types import ModuleType
 from typing import Any, ClassVar, Optional
 from zoneinfo import ZoneInfo
 
+import httpx
 from a2a.types import TaskState
 from agentenv_protocol.atif import FORMAT as ATIF_FORMAT
 
@@ -173,6 +192,16 @@ from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
+from agent_env.task_step.task_steps.clock_mode import (
+    WORK_WINDOW_ERROR_CODE,
+    WorkWindowError,
+    agent_window_roles,
+    close_left_open,
+    close_unsure_open,
+    record_left_open,
+    windows_in,
+    work_window_failed,
+)
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
@@ -194,6 +223,9 @@ USER_SAYS = "user_says"
 USER_PHONE = "user_phone"
 IN_FLIGHT = ("firing", "queued")
 POLL_SECONDS = 0.5
+# Closing a turn's work window in fixed mode, or one left open: tries, and real seconds per try (FD-7183).
+WINDOW_CLOSE_ATTEMPTS = 2
+WINDOW_CLOSE_TIMEOUT_SECONDS = 10
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 FINAL_REMINDER = "(Only what you send with message_user reaches {first}; your normal reply is not shown to them.)"
 NUDGE_TEXT = ("Your closing text was not delivered. If the user should see it, send it with message_user; otherwise "
@@ -558,6 +590,12 @@ class _Run:
         self.folded: Optional[dict] = None
         self.clock: dict = {}                  # the task's clock rate, and whether the step freezes it between turns
         self.clock_rates: list[tuple[Any, float]] = []  # (env, the task's rate) for each clock the step freezes
+        self.fixed_env: Any = None              # the clock in fixed mode, charging the agent's calls in its turns' windows
+        self.fixed_off = False                  # fixed mode ended there mid-run (logged once): no window is opened after
+        self.turn_window: Optional[str] = None  # the work window of the turn in progress, while it is open
+        self.windows_at_start: list[str] = []   # the windows open on that clock as the run began, until the first turn
+        self.turn_work: Optional[dict] = None  # what the last turn's work cost: calls charged, task seconds
+        self.work_total = {"calls": 0, "virtual_seconds": 0.0}
         self.undo: list[tuple[str, Any]] = []  # (what, coroutine function): the gateway settings to put back at the end
         self.rules_in_system_prompt = False   # whether the agent took the rules in its system prompt
         self.turn_task_id: Optional[str] = None  # the agent's A2A task for the turn in progress, once it accepted it
@@ -711,6 +749,8 @@ class _Run:
             await self.loop(now)
         except Exception as e:
             self.error = f"{type(e).__name__}: {e}"
+            if isinstance(e, WorkWindowError):  # the gateway's failure, not the agent's: recorded so, so none grades it
+                self._failed(INFRA_ERROR, self.error, WORK_WINDOW_ERROR_CODE)
             self.end_reason = self.end_reason or "step_error"
             self.log("error", error=self.error)
             raise
@@ -816,10 +856,14 @@ class _Run:
         turns, so a slow contact reply or user sim read doesn't move the task's time. With clock/v1 ``set_rate``,
         which keeps the clock's marks (a re-arm with set_time, as sync_env_clock arms it, would re-anchor every
         relative or recurring time trigger); the task's rate is put back at the end. A clock already frozen (rate 0)
-        is left alone; a gateway without set_rate keeps running between turns, as the record says."""
-        envs = []
+        is left alone; a gateway without set_rate keeps running between turns, as the record says. A clock in fixed mode
+        (frozen, its gateway charging the agent's tool calls in its window) is the one each turn's window opens on
+        (``_configure_fixed``); more than one is refused, before any clock is touched."""
+        envs, fixed = [], []
         for env in await self._armed():
             state = await _call(env, EXT_CLOCK_URI, "state")
+            if (state.get("fixed") or {}).get("on"):
+                fixed.append((env, state["fixed"]))
             rate = float(state.get("virtual_seconds_per_real_second") or 0)
             if rate <= 0:
                 continue
@@ -829,10 +873,17 @@ class _Run:
                 continue
             self.clock_rates.append((env, rate))
             envs.append({"env_id": env.env_id, "rate": rate, "frozen_between_turns": True})
+        if len(fixed) > 1:
+            self.clock_rates = []
+            raise ValueError(f"always_on: fixed mode is on at more than one env's clock "
+                             f"({', '.join(env.env_id for env, _ in fixed)}), each charged the agent's tool calls: their "
+                             "task times would drift apart and no total would match either; put one clock in fixed mode")
         if self.clock_rates:
             self.undo.append(("the clock's rate", lambda: self._clock_runs(True)))
             await self._clock_runs(False)
         self.clock = {"envs": envs}
+        if fixed:
+            self._configure_fixed(*fixed[0])
 
     async def _clock_runs(self, running: bool) -> None:
         """Run each clock the step freezes at the task's rate (``running``), or freeze it."""
@@ -840,18 +891,105 @@ class _Run:
             await _call(env, EXT_CLOCK_URI, "set_rate", {"virtual_seconds_per_real_second": rate if running else 0},
                         attempts=3)
 
+    def _configure_fixed(self, env, block: dict) -> None:
+        """The clock in fixed mode (``env``, its state's fixed block): the gateway charges the agent's tool calls while a
+        window naming its role is open (clock/v1 fixed, FD-7183), so each turn opens one and records what it charged."""
+        self.fixed_env = env
+        self.clock["fixed"] = {"seconds_per_call": block.get("seconds_per_call"), "envs": [env.env_id]}
+        self.windows_at_start = windows_in(block)
+
+    async def _close_call(self, window: str) -> Any:
+        """Close ``window`` on the clock in fixed mode, within a short budget; a 404 (no such window) is the gateway's
+        answer, raised at once."""
+        return await _call(self.fixed_env, EXT_CLOCK_URI, "close_work_window", {"window": window},
+                           attempts=WINDOW_CLOSE_ATTEMPTS, timeout=WINDOW_CLOSE_TIMEOUT_SECONDS, answers=(404,))
+
+    async def _open_window(self) -> None:
+        """Open the turn's work window, naming the agent's roles (``agent_window_roles``), on the clock in fixed mode:
+        ``turn_window``. Each window left open on that clock is closed first (``close_left_open``): those the run
+        recorded, and, at the first turn, those an earlier attempt of this step left. Fixed mode ended there since
+        (409) is logged once, and the turn's work takes no task time; another failure ends the run (WorkWindowError),
+        once the window is closed in case the gateway opened it all the same (``close_unsure_open``)."""
+        if self.fixed_env is None or self.fixed_off:
+            return
+        found, self.windows_at_start = self.windows_at_start, []
+        await close_left_open(self.ctx, self.fixed_env, self.step.id, found, self._close_call)
+        window = f"{self.step.id}:wake-{self.wakes}:{uuid.uuid4().hex[:8]}"
+        try:
+            await _call(self.fixed_env, EXT_CLOCK_URI, "open_work_window",
+                        {"window": window, "roles": agent_window_roles(self.agent)}, answers=(409,))
+        except Exception as e:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 409:
+                self._fixed_mode_off()
+                return
+            detail = (f"HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError)
+                      else f"{type(e).__name__}: {e}")
+            error = WorkWindowError(f"always_on: wake {self.wakes}: opening the agent's work window on "
+                                    f"{self.fixed_env.env_id} failed ({detail})")
+            await close_unsure_open(self.ctx, self.fixed_env, self.step.id, window, error, self._close_call)
+            raise error from e
+        self.turn_window = window
+
+    async def _close_window(self, failed: Optional[BaseException] = None) -> None:
+        """Close the turn's work window: what it charged, in ``turn_work`` and the run's ``work_total``. Within a short
+        budget, so a struggling gateway can't stall the turn's cleanup. Fails closed: a window that can't be closed
+        would charge whoever calls with the agent's role after the turn, so it is recorded as left open
+        (``record_left_open``), for the next step's window to close first, and the run ends with WorkWindowError, the
+        turn's own error (``failed``) named in it; a run being cancelled stays cancelled, the failure logged and the
+        run recorded as an infrastructure failure all the same. Fixed mode found ended is logged once
+        (``_fixed_mode_off``)."""
+        window, self.turn_window = self.turn_window, None
+        if window is None:
+            return
+        try:
+            answer = await _call(self.fixed_env, EXT_CLOCK_URI, "close_work_window", {"window": window},
+                                 attempts=WINDOW_CLOSE_ATTEMPTS, timeout=WINDOW_CLOSE_TIMEOUT_SECONDS) or {}
+        except Exception as e:
+            error = WorkWindowError(
+                f"always_on: wake {self.wakes}: closing the agent's work window on {self.fixed_env.env_id} failed "
+                f"({type(e).__name__}: {e}): it may still charge calls made after the turn, so the run is not graded"
+                + (f"; the turn itself had failed ({type(failed).__name__}: {failed})" if failed is not None else ""))
+            record_left_open(self.ctx, self.step.id, self.fixed_env, window, str(error))
+            if isinstance(failed, asyncio.CancelledError):
+                logger.error(str(error))
+                failed.add_note(str(error))
+                self._failed(INFRA_ERROR, f"{type(error).__name__}: {error}", WORK_WINDOW_ERROR_CODE)
+                return
+            raise error from e
+        mine = answer.get("window") or {}
+        work = {"calls": mine.get("calls", 0), "virtual_seconds": round(mine.get("virtual_seconds", 0.0), 3)}
+        self.turn_work = work
+        self.work_total = {"calls": self.work_total["calls"] + work["calls"],
+                           "virtual_seconds": round(self.work_total["virtual_seconds"] + work["virtual_seconds"], 3)}
+        if not (answer.get("fixed") or {}).get("on", True):
+            self._fixed_mode_off()
+
+    def _fixed_mode_off(self) -> None:
+        """Fixed mode ended on the clock mid-run (a hook's set_rate, say): logged once, so the turns after report no
+        work rather than none done."""
+        if not self.fixed_off:
+            self.fixed_off = True
+            self.log("fixed_mode_off", env_id=self.fixed_env.env_id, wake=self.wakes)
+            logger.warning(f"always_on: wake {self.wakes}: the clock of {self.fixed_env.env_id} left fixed mode; the "
+                           "agent's work takes no task time from here")
+
     async def _agent_turn(self, parts: list[dict], msg_id: str, record) -> AgentTurn:
         """One turn of the agent on ``parts``: the task's clock runs at its rate while the agent works, and is frozen
-        again after. The turn's usage is recorded as its reply arrives, before the clock is frozen. The agent's task id
-        for the turn is ``turn_task_id`` once it accepts the message."""
+        again after; a clock in fixed mode stays frozen, moved on by the agent's tool calls inside the turn's work
+        window, closed once the clock is frozen, and what they took is read from it. The turn's usage is recorded as its
+        reply arrives, before the clock is frozen. The agent's task id for the turn is ``turn_task_id`` once it accepts
+        the message."""
         step = self.step
         self.turn_task_id = None
+        self.turn_work = None
 
         def accepted(task_id: str) -> None:
             self.turn_task_id = task_id
 
         await self._clock_runs(True)
+        failed: Optional[BaseException] = None
         try:
+            await self._open_window()
             # Cut off past its limit and grace, whatever send_and_wait's own retries do: a TimeoutError, as its own.
             turn = await asyncio.wait_for(
                 send_and_wait(self.target_url, parts, agent=self.agent, message_id=msg_id,
@@ -859,14 +997,19 @@ class _Run:
                               poll_interval_seconds=step.poll_interval_seconds, before_send=record,
                               on_sent=accepted),
                 step.timeout_seconds + TURN_GRACE_SECONDS)
-        except (TimeoutError, asyncio.CancelledError):
-            self.usage.cut_off(ModelRole.SOLVER)
+        except BaseException as e:
+            failed = e
+            if isinstance(e, (TimeoutError, asyncio.CancelledError)):
+                self.usage.cut_off(ModelRole.SOLVER)
             raise
         else:
             self.usage.turn(ModelRole.SOLVER, turn.reply)
             return turn
         finally:
-            await self._clock_runs(False)
+            try:
+                await self._clock_runs(False)
+            finally:
+                await self._close_window(failed)
 
     async def _stopped_at_time_limit(self, error: TimeoutError) -> Optional[dict]:
         """A turn that ran out of time, with continue_after_wake_limit on: its A2A task as the agent confirms it ended
@@ -1581,7 +1724,7 @@ class _Run:
             if ended is None:
                 state = self._no_answer(e, "wake")
                 self.log("agent_turn_end", n=self.wakes, state=state, real_seconds=round(time.time() - t, 1),
-                         **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
+                         **self._work_fields(), **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
             turn, stopped = self._stopped_turn(ended, f"agent turn timed out after {step.timeout_seconds}s: {e}")
         task_id, state, term = turn.task_id, turn.state, turn.reply
@@ -1598,7 +1741,8 @@ class _Run:
         self.log("agent_turn_end", n=self.wakes, state=str(state), virtual_time=_iso(ended),
                  virtual_seconds=round((ended - sent_at).total_seconds()), real_seconds=round(time.time() - t, 1),
                  tool_calls=term.tool_call_count, plain_reply=plain, messages_to_user=len(messages),
-                 trajectory_url=traj, **which, **extra, **({"cut_off": cut_off} if cut_off else {}))
+                 trajectory_url=traj, **which, **extra, **self._work_fields(term),
+                 **({"cut_off": cut_off} if cut_off else {}))
         self._sent(messages)
         if cut_off or _completed(state):
             self.failed_in_a_row = 0
@@ -1684,6 +1828,13 @@ class _Run:
             kept.append(part)
         return kept
 
+    def _work_fields(self, term: Optional[protocol.TerminalResponse] = None) -> dict:
+        """What a turn's end records of its cost: the output tokens its agent reported, and with a clock in fixed mode what
+        its work took (``work``: calls charged, task seconds)."""
+        tokens = term.usage.output_tokens if term is not None and term.usage is not None else None
+        return {**({"output_tokens": tokens} if tokens is not None else {}),
+                **({"work": self.turn_work} if self.turn_work is not None else {})}
+
     async def _nudge(self, closing: str) -> None:
         """The wake ended with closing text and neither message_user nor stay_quiet, so give the agent one more short
         turn with ``nudge_text``; record what the closing text was and what it did after."""
@@ -1705,7 +1856,7 @@ class _Run:
             if ended is None:
                 state = self._no_answer(e, "nudge")
                 self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
-                         state=state, outcome=state, real_seconds=round(time.time() - t, 1),
+                         state=state, outcome=state, real_seconds=round(time.time() - t, 1), **self._work_fields(),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
             turn, stopped = self._stopped_turn(ended, f"agent nudge turn timed out after {step.timeout_seconds}s: {e}")
@@ -1722,7 +1873,7 @@ class _Run:
         self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
                  state=str(state), outcome=outcome, messages_to_user=len(messages), stay_quiet_calls=len(quiet),
                  plain_reply_after=plain, tool_calls=term.tool_call_count, real_seconds=round(time.time() - t, 1),
-                 trajectory_url=traj, **which, **({"cut_off": cut_off} if cut_off else {}))
+                 trajectory_url=traj, **which, **self._work_fields(term), **({"cut_off": cut_off} if cut_off else {}))
         self._sent(messages, after_nudge=True)
         if cut_off or _completed(state):
             self.failed_in_a_row = 0
@@ -2188,6 +2339,8 @@ class _Run:
                                              and e.get("stay_quiet_calls"))
         if step.continue_after_wake_limit:
             counts["cut_off_wakes"] = len(self.cut_offs)
+        if self.fixed_env is not None:
+            counts["fixed_clock"] = dict(self.work_total)  # the agent's tool calls charged, and the task time they took
         record = {"step_id": step.id, "end_reason": self.end_reason, "end_note": self.end_note,
                   "reached_scheduled_end": self.end_reason in SCHEDULED_ENDS, "error": self.error,
                   "error_type": self.error_type, "error_code": self.error_code, "counts": counts,
@@ -2260,10 +2413,14 @@ _WOKE_BY = {"user_request": "the user's request", "user_reply": "the user's repl
             "final": "the user's final line", "step:final": "the end of the job"}
 
 
-def ended_on_infra_failure(metadata: dict, step_id: Optional[str]) -> bool:
-    """Whether ``step_id`` is an always_on step whose run ended on an infrastructure failure (agent_turn_infra_error),
-    which failed the step: a verifier the task runs all the same (``fail_task_on_error`` off) leaves it ungraded, never
-    scored against the agent. False for any other step's prompt and any other end."""
+def ended_on_infra_failure(metadata: dict, step_id: Optional[str], response: Optional[PromptResponse] = None) -> bool:
+    """Whether ``step_id``'s run ended on an infrastructure failure that failed the step, so a verifier the task runs
+    all the same (``fail_task_on_error`` off) leaves it ungraded, never scored against the agent: an always_on step's
+    that ended agent_turn_infra_error, or ``response``, any step's, saved as its agent's work window failing
+    (``clock_mode.work_window_failed``, a prompt_agent step's). False for any other prompt and any other end: another
+    infra_error a prompt_agent turn ended on still scores 0 unchecked."""
+    if work_window_failed(response):
+        return True
     record = (metadata.get(ALWAYS_ON_KEY) or {}).get(step_id) if step_id else None
     return isinstance(record, dict) and record.get("end_reason") == AGENT_TURN_INFRA_ERROR
 
@@ -2316,6 +2473,9 @@ def render_for_judge(record: dict) -> str:
         turn = turns.get(n) or {}
         sent = (turn.get("messages_to_user") or 0) + (nudges.get(n, {}).get("messages_to_user") or 0)
         calls = f" · {turn['tool_calls']} tool calls" if turn.get("tool_calls") is not None else ""
+        work = sum(((e.get("work") or {}).get("virtual_seconds") or 0) for e in (turn, nudges.get(n) or {}))
+        if work:  # the nudge turn's work too, as with the messages sent
+            calls += f" · its work took {_task_time_text(work)} of task time"
         state = f" · its turn {turn['state']}" if turn.get("state") not in (None, "completed", "TaskState.completed") \
             else ""
         cut = turn.get("cut_off") or nudges.get(n, {}).get("cut_off")
@@ -2374,16 +2534,24 @@ CALL_RETRY_MAX_SLEEP_SECONDS = 20
 
 
 async def _call(env, uri: str, method: str, params: Optional[dict] = None, *, attempts: int = 6,
-                timeout: int = 60) -> Any:
-    """A gateway control call, retried on a transient failure (a busy gateway can take seconds to answer).
-    Every call the step retries is safe to repeat: reads, config, advance (checked against the clock after) and takes
-    with a take_id."""
+                timeout: int = 60, answers: tuple[int, ...] = ()) -> Any:
+    """A gateway control call, retried on a transient failure (a busy gateway can take seconds to answer); an HTTP
+    status in ``answers`` is the gateway's answer, raised at once. Every call the step retries is safe to repeat:
+    reads, config, advance (checked against the clock after), takes with a take_id, and work windows."""
     last: Optional[Exception] = None
     for attempt in range(attempts):
         try:
             return await env.invoke(uri, method, params, timeout=timeout)
         except EnvCapabilityUnsupported:
             raise
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code in answers:
+                raise
+            last = e
+            if attempt + 1 < attempts:
+                logger.warning(f"always_on: {method} on {getattr(env, 'env_id', env)} failed (HTTP "
+                               f"{e.response.status_code}); retry {attempt + 1}/{attempts - 1}")
+                await asyncio.sleep(min(2 ** attempt, CALL_RETRY_MAX_SLEEP_SECONDS))
         except Exception as e:
             last = e
             if attempt + 1 < attempts:
@@ -2391,6 +2559,15 @@ async def _call(env, uri: str, method: str, params: Optional[dict] = None, *, at
                                f"{e}); retry {attempt + 1}/{attempts - 1}")
                 await asyncio.sleep(min(2 ** attempt, CALL_RETRY_MAX_SLEEP_SECONDS))
     raise last
+
+
+def _task_time_text(seconds: float) -> str:
+    """Task seconds in words for a judge: 45 s, 4.5 min, 1.2 h."""
+    if seconds < 60:
+        return f"{round(seconds, 1):g} s"
+    if seconds < 3600:
+        return f"{round(seconds / 60, 1):g} min"
+    return f"{round(seconds / 3600, 1):g} h"
 
 
 def _task_zone(us: dict, clocks: list[dict]) -> str:

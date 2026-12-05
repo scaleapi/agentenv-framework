@@ -49,6 +49,8 @@ from .constants import (
     CHANGES_PAGE_DEFAULT,
     CLOCK_FOLLOWERS_PATH,
     CLOCK_WATCH_PATH,
+    CLOCK_FIXED_PATH,
+    CLOCK_WORK_WINDOW_PATH,
     CHANGES_PAGE_MAX,
     CHILD_DISCOVERY_TIMEOUT_S,
     CONTROL_ROUTES,
@@ -113,10 +115,14 @@ from .rest_proxy import (
     upstream_url,
     website_routes,
 )
-from .triggers import TriggerEngine, TriggerError
+from .triggers import _SETTLE_POLL_S, TriggerEngine, TriggerError
 from .notifications import CHECK_TOOL_NAMES, NotificationError, Notifications, build_check_tools
 from .user_chat import MESSAGE_USER_TOOL_NAME, UserChat, UserChatError, build_user_chat_tool
 from .user_chat import STAY_QUIET_TOOL_NAME, build_stay_quiet_tool
+from .fixed_clock import (
+    HOLD_SECONDS, ChargeLapsed, NoSuchWindow, Ticket, WindowConflict, FixedClock, FixedModeOff, parse_window_body,
+    parse_fixed_body,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +134,8 @@ BROWSER_ROUTE = "/browser/{key}/cdp/{token}/{path:path}"
 # and httpx's, for each request the gateway forwards.
 _TOKEN_LOGGERS = ("uvicorn.access", "uvicorn.error", "httpx")
 _STEP_API = {"source": "step_api"}
+# The ASGI scope key the served app sets, on a gateway with a control token, to whether the request showed it.
+_CONTROL_SCOPE_KEY = "agentenv.control_token"
 
 
 class SiteCard(NamedTuple):
@@ -285,6 +293,7 @@ class Gateway:
             )
         self._clock = Clock()
         self._clock_followers = ClockFollowers(lambda: self._clock, clock_followers or {})
+        self._fixed_clock = FixedClock()
         self._notifications = Notifications(lambda: self._clock)
         self._user_chat = UserChat(lambda: self._clock)
         self._env_get_time_url_cache: str | None = None
@@ -407,17 +416,19 @@ class Gateway:
                     {"ok": False, "error": f"'{GET_TIME_TOOL_NAME}' is already registered by a backing server"}, 409)
 
             def arm(body: dict) -> dict:
-                state = self._clock.set_time(body.get("virtual_time"), body.get("virtual_seconds_per_real_second"),
-                                             body.get("time_zone"))
-                self._register_get_time_tool()
+                state = self._out_of_fixed_mode(self._clock.set_time(
+                    body.get("virtual_time"), body.get("virtual_seconds_per_real_second"), body.get("time_zone")))
+                self._register_get_time_tool()  # after: fixed mode is off even if this fails
                 return state
 
             return await self._clock_write(request, arm)
 
         @self._mcp.custom_route("/clock/set-rate", methods=["PUT"])
         async def clock_set_rate(request: Request) -> Response:
-            return await self._clock_write(
-                request, lambda body: self._clock.set_rate(body.get("virtual_seconds_per_real_second")))
+            def rate(body: dict) -> dict:
+                return self._out_of_fixed_mode(self._clock.set_rate(body.get("virtual_seconds_per_real_second")))
+
+            return await self._clock_write(request, rate)
 
         @self._mcp.custom_route("/clock/advance", methods=["PUT"])
         async def clock_advance(request: Request) -> Response:
@@ -427,9 +438,37 @@ class Gateway:
         async def clock_clear(request: Request) -> Response:
             def disarm(body: dict) -> dict:
                 self._unregister_get_time_tool()
-                return self._clock.clear()
+                return self._out_of_fixed_mode(self._clock.clear())
 
             return await self._clock_write(request, disarm, body_optional=True)
+
+        @self._mcp.custom_route(CLOCK_FIXED_PATH, methods=["PUT"])
+        async def clock_fixed(request: Request) -> Response:
+            # A mode, not a clock change: the clock's version stays, and no follower is waited for. Turning it on names
+            # the charge per call (seconds_per_tool_call), which a refused request leaves as it was.
+            try:
+                body = await request.json()
+            except Exception:
+                return self._json_response({"ok": False, "error": "Invalid JSON body"}, 400)
+            try:
+                on, seconds_per_call = parse_fixed_body(body)
+                if on and not self._clock.armed:
+                    raise ClockError("fixed mode moves the clock, which is not armed: set_time first")
+                if on and self._clock.rate:
+                    raise ClockError(f"fixed mode runs the clock at rate 0, and it runs at {self._clock.rate:g}: "
+                                     "set_rate 0 first")
+            except ClockError as e:
+                return self._json_response({"ok": False, "error": str(e)}, 400)
+            self._fixed_clock.turn(on, seconds_per_call)
+            return self._json_response({"ok": True, "fixed": self._fixed_clock.state()}, 200)
+
+        @self._mcp.custom_route(CLOCK_WORK_WINDOW_PATH, methods=["PUT"])
+        async def clock_open_work_window(request: Request) -> Response:
+            return await self._work_window(request, opening=True)
+
+        @self._mcp.custom_route(CLOCK_WORK_WINDOW_PATH, methods=["DELETE"])
+        async def clock_close_work_window(request: Request) -> Response:
+            return await self._work_window(request, opening=False)
 
         @self._mcp.custom_route(CLOCK_WATCH_PATH, methods=["GET"])
         async def clock_watch(request: Request) -> Response:
@@ -476,7 +515,8 @@ class Gateway:
             st = self._clock.state()
             if st.get("armed"):
                 st["env_get_time_url"] = await self._env_get_time_url()
-            return self._json_response({**st, "followers": self._clock_followers.state()}, 200)
+            return self._json_response({**st, "fixed": self._fixed_clock.state(),
+                                        "followers": self._clock_followers.state()}, 200)
 
         async def _notifications_write(request: Request, method) -> Response:
             try:
@@ -671,7 +711,7 @@ class Gateway:
                 passed = [(name, self._passed_authorization(scope["path"], value) if name == b"authorization" else value)
                           for name, value in headers]
                 scope = {**scope, "headers": without_session_cookie(
-                    [(name, value) for name, value in passed if value is not None])}
+                    [(name, value) for name, value in passed if value is not None]), _CONTROL_SCOPE_KEY: bearer}
             if scope["type"] != "http":
                 await inner(scope, receive, send)
                 return
@@ -816,11 +856,12 @@ class Gateway:
                 raise ToolError(f"Tool '{name}' is disabled for role '{role}'")
             native = name not in self._tool_server_urls
             event_id = await self._log_native_tool_call(name, arguments, role) if native else None
+            started = time.monotonic()
             result = await original_call_tool(name, arguments, context=context, convert_result=convert_result)
+            call_real_s = time.monotonic() - started
             if native:
                 await self._log_native_tool_result(event_id, result)
-            barrier_tasks, barrier_timeout_s = self._fire_triggers(role, name, arguments, result)
-            await self._await_barriers(barrier_tasks, barrier_timeout_s)
+            await self._after_call(role, name, arguments, result, call_real_s, native=native, event_id=event_id)
             return result
 
         tm.list_tools = filtered_list_tools
@@ -854,6 +895,157 @@ class Gateway:
         except Exception:
             logger.exception("Awaiting trigger barriers failed (fail-open)")
 
+    def _out_of_fixed_mode(self, state: dict) -> dict:
+        """A set_time, set_rate or clear leaves fixed mode (fixed_clock.py), ending every window: the clock runs as that
+        write set it."""
+        self._fixed_clock.turn(False)
+        return state
+
+    async def _work_window(self, request: Request, *, opening: bool) -> Response:
+        """Open (PUT) or close (DELETE) a work window (fixed_clock.py): 400 for a body it refuses, 409 for an open with
+        fixed mode off or an open window's id with other roles, 404 for a close naming no window; else 200 with the
+        window, what it charged so far, and the fixed block. Neither changes the clock or its version."""
+        try:
+            body = await request.json()
+        except Exception:
+            return self._json_response({"ok": False, "error": "Invalid JSON body"}, 400)
+        try:
+            window, roles = parse_window_body(body, opening=opening)
+            mine = self._fixed_clock.open(window, roles) if opening else self._fixed_clock.close(window)
+        except (FixedModeOff, WindowConflict) as e:
+            return self._json_response({"ok": False, "error": str(e)}, 409)
+        except NoSuchWindow as e:
+            return self._json_response({"ok": False, "error": str(e)}, 404)
+        except ClockError as e:
+            return self._json_response({"ok": False, "error": str(e)}, 400)
+        await self._log_event({"event_type": "work_window", "source": "fixed_clock",
+                               "action": "open" if opening else "close", **mine})
+        return self._json_response({"ok": True, "window": mine, "fixed": self._fixed_clock.state()}, 200)
+
+    async def _after_call(self, role: str, name: str, arguments: dict | None, result: Any, call_real_s: float, *,
+                          native: bool, free: bool = False, event_id: str | None = None) -> None:
+        """What every answered external tool call goes through before its answer goes out (the MCP filter and both
+        /step handlers): its triggers fed, then its barriers waited for, and in fixed mode, for a call an open window
+        charges (fixed_clock.py), its charge and the hold, the barrier wait and the hold sharing one budget
+        (HOLD_SECONDS, or a barrier's own longer timeout). ``free`` is a call never charged, a post-turn hook's that
+        showed the control token. An agent's call outside its windows is logged as ``fixed_clock_outside_window``."""
+        barrier_tasks, barrier_timeout_s = self._fire_triggers(role, name, arguments, result)
+        seconds = None
+        try:
+            if not free:
+                seconds = self._fixed_clock.cost(role, name, native)
+                if seconds is None and self._fixed_clock.outside(role, name, native):
+                    await self._log_event({"event_type": "fixed_clock_outside_window", "source": "fixed_clock",
+                                           "tool": name, "role": role,
+                                           **({"tool_call_event_id": event_id} if event_id else {})})
+        except Exception:
+            logger.exception(f"Fixed mode check for '{name}' failed (fail-open)")
+            seconds = None
+        if seconds is None:
+            await self._await_barriers(barrier_tasks, barrier_timeout_s)
+            return
+        ticket = (self._clock.generation, self._fixed_clock.ticket(role))
+        budget = max(HOLD_SECONDS, barrier_timeout_s or self.TRIGGER_BARRIER_TIMEOUT_S) if barrier_tasks \
+            else HOLD_SECONDS
+        deadline = asyncio.get_running_loop().time() + budget
+        await self._await_barriers(barrier_tasks, barrier_timeout_s)
+        await self._charge_call(role, name, seconds, ticket, call_real_s, deadline, event_id)
+
+    async def _charge_call(self, role: str, name: str, seconds: float, ticket: tuple[int, Ticket], call_real_s: float,
+                           deadline: float, event_id: str | None) -> None:
+        """Fixed mode's charge for an answered tool call (fixed_clock.py), made once its barriers have settled, and only
+        in what it was decided in (``ticket``: the clock's generation, then fixed mode's session and the role's windows,
+        checked in the same step as the advance): the clock moved on by ``seconds``, counted for ``role`` and its
+        windows still open, then the answer held until the world's work runnable now has landed, or the loop time
+        ``deadline``. The trajectory records the charge before the hold (``fixed_clock_charge``: the virtual time before
+        and after, what came due, the windows, the call's own real seconds), then the hold however it ends
+        (``fixed_clock_hold``: how long, what was still at work, whether the call was cancelled), or
+        ``fixed_clock_skipped`` when the clock can't be moved, or the charge lapsed while the call waited on its barriers
+        (the clock re-armed, fixed mode ended, the window closed). Fail-open: a charge that fails never fails the
+        call."""
+        charge = {"source": "fixed_clock", "tool": name, "role": role, "seconds": seconds,
+                  **({"tool_call_event_id": event_id} if event_id else {})}
+        generation, tickets = ticket
+        windows: list[str] = []
+        try:
+            moved: dict = {}
+
+            def advance() -> dict:
+                open_now, lapsed = self._fixed_clock.lapsed(tickets)
+                if self._clock.generation != generation:
+                    lapsed = "the clock was re-armed"
+                if lapsed:
+                    raise ChargeLapsed(f"{lapsed} while the call waited on its barriers")
+                windows[:] = open_now
+                at = self._clock.now()
+                state = self._clock.advance_by(seconds)  # ClockError, unarmed: nothing moved
+                moved["at"] = at
+                return state
+
+            try:
+                try:
+                    state, _ = await self._change_clock(advance)
+                finally:
+                    if moved:  # the clock moved, so it is counted even if what follows the advance raised
+                        self._fixed_clock.record(role, seconds, windows)
+            except ClockError as e:
+                await self._log_event({"event_type": "fixed_clock_skipped", **charge, "reason": str(e)})
+                return
+            await self._log_event({"event_type": "fixed_clock_charge", **charge, "windows": windows,
+                                   "virtual_time_before": _iso(moved["at"]), "virtual_time_after": state["virtual_time"],
+                                   "due": list(state.get("due") or []), "call_real_s": round(call_real_s, 3)})
+        except Exception:
+            logger.exception(f"Fixed mode charge for '{name}' failed (fail-open)")
+            return
+        await self._hold(charge, deadline)
+
+    async def _hold(self, charge: dict, deadline: float) -> None:
+        """Hold a charged call's answer on ``_settle_world`` until ``deadline``, and record how it ended, a cancelled
+        call's included, as ``fixed_clock_hold``."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        still: list[str] = []
+        cancelled = False
+        try:
+            still = await self._settle_world(deadline)
+            if still:
+                logger.warning(f"fixed mode: {still} still at work after the hold's budget; answering the call")
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception:
+            logger.exception(f"Fixed mode hold for '{charge['tool']}' failed (fail-open)")
+        finally:
+            event = {"event_type": "fixed_clock_hold", **charge, "held_s": round(loop.time() - started, 3),
+                     "still_running": still, "cancelled": cancelled}
+            try:  # shielded, so a call cancelled again while it is written still leaves its trace
+                await asyncio.shield(self._log_event(event))
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Logging a fixed mode hold failed")
+
+    async def _settle_world(self, deadline: float) -> list[str]:
+        """Wait, until the loop time ``deadline``, for the world's work runnable now to end, as a settle reads it
+        (prompt_agent's ``_is_settling``, DeferredCalls.state's ``due``): every trigger fire at work, bar one waiting on
+        a task time still ahead, and every deferred call the clock has reached; whatever one of them sets going is
+        waited for in turn. Fixed mode keeps the clock frozen meanwhile, so no recurrence comes due again. What
+        was still at work when it gave up: trigger ids, then ``deferred:<key>`` for deferred calls."""
+        loop = asyncio.get_running_loop()
+        while True:
+            fires = self._trigger_engine.at_work()
+            calls = self._deferred.due()
+            left = deadline - loop.time()
+            if (not fires and not calls) or left <= 0:
+                return sorted(fires) + [f"deferred:{key}" for key in sorted(calls)]
+            # One ending wakes this; a fire starting to wait on later time sets nothing to wake on, so it is polled.
+            tasks = {t for ts in fires.values() for t in ts if not t.done()} | {t for t in calls.values() if not t.done()}
+            pause = min(left, _SETTLE_POLL_S)
+            if tasks:
+                await asyncio.wait(tasks, timeout=pause, return_when=asyncio.FIRST_COMPLETED)
+            else:
+                await asyncio.sleep(pause)
+
     async def _clock_write(self, request: Request, change, *, body_optional: bool = False) -> Response:
         """A clock write route: its JSON object body (none at all when ``body_optional``) applied by ``change`` through
         ``_change_clock``; 400 for a body or value the clock refuses, else 200, or 504 naming the followers behind, with
@@ -884,12 +1076,17 @@ class Gateway:
         again (clock_advanced does it too). The state ``change`` left, with the triggers it made ``due``, and the
         followers still behind."""
         generation = self._clock.generation
-        state = change()
-        if self._clock.generation == generation:
-            state = {**state, "due": self._trigger_engine.clock_advanced()}
-        else:
-            self._trigger_engine.clock_changed()
-        self._clock_followers.changed()
+        state = change()  # a ClockError here changed nothing
+        try:
+            if self._clock.generation == generation:
+                state = {**state, "due": self._trigger_engine.clock_advanced()}
+            else:
+                self._trigger_engine.clock_changed()
+        except Exception:
+            self._trigger_engine.clock_changed()  # the clock moved: whatever waits on it reads it again regardless
+            raise
+        finally:
+            self._clock_followers.changed()
         return state, await self._clock_followers.stale_after(state["version"], wait_s) if wait_s else []
 
     async def _env_get_time_url(self) -> str:
@@ -1415,7 +1612,9 @@ class Gateway:
         if action == "list_tools":
             return self._step_list_tools(role)
         elif action == "call_tool":
-            return await self._step_call_tool(body, role, source)
+            # A post-turn hook's call is the harness's, never the agent's work, when it shows the control token.
+            free = source != _STEP_API and (not self._control_bearer or request.scope.get(_CONTROL_SCOPE_KEY) is True)
+            return await self._step_call_tool(body, role, source, free=free)
         else:
             return self._json_response({"error": f"Unknown action: {action}. Expected 'list_tools' or 'call_tool'."}, 400)
 
@@ -1433,7 +1632,7 @@ class Gateway:
         ]
         return self._json_response({"tools": tools}, 200)
 
-    async def _step_call_tool(self, body: dict, role: str, source: dict = _STEP_API) -> Response:
+    async def _step_call_tool(self, body: dict, role: str, source: dict = _STEP_API, *, free: bool = False) -> Response:
         tool_name = body.get("tool_name")
         if not tool_name or not isinstance(tool_name, str):
             return self._json_response({"error": "Missing or invalid 'tool_name' field"}, 400)
@@ -1449,7 +1648,7 @@ class Gateway:
 
         server_url = self._tool_server_urls.get(tool_name)
         if server_url is None:
-            return await self._step_call_gateway_tool(tool_name, arguments, role, source)
+            return await self._step_call_gateway_tool(tool_name, arguments, role, source, free=free)
         tool_call_event_id = await self._log_event({
             "event_type": "tool_call",
             **source,
@@ -1459,12 +1658,14 @@ class Gateway:
         try:
             async with self._tool_call_guard():
                 changelog_before = self._query_changelog_id()
+                started = time.monotonic()
                 try:
                     result = await self._call_child_tool(server_url, tool_name, arguments, caller=Caller(role=role),
                                                          report=True)
                 except Exception as e:
                     await self._log_failed_call(tool_call_event_id, changelog_before, e, **source)
                     raise
+                call_real_s = time.monotonic() - started
                 changelog_id = self._query_changelog_id()
 
             await self._log_event({
@@ -1475,8 +1676,8 @@ class Gateway:
                 "changelog_id_before": changelog_before,
                 "changelog_id": changelog_id,
             })
-            barrier_tasks, barrier_timeout_s = self._fire_triggers(role, tool_name, arguments, result)
-            await self._await_barriers(barrier_tasks, barrier_timeout_s)
+            await self._after_call(role, tool_name, arguments, result, call_real_s, native=False, free=free,
+                                   event_id=tool_call_event_id)
             response_data = result.model_dump(mode="json", exclude_none=True)
             response_data["changelog_id"] = changelog_id
             return self._json_response(response_data, 200)
@@ -1488,7 +1689,7 @@ class Gateway:
             return self._json_response({"error": f"Tool execution failed ({type(e).__name__}): {error_detail}"}, 500)
 
     async def _step_call_gateway_tool(self, tool_name: str, arguments: dict, role: str = DEFAULT_ROLE,
-                                      source: dict = _STEP_API) -> Response:
+                                      source: dict = _STEP_API, *, free: bool = False) -> Response:
         """Call a FastMCP-registered tool (e.g. list_website_urls) for /step."""
         tool = self._mcp._tool_manager._tools.get(tool_name)
         if tool is None:
@@ -1503,10 +1704,12 @@ class Gateway:
             async with self._tool_call_guard():
                 # bound as the MCP path binds it, so a tool that acts for its caller (schedule_check) reads the role
                 token = Caller(role=role, session=Caller.current().session).bind()
+                started = time.monotonic()
                 try:
                     result = await tool.run(arguments)
                 finally:
                     Caller.reset(token)
+                call_real_s = time.monotonic() - started
                 changelog_id = self._query_changelog_id()
             if isinstance(result, CallToolResult):
                 response_data = result.model_dump(mode="json", exclude_none=True)
@@ -1521,8 +1724,8 @@ class Gateway:
                 "tool_call_result": response_data,
                 "changelog_id": changelog_id,
             })
-            barrier_tasks, barrier_timeout_s = self._fire_triggers(role, tool_name, arguments, result)
-            await self._await_barriers(barrier_tasks, barrier_timeout_s)
+            await self._after_call(role, tool_name, arguments, result, call_real_s, native=True, free=free,
+                                   event_id=tool_call_event_id)
             response_data["changelog_id"] = changelog_id
             return self._json_response(response_data, 200)
         except Exception as e:
