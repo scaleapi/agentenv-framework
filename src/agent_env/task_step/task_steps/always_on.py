@@ -219,6 +219,9 @@ USER_SAYS = "user_says"
 USER_PHONE = "user_phone"
 IN_FLIGHT = ("firing", "queued")
 POLL_SECONDS = 0.5
+# Closing a turn's work window in fixed mode, or one left open: tries, and real seconds per try (FD-7183).
+WINDOW_CLOSE_ATTEMPTS = 2
+WINDOW_CLOSE_TIMEOUT_SECONDS = 10
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 FINAL_REMINDER = "(Only what you send with message_user reaches {first}; your normal reply is not shown to them.)"
 NUDGE_TEXT = ("Your closing text was not delivered. If the user should see it, send it with message_user; otherwise "
@@ -892,8 +895,8 @@ class _Run:
     async def _close_call(self, window: str) -> Any:
         """Close ``window`` on the clock in fixed mode, within a short budget; a 404 (no such window) is the gateway's
         answer, raised at once."""
-        return await _call(self.fixed_env, EXT_CLOCK_URI, "close_work_window", {"window": window}, attempts=2,
-                           timeout=10, answers=(404,))
+        return await _call(self.fixed_env, EXT_CLOCK_URI, "close_work_window", {"window": window},
+                           attempts=WINDOW_CLOSE_ATTEMPTS, timeout=WINDOW_CLOSE_TIMEOUT_SECONDS, answers=(404,))
 
     async def _open_window(self) -> None:
         """Open the turn's work window, naming the agent's roles (``agent_window_roles``), on the clock in fixed mode:
@@ -933,8 +936,8 @@ class _Run:
         if window is None:
             return
         try:
-            answer = await _call(self.fixed_env, EXT_CLOCK_URI, "close_work_window", {"window": window}, attempts=2,
-                                 timeout=10) or {}
+            answer = await _call(self.fixed_env, EXT_CLOCK_URI, "close_work_window", {"window": window},
+                                 attempts=WINDOW_CLOSE_ATTEMPTS, timeout=WINDOW_CLOSE_TIMEOUT_SECONDS) or {}
         except Exception as e:
             error = WorkWindowError(
                 f"always_on: wake {self.wakes}: closing the agent's work window on {self.fixed_env.env_id} failed "
