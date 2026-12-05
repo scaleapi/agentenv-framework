@@ -35,10 +35,11 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   trigger's replies run side by side (``contact_replies_in_parallel``). What comes due in the same minute wakes the
   agent once.
 - When the task's clock is in fixed mode (sync_env_clock or set_env_clock_rate with ``clock_mode: "fixed"``, FD-7183),
-  task time passes as the agent works: the clock stays frozen and the gateway moves it on by a fixed charge for each
-  tool call the agent makes inside its work window, so thinking and model latency cost nothing, and what that makes due
-  lands before the call is answered. The step opens the window, naming the agent's role (an agent with none: the
-  default role and its MCP CLI's, ``clock_mode.agent_window_roles``), around each of the agent's turns, nudges
+  task time passes as the agent works: the clock stays frozen and the gateway moves it on by a charge for each tool call
+  the agent makes inside its work window (60 s by default; the clock step may set it, and
+  ``settings["clock"]["fixed"]["seconds_per_call"]`` records it), so thinking and model latency cost nothing, and what
+  that makes due lands before the call is answered. The step opens the window, naming the agent's role (an agent with
+  none: the default role and its MCP CLI's, ``clock_mode.agent_window_roles``), around each of the agent's turns, nudges
   included, and closes it when the turn ends, so a user sim, a contact, a setup script or a verifier is never charged,
   nor the agent between its turns. Each turn's ``agent_turn_end`` (and ``nudge``) records what its work
   took (``work``, the window's totals) beside the agent's ``output_tokens``, the record's ``counts["fixed_clock"]`` sums

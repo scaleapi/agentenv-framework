@@ -440,13 +440,14 @@ class Gateway:
 
         @self._mcp.custom_route(CLOCK_FIXED_PATH, methods=["PUT"])
         async def clock_fixed(request: Request) -> Response:
-            # A mode, not a clock change: the clock's version stays, and no follower is waited for.
+            # A mode, not a clock change: the clock's version stays, and no follower is waited for. Turning it on names
+            # the charge per call (seconds_per_tool_call), which a refused request leaves as it was.
             try:
                 body = await request.json()
             except Exception:
                 return self._json_response({"ok": False, "error": "Invalid JSON body"}, 400)
             try:
-                on = parse_fixed_body(body)
+                on, seconds_per_call = parse_fixed_body(body)
                 if on and not self._clock.armed:
                     raise ClockError("fixed mode moves the clock, which is not armed: set_time first")
                 if on and self._clock.rate:
@@ -454,7 +455,7 @@ class Gateway:
                                      "set_rate 0 first")
             except ClockError as e:
                 return self._json_response({"ok": False, "error": str(e)}, 400)
-            self._fixed_clock.turn(on)
+            self._fixed_clock.turn(on, seconds_per_call)
             return self._json_response({"ok": True, "fixed": self._fixed_clock.state()}, 200)
 
         @self._mcp.custom_route(CLOCK_WORK_WINDOW_PATH, methods=["PUT"])

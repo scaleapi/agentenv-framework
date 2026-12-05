@@ -2,7 +2,11 @@
 
 A task whose clock is frozen (rate 0) lives through none of the agent's work otherwise: a turn takes no task time, and a
 trigger due in the middle of one waits for the next. In fixed mode the clock stays frozen and the gateway moves it on by
-``FIXED_SECONDS_PER_CALL`` for each tool call the agent makes, once the call is answered, an error result included.
+a charge for each tool call the agent makes, once the call is answered, an error result included. The charge is the
+``seconds_per_tool_call`` the mode was turned on with, which turning it on requires: above 0 and at most
+``FIXED_MAX_SECONDS_PER_CALL`` (a day). The clock steps send ``FIXED_SECONDS_PER_CALL`` (60 s) unless the task sets its
+own (``fixed_time_increment_on_tool_call_seconds``). The state's ``fixed`` block shows it as ``seconds_per_call``, null
+while the mode is off.
 The gateway's own ``get_time`` and ``stay_quiet`` cost nothing. A call refused as disabled, or one that raised, costs
 nothing, and neither do model latency, thinking or retries, so every model sees the same world for the same work.
 
@@ -31,7 +35,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .clock import ClockError
-from .constants import FIXED_SECONDS_PER_CALL
+from .constants import fixed_seconds_per_call_error
 from .get_time import GET_TIME_TOOL_NAME
 from .user_chat import STAY_QUIET_TOOL_NAME
 
@@ -69,18 +73,30 @@ class Ticket:
     windows: dict[str, int]
 
 
-def parse_fixed_body(body) -> bool:
-    """Whether a ``fixed`` request turns fixed mode on: a JSON object holding ``on``, true or false, and nothing else.
-    Raises ClockError for anything else."""
+def parse_fixed_body(body) -> tuple[bool, float | None]:
+    """Whether a ``fixed`` request turns fixed mode on, and the task seconds each charged call then costs (None to turn
+    it off): a JSON object holding ``on``, true or false, and, exactly when it is true, ``seconds_per_tool_call``
+    (``fixed_seconds_per_call_error``), and nothing else. Raises ClockError for anything else."""
     if not isinstance(body, dict):
         raise ClockError("body must be a JSON object")
-    unknown = sorted(set(body) - {"on"})
+    unknown = sorted(set(body) - {"on", "seconds_per_tool_call"})
     if unknown:
-        raise ClockError(f"unknown fixed mode setting(s) {unknown}: fixed takes only 'on' (the charge per call is fixed at "
-                         f"{FIXED_SECONDS_PER_CALL:g} s)")
+        raise ClockError(f"unknown fixed mode setting(s) {unknown}: fixed takes 'on' and, to turn it on, "
+                         "'seconds_per_tool_call'")
     if not isinstance(body.get("on"), bool):
         raise ClockError("on must be true or false")
-    return body["on"]
+    if not body["on"]:
+        if "seconds_per_tool_call" in body:
+            raise ClockError("seconds_per_tool_call is what each call costs while fixed mode is on: turning it off "
+                             "takes none")
+        return False, None
+    if "seconds_per_tool_call" not in body:
+        raise ClockError("turning fixed mode on needs seconds_per_tool_call, the task seconds each charged tool call "
+                         "moves the clock on")
+    error = fixed_seconds_per_call_error(body["seconds_per_tool_call"])
+    if error:
+        raise ClockError(f"seconds_per_tool_call {error}")
+    return True, float(body["seconds_per_tool_call"])
 
 
 def parse_window_body(body, *, opening: bool) -> tuple[str, list[str]]:
@@ -104,11 +120,12 @@ def parse_window_body(body, *, opening: bool) -> tuple[str, list[str]]:
 
 
 class FixedClock:
-    """The gateway's fixed mode: whether it is on, the windows open (each the roles it charges and what it charged),
-    and what it has charged, in all and by role, since the gateway started."""
+    """The gateway's fixed mode: whether it is on and at what charge per call, the windows open (each the roles it
+    charges and what it charged), and what it has charged, in all and by role, since the gateway started."""
 
     def __init__(self) -> None:
         self.on = False
+        self.seconds_per_call: float | None = None  # what each charged call costs while on; None while off
         self.calls = 0
         self.virtual_seconds = 0.0
         self.by_role: dict[str, dict] = {}
@@ -118,12 +135,16 @@ class FixedClock:
         self._session = 0  # one more each time the mode is turned on or off
         self._opened = 0  # the serial of the last window opened
 
-    def turn(self, on: bool) -> None:
-        """Turn the mode on or off. Either way every open window ends, its totals kept for its close."""
+    def turn(self, on: bool, seconds_per_call: float | None = None) -> None:
+        """Turn the mode on, each charged call then costing ``seconds_per_call`` (parse_fixed_body checked it), or off,
+        which forgets the charge. Either way every open window ends, its totals kept for its close."""
+        if on and seconds_per_call is None:
+            raise ValueError("fixed mode is turned on with its charge per call")
         for window in list(self._windows):
             self._end(window)
         self._seen.clear()
         self.on = on
+        self.seconds_per_call = float(seconds_per_call) if on else None
         self._session += 1
 
     def open(self, window: str, roles: list[str]) -> dict:
@@ -153,11 +174,12 @@ class FixedClock:
         return dict(self._closed[window])
 
     def cost(self, role: str, tool: str, native: bool) -> float | None:
-        """What an answered call of ``tool`` by ``role`` costs, in task seconds; None when it costs nothing: the mode
-        off, the gateway's own free tool (``native``), or no open window naming the role."""
+        """What an answered call of ``tool`` by ``role`` costs, in task seconds: the charge per call the mode was turned
+        on with; None when it costs nothing: the mode off, the gateway's own free tool (``native``), or no open window
+        naming the role."""
         if not self.on or (native and tool in FREE_TOOLS) or not self.windows_of(role):
             return None
-        return FIXED_SECONDS_PER_CALL
+        return self.seconds_per_call
 
     def windows_of(self, role: str) -> list[str]:
         """The open windows that charge ``role``."""
@@ -195,9 +217,9 @@ class FixedClock:
                 target["virtual_seconds"] = round(target["virtual_seconds"] + seconds, 6)
 
     def state(self) -> dict:
-        """Whether it is on, its charge per call, the windows open, then what it has charged (``calls``,
-        ``virtual_seconds``), in all and by role."""
-        return {"on": self.on, "seconds_per_call": FIXED_SECONDS_PER_CALL,
+        """Whether it is on, its charge per call (``seconds_per_call``, None while off), the windows open, then what it
+        has charged (``calls``, ``virtual_seconds``), in all and by role."""
+        return {"on": self.on, "seconds_per_call": self.seconds_per_call,
                 "windows": [self._view(w, mine) for w, mine in self._windows.items()],
                 "calls": self.calls, "virtual_seconds": round(self.virtual_seconds, 6),
                 "by_role": {role: {"calls": t["calls"], "virtual_seconds": round(t["virtual_seconds"], 6)}

@@ -1,8 +1,9 @@
 """Fixed mode (FD-7183) in an always_on run. The task's clock step puts the clock in fixed mode (sync_env_clock with
-``clock_mode: "fixed"``): frozen, and moved on a minute by the gateway for each tool call the agent makes inside a work
-window, so the world lives through the agent's work and what comes due mid-wake lands then. always_on opens the window
-for the agent's role around each turn, nudges included, and closes it at the turn's end: each wake records what its
-work took, the run's record sums it, and the judge reads it. No one but the agent is charged, inside its turns or out."""
+``clock_mode: "fixed"``): frozen, and moved on a minute (the default charge) by the gateway for each tool call the agent
+makes inside a work window, so the world lives through the agent's work and what comes due mid-wake lands then.
+always_on opens the window for the agent's role around each turn, nudges included, and closes it at the turn's end: each
+wake records what its work took, the run's record sums it, and the judge reads it. No one but the agent is charged,
+inside its turns or out."""
 
 from __future__ import annotations
 
@@ -29,12 +30,12 @@ from tst.unit.task_step.always_on_harness import GATEWAY, ROLE, Rig
 pytestmark = pytest.mark.usefixtures("local_stores")
 
 
-async def _fixed_mode(monkeypatch, rig: Rig, ctx) -> None:
+async def _fixed_mode(monkeypatch, rig: Rig, ctx, **kw) -> None:
     """Arm the clock in fixed mode as the task's clock step does: sync_env_clock with clock_mode "fixed"."""
     monkeypatch.setattr("agent_env.env.env.Env.get",
                         lambda *a, **k: SimpleNamespace(mcp_server_envs=[], website_envs=[]))
     await SyncEnvClockTaskStep(id="clock", version=1, env_id="world", virtual_time=rig.t0,
-                               clock_mode="fixed").execute(ctx)
+                               clock_mode="fixed", **kw).execute(ctx)
 
 
 async def _fixed_state(rig: Rig) -> dict:
@@ -77,6 +78,28 @@ async def test_in_fixed_mode_each_wake_records_what_the_agents_work_took(monkeyp
     fixed = await _fixed_state(rig)
     assert fixed["on"] is True and fixed["windows"] == []
     assert fixed["by_role"] == {ROLE: {"calls": 3, "virtual_seconds": 180.0}}
+
+
+@pytest.mark.asyncio
+async def test_a_charge_per_call_the_task_sets_is_what_each_wakes_work_takes_and_what_the_record_names(monkeypatch,
+                                                                                                      tmp_path):
+    async def agent(n, texts, rig):
+        for _ in range(3):
+            await rig.call("market_search")
+        rig.quiet()
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    rig.tool("market_search", "Chicago: 2 left")
+    ctx = rig.context()
+    await _fixed_mode(monkeypatch, rig, ctx, fixed_time_increment_on_tool_call_seconds=15)
+    await rig.run(rig.step(settle_timeout_seconds=0.2, max_wakes=1), ctx)
+
+    (turn,) = rig.events(ctx, "agent_turn_end")
+    assert turn["work"] == {"calls": 3, "virtual_seconds": 45.0}
+    record = rig.record(ctx)
+    assert record["counts"]["fixed_clock"] == {"calls": 3, "virtual_seconds": 45.0}
+    assert record["settings"]["clock"]["fixed"] == {"seconds_per_call": 15.0, "envs": ["world"]}
 
 
 @pytest.mark.asyncio

@@ -2,10 +2,14 @@
 the agent open in it, FD-7183.
 
 Unset, the default, the clock runs at the step's rate, as it always has. ``"fixed"`` is fixed mode: the clock is frozen
-(rate 0) and the gateway moves it on by a fixed charge for each tool call the agent makes inside a work window (clock/v1
+(rate 0) and the gateway moves it on by a charge for each tool call the agent makes inside a work window (clock/v1
 ``fixed``, ``agent_env.env.gateway.fixed_clock``), so the agent's work takes task time and thinking or model latency take
-none. A rate other than 0 with it is an error. A later set_time or set_rate without it (sync_env_clock, or
-set_env_clock_rate to 0 after the agent's last prompt_agent) leaves fixed mode.
+none. A rate other than 0 with it is an error. The charge defaults to 60 s (``FIXED_SECONDS_PER_CALL``), and a task may
+set it with the step's ``fixed_time_increment_on_tool_call_seconds`` (``fixed_increment``): a number of seconds above 0
+and at most a day, checked at load as the gateway checks it, and accepted only with ``clock_mode: "fixed"``. The step
+sends it to the gateway as it turns the mode on (``start_fixed``) and records it in ``clock_configurations`` beside
+``clock_mode``. A later set_time or set_rate without it (sync_env_clock, or set_env_clock_rate to 0 after the agent's
+last prompt_agent) leaves fixed mode.
 
 The clock step only turns the mode on; who the agent is, the step that runs it says. prompt_agent opens a window for
 its agent's roles around its conversation (``agent_work_window``) and always_on one around each of the agent's turns,
@@ -36,13 +40,20 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 import httpx
 
-from agent_env.env.gateway.constants import CLOCK_FIXED_MODE, DEFAULT_ROLE, EXT_CLOCK_URI, FIXED_SECONDS_PER_CALL
+from agent_env.env.gateway.constants import (
+    CLOCK_FIXED_MODE,
+    DEFAULT_ROLE,
+    EXT_CLOCK_URI,
+    FIXED_SECONDS_PER_CALL,
+    fixed_seconds_per_call_error,
+)
 from agent_env.task_step.context import INFRA_ERROR, AgentTurnInfraError, StepContextError
 from agent_env.task_step.task_steps.mcp_cli_builder.codegen import DEFAULT_CLI_ROLE
 
 logger = logging.getLogger(__name__)
 
 CLOCK_MODES = (CLOCK_FIXED_MODE,)
+INCREMENT_FIELD = "fixed_time_increment_on_tool_call_seconds"  # a clock step's charge per call in fixed mode
 FIXED_METHODS = ("fixed", "open_work_window", "close_work_window")
 WORK_WINDOWS_KEY = "work_windows"  # context.metadata: each window a step opened, with what it charged
 LEFT_OPEN_KEY = "work_windows_left_open"  # context.metadata: each window a step couldn't be sure it closed
@@ -59,10 +70,31 @@ def clock_mode_rate(step_type: str, clock_mode: Any, rate: Any, default: Optiona
     if rate is None:
         return 0 if clock_mode == CLOCK_FIXED_MODE else default
     if clock_mode == CLOCK_FIXED_MODE and (isinstance(rate, bool) or not isinstance(rate, (int, float)) or rate != 0):
-        raise ValueError(f"{step_type}: clock_mode 'fixed' runs the clock at rate 0, moving it on "
-                         f"{FIXED_SECONDS_PER_CALL:g} s for each of the agent's tool calls; got "
+        raise ValueError(f"{step_type}: clock_mode 'fixed' runs the clock at rate 0, moving it on by a charge for each "
+                         f"of the agent's tool calls ({INCREMENT_FIELD}, {FIXED_SECONDS_PER_CALL:g} s by default); got "
                          f"virtual_seconds_per_real_second={rate!r}: leave it out or set 0")
     return rate
+
+
+def fixed_increment(step_type: str, clock_mode: Any, seconds: Any) -> Any:
+    """A clock step's ``fixed_time_increment_on_tool_call_seconds``, as given: None, unset, for the default charge;
+    else the task seconds each of the agent's charged tool calls takes in fixed mode. Raises ValueError for one set
+    without ``clock_mode: "fixed"``, and for one the gateway would refuse (``fixed_seconds_per_call_error``)."""
+    if seconds is None:
+        return None
+    if clock_mode != CLOCK_FIXED_MODE:
+        raise ValueError(f"{step_type}: {INCREMENT_FIELD} is the task time each of the agent's tool calls takes in "
+                         f"fixed mode, so it needs clock_mode 'fixed'; got clock_mode={clock_mode!r}")
+    error = fixed_seconds_per_call_error(seconds)
+    if error:
+        raise ValueError(f"{step_type}: {INCREMENT_FIELD} {error}")
+    return seconds
+
+
+def seconds_per_call(increment: Optional[float]) -> float:
+    """What each charged call costs for a step's ``fixed_time_increment_on_tool_call_seconds``: it, or
+    ``FIXED_SECONDS_PER_CALL`` unset."""
+    return FIXED_SECONDS_PER_CALL if increment is None else float(increment)
 
 
 def require_fixed(deployed, env_id: str) -> None:
@@ -75,10 +107,12 @@ def require_fixed(deployed, env_id: str) -> None:
                                "(agent-env env gateway put) and redeploy")
 
 
-async def start_fixed(deployed, env_id: str, timeout: int) -> dict:
-    """Turn fixed mode on at ``deployed``'s gateway, its clock armed at rate 0; the gateway's fixed block."""
+async def start_fixed(deployed, env_id: str, timeout: int, seconds: float) -> dict:
+    """Turn fixed mode on at ``deployed``'s gateway, its clock armed at rate 0, each of the agent's charged tool calls
+    then moving the clock on ``seconds`` (``seconds_per_call``); the gateway's fixed block."""
     try:
-        answer = await deployed.invoke(EXT_CLOCK_URI, "fixed", {"on": True}, timeout=timeout)
+        answer = await deployed.invoke(EXT_CLOCK_URI, "fixed", {"on": True, "seconds_per_tool_call": seconds},
+                                       timeout=timeout)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(f"env '{env_id}': turning fixed mode on failed (HTTP {e.response.status_code}): "
                            f"{e.response.text[:_MAX_ERROR_CHARS]}") from e

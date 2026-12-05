@@ -1,8 +1,8 @@
 """The clock setup steps' ``clock_mode`` (FD-7183): ``"fixed"`` arms the clock frozen (rate 0) and turns on the
-gateway's fixed mode, where each tool call the agent makes inside a work window moves task time on by a fixed charge,
-so a frozen world still lives through the agent's work. sync_env_clock and set_env_clock_rate both take it, and
-prompt_agent opens the window around the agent's turns, each driving a real in-process gateway here. Without
-clock_mode, every step does exactly what it did before."""
+gateway's fixed mode, where each tool call the agent makes inside a work window moves task time on by a charge (60 s
+by default, or the step's fixed_time_increment_on_tool_call_seconds), so a frozen world still lives through the agent's
+work. sync_env_clock and set_env_clock_rate both take it, and prompt_agent opens the window around the agent's turns,
+each driving a real in-process gateway here. Without clock_mode, every step does exactly what it did before."""
 from __future__ import annotations
 
 import json
@@ -125,13 +125,14 @@ async def test_sync_env_clock_in_fixed_mode_arms_frozen_then_turns_fixed_on(worl
     assert world.clock_calls() == [
         ("PUT", "/clock/set-time", {"virtual_time": T0, "virtual_seconds_per_real_second": 0}),
         ("GET", "/clock/state", None),
-        ("PUT", "/clock/fixed", {"on": True}),
+        ("PUT", "/clock/fixed", {"on": True, "seconds_per_tool_call": 60}),  # the default charge
     ]
     state = await world.state()
     assert state["virtual_seconds_per_real_second"] == 0
     assert state["fixed"]["on"] is True and state["fixed"]["seconds_per_call"] == 60
     record = context.metadata["clock_configurations"][0]
     assert record["clock_mode"] == "fixed" and record["virtual_seconds_per_real_second"] == 0
+    assert record["fixed_time_increment_on_tool_call_seconds"] == 60
     assert record["fixed"]["on"] is True and record["deploy_step_id"] == "deploy"
 
     await world.call()  # no agent's turn has opened a work window yet: setup's calls take no time
@@ -199,11 +200,12 @@ async def test_set_env_clock_rate_in_fixed_mode_freezes_the_clock_then_turns_fix
 
     assert world.clock_calls() == [
         ("PUT", "/clock/set-rate", {"virtual_seconds_per_real_second": 0}),
-        ("PUT", "/clock/fixed", {"on": True}),
+        ("PUT", "/clock/fixed", {"on": True, "seconds_per_tool_call": 60}),
     ]
     assert (await world.state())["fixed"]["on"] is True
     record = context.metadata["clock_configurations"][0]
     assert (record["clock_mode"], record["deploy_step_id"]) == ("fixed", "deploy")
+    assert record["fixed_time_increment_on_tool_call_seconds"] == 60
     await world.call()
     assert (await world.state())["virtual_time"] == T0
 
@@ -240,6 +242,72 @@ async def test_set_env_clock_rate_to_zero_ends_fixed_mode_and_the_agents_window(
     assert state["fixed"]["on"] is False and state["fixed"]["windows"] == []
     await world.call(role="solver")
     assert (await world.state())["virtual_time"] == state["virtual_time"]
+
+
+# ---- the charge per call: fixed_time_increment_on_tool_call_seconds -------------------------------------------------
+
+INCREMENT = "fixed_time_increment_on_tool_call_seconds"
+
+
+def _clock_step(kind: str, **kw):
+    return _sync(**kw) if kind == "sync" else _rate(**kw)
+
+
+@pytest.mark.parametrize("kind", ["sync", "rate"])
+def test_the_charge_per_call_defaults_to_60_and_is_left_out_of_the_step_json_unset(kind):
+    step = _clock_step(kind, clock_mode="fixed")
+    assert getattr(step, INCREMENT) is None
+    assert INCREMENT not in step.to_dict()
+    assert getattr(type(step).from_dict(step.to_dict()), INCREMENT) is None
+
+
+@pytest.mark.parametrize("kind", ["sync", "rate"])
+@pytest.mark.parametrize("seconds", [15, 0.5, 86400])
+def test_a_charge_per_call_the_task_sets_is_in_the_step_json_and_round_trips(kind, seconds):
+    d = _clock_step(kind, clock_mode="fixed", **{INCREMENT: seconds}).to_dict()
+    assert d[INCREMENT] == seconds
+    again = type(_clock_step(kind, clock_mode="fixed")).from_dict(d)
+    assert getattr(again, INCREMENT) == seconds and again.to_dict() == d
+
+
+@pytest.mark.parametrize("kind", ["sync", "rate"])
+def test_a_charge_per_call_without_fixed_mode_is_refused_at_load(kind):
+    rate = {} if kind == "sync" else {"virtual_seconds_per_real_second": 0}
+    with pytest.raises(ValueError, match=f"{INCREMENT}.*clock_mode 'fixed'"):
+        _clock_step(kind, **rate, **{INCREMENT: 15})
+    d = _clock_step(kind, **rate).to_dict()
+    with pytest.raises(ValueError, match=INCREMENT):
+        type(_clock_step(kind, **rate)).from_dict({**d, INCREMENT: 15})
+
+
+@pytest.mark.parametrize("kind", ["sync", "rate"])
+@pytest.mark.parametrize("seconds", [
+    True, False, float("nan"), float("inf"), float("-inf"), 0, 0.0, -1, -0.5, "60", [60], {"s": 60}, 86400.001, 1e9,
+], ids=repr)
+def test_a_charge_per_call_the_gateway_would_refuse_is_refused_at_load(kind, seconds):
+    with pytest.raises(ValueError, match=INCREMENT):
+        _clock_step(kind, clock_mode="fixed", **{INCREMENT: seconds})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["sync", "rate"])
+async def test_the_clock_step_sends_the_charge_the_task_set_and_the_gateway_charges_it(world, kind):
+    context = await world.context()
+    if kind == "rate":
+        await _sync(virtual_seconds_per_real_second=0).execute(context)  # armed frozen during setup
+        world.forget()
+
+    await _clock_step(kind, clock_mode="fixed", **{INCREMENT: 15}).execute(context)
+
+    assert world.clock_calls()[-1] == ("PUT", "/clock/fixed", {"on": True, "seconds_per_tool_call": 15})
+    assert (await world.state())["fixed"]["seconds_per_call"] == 15
+    record = context.metadata["clock_configurations"][-1]
+    assert (record["clock_mode"], record[INCREMENT]) == ("fixed", 15)
+    async with world.http() as client:
+        await client.put("/clock/fixed/window", json={"window": "turn", "roles": ["solver"]})
+    await world.call(role="solver")
+    await world.call(role="solver")
+    assert (await world.state())["virtual_time"] == "2026-11-09T14:00:30Z"
 
 
 # ---- no clock_mode: exactly as before -------------------------------------------------------------------------------

@@ -7,9 +7,10 @@ whose deployment's clock to change when the env is deployed more than once.
 
 With clock_mode "fixed" (``clock_mode.py``) as the step that starts the clock before prompt_agent, the rate is 0, its
 default in that mode (any other is an error), and the gateway's fixed mode is turned on, so each tool call the agent
-makes inside its work window (prompt_agent's, always_on's) moves task time on by a fixed charge. Without it, the rate
-set leaves fixed mode, ending any window open, so a rate of 0 after the agent's last prompt_agent stops the clock for
-verifiers in either mode.
+makes inside its work window (prompt_agent's, always_on's) moves task time on by a charge: 60 s by default, or the
+step's ``fixed_time_increment_on_tool_call_seconds`` (above 0, at most a day; only with clock_mode). Without it, the
+rate set leaves fixed mode, ending any window open, so a rate of 0 after the agent's last prompt_agent stops the clock
+for verifiers in either mode.
 """
 
 from __future__ import annotations
@@ -23,7 +24,13 @@ from agent_env.entity.refs import EntityRef
 from agent_env.env.gateway.constants import EXT_CLOCK_URI
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
-from agent_env.task_step.task_steps.clock_mode import clock_mode_rate, require_fixed, start_fixed
+from agent_env.task_step.task_steps.clock_mode import (
+    clock_mode_rate,
+    fixed_increment,
+    require_fixed,
+    seconds_per_call,
+    start_fixed,
+)
 from agent_env.task_step.task_steps.deploy_agent import _deploy_step_of, bound_deployment
 
 logger = logging.getLogger(__name__)
@@ -55,6 +62,7 @@ class SetEnvClockRateTaskStep(TaskStep):
         fail_task_on_error: bool = True,
         timeout_seconds: int = 30,
         clock_mode: Optional[str] = None,
+        fixed_time_increment_on_tool_call_seconds: Optional[float] = None,
     ):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
         rate = clock_mode_rate(self.type, clock_mode, virtual_seconds_per_real_second, None)
@@ -63,6 +71,8 @@ class SetEnvClockRateTaskStep(TaskStep):
         self.env_id = env_id
         self.virtual_seconds_per_real_second = rate
         self.clock_mode = clock_mode
+        self.fixed_time_increment_on_tool_call_seconds = fixed_increment(
+            self.type, clock_mode, fixed_time_increment_on_tool_call_seconds)
         self.env_step_id = env_step_id
         self.timeout_seconds = timeout_seconds
 
@@ -74,6 +84,8 @@ class SetEnvClockRateTaskStep(TaskStep):
         base["timeout_seconds"] = self.timeout_seconds
         if self.clock_mode is not None:
             base["clock_mode"] = self.clock_mode
+        if self.fixed_time_increment_on_tool_call_seconds is not None:
+            base["fixed_time_increment_on_tool_call_seconds"] = self.fixed_time_increment_on_tool_call_seconds
         return base
 
     @classmethod
@@ -85,6 +97,7 @@ class SetEnvClockRateTaskStep(TaskStep):
             env_step_id=data.get("env_step_id"),
             timeout_seconds=data.get("timeout_seconds", 30),
             clock_mode=data.get("clock_mode"),
+            fixed_time_increment_on_tool_call_seconds=data.get("fixed_time_increment_on_tool_call_seconds"),
         )
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
@@ -107,8 +120,9 @@ class SetEnvClockRateTaskStep(TaskStep):
         if self.clock_mode is not None or self.env_step_id:  # the deployment it names, for fixed_mode_envs
             configuration["deploy_step_id"] = _deploy_step_of(deployed)
         if self.clock_mode is not None:
-            configuration.update(clock_mode=self.clock_mode,
-                                 fixed=await start_fixed(deployed, self.env_id, self.timeout_seconds))
+            increment = seconds_per_call(self.fixed_time_increment_on_tool_call_seconds)
+            configuration.update(clock_mode=self.clock_mode, fixed_time_increment_on_tool_call_seconds=increment,
+                                 fixed=await start_fixed(deployed, self.env_id, self.timeout_seconds, increment))
         context.metadata.setdefault("clock_configurations", []).append(configuration)
         mode = f" in {self.clock_mode} mode" if self.clock_mode else ""
         logger.info(f"set_env_clock_rate env={self.env_id}: rate={self.virtual_seconds_per_real_second}{mode} "

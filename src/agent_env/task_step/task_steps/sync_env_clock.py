@@ -14,8 +14,8 @@ Non-advertisers are skipped when tolerate_missing_sync_time (default True), and 
 before prompt_agent so the virtual timeline starts at agent-start; when setup needs the clock armed, arm it at rate 0
 and start it with set_env_clock_rate right before prompt_agent.
 With clock_mode "fixed" (``clock_mode.py``), the clock is armed frozen and the gateway's fixed mode turned on, so each
-tool call the agent makes inside its work window (prompt_agent's, always_on's) moves task time on by a fixed charge; a
-nonzero rate with it is an error.
+tool call the agent makes inside its work window (prompt_agent's, always_on's) moves task time on by a charge: 60 s by
+default, or the step's fixed_time_increment_on_tool_call_seconds; a nonzero rate with it is an error.
 """
 
 from __future__ import annotations
@@ -35,7 +35,13 @@ from agent_env.env.gateway.constants import EXT_CLOCK_URI
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
-from agent_env.task_step.task_steps.clock_mode import clock_mode_rate, require_fixed, start_fixed
+from agent_env.task_step.task_steps.clock_mode import (
+    clock_mode_rate,
+    fixed_increment,
+    require_fixed,
+    seconds_per_call,
+    start_fixed,
+)
 from agent_env.task_step.task_steps.deploy_agent import bound_deployment
 
 if TYPE_CHECKING:
@@ -90,13 +96,17 @@ class SyncEnvClockTaskStep(TaskStep):
         require_agent_clock: bool = False,
         agent_clock: bool = False,
         clock_mode: Optional[str] = None,
+        fixed_time_increment_on_tool_call_seconds: Optional[float] = None,
     ):
         """virtual_seconds_per_real_second = clock speed (1.0 real time, the default, 0 frozen, 86400 cap =
         1 real s -> 1 virtual day). For ~V virtual seconds over an ~R-real-second task, pass V/R.
 
         clock_mode = unset, the default, for a clock that runs at its rate, as it always has; "fixed" for fixed mode: the
-        clock frozen (rate 0, the rate's default in it; any other rate is an error) and moved on by a fixed charge for
-        each tool call the agent makes inside the work window the step running it opens (``clock_mode.py``).
+        clock frozen (rate 0, the rate's default in it; any other rate is an error) and moved on by a charge for each
+        tool call the agent makes inside the work window the step running it opens (``clock_mode.py``).
+
+        fixed_time_increment_on_tool_call_seconds = that charge, in task seconds: unset, the default, for 60; else a
+        number above 0 and at most 86400 (a day). Only with clock_mode "fixed".
 
         timezone = optional IANA name. Unset keeps today's behaviour. Set, a wall-clock virtual_time is local time in
         that zone, the gateway's clock is armed in it, so its get_time answers in it too, and every synced server is
@@ -116,6 +126,8 @@ class SyncEnvClockTaskStep(TaskStep):
         self.virtual_time = virtual_time
         self.virtual_seconds_per_real_second = clock_mode_rate(self.type, clock_mode, virtual_seconds_per_real_second, 1.0)
         self.clock_mode = clock_mode
+        self.fixed_time_increment_on_tool_call_seconds = fixed_increment(
+            self.type, clock_mode, fixed_time_increment_on_tool_call_seconds)
         self.tolerate_missing_sync_time = tolerate_missing_sync_time
         self.require_agent_clock = require_agent_clock
         self.agent_clock = agent_clock or require_agent_clock
@@ -139,6 +151,8 @@ class SyncEnvClockTaskStep(TaskStep):
             base["agent_clock"] = True
         if self.clock_mode is not None:
             base["clock_mode"] = self.clock_mode
+        if self.fixed_time_increment_on_tool_call_seconds is not None:
+            base["fixed_time_increment_on_tool_call_seconds"] = self.fixed_time_increment_on_tool_call_seconds
         return base
 
     @classmethod
@@ -155,6 +169,7 @@ class SyncEnvClockTaskStep(TaskStep):
             require_agent_clock=data.get("require_agent_clock", False),
             agent_clock=data.get("agent_clock", False),
             clock_mode=data.get("clock_mode"),
+            fixed_time_increment_on_tool_call_seconds=data.get("fixed_time_increment_on_tool_call_seconds"),
         )
 
     async def _backing_servers(self, deployed) -> list[BackingServer]:
@@ -187,7 +202,9 @@ class SyncEnvClockTaskStep(TaskStep):
                                    "deploy it in a multi env, whose gateway it follows") from e
         state = await deployed.invoke(EXT_CLOCK_URI, "state", timeout=self.timeout_seconds)
         env_get_time_url = state.get("env_get_time_url")
-        fixed = await start_fixed(deployed, self.env_id, self.timeout_seconds) if self.clock_mode is not None else None
+        increment = seconds_per_call(self.fixed_time_increment_on_tool_call_seconds)
+        fixed = (await start_fixed(deployed, self.env_id, self.timeout_seconds, increment)
+                 if self.clock_mode is not None else None)
         if self.timezone is not None and state.get("time_zone") != self.timezone:
             logger.warning(f"sync_env_clock env={self.env_id}: its gateway's clock didn't take time zone "
                            f"{self.timezone!r}, so get_time answers agents in UTC alone; a gateway image from before "
@@ -219,7 +236,8 @@ class SyncEnvClockTaskStep(TaskStep):
             configuration.update(timezone=self.timezone, armed_at=self.armed_virtual_time,
                                  get_time_zone=state.get("time_zone"))
         if self.clock_mode is not None:
-            configuration.update(clock_mode=self.clock_mode, fixed=fixed)
+            configuration.update(clock_mode=self.clock_mode, fixed_time_increment_on_tool_call_seconds=increment,
+                                 fixed=fixed)
         context.metadata.setdefault("clock_configurations", []).append(configuration)
         mode = f" in {self.clock_mode} mode" if self.clock_mode else ""
         logger.info(f"sync_env_clock env={self.env_id}: armed rate={self.virtual_seconds_per_real_second}{mode}; "

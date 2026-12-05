@@ -1,7 +1,7 @@
 """Wall-clock-derived virtual clock for the env gateway (urn:agentenv:clock/v1).
 
 Reads compute t0 + real_elapsed * rate, so virtual time advances on its own and reads never
-mutate it; fixed mode (fixed_clock.py) can also move it on by a fixed charge per agent tool call
+mutate it; fixed mode (fixed_clock.py) can also move it on by a charge per agent tool call
 (advance_by). Off by default: an unarmed clock 404s.
 """
 from __future__ import annotations

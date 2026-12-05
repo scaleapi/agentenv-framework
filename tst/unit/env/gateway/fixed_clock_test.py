@@ -1,5 +1,6 @@
-"""Fixed mode (FD-7183): a frozen clock moved on by a fixed charge for each answered tool call the agent makes, so the
-world lives through the agent's work. Clock.advance_by, the /clock/fixed switch, the work windows the agent-running
+"""Fixed mode (FD-7183): a frozen clock moved on by a charge for each answered tool call the agent makes (the
+seconds_per_tool_call it was turned on with), so the world lives through the agent's work. Clock.advance_by, the
+/clock/fixed switch, the work windows the agent-running
 steps open for the agent's roles, the charge on every call path inside a window and on no one else's, and the hold
 until the world's work runnable now has landed."""
 from __future__ import annotations
@@ -9,6 +10,7 @@ import json
 import time
 
 import httpx
+import jsonschema
 import pytest
 from mcp.types import CallToolResult, TextContent
 
@@ -125,8 +127,11 @@ async def _arm(client: httpx.AsyncClient) -> None:
     assert r.status_code == 200, r.text
 
 
-async def _fixed(client: httpx.AsyncClient, on: bool = True) -> httpx.Response:
-    return await client.put("/clock/fixed", json={"on": on})
+async def _fixed(client: httpx.AsyncClient, on: bool = True, seconds: float = 60) -> httpx.Response:
+    """Turn fixed mode on, charging ``seconds`` for each call, as the clock steps do (60 unless the task sets it); or
+    off."""
+    body = {"on": True, "seconds_per_tool_call": seconds} if on else {"on": False}
+    return await client.put("/clock/fixed", json=body)
 
 
 async def _open(client: httpx.AsyncClient, roles=("default",), window: str = "turn-1") -> httpx.Response:
@@ -176,21 +181,25 @@ def _logged(gateway: Gateway, event_type: str) -> list[dict]:
 
 @pytest.mark.asyncio
 async def test_state_shows_fixed_mode_off_until_turned_on(gw):
+    """The charge per call is the one fixed mode was turned on with, and none (null) while it is off."""
     async with _client(gw) as client:
         await _arm(client)
-        assert await _fixed_state(client) == {"on": False, "seconds_per_call": 60.0, "windows": [],
+        assert await _fixed_state(client) == {"on": False, "seconds_per_call": None, "windows": [],
                                              "calls": 0, "virtual_seconds": 0.0, "by_role": {}}
         r = await _fixed(client)
         assert r.status_code == 200, r.text
-        assert r.json()["fixed"]["on"] is True
+        assert (r.json()["fixed"]["on"], r.json()["fixed"]["seconds_per_call"]) == (True, 60.0)
         assert (await _fixed_state(client))["on"] is True
-        assert (await _fixed(client, on=False)).json()["fixed"]["on"] is False
+        off = (await _fixed(client, on=False)).json()["fixed"]
+        assert (off["on"], off["seconds_per_call"]) == (False, None)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body", [
     [], {}, {"on": "yes"}, {"on": 1}, {"on": None}, {"on": True, "seconds_per_call": 30},
-    {"on": True, "roles": ["default"]}, {"on": True, "hold_seconds": 5}, {"on": True, "tool_seconds": {"x": 1}},
+    {"on": True, "seconds_per_tool_call": 60, "roles": ["default"]}, {"on": True, "hold_seconds": 5},
+    {"on": True, "seconds_per_tool_call": 60, "tool_seconds": {"x": 1}},
+    {"on": False, "seconds_per_tool_call": 60},  # a charge is what fixed mode makes while on: turning it off takes none
 ])
 async def test_a_bad_body_is_refused_and_changes_nothing(gw, body):
     async with _client(gw) as client:
@@ -200,6 +209,66 @@ async def test_a_bad_body_is_refused_and_changes_nothing(gw, body):
         assert r.status_code == 400, r.text
         assert (await _fixed_state(client))["on"] is True
         assert (await client.put("/clock/fixed", content=b"not json")).status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds", [
+    True, False, float("nan"), float("inf"), float("-inf"), 0, 0.0, -0.0, -1, -0.5, "60", None, [60], {"s": 60},
+    86400.001, 86401, 1e9,
+], ids=repr)
+async def test_turning_it_on_refuses_a_charge_per_call_that_is_no_finite_number_above_0_and_at_most_a_day(gw, seconds):
+    """Refused, the switch changes nothing: off stays off, and on stays on at the charge it had."""
+    body = json.dumps({"on": True, "seconds_per_tool_call": seconds})
+    async with _client(gw) as client:
+        await _arm(client)
+        r = await client.put("/clock/fixed", content=body)
+        assert r.status_code == 400 and "seconds_per_tool_call" in r.json()["error"], r.text
+        assert (await _fixed_state(client))["on"] is False
+        assert (await _fixed(client, seconds=30)).status_code == 200
+        assert (await client.put("/clock/fixed", content=body)).status_code == 400
+        fixed = await _fixed_state(client)
+        assert (fixed["on"], fixed["seconds_per_call"]) == (True, 30.0)
+
+
+@pytest.mark.asyncio
+async def test_turning_it_on_without_a_charge_per_call_is_refused(gw):
+    async with _client(gw) as client:
+        await _arm(client)
+        r = await client.put("/clock/fixed", json={"on": True})
+        assert r.status_code == 400, r.text
+        assert "seconds_per_tool_call" in r.json()["error"]
+        assert (await _fixed_state(client))["on"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds", [0.001, 1, 15, 15.5, 60, 86400])
+async def test_turning_it_on_takes_any_charge_per_call_above_0_up_to_a_day(gw, seconds):
+    async with _client(gw) as client:
+        await _arm(client)
+        r = await _fixed(client, seconds=seconds)
+        assert r.status_code == 200, r.text
+        assert r.json()["fixed"]["seconds_per_call"] == seconds
+
+
+@pytest.mark.asyncio
+async def test_each_call_in_a_window_is_charged_the_seconds_fixed_mode_was_turned_on_with(gw):
+    async with _client(gw) as client:
+        await _arm(client)
+        assert (await _fixed(client, seconds=15)).status_code == 200
+        assert (await _open(client)).status_code == 200
+        await _call(client, "app_lookup")
+        await _mcp(gw, "app_lookup")
+        assert await _now(client) == "2026-11-08T17:00:30Z"
+        fixed = await _fixed_state(client)
+        assert (fixed["seconds_per_call"], fixed["calls"], fixed["virtual_seconds"]) == (15.0, 2, 30.0)
+        assert fixed["by_role"] == {"default": {"calls": 2, "virtual_seconds": 30.0}}
+        assert (await _close(client)).json()["window"]["virtual_seconds"] == 30.0
+        # Turned on again at another charge, the calls after are charged that.
+        assert (await _fixed(client, seconds=90)).status_code == 200
+        await _open(client, window="turn-2")
+        await _call(client, "app_lookup")
+        assert await _now(client) == "2026-11-08T17:02:00Z"
+    assert [e["seconds"] for e in _logged(gw, "fixed_clock_charge")] == [15.0, 15.0, 90.0]
 
 
 @pytest.mark.asyncio
@@ -263,13 +332,42 @@ def test_the_card_offers_fixed_and_its_windows():
     methods = clock_ext["params"]["methods"]
     fixed = methods["fixed"]
     assert (fixed["method"], fixed["endpoint"]) == ("PUT", "/clock/fixed")
-    assert set(fixed["request"]["properties"]) == {"on"} and fixed["request"]["required"] == ["on"]
+    assert set(fixed["request"]["properties"]) == {"on", "seconds_per_tool_call"}
+    assert fixed["request"]["required"] == ["on"]
+    assert fixed["request"]["then"] == {"required": ["seconds_per_tool_call"]}  # when on is true
     opened, closed = methods["open_work_window"], methods["close_work_window"]
     assert (opened["method"], opened["endpoint"]) == ("PUT", "/clock/fixed/window")
     assert set(opened["request"]["required"]) == {"window", "roles"}
     assert (closed["method"], closed["endpoint"]) == ("DELETE", "/clock/fixed/window")
     assert closed["request"]["required"] == ["window"]
     assert "fixed" in clock_ext["description"] and "window" in clock_ext["description"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,valid", [
+    ({"on": True, "seconds_per_tool_call": 60}, True),
+    ({"on": True, "seconds_per_tool_call": 0.5}, True),
+    ({"on": True, "seconds_per_tool_call": 86400}, True),
+    ({"on": False}, True),
+    ({"on": True}, False),
+    ({"on": True, "seconds_per_tool_call": 0}, False),
+    ({"on": True, "seconds_per_tool_call": -1}, False),
+    ({"on": True, "seconds_per_tool_call": 86400.5}, False),
+    ({"on": True, "seconds_per_tool_call": "60"}, False),
+    ({"on": True, "seconds_per_tool_call": True}, False),
+    ({"on": True, "seconds_per_tool_call": None}, False),
+    ({"on": False, "seconds_per_tool_call": 60}, False),
+    ({"on": True, "seconds_per_tool_call": 60, "roles": ["a"]}, False),
+    ({}, False),
+])
+async def test_the_cards_fixed_schema_admits_exactly_the_bodies_the_switch_takes(gw, body, valid):
+    """The advertised request schema requires seconds_per_tool_call when on is true, as the gateway does."""
+    clock_ext = next(e for e in GATEWAY_EXTENSIONS if e["uri"] == EXT_CLOCK_URI)
+    schema = clock_ext["params"]["methods"]["fixed"]["request"]
+    assert jsonschema.Draft202012Validator(schema).is_valid(body) is valid
+    async with _client(gw) as client:
+        await _arm(client)
+        assert ((await client.put("/clock/fixed", json=body)).status_code == 200) is valid
 
 
 def test_the_fixed_routes_are_control_routes():

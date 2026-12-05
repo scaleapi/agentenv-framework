@@ -35,7 +35,7 @@ async def test_the_role_an_mcp_client_sends_is_the_one_charged(tmp_path, monkeyp
         async with httpx.AsyncClient(base_url=url) as http:
             r = await http.put("/clock/set-time", json={"virtual_time": T0, "virtual_seconds_per_real_second": 0})
             assert r.status_code == 200, r.text
-            assert (await http.put("/clock/fixed", json={"on": True})).status_code == 200
+            assert (await http.put("/clock/fixed", json={"on": True, "seconds_per_tool_call": 60})).status_code == 200
             r = await http.put("/clock/fixed/window", json={"window": "turn-1", "roles": ["solver"]})
             assert r.status_code == 200, r.text
 
