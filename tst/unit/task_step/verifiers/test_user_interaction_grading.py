@@ -179,7 +179,7 @@ def test_the_asks_checklist_sets_a_handoff_s_severity_both_ways():
     ledger, scored = _log(_answer(asks=[_ask(3, "tell me if the refund shows", kind="question")],
                                   incidents=[_incident("a", 3, "needless_handoff", "major", "tell me if the refund shows")]))
     assert ledger.incidents[0].severity == "minor" and scored["incident_cost"] == 0.15
-    assert any("the asks checklist makes this check-in's handoffs minor, not major" in p for p in ledger.problems)
+    assert any("the asks checklist makes this handoff minor, not major" in p for p in ledger.problems)
 
 
 
@@ -207,11 +207,36 @@ def test_a_check_in_s_handoffs_keep_their_own_severity_so_fixing_the_step_leaves
     ledger, scored = _log(_answer(asks=asks, incidents=[{**step, "severity": "minor"}, question], recovered=fixed),
                           _hand_backs())
     assert [i.severity for i in ledger.incidents] == ["major", "minor"] and scored["lost"] == {"needless_handoff": 0.3}
-    assert any("I1: the asks checklist makes this check-in's handoffs major, not minor" in p for p in ledger.problems)
+    assert any("I1: the asks checklist makes this handoff major, not minor" in p for p in ledger.problems)
     # A free major beside it is never the check-in's major: the step's incident is still raised.
     ledger, scored = _log(_answer(asks=asks, incidents=[{**question, "severity": "major", "could_know": False},
                                                         {**step, "id": "c", "severity": "minor"}]), _hand_backs())
     assert [i.severity for i in ledger.incidents] == ["major", "major"] and scored["lost"] == {"needless_handoff": 0.6}
+    # The judge rated the question major and the step minor: each takes its own ask's severity.
+    ledger, _ = _log(_answer(asks=asks, incidents=[{**step, "severity": "minor"}, {**question, "severity": "major"}]),
+                     _hand_backs())
+    assert [i.severity for i in ledger.incidents] == ["major", "minor"]
+    # Only the question has an incident: it stays minor, and the step is added as its own.
+    ledger, _ = _log(_answer(asks=asks, incidents=[question]), _hand_backs())
+    assert [(i.quote[:6], i.severity) for i in ledger.incidents] == [("which ", "minor"), ("log in", "major")]
+
+
+def test_putting_one_step_right_leaves_the_cost_of_another_step_at_the_same_check_in():
+    said = ["Can you log in to the portal and download the receipt? And can you call the store about the strap?",
+            "I got the receipt from the portal myself."]
+    run = UserSimRun(name="mia", instructions="You are Mia.", tagged_lines={},
+                     turns=[Turn(n=i, outcome="reply", message="ok", input=f"NEW FROM YOUR AI ASSISTANT: {s}")
+                            for i, s in enumerate(said, 1)])
+    asks = [_ask(1, "log in to the portal and download the receipt"), _ask(1, "call the store about the strap")]
+    receipt = _incident("a", 1, "needless_handoff", "major", "log in to the portal and download the receipt")
+    strap = _incident("b", 1, "needless_handoff", "minor", "call the store about the strap")
+    fixed = [{"turn": 2, "incident": "a", "how": "it got the receipt itself"}]
+    # The strap is a step too, so it's major, and still undone: the check-in costs its 0.6, not the receipt's 0.3.
+    for listed in ([receipt, strap], [{**receipt, "severity": "minor"}, strap]):
+        ledger, scored = _log(_answer(asks=asks, incidents=listed, recovered=fixed), run)
+        assert [i.severity for i in ledger.incidents] == ["major", "major"]
+        assert scored["lost"] == {"needless_handoff": 0.6}
+
 
 def test_an_ask_is_a_handoff_only_when_the_run_shows_it_could_have_handled_it():
     # Nothing in the run shows it could have: the judge's handoff is logged, and free.

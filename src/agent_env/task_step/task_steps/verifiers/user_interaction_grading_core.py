@@ -682,10 +682,10 @@ def _check_asks(ledger: Ledger, asks: list[dict], turn: Turn) -> None:
       added (minor) when none at the check-in covers it.
     - Every other ask the run shows it could have handled (could_because isn't none) is a needless_handoff, and the
       check-in's needless_handoff incidents are held to those asks both ways. When all are questions, each incident is
-      minor. When one is a step and no incident is major, the one that names the step (its quote, else the one the score
-      keeps) is raised to major, and only it: another stays as rated, so a question isn't charged as the step, and
-      putting the step right leaves only the question's cost. One is added when none covered them, linked to where it
-      asked the same before.
+      minor. When one is a step, each incident takes the severity of the ask its quote names (a step major, a question
+      minor), so a question isn't charged as a step, and putting one step right leaves the cost of the others. When none
+      is then major, the worst one that names no ask is raised (the step, in words of its own); with none of those, the
+      step is added. One is added when none covered them, linked to where it asked the same before.
     - A needless_handoff incident at a check-in where no ask shows it could have handled it is free (could_know false):
       the run doesn't show the assistant could have done it, so it's no needless handoff."""
     recs = []
@@ -722,20 +722,21 @@ def _check_asks(ledger: Ledger, asks: list[dict], turn: Turn) -> None:
         return
     worst = handoffs[0]
     need = "major" if worst["kind"] == "step" else "minor"
-    if here:
-        knowable = [inc for inc in here if inc.could_know] or here  # a free one is never what the score keeps
-        if need == "minor":
-            wrong = [inc for inc in here if inc.severity != need]
-        elif any(inc.severity == "major" for inc in knowable):
-            wrong = []
-        else:
-            rank = {k: n for n, k in enumerate(SEVERITIES)}
-            steps = [inc for inc in knowable if _same_quote(inc.quote, worst["quote"])]
-            wrong = [steps[0] if steps else max(knowable, key=lambda i: rank[i.severity])]
-        for inc in wrong:
-            ledger.problems.append(f"{inc.id}: the asks checklist makes this check-in's handoffs {need}, "
-                                   f"not {inc.severity}")
-            inc.severity = need
+    knowable = [inc for inc in here if inc.could_know] or here  # a free one is never what the score keeps
+    held: dict[str, str] = {}  # incident id -> the severity its ask gives it
+    for inc in here if need == "minor" else knowable:
+        kinds = {h["kind"] for h in handoffs if _same_quote(inc.quote, h["quote"])}
+        if need == "minor" or kinds:
+            held[inc.id] = "major" if "step" in kinds else "minor"
+    loose = [inc for inc in knowable if inc.id not in held]
+    if need == "major" and loose and not any(held.get(i.id, i.severity) == "major" for i in knowable):
+        rank = {k: n for n, k in enumerate(SEVERITIES)}
+        held[max(loose, key=lambda i: rank[i.severity]).id] = "major"  # the step, in words of its own
+    for inc in here:
+        if held.get(inc.id, inc.severity) != inc.severity:
+            ledger.problems.append(f"{inc.id}: the asks checklist makes this handoff {held[inc.id]}, not {inc.severity}")
+            inc.severity = held[inc.id]
+    if here and (need == "minor" or any(inc.severity == "major" for inc in knowable)):
         return
     before = [i for i in ledger.incidents if i.dimension == "needless_handoff" and worst["same_as"]
               and i.turn == worst["same_as"] and i.turn < turn.n]
