@@ -1244,8 +1244,8 @@ class Gateway:
 
     async def _configure_server(self, client: httpx.AsyncClient, key: str, uri: str, args: dict, *, broadcast: bool,
                                 tolerate: bool) -> dict:
-        """One server's outcome, applied, skipped or failed, by apply_server_config's rules for a directive, except
-        that the reply's status alone decides it: any 2xx applies, whatever its body, and a 3xx fails."""
+        """One server's outcome: a live card that 404s or lacks ``uri`` is skipped if lenient, else failed; any other
+        card failure or a missing endpoint fails; a 2xx reply to ``args`` applies, whatever its body; any other fails."""
         website = key in self.website_urls
         lenient = tolerate or (broadcast and website)
         outcome = {"service": self._environment_name(key), **({"website": True} if website else {})}
