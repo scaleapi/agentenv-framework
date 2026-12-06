@@ -1244,7 +1244,8 @@ class Gateway:
 
     async def _configure_server(self, client: httpx.AsyncClient, key: str, uri: str, args: dict, *, broadcast: bool,
                                 tolerate: bool) -> dict:
-        """One server's outcome, applied, skipped or failed, as apply_server_config decides it for a directive."""
+        """One server's outcome, applied, skipped or failed, by apply_server_config's rules for a directive, except
+        that the reply's status alone decides it: any 2xx applies, whatever its body, and a 3xx fails."""
         website = key in self.website_urls
         lenient = tolerate or (broadcast and website)
         outcome = {"service": self._environment_name(key), **({"website": True} if website else {})}

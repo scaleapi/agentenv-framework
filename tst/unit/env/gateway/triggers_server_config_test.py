@@ -31,7 +31,7 @@ def _card(*uris: str, method: str = "POST") -> dict:
 
 class _Servers:
     """Backing servers on a mock transport, by host: each serves its card (404 for None, that status for an int, a
-    refused connection for "down") and answers its extension with its status in ``replies``, else 200."""
+    refused connection for "down") and answers its extension with its status or response in ``replies``, else 200."""
 
     def __init__(self, monkeypatch, cards: dict, replies: dict | None = None) -> None:
         self.cards, self.replies = cards, replies or {}
@@ -50,8 +50,8 @@ class _Servers:
             return httpx.Response(200, json=card)
         sent = dict(request.url.params) if request.method == "GET" else json.loads(request.content)
         self.calls.append((host, request.method, sent))
-        status = self.replies.get(host, 200)
-        return httpx.Response(status, json={"ok": status < 400})
+        reply = self.replies.get(host, 200)
+        return reply if isinstance(reply, httpx.Response) else httpx.Response(reply, json={"ok": reply < 400})
 
 
 def _gateway(tmp_path, monkeypatch, hosts: dict[str, str], websites: tuple[str, ...] = ()) -> Gateway:
@@ -219,6 +219,19 @@ async def test_a_server_whose_card_cannot_be_read_or_that_refuses_the_args_fails
     assert _outcomes(event) == [("mail", "failed", None)]
     [logged] = _logged(tmp_path)
     assert (logged["ok"], logged["servers"], logged["detail"]) == (False, event["servers"], event["detail"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [httpx.Response(204), httpx.Response(200, text="ok")], ids=["no-content", "plain-text"])
+async def test_a_success_status_applies_the_args_whatever_the_reply_s_body(tmp_path, monkeypatch, reply):
+    servers = _Servers(monkeypatch, {"mail": _card(SET_ERRORS)}, replies={"mail": reply})
+    gw = _gateway(tmp_path, monkeypatch, {"mcp-mail": "mail"})
+    gw._trigger_engine.register(_on_save(_config("mail")))
+
+    [event] = await _fire(gw)
+
+    assert event["kind"] == "action_ok" and _outcomes(event) == [("mail", "applied", None)]
+    assert [host for host, _, _ in servers.calls] == ["mail"]
 
 
 @pytest.mark.asyncio
