@@ -2,7 +2,7 @@
 it's handed through the browser's own card, a lease's recording asked for with its context and frame rate, the artifact
 its video, network log, frames, log, manifest and children become, a recording missing any of them failing as an
 infrastructure failure, an older browser recording no context refused, what's registered when the browser forgot the
-recording, and what a run left open ended at teardown."""
+recording, what a run left open ended at teardown, and a long recording registered off the event loop."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from agentenv_protocol.website_browser import BROWSER, BROWSER_RECORDING
 from agentenv_protocol.website_browser.recording import END_S, START_S
 
 from agent_env.artifact import Artifact
+from agent_env.artifact.store import get_artifact_store
 from agent_env.config import set_object_store
 from agent_env.env.env import EnvCapabilityUnsupported
 from agent_env.providers.env_providers.env_computer_provider import end_recordings
@@ -27,6 +28,7 @@ from agent_env.task_step.task_steps.browser.recording import (
     end_open_browser_recordings,
 )
 from tst.util.granting_object_store import GrantingObjectStore
+from tst.util.loop_turns import LoopTurns
 
 _BROWSER = {"name": "chromium", "capabilities": {"extensions": [
     {"uri": BROWSER, "params": {"chromium": "156.0.8078.4", "methods": {}}},
@@ -323,3 +325,17 @@ async def test_a_browser_recording_no_context_is_refused_a_leases_recording_befo
     with pytest.raises(RuntimeError, match="records no context, fps: rebuild it"):
         await _start(context="buyer", fps=5).execute(_context(computer))
     assert computer.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_long_recording_is_registered_off_the_event_loop_so_the_runs_other_steps_go_on(store, monkeypatch):
+    """Registering 120 segments on the loop held every other step of a run for 11 s."""
+    documents, turns = get_artifact_store(), LoopTurns()
+    monkeypatch.setattr(documents, "put_document", turns.hold(documents.put_document))
+    computer = _BrowserComputer(store, contexts=True, video=_video(*[True] * 120), network=_network())
+    context = await _start().execute(_context(computer))
+
+    entry = (await turns.watch(_end().execute(context))).metadata[RECORDINGS_KEY]["run"]
+
+    assert (turns.stalled, entry["state"], entry["segments"], entry["missing_segments"]) == (0, "ended", 120, 0)
+    assert {f"video-{i:04d}.mp4" for i in range(120)} <= set(Artifact.get(entry["artifact"]["id"]).file_artifact_ids)
