@@ -39,6 +39,8 @@ _CALLS = ThreadPoolExecutor(max_workers=CALL_THREADS, thread_name_prefix="agent-
 NETWORK_ERRORS = (urllib3.exceptions.HTTPError, OSError)
 # Answers that refuse a create before anything is made: a full rate or concurrency limit, or no machine free.
 _REFUSED = frozenset({429, 503})
+# Refusals that no wait clears, so they are raised at once: the trial's compute is used up.
+_FINAL = frozenset({"trial_compute_limit_reached"})
 _reapers: set[asyncio.Future[Any]] = set()
 
 
@@ -94,6 +96,12 @@ def error_code(exc: ApiException) -> str | None:
     body = _body(exc)
     code = body.get("code") or (body.get("error") or {}).get("code")
     return str(code) if code else None
+
+
+def error_message(exc: ApiException) -> str:
+    """What boat says about ``exc``, or its status when it says nothing."""
+    body = _body(exc)
+    return str(body.get("message") or (body.get("error") or {}).get("message") or f"HTTP {exc.status}")
 
 
 def retry_after(exc: BaseException) -> float | None:
@@ -177,7 +185,7 @@ async def create(api: Any, request: Any, token: str, retry: Retry) -> Any:
             await settle(_delete_outcome(api, task, token, retry), within=retry.cancel_wait)
             raise
         except ApiException as exc:
-            if exc.status in _REFUSED:
+            if exc.status in _REFUSED and error_code(exc) not in _FINAL:
                 refusals += 1
             elif exc.status is not None and exc.status < 500 and error_code(exc) != "idempotency_in_progress":
                 raise
@@ -185,7 +193,13 @@ async def create(api: Any, request: Any, token: str, retry: Retry) -> Any:
         except NETWORK_ERRORS as exc:
             last = exc
         if attempt + 1 < retry.attempts:
-            delay = min(retry_after(last) or retry.base_delay * 2**attempt, retry.max_delay)
+            delay = retry_after(last) or min(retry.base_delay * 2**attempt, retry.max_delay)
+            if delay > retry.max_delay:
+                # boat names when it accepts a create again, such as the end of an hour's start limit: one sent
+                # sooner is refused again, so the refusal is raised now.
+                logger.warning("boat refused a sandbox create and asks to wait %ss, longer than a create waits (%ss)",
+                               delay, retry.max_delay)
+                break
             logger.warning("boat refused or did not answer a sandbox create (%s); retrying in %ss", last, delay)
             try:
                 await asyncio.sleep(delay)

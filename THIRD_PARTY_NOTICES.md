@@ -138,11 +138,11 @@ The runtime dependencies of `agentenv-framework` and its `aws`, `gcp`, `sail`, `
 - Source: <https://github.com/jab/bidict>
 - [License text 76](#license-text-76)
 
-### boat-sdk 1.13.0
+### boat-sdk 1.15.0
 
 - License: MIT
 - Copyright: Copyright (c) Ascii
-- Source: <https://pypi.org/project/boat-sdk/1.13.0/>
+- Source: <https://pypi.org/project/boat-sdk/1.15.0/>
 - [License text 4](#license-text-4)
 
 ### boto3 1.43.38

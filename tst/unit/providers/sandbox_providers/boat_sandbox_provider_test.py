@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from types import SimpleNamespace
 
 import pytest
 import urllib3
+from boat_sdk.exceptions import ApiException
 
 from agent_env.config.errors import ConfigError
+from agent_env.providers.sandbox_providers.boat import lifecycle, network
 from agent_env.providers.sandbox_providers.boat.config import (
     ATTRIBUTION_LABEL_PREFIX,
     CREATE_LABEL,
@@ -146,17 +149,133 @@ async def test_create_sandbox_is_a_vm_with_the_agents_port():
 
 
 @pytest.mark.asyncio
-async def test_an_egress_policy_or_an_image_is_refused_before_anything_is_made(caplog):
+async def test_a_disk_image_is_refused_before_anything_is_made_and_a_boot_mode_is_ignored(caplog):
     api = FakeBoatApi()
-    with pytest.raises(NetworkPolicyUnsupportedError):
-        await provider(api).create_vm(network_policy=NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=("x.org",)))
-    with pytest.raises(ValueError, match="image overrides"):
+    with pytest.raises(ValueError, match="not a disk image"):
         await provider(api).create_vm(image="ubuntu:24.04")
     assert api.creates == []
-    assert not BoatSandboxProvider.supports_network_policy(NetworkPolicy(mode=NetworkMode.ALLOWLIST))
     with caplog.at_level(logging.WARNING):
-        await provider(api).create_vm(boot_mode="uefi", setup_for_gateway=False)
+        await provider(api).create_vm(boot_mode="uefi", env={"A": "1"}, setup_for_gateway=False)
     assert "Ignoring boot_mode=uefi" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_configured_snapshot_is_what_every_sandbox_starts_from():
+    api = FakeBoatApi()
+    await provider(api).create_vm(setup_for_gateway=False)
+    assert api.creates[0]["request"].var_from is None
+    settings = parse_settings({"api_key": "boat_x", "snapshot": " env-images "})
+    await BoatSandboxProvider(settings, api_factory=lambda settings: api).create_vm(setup_for_gateway=False)
+    assert api.creates[1]["request"].var_from == "env-images"
+    with pytest.raises(ConfigError, match="'snapshot' must be a non-empty string"):
+        parse_settings({"api_key": "boat_x", "snapshot": ""})
+
+
+# --- network policy ---
+
+
+def allowlist(*hosts: str, cidrs: tuple[str, ...] = ()) -> NetworkPolicy:
+    return NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=hosts, allow_cidrs=cidrs)
+
+
+@pytest.mark.asyncio
+async def test_an_allowlist_is_the_sandboxs_network_policy_and_the_handle_carries_what_boat_applied():
+    api = FakeBoatApi()
+    sandbox = await provider(api).create_vm(network_policy=allowlist("pypi.org", cidrs=("192.0.43.0/24",)),
+                                            setup_for_gateway=False)
+    sent = api.creates[0]["request"].network
+    assert sent.mode == "allow" and sent.allow[0] == "pypi.org" and sent.allow[-1] == "192.0.43.0/24"
+    # Every platform's hosts are allowed with the caller's, boat's own among them.
+    assert "*.on.boat.dev" in sent.allow and "*.modal.host" in sent.allow
+    applied = sandbox.network_policy
+    assert applied.mode is NetworkMode.ALLOWLIST and applied.allow_cidrs == ("192.0.43.0/24",)
+    assert applied.allow_hosts == tuple(sent.allow[:-1])
+
+
+@pytest.mark.asyncio
+async def test_an_unrestricted_sandbox_sends_no_policy_so_a_key_that_cannot_set_one_creates_it():
+    api = FakeBoatApi()
+    sandbox = await provider(api).create_vm(network_policy=NetworkPolicy(), setup_for_gateway=False)
+    assert api.creates[0]["request"].network is None and sandbox.network_policy == NetworkPolicy()
+
+
+def test_an_allowlist_of_nothing_is_boats_deny_mode():
+    assert network.policy_request(allowlist()).mode == "deny"
+    assert network.policy_from_sandbox(SimpleNamespace(mode="deny", allow=[])).closed
+    assert network.policy_request(NetworkPolicy()) is None
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_is_ready_once_its_host_enforces_its_policy():
+    api = FakeBoatApi(states=["provisioning", "ready", "ready"])
+    made = await provider(api).create_vm(network_policy=allowlist("pypi.org"), setup_for_gateway=False)
+    # The second read finds it ready with the policy still pending on its host; the third finds it enforced.
+    assert api.sandboxes_by_id[made.sandbox_id].states == []
+    transfer = SimpleNamespace(status="pending", pending_reason="transfer")
+    assert network.enforced(transfer) and not network.enforced(SimpleNamespace(status="pending", pending_reason="host"))
+
+
+@pytest.mark.parametrize("policy, supported", [
+    (NetworkPolicy(), True),
+    (allowlist(), True),
+    (allowlist("pypi.org", "*.pythonhosted.org", cidrs=("192.0.43.8", "2001:500:88:200::/64")), True),
+    (allowlist("localhost"), False),
+    (allowlist("*.com"), False),
+    (allowlist("https://pypi.org"), False),
+    (allowlist("pypi.org:443"), False),
+    (allowlist(cidrs=("10.0.0.0/8",)), False),
+    (allowlist(cidrs=("127.0.0.1",)), False),
+    (allowlist(*(f"h{n}.example.org" for n in range(101))), False),
+])
+def test_boat_enforces_allow_all_or_an_allowlist_of_domains_wildcards_and_public_ranges(policy, supported):
+    assert BoatSandboxProvider.supports_network_policy(policy) is supported
+
+
+@pytest.mark.asyncio
+async def test_a_policy_boat_cannot_enforce_is_refused_before_anything_is_made():
+    api = FakeBoatApi()
+    with pytest.raises(NetworkPolicyUnsupportedError, match="not \\['localhost'\\]"):
+        await provider(api).create_vm(network_policy=allowlist("localhost"))
+    assert api.creates == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, code", [(400, "invalid_network_policy"), (409, "network_policy_unsupported"),
+                                          (403, "api_key_action_forbidden")])
+async def test_a_policy_boat_refuses_is_unsupported_so_a_chain_moves_on(status, code):
+    api = FakeBoatApi(create_errors=[api_error(status, code, message="needs network.write")])
+    with pytest.raises(NetworkPolicyUnsupportedError, match="needs network.write"):
+        await provider(api).create_vm(network_policy=allowlist("pypi.org"), setup_for_gateway=False)
+    assert len(api.creates) == 1 and api.sandboxes_by_id == {}
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_of_an_unrestricted_create_is_raised_as_it_is():
+    api = FakeBoatApi(create_errors=[api_error(403, "api_key_action_forbidden")])
+    with pytest.raises(ApiException):
+        await provider(api).create_vm(setup_for_gateway=False)
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_that_starts_without_the_policy_asked_for_it_is_deleted(monkeypatch):
+    api = FakeBoatApi()
+    monkeypatch.setattr(network, "policy_from_sandbox", lambda applied: NetworkPolicy())
+    with pytest.raises(RuntimeError, match="without the network policy"):
+        await provider(api).create_vm(network_policy=allowlist("pypi.org"), setup_for_gateway=False)
+    assert api.sandboxes_by_id == {} and len(api.deletes) == 1
+
+
+@pytest.mark.parametrize("host, allowed", [
+    ("pypi.org", True), ("files.pythonhosted.org", True), ("pythonhosted.org", True), ("evilpythonhosted.org", False),
+    ("192.0.43.8", True), ("192.0.44.8", False), ("github.com", False),
+])
+def test_a_wildcard_covers_its_domain_and_every_name_under_it(host, allowed):
+    policy = allowlist("pypi.org", "*.pythonhosted.org", cidrs=("192.0.43.0/24",))
+    assert network.allows_host(policy, host) is allowed
+    assert network.allows_host(NetworkPolicy(), host)
+
+
+# --- limits ---
 
 
 @pytest.mark.asyncio
@@ -167,6 +286,37 @@ async def test_a_refused_create_retries_with_a_new_key_and_an_unanswered_one_wit
     assert keys[0] != keys[1] and keys[1] == keys[2]
     # The 500 stands for a lost answer: its sandbox was made, and the retry's answer is another in this fake.
     assert sandbox.sandbox_id in api.sandboxes_by_id
+
+
+@pytest.mark.asyncio
+async def test_a_refused_create_waits_as_long_as_boat_asks(monkeypatch):
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(lifecycle.asyncio, "sleep", sleep)
+    limited = api_error(429, "rate_limited", retryAfterSeconds=41)
+    limited.headers = {"Retry-After": "41"}
+    api = FakeBoatApi(create_errors=[limited, api_error(503, "service_unavailable", retryAfterSeconds=120)])
+    await provider(api).create_vm(setup_for_gateway=False)
+    assert waits[:2] == [41.0, 120.0] and len(api.creates) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_wait_longer_than_a_create_waits_is_raised_at_once_not_retried_early():
+    api = FakeBoatApi(create_errors=[api_error(429, "rate_limited", window="hour", retryAfterSeconds=1900)])
+    with pytest.raises(ApiException, match="rate_limited"):
+        await provider(api).create_vm(setup_for_gateway=False)
+    assert len(api.creates) == 1 and api.sandboxes_by_id == {}
+
+
+@pytest.mark.asyncio
+async def test_a_limit_no_wait_clears_is_raised_at_once():
+    api = FakeBoatApi(create_errors=[api_error(429, "trial_compute_limit_reached")])
+    with pytest.raises(ApiException, match="trial_compute_limit_reached"):
+        await provider(api).create_vm(setup_for_gateway=False)
+    assert len(api.creates) == 1
 
 
 @pytest.mark.asyncio
