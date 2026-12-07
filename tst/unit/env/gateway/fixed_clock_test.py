@@ -214,8 +214,8 @@ async def test_a_bad_body_is_refused_and_changes_nothing(gw, body):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("seconds", [
     True, False, float("nan"), float("inf"), float("-inf"), 0, 0.0, -0.0, -1, -0.5, "60", None, [60], {"s": 60},
-    86400.001, 86401, 1e9,
-], ids=repr)
+    86400.001, 86401, 1e9, 10**400,
+], ids=lambda v: repr(v)[:20])
 async def test_turning_it_on_refuses_a_charge_per_call_that_is_no_finite_number_above_0_and_at_most_a_day(gw, seconds):
     """Refused, the switch changes nothing: off stays off, and on stays on at the charge it had."""
     body = json.dumps({"on": True, "seconds_per_tool_call": seconds})

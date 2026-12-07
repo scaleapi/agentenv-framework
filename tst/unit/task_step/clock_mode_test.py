@@ -282,8 +282,8 @@ def test_a_charge_per_call_without_fixed_mode_is_refused_at_load(kind):
 
 @pytest.mark.parametrize("kind", ["sync", "rate"])
 @pytest.mark.parametrize("seconds", [
-    True, False, float("nan"), float("inf"), float("-inf"), 0, 0.0, -1, -0.5, "60", [60], {"s": 60}, 86400.001, 1e9,
-], ids=repr)
+    True, False, float("nan"), float("inf"), float("-inf"), 0, 0.0, -1, -0.5, "60", [60], {"s": 60}, 86400.001, 1e9, 10**400,
+], ids=lambda v: repr(v)[:20])
 def test_a_charge_per_call_the_gateway_would_refuse_is_refused_at_load(kind, seconds):
     with pytest.raises(ValueError, match=INCREMENT):
         _clock_step(kind, clock_mode="fixed", **{INCREMENT: seconds})

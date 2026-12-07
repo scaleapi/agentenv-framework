@@ -116,7 +116,8 @@ def fixed_seconds_per_call_error(value) -> str | None:
     FIXED_MAX_SECONDS_PER_CALL, never a boolean. The gateway's /clock/fixed checks it, and the clock steps at load."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return f"must be a number of seconds, got {value!r}"
-    if not math.isfinite(value) or value <= 0:
+    # Only a float can be NaN or infinite, and math.isfinite on an int past a float's range raises (as in _parse_rate).
+    if (isinstance(value, float) and not math.isfinite(value)) or value <= 0:
         return f"must be a finite number above 0, got {value!r}"
     if value > FIXED_MAX_SECONDS_PER_CALL:
         return f"must be at most {FIXED_MAX_SECONDS_PER_CALL:g} (a day), got {value!r}"
