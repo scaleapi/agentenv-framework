@@ -157,6 +157,8 @@ class DeployedAgent:
     # (localhost to host.docker.internal), so one endpoint has one name; never a key or a URL's userinfo. None when
     # unknown.
     model_endpoint_host: str | None = None
+    # deploy_agent's egress_proxy: the proxy's host and the SHA-256 of the CA the agent was given, if any.
+    egress_proxy: dict | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> DeployedAgent:
@@ -176,6 +178,7 @@ class DeployedAgent:
             env_bindings=dict(data.get("env_bindings") or {}),
             control_token=data.get("control_token"),
             model_endpoint_host=data.get("model_endpoint_host"),
+            egress_proxy=data.get("egress_proxy"),
         )
 
     @property
