@@ -143,8 +143,8 @@ async def delete_sandbox(api: Any, sandbox_id: str, retry: Retry) -> bool:
     return False
 
 
-async def delete_labelled(api: Any, token: str, retry: Retry) -> None:
-    """Delete every sandbox the create ``token`` made, if it made one."""
+async def delete_labelled(api: Any, token: str, retry: Retry, *, keep: str | None = None) -> None:
+    """Delete every sandbox the create ``token`` made, if it made one, but for the sandbox ``keep``."""
     for attempt in range(retry.delete_attempts):
         try:
             listed = await call(api.sandboxes, label=[f"{CREATE_LABEL}={token}"])
@@ -154,7 +154,7 @@ async def delete_labelled(api: Any, token: str, retry: Retry) -> None:
                 await asyncio.sleep(retry.delete_delay * 2**attempt)
             continue
         for sandbox in listed.sandboxes or []:
-            if await delete_sandbox(api, sandbox.id, retry):
+            if sandbox.id != keep and await delete_sandbox(api, sandbox.id, retry):
                 logger.info("Deleted boat sandbox %s, made by a create that did not complete", sandbox.id)
         return
     logger.error("A boat sandbox labelled %s=%s may run until its auto-stop; delete it by label", CREATE_LABEL, token)
@@ -174,24 +174,39 @@ async def _delete_outcome(api: Any, task: asyncio.Future[Any], token: str, retry
 async def create(api: Any, request: Any, token: str, retry: Retry) -> Any:
     """``api.create(request)``: retried while refused or unanswered, leaving no sandbox behind when it fails."""
     refusals = 0
+    # Whether an attempt went unanswered: it may have made a sandbox that no answer names.
+    unanswered = False
     last: BaseException | None = None
     for attempt in range(retry.attempts):
         task = asyncio.ensure_future(call(api.create, idempotency_key=f"agentenv-{token}-{refusals}",
                                           create_sandbox_request=request))
         try:
-            return await asyncio.shield(task)
+            created = await asyncio.shield(task)
         except asyncio.CancelledError:
             # Raised once what the create made is deleted, so an interrupted run doesn't leave it running and billed.
             await settle(_delete_outcome(api, task, token, retry), within=retry.cancel_wait)
             raise
         except ApiException as exc:
+            last = exc
             if exc.status in _REFUSED and error_code(exc) not in _FINAL:
                 refusals += 1
             elif exc.status is not None and exc.status < 500 and error_code(exc) != "idempotency_in_progress":
-                raise
-            last = exc
+                # boat rejects the request and made nothing for it, so it is raised at once, unless an earlier attempt
+                # went unanswered: what that one may have made is deleted first.
+                if not unanswered:
+                    raise
+                break
+            else:
+                unanswered = True
         except NETWORK_ERRORS as exc:
             last = exc
+            unanswered = True
+        else:
+            if unanswered:
+                # An unanswered attempt may have made a sandbox of its own, when a refusal after it changed the key.
+                # Any sandbox but this one is deleted, on its own, without holding the caller.
+                _spawn(delete_labelled(api, token, retry, keep=created.sandbox.id))
+            return created
         if attempt + 1 < retry.attempts:
             delay = retry_after(last) or min(retry.base_delay * 2**attempt, retry.max_delay)
             if delay > retry.max_delay:
@@ -207,7 +222,7 @@ async def create(api: Any, request: Any, token: str, retry: Retry) -> Any:
                 # An attempt that went unanswered may have made the sandbox, which nothing else knows of.
                 await settle(delete_labelled(api, token, retry), within=retry.cancel_wait)
                 raise
-    # Out of attempts: an unanswered create may still have made its sandbox.
+    # Out of attempts, or refused for good: an unanswered create may still have made its sandbox.
     await settle(delete_labelled(api, token, retry))
     assert last is not None
     raise last

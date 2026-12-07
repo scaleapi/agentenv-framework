@@ -48,6 +48,11 @@ def provider(api: FakeBoatApi, commands: FakeCommands | None = None) -> BoatSand
     return BoatSandboxProvider(SETTINGS, api_factory=lambda settings: api, run_command=commands or FakeCommands())
 
 
+async def reaped() -> None:
+    """Wait for the cleanups a create leaves running on their own."""
+    await asyncio.gather(*list(lifecycle._reapers))
+
+
 def docker_ready(argv: list[str]) -> tuple[int, str, str]:
     return (0, "Docker Compose version v5.3.1\n", "") if argv == ["bash", "-c", BoatSandbox.docker_ready_script()] else (0, "", "")
 
@@ -282,10 +287,32 @@ def test_a_wildcard_covers_its_domain_and_every_name_under_it(host, allowed):
 async def test_a_refused_create_retries_with_a_new_key_and_an_unanswered_one_with_the_same():
     api = FakeBoatApi(create_errors=[api_error(429, "rate_limited"), api_error(500, "http_500")])
     sandbox = await provider(api).create_vm(setup_for_gateway=False)
+    await reaped()
     keys = [create["key"] for create in api.creates]
     assert keys[0] != keys[1] and keys[1] == keys[2]
     # The 500 stands for a lost answer: its sandbox was made, and the retry's answer is another in this fake.
-    assert sandbox.sandbox_id in api.sandboxes_by_id
+    assert list(api.sandboxes_by_id) == [sandbox.sandbox_id]
+
+
+@pytest.mark.asyncio
+async def test_a_create_that_succeeds_under_a_new_key_deletes_what_an_unanswered_attempt_made():
+    api = FakeBoatApi(create_errors=[api_error(500, "http_500"), api_error(429, "rate_limited")])
+    sandbox = await provider(api).create_vm(setup_for_gateway=False)
+    await reaped()
+    keys = [create["key"] for create in api.creates]
+    assert keys[0] == keys[1] and keys[1] != keys[2]
+    assert api.deletes == ["bx_0"] and list(api.sandboxes_by_id) == [sandbox.sandbox_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "code"), [(429, "trial_compute_limit_reached"), (403, "trial_machine_class_not_allowed")])
+async def test_a_final_refusal_after_an_unanswered_create_deletes_what_that_one_made(status, code):
+    api = FakeBoatApi(create_errors=[api_error(500, "http_500"), api_error(status, code)])
+    with pytest.raises(ApiException, match=code):
+        await provider(api).create_vm(setup_for_gateway=False)
+    token = api.creates[0]["request"].labels[CREATE_LABEL]
+    assert len(api.creates) == 2 and api.label_queries == [[f"{CREATE_LABEL}={token}"]]
+    assert api.deletes == ["bx_0"] and api.sandboxes_by_id == {}
 
 
 @pytest.mark.asyncio
@@ -316,7 +343,7 @@ async def test_a_limit_no_wait_clears_is_raised_at_once():
     api = FakeBoatApi(create_errors=[api_error(429, "trial_compute_limit_reached")])
     with pytest.raises(ApiException, match="trial_compute_limit_reached"):
         await provider(api).create_vm(setup_for_gateway=False)
-    assert len(api.creates) == 1
+    assert len(api.creates) == 1 and api.label_queries == []
 
 
 @pytest.mark.asyncio
