@@ -118,15 +118,16 @@ async def test_a_broadcast_reaches_each_server_advertising_the_extension_and_tol
 
     [event] = await _fire(gw)
 
-    assert event["kind"] == "action_ok"
-    assert _outcomes(event) == [("mail", "applied", None), ("chat", "applied", None),
-                                ("notes", "skipped", "extension_not_advertised"),
-                                ("shop", "skipped", "extension_not_advertised"), ("browser", "skipped", "no_env_card"),
-                                ("docs", "skipped", "no_env_card")]
+    outcomes = [{"service": "mail", "outcome": "applied"}, {"service": "chat", "outcome": "applied"},
+                {"service": "notes", "outcome": "skipped", "reason": "extension_not_advertised"},
+                {"service": "shop", "website": True, "outcome": "skipped", "reason": "extension_not_advertised"},
+                {"service": "browser", "outcome": "skipped", "reason": "no_env_card"},
+                {"service": "docs", "website": True, "outcome": "skipped", "reason": "no_env_card"}]
+    assert (event["kind"], event["detail"]["servers"]) == ("action_ok", outcomes)
     assert sorted(host for host, _, _ in servers.calls) == ["chat", "mail"]
     [logged] = _logged(tmp_path)
     assert (logged["trigger_id"], logged["service"], logged["uri"], logged["ok"]) == ("arm", "*", SET_ERRORS, True)
-    assert logged["virtual_time"] == T0 and logged["servers"] == event["detail"]["servers"]
+    assert logged["virtual_time"] == T0 and logged["servers"] == outcomes
     assert logged["arguments"] == {"tool_name": {"redacted": {"type": "str", "len": 1}},
                                    "error_rate": {"redacted": {"type": "float"}}}
 
