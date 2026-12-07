@@ -4,6 +4,7 @@ read from the proxy's container and appended to the agent's trust files, with no
 
 import asyncio
 import datetime
+import os
 import subprocess
 from dataclasses import asdict
 from types import SimpleNamespace
@@ -186,6 +187,26 @@ def test_the_trust_script_appends_to_both_files_and_refuses_an_image_without_the
     asyncio.run(proxying.trust_ca(box, None, CA_PEM))
     assert files[0].read_text() == "old\n" + CA_PEM.decode()
     assert files[1].read_text() == "roots\n" + CA_PEM.decode()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a read-only file")
+def test_the_trust_script_fails_when_an_append_fails_though_a_later_one_succeeds(tmp_path, monkeypatch):
+    files = (tmp_path / "ca.pem", tmp_path / "ca-bundle.pem")
+    monkeypatch.setattr(proxying, "TRUST_FILES", tuple(str(f) for f in files))
+    for f in files:
+        f.write_text("old\n")
+    files[0].chmod(0o444)
+    box = _Sandbox("container", {})
+
+    async def run_script(*args):
+        out = subprocess.run(list(args), capture_output=True, text=True, timeout=30)
+        return out.returncode, out.stdout, out.stderr
+
+    box.exec_with_output = run_script
+
+    with pytest.raises(RuntimeError, match="could not add the proxy's CA"):
+        asyncio.run(proxying.trust_ca(box, None, CA_PEM))
+    assert files[1].read_text() == "old\n"
 
 
 @pytest.mark.parametrize("bad, match", [

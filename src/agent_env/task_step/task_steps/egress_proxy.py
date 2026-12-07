@@ -132,7 +132,7 @@ async def trust_ca(sandbox, container: Optional[str], pem: bytes) -> None:
     """Append ``pem`` to the agent's trust files, as root; an agent image without them is refused."""
     files = " ".join(shlex.quote(f) for f in TRUST_FILES)
     script = (f"for f in {files}; do test -f \"$f\" || {{ echo \"no $f\" >&2; exit 3; }}; done; "
-              f"for f in {files}; do printf '%s\\n' {shlex.quote(pem.decode().strip())} >> \"$f\"; done")
+              f"for f in {files}; do printf '%s\\n' {shlex.quote(pem.decode().strip())} >> \"$f\" || exit 4; done")
     if container is not None:
         args = ("sudo", "docker", "exec", "-u", "0", container, "sh", "-c", script)
     elif sandbox.mode == SANDBOX_MODE_VM:
