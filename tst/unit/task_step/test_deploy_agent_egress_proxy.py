@@ -272,8 +272,10 @@ async def test_the_model_endpoint_and_the_steps_no_proxy_stay_direct_even_when_t
     run = _Run()
     await run.deploy(network_policy={"mode": "allowlist", "allow_hosts": ["pypi.org"]},
                      egress_proxy={"sandbox_name": "proxy", "port": 8080}, env_vars={"no_proxy": "internal.example"})
-    direct = run.kwargs["env_vars"]["NO_PROXY"].split(",")
+    env = run.kwargs["env_vars"]
+    direct = env["NO_PROXY"].split(",")
     assert "models.example" in direct and "internal.example" in direct
+    assert env["no_proxy"] == env["NO_PROXY"]
 
 
 @pytest.mark.asyncio

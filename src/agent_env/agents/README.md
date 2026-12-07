@@ -45,7 +45,13 @@ through the provider's tunnel, which is up to the provider. With `ca_cert_path`,
 certificate from the proxy's sandbox, refuses anything but a single CA certificate with no key, appends it to the
 agent's `/etc/agentenv/ca.pem` and `ca-bundle.pem` before the agent's first prompt, and records its SHA-256 on the
 deployed agent; nothing is stored. While an agent clock is armed the image's own clock proxy takes the CLI's proxy
-variables, so an agent behind `egress_proxy` should not be armed. Tool search is off unless the agent's environment sets
+variables, so an agent behind `egress_proxy` should not be armed. `egress_proxy` can't be combined with the step's
+`sandbox_name`: a restricting policy can't be applied to an existing sandbox, so the deploy is refused. `NO_PROXY` is
+fixed at deploy, so a host the agent learns later (another agent's URL, an env outside `env_ids`) goes through the
+proxy. The CA reaches only clients that read `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` or `NODE_EXTRA_CA_CERTS`, which the
+shipped images point at those two files; a client that ignores them rejects an intercepting proxy. The CA is appended as
+root in the agent's container on a VM, and as the provider's exec user otherwise; the step fails if that user can't
+write the files. Tool search is off unless the agent's environment sets
 `ENABLE_TOOL_SEARCH`, so the CLI sends the env's tools and its own up front. The names are `ClaudeCodeTool`'s in
 `claude_bridge.py`: every tool the pinned CLI has, though which it offers by default depends on the model. A test fails
 when the Dockerfile's `CLAUDE_CODE_VERSION` moves, until `ClaudeCodeTool` and `TOOLS_CLI_VERSION` move with it.
