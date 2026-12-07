@@ -43,7 +43,7 @@ _WHEN_TYPES = ("action", "state", "time", "website")
 _CTX_ROOTS = {"action": ("args", "result"), "website": ("args",)}
 # RFC 9110's safe methods: a request using one asks for no change, so it prompts no state re-evaluation.
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
-_ACTION_TYPES = ("nl", "tool", "permission", "notify")
+_ACTION_TYPES = ("nl", "tool", "permission", "notify", "server_config")
 _TERMINAL_A2A_STATES = ("completed", "failed", "canceled", "rejected")
 # Bounds the per-evaluation catch-up burst; the backlog drains on later evaluations.
 _MAX_CATCHUP = 1000
@@ -854,10 +854,12 @@ class TriggerEngine:
             raise TriggerError(f"{w}: 'as' is only valid on tool actions")
         if "executor" in action and atype != "nl":
             raise TriggerError(f"{w}: 'executor' is only valid on nl actions")
-        if "verify" in action and atype == "notify":
-            raise TriggerError(f"{w}: a notify action has nothing to verify")
+        if "verify" in action and atype in ("notify", "server_config"):
+            raise TriggerError(f"{w}: a {atype} action has nothing to verify")
         if "to" in action and atype != "notify":
             raise TriggerError(f"{w}: 'to' is only valid on notify actions")
+        if "tolerate_unadvertised" in action and atype != "server_config":
+            raise TriggerError(f"{w}: 'tolerate_unadvertised' is only valid on server_config actions")
         if action.get("delay") is None:
             action.pop("delay", None)
         else:
@@ -903,6 +905,17 @@ class TriggerEngine:
                 if _VAR_LOOSE_RE.search(acting):  # never run through _template, so a placeholder would be sent verbatim
                     raise TriggerError(f"{w}: 'as' is not templated; name the role literally")
                 action["as"] = acting  # forwarded as-is by _run_action, so stripped here like the header path strips
+        elif atype == "server_config":
+            for key in ("service", "uri"):
+                if not isinstance(action.get(key), str) or not action[key]:
+                    raise TriggerError(f"{w}: {key} must be a non-empty string")
+                if _VAR_LOOSE_RE.search(action[key]):
+                    raise TriggerError(f"{w}: {key} is not templated; name it literally")
+            if not isinstance(action.get("args", {}), dict):
+                raise TriggerError(f"{w}: args must be an object")
+            _validate_placeholders(action.get("args", {}), f"{w}.args", roots)
+            if not isinstance(action.get("tolerate_unadvertised", False), bool):
+                raise TriggerError(f"{w}: tolerate_unadvertised must be true or false")
         else:
             if action.get("action") not in ("enable", "disable"):
                 raise TriggerError(f"{w}: action must be 'enable' or 'disable'")
@@ -1631,6 +1644,11 @@ class TriggerEngine:
                     # the text may carry what a person wrote, so the log keeps its size, not its words
                     detail = {"notify": action["channel"], "to": note["to"], "notification_id": note["id"],
                               "text_len": len(text)}
+            elif action["type"] == "server_config":
+                configured = await self._run_server_config(tid, index, action, ctx)
+                if configured is None:
+                    return False
+                detail = configured
             else:
                 done = await self._run_nl(tid, trig, index, action, ctx, fire=fire)
                 if done is None:
@@ -1650,6 +1668,26 @@ class TriggerEngine:
             self._emit("action_failed", tid, action_index=index, detail=(str(e) or type(e).__name__)[:300],
                        **_named_executor(action))
             return False
+
+    async def _run_server_config(self, tid: str, index: int, action: dict, ctx: dict) -> dict | None:
+        """Apply a server_config action through the gateway (``_configure_servers``) and record each server's outcome
+        in the env trajectory; its action_ok detail, or None when it failed on any server."""
+        target = {"service": action["service"], "uri": action["uri"]}
+        try:
+            args = _template(action.get("args", {}), {}, ctx)
+        except TemplateError as e:
+            args, servers, detail = None, [], str(e)[:300]
+        else:
+            servers = await self._gw._configure_servers(action["service"], action["uri"], args,
+                                                        tolerate=action.get("tolerate_unadvertised", False))
+            detail = "; ".join(f"{s['service']}: {s['detail']}" for s in servers if s["outcome"] == "failed")[:300]
+        await self._gw._log_event({"event_type": "server_config", "source": "trigger_engine", "trigger_id": tid,
+                                   "action_index": index, **target, "arguments": args and _echo_args(args),
+                                   "servers": servers, "ok": not detail, **({"detail": detail} if detail else {})})
+        if detail:
+            self._emit("action_failed", tid, action_index=index, servers=servers, **target, detail=detail)
+            return None
+        return {"server_config": action["uri"], "service": action["service"], "servers": servers}
 
     async def _run_verify(self, tid: str, index: int, verify: dict, ctx: dict | None = None,
                           role: str | None = None) -> bool:
