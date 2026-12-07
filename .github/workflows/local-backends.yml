@@ -382,8 +382,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install from uv.lock
+        # pipx 1.19.3 will not run a venv whose Python is under the runner's /opt.
         run: |
-          python -m pip install --quiet -r .github/ci-requirements.txt pipx
+          python -m pip install --quiet -r .github/ci-requirements.txt pipx==1.19.2
           uv sync --locked --extra dev --python "$(command -v python)"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Installer tier
