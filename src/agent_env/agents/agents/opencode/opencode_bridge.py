@@ -28,6 +28,7 @@ import secrets
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -134,10 +135,11 @@ def cli_env(context_id: str, environ: Mapping[str, str] = os.environ, *, mcp_ser
             **({"AGENTENV_REAL_TIME": "1"} if follows() else {})}
 
 
-async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int) -> tuple[int, bytes, bytes]:
+async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int, stdout=asyncio.subprocess.PIPE
+                      ) -> tuple[int, bytes, bytes]:
     """Run a short CLI command to its end; one that outlives ``timeout_s`` is killed."""
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=dict(env),
+        *cmd, stdout=stdout, stderr=asyncio.subprocess.PIPE, env=dict(env),
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
@@ -150,12 +152,17 @@ async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int) -> tup
 
 
 async def export_session(context_id: str, session_id: str, timeout_s: int = _CLI_TIMEOUT_S) -> bytes:
-    """`opencode export <session_id>` for the given context: the transcript JSON bytes."""
+    """`opencode export <session_id>` for the given context: the transcript JSON bytes.
+
+    Its stdout is a file, not a pipe: the CLI exits without waiting for a pipe to drain, so a piped export stops at
+    the pipe's 64 KiB buffer."""
     env = cli_env(context_id, clock_armed=clock_armed())
-    code, out, err = await _communicate("opencode", "export", session_id, env=env, timeout_s=timeout_s)
-    if code != 0:
-        raise RuntimeError(f"opencode export failed: {err.decode(errors='replace')[:300]}")
-    return out
+    with tempfile.TemporaryFile() as out:
+        code, _, err = await _communicate("opencode", "export", session_id, env=env, timeout_s=timeout_s, stdout=out)
+        if code != 0:
+            raise RuntimeError(f"opencode export failed: {err.decode(errors='replace')[:300]}")
+        out.seek(0)
+        return await asyncio.to_thread(out.read)
 
 
 async def import_session(context_id: str, json_path: str, timeout_s: int = _CLI_TIMEOUT_S) -> str | None:
