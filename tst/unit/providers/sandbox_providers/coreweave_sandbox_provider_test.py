@@ -450,17 +450,20 @@ async def test_unreachable_failed_create_requests_a_stop_by_its_unique_tag(sandb
 
 
 @pytest.mark.asyncio
-async def test_failed_listing_after_a_lost_create_response_uses_the_same_tag_for_purge(sandbox_cls, monkeypatch):
+@pytest.mark.parametrize("list_result", [[], cwsandbox.SandboxUnavailableError("list unavailable")],
+                         ids=["empty", "unavailable"])
+async def test_lost_create_response_with_no_id_found_uses_the_same_tag_for_purge(sandbox_cls, monkeypatch, list_result):
     provider = _provider(sandbox_cls)
     sandbox_cls.server.start_error = ConnectionError("lost response")
     sandbox_cls.server.start_commits = True
-    listing = AsyncMock(side_effect=cwsandbox.SandboxUnavailableError("list unavailable"))
+    listing = AsyncMock(side_effect=[list_result])
     purge = AsyncMock(return_value=SimpleNamespace(purge_count=1, failed_sandbox_ids=()))
     monkeypatch.setattr(sandbox_cls, "list", listing)
     monkeypatch.setattr(sandbox_cls, "purge", purge, raising=False)
     with pytest.raises(ConnectionError, match="lost response"):
         await provider.create_vm()
     tag = sandbox_cls.server.created[0].kwargs["tags"][1]
+    purge.assert_awaited_once()
     assert listing.await_args.kwargs["tags"] == purge.await_args.kwargs["tags"] == [tag]
 
 

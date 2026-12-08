@@ -75,6 +75,7 @@ ENDPOINT_REQUEST_TIMEOUT_SEC = 900
 _RECONNECT_COMMAND_TIMEOUT_SEC = 2 * 3600
 _MAX_TAG_LENGTH = 59
 _REAP_ATTEMPTS = 3
+_PURGE_TIMEOUT_SEC = 10
 # How long a failed or cancelled create waits for its start request to answer, so it learns the sandbox's id, before it
 # looks for the sandbox by its tag instead.
 _START_SETTLE_SEC = 30
@@ -169,7 +170,8 @@ async def _purge_create(client: Client, create_tag: str) -> bool:
     if purge is None:
         return False
     try:
-        result = await purge(tags=[create_tag], auth=client.auth, base_url=client.base_url, timeout_seconds=10)
+        result = await purge(tags=[create_tag], auth=client.auth, base_url=client.base_url,
+                             timeout_seconds=_PURGE_TIMEOUT_SEC)
     except Exception as exc:  # noqa: BLE001 - preserve the create failure
         logger.warning("Purging CoreWeave create %s failed: %s", create_tag, exc)
         return False
@@ -567,6 +569,8 @@ async def _reap_created(client: Client, raw: Any, create_tag: str) -> None:
         found = await client.list([create_tag])
     except Exception as exc:  # noqa: BLE001 - best effort; the sandbox still stops at its max lifetime
         logger.warning("Could not look for a CoreWeave sandbox tagged %s left by a failed create: %s", create_tag, exc)
+        found = []
+    if not found:
         await _purge_create(client, create_tag)
         return
     for sandbox in found:
