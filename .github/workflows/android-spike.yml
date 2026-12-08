@@ -1,0 +1,52 @@
+name: Android emulator spike
+
+# Does the pinned Android emulator boot under KVM on a hosted x64 runner, and how fast: cold boots, snapshot
+# boots and reloads, screenshot capture, and the disk it takes. Runs only on the spike branch.
+on:
+  push:
+    branches: [michaelzheng/fd-6946-a0a-android-spike-the-android-emulator]
+    paths: [spike/android/**, .github/workflows/android-spike.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: The host
+        run: |
+          nproc; free -g; df -h / /mnt
+          lscpu | grep -E 'Model name|Virtualization|Hypervisor'
+          ls -l /dev/kvm
+      - name: Let the emulator open /dev/kvm
+        run: sudo chmod 666 /dev/kvm
+      - name: Install the pinned SDK pieces and write the AVD
+        run: |
+          sudo mkdir -p /opt/a0a/scripts /opt/a0a/results
+          sudo cp spike/android/* /opt/a0a/scripts/
+          start=$(date +%s)
+          sudo bash /opt/a0a/scripts/setup_sdk.sh
+          echo "setup took $(( $(date +%s) - start ))s"
+          sudo du -sh /opt/android-sdk /opt/a0a/downloads
+          df -h /
+      - name: Cold boots
+        run: sudo -E bash /opt/a0a/scripts/boot_loop.sh 20 swiftshader_indirect
+      - name: Snapshot boots and reloads
+        run: sudo -E bash /opt/a0a/scripts/snapshot_test.sh 20 swiftshader_indirect
+      - name: Screenshots
+        run: sudo -E bash /opt/a0a/scripts/shot_test.sh 50 swiftshader_indirect
+      - name: Disk at the end
+        if: always()
+        run: |
+          sudo du -sh /opt/android-home/avd/device.avd /opt/android-home/avd/device.avd/snapshots/clean || true
+          df -h /
+      - name: Results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-spike-results
+          path: /opt/a0a/results
