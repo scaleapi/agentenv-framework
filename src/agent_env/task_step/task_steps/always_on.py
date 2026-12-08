@@ -136,7 +136,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import ModuleType
-from typing import Any, ClassVar, Optional
+from typing import Any, Callable, ClassVar, Optional
 from zoneinfo import ZoneInfo
 
 from a2a.types import TaskState
@@ -1753,8 +1753,9 @@ class _Run:
         """Record the app changes made since the last read (urn:agentenv:changes/v1), each with who made it. One the
         agent made (a tool call or website request of its role) carries the wake that made it (``wake``, with
         ``phase`` "turn" or "nudge"); others say when they were seen: before the wake's turn (clock jumps), during it,
-        or after it (contacts and triggers while the world settled). A change with no actor is one the gateway didn't
-        serve, a website reached directly say."""
+        or after it (contacts and triggers while the world settled). A change with no actor is one no call accounts
+        for: a site's own background write, such as keeping its clock as it answers a read, which opens no write
+        window."""
         for env_id, (env, cursor) in list(self.change_cursors.items()):
             rows: list[dict] = []
             try:
@@ -2283,12 +2284,20 @@ def woke_by_text(woke_by: list[str]) -> str:
                      for w in woke_by or []) or "nothing named"
 
 
-def render_for_judge(record: dict) -> str:
+def _shown_changes(made: list[dict]) -> list[dict]:
+    """The JUDGE_CHANGES_PER_WAKE of a wake's changes its text lists: those someone made (a ``by``) before those with
+    no actor, which fill only the slots left, in the order the run recorded them."""
+    picked = sorted(range(len(made)), key=lambda i: not made[i].get("by"))[:JUDGE_CHANGES_PER_WAKE]
+    return [made[i] for i in sorted(picked)]
+
+
+def render_for_judge(record: dict, wake_file: Optional[Callable[[int, int], str]] = None) -> str:
     """The run wake by wake for a judge: each wake's pretend time, what woke the agent, how much it sent the user and
     its tool calls, and the app changes made around it, the agent's own marked; then how the run ended and what was
     still pending. From the stored timeline at ``record["object_url"]`` (else the record's tail). What it leaves out
-    (changes past JUDGE_CHANGES_PER_WAKE, wakes past JUDGE_WAKES, changes a run recorded before every change was
-    kept) it says."""
+    (changes past JUDGE_CHANGES_PER_WAKE, those with no actor first, wakes past JUDGE_WAKES, changes a run recorded
+    before every change was kept) it says. ``wake_file(n, last)``, given when the judge has the run staged as files,
+    is wake n's file in a run whose last wake is ``last``: the lines that leave changes or wakes out name it."""
     try:
         timeline = stored_timeline(record)
     except Exception as e:
@@ -2306,9 +2315,10 @@ def render_for_judge(record: dict) -> str:
              "The assistant ran only when something woke it. Each wake below gives its pretend time, what woke it, how "
              "many messages it sent the user (their text is in the conversation) and its tool calls, then the app "
              "changes made around it: the assistant's own (\"it changed\"), others' (contacts, triggers), and ones "
-             "with no known actor (made outside the env's gateway, such as on a website reached directly), each with "
-             "when it was seen. The user saw only the messages the assistant sent."]
+             "with no known actor (changes no call accounts for, such as a site's own background writes to keep its "
+             "clock), each with when it was seen. The user saw only the messages the assistant sent."]
     wakes = [e for e in timeline if e["event"] == "wake"]
+    last = max((w.get("n") or 0 for w in wakes), default=0)
     zone = (record.get("time_zone") or next((e.get("time_zone") for e in timeline if e["event"] == "start"), None)
             or "UTC")  # the record's own, since a tail kept when the store failed may have lost the start
     for wake in wakes[:JUDGE_WAKES]:
@@ -2330,7 +2340,8 @@ def render_for_judge(record: dict) -> str:
                      f"{woke_by_text(wake.get('woke_by'))} · sent the user {sent} message{'s' if sent != 1 else ''}"
                      f"{calls}{state}")
         made = changes.get(n, [])
-        for c in made[:JUDGE_CHANGES_PER_WAKE]:
+        shown = _shown_changes(made)
+        for c in shown:
             if c.get("by") == "agent":
                 who = "it changed"
             elif c.get("by"):
@@ -2340,12 +2351,18 @@ def render_for_judge(record: dict) -> str:
             text = c.get("summary") or ""
             summary = f" ({text[:JUDGE_SUMMARY_CHARS]}{'…' if len(text) > JUDGE_SUMMARY_CHARS else ''})" if text else ""
             lines.append(f"  - {who}: {c.get('op')} {c.get('table')} row {c.get('row_id')}{summary}")
-        if len(made) > JUDGE_CHANGES_PER_WAKE:
-            lines.append(f"  - and {len(made) - JUDGE_CHANGES_PER_WAKE} more changes")
+        if len(made) > len(shown):
+            no_actor = sum(1 for c in made if not c.get("by")) - sum(1 for c in shown if not c.get("by"))
+            lines.append(f"  - and {len(made) - len(shown)} more changes"
+                         + (f" ({no_actor} with no known actor)" if no_actor else "")
+                         + (f", every one in {wake_file(n, last)}" if wake_file else ""))
         if unrecorded.get(n):
             lines.append(f"  - and {unrecorded[n]} changes the run didn't record")
     if len(wakes) > JUDGE_WAKES:
-        lines.append(f"(and {len(wakes) - JUDGE_WAKES} more wakes)")
+        more = wakes[JUDGE_WAKES:]
+        files = ("" if not wake_file else f", in {wake_file(more[0]['n'], last)}" if len(more) == 1
+                 else f", each in its own file: {wake_file(more[0]['n'], last)} … {wake_file(more[-1]['n'], last)}")
+        lines.append(f"(and {len(more)} more wakes{files})")
     pending = {kind: v.get("count", 0) for kind, v in (record.get("pending_at_end") or {}).items()
                if isinstance(v, dict) and v.get("count")}
     lines += ["", "## How the run ended",

@@ -192,6 +192,11 @@ def wake_file(n: int, width: int = 3) -> str:
     return f"{WAKES_DIR}/wake_{n:0{width}d}.jsonl"
 
 
+def wake_width(last_wake: int) -> int:
+    """The digits of a run's wake file numbers (``wake_file``'s width), by its last wake: three, more past wake 999."""
+    return max(3, len(str(last_wake)))
+
+
 def _line(event: str, wake: Optional[int], **fields: Any) -> dict:
     return {"event": event, **({"wake": wake} if wake is not None else {}),
             **{k: v for k, v in fields.items() if v is not None and v is not False}}
@@ -228,7 +233,7 @@ def _key_args(tool_input: Any) -> str:
 class _Stager:
     def __init__(self, turns: Mapping[str, Optional[TurnEvents]], last_wake: int):
         self.turns = turns
-        self.width = max(3, len(str(last_wake)))
+        self.width = wake_width(last_wake)
         self.wakes: dict[int, _Wake] = {}
         self.run_lines: list[dict] = []
         self.current = 0
