@@ -33,7 +33,7 @@ from cwsandbox import (
 )
 
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
-from agent_env.attribution import Attribution
+from agent_env.attribution import PIPELINE_STEP_KEY, Attribution
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
 from agent_env.providers.sandbox_providers.coreweave.sandbox import (
@@ -112,6 +112,16 @@ def sandbox_tags(attribution: Attribution, create_tag: str) -> list[str]:
     tags = [SANDBOX_TAG, create_tag]
     tags += [tag for key in sorted(attribution) if (tag := _tag(f"{key}.{attribution[key]}"))]
     return list(dict.fromkeys(tags))
+
+
+def sandbox_display_name(mode: str, attribution: Attribution, suffix: str, image: str | None = None) -> str:
+    """The sandbox's name in the console: its mode; the pipeline step that made it, else the short name of the
+    ``image`` it runs, without registry, tag or digest; and the create's unique suffix, since the Sandbox API refuses a
+    name another active sandbox holds."""
+    what = _tag(attribution.get(PIPELINE_STEP_KEY, "").rpartition("/")[2])
+    if not what and image:
+        what = _tag(image.partition("@")[0].rpartition("/")[2].partition(":")[0])
+    return "-".join(part for part in (SANDBOX_TAG, mode, what, suffix) if part)
 
 
 def services(ports: list[int]) -> list[Service]:
@@ -379,6 +389,7 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             timeout=timeout,
             attribution=attribution,
             network_policy=network_policy,
+            image=image,
             # A single container's spec, not the SDK's single-container arguments, which would replace an unset command
             # with its own default: the image's entrypoint and command must run.
             containers=[Container(image=image, environment_variables=dict(env), resources=resources(cpu, memory))],
@@ -411,10 +422,11 @@ class CoreWeaveSandboxProvider(SandboxProvider):
         attribution: Attribution | None,
         network_policy: NetworkPolicy | None,
         ready: Callable[[Any], Awaitable[None]] | None = None,
+        image: str | None = None,
         **spec: Any,
     ) -> Any:
         """Create a sandbox from ``spec``, wait for it to run and for ``ready``, and wrap it in ``adapter``; one whose
-        create fails or is cancelled is deleted before this ends."""
+        create fails or is cancelled is deleted before this ends. ``image``, the one a container runs, names it."""
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
             raise ValueError("timeout must be a positive integer number of seconds")
         effective_policy = self.effective_network_policy(network_policy)
@@ -428,12 +440,14 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             for key, value in apply_default_attribution(dict(attribution or {})).items()
             if value is not None
         }
-        create_tag = f"{SANDBOX_TAG}-{uuid.uuid4().hex[:12]}"
+        suffix = uuid.uuid4().hex[:12]
+        create_tag = f"{SANDBOX_TAG}-{suffix}"
         raw = self._client.sandbox_cls(
             auth=self._client.auth,
             base_url=self._client.base_url,
             max_lifetime_seconds=timeout,
             tags=sandbox_tags(metadata, create_tag),
+            display_name=sandbox_display_name(adapter.mode, metadata, suffix, image),
             runner_ids=self._runner_ids,
             placement_mode=self._placement_mode,
             placement_spillover=self._placement_spillover,

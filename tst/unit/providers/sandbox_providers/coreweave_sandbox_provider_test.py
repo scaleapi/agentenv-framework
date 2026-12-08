@@ -9,6 +9,7 @@ import cwsandbox
 import pytest
 from cwsandbox import CidrBlock, EgressRule, EndpointAuth, EndpointKind, SandboxFailedError, SandboxStatus
 from cwsandbox import ServiceVisibility
+from cwsandbox._sandbox import _validate_display_name
 
 from agent_env.config.errors import ConfigError
 from agent_env.providers.sandbox_providers.coreweave import provider as provider_module
@@ -22,6 +23,7 @@ from agent_env.providers.sandbox_providers.coreweave.provider import (
     auth_headers,
     docker_disk_gb,
     resources,
+    sandbox_display_name,
     sandbox_tags,
 )
 from agent_env.providers.sandbox_providers.coreweave.sandbox import CoreWeaveContainerSandbox, CoreWeaveSandbox
@@ -148,6 +150,39 @@ def test_dockers_disk_has_a_floor():
     assert docker_disk_gb(40.2) == 41
 
 
+@pytest.mark.parametrize(("mode", "attribution", "name"), [
+    ("vm", {}, "agentenv-vm-0123456789ab"),
+    ("container", {"run_id": "r1"}, "agentenv-container-0123456789ab"),
+    ("container", {"pipeline_step": "@local/agentenv-framework/examples/hello/hello_box"},
+     "agentenv-container-hello_box-0123456789ab"),
+    ("vm", {"pipeline_step": "task: one\\two_deploy env\n"}, "agentenv-vm-task-one-two_deploy-env-0123456789ab"),
+])
+def test_a_sandbox_is_named_by_its_mode_and_the_step_that_made_it(mode, attribution, name):
+    assert sandbox_display_name(mode, attribution, "0123456789ab") == name
+
+
+@pytest.mark.parametrize(("image", "short"), [
+    ("ghcr.io/org/postgres:16-alpine@sha256:" + "a" * 64, "postgres"),
+    ("localhost:5000/team/agent", "agent"),
+    ("busybox:latest", "busybox"),
+    ("registry.example/a/b/c@sha256:" + "b" * 64, "c"),
+    ("registry.example/Agent+Tools:1", "Agent-Tools"),
+])
+def test_a_container_no_step_made_is_named_by_its_images_short_name(image, short):
+    assert sandbox_display_name("container", {}, "0123456789ab", image) == f"agentenv-container-{short}-0123456789ab"
+    assert sandbox_display_name("container", {"pipeline_step": "t_deploy"}, "0123456789ab", image) == (
+        "agentenv-container-t_deploy-0123456789ab")
+
+
+@pytest.mark.parametrize("step", ["x" * 300, "/".join(["a"] * 50), "\u00e9\u00e8" * 100, ":::",
+                                  "12345678-1234-1234-1234-123456789abc"])
+def test_a_sandbox_name_keeps_to_the_sdks_naming_rules(step):
+    for name in (sandbox_display_name("container", {"pipeline_step": step}, "0123456789ab"),
+                 sandbox_display_name("container", {}, "0123456789ab", f"registry.example/{step}:1")):
+        assert _validate_display_name(name) == name
+        assert len(name.encode()) <= 128 and name.endswith("-0123456789ab")
+
+
 def test_tags_are_slugged_into_coreweaves_alphabet_and_length():
     tags = sandbox_tags({"run_id": "run 1/2", "pipeline_step": "deploy:" + "x" * 80}, "agentenv-abc")
     assert tags[:3] == [SANDBOX_TAG, "agentenv-abc", "pipeline_step.deploy-" + "x" * 38]
@@ -181,6 +216,7 @@ async def test_create_vm_makes_a_privileged_docker_host_with_https_endpoints(san
     assert kwargs["auth"].headers == {"Authorization": "Bearer cw_test"}
     assert kwargs["tags"][0] == SANDBOX_TAG and kwargs["tags"][1].startswith(f"{SANDBOX_TAG}-")
     assert "run_id.r1" in kwargs["tags"]
+    assert kwargs["display_name"] == "agentenv-vm-" + kwargs["tags"][1].removeprefix(f"{SANDBOX_TAG}-")
     assert (kwargs["placement_spillover"], kwargs["create_retry_budget_seconds"]) == (None, None)
     services = kwargs["services"]
     assert [service.port for service in services] == [8080, 9000]
@@ -253,6 +289,40 @@ async def test_the_sdk_takes_capacity_retries_and_spillover(sandbox_cls):
     await provider.create_container(image_name="registry.example/agent:1", port=8000, env={})
     real = cwsandbox.Sandbox(**sandbox_cls.server.created[0].kwargs)
     assert (real._placement_spillover, real._create_retry_budget_seconds) == ("cks_then_serverless", 90)
+
+
+@pytest.mark.asyncio
+async def test_the_sdk_sends_the_sandboxs_name(sandbox_cls):
+    await _provider(sandbox_cls).create_container(image_name="registry.example/agent:1", port=8000, env={},
+                                                  attribution={"pipeline_step": "@local/x/tasks/solve_deploy_agent"})
+    kwargs = sandbox_cls.server.created[0].kwargs
+    real = cwsandbox.Sandbox(**kwargs)
+    request = real._build_create_request(request_id="r", start_kwargs=dict(real._start_kwargs))
+    suffix = kwargs["tags"][1].removeprefix(f"{SANDBOX_TAG}-")
+    assert request.sandbox.display_name == f"agentenv-container-solve_deploy_agent-{suffix}"
+
+
+@pytest.mark.asyncio
+async def test_a_container_no_step_made_is_named_by_the_image_it_runs(sandbox_cls):
+    provider = _provider(sandbox_cls)
+    name, digest = "registry.example/agent:1", "sha256:" + "a" * 64
+    await provider.prepare_image(SimpleNamespace(image_name=name, image_digest=digest, pinned_name=f"{name}@{digest}"))
+    await provider.create_sandbox(image_name=name, port=8000, env={})
+    kwargs = sandbox_cls.server.created[0].kwargs
+    assert kwargs["containers"][0].image == f"{name}@{digest}"
+    assert kwargs["display_name"] == "agentenv-container-agent-" + kwargs["tags"][1].removeprefix(f"{SANDBOX_TAG}-")
+
+
+@pytest.mark.asyncio
+async def test_each_create_names_its_sandbox_anew(sandbox_cls):
+    """The Sandbox API refuses a name another active sandbox holds, so a step that makes two sandboxes, or makes one
+    again, never collides with itself."""
+    provider = _provider(sandbox_cls)
+    attribution = {"pipeline_step": "t_deploy_env"}
+    for _ in range(2):
+        await provider.create_container(image_name="registry.example/a:1", port=8000, env={}, attribution=attribution)
+    names = [raw.kwargs["display_name"] for raw in sandbox_cls.server.created]
+    assert len(set(names)) == 2 and all(name.startswith("agentenv-container-t_deploy_env-") for name in names)
 
 
 @pytest.mark.asyncio
