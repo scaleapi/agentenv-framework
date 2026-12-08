@@ -71,6 +71,7 @@ from agent_env.task_step.task_steps.always_on import (
     ended_on_infra_failure,
     render_for_judge,
     stored_timeline,
+    unreadable_run,
 )
 from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, ended_on_agent_failure
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
@@ -250,6 +251,21 @@ _CONTEXT_LOSS_RUN: ContextVar[Optional[_ContextLoss]] = ContextVar("always_on_co
 # Where the run being graded is staged in its judge's sandbox: chosen before its prompt is built, so the run wake by
 # wake can name its files, and shared by each sample's judge, each in a sandbox of its own.
 _STAGED_AT: ContextVar[Optional[str]] = ContextVar("always_on_staged_at", default=None)
+# The run's stored timeline, by its url, read once per graded run: its prompt and each sample's staging see the same
+# timeline, or the same failure, so the wake files the prompt names are the ones staged.
+_TIMELINES: ContextVar[Optional[dict[str, "asyncio.Future[list[dict]]"]]] = ContextVar("always_on_timelines",
+                                                                                       default=None)
+
+
+async def _stored_timeline(record: dict) -> list[dict]:
+    """``stored_timeline``, read once per graded run (``_TIMELINES``): a later call gets the first read's timeline, or
+    its error."""
+    reads, url = _TIMELINES.get(), record.get("object_url")
+    if reads is None or not url:
+        return await asyncio.to_thread(stored_timeline, record)
+    if url not in reads:
+        reads[url] = asyncio.ensure_future(asyncio.to_thread(stored_timeline, record))
+    return await asyncio.shield(reads[url])
 
 
 class UngradableRunError(RuntimeError):
@@ -381,9 +397,11 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         loss = _ContextLoss()
         token = _CONTEXT_LOSS_RUN.set(loss)
         staged_at = _STAGED_AT.set(f"{STAGING_DIR}/{uuid.uuid4().hex[:12]}")
+        reads = _TIMELINES.set({})
         try:
             verdict = await super()._judged(context)
         finally:
+            _TIMELINES.reset(reads)
             _STAGED_AT.reset(staged_at)
             _CONTEXT_LOSS_RUN.reset(token)
         output = dict(verdict.output)
@@ -493,10 +511,15 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         """The run wake by wake, from the always_on step's record of it. With use_trajectory, a run staged from its
         stored timeline has the lines that leave changes or wakes out name the wake file that holds them."""
         record = self._record(context, prompt_response)
+        try:
+            timeline = await _stored_timeline(record)
+        except Exception as e:
+            return [unreadable_run(e)]  # and its staging, reading the same failure, stages it by position
         root = _STAGED_AT.get()
         staged = bool(self.use_trajectory and root and record.get("object_url"))  # else staged by position, or not
         return [await asyncio.to_thread(
-            render_for_judge, record, (lambda n, last: f"{root}/{wake_file(n, wake_width(last))}") if staged else None)]
+            render_for_judge, record, (lambda n, last: f"{root}/{wake_file(n, wake_width(last))}") if staged else None,
+            timeline)]
 
     async def stage_trajectory(self, context: TaskStepContext, prompt_response: PromptResponse,
                                run_context: Optional[Run], sandbox: Any,
@@ -514,7 +537,7 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
                            "instead", self.verifier_id)
         else:
             try:
-                timeline = await asyncio.to_thread(stored_timeline, record)
+                timeline = await _stored_timeline(record)
             except Exception as e:
                 logger.warning("Verifier '%s': the always_on run's timeline could not be read (%s: %s); its turns are "
                                "staged by position instead", self.verifier_id, type(e).__name__, e)

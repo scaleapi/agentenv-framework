@@ -23,6 +23,7 @@ from agent_env.task_step.context import DeployedAgent, PromptResponse, TaskStepC
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.task_steps.verifiers import is_rubrics_verifier
+from agent_env.task_step.task_steps.verifiers import always_on_agent_verifier as aov
 from agent_env.task_step.task_steps.verifiers.always_on_agent_verifier import (
     AlwaysOnAgentVerifier,
     UngradableRunError,
@@ -220,7 +221,7 @@ def test_a_wake_lists_the_changes_someone_made_before_those_with_no_actor_in_the
         "INSERT messaging.messages row c181c35f12a345f68c4066c04f62cf0d",
         "INSERT messaging.world_events row 60b3fae23a99455d930ed4a9558c2156",
         "INSERT porchbite.carts row 2", "INSERT porchbite.cart_items row 5"]
-    assert wake[-1] == "  - and 1 more changes (1 with no known actor)"
+    assert wake[-1] == "  - and 1 more change (1 with no known actor)"
 
 
 # ---- refused when the task loads -------------------------------------------------------------------------------------
@@ -451,9 +452,9 @@ async def test_a_staged_run_s_wake_by_wake_names_the_wake_file_that_holds_what_i
 
     [root] = {path.split("/")[3] for path in sandbox.files}
     base = f"/tmp/always_on_run/{root}"
-    assert f"  - and 1 more changes (1 with no known actor), every one in {base}/wakes/wake_002.jsonl\n" \
+    assert f"  - and 1 more change (1 with no known actor), every one in {base}/wakes/wake_002.jsonl\n" \
            in captured["prompt"]
-    assert f"\n(and 1 more wakes, in {base}/wakes/wake_004.jsonl)\n" in captured["prompt"]
+    assert f"\n(and 1 more wake, in {base}/wakes/wake_004.jsonl)\n" in captured["prompt"]
     wake_2 = [json.loads(line) for line in sandbox.files[f"{base}/wakes/wake_002.jsonl"].splitlines()]
     assert [line["table"] for line in wake_2 if line["event"] == "app_change"].count("porchbite.universe_clock") == 1
     assert sum(1 for line in wake_2 if line["event"] == "app_change") == 6
@@ -462,8 +463,50 @@ async def test_a_staged_run_s_wake_by_wake_names_the_wake_file_that_holds_what_i
     plain = _verifier()
     told = _capture(monkeypatch, plain)
     await plain.execute(ctx)
-    assert "  - and 1 more changes (1 with no known actor)\n" in told["prompt"]
-    assert "(and 1 more wakes)" in told["prompt"] and "every one in" not in told["prompt"]
+    assert "  - and 1 more change (1 with no known actor)\n" in told["prompt"]
+    assert "(and 1 more wake)" in told["prompt"] and "every one in" not in told["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_the_prompt_and_the_staging_share_one_read_of_the_stored_timeline(monkeypatch):
+    """The object store answers the prompt's read of the run and is gone by the time the run is staged: the staging
+    uses that same read, so the wake file the prompt names holds the change it leaves out, not a turn staged by
+    position with no app changes in it."""
+    monkeypatch.setattr(ao, "JUDGE_CHANGES_PER_WAKE", 5)
+    ctx, sandbox, sources = _staged_run(monkeypatch)
+    stored, reads = aov.stored_timeline, []
+
+    def store_goes_down(record):
+        reads.append(record["object_url"])
+        if len(reads) > 1:
+            raise ConnectionError("the object store stopped answering")
+        return stored(record)
+
+    monkeypatch.setattr(aov, "stored_timeline", store_goes_down)
+    verifier = _verifier(use_agent_judge=True, use_trajectory=True, agent_name="judge")
+    captured = _agent_judge(monkeypatch, verifier, sources)
+
+    await verifier.execute(ctx)
+
+    [root] = {path.split("/")[3] for path in sandbox.files}
+    named = f"/tmp/always_on_run/{root}/wakes/wake_002.jsonl"
+    assert f"  - and 1 more change, every one in {named}\n" in captured["prompt"]
+    assert sum(1 for line in sandbox.files[named].splitlines() if json.loads(line)["event"] == "app_change") == 6
+    assert "This run kept no timeline" not in captured["prompt"]
+    assert len(reads) == 1
+
+
+def test_a_change_summary_with_line_breaks_stays_on_its_change_s_line():
+    """A summary that holds line breaks (a drop-off note of two paragraphs) is listed on its change's one line, so its
+    second paragraph never reads as a line of the run's own."""
+    stored = json.loads((RECORDED / "always_on_timeline.json").read_text())
+    cart = next(c for e in stored["timeline"] if e["event"] == "app_changes" and e["wake"] == 3
+                for c in e["changes"] if c["table"] == "porchbite.carts")
+    cart["summary"] += ", dropoff_note: NULL -> 'Gate code 4417\n\nLeave it at the side door'"
+    text = ao.render_for_judge(_as_tail(stored))
+    assert ("  - it changed: UPDATE porchbite.carts row 2 (scheduled_for: NULL -> '2026-11-06T19:30:00', "
+            "dropoff_note: NULL -> 'Gate code 4417 Leave it at the side door')\n") in text
+    assert "\nLeave it at the side door" not in text
 
 
 @pytest.mark.asyncio

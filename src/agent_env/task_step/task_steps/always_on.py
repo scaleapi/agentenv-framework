@@ -2291,17 +2291,29 @@ def _shown_changes(made: list[dict]) -> list[dict]:
     return [made[i] for i in sorted(picked)]
 
 
-def render_for_judge(record: dict, wake_file: Optional[Callable[[int, int], str]] = None) -> str:
+def unreadable_run(error: Exception) -> str:
+    """The run wake by wake when its stored timeline can't be read."""
+    return f"## The run, wake by wake\n(The run's record could not be read: {type(error).__name__}: {error})"
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def render_for_judge(record: dict, wake_file: Optional[Callable[[int, int], str]] = None,
+                     timeline: Optional[list[dict]] = None) -> str:
     """The run wake by wake for a judge: each wake's pretend time, what woke the agent, how much it sent the user and
     its tool calls, and the app changes made around it, the agent's own marked; then how the run ended and what was
     still pending. From the stored timeline at ``record["object_url"]`` (else the record's tail). What it leaves out
     (changes past JUDGE_CHANGES_PER_WAKE, those with no actor first, wakes past JUDGE_WAKES, changes a run recorded
     before every change was kept) it says. ``wake_file(n, last)``, given when the judge has the run staged as files,
-    is wake n's file in a run whose last wake is ``last``: the lines that leave changes or wakes out name it."""
-    try:
-        timeline = stored_timeline(record)
-    except Exception as e:
-        return f"## The run, wake by wake\n(The run's record could not be read: {type(e).__name__}: {e})"
+    is wake n's file in a run whose last wake is ``last``: the lines that leave changes or wakes out name it.
+    ``timeline``, given when the caller has read it already, is used in place of reading it."""
+    if timeline is None:
+        try:
+            timeline = stored_timeline(record)
+        except Exception as e:
+            return unreadable_run(e)
     turns = {e["n"]: e for e in timeline if e["event"] == "agent_turn_end"}
     nudges = {e["wake"]: e for e in timeline if e["event"] == "nudge"}
     failures = {e["wake"]: e for e in timeline if e["event"] == "turn_failed"}
@@ -2348,21 +2360,21 @@ def render_for_judge(record: dict, wake_file: Optional[Callable[[int, int], str]
                 who = f"{_actor(c)} changed ({c.get('phase')})"
             else:
                 who = f"no known actor changed ({c.get('phase')})"
-            text = c.get("summary") or ""
+            text = " ".join((c.get("summary") or "").split())  # one line, whatever breaks the summary holds
             summary = f" ({text[:JUDGE_SUMMARY_CHARS]}{'…' if len(text) > JUDGE_SUMMARY_CHARS else ''})" if text else ""
             lines.append(f"  - {who}: {c.get('op')} {c.get('table')} row {c.get('row_id')}{summary}")
         if len(made) > len(shown):
             no_actor = sum(1 for c in made if not c.get("by")) - sum(1 for c in shown if not c.get("by"))
-            lines.append(f"  - and {len(made) - len(shown)} more changes"
+            lines.append(f"  - and {_plural(len(made) - len(shown), 'more change')}"
                          + (f" ({no_actor} with no known actor)" if no_actor else "")
                          + (f", every one in {wake_file(n, last)}" if wake_file else ""))
         if unrecorded.get(n):
-            lines.append(f"  - and {unrecorded[n]} changes the run didn't record")
+            lines.append(f"  - and {_plural(unrecorded[n], 'change')} the run didn't record")
     if len(wakes) > JUDGE_WAKES:
         more = wakes[JUDGE_WAKES:]
         files = ("" if not wake_file else f", in {wake_file(more[0]['n'], last)}" if len(more) == 1
                  else f", each in its own file: {wake_file(more[0]['n'], last)} … {wake_file(more[-1]['n'], last)}")
-        lines.append(f"(and {len(more)} more wakes{files})")
+        lines.append(f"(and {_plural(len(more), 'more wake')}{files})")
     pending = {kind: v.get("count", 0) for kind, v in (record.get("pending_at_end") or {}).items()
                if isinstance(v, dict) and v.get("count")}
     lines += ["", "## How the run ended",
