@@ -454,13 +454,17 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             **spec,
         )
         await self._start(raw, create_tag)
-        applied = policy_from_egress(raw.effective_egress)
+        applied = policy_from_egress(raw.effective_egress, raw.effective_dns_egress)
         if applied is None:
             logger.warning("CoreWeave sandbox %s reports egress rules agent-env can't represent; its network policy "
                            "is recorded as unknown", raw.sandbox_id)
         sandbox = adapter(raw, client=self._client, tunnel_urls=tunnel_urls(raw), network_policy=applied,
                           command_timeout=timeout)
         try:
+            if effective_policy.closed and applied != effective_policy:
+                raise NetworkPolicyUnsupportedError(
+                    f"CoreWeave sandbox {raw.sandbox_id} did not confirm a closed network including DNS"
+                )
             if missing := [port for port in ports if port not in sandbox.tunnel_urls]:
                 raise RuntimeError(f"CoreWeave sandbox {sandbox.sandbox_id} has no endpoint for port(s) {missing}")
             logger.info("CoreWeave sandbox started: sandbox_id=%s mode=%s runner=%s ports=%s attribution=%s",
@@ -503,7 +507,7 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             raw,
             client=self._client,
             tunnel_urls=tunnel_urls(raw),
-            network_policy=policy_from_egress(raw.effective_egress),
+            network_policy=policy_from_egress(raw.effective_egress, raw.effective_dns_egress),
             command_timeout=_RECONNECT_COMMAND_TIMEOUT_SEC,
         )
 

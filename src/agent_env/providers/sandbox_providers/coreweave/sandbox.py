@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 import httpx
 from cwsandbox import (
+    DNSEgressMode,
     EgressRule,
     NetworkOptions,
     SandboxError,
@@ -148,10 +149,10 @@ def network_options(policy: NetworkPolicy) -> NetworkOptions | None:
         if (cidr := _cidr_or_none(entry)) is None:
             raise ValueError(f"{entry!r} is not a CIDR")
         rules.append(EgressRule(cidr=cidr))
-    return NetworkOptions(egress=rules) if rules else NetworkOptions(deny_egress=True)
+    return NetworkOptions(egress=rules) if rules else NetworkOptions(deny_egress=True, dns_egress=DNSEgressMode.DENY)
 
 
-def policy_from_egress(rules: Iterable[Any]) -> NetworkPolicy | None:
+def policy_from_egress(rules: Iterable[Any], dns: DNSEgressMode | None) -> NetworkPolicy | None:
     """The policy a sandbox's effective egress rules apply, or None for rules agent-env can't represent. A rule for
     every destination, or for all of IPv4 with private ranges carved out (a runner's default), is allow-all: no
     sandbox off this machine reaches those ranges anyway."""
@@ -170,6 +171,8 @@ def policy_from_egress(rules: Iterable[Any]) -> NetworkPolicy | None:
         if rule.cidr.except_cidrs:
             return None
         cidrs.append(rule.cidr.cidr)
+    if not hosts and not cidrs and dns != DNSEgressMode.DENY:
+        return None
     return NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=tuple(hosts), allow_cidrs=tuple(cidrs))
 
 

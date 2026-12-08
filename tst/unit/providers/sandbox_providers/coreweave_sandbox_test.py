@@ -12,6 +12,7 @@ from cwsandbox import (
     CidrBlock,
     Container,
     ContainerStatus,
+    DNSEgressMode,
     EgressRule,
     SandboxError,
     SandboxExecutionError,
@@ -219,12 +220,15 @@ def test_network_options_for_allow_all_leaves_the_runner_default():
 
 
 def test_network_options_for_an_empty_allowlist_denies_all_egress():
-    assert network_options(NetworkPolicy(mode=ALLOWLIST)).deny_egress is True
+    options = network_options(NetworkPolicy(mode=ALLOWLIST))
+    assert options.deny_egress is True
+    assert options.dns_egress == DNSEgressMode.DENY
 
 
 def test_network_options_split_hostnames_from_addresses_and_ranges():
     options = network_options(NetworkPolicy(mode=ALLOWLIST, allow_hosts=("pypi.org", "*.vercel.run", "10.1.2.3"),
                                             allow_cidrs=("1.1.1.0/24",)))
+    assert options.dns_egress is None
     assert [(rule.dns_name, rule.cidr.cidr if rule.cidr else None) for rule in options.egress] == [
         ("pypi.org", None), ("*.vercel.run", None), (None, "10.1.2.3/32"), (None, "1.1.1.0/24"),
     ]
@@ -243,7 +247,7 @@ def test_network_options_refuse_an_entry_coreweave_cannot_take(policy):
 @pytest.mark.parametrize(("rules", "policy"), [
     ((EgressRule(any=True),), NetworkPolicy()),
     ((EgressRule(cidr=CidrBlock(cidr="0.0.0.0/0", except_cidrs=("10.0.0.0/8",))),), NetworkPolicy()),
-    ((), NetworkPolicy(mode=ALLOWLIST)),
+    ((), None),
     ((EgressRule(dns_name="pypi.org"), EgressRule(cidr="1.1.1.0/24")),
      NetworkPolicy(mode=ALLOWLIST, allow_hosts=("pypi.org",), allow_cidrs=("1.1.1.0/24",))),
     ((EgressRule(tenant=TenantScope.SAME_ORG),), None),
@@ -251,12 +255,12 @@ def test_network_options_refuse_an_entry_coreweave_cannot_take(policy):
     ((EgressRule(cidr=CidrBlock(cidr="1.0.0.0/8", except_cidrs=("1.1.0.0/16",))),), None),
 ])
 def test_policy_from_egress(rules, policy):
-    assert policy_from_egress(rules) == policy
+    assert policy_from_egress(rules, None) == policy
 
 
 def test_policy_from_egress_reads_back_what_network_options_sends():
     policy = NetworkPolicy(mode=ALLOWLIST, allow_hosts=("pypi.org",), allow_cidrs=("1.1.1.0/24",))
-    assert policy_from_egress(network_options(policy).egress) == policy
+    assert policy_from_egress(network_options(policy).egress, None) == policy
 
 
 @pytest.mark.parametrize(("policy", "url", "allowed"), [

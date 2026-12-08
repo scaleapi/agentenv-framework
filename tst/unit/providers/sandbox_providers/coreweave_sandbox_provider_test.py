@@ -561,6 +561,31 @@ async def test_a_port_without_an_endpoint_fails_the_create_and_deletes_the_sandb
 
 
 @pytest.mark.asyncio
+async def test_closed_network_requires_confirmed_dns_denial_on_create_and_reconnect(sandbox_cls, monkeypatch):
+    monkeypatch.setattr("agent_env.providers.sandbox_providers.sandbox_provider.all_sandbox_egress_hosts", lambda: ())
+    provider = _provider(sandbox_cls)
+    policy = NetworkPolicy(mode=ALLOWLIST)
+    args = dict(image_name="busybox", port=8000, env={}, network_policy=policy)
+    sandbox = await provider.create_container(**args)
+    assert sandbox.network_policy == (await provider.get_sandbox(sandbox.sandbox_id)).network_policy == policy
+
+    # An older sandbox may have an empty egress list while still allowing DNS.
+    raw = sandbox_cls.server.created[0]
+    raw.effective_dns_egress = None
+    assert (await provider.get_sandbox(sandbox.sandbox_id)).network_policy is None
+
+    start = sandbox_cls.start
+    async def start_without_dns(self):
+        await start(self)
+        self.effective_dns_egress = cwsandbox.DNSEgressMode.ALLOW
+
+    monkeypatch.setattr(sandbox_cls, "start", start_without_dns)
+    with pytest.raises(NetworkPolicyUnsupportedError, match="including DNS"):
+        await provider.create_container(**args)
+    assert sandbox_cls.server.deleted == ["sb-2"]
+
+
+@pytest.mark.asyncio
 async def test_exposed_port_domains_join_later_allowlists(sandbox_cls):
     """A restricted agent must reach an environment another CoreWeave sandbox serves."""
     provider = _provider(sandbox_cls)

@@ -108,6 +108,7 @@ class FakeSandbox:
         self.runner_id = "runner-a"
         self.status = SandboxStatus.RUNNING
         self.effective_egress = DEFAULT_EGRESS if kwargs.get("network") is None else self._egress(kwargs["network"])
+        self.effective_dns_egress = kwargs["network"].dns_egress if kwargs.get("network") else None
         self.service_endpoints = tuple(
             HttpsEndpointStatus(port=service.port, name="", kind=EndpointKind.HTTPS, auth=EndpointAuth.OPEN,
                                 url=f"https://{service.port}-x.r1abc.ep1.cwsandbox.test", request_timeout_seconds=900)
