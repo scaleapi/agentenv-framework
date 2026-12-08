@@ -35,7 +35,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import IO, Literal
 
 from aiohttp import ClientSession, ClientTimeout, web
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
@@ -135,11 +135,12 @@ def cli_env(context_id: str, environ: Mapping[str, str] = os.environ, *, mcp_ser
             **({"AGENTENV_REAL_TIME": "1"} if follows() else {})}
 
 
-async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int, stdout=asyncio.subprocess.PIPE
+async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int, stdout_file: IO[bytes] | None = None
                       ) -> tuple[int, bytes, bytes]:
-    """Run a short CLI command to its end; one that outlives ``timeout_s`` is killed."""
+    """Run a short CLI command to its end; one that outlives ``timeout_s`` is killed. Its stdout goes through
+    ``stdout_file`` when one is given, and is read back from it."""
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=stdout, stderr=asyncio.subprocess.PIPE, env=dict(env),
+        *cmd, stdout=stdout_file or asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=dict(env),
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
@@ -148,6 +149,9 @@ async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int, stdout
             proc.kill()
         await proc.wait()
         raise
+    if stdout_file is not None:
+        stdout_file.seek(0)
+        out = await asyncio.to_thread(stdout_file.read)
     return proc.returncode, out, err
 
 
@@ -157,12 +161,13 @@ async def export_session(context_id: str, session_id: str, timeout_s: int = _CLI
     Its stdout is a file, not a pipe: the CLI exits without waiting for a pipe to drain, so a piped export stops at
     the pipe's 64 KiB buffer."""
     env = cli_env(context_id, clock_armed=clock_armed())
-    with tempfile.TemporaryFile() as out:
-        code, _, err = await _communicate("opencode", "export", session_id, env=env, timeout_s=timeout_s, stdout=out)
-        if code != 0:
-            raise RuntimeError(f"opencode export failed: {err.decode(errors='replace')[:300]}")
-        out.seek(0)
-        return await asyncio.to_thread(out.read)
+    with tempfile.TemporaryFile() as stdout_file:
+        code, out, err = await _communicate(
+            "opencode", "export", session_id, env=env, timeout_s=timeout_s, stdout_file=stdout_file,
+        )
+    if code != 0:
+        raise RuntimeError(f"opencode export failed: {err.decode(errors='replace')[:300]}")
+    return out
 
 
 async def import_session(context_id: str, json_path: str, timeout_s: int = _CLI_TIMEOUT_S) -> str | None:
