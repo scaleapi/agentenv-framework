@@ -28,13 +28,14 @@ import secrets
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import IO, Literal
 
 from aiohttp import ClientSession, ClientTimeout, web
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
@@ -134,10 +135,12 @@ def cli_env(context_id: str, environ: Mapping[str, str] = os.environ, *, mcp_ser
             **({"AGENTENV_REAL_TIME": "1"} if follows() else {})}
 
 
-async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int) -> tuple[int, bytes, bytes]:
-    """Run a short CLI command to its end; one that outlives ``timeout_s`` is killed."""
+async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int, stdout_file: IO[bytes] | None = None
+                      ) -> tuple[int, bytes, bytes]:
+    """Run a short CLI command to its end; one that outlives ``timeout_s`` is killed. Its stdout goes through
+    ``stdout_file`` when one is given, and is read back from it."""
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=dict(env),
+        *cmd, stdout=stdout_file or asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=dict(env),
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
@@ -146,13 +149,22 @@ async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int) -> tup
             proc.kill()
         await proc.wait()
         raise
+    if stdout_file is not None:
+        stdout_file.seek(0)
+        out = await asyncio.to_thread(stdout_file.read)
     return proc.returncode, out, err
 
 
 async def export_session(context_id: str, session_id: str, timeout_s: int = _CLI_TIMEOUT_S) -> bytes:
-    """`opencode export <session_id>` for the given context: the transcript JSON bytes."""
+    """`opencode export <session_id>` for the given context: the transcript JSON bytes.
+
+    Its stdout is a file, not a pipe: the CLI exits without waiting for a pipe to drain, so a piped export stops at
+    the pipe's buffer size."""
     env = cli_env(context_id, clock_armed=clock_armed())
-    code, out, err = await _communicate("opencode", "export", session_id, env=env, timeout_s=timeout_s)
+    with tempfile.TemporaryFile() as stdout_file:
+        code, out, err = await _communicate(
+            "opencode", "export", session_id, env=env, timeout_s=timeout_s, stdout_file=stdout_file,
+        )
     if code != 0:
         raise RuntimeError(f"opencode export failed: {err.decode(errors='replace')[:300]}")
     return out
