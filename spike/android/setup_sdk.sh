@@ -12,7 +12,9 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends unzip zstd python3-venv socat \
   libpulse0 libgl1 libnss3 libxcomposite1 libxcursor1 libxi6 libxtst6 libasound2t64 \
-  libxdamage1 libxrandr2 libdbus-1-3 libxkbfile1 libbsd0 >/dev/null
+  libxdamage1 libxrandr2 libdbus-1-3 libxkbfile1 libbsd0 \
+  libpng16-16t64 libfontconfig1 libfreetype6 libx11-6 libx11-xcb1 libxext6 libxfixes3 libxrender1 \
+  libxcb1 libxkbcommon0 libglib2.0-0t64 libegl1 libdrm2 libgbm1 libexpat1 zlib1g iproute2 >/dev/null
 
 # name|url|size|sha1 (Google's manifest, stable channel)
 PINS=(
@@ -69,5 +71,8 @@ tag.id=google_apis
 EOF
 
 cat /opt/a0a/results/pins.tsv
+missing=$(LD_LIBRARY_PATH="$SDK/emulator/lib64:$SDK/emulator/lib64/qt/lib" \
+  ldd "$SDK/emulator/qemu/linux-x86_64/qemu-system-x86_64" 2>&1 | grep 'not found' || true)
+[ -z "$missing" ] || { echo "FATAL missing libraries:"; echo "$missing"; exit 1; }
 "$SDK/emulator/emulator" -version | head -1
 "$SDK/platform-tools/adb" version | head -2
