@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# adb with a time limit, so one stuck call can't hang a run.
+exec timeout "${ADB_TIMEOUT:-90}" /opt/android-sdk/platform-tools/adb "$@"

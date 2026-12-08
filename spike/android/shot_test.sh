@@ -5,7 +5,7 @@ N="${1:-50}"; GPU="${2:-swiftshader_indirect}"
 export ANDROID_SDK_ROOT=/opt/android-sdk ANDROID_HOME=/opt/android-sdk
 export ANDROID_USER_HOME=/opt/android-home ANDROID_AVD_HOME=/opt/android-home/avd
 export ADB_VENDOR_KEYS="$ANDROID_USER_HOME/adbkey"
-ADB="$ANDROID_SDK_ROOT/platform-tools/adb"
+ADB=/opt/a0a/scripts/adbt
 V=/opt/a0a/venv/bin
 
 [ -x "$V/pip" ] || python3 -m venv /opt/a0a/venv

@@ -8,7 +8,7 @@ for i in $(seq 1 "$N"); do
   line=$(bash /opt/a0a/scripts/cold_boot.sh "$GPU" | grep '^gpu=')
   [ -n "$line" ] || { echo "$i,FAIL,FAIL,FAIL" >> "$OUT"; continue; }
   eval "$(echo "$line" | tr ' ' '\n' | grep _s=)"
-  echo "$i,$adb_visible_s,$boot_completed_s,$bootanim_stopped_s" >> "$OUT"
+  echo "$i,$adb_visible_s,$boot_completed_s,$bootanim_stopped_s" | tee -a "$OUT"
 done
 python3 - "$OUT" <<'PY'
 import csv, statistics, sys

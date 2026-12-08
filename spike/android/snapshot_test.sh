@@ -7,7 +7,7 @@ N="${1:-20}"; GPU="${2:-swiftshader_indirect}"
 export ANDROID_SDK_ROOT=/opt/android-sdk ANDROID_HOME=/opt/android-sdk
 export ANDROID_USER_HOME=/opt/android-home ANDROID_AVD_HOME=/opt/android-home/avd
 export ADB_VENDOR_KEYS="$ANDROID_USER_HOME/adbkey"
-ADB="$ANDROID_SDK_ROOT/platform-tools/adb"; EMU_BIN="$ANDROID_SDK_ROOT/emulator/emulator"
+ADB=/opt/a0a/scripts/adbt; EMU_BIN="$ANDROID_SDK_ROOT/emulator/emulator"
 FLAGS=(-avd device -no-window -no-audio -no-boot-anim -accel on -gpu "$GPU" -cores 4 -memory 4096 -grpc 8554 -grpc-use-token)
 OUT=/opt/a0a/results/snapshot-$GPU.csv
 LOG=/opt/a0a/results/snapshot-$GPU.log
@@ -26,7 +26,7 @@ wait_ready() {
     sleep 0.2
   done
 }
-stop_emu() { "$ADB" emu kill >/dev/null 2>&1; wait "$1" 2>/dev/null; rm -f "$ANDROID_AVD_HOME"/device.avd/*.lock; }
+stop_emu() { "$ADB" emu kill >/dev/null 2>&1; for _ in $(seq 30); do kill -0 "$1" 2>/dev/null || break; sleep 1; done; kill -9 "$1" 2>/dev/null; wait "$1" 2>/dev/null; rm -f "$ANDROID_AVD_HOME"/device.avd/*.lock; }
 
 # 1. Fresh boot, settle, save.
 rm -f "$ANDROID_AVD_HOME"/device.avd/*.lock

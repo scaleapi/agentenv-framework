@@ -34,11 +34,17 @@ jobs:
           sudo du -sh /opt/android-sdk /opt/a0a/downloads
           df -h /
       - name: Cold boots
-        run: sudo -E bash /opt/a0a/scripts/boot_loop.sh 20 swiftshader_indirect
+        if: always()
+        timeout-minutes: 35
+        run: sudo bash /opt/a0a/scripts/boot_loop.sh 20 swiftshader_indirect
       - name: Snapshot boots and reloads
-        run: sudo -E bash /opt/a0a/scripts/snapshot_test.sh 20 swiftshader_indirect
+        if: always()
+        timeout-minutes: 20
+        run: sudo bash /opt/a0a/scripts/snapshot_test.sh 20 swiftshader_indirect
       - name: Screenshots
-        run: sudo -E bash /opt/a0a/scripts/shot_test.sh 50 swiftshader_indirect
+        if: always()
+        timeout-minutes: 15
+        run: sudo bash /opt/a0a/scripts/shot_test.sh 50 swiftshader_indirect
       - name: Disk at the end
         if: always()
         run: |

@@ -86,7 +86,7 @@ for label, w, h in (("1080x2400", 0, 0), ("720x1600", 720, 1600)):
 
 def adb_shot(args):
     def shoot():
-        data = subprocess.run([ADB, "exec-out", "screencap", *args], check=True, capture_output=True).stdout
+        data = subprocess.run([ADB, "exec-out", "screencap", *args], check=True, capture_output=True, timeout=60).stdout
         return data, "1080x2400"
     return shoot
 
