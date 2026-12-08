@@ -66,7 +66,7 @@ _STRING_KEYS = ("api_key", "wandb_api_key", "wandb_entity", "wandb_project", "ba
 _CONFIG_KEYS = frozenset({*_STRING_KEYS, "docker_storage", "runner_ids", "create_retry_budget_seconds", "agent_gpu",
                           "container_gpu"})
 _GPU_KEYS = frozenset({"count", "type"})
-# The reason the Sandbox API gives a create of a container no runner can take, a GPU type none has among them.
+# Legacy placement refusals can report unavailable rather than capacity exhausted.
 _NO_RUNNER = "CWSANDBOX_RUNNER_UNAVAILABLE"
 
 # Docker keeps both the compressed and the extracted layers, so 10 GB runs out once a gateway and a few MCP server
@@ -528,7 +528,7 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             if gpu is None or (isinstance(exc, cwsandbox.SandboxUnavailableError) and exc.reason != _NO_RUNNER):
                 raise
             raise type(exc)(
-                f"{exc}; it asked for GPU {gpu}, and the Sandbox API refuses a GPU type no runner has the same way",
+                f"{exc}; requested GPU {gpu}; check runner GPU type support and available capacity",
                 reason=exc.reason, metadata=exc.metadata, retry_delay=exc.retry_delay,
             ) from exc
         applied = policy_from_egress(raw.effective_egress, raw.effective_dns_egress)

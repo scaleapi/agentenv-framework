@@ -380,7 +380,7 @@ async def test_the_sdk_sends_the_gpu_as_the_containers_request_and_limit(sandbox
 _NO_RUNNER_ERRORS = [
     cwsandbox.SandboxResourceExhaustedError("Create sandbox resource exhausted: runner capacity exhausted",
                                             reason="CWSANDBOX_RUNNER_CAPACITY_EXHAUSTED"),
-    # How the Sandbox API answers a container spec asking for a GPU type no runner has.
+    # Older gateways can report placement failures as unavailable.
     cwsandbox.SandboxUnavailableError("Service unavailable: no eligible runner is available on this replica right now; "
                                       "retry shortly", reason="CWSANDBOX_RUNNER_UNAVAILABLE",
                                       metadata={"result": "no_local_pool_runner"}),
@@ -389,13 +389,15 @@ _NO_RUNNER_ERRORS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", _NO_RUNNER_ERRORS)
-async def test_a_gpu_create_no_runner_takes_names_the_gpu_and_that_an_unknown_type_reads_the_same(sandbox_cls, error):
+@pytest.mark.parametrize("method", ["create_sandbox", "create_container"])
+async def test_a_refused_gpu_create_names_the_request_without_diagnosing_the_cause(sandbox_cls, error, method):
     sandbox_cls.server.start_error = error
     with pytest.raises(type(error)) as raised:
-        await _provider(sandbox_cls, container_gpu={"count": 1, "type": "A100"}).create_container(
+        await getattr(_provider(sandbox_cls, agent_gpu={"count": 1, "type": "A100"},
+                                container_gpu={"count": 1, "type": "A100"}), method)(
             image_name="registry.example/env:1", port=8000, env={})
-    assert str(raised.value) == (f"{error}; it asked for GPU {{'count': 1, 'type': 'A100'}}, and the Sandbox API "
-                                 "refuses a GPU type no runner has the same way")
+    assert str(raised.value) == (f"{error}; requested GPU {{'count': 1, 'type': 'A100'}}; "
+                                 "check runner GPU type support and available capacity")
     assert (raised.value.reason, raised.value.metadata, raised.value.__cause__) == (error.reason, error.metadata, error)
     assert sandbox_cls.server.sandboxes == {}
 
