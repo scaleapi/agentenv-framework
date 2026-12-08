@@ -159,7 +159,7 @@ async def export_session(context_id: str, session_id: str, timeout_s: int = _CLI
     """`opencode export <session_id>` for the given context: the transcript JSON bytes.
 
     Its stdout is a file, not a pipe: the CLI exits without waiting for a pipe to drain, so a piped export stops at
-    the pipe's 64 KiB buffer."""
+    the pipe's buffer size."""
     env = cli_env(context_id, clock_armed=clock_armed())
     with tempfile.TemporaryFile() as stdout_file:
         code, out, err = await _communicate(
