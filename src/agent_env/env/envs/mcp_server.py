@@ -1,4 +1,5 @@
-"""MCP Server environment."""
+"""MCP Server environment. Its ``settings`` are environment variables its server's container is handed, each of its
+``secret_settings`` a ``secret:`` or ``env:`` reference, resolved only when that container is written."""
 
 from __future__ import annotations
 
@@ -14,9 +15,10 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 from agentenv_protocol import client as protocol_v1
 from agent_env.artifact import Artifact, DockerImageArtifact
 from agent_env.artifact.artifacts.docker_image import ProgressCallback, refuse_local_github_build
-from agent_env.config import get_config
+from agent_env.config import SECRET_REF_PREFIX, get_config
 from agent_env.entity.refs import EntityRef
 from agent_env.env.env import Env, gateway_url_of
+from agent_env.env.envs._settings import settings_problems
 from agent_env.store.ids import derive_id
 from agent_env.env import legacy_protocol
 from agent_env.env.envs._deployment import (
@@ -40,23 +42,31 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DEPLOY_SET_VARIABLES = frozenset({"DATABASE_URL", "ENVIRONMENT_NAME", "MCP_HOST", "MCP_PORT", "SERVICE_NAME"})
+
 
 class MCPServerEnv(Env):
     type: ClassVar[str] = "mcp_server"
     description = "An MCP server, deployed through the environment provider its env_provider_type names"
     toml_refs: ClassVar[tuple[EntityRef, ...]] = (EntityRef.artifact("image", artifact_type="docker_image"),)
-    toml_keys: ClassVar[dict[str, type]] = {"image": object, "environment_name": str, "env_provider_type": str}
+    toml_keys: ClassVar[dict[str, type]] = {"image": object, "environment_name": str, "env_provider_type": str,
+                                            "settings": object, "secret_settings": object}
     _MCP_MAX_RETRIES: ClassVar[int] = 5
 
-    def __init__(self, id: str, version: Optional[int], docker_image_artifact: DockerImageArtifact, environment_name: Optional[str] = None, *, metadata: Optional[dict[str, str]] = None, env_provider_type: str = "gateway"):
+    def __init__(self, id: str, version: Optional[int], docker_image_artifact: DockerImageArtifact, environment_name: Optional[str] = None, *, metadata: Optional[dict[str, str]] = None, env_provider_type: str = "gateway",
+                 settings: Optional[dict[str, Any]] = None, secret_settings: Optional[list[str]] = None):
         super().__init__(id, version, metadata=metadata)
         if not environment_name:
             raise ValueError("environment_name cannot be empty")
         if not env_provider_type:
             raise ValueError("env_provider_type cannot be empty")
+        if problems := server_settings_problems(settings or {}, secret_settings or []):
+            raise ValueError(f"MCP server env {id!r}: {'; '.join(problems)}")
         self.docker_image_artifact = docker_image_artifact
         self.environment_name = environment_name
         self.env_provider_type = env_provider_type
+        self.settings = dict(settings or {})
+        self.secret_settings = list(secret_settings or [])
         self._sandbox = None
         # A built-in's provider is built with the env, as callers that wire an env up by hand rely on; a plugin's is built
         # when the env deploys, so reading a stored env needs no plugin installed. A MultiEnv hands its children its own.
@@ -75,6 +85,10 @@ class MCPServerEnv(Env):
         base["service_name"] = self.environment_name
         base["environment_name"] = self.environment_name  # dual-write with service_name during the rename
         base["env_provider_type"] = self.env_provider_type
+        if self.settings:
+            base["settings"] = dict(self.settings)
+        if self.secret_settings:
+            base["secret_settings"] = list(self.secret_settings)
         return base
 
     @classmethod
@@ -88,6 +102,8 @@ class MCPServerEnv(Env):
             environment_name=data["environment_name"] if "environment_name" in data else data["service_name"],
             metadata=data.get("metadata", {}),
             env_provider_type=data.get("env_provider_type", "gateway"),
+            settings=data.get("settings") or {},
+            secret_settings=data.get("secret_settings") or [],
         )
 
     @classmethod
@@ -96,18 +112,26 @@ class MCPServerEnv(Env):
         under ``ctx.id`` and return it."""
         fields = cls.accept_toml(data, ctx)
         return cls.put(id=ctx.id, docker_image_artifact=ctx.artifact(fields["image"], DockerImageArtifact),
-                       environment_name=fields["environment_name"], env_provider_type=fields["env_provider_type"])
+                       environment_name=fields["environment_name"], env_provider_type=fields["env_provider_type"],
+                       settings=fields.get("settings") or {}, secret_settings=fields.get("secret_settings") or [])
 
     def to_toml(self, out: ExportContext) -> dict:
         """The env.toml of a folder this env is built from, which ``from_toml`` reads back as it."""
-        return {"environment_name": self.environment_name, "image": out.image(self.docker_image_artifact),
-                **self.provider_toml(out, self.env_provider_type)}
+        toml = {"environment_name": self.environment_name, "image": out.image(self.docker_image_artifact)}
+        if self.settings:
+            toml["settings"] = dict(self.settings)
+        if self.secret_settings:
+            toml["secret_settings"] = list(self.secret_settings)
+        return {**toml, **self.provider_toml(out, self.env_provider_type)}
 
     @classmethod
     def accept_toml(cls, data: dict, ctx: AuthoringContext) -> dict:
         """The keys of ``data``, an env.toml, an MCP server env takes, its environment_name read from the image's
         @environment_card when it isn't set. Raises BundleError listing every problem."""
-        return ctx.accept_env(data, cls, named_by="image")
+        fields = ctx.accept_env(data, cls, named_by="image")
+        if problems := server_settings_problems(fields.get("settings", {}), fields.get("secret_settings", [])):
+            ctx.refuse([ctx.config_problem(problem) for problem in problems])
+        return fields
 
     async def deploy(self, ttl_seconds: int = 10800, disk_size_gb: float = 10, gateway_mode: GatewayMode = GatewayMode.PERFORMANCE, cpu: float | None = None, memory_mb: int | None = None, sandbox_type: str | None = None, env_state_type: str | None = None, env_state_instance_id: str | None = None, artifact_id: str | None = None, artifact_version: int | None = None, *, attribution: Optional[Attribution] = None) -> DeployedEnv:
         # In container mode the server runs in its own container, so loads stage there, as for a MultiEnv child.
@@ -409,6 +433,8 @@ class MCPServerEnv(Env):
         on_progress: ProgressCallback | None = None,
         github_token: str | None = None,
         env_provider_type: str = "gateway",
+        settings: dict[str, Any] | None = None,
+        secret_settings: list[str] | None = None,
     ) -> MCPServerEnv:
         """Build a Docker image from a GitHub repo on a temporary VM and create an MCPServerEnv.
 
@@ -448,4 +474,24 @@ class MCPServerEnv(Env):
             environment_name=environment_name,
             metadata=combined_metadata,
             env_provider_type=env_provider_type,
+            settings=settings,
+            secret_settings=secret_settings,
         )
+
+
+def server_settings_problems(settings: Any, secret_settings: Any) -> list[str]:
+    """Why these can't be an MCP server env's settings: as a website's are, and none a variable the deploy sets, each of
+    ``secret_settings`` one of them, and a ``secret:`` reference only one of those."""
+    if not isinstance(secret_settings, list) or not all(isinstance(name, str) for name in secret_settings):
+        return ["secret_settings is a list of the names of its secret settings"]
+    problems = settings_problems(settings, secret_settings)
+    if not isinstance(settings, dict):
+        return problems
+    problems += [f"secret_settings: {name!r} names none of its settings" for name in secret_settings
+                 if name not in settings]
+    problems += [f"settings.{name} is a variable the deploy sets in the server's container itself"
+                 for name in settings if name in DEPLOY_SET_VARIABLES]
+    problems += [f"settings.{name} is a {SECRET_REF_PREFIX} reference, so name it in secret_settings"
+                 for name, value in settings.items()
+                 if name not in secret_settings and isinstance(value, str) and value.startswith(SECRET_REF_PREFIX)]
+    return problems

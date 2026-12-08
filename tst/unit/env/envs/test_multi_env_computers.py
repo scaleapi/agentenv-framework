@@ -916,6 +916,16 @@ def test_a_browser_mcp_server_joins_the_gateways_mcp_servers_on_the_sites_networ
     assert [image.id for image in images] == ["playwright-image"]
 
 
+def test_a_browser_mcp_server_keeps_its_settings_among_the_gateways_mcp_servers():
+    settings = {"BROWSER_TOKEN": "secret:browser-token", "BROWSER_HEADLESS": True}
+    browser = MCPServerEnv("playwright-mcp", 1, docker_image_artifact=_image("playwright-image"),
+                           environment_name="playwright-mcp", settings=settings, secret_settings=["BROWSER_TOKEN"])
+
+    [server], _ = env_gateway_provider._with_browser([], [], browser)
+
+    assert (server.settings, server.secret_settings) == (settings, ("BROWSER_TOKEN",))
+
+
 @pytest.mark.asyncio
 async def test_a_named_browser_mcp_server_runs_in_container_mode_too():
     gp, provider = EnvironmentGatewayProvider(), MagicMock(links=None)

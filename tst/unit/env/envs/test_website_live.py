@@ -94,6 +94,14 @@ def test_a_website_env_refuses_what_a_live_site_cant_be(overrides, problem):
         _live(**overrides)
 
 
+@pytest.mark.parametrize("value", [{"private": "tk-m2p9wq"}, ["tk-m2p9wq"]], ids=["table", "list"])
+def test_a_secret_setting_given_as_a_table_or_a_list_is_refused_without_its_value(value):
+    with pytest.raises(ValueError, match=re.escape("settings.token is a secret")) as refused:
+        _live(settings={"token": value})
+
+    assert "m2p9wq" not in str(refused.value)
+
+
 def test_put_reads_live_its_names_allow_hosts_and_secret_settings_from_the_servers_source(tmp_path):
     (tmp_path / "Dockerfile").write_text("FROM scratch\n")
     (tmp_path / "site.py").write_text(SOURCE)

@@ -13,7 +13,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+from agent_env.config import get_config
 from agent_env.env.env import DeployedEnv, DeployedSandboxEnv
+from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.gateway.constants import WELL_KNOWN_PATH
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import ChainedSandboxProvider
 from agent_env.providers.env_providers import env_server_provider
@@ -22,10 +24,12 @@ from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGa
 from agent_env.providers.env_providers.env_server_provider import EnvironmentServerProvider
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
+from agent_env.store.secret_store import LocalSecretStore
 
 _SERVER_CARD = {"name": "slack", "additionalInterfaces": [{"url": "/custom-mcp", "transport": "mcp"}]}
 _SERVER_URL = "https://mcp-slack.fake.host"
-_ENV = SimpleNamespace(id="slack-bare", version=2, environment_name="slack", docker_image_artifact=DockerImageArtifact(id="slack-image", description="d", image_name="mcp-slack"))
+_ENV = SimpleNamespace(id="slack-bare", version=2, environment_name="slack", settings={},
+                       docker_image_artifact=DockerImageArtifact(id="slack-image", description="d", image_name="mcp-slack"))
 
 
 class _Container:
@@ -60,6 +64,24 @@ async def test_a_deploy_starts_only_the_server_on_sqlite_with_its_sizing():
     assert (call["image_name"], call["port"], call["cpu"], call["memory"], call["timeout"]) == ("mcp-slack", 18765, 2.0, 4096, 60)
     assert call["attribution"] == {"team": "t1"} and "i6pn" not in call
     assert call["env"] == {"ENVIRONMENT_NAME": "slack", "MCP_HOST": "0.0.0.0", "DATABASE_URL": "sqlite:////tmp/slack.sqlite"}
+
+
+@pytest.mark.asyncio
+async def test_a_server_is_handed_its_settings_each_reference_resolved(monkeypatch, caplog):
+    get_config().set_secret_store(LocalSecretStore({"slack-bot-token": "tk-r5k2pq"}, use_env=False))
+    monkeypatch.setenv("SLACK_REGION", "eu-1")
+    caplog.set_level(logging.DEBUG)
+    env = MCPServerEnv(id="slack-bare", version=2, docker_image_artifact=_ENV.docker_image_artifact,
+                       environment_name="slack", env_provider_type="server", secret_settings=["SLACK_BOT_TOKEN"],
+                       settings={"SLACK_BOT_TOKEN": "secret:slack-bot-token", "SLACK_REGION": "env:SLACK_REGION",
+                                 "SLACK_PAGE_SIZE": 50})
+
+    run = await _run_server_deploy(env=env)
+
+    [call] = run.calls
+    assert call["env"] == {"SLACK_BOT_TOKEN": "tk-r5k2pq", "SLACK_REGION": "eu-1", "SLACK_PAGE_SIZE": "50",
+                           "ENVIRONMENT_NAME": "slack", "MCP_HOST": "0.0.0.0", "DATABASE_URL": "sqlite:////tmp/slack.sqlite"}
+    assert "r5k2pq" not in caplog.text
 
 
 _CONTEXT_ONLY = DockerImageArtifact(id="slack-image", version=3, description="d", image_name="local/slack-0123456789ab:v3",

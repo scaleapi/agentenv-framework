@@ -12,7 +12,7 @@ import secrets
 import shlex
 import time
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
@@ -31,7 +31,7 @@ from agentenv_protocol.website import (
 
 from agent_env.artifact.artifacts.docker_image import pull_problem
 from agent_env.attribution import Attribution
-from agent_env.config import get_config
+from agent_env.config import ENV_REF_PREFIX, SECRET_REF_PREFIX, get_config
 from agent_env.config.errors import ConfigError
 from agent_env.env.env import DeployedGatewayEnv, _mcp_url
 from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT, ExternalChild, GatewayMode
@@ -52,6 +52,7 @@ from agent_env.env.gateway.constants import (
     random_mcp_server_name,
     tool_name_clashes_text,
 )
+from agent_env.env.envs._settings import settings_environment
 from agent_env.env.envs.service_db import (
     CONSOLE_SERVICE_NAMES,
     DATABASE_SERVICE_NAME,
@@ -130,6 +131,8 @@ class MCPServerConfig:
     environment_name: str
     extra_env_vars: dict[str, str] | None = None
     networks: tuple[str, ...] = (_ENV_NETWORK,)
+    settings: dict = field(default_factory=dict)
+    secret_settings: tuple[str, ...] = ()
 
     @property
     def uses_database(self) -> bool:
@@ -507,6 +510,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             if server.extra_env_vars:
                 for key, value in server.extra_env_vars.items():
                     lines.append(f"      - {key}={value}")
+            lines.extend(_environment_lines(settings_environment(server.settings)))
             lines.extend([
                 "    healthcheck:",
                 f'      test: ["CMD-SHELL", "python3 -c \\"import socket; s=socket.create_connection((\'localhost\',{gateway_port}),2); s.close()\\""]',
@@ -941,7 +945,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             control_token=control_token,
         )
         compose_content = compose()
-        logger.info(f"Generated docker-compose.yml:\n{_redact_compose_secrets(compose_content)}")
+        masked = _masked_settings(mcp_servers)
+        logger.info(f"Generated docker-compose.yml:\n{_redact_compose_secrets(compose_content, masked)}")
 
         # Write files to VM
         logger.info("Writing files to VM...")
@@ -1295,9 +1300,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
     @staticmethod
     async def _write_file(sandbox: VmSandbox, path: str, content: str) -> None:
-        """Write ``content`` and a newline to ``path`` on the sandbox host, the content one quoted argument so no byte
-        of it is shell."""
-        await sandbox.exec_script(f"printf '%s\\n' {shlex.quote(content)} > {shlex.quote(path)}", max_retries=2)
+        """Write ``content`` and a newline to ``path`` on the sandbox host, off every command line where stdin is taken."""
+        await sandbox.write_secret_file(f"{content}\n".encode(), path, max_retries=2)
 
     async def _compose_up(self, sandbox: VmSandbox, args: str = "") -> None:
         """``docker compose up -d`` the stack, whose failure names each service that went down and ends with its
@@ -1504,7 +1508,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         state_instance: "EnvStateInstance | None",
     ) -> tuple[str, Sandbox]:
         logger.info(f"Provisioning MCP server '{cfg.environment_name}' from {image_artifact.image_name}...")
-        env = dict(cfg.extra_env_vars or {})
+        env = {**(cfg.extra_env_vars or {}), **settings_environment(cfg.settings)}
         env["DATABASE_URL"] = self._state_provider.url_for_environment(cfg.environment_name, instance=state_instance)
         env["ENVIRONMENT_NAME"] = cfg.environment_name
         env.setdefault("MCP_HOST", "::")  # every address, IPv6 included, as a private network may use
@@ -1719,9 +1723,12 @@ def _with_browser(mcp_servers: list[MCPServerConfig], images: list[DockerImageAr
                   browser: "MCPServerEnv") -> tuple[list[MCPServerConfig], list[DockerImageArtifact]]:
     """``mcp_servers`` and their ``images`` with the website browser ``browser`` among them, on the network it shares
     with the gateway and the sites."""
-    server = MCPServerConfig(image=browser.docker_image_artifact.image_name, environment_name=browser.environment_name,
-                             networks=(_SITES_NETWORK,))
-    return [*mcp_servers, server], [*images, browser.docker_image_artifact]
+    return [*mcp_servers, mcp_server_config(browser, networks=(_SITES_NETWORK,))], [*images, browser.docker_image_artifact]
+
+
+def mcp_server_config(env: "MCPServerEnv", *, networks: tuple[str, ...] = (_ENV_NETWORK,)) -> MCPServerConfig:
+    return MCPServerConfig(image=env.docker_image_artifact.image_name, environment_name=env.environment_name,
+                           networks=networks, settings=dict(env.settings), secret_settings=tuple(env.secret_settings))
 
 
 def _gateway_topology(env: Env) -> _GatewayTopology:
@@ -1743,7 +1750,7 @@ def _gateway_topology(env: Env) -> _GatewayTopology:
     else:
         servers, websites, name, browser = [env], [], None, None
     return _GatewayTopology(
-        mcp_servers=[MCPServerConfig(image=s.docker_image_artifact.image_name, environment_name=s.environment_name) for s in servers],
+        mcp_servers=[mcp_server_config(s) for s in servers],
         mcp_server_images=[s.docker_image_artifact for s in servers],
         website_configs=[website_config(w, listed_by_name=by_name) for w in websites] or None,
         website_images=[image for w in websites
@@ -1792,7 +1799,7 @@ def _compose_name_problems(mcp_servers: list[MCPServerConfig], website_configs: 
 # rendered compose is logged. Matches the key to the left of the first '=' on an
 # `      - KEY=VALUE` env line.
 _SECRET_ENV_KEY_RE = re.compile(r"^(\s*-\s*)([A-Za-z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_KEY)[A-Za-z0-9_]*)=.*$")
-_SETTINGS_LINE_RE = re.compile(rf'^(\s*-\s*")({WEBSITE_SETTINGS_ENV})=.*$')
+_QUOTED_ENV_LINE_RE = re.compile(r'^(\s*-\s*")([A-Za-z_][A-Za-z0-9_]*)=.*$')
 
 
 def _compose_ps_rows(text: str) -> list[dict]:
@@ -1852,12 +1859,23 @@ def _network_lines(*networks: str) -> list[str]:
     return ["    networks:", *(f"      - {network}" for network in networks)]
 
 
-def _redact_compose_secrets(compose_content: str) -> str:
+def _masked_settings(mcp_servers: list[MCPServerConfig]) -> set[str]:
+    """The settings a logged compose masks: each secret one, and each a reference resolves."""
+    return {name for server in mcp_servers for name, value in server.settings.items()
+            if name in server.secret_settings
+            or (isinstance(value, str) and value.startswith((ENV_REF_PREFIX, SECRET_REF_PREFIX)))}
+
+
+def _redact_compose_secrets(compose_content: str, secret_settings: Collection[str] = ()) -> str:
     """Mask secret-valued env lines so the logged compose never carries a live secret, a site's settings among them."""
-    return "\n".join(
-        _SETTINGS_LINE_RE.sub(r'\1\2=***"', _SECRET_ENV_KEY_RE.sub(r"\1\2=***", line))
-        for line in compose_content.splitlines()
-    )
+    masked = {WEBSITE_SETTINGS_ENV, *secret_settings}
+
+    def redacted(line: str) -> str:
+        if (quoted := _QUOTED_ENV_LINE_RE.match(line)) and quoted[2] in masked:
+            return f'{quoted[1]}{quoted[2]}=***"'
+        return _SECRET_ENV_KEY_RE.sub(r"\1\2=***", line)
+
+    return "\n".join(map(redacted, compose_content.splitlines()))
 
 
 def clock_followers_environment(children: Iterable[ExternalChild]) -> dict[str, str]:
@@ -1919,7 +1937,12 @@ def _settings_lines(settings: dict) -> list[str]:
     if not settings:
         return []
     resolved = {name: get_config().resolve_reference(value) for name, value in settings.items()}
-    return [f"      - {json.dumps(f'{WEBSITE_SETTINGS_ENV}={json.dumps(resolved)}'.replace('$', '$$'))}"]
+    return _environment_lines({WEBSITE_SETTINGS_ENV: json.dumps(resolved)})
+
+
+def _environment_lines(environment: Mapping[str, str]) -> list[str]:
+    """Quoted so any value is one YAML string, with each ``$`` doubled so Compose interpolates none."""
+    return [f"      - {json.dumps(f'{name}={value}'.replace('$', '$$'))}" for name, value in environment.items()]
 
 
 
