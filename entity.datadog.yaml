@@ -1,0 +1,24 @@
+apiVersion: v3
+kind: repository
+metadata:
+  name: "github.com/scaleapi/agentenv-framework"
+  displayName: "agentenv-framework"
+  description: "Creating realistic RL environments requires collaboration between researchers, engineers, and domain experts across many dimensions: artifacts, environments tools, dynamism of the environment, reproducibility, and more. There is no open source framework for building these environments effectively. Until now."
+  owner: "agentenv-devs"
+  tags:
+    - "team:agentenv-devs"
+    - "product:agentenv-framework"
+    - "repo:scaleapi/agentenv-framework"
+    - "catalog-version:0.0"
+  links:
+    - name: "agentenv-framework GitHub Repository"
+      type: repo
+      provider: github
+      url: "https://github.com/scaleapi/agentenv-framework"
+    - name: "agentenv-devs GitHub owning team"
+      type: other
+      provider: github
+      url: "https://github.com/orgs/scaleapi/teams/agentenv-devs"
+spec:
+  lifecycle: development
+  tier: tier3
