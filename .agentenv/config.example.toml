@@ -55,6 +55,10 @@ agent_default = "local"   # agents too
 # image = "public.ecr.aws/docker/library/docker:dind"   # the VM's Docker host; a prepared host image avoids installs at boot
 # docker_storage = "loop"                # or "memory": Docker's storage in RAM, faster and smaller
 # runner_ids = ["your-cks-runner"]       # with placement_mode = "cks"
+# placement_spillover = "cks_then_serverless"   # or "serverless_then_cks" (not with runner_ids): a create the first
+#                                               # placement mode can't place is tried once on the other
+# create_retry_budget_seconds = 120      # retry a create the runners turn away for capacity, up to this long; off by
+#                                        # default, so a fallback chain such as "coreweave,modal" moves on at once
 
 # [agents]
 # default_a2a_agent_id = "my-agent"   # what a deploy_agent step that names no agent deploys; by default the

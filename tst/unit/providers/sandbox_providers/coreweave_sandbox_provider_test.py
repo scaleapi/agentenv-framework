@@ -67,10 +67,43 @@ def test_the_provider_creates_vms_and_containers_and_implements_what_it_must():
     ({"api_key": "a", "docker_storage": "vfs"}, "'docker_storage' must be 'loop' or 'memory'"),
     ({"api_key": "a", "runner_ids": "runner-a"}, "'runner_ids' must be a non-empty list"),
     ({"api_key": "a", "runner_ids": []}, "'runner_ids' must be a non-empty list"),
+    *(({"api_key": "a", "create_retry_budget_seconds": budget}, "'create_retry_budget_seconds' must be a finite number")
+      for budget in (-1, float("inf"), float("nan"), True, "60")),
+    ({"api_key": "a", "placement_spillover": "sideways"}, "'placement_spillover' must be one of"),
+    ({"api_key": "a", "placement_spillover": ""}, "'placement_spillover' must be a non-empty string"),
 ])
 def test_from_config_refuses_a_bad_section(config, message):
     with pytest.raises(ConfigError, match=message):
         CoreWeaveSandboxProvider.from_config(**config)
+
+
+_REFUSED_PLACEMENTS = [
+    {"placement_spillover": "cks_then_serverless", "placement_mode": "serverless"},
+    {"placement_spillover": "serverless_then_cks", "placement_mode": "cks"},
+    {"placement_spillover": "SERVERLESS_THEN_CKS", "placement_mode": "CKS"},
+    {"placement_spillover": "serverless_then_cks", "runner_ids": ["runner-a"]},
+]
+_TAKEN_PLACEMENTS = [
+    {"placement_spillover": "strict", "placement_mode": "serverless", "runner_ids": ["runner-a"]},
+    {"placement_spillover": "cks_then_serverless"},
+    {"placement_spillover": "cks_then_serverless", "placement_mode": "cks", "runner_ids": ["runner-a"]},
+    {"placement_spillover": "serverless_then_cks", "placement_mode": "serverless"},
+    {"placement_spillover": "Serverless_Then_CKS"},
+]
+
+
+@pytest.mark.parametrize("placement", _REFUSED_PLACEMENTS)
+def test_from_config_refuses_the_spillover_and_placement_pairs_the_sdk_refuses(placement):
+    with pytest.raises(ConfigError, match="'placement_spillover'"):
+        CoreWeaveSandboxProvider.from_config(api_key="a", **placement)
+    with pytest.raises(ValueError):
+        cwsandbox.Sandbox(auth=auth_headers({"api_key": "a"}), container_image="busybox", **placement)
+
+
+@pytest.mark.parametrize("placement", _TAKEN_PLACEMENTS)
+def test_from_config_takes_the_spillover_and_placement_pairs_the_sdk_takes(placement):
+    CoreWeaveSandboxProvider.from_config(api_key="a", **placement)
+    cwsandbox.Sandbox(auth=auth_headers({"api_key": "a"}), container_image="busybox", **placement)
 
 
 def test_from_config_takes_every_documented_key(sandbox_cls, monkeypatch):
@@ -78,11 +111,14 @@ def test_from_config_takes_every_documented_key(sandbox_cls, monkeypatch):
     provider = CoreWeaveSandboxProvider.from_config(
         wandb_api_key="wb", wandb_entity="team", wandb_project="evals", base_url="https://api.test",
         image="registry.test/host:1", docker_storage="memory", runtime_class="kata-clh", placement_mode="cks",
-        runner_ids=["runner-a"],
+        placement_spillover="cks_then_serverless", runner_ids=["runner-a"], create_retry_budget_seconds=120,
     )
     assert provider._client.base_url == "https://api.test"
     assert (provider._image, provider._docker_storage, provider._runtime_class) == (
         "registry.test/host:1", "memory", "kata-clh")
+    assert (provider._placement_mode, provider._placement_spillover, provider._runner_ids) == (
+        "cks", "cks_then_serverless", ["runner-a"])
+    assert provider._create_retry_budget_seconds == 120
 
 
 def test_auth_headers_for_a_coreweave_key():
@@ -145,6 +181,7 @@ async def test_create_vm_makes_a_privileged_docker_host_with_https_endpoints(san
     assert kwargs["auth"].headers == {"Authorization": "Bearer cw_test"}
     assert kwargs["tags"][0] == SANDBOX_TAG and kwargs["tags"][1].startswith(f"{SANDBOX_TAG}-")
     assert "run_id.r1" in kwargs["tags"]
+    assert (kwargs["placement_spillover"], kwargs["create_retry_budget_seconds"]) == (None, None)
     services = kwargs["services"]
     assert [service.port for service in services] == [8080, 9000]
     assert {(s.visibility, s.endpoint.kind, s.endpoint.auth, s.endpoint.request_timeout_seconds) for s in services} == {
@@ -208,6 +245,14 @@ async def test_the_sdk_sends_a_container_with_no_command_so_the_image_starts_as_
     assert (container.image, container.command, list(container.args)) == ("registry.example/agent:1", "", [])
     assert dict(container.environment_variables) == {"A": "1"}
     assert not container.HasField("security_context")
+
+
+@pytest.mark.asyncio
+async def test_the_sdk_takes_capacity_retries_and_spillover(sandbox_cls):
+    provider = _provider(sandbox_cls, placement_spillover="cks_then_serverless", create_retry_budget_seconds=90)
+    await provider.create_container(image_name="registry.example/agent:1", port=8000, env={})
+    real = cwsandbox.Sandbox(**sandbox_cls.server.created[0].kwargs)
+    assert (real._placement_spillover, real._create_retry_budget_seconds) == ("cks_then_serverless", 90)
 
 
 @pytest.mark.asyncio

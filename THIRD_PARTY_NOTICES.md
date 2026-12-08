@@ -258,12 +258,12 @@ The runtime dependencies of `agentenv-framework` and its `aws`, `gcp`, `sail`, `
 - Source: <https://github.com/pyca/cryptography/>
 - [License text 14](#license-text-14), [License text 15](#license-text-15), [License text 16](#license-text-16)
 
-### cwsandbox 1.19.6
+### cwsandbox 1.28.0
 
 - License: Apache-2.0
 - Copyright: Copyright 2025 CoreWeave, Inc.
 - Author: CoreWeave, Inc.
-- Source: <https://pypi.org/project/cwsandbox/1.19.6/>
+- Source: <https://pypi.org/project/cwsandbox/1.28.0/>
 - [License text 1](#license-text-1), [License text 12](#license-text-12)
 
 ### cyclopts 5.2.0

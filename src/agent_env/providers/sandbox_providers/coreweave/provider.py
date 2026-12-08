@@ -24,6 +24,7 @@ from cwsandbox import (
     Endpoint,
     EndpointAuth,
     EndpointKind,
+    PlacementSpillover,
     ResourceOptions,
     SandboxStatus,
     SecurityContext,
@@ -61,8 +62,8 @@ DEFAULT_RUNTIME_CLASS = "kata-qemu"
 SANDBOX_TAG = "agentenv"
 _SECTION = "[sandbox.providers.coreweave.config]"
 _STRING_KEYS = ("api_key", "wandb_api_key", "wandb_entity", "wandb_project", "base_url", "image", "runtime_class",
-                "placement_mode")
-_CONFIG_KEYS = frozenset({*_STRING_KEYS, "docker_storage", "runner_ids"})
+                "placement_mode", "placement_spillover")
+_CONFIG_KEYS = frozenset({*_STRING_KEYS, "docker_storage", "runner_ids", "create_retry_budget_seconds"})
 
 # Docker keeps both the compressed and the extracted layers, so 10 GB runs out once a gateway and a few MCP server
 # images are on the sandbox. A loop-mounted disk is a sparse file, so only what Docker writes is used.
@@ -214,7 +215,9 @@ class CoreWeaveSandboxProvider(SandboxProvider):
         docker_storage: str = DOCKER_STORAGE_LOOP,
         runtime_class: str = DEFAULT_RUNTIME_CLASS,
         placement_mode: str | None = None,
+        placement_spillover: str | None = None,
         runner_ids: list[str] | None = None,
+        create_retry_budget_seconds: float | None = None,
         sandbox_cls: Any = cwsandbox.Sandbox,
     ):
         if bool(api_key) == bool(wandb_api_key):
@@ -223,7 +226,9 @@ class CoreWeaveSandboxProvider(SandboxProvider):
         self._docker_storage = docker_storage
         self._runtime_class = runtime_class
         self._placement_mode = placement_mode
+        self._placement_spillover = placement_spillover
         self._runner_ids = runner_ids
+        self._create_retry_budget_seconds = create_retry_budget_seconds
         self._pinned_images: dict[str, str] = {}
         # sandbox_cls is injectable so unit tests never reach the Sandbox API.
         self._client = Client(
@@ -257,6 +262,27 @@ class CoreWeaveSandboxProvider(SandboxProvider):
         if runner_ids is not None and (not isinstance(runner_ids, list) or not runner_ids or not all(
                 isinstance(runner, str) and runner.strip() for runner in runner_ids)):
             raise ConfigError(f"{_SECTION} 'runner_ids' must be a non-empty list of non-empty strings")
+        budget = config.get("create_retry_budget_seconds")
+        if budget is not None and (isinstance(budget, bool) or not isinstance(budget, (int, float))
+                                   or not math.isfinite(budget) or budget < 0):
+            raise ConfigError(f"{_SECTION} 'create_retry_budget_seconds' must be a finite number of seconds, 0 or more")
+        if (spillover := config.get("placement_spillover")) is not None:
+            try:
+                spillover = PlacementSpillover(spillover.lower())
+            except ValueError:
+                raise ConfigError(f"{_SECTION} 'placement_spillover' must be one of "
+                                  f"{[choice.value for choice in PlacementSpillover]}") from None
+            # The SDK's own rules, checked here so a bad pair fails when the config loads rather than at a create.
+            mode = (config.get("placement_mode") or "").lower()
+            if spillover is PlacementSpillover.CKS_THEN_SERVERLESS and mode == "serverless":
+                raise ConfigError(f"{_SECTION} 'placement_spillover' = 'cks_then_serverless' requires "
+                                  "'placement_mode' = 'cks' or unset")
+            if spillover is PlacementSpillover.SERVERLESS_THEN_CKS and mode == "cks":
+                raise ConfigError(f"{_SECTION} 'placement_spillover' = 'serverless_then_cks' requires "
+                                  "'placement_mode' = 'serverless' or unset")
+            if spillover is PlacementSpillover.SERVERLESS_THEN_CKS and runner_ids:
+                raise ConfigError(f"{_SECTION} 'placement_spillover' = 'serverless_then_cks' can't be combined with "
+                                  "'runner_ids': serverless placement takes no runner pins")
         return cls(**config)
 
     async def prepare_image(self, image: DockerImageArtifact, *, attribution: Attribution | None = None) -> None:
@@ -410,6 +436,8 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             tags=sandbox_tags(metadata, create_tag),
             runner_ids=self._runner_ids,
             placement_mode=self._placement_mode,
+            placement_spillover=self._placement_spillover,
+            create_retry_budget_seconds=self._create_retry_budget_seconds,
             network=network_options(effective_policy),
             services=services(ports),
             **spec,
