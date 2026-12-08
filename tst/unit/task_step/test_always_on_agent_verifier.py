@@ -509,6 +509,16 @@ def test_a_change_summary_with_line_breaks_stays_on_its_change_s_line():
     assert "\nLeave it at the side door" not in text
 
 
+def test_a_run_recorded_before_every_change_was_kept_says_how_many_it_did_not_record():
+    """A run from before every change was kept recorded some of a wake's changes only as a count: the line after the
+    ones it kept says how many, one of them in the singular."""
+    stored = json.loads((RECORDED / "always_on_timeline.json").read_text())
+    next(e for e in stored["timeline"] if e["event"] == "app_changes" and e["wake"] == 3)["not_kept"] = 1
+    text = ao.render_for_judge(_as_tail(stored))
+    assert "UPDATE porchbite.carts row 2 (scheduled_for: NULL -> '2026-11-06T19:30:00')\n  - and 1 change the run " \
+           "didn't record\n- Wake 4 · " in text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trajectory_filter, overrides, shown", [
     ({"include_thinking": True}, {}, True),                      # the one way to show it
