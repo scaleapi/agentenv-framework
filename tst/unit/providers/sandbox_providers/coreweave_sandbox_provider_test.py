@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import cwsandbox
 import pytest
@@ -417,6 +418,50 @@ async def test_a_failed_start_deletes_the_sandbox_it_made(sandbox_cls, monkeypat
     with pytest.raises(SandboxFailedError, match="image pull failed"):
         await _provider(sandbox_cls).create_vm()
     assert sandbox_cls.server.deleted == ["sb-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("result", "accepted"), [
+    (SimpleNamespace(purge_count=1, failed_sandbox_ids=()), True),
+    (SimpleNamespace(purge_count=0, failed_sandbox_ids=()), False),
+    (SimpleNamespace(purge_count=1, failed_sandbox_ids=("sb-1",)), False),
+    (RuntimeError("purge unavailable"), False),
+])
+async def test_unreachable_failed_create_requests_a_stop_by_its_unique_tag(sandbox_cls, monkeypatch, caplog,
+                                                                           result, accepted):
+    provider = _provider(sandbox_cls, base_url="https://api.test")
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+    delete = AsyncMock(side_effect=cwsandbox.SandboxUnavailableError("unreachable"))
+    purge = AsyncMock(side_effect=[result])
+    monkeypatch.setattr(sandbox_cls, "delete", delete)
+    monkeypatch.setattr(sandbox_cls, "purge", purge, raising=False)
+
+    async def failed(self):
+        raise SandboxFailedError("original create failure")
+
+    monkeypatch.setattr(sandbox_cls, "__await__", lambda self: failed(self).__await__())
+    with pytest.raises(SandboxFailedError, match="original create failure"):
+        await provider.create_vm(attribution={"pipeline_step": "shared"})
+    tag = sandbox_cls.server.created[0].kwargs["tags"][1]
+    assert delete.await_count == 3
+    purge.assert_awaited_once_with(tags=[tag], auth=provider._client.auth, base_url="https://api.test",
+                                   timeout_seconds=10)
+    assert ("may still be running" in caplog.text) is not accepted
+
+
+@pytest.mark.asyncio
+async def test_failed_listing_after_a_lost_create_response_uses_the_same_tag_for_purge(sandbox_cls, monkeypatch):
+    provider = _provider(sandbox_cls)
+    sandbox_cls.server.start_error = ConnectionError("lost response")
+    sandbox_cls.server.start_commits = True
+    listing = AsyncMock(side_effect=cwsandbox.SandboxUnavailableError("list unavailable"))
+    purge = AsyncMock(return_value=SimpleNamespace(purge_count=1, failed_sandbox_ids=()))
+    monkeypatch.setattr(sandbox_cls, "list", listing)
+    monkeypatch.setattr(sandbox_cls, "purge", purge, raising=False)
+    with pytest.raises(ConnectionError, match="lost response"):
+        await provider.create_vm()
+    tag = sandbox_cls.server.created[0].kwargs["tags"][1]
+    assert listing.await_args.kwargs["tags"] == purge.await_args.kwargs["tags"] == [tag]
 
 
 @pytest.mark.asyncio

@@ -163,7 +163,25 @@ async def _finish(cleanup: Any) -> None:
         raise asyncio.CancelledError
 
 
-async def _reap(client: Client, sandbox_id: str) -> None:
+async def _purge_create(client: Client, create_tag: str) -> bool:
+    """Ask the control plane to stop this create if the SDK offers tag-based purge (1.29+)."""
+    purge = getattr(client.sandbox_cls, "purge", None)
+    if purge is None:
+        return False
+    try:
+        result = await purge(tags=[create_tag], auth=client.auth, base_url=client.base_url, timeout_seconds=10)
+    except Exception as exc:  # noqa: BLE001 - preserve the create failure
+        logger.warning("Purging CoreWeave create %s failed: %s", create_tag, exc)
+        return False
+    if result.failed_sandbox_ids:
+        logger.warning("CoreWeave could not stop sandboxes %s for create %s", result.failed_sandbox_ids, create_tag)
+        return False
+    if result.purge_count:
+        logger.info("CoreWeave accepted a stop for %s sandbox(es) tagged %s", result.purge_count, create_tag)
+    return result.purge_count > 0
+
+
+async def _reap(client: Client, sandbox_id: str, create_tag: str) -> None:
     """Delete ``sandbox_id``, retrying."""
     for attempt in range(_REAP_ATTEMPTS):
         try:
@@ -174,6 +192,8 @@ async def _reap(client: Client, sandbox_id: str) -> None:
             logger.warning("Deleting CoreWeave sandbox %s failed (attempt %s): %s", sandbox_id, attempt + 1, exc)
             if attempt + 1 < _REAP_ATTEMPTS:
                 await asyncio.sleep(2**attempt)
+    if await _purge_create(client, create_tag):
+        return
     logger.error("CoreWeave sandbox %s from a failed create may still be running; it stops at its max lifetime",
                  sandbox_id)
 
@@ -473,7 +493,7 @@ class CoreWeaveSandboxProvider(SandboxProvider):
                 await ready(sandbox)
             return sandbox
         except BaseException:
-            await _finish(_reap(self._client, sandbox.sandbox_id))
+            await _finish(_reap(self._client, sandbox.sandbox_id, create_tag))
             raise
 
     async def _start(self, raw: Any, create_tag: str) -> None:
@@ -541,12 +561,13 @@ async def _reap_created(client: Client, raw: Any, create_tag: str) -> None:
     """Delete the sandbox a create made: the one with the id its start request answered, or else the one tagged with
     the create's unique tag."""
     if raw.sandbox_id:
-        await _reap(client, raw.sandbox_id)
+        await _reap(client, raw.sandbox_id, create_tag)
         return
     try:
         found = await client.list([create_tag])
     except Exception as exc:  # noqa: BLE001 - best effort; the sandbox still stops at its max lifetime
         logger.warning("Could not look for a CoreWeave sandbox tagged %s left by a failed create: %s", create_tag, exc)
+        await _purge_create(client, create_tag)
         return
     for sandbox in found:
-        await _reap(client, sandbox.sandbox_id)
+        await _reap(client, sandbox.sandbox_id, create_tag)
