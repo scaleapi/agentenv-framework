@@ -64,6 +64,9 @@ _DROP = object()  # an unresolved `${x?}` used as a whole value: drop the key / 
 _VIRTUAL_RECHECK_S = 5.0
 # The clock's resolution: virtual times are microseconds.
 _VIRTUAL_RESOLUTION_S = 1e-6
+# Real seconds between looks at the work a fixed-mode hold waits for (Gateway._settle_world), to see a fire start
+# waiting on a later task time.
+_SETTLE_POLL_S = 0.02
 # Seconds an executor call waits to connect, and for a task poll's answer.
 _EXECUTOR_HTTP_TIMEOUT_S = 30.0
 # How much longer a call past its time limit is still read, for the usage its reply reports, in seconds.
@@ -527,9 +530,9 @@ class TriggerEngine:
         for tid, spec in to_add:
             # `running` counts its fires in flight, `alongside` holds those run beside the first (concurrent_fires),
             # `waits` each fire waiting out a delay or its executor's hours, `calls` each executor call in progress,
-            # `recheck` the write that asked a state check under way to run again.
+            # `eval_task` the state check under way (`evaluating`), `recheck` the write that asked it to run again.
             self._triggers[tid] = {"spec": spec, "status": "armed", "detected_at": None,
-                                   "fired_at": None, "evaluating": False, "recheck": None,
+                                   "fired_at": None, "evaluating": False, "eval_task": None, "recheck": None,
                                    "next_mark": None, "resolved": False, "fire_count": 0,
                                    "failure_count": 0, "last_failure_at": None,
                                    "rng": _make_rng(spec), "mark_gen": None,
@@ -1120,7 +1123,7 @@ class TriggerEngine:
                 trig["recheck"] = provoking
                 continue
             trig["evaluating"] = True
-            self._schedule(self._eval_state(tid, trig, provoking))
+            trig["eval_task"] = self._schedule(self._eval_state(tid, trig, provoking))
 
     def may_hold_website_request(self, role: str, app: str, method: str, path: str, status: int,
                                  op: str | None = None) -> bool:
@@ -1231,6 +1234,31 @@ class TriggerEngine:
         _VIRTUAL_RECHECK_S real seconds (minutes of virtual time) late."""
         self._clock_moved.set()
         self._clock_moved = asyncio.Event()
+
+    def at_work(self) -> dict[str, list[asyncio.Task]]:
+        """Each trigger at work now, with the tasks doing it: one checking its state after a write (``evaluating``), or
+        with a fire at work (``_at_work``: running, and not only waiting on a task time still ahead). What fixed mode
+        holds a charged call's answer on (Gateway._settle_world): a check that matches starts its fire before its task
+        ends, so the hold waits for that fire in turn, however long the check took."""
+        return {tid: self._work_tasks(trig) for tid, trig in self._triggers.items()
+                if trig["evaluating"] or self._at_work(tid)}
+
+    def _at_work(self, tid: str) -> bool:
+        """Whether a fire of trigger ``tid`` is at work: more fires running than waiting on a task time ahead."""
+        trig = self._triggers.get(tid)
+        if trig is None or not trig["running"]:
+            return False
+        now = self._gw._clock.now()
+        ahead = sum(1 for w in trig["waits"].values()
+                    if now is not None and (at := self._wait_resumes(w)) is not None
+                    and (at - now).total_seconds() >= _VIRTUAL_RESOLUTION_S)
+        return trig["running"] > ahead
+
+    @staticmethod
+    def _work_tasks(trig: dict) -> list[asyncio.Task]:
+        """``trig``'s fire tasks, and its state check's while one is under way."""
+        check = trig["eval_task"] if trig["evaluating"] else None
+        return [t for t in [trig["task"], *trig["alongside"], check] if t is not None]
 
     def _resolve_first_mark(self, trig: dict, now: datetime) -> None:
         """Stamp the first mark for a non-anchored time-trigger; event-anchored ones wait for _resolve_dependents."""

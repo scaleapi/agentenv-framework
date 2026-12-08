@@ -391,7 +391,7 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         """A run that ended on an infrastructure failure (``ended_on_infra_failure``) is left ungraded, never scored
         against the agent: its step failed so a retry could redo it, and this verifier reaches it only when the task goes
         on past that failure."""
-        if not ended_on_infra_failure(context.metadata, prompt_response.step_id):
+        if not ended_on_infra_failure(context.metadata, prompt_response.step_id, prompt_response):
             return None
         return (f"the run's turn failed for an infrastructure reason (error_code={prompt_response.error_code}), not "
                 "the assistant's")

@@ -56,6 +56,7 @@ from agent_env.store.base import NotFoundError
 from agent_env.store.ids import is_local_id
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.task_step.usage import StepUsage
+from agent_env.task_step.task_steps.clock_mode import work_window_failed
 from agent_env.task_step.task_steps.verifiers.run_context import Run, load_run_context, render_run_context
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, aggregate_score
 from agent_env.task_step.task_steps.verifiers.verifier import (
@@ -831,10 +832,15 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         return RubricsVerdict(skipped=reason, output=self._entry_format_fields(), mistakes_entry=mistakes)
 
     def _not_graded_reason(self, context: TaskStepContext, prompt_response: PromptResponse) -> Optional[str]:
-        """Why a run is left ungraded (``_not_graded``: no score, no rows), else None: never here, so a prompt_agent
-        turn that failed for an infrastructure reason scores 0 unjudged (a ``prompt_error`` row) as any failed prompt
-        does. always_on_agent_verifier leaves ungraded an always_on run that ended on an infrastructure failure."""
-        return None
+        """Why a run is left ungraded (``_not_graded``: no score, no rows), else None: a prompt response saved as its
+        agent's work window failing (``clock_mode.work_window_failed``), the gateway's failure, not the agent's. Any
+        other prompt_agent turn that failed for an infrastructure reason scores 0 unjudged (a ``prompt_error`` row) as
+        any failed prompt does. always_on_agent_verifier also leaves ungraded an always_on run that ended on an
+        infrastructure failure."""
+        if not work_window_failed(prompt_response):
+            return None
+        return (f"the run's turn failed for an infrastructure reason (error_code={prompt_response.error_code}), not "
+                "the assistant's")
 
     def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
         """Whether a prompt response whose agent failed (an ``error_type`` that isn't ``infra_error``) is judged as it

@@ -22,7 +22,7 @@ import re
 import uuid
 from typing import Any, ClassVar, Optional
 
-from agent_env.task_step.context import StepContextError, TaskStepContext
+from agent_env.task_step.context import PromptResponse, StepContextError, TaskStepContext
 from agent_env.task_step.task_step import TaskStepDependency
 from agent_env.task_step.task_steps.always_on_ends import ended_on_agent_failure
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator
@@ -89,7 +89,7 @@ class AgentPromptResponseVerifierTaskStep(VerifierTaskStep):
         if prompt_response is None:
             raise StepContextError(f"PromptResponse with prompt_id='{self.prompt_id}' not found in context")
 
-        if _ended_on_infra_failure(context, prompt_response.step_id):
+        if _ended_on_infra_failure(context, prompt_response):
             reason = (f"the run's turn failed for an infrastructure reason (error_code={prompt_response.error_code}), "
                       "not the assistant's")
             logger.warning(f"Not checking '{self.verifier_id}': {reason}")
@@ -193,9 +193,10 @@ def _criterion_problems(criterion: Any) -> list[str]:
     return []
 
 
-def _ended_on_infra_failure(context: TaskStepContext, step_id: Optional[str]) -> bool:
-    """An always_on run that ended on an infrastructure failure is left unchecked, never scored against the agent
-    (``ended_on_infra_failure``); any other failed prompt scores 0 unchecked."""
+def _ended_on_infra_failure(context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+    """An always_on run that ended on an infrastructure failure, or a prompt response saved as its agent's work window
+    failing, is left unchecked, never scored against the agent (``ended_on_infra_failure``); any other failed prompt
+    scores 0 unchecked."""
     from agent_env.task_step.task_steps.always_on import ended_on_infra_failure  # here: always_on imports our peers
 
-    return ended_on_infra_failure(context.metadata, step_id)
+    return ended_on_infra_failure(context.metadata, prompt_response.step_id, prompt_response)

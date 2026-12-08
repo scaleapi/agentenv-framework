@@ -79,7 +79,8 @@ class Rig:
     """The world, the agent and the user sim for one always_on run.
 
     ``agent(n, texts, rig)`` plays the agent's nth turn (nudges included) given the texts it was sent, acting through
-    ``message``, ``quiet`` and ``schedule``, and returns its closing text; by default it stays quiet. ``answers`` are the
+    ``message``, ``quiet`` and ``schedule``, and returns its closing text; by default it stays quiet. An async one may
+    also call the gateway's tools (``call``, on a ``tool`` the gateway serves). ``answers`` are the
     user sim's answers to its
     reads, in order; once they run out it answers no_reply. Every message the agent got is in ``sent``, every read the
     user sim got in ``reads``. A ``plugin`` replaces the scripted one; what it sends the user sim agent with ``ask`` is
@@ -236,6 +237,20 @@ class Rig:
     def schedule(self, note: str, at: str) -> dict:
         return self.gw._notifications.schedule(note, at=at, to=ROLE)
 
+    def tool(self, name: str, answer: str = "done") -> None:
+        """A tool the gateway serves itself, answering ``answer``, for ``call``."""
+        def fn() -> str:
+            return answer
+        self.gw._mcp.add_tool(fn, name=name, description=f"{name}, for the test")
+
+    async def call(self, tool: str, arguments: Optional[dict] = None, role: str = ROLE) -> dict:
+        """The agent's tool call through the gateway (``/step``), as an agent makes one, for an async turn."""
+        async with self.http() as client:
+            r = await client.post("/step", json={"action": "call_tool", "tool_name": tool, "arguments": arguments or {}},
+                                  headers={AGENT_ENV_ROLE_HEADER: role})
+            r.raise_for_status()
+            return r.json()
+
     async def tools(self, role: str = ROLE) -> set[str]:
         async with self.http() as client:
             r = await client.post("/step", json={"action": "list_tools"}, headers={AGENT_ENV_ROLE_HEADER: role})
@@ -312,6 +327,8 @@ class Rig:
         if kw.get("on_sent"):
             kw["on_sent"](task_id)
         closing = self.agent(len(self.sent), texts, self)  # a TimeoutError it raises is the turn timing out
+        if asyncio.iscoroutine(closing):  # a turn that calls the gateway's tools (``call``) is async
+            closing = await closing
         if isinstance(closing, Slow):
             work = asyncio.ensure_future(self._work(closing))
             self.agent_tasks[task_id] = (work, closing)
