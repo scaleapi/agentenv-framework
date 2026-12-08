@@ -26,7 +26,6 @@ from cwsandbox import (
     EndpointKind,
     PlacementSpillover,
     ResourceOptions,
-    SandboxStatus,
     SecurityContext,
     Service,
     ServiceVisibility,
@@ -39,6 +38,7 @@ from agent_env.config.errors import ConfigError
 from agent_env.providers.sandbox_providers.coreweave.sandbox import (
     DOCKER_STORAGE_LOOP,
     DOCKER_STORAGE_MEMORY,
+    GONE_STATUSES,
     Client,
     CoreWeaveContainerSandbox,
     CoreWeaveSandbox,
@@ -78,9 +78,6 @@ _REAP_ATTEMPTS = 3
 # How long a failed or cancelled create waits for its start request to answer, so it learns the sandbox's id, before it
 # looks for the sandbox by its tag instead.
 _START_SETTLE_SEC = 30
-# The Sandbox API keeps a deleted sandbox's record, so one draining or ended is as gone as one it no longer knows.
-_GONE_STATUSES = frozenset({SandboxStatus.TERMINATING, SandboxStatus.COMPLETED, SandboxStatus.FAILED,
-                            SandboxStatus.TERMINATED})
 
 _MAX_ENDPOINT_PARENTS = 16
 
@@ -495,7 +492,7 @@ class CoreWeaveSandboxProvider(SandboxProvider):
             raw = await self._client.get(sandbox_id)
         except cwsandbox.SandboxNotFoundError as exc:
             raise SandboxNotFoundError(f"CoreWeave sandbox {sandbox_id!r} was not found") from exc
-        if raw.status in _GONE_STATUSES:
+        if raw.status in GONE_STATUSES:
             raise SandboxNotFoundError(f"CoreWeave sandbox {sandbox_id!r} has ended ({raw.status})")
         docker_host = runs_docker_host(raw)
         if docker_host is None:

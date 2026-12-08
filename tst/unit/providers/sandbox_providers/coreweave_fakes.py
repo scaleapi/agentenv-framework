@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from cwsandbox import CidrBlock, Container, EgressRule, HttpsEndpointStatus, SandboxExecutionError, SandboxNotFoundError
-from cwsandbox import EndpointAuth, EndpointKind, SandboxStatus
+from cwsandbox import ContainerStatus, EndpointAuth, EndpointKind, SandboxStatus
 
 # A runner's default egress: the public IPv4 internet.
 DEFAULT_EGRESS = (EgressRule(cidr=CidrBlock(cidr="0.0.0.0/0", except_cidrs=("10.0.0.0/8", "192.168.0.0/16"))),)
@@ -89,9 +89,16 @@ class FakeServer:
     ids: Any = field(default_factory=lambda: (f"sb-{n}" for n in itertools.count(1)))
 
 
+async def _lines(lines: list[str]) -> Any:
+    for line in lines:
+        yield line
+
+
 class FakeSandbox:
     """Records the create kwargs; ``results`` answers exec in order, ``exec_calls`` records each call, and ``files``
-    holds what ``write_file`` wrote. ``containers`` echoes the container spec, as the Sandbox API does."""
+    holds what ``write_file`` wrote. ``containers`` echoes the container spec, as the Sandbox API does. ``reported`` is
+    the status, container statuses and status reason the Sandbox API holds now, which ``get_status`` reads, and
+    ``log`` the lines its process wrote."""
 
     server: FakeServer
 
@@ -113,6 +120,12 @@ class FakeSandbox:
         self.exec_calls: list[dict[str, Any]] = []
         self.processes: list[FakeProcess] = []
         self.files: dict[str, bytes] = {}
+        self.container_statuses: tuple[ContainerStatus, ...] = ()
+        self.status_reason: str | None = None
+        self.reported: tuple[SandboxStatus, tuple[ContainerStatus, ...], str | None] = (self.status, (), None)
+        self.status_reads = 0
+        self.log: list[str] = []
+        self.log_reads: list[int | None] = []
         self.server.created.append(self)
 
     @staticmethod
@@ -146,6 +159,15 @@ class FakeSandbox:
 
     async def write_file(self, filepath: str, contents: bytes) -> None:
         self.files[filepath] = contents
+
+    def get_status(self) -> SandboxStatus:
+        self.status_reads += 1
+        self.status, self.container_statuses, self.status_reason = self.reported
+        return self.status
+
+    def stream_logs(self, *, tail_lines: int | None = None) -> Any:
+        self.log_reads.append(tail_lines)
+        return _lines(self.log[-tail_lines:] if tail_lines else self.log)
 
     @classmethod
     async def from_id(cls, sandbox_id: str, **kwargs: Any) -> FakeSandbox:

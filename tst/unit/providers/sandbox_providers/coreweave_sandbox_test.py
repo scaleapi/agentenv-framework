@@ -11,11 +11,13 @@ import pytest
 from cwsandbox import (
     CidrBlock,
     Container,
+    ContainerStatus,
     EgressRule,
     SandboxError,
     SandboxExecutionError,
     SandboxNotRunningError,
     SandboxRequestTimeoutError,
+    SandboxStatus,
     SandboxStreamTruncatedError,
     SandboxTimeoutError,
     SandboxUnavailableError,
@@ -351,6 +353,49 @@ async def test_files_staged_into_a_container_are_written_into_it_directly(monkey
     assert loaded == {"d/x.txt": "/work/d/x.txt"}
     assert raw.files == {"/work/d/x.txt": b"s3://b/x"}
     assert all(call["argv"][:2] == ["mkdir", "-p"] for call in raw.exec_calls)
+
+
+def _row(state: SandboxStatus, exit_code: int | None = None, restarts: int = 0) -> ContainerStatus:
+    return ContainerStatus(name="sb-1", state=state, exit_code=exit_code, restart_count=restarts)
+
+
+RUNNING, COMPLETED, FAILED = SandboxStatus.RUNNING, SandboxStatus.COMPLETED, SandboxStatus.FAILED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reported", "status"), [
+    ((RUNNING, (_row(RUNNING),), None), None),
+    # A process that exits non-zero is restarted: the sandbox runs on, its container reports the code until then.
+    ((RUNNING, (_row(FAILED, 3, restarts=1),), None), 3),
+    ((RUNNING, (_row(RUNNING, restarts=2),), None), None),
+    ((COMPLETED, (_row(COMPLETED, 0),), "Completed: "), 0),
+    # The image never ran, as when its pull failed: no code to report.
+    ((FAILED, (_row(SandboxStatus.CREATING),), "ErrImagePull: not found"), None),
+])
+async def test_a_containers_exit_status_is_its_process_exit_code_read_afresh(reported, status):
+    sandbox, raw = _container()
+    raw.reported = reported
+    assert await sandbox.exit_status() == status
+    assert raw.status_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_running_containers_output_tail_is_its_last_lines_without_line_ends():
+    sandbox, raw = _container()
+    raw.reported = (RUNNING, (_row(FAILED, 1, restarts=1),), None)
+    raw.log = ["booting\n", "error: no display\r\n", "exiting\n"]
+    assert await sandbox.output_tail(2) == ["error: no display", "exiting"]
+    assert raw.log_reads == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "tail"), [("Evicted: low on memory", ["Evicted: low on memory"]), (None, [])])
+async def test_an_ended_containers_output_tail_is_the_reason_the_platform_gives_since_its_logs_are_gone(reason, tail):
+    sandbox, raw = _container()
+    raw.reported = (FAILED, (), reason)
+    raw.log = ["never served\n"]
+    assert await sandbox.output_tail(200) == tail
+    assert raw.log_reads == []
 
 
 @pytest.mark.parametrize(("containers", "docker_host"), [

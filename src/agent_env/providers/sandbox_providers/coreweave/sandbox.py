@@ -26,6 +26,7 @@ from cwsandbox import (
     SandboxError,
     SandboxExecutionError,
     SandboxRequestTimeoutError,
+    SandboxStatus,
     SandboxStreamTruncatedError,
     SandboxTimeoutError,
     SandboxUnavailableError,
@@ -60,6 +61,9 @@ _URL_DOWNLOAD_TIMEOUT_SEC = 120
 _UNKNOWN_EXIT_CODE = -1
 _TIMED_OUT_EXIT_CODE = 124
 _WAIT_ATTEMPTS = 3
+# The Sandbox API keeps a deleted sandbox's record, so one draining or ended is as gone as one it no longer knows.
+GONE_STATUSES = frozenset({SandboxStatus.TERMINATING, SandboxStatus.COMPLETED, SandboxStatus.FAILED,
+                           SandboxStatus.TERMINATED})
 
 
 def host_setup_script(docker_storage: str, disk_gb: int) -> str:
@@ -313,6 +317,20 @@ class CoreWeaveContainerSandbox(_CoreWeaveSandbox):
     at most about 256 MiB."""
 
     mode = SANDBOX_MODE_CONTAINER
+
+    async def exit_status(self) -> int | None:
+        """The exit code of the image's process while it is exited, read afresh: the platform restarts a process that
+        exits non-zero, so the sandbox runs on and only its container reports the code until the restart. None while it
+        runs, and for a sandbox that ended with no code recorded."""
+        await asyncio.to_thread(self._sandbox.get_status)
+        return next((container.exit_code for container in self._sandbox.container_statuses), None)
+
+    async def output_tail(self, lines: int) -> list[str]:
+        """The last ``lines`` lines the image's process wrote, while the sandbox runs. The Sandbox API serves no logs
+        once it has ended, so then the reason the platform gives for its end stands in, when there is one."""
+        if await asyncio.to_thread(self._sandbox.get_status) in GONE_STATUSES:
+            return [reason] if (reason := self._sandbox.status_reason) else []
+        return [line.rstrip("\r\n") async for line in self._sandbox.stream_logs(tail_lines=lines)]
 
     async def write_file_from_text(self, content: str, destination_path: str) -> None:
         await self._sandbox.write_file(destination_path, content.encode())

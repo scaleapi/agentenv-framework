@@ -4,8 +4,8 @@ Runs when the resolved config can build the ``coreweave`` sandbox provider (the 
 ``[sandbox.providers.coreweave.config]`` with ``api_key = "secret:cwsandbox_api_key"`` or a ``wandb_api_key``), the
 ``remote_sandbox`` capability, and skips with the declared reason otherwise. The allowlist test needs a runner whose
 policy allows hostname egress rules; on one that allows CIDR rules only, its create fails with the runner's refusal.
-The container tests run public nginx images as the sandbox itself, so their runner must be able to pull them. The tests
-never read or print the API key.
+The container tests run public nginx and postgres images as the sandbox itself, so their runner must be able to pull
+them. The tests never read or print the API key.
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ _PORT = 8080
 _SERVING_IMAGE = "public.ecr.aws/nginx/nginx:stable-alpine"
 # The same, run as uid 101 and serving on 8080.
 _NON_ROOT_IMAGE = "public.ecr.aws/nginx/nginx-unprivileged:stable-alpine"
+# Exits 1 at once without POSTGRES_PASSWORD, saying so.
+_EXITING_IMAGE = "public.ecr.aws/docker/library/postgres:16-alpine"
 _MACHINES = {"linux/amd64": "x86_64", "linux/arm64": "aarch64"}
 
 pytestmark = [
@@ -169,6 +171,24 @@ async def test_coreweave_allowlisted_container_reaches_what_it_is_allowed_and_no
         reconnected = await build_sandbox_provider("coreweave").get_sandbox(sandbox.sandbox_id)
         assert reconnected.mode == "container"
         assert set(reconnected.network_policy.allow_hosts) == set(sandbox.network_policy.allow_hosts)
+    finally:
+        await sandbox.terminate()
+
+
+async def test_coreweave_container_whose_image_exits_reports_its_exit_code_and_last_lines(coreweave_provider):
+    """The platform restarts an image that exits non-zero, so the sandbox runs on, yet its exit code and what it wrote
+    are reported; its console name says what made it."""
+    sandbox = await coreweave_provider.create_container(image_name=_EXITING_IMAGE, port=5432, env={}, cpu=1,
+                                                        memory=1024, timeout=600,
+                                                        attribution={"pipeline_step": "smoke_exits"})
+    try:
+        assert sandbox._sandbox.display_name.startswith("agentenv-container-smoke_exits-")
+        for _ in range(45):
+            if (status := await sandbox.exit_status()) is not None:
+                break
+            await asyncio.sleep(2)
+        assert status == 1
+        assert any("POSTGRES_PASSWORD" in line for line in await sandbox.output_tail(20))
     finally:
         await sandbox.terminate()
 
