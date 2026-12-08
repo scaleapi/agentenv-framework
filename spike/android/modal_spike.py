@@ -19,7 +19,7 @@ VM_MEMORY_MB, HOST_MEMORY_MB, CPU = 4096, 2048, 4
 image = (
     modal.Image.from_registry("ubuntu:24.04")
     .apt_install("curl", "python3", "python3-venv", "procps", "iproute2", "util-linux")
-    .add_local_dir(HERE, "/opt/a0a/scripts", copy=True, ignore=["modal_spike.py", "__pycache__"])
+    .add_local_dir(HERE, "/opt/a0a/scripts", copy=True, ignore=["modal_*.py", "__pycache__"])
     .run_commands("mkdir -p /opt/a0a/results && bash /opt/a0a/scripts/setup_sdk.sh")
 )
 
