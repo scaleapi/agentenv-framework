@@ -54,8 +54,31 @@ def _resolve_doc(store, collection: str, ref: Any) -> Optional[dict]:
     return found[0] if found else None
 
 
+def _file_entry(store, collection: str, filename: Optional[str], ref: Any) -> dict:
+    """One file as the UI lists it; ``filename`` defaults to the file's own."""
+    fa = _resolve_doc(store, collection, ref)
+    rid, ver = _ref_id_version(ref)
+    return {
+        "filename": filename if filename is not None else (fa.get("filename") if fa else None),
+        "artifact_id": rid,
+        "version": ver,
+        "content_type": fa.get("content_type") if fa else None,
+        # Legacy key first, as the model reads it: a raw-doc writer that knows only s3_url leaves the twin stale.
+        "object_url": (fa.get("s3_url") or fa.get("object_url")) if fa else None,
+    }
+
+
+def _environment_files(store, collection: str, environment: dict) -> list[dict]:
+    """An environment's files at their paths within it: by path when it holds several, else its one file at its
+    filename, as ``environment_universe_folder`` writes them."""
+    if environment.get("file_artifact_refs") is not None:
+        return [_file_entry(store, collection, path, ref) for path, ref in environment["file_artifact_refs"].items()]
+    ref = environment.get("file_artifact_ref") or environment.get("file_artifact_id")
+    return [_file_entry(store, collection, None, ref)] if ref else []
+
+
 def _enrich_universe(doc: dict, store, collection: str) -> dict:
-    """Resolve a universe's artifact refs into the ``files``/``services`` arrays the UI renders.
+    """Resolve a universe's artifact refs into the ``files``, ``services`` and ``metadata_files`` arrays the UI renders.
 
     Each file's ``object_url`` is the FileArtifact's seam location, served via /objects/content.
     """
@@ -64,19 +87,7 @@ def _enrich_universe(doc: dict, store, collection: str) -> dict:
         t = canonical_type(t)
     if t in _UNIVERSE_FILE_TYPES:
         refs = doc.get("file_artifact_refs") or doc.get("file_artifact_ids") or {}
-        files = []
-        for filename, ref in refs.items():
-            fa = _resolve_doc(store, collection, ref)
-            rid, ver = _ref_id_version(ref)
-            files.append({
-                "filename": filename,
-                "artifact_id": rid,
-                "version": ver,
-                "content_type": fa.get("content_type") if fa else None,
-                # Legacy key first, as the model reads it: a raw-doc writer that knows only s3_url leaves the twin stale.
-                "object_url": (fa.get("s3_url") or fa.get("object_url")) if fa else None,
-            })
-        doc["files"] = files
+        doc["files"] = [_file_entry(store, collection, filename, ref) for filename, ref in refs.items()]
     elif t in _UNIVERSE_ENVIRONMENT_TYPES:
         refs = doc.get("service_artifact_refs")
         if not refs:
@@ -89,8 +100,12 @@ def _enrich_universe(doc: dict, store, collection: str) -> dict:
                 "service_name": (sa.get("service_name") if sa else None) or rid,
                 "artifact_id": rid,
                 "version": ver,
+                "files": _environment_files(store, collection, sa) if sa else [],
             })
         doc["services"] = services
+        metadata = doc.get("metadata_refs") or doc.get("metadata") or {}
+        doc["metadata_files"] = [{"key": key, **_file_entry(store, collection, None, ref)}
+                                 for key, ref in metadata.items()]
     return doc
 
 

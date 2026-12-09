@@ -195,6 +195,89 @@ def test_detail_route_enriches_a_universe_stored_under_an_aliased_spelling(tmp_p
         reset_config()
 
 
+def _put_file(store, id, filename, content_type, version=1):
+    store.insert("artifacts", {"id": id, "version": version, "type": "file", "filename": filename,
+                               "content_type": content_type, "object_url": f"file:///objects/{id}/v{version}/{filename}",
+                               "created_at_utc": "2026-01-01T00:00:00Z"})
+
+
+def test_an_environment_universe_lists_every_file_of_its_environments_and_its_metadata(client):
+    store = get_config().get_document_store()
+    _put_file(store, "db-file", "db.json", "application/json")
+    _put_file(store, "site-index", "index.html", "text/html")
+    _put_file(store, "site-logo", "logo.png", "image/png")
+    _put_file(store, "readme", "README.md", "text/markdown")
+    store.insert("artifacts", {"id": "db", "version": 1, "type": "environment", "service_name": "db",
+                               "file_artifact_ref": {"id": "db-file", "version": 1},
+                               "created_at_utc": "2026-01-01T00:00:00Z"})
+    store.insert("artifacts", {"id": "site", "version": 1, "type": "environment", "service_name": "site",
+                               "file_artifact_refs": {"index.html": {"id": "site-index", "version": 1},
+                                                      "static/logo.png": {"id": "site-logo", "version": 1}},
+                               "created_at_utc": "2026-01-01T00:00:00Z"})
+    store.insert("artifacts", {"id": "world", "version": 1, "type": "environment_universe",
+                               "service_artifact_refs": [{"id": "db", "version": 1}, {"id": "site", "version": 1}],
+                               "metadata_refs": {"notes": {"id": "readme", "version": 1}},
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+
+    body = client.get("/api/v1/artifacts/world").json()
+
+    assert body["services"] == [
+        {"service_name": "db", "artifact_id": "db", "version": 1, "files": [
+            {"filename": "db.json", "artifact_id": "db-file", "version": 1, "content_type": "application/json",
+             "object_url": "file:///objects/db-file/v1/db.json"},
+        ]},
+        {"service_name": "site", "artifact_id": "site", "version": 1, "files": [
+            {"filename": "index.html", "artifact_id": "site-index", "version": 1, "content_type": "text/html",
+             "object_url": "file:///objects/site-index/v1/index.html"},
+            {"filename": "static/logo.png", "artifact_id": "site-logo", "version": 1, "content_type": "image/png",
+             "object_url": "file:///objects/site-logo/v1/logo.png"},
+        ]},
+    ]
+    assert body["metadata_files"] == [
+        {"key": "notes", "filename": "README.md", "artifact_id": "readme", "version": 1,
+         "content_type": "text/markdown", "object_url": "file:///objects/readme/v1/README.md"},
+    ]
+
+
+def test_an_unpinned_environment_universe_lists_its_files_at_their_latest_versions(client):
+    store = get_config().get_document_store()
+    _put_file(store, "db-file", "db.json", "application/json")
+    store.insert("artifacts", {"id": "db-file", "version": 2, "type": "file", "filename": "db.json",
+                               "content_type": "application/json", "s3_url": "s3://bucket/db-file/v2/db.json",
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+    _put_file(store, "readme", "README.md", "text/markdown")
+    store.insert("artifacts", {"id": "db", "version": 1, "type": "environment", "service_name": "db",
+                               "file_artifact_id": "db-file", "created_at_utc": "2026-01-01T00:00:00Z"})
+    store.insert("artifacts", {"id": "world", "version": 1, "type": "environment_universe",
+                               "service_artifact_ids": ["db"], "metadata": {"notes": "readme"},
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+
+    body = client.get("/api/v1/artifacts/world").json()
+
+    assert body["services"] == [{"service_name": "db", "artifact_id": "db", "version": None, "files": [
+        {"filename": "db.json", "artifact_id": "db-file", "version": None, "content_type": "application/json",
+         "object_url": "s3://bucket/db-file/v2/db.json"},
+    ]}]
+    assert body["metadata_files"] == [
+        {"key": "notes", "filename": "README.md", "artifact_id": "readme", "version": None,
+         "content_type": "text/markdown", "object_url": "file:///objects/readme/v1/README.md"},
+    ]
+
+
+def test_a_file_universe_answer_has_only_its_files(client):
+    store = get_config().get_document_store()
+    _put_file(store, "a", "a.txt", "text/plain")
+    store.insert("artifacts", {"id": "bag", "version": 1, "type": "file_artifact_universe",
+                               "file_artifact_refs": {"docs/a.txt": {"id": "a", "version": 1}},
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+
+    body = client.get("/api/v1/artifacts/bag").json()
+
+    assert body["files"] == [{"filename": "docs/a.txt", "artifact_id": "a", "version": 1, "content_type": "text/plain",
+                              "object_url": "file:///objects/a/v1/a.txt"}]
+    assert "services" not in body and "metadata_files" not in body
+
+
 def test_pagination_reports_has_more(client):
     body = client.get("/api/v1/artifacts", params={"limit": 1}).json()
     assert len(body["items"]) == 1
