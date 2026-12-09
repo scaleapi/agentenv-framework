@@ -459,9 +459,11 @@ def board(self, params, cursor, limit):
 The card then declares `urn:agentenv:render/v1` (`RENDER_EXTENSION_URI`). Its `views` (GET)
 answers `ViewList`, each view's parameters as a JSON Schema whose properties are `enum`s; its
 `render` (POST) takes `view`, `params`, `cursor` and `limit` and answers `RenderReply`, the
-panels and the cursor of the next page, None on the last. A cursor depends only on the data and
-the parameters. An unknown view is refused `unknown_view`, and a parameter or value the view does
-not declare `invalid_argument`. A panel is a `table` (columns, each a key and a label, and rows),
+panels and the cursor of the next page, None on the last. Every parameter a view declares is
+required in each call, so its schema lists them all as `required`. A cursor depends only on the
+data and the parameters, and is good only for the view and parameters it came from. An unknown
+view is refused `unknown_view`; a parameter or value the view does not declare, and a request
+whose fields are not of their type or whose `limit` is below 1, `invalid_argument`. A panel is a `table` (columns, each a key and a label, and rows),
 `key_value` (items), `text` (Markdown when `markdown`), `frame` (a picture as base64 with its
 media type and alt text) or `file` (a `path` in the loaded Universe's files, or a `recording`
 the run stored), each with an optional title. `client.list_views` and `client.render_view` call
