@@ -15,7 +15,9 @@ import yaml
 from agent_env.artifact import Artifact, DockerImageArtifact
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
+from agent_env.env.env import Env
 from agent_env.env.envs.mcp_server import MCPServerEnv
+from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.gateway import GatewayMode
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider, _gateway_topology
 from agent_env.providers.env_state import DatabaseStateProvider
@@ -31,6 +33,8 @@ IMAGE = DockerImageArtifact(id="tickets-image", description="d", image_name="tic
                             tar_gz_object_url="s3://bucket/image.tar.gz")
 BROWSER_IMAGE = DockerImageArtifact(id="browser-image", description="d", image_name="browser-server",
                                     tar_gz_object_url="s3://bucket/browser.tar.gz")
+NOTES_IMAGE = DockerImageArtifact(id="notes-image", description="d", image_name="notes-server",
+                                  tar_gz_object_url="s3://bucket/notes.tar.gz")
 
 
 def _tickets(**overrides) -> MCPServerEnv:
@@ -114,7 +118,7 @@ def local_vm(monkeypatch, tmp_path):
     return SimpleNamespace(sandbox=sandbox, argvs=argvs, compose=tmp_path / "docker-compose.yml")
 
 
-async def _deploy_on_a_vm(env: MCPServerEnv, sandbox: LocalSandbox, website_browser: MCPServerEnv | None = None) -> None:
+async def _deploy_on_a_vm(env: Env, sandbox: LocalSandbox, website_browser: MCPServerEnv | None = None) -> None:
     """The gateway's VM deploy of ``env`` on ``sandbox``, up to compose up."""
     gp = EnvironmentGatewayProvider()
     gp._state_provider = MagicMock(spec=DatabaseStateProvider, prepare=AsyncMock())
@@ -131,14 +135,19 @@ async def _deploy_on_a_vm(env: MCPServerEnv, sandbox: LocalSandbox, website_brow
                 disk_size_gb=10, website_browser=website_browser)
 
 
+@pytest.mark.parametrize("deployed", [
+    _tickets,
+    lambda: MultiEnv(id="suite", version=1, mcp_server_envs=[
+        _tickets(), MCPServerEnv(id="notes", version=1, docker_image_artifact=NOTES_IMAGE, environment_name="notes")]),
+], ids=["mcp-server", "multi-env"])
 @pytest.mark.asyncio
 async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_environment_and_logs_no_secret(
-        monkeypatch, caplog, local_vm):
+        monkeypatch, caplog, local_vm, deployed):
     get_config().set_secret_store(LocalSecretStore({"tickets-api-key": SECRET}, use_env=False))
     monkeypatch.setenv("TICKETS_REGION", f"eu-{MARK}")
     caplog.set_level(logging.DEBUG)
 
-    await _deploy_on_a_vm(_tickets(), local_vm.sandbox)
+    await _deploy_on_a_vm(deployed(), local_vm.sandbox)
 
     services = yaml.safe_load(local_vm.compose.read_text())["services"]
     environment = dict(item.split("=", 1) for item in services["tickets"]["environment"])
@@ -146,6 +155,8 @@ async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_enviro
     assert {name: environment[name].replace("$$", "$") for name in SETTINGS} == {
         "TICKETS_API_KEY": SECRET, "TICKETS_REGION": f"eu-{MARK}", "TICKETS_PAGE_SIZE": "50", "TICKETS_DRY_RUN": "true"}
     assert "$" not in environment["TICKETS_API_KEY"].replace("$$", "")
+    others = [item for name, service in services.items() if name != "tickets" for item in service.get("environment", [])]
+    assert not [item for item in others if "TICKETS_" in item or MARK in item]
     assert "TICKETS_" not in caplog.text and MARK not in caplog.text and "LocalSandbox exec" in caplog.text
     assert local_vm.argvs and not any(MARK in arg for argv in local_vm.argvs for arg in argv)
 
