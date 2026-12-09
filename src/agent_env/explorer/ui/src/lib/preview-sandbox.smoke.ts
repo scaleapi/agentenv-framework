@@ -22,12 +22,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-const VIEWER = path.join(
-  __dirname,
-  '..',
-  'components',
-  'task-instance-viewer.tsx',
-);
+const COMPONENTS = path.join(__dirname, '..', 'components');
 
 let failures = 0;
 function assert(cond: unknown, msg: string): void {
@@ -39,12 +34,25 @@ function assert(cond: unknown, msg: string): void {
   }
 }
 
-const src = fs.readFileSync(VIEWER, 'utf-8');
+// Every component that renders a frame is scanned, so a preview moved to another file
+// stays guarded.
+const sources = fs
+  .readdirSync(COMPONENTS)
+  .filter(f => f.endsWith('.tsx'))
+  .sort()
+  .map(f => ({ file: f, src: fs.readFileSync(path.join(COMPONENTS, f), 'utf-8') }))
+  .filter(({ src }) => /<iframe\s/.test(src));
+const src = sources.map(s => s.src).join('\n');
 
 // Scan the <iframe ...> tags themselves rather than grepping for `sandbox=` anywhere
 // in the file: the docstrings discuss sandbox values in prose, and matching those
 // would both inflate the count and let a real unsandboxed frame hide behind them.
-const frames = [...src.matchAll(/<iframe\b([\s\S]*?)\/>/g)].map(m => m[1] ?? '');
+const frames = sources.flatMap(({ file, src }) => {
+  const tags = [...src.matchAll(/<iframe\b([\s\S]*?)\/>/g)].map(m => m[1] ?? '');
+  const opened = (src.match(/<iframe\s/g) ?? []).length;
+  assert(opened === tags.length, `${file}: every <iframe> is a self-closing tag the scan can read`);
+  return tags.map(tag => ({ file, tag }));
+});
 const sandboxOf = (tag: string): string | null => {
   const m = tag.match(/sandbox="([^"]*)"/);
   return m ? (m[1] ?? '') : null;
@@ -52,9 +60,9 @@ const sandboxOf = (tag: string): string | null => {
 
 assert(frames.length >= 4, `found ${frames.length} preview frames (>= 4)`);
 
-for (const tag of frames) {
+for (const { file, tag } of frames) {
   const value = sandboxOf(tag);
-  const label = (tag.match(/title="([^"]*)"/)?.[1] ?? 'untitled').trim();
+  const label = `${file} ${(tag.match(/title="([^"]*)"/)?.[1] ?? 'untitled').trim()}`;
   assert(value !== null, `<iframe "${label}"> carries a sandbox attribute`);
   assert(
     value === null || !value.includes('allow-scripts'),
