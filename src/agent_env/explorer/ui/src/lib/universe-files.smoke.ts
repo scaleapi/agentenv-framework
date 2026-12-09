@@ -3,7 +3,11 @@
  *
  * Runner: npm run test:smoke
  */
-import { buildFileTree, universeFiles, type FileTreeNode } from './universe-files';
+import {
+  buildFileTree,
+  universeFiles,
+  type FileTreeNode,
+} from './universe-files';
 
 let failures = 0;
 function assert(cond: unknown, msg: string): void {
@@ -28,16 +32,33 @@ const describe = (nodes: FileTreeNode[], indent = ''): string =>
 const fileUniverse = {
   type: 'file_artifact_universe',
   files: [
-    { filename: 'readme.md', object_url: 'mem://a/readme.md', content_type: 'text/markdown' },
-    { filename: 'data/rows.csv', object_url: 'mem://a/rows.csv', content_type: 'text/csv' },
-    { filename: 'data/deep/x.json', object_url: 'mem://a/x.json', content_type: null },
-    { filename: 'clip.mp4', object_url: 'mem://a/clip.mp4', content_type: 'video/mp4' },
+    {
+      filename: 'readme.md',
+      object_url: 'mem://a/readme.md',
+      content_type: 'text/markdown',
+    },
+    {
+      filename: 'data/rows.csv',
+      object_url: 'mem://a/rows.csv',
+      content_type: 'text/csv',
+    },
+    {
+      filename: 'data/deep/x.json',
+      object_url: 'mem://a/x.json',
+      content_type: null,
+    },
+    {
+      filename: 'clip.mp4',
+      object_url: 'mem://a/clip.mp4',
+      content_type: 'video/mp4',
+    },
   ],
 };
 const files = universeFiles(fileUniverse);
 assert(files.length === 4, 'a file universe lists every file');
 assert(
-  files.find(f => f.path === 'data/rows.csv')?.objectUrl === 'mem://a/rows.csv' &&
+  files.find(f => f.path === 'data/rows.csv')?.objectUrl ===
+    'mem://a/rows.csv' &&
     files.find(f => f.path === 'data/rows.csv')?.contentType === 'text/csv',
   'a file keeps its object url and content type',
 );
@@ -59,13 +80,26 @@ const envUniverse = {
       service_name: 'notes',
       artifact_id: 'svc-notes',
       files: [
-        { filename: 'seed.json', artifact_id: 'f1', version: 2, content_type: 'application/json', object_url: 'mem://n/seed.json' },
+        {
+          filename: 'seed.json',
+          artifact_id: 'f1',
+          version: 2,
+          content_type: 'application/json',
+          object_url: 'mem://n/seed.json',
+        },
       ],
     },
     { service_name: 'mail', artifact_id: 'svc-mail' },
   ],
   metadata_files: [
-    { key: 'prompt', filename: 'prompt.txt', artifact_id: 'f2', version: 1, content_type: 'text/plain', object_url: 'mem://m/prompt.txt' },
+    {
+      key: 'prompt',
+      filename: 'prompt.txt',
+      artifact_id: 'f2',
+      version: 1,
+      content_type: 'text/plain',
+      object_url: 'mem://m/prompt.txt',
+    },
   ],
 };
 assert(
@@ -74,19 +108,47 @@ assert(
   'an environment universe shows files under each service and metadata under metadata/<key>',
 );
 const seed = universeFiles(envUniverse).find(f => f.path === 'notes/seed.json');
-assert(seed?.artifactId === 'f1' && seed?.version === 2, 'a service file keeps its artifact id and version');
-
-// Before the backend lists them, the keys are absent: no files, no error.
 assert(
-  universeFiles({ type: 'service_universe', services: [{ service_name: 'notes', artifact_id: 'x' }] }).length === 0,
-  'missing services[].files and metadata_files read as empty lists',
+  seed?.artifactId === 'f1' && seed?.version === 2,
+  'a service file keeps its artifact id and version',
+);
+
+// Each Universe type carries only its own keys, so an answer may lack `files`, `services`, `services[].files` or
+// `metadata_files`; an absent list has no files.
+assert(
+  universeFiles({
+    type: 'service_universe',
+    services: [{ service_name: 'notes', artifact_id: 'x' }],
+  }).length === 0,
+  'absent services[].files and metadata_files read as empty lists',
 );
 assert(universeFiles({}).length === 0, 'an answer with no lists has no files');
 
+// A file whose reference points at no stored document is listed, with no object url.
+const missing = universeFiles({
+  services: [
+    {
+      service_name: 'db',
+      files: [
+        { filename: 'db-file', artifact_id: 'seeds/db-file', object_url: null },
+      ],
+    },
+  ],
+});
+assert(
+  missing.length === 1 &&
+    missing[0]?.path === 'db/db-file' &&
+    missing[0]?.objectUrl === null,
+  'a file with no stored object is listed with a null object url',
+);
+
 // Leading, trailing and doubled slashes make no empty folders.
 assert(
-  describe(buildFileTree(universeFiles({ files: [{ filename: '/a//b.txt', object_url: 'u' }] }))) ===
-    'a/\n  b.txt\n',
+  describe(
+    buildFileTree(
+      universeFiles({ files: [{ filename: '/a//b.txt', object_url: 'u' }] }),
+    ),
+  ) === 'a/\n  b.txt\n',
   'empty path segments are dropped',
 );
 

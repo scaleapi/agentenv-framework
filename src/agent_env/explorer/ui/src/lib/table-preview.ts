@@ -1,23 +1,33 @@
-/** The first rows of a CSV, TSV or JSON Lines file, with the count of all its rows, for a table preview. */
+/** The first rows of a CSV, TSV or JSON Lines file, with the count of all its rows, for a table preview; or the first
+ *  rows of a large file's start, whose total is unknown. */
 import { parseAllRows } from './csv-seeds';
-import { extensionOf } from './file-kinds';
+import type { TableFormat } from './file-kinds';
 
 export type TablePreview = {
   columns: string[];
   rows: string[][];
-  totalRows: number;
+  totalRows: number | null;
   badLines: number;
 };
 
-function delimited(text: string, delimiter: string, limit: number): TablePreview {
+function delimited(
+  text: string,
+  delimiter: string,
+  limit: number,
+): TablePreview {
   const all = parseAllRows(text, delimiter);
-  if (all.length === 0) return { columns: [], rows: [], totalRows: 0, badLines: 0 };
-  const columns = all[0]![0].map((c, i) => (i === 0 ? c.replace(/^﻿/, '') : c).trim());
-  const rows = all.slice(1, limit + 1).map(([cells]) =>
-    cells.length < columns.length
-      ? [...cells, ...Array<string>(columns.length - cells.length).fill('')]
-      : cells,
+  if (all.length === 0)
+    return { columns: [], rows: [], totalRows: 0, badLines: 0 };
+  const columns = all[0]![0].map((c, i) =>
+    (i === 0 ? c.replace(/^\uFEFF/, '') : c).trim(),
   );
+  const rows = all
+    .slice(1, limit + 1)
+    .map(([cells]) =>
+      cells.length < columns.length
+        ? [...cells, ...Array<string>(columns.length - cells.length).fill('')]
+        : cells,
+    );
   return { columns, rows, totalRows: all.length - 1, badLines: 0 };
 }
 
@@ -56,8 +66,36 @@ function jsonLines(text: string, limit: number): TablePreview {
   return { columns, rows, totalRows: parsed.length, badLines };
 }
 
-export function tablePreview(filename: string, text: string, limit: number): TablePreview {
-  const ext = extensionOf(filename);
-  if (ext === 'jsonl' || ext === 'ndjson') return jsonLines(text, limit);
-  return delimited(text, ext === 'tsv' ? '\t' : ',', limit);
+export function tablePreview(
+  format: TableFormat,
+  text: string,
+  limit: number,
+): TablePreview {
+  if (format === 'jsonl') return jsonLines(text, limit);
+  return delimited(text, format === 'tsv' ? '\t' : ',', limit);
+}
+
+/** The text up to its last line break that is not inside a quoted cell. */
+function wholeLines(text: string, quoted: boolean): string {
+  let inQuotes = false;
+  let end = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted && ch === '"') inQuotes = !inQuotes;
+    else if (ch === '\n' && !inQuotes) end = i + 1;
+  }
+  return text.slice(0, end);
+}
+
+export function tablePreviewOfStart(
+  format: TableFormat,
+  start: string,
+  limit: number,
+): TablePreview {
+  const table = tablePreview(
+    format,
+    wholeLines(start, format !== 'jsonl'),
+    limit,
+  );
+  return { ...table, totalRows: null };
 }

@@ -23,6 +23,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { BACKEND_URL, apiFetch, objectContentUrl } from './shared';
+import { readObjectText, shownText } from '../lib/text-preview';
 import { ConversationsPanel } from './conversations-panel';
 import { PeerQnAPanel } from './peer-qna-panel';
 import {
@@ -2098,19 +2099,7 @@ function ArtifactCard({
     if (!textPreview && !previewError) {
       setLoadingText(true);
       try {
-        const res = await fetch(result.url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const body = await res.text();
-        // Cap inline render at ~64KB so a giant log file doesn't lock the
-        // tab; the full file is still one click away via Download.
-        const MAX = 64 * 1024;
-        setTextPreview(
-          body.length > MAX
-            ? `${body.slice(0, MAX)}\n\n…[truncated — ${
-                body.length - MAX
-              } more bytes; use Download for the full file]`
-            : body,
-        );
+        setTextPreview(shownText(await readObjectText(result.url)));
       } catch (e) {
         setPreviewError(e instanceof Error ? e.message : 'preview failed');
       } finally {

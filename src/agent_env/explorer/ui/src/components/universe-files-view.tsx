@@ -13,6 +13,7 @@ import {
   Table,
 } from 'lucide-react';
 import { previewKindFor, type PreviewKind } from '../lib/file-kinds';
+import { initialSelection } from '../lib/recording';
 import {
   buildFileTree,
   type FileTreeNode,
@@ -32,18 +33,6 @@ const ICONS: Partial<Record<PreviewKind, typeof File>> = {
   xlsx: Table,
   pptx: FileText,
 };
-
-/** A recording's manifest when the Universe has one, else its first file in tree order. */
-function initialSelection(tree: FileTreeNode[]): string | null {
-  const manifest = tree.find(n => n.kind === 'file' && n.name === 'manifest.json');
-  if (manifest) return manifest.path;
-  for (const n of tree) {
-    if (n.kind === 'file') return n.path;
-    const inner = initialSelection(n.children);
-    if (inner) return inner;
-  }
-  return null;
-}
 
 export function UniverseFilesView({ files }: { files: UniverseFile[] }) {
   const tree = useMemo(() => buildFileTree(files), [files]);
@@ -79,21 +68,27 @@ export function UniverseFilesView({ files }: { files: UniverseFile[] }) {
                 size={12}
                 className={`flex-shrink-0 text-[var(--muted-foreground)] transition-transform ${open ? 'rotate-90' : ''}`}
               />
-              <Icon size={14} className="flex-shrink-0 text-[var(--muted-foreground)]" />
+              <Icon
+                size={14}
+                className="flex-shrink-0 text-[var(--muted-foreground)]"
+              />
               <span className="font-mono truncate">{node.name}</span>
             </button>
             {open && renderNodes(node.children, depth + 1)}
           </div>
         );
       }
-      const Icon = ICONS[previewKindFor(node.name, node.file.contentType)] ?? File;
+      const Icon =
+        ICONS[previewKindFor(node.name, node.file.contentType)] ?? File;
       const active = node.path === selected;
+      const missing = node.file.objectUrl === null;
       return (
         <button
           key={`f:${node.path}`}
           type="button"
           onClick={() => setSelected(node.path)}
           style={{ paddingLeft: 8 + depth * 14 + 18 }}
+          title={missing ? `${node.path} is not stored` : node.path}
           className={`w-full flex items-center gap-1.5 pr-2 py-1 text-left text-sm rounded transition-colors ${
             active
               ? 'bg-[var(--secondary)] text-[var(--foreground)] font-medium'
@@ -101,7 +96,16 @@ export function UniverseFilesView({ files }: { files: UniverseFile[] }) {
           }`}
         >
           <Icon size={14} className="flex-shrink-0" />
-          <span className="font-mono truncate">{node.name}</span>
+          <span
+            className={`font-mono truncate ${missing ? 'line-through opacity-60' : ''}`}
+          >
+            {node.name}
+          </span>
+          {missing && (
+            <span className="ml-auto shrink-0 text-[10px] uppercase tracking-wider text-amber-700">
+              missing
+            </span>
+          )}
         </button>
       );
     });

@@ -11,19 +11,31 @@ import {
   LARGE_FILE_BYTES,
   formatBytes,
 } from './file-previews';
-import { previewKindFor, type PreviewKind } from '../lib/file-kinds';
-import { tablePreview } from '../lib/table-preview';
 import {
+  previewKindFor,
+  tableFormat,
+  type PreviewKind,
+  type TableFormat,
+} from '../lib/file-kinds';
+import { tablePreview, tablePreviewOfStart } from '../lib/table-preview';
+import {
+  RECORDING_MANIFEST,
   parseRecordingManifest,
   recordingPlan,
   type RecordingPlan,
 } from '../lib/recording';
+import {
+  readObjectStart,
+  readObjectText,
+  textForPreview,
+  type ObjectText,
+} from '../lib/text-preview';
 import type { UniverseFile } from '../lib/universe-files';
 
-const TEXT_PREVIEW_BYTES = 64 * 1024;
 const TABLE_ROWS = 50;
-const READS_TEXT: PreviewKind[] = ['text', 'json', 'table'];
-const STREAMS: PreviewKind[] = ['audio', 'video'];
+const TABLE_START_BYTES = 256 * 1024;
+const TEXT_KINDS: PreviewKind[] = ['text', 'json', 'table'];
+const MEDIA_KINDS: PreviewKind[] = ['audio', 'video'];
 
 const basename = (path: string) => path.split('/').pop() ?? path;
 
@@ -39,11 +51,12 @@ export function FilePreviewPane({
   const objectUrl = file.objectUrl;
   const contentUrl = objectUrl ? objectContentUrl(objectUrl) : null;
   const [sizeBytes, setSizeBytes] = useState<number | null>(null);
-  const [text, setText] = useState<string | null>(null);
+  const [text, setText] = useState<ObjectText | null>(null);
+  const [onlyStart, setOnlyStart] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!objectUrl || STREAMS.includes(kind)) return;
+    if (!objectUrl || MEDIA_KINDS.includes(kind)) return;
     let cancelled = false;
     (async () => {
       try {
@@ -55,13 +68,23 @@ export function FilePreviewPane({
           ((await res.json()) as { size_bytes: number | null }).size_bytes ?? 0;
         if (cancelled) return;
         setSizeBytes(size);
-        if (size > LARGE_FILE_BYTES || !READS_TEXT.includes(kind)) return;
-        const body = await fetch(objectContentUrl(objectUrl));
-        if (!body.ok) throw new Error(`HTTP ${body.status}`);
-        const content = await body.text();
-        if (!cancelled) setText(content);
+        const url = objectContentUrl(objectUrl);
+        if (kind === 'table' && size > LARGE_FILE_BYTES) {
+          const start = await readObjectStart(url, TABLE_START_BYTES);
+          if (cancelled) return;
+          setOnlyStart(true);
+          setText({ text: start, cutChars: 0 });
+          return;
+        }
+        if (size > LARGE_FILE_BYTES || !TEXT_KINDS.includes(kind)) return;
+        const read = await readObjectText(
+          url,
+          kind === 'table' ? Infinity : undefined,
+        );
+        if (!cancelled) setText(read);
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : 'preview failed');
+        if (!cancelled)
+          setError(e instanceof Error ? e.message : 'preview failed');
       }
     })();
     return () => {
@@ -70,14 +93,19 @@ export function FilePreviewPane({
   }, [objectUrl, kind]);
 
   const recording = useMemo(() => {
-    if (name !== 'manifest.json' || text === null) return null;
-    const manifest = parseRecordingManifest(text);
+    if (name !== RECORDING_MANIFEST || text === null) return null;
+    const manifest = parseRecordingManifest(text.text);
     return manifest ? recordingPlan(manifest, file.path, files) : null;
   }, [name, text, file.path, files]);
 
   const tooLarge =
-    !STREAMS.includes(kind) && sizeBytes !== null && sizeBytes > LARGE_FILE_BYTES;
-  const loading = READS_TEXT.includes(kind) && text === null && !error && !tooLarge;
+    !MEDIA_KINDS.includes(kind) &&
+    kind !== 'table' &&
+    sizeBytes !== null &&
+    sizeBytes > LARGE_FILE_BYTES;
+  const loading =
+    TEXT_KINDS.includes(kind) && text === null && !error && !tooLarge;
+  const format = tableFormat(name, file.contentType) ?? 'csv';
 
   return (
     <div className="flex flex-col gap-3 min-w-0">
@@ -108,7 +136,8 @@ export function FilePreviewPane({
 
       {!contentUrl ? (
         <p className="text-xs text-[var(--muted-foreground)]">
-          This file has no stored object to preview.
+          This file is listed in the Universe but not stored, so there is
+          nothing to preview or download.
         </p>
       ) : tooLarge ? (
         <p className="text-xs text-[var(--muted-foreground)]">
@@ -138,7 +167,12 @@ export function FilePreviewPane({
             />
           )}
           {kind === 'audio' && (
-            <audio src={contentUrl} controls preload="metadata" className="w-full" />
+            <audio
+              src={contentUrl}
+              controls
+              preload="metadata"
+              className="w-full"
+            />
           )}
           {(kind === 'text' || kind === 'json') && (
             <ArtifactTextPreview
@@ -149,17 +183,28 @@ export function FilePreviewPane({
           )}
           {kind === 'table' &&
             (text === null ? (
-              <ArtifactTextPreview loading={loading} text={null} error={error} />
+              <ArtifactTextPreview
+                loading={loading}
+                text={null}
+                error={error}
+              />
             ) : (
-              <TablePreviewView filename={name} text={text} />
+              <TableView
+                format={format}
+                text={text.text}
+                onlyStart={onlyStart}
+                sizeBytes={sizeBytes}
+              />
             ))}
           {kind === 'other' && (
             <p className="text-xs text-[var(--muted-foreground)]">
               No inline preview for this file type. Use Download to save it.
             </p>
           )}
-          {error && !READS_TEXT.includes(kind) && (
-            <p className="text-xs text-red-500">Could not read the file: {error}</p>
+          {error && !TEXT_KINDS.includes(kind) && (
+            <p className="text-xs text-red-500">
+              Could not read the file: {error}
+            </p>
           )}
         </>
       )}
@@ -167,33 +212,35 @@ export function FilePreviewPane({
   );
 }
 
-function textForPreview(text: string, kind: PreviewKind): string {
-  if (kind === 'json' && text.length <= TEXT_PREVIEW_BYTES) {
-    try {
-      return JSON.stringify(JSON.parse(text), null, 2);
-    } catch {
-      return text;
-    }
-  }
-  return text.length > TEXT_PREVIEW_BYTES
-    ? `${text.slice(0, TEXT_PREVIEW_BYTES)}\n\n…[truncated, ${
-        text.length - TEXT_PREVIEW_BYTES
-      } more bytes; use Download for the full file]`
-    : text;
-}
-
-function TablePreviewView({ filename, text }: { filename: string; text: string }) {
+function TableView({
+  format,
+  text,
+  onlyStart,
+  sizeBytes,
+}: {
+  format: TableFormat;
+  text: string;
+  onlyStart: boolean;
+  sizeBytes: number | null;
+}) {
   const result = useMemo(() => {
     try {
-      return { table: tablePreview(filename, text, TABLE_ROWS), error: null };
+      const table = onlyStart
+        ? tablePreviewOfStart(format, text, TABLE_ROWS)
+        : tablePreview(format, text, TABLE_ROWS);
+      return { table, error: null };
     } catch (e) {
-      return { table: null, error: e instanceof Error ? e.message : 'could not parse' };
+      return {
+        table: null,
+        error: e instanceof Error ? e.message : 'could not parse',
+      };
     }
-  }, [filename, text]);
+  }, [format, text, onlyStart]);
   if (!result.table) {
     return (
       <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded p-2">
-        Could not read the table ({result.error}). Use Download to fetch the file.
+        Could not read the table ({result.error}). Use Download to fetch the
+        file.
       </p>
     );
   }
@@ -201,10 +248,14 @@ function TablePreviewView({ filename, text }: { filename: string; text: string }
   return (
     <div className="flex flex-col gap-1.5 min-w-0">
       <p className="text-xs text-[var(--muted-foreground)]">
-        {rows.length < totalRows
-          ? `First ${rows.length} of ${totalRows} rows`
-          : `${totalRows} row${totalRows === 1 ? '' : 's'}`}
-        {badLines > 0 ? ` · ${badLines} line${badLines === 1 ? '' : 's'} not JSON` : ''}
+        {totalRows === null
+          ? `File is ${formatBytes(sizeBytes ?? 0)}, too large to read whole: the first ${rows.length} row${rows.length === 1 ? '' : 's'} of its start`
+          : rows.length < totalRows
+            ? `First ${rows.length} of ${totalRows} rows`
+            : `${totalRows} row${totalRows === 1 ? '' : 's'}`}
+        {badLines > 0
+          ? ` · ${badLines} line${badLines === 1 ? '' : 's'} not JSON`
+          : ''}
       </p>
       <div className="rounded-lg border border-[var(--border)] overflow-auto max-h-[500px]">
         <table className="min-w-full text-xs font-mono">
@@ -246,7 +297,9 @@ function RecordingPlayer({ plan }: { plan: RecordingPlan }) {
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2 flex-wrap text-xs text-[var(--muted-foreground)]">
-        <span className="font-semibold uppercase tracking-wider">Recording</span>
+        <span className="font-semibold uppercase tracking-wider">
+          Recording
+        </span>
         <span>
           {plan.segments.length === 0
             ? 'no segments to play'
@@ -254,7 +307,8 @@ function RecordingPlayer({ plan }: { plan: RecordingPlan }) {
         </span>
         {plan.missing > 0 && (
           <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
-            {plan.missing} of {plan.total} segment{plan.total === 1 ? '' : 's'} missing
+            {plan.missing} of {plan.total} segment{plan.total === 1 ? '' : 's'}{' '}
+            missing
           </span>
         )}
       </div>

@@ -23,9 +23,15 @@ type RawFile = {
   version?: unknown;
 };
 
-const list = (value: unknown): RawFile[] =>
+type RawService = {
+  service_name?: unknown;
+  artifact_id?: unknown;
+  files?: unknown;
+};
+
+const list = <T extends object>(value: unknown): T[] =>
   Array.isArray(value)
-    ? value.filter((v): v is RawFile => !!v && typeof v === 'object')
+    ? value.filter((v): v is T => !!v && typeof v === 'object')
     : [];
 
 const str = (value: unknown): string | null =>
@@ -41,20 +47,22 @@ function toFile(raw: RawFile, path: string): UniverseFile {
   };
 }
 
-export function universeFiles(artifact: Record<string, unknown>): UniverseFile[] {
+export function universeFiles(
+  artifact: Record<string, unknown>,
+): UniverseFile[] {
   const out: UniverseFile[] = [];
-  for (const f of list(artifact.files)) {
+  for (const f of list<RawFile>(artifact.files)) {
     const name = str(f.filename);
     if (name) out.push(toFile(f, name));
   }
-  for (const s of list(artifact.services) as Record<string, unknown>[]) {
+  for (const s of list<RawService>(artifact.services)) {
     const service = str(s.service_name) ?? str(s.artifact_id) ?? 'service';
-    for (const f of list(s.files)) {
+    for (const f of list<RawFile>(s.files)) {
       const name = str(f.filename);
       if (name) out.push(toFile(f, `${service}/${name}`));
     }
   }
-  for (const f of list(artifact.metadata_files)) {
+  for (const f of list<RawFile>(artifact.metadata_files)) {
     const name = str(f.filename);
     const key = str(f.key);
     if (name && key) out.push(toFile(f, `metadata/${key}/${name}`));

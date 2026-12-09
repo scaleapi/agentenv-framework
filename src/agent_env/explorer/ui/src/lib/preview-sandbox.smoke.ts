@@ -22,7 +22,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-const COMPONENTS = path.join(__dirname, '..', 'components');
+const SRC = path.join(__dirname, '..');
+const SELF = path.basename(__filename);
 
 let failures = 0;
 function assert(cond: unknown, msg: string): void {
@@ -34,15 +35,23 @@ function assert(cond: unknown, msg: string): void {
   }
 }
 
-// Every component that renders a frame is scanned, so a preview moved to another file
-// stays guarded.
-const sources = fs
-  .readdirSync(COMPONENTS)
-  .filter(f => f.endsWith('.tsx'))
+// Every source file under src/ is scanned, so a frame added or moved anywhere stays
+// guarded. This file is left out: its patterns and prose name frames it does not render.
+const all = (fs.readdirSync(SRC, { recursive: true }) as string[])
+  .filter(f => /\.tsx?$/.test(f) && path.basename(f) !== SELF)
   .sort()
-  .map(f => ({ file: f, src: fs.readFileSync(path.join(COMPONENTS, f), 'utf-8') }))
-  .filter(({ src }) => /<iframe\s/.test(src));
+  .map(f => ({ file: f, src: fs.readFileSync(path.join(SRC, f), 'utf-8') }));
+const sources = all.filter(({ src }) => /<iframe\s/.test(src));
 const src = sources.map(s => s.src).join('\n');
+
+// A frame built in code carries its sandbox where no scan can read it, so none may be.
+const built = all
+  .filter(({ src }) => /createElement\(\s*['"`]iframe['"`]/i.test(src))
+  .map(({ file }) => file);
+assert(
+  built.length === 0,
+  `no file makes a frame with createElement('iframe')${built.length ? `: ${built.join(', ')}` : ''}`,
+);
 
 // Scan the <iframe ...> tags themselves rather than grepping for `sandbox=` anywhere
 // in the file: the docstrings discuss sandbox values in prose, and matching those

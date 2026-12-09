@@ -3,7 +3,7 @@
  *
  * Runner: npm run test:smoke
  */
-import { classifyArtifact, previewKindFor } from './file-kinds';
+import { classifyArtifact, previewKindFor, tableFormat } from './file-kinds';
 
 let failures = 0;
 function assert(cond: unknown, msg: string): void {
@@ -43,16 +43,51 @@ const cases: Array<[string, string | null, string]> = [
   ['answer', 'application/json', 'json'],
   ['log', 'text/plain', 'text'],
   ['doc', 'application/pdf', 'pdf'],
+  ['rows', 'text/csv', 'table'],
+  ['rows', 'text/tab-separated-values', 'table'],
+  ['events', 'application/x-ndjson', 'table'],
+  ['events', 'application/jsonl; charset=utf-8', 'table'],
 ];
 for (const [name, type, want] of cases) {
   const got = previewKindFor(name, type);
-  assert(got === want, `${name} (${type ?? 'no type'}) → ${want}${got === want ? '' : `, got ${got}`}`);
+  assert(
+    got === want,
+    `${name} (${type ?? 'no type'}) → ${want}${got === want ? '' : `, got ${got}`}`,
+  );
 }
 
-// The run viewer's own classification is unchanged: CSV and JSON stay text there.
-assert(classifyArtifact('rows.csv') === 'text', 'the run viewer still shows CSV as text');
-assert(classifyArtifact('config.json') === 'text', 'the run viewer still shows JSON as text');
-assert(classifyArtifact('clip.mp4') === 'other', 'the run viewer still offers video as a download');
+// A table's format comes from its extension, else from its content type.
+const formats: Array<[string, string | null, string | null]> = [
+  ['rows.csv', null, 'csv'],
+  ['rows.TSV', 'text/csv', 'tsv'],
+  ['events.ndjson', null, 'jsonl'],
+  ['rows', 'text/tab-separated-values', 'tsv'],
+  ['events', 'application/x-ndjson', 'jsonl'],
+  ['events', 'application/jsonl', 'jsonl'],
+  ['rows', 'text/csv', 'csv'],
+  ['notes', 'text/plain', null],
+];
+for (const [name, type, want] of formats) {
+  const got = tableFormat(name, type);
+  assert(
+    got === want,
+    `table format of ${name} (${type ?? 'no type'}) is ${want}${got === want ? '' : `, got ${got}`}`,
+  );
+}
+
+// The run viewer's classification shows CSV and JSON as text and offers video as a download.
+assert(
+  classifyArtifact('rows.csv') === 'text',
+  'the run viewer shows CSV as text',
+);
+assert(
+  classifyArtifact('config.json') === 'text',
+  'the run viewer shows JSON as text',
+);
+assert(
+  classifyArtifact('clip.mp4') === 'other',
+  'the run viewer offers video as a download',
+);
 
 if (failures > 0) {
   console.error(`\n${failures} file-kinds assertion(s) failed`);

@@ -2,13 +2,7 @@
  *  run viewer's choice; `previewKindFor` is the Files view's, which adds JSON, tables, audio and video. */
 
 export type ArtifactKind =
-  | 'image'
-  | 'text'
-  | 'pdf'
-  | 'docx'
-  | 'xlsx'
-  | 'pptx'
-  | 'other';
+  'image' | 'text' | 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'other';
 
 const _IMAGE_EXTS = new Set([
   'png',
@@ -90,14 +84,50 @@ export function classifyArtifact(filename: string): ArtifactKind {
 
 export type PreviewKind = ArtifactKind | 'json' | 'table' | 'audio' | 'video';
 
-const _TABLE_EXTS = new Set(['csv', 'tsv', 'jsonl', 'ndjson']);
-const _AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus']);
+export type TableFormat = 'csv' | 'tsv' | 'jsonl';
+
+const _TABLE_EXTS = new Map<string, TableFormat>([
+  ['csv', 'csv'],
+  ['tsv', 'tsv'],
+  ['jsonl', 'jsonl'],
+  ['ndjson', 'jsonl'],
+]);
+const _TABLE_TYPES = new Map<string, TableFormat>([
+  ['text/csv', 'csv'],
+  ['text/tab-separated-values', 'tsv'],
+  ['application/x-ndjson', 'jsonl'],
+  ['application/jsonl', 'jsonl'],
+]);
+const _AUDIO_EXTS = new Set([
+  'mp3',
+  'wav',
+  'ogg',
+  'oga',
+  'm4a',
+  'aac',
+  'flac',
+  'opus',
+]);
 const _VIDEO_EXTS = new Set(['mp4', 'm4v', 'webm', 'mov', 'ogv']);
 
 export function extensionOf(filename: string): string {
   const base = (filename.split('/').pop() ?? filename).toLowerCase();
   const dot = base.lastIndexOf('.');
   return dot < 0 ? '' : base.slice(dot + 1);
+}
+
+const mediaType = (contentType: string | null | undefined): string =>
+  (contentType ?? '').split(';')[0]!.trim().toLowerCase();
+
+export function tableFormat(
+  filename: string,
+  contentType: string | null | undefined,
+): TableFormat | null {
+  return (
+    _TABLE_EXTS.get(extensionOf(filename)) ??
+    _TABLE_TYPES.get(mediaType(contentType)) ??
+    null
+  );
 }
 
 export function previewKindFor(
@@ -111,7 +141,8 @@ export function previewKindFor(
   if (ext === 'json') return 'json';
   const kind = classifyArtifact(filename);
   if (kind !== 'other') return kind;
-  const type = (contentType ?? '').split(';')[0]!.trim().toLowerCase();
+  const type = mediaType(contentType);
+  if (_TABLE_TYPES.has(type)) return 'table';
   if (type.startsWith('video/')) return 'video';
   if (type.startsWith('audio/')) return 'audio';
   if (type.startsWith('image/')) return 'image';
