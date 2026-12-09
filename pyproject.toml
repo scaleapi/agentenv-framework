@@ -251,5 +251,7 @@ ignore = ["ASYNC109", "ASYNC110", "ASYNC230", "ASYNC240"]
 # Tests block the loop on purpose, to stand in for slow work or to drive a subprocess.
 "tst/**" = ["ASYNC2", "RUF006"]
 "packages/agentenv-protocol/tests/**" = ["ASYNC2", "RUF006"]
+# grpcio-tools writes the emulator's stubs; they are regenerated, never edited.
+"packages/agentenv-protocol/src/agentenv_protocol/computer/_emulator/*_pb2*" = ["F"]
 # Lume's VM and its port relay are detached processes that outlive the call that starts them.
 "src/agent_env/providers/sandbox_providers/lume/provider.py" = ["ASYNC220"]
