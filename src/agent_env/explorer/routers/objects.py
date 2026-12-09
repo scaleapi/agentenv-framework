@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import re
 import tempfile
+from typing import Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from agent_env.config import get_config
@@ -24,6 +26,7 @@ _PASSIVE_TYPES = frozenset({"application/pdf", "text/plain", "text/csv", "applic
 _PASSIVE_KINDS = ("image/", "audio/", "video/")
 _PASSIVE_POLICY = "script-src 'none'; frame-ancestors 'self'"
 _SANDBOX_POLICY = "sandbox; frame-ancestors 'self'"
+_BYTE_RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 
 
 def _owned_store(object_url: str):
@@ -47,8 +50,8 @@ def _content_disposition(filename: str) -> str:
 
 
 @router.get("/content")
-def object_content(object_url: str = Query(...)):
-    """Proxy an object-store blob to the browser, resolved through the configured store."""
+def object_content(object_url: str = Query(...), range_header: Optional[str] = Header(None, alias="Range")):
+    """Proxy an object-store blob to the browser, resolved through the configured store, or one byte range of it."""
     store = _owned_store(object_url)
     meta = store.get_object_metadata_at(object_url)
     if meta is None:
@@ -64,7 +67,7 @@ def object_content(object_url: str = Query(...)):
             # Object existed at the metadata check above, so a read failure here is an
             # upstream store error (permission/timeout/outage), not a missing object.
             raise HTTPException(status_code=502, detail="object store failed to read the object")
-        response = _streamed(tmp, object_url, meta)
+        response = _streamed(tmp, object_url, meta, range_header)
     except BaseException:
         # The response owns the file once it exists; until then nothing else will remove it.
         os.unlink(tmp)
@@ -81,12 +84,39 @@ def _content_type(object_url: str, meta) -> str:
     return meta.content_type or mimetypes.guess_type(_filename(object_url))[0] or "application/octet-stream"
 
 
-def _streamed(tmp: str, object_url: str, meta) -> StreamingResponse:
+def _byte_range(header: Optional[str], size: int) -> Optional[tuple[int, int]]:
+    """The first and last byte ``header`` asks for; None for the whole object, as RFC 9110 lets a server answer a
+    header it does not read or several ranges. Raises 416 for a range wholly past the end."""
+    match = _BYTE_RANGE.fullmatch(header.strip()) if header else None
+    if match is None or match.groups() == ("", ""):
+        return None
+    first, last = match.groups()
+    if first:
+        start = int(first)
+        end = min(int(last), size - 1) if last else size - 1
+        if last and int(last) < start:
+            return None
+    else:
+        start, end = max(size - int(last), 0), size - 1
+    if start >= size or end < start:
+        raise HTTPException(status_code=416, detail="range not satisfiable", headers={"Content-Range": f"bytes */{size}"})
+    return start, end
+
+
+def _streamed(tmp: str, object_url: str, meta, range_header: Optional[str]) -> StreamingResponse:
+    # A range of an encoded object would count encoded bytes the browser can't decode alone, so it is served whole.
+    size = os.path.getsize(tmp)
+    byte_range = None if meta.content_encoding else _byte_range(range_header, size)
+    start, end = byte_range or (0, size - 1)
+
     def _stream_and_cleanup():
         try:
             with open(tmp, "rb") as fh:
-                while chunk := fh.read(_CONTENT_STREAM_CHUNK):
+                fh.seek(start)
+                remaining = end - start + 1
+                while remaining > 0 and (chunk := fh.read(min(_CONTENT_STREAM_CHUNK, remaining))):
                     yield chunk
+                    remaining -= len(chunk)
         finally:
             os.unlink(tmp)
 
@@ -99,10 +129,16 @@ def _streamed(tmp: str, object_url: str, meta) -> StreamingResponse:
     # Reads return the bytes as stored, so the browser needs the encoding to decode them.
     if meta.content_encoding:
         headers["Content-Encoding"] = meta.content_encoding
-    if meta.size is not None:
+    else:
+        headers["Accept-Ranges"] = "bytes"
+    if byte_range:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        headers["Content-Length"] = str(end - start + 1)
+    elif meta.size is not None:
         headers["Content-Length"] = str(meta.size)
     return StreamingResponse(
         _stream_and_cleanup(),
+        status_code=206 if byte_range else 200,
         media_type=content_type,
         headers=headers,
     )

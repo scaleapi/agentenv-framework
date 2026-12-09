@@ -979,6 +979,94 @@ def test_content_forwards_the_stored_content_encoding(client):
     assert response.content == b"hello"
 
 
+_BYTES = bytes(range(256)) * 4  # 1024 bytes, each offset distinguishable
+
+
+@pytest.fixture
+def stored_object(client, tmp_path):
+    store = LocalFilesystemObjectStore(str(tmp_path / "obj"))
+    set_object_store(store)
+    return store.put("out/video.mp4", _BYTES, content_type="video/mp4")
+
+
+def test_content_tells_the_browser_it_can_ask_for_ranges(client, stored_object):
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object})
+
+    assert response.status_code == 200
+    assert response.content == _BYTES
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-length"] == "1024"
+
+
+@pytest.mark.parametrize("range_header, start, end", [
+    ("bytes=0-99", 0, 99),
+    ("bytes=100-", 100, 1023),
+    ("bytes=-50", 974, 1023),
+    ("bytes=1000-5000", 1000, 1023),
+])
+def test_content_answers_a_single_range_with_its_bytes(client, stored_object, range_header, start, end):
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": range_header})
+
+    assert response.status_code == 206
+    assert response.content == _BYTES[start:end + 1]
+    assert response.headers["content-range"] == f"bytes {start}-{end}/1024"
+    assert response.headers["content-length"] == str(end - start + 1)
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-type"] == "video/mp4"
+    assert response.headers["content-security-policy"] == "script-src 'none'; frame-ancestors 'self'"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-disposition"] == 'inline; filename="video.mp4"'
+
+
+@pytest.mark.parametrize("range_header", ["bytes=1024-", "bytes=2000-3000", "bytes=-0"])
+def test_content_refuses_a_range_past_the_end(client, stored_object, range_header):
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": range_header})
+
+    assert response.status_code == 416
+    assert response.headers["content-range"] == "bytes */1024"
+
+
+def test_a_ranged_answer_removes_its_temp_file(client, tmp_path, monkeypatch, stored_object):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": "bytes=0-9"})
+
+    assert response.status_code == 206
+    assert list(scratch.iterdir()) == []
+
+
+def test_a_refused_range_removes_its_temp_file(client, tmp_path, monkeypatch, stored_object):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": "bytes=5000-"})
+
+    assert response.status_code == 416
+    assert list(scratch.iterdir()) == []
+
+
+def test_an_encoded_object_is_served_whole_whatever_the_range(client):
+    """Ranges of an encoded object would count encoded bytes, which the browser can't decode alone."""
+    store = FakeObjectStore()
+    set_object_store(store)
+    url = store.put("out/log.txt", gzip.compress(b"hello"), content_type="text/plain")
+    store._metadata[url] = dataclasses.replace(store._metadata[url], content_encoding="gzip")
+
+    response = client.get("/api/v1/objects/content", params={"object_url": url}, headers={"Range": "bytes=0-1"})
+
+    assert response.status_code == 200
+    assert response.content == b"hello"
+    assert "accept-ranges" not in response.headers
+    assert "content-range" not in response.headers
+
+
 def test_content_sandboxes_every_type_but_the_passive_ones(client, tmp_path):
     """Only a type a browser shows without running anything is served unsandboxed, and then under a scriptless policy:
     an agent chooses an object's type and name, and Atom, RSS, XSL or multipart documents run script as HTML does.
