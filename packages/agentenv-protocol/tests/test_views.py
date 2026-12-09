@@ -229,3 +229,22 @@ def test_a_view_method_that_does_not_take_params_cursor_and_limit_is_refused_whe
             @view("board", "Board")
             def board(self, params):
                 return {"panels": []}
+
+
+@pytest.mark.asyncio
+async def test_views_are_listed_in_the_order_they_are_declared():
+    @environment_card(name="ordered")
+    class _Ordered(AgentEnvEnvironment):
+        @view("timeline", "Timeline")
+        def timeline(self, params, cursor, limit):
+            return {"panels": []}
+
+        @view("board", "Board")
+        def board(self, params, cursor, limit):
+            return {"panels": []}
+
+        @view("summary", "Summary")
+        def a_summary(self, params, cursor, limit):
+            return {"panels": []}
+
+    assert [v.name for v in await _views(_Ordered())] == ["timeline", "board", "summary"]

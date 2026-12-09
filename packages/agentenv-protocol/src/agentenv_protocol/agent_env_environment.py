@@ -11,6 +11,7 @@ import functools
 import hashlib
 import hmac
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -70,6 +71,7 @@ RPC_ERROR_CODE_SERVER_ERROR = -32000
 _SKILL_NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 _VIEW_ATTR = "_aee_view"
 _VIEW_NAME = re.compile(r"[a-z0-9]+([-_][a-z0-9]+)*")
+_VIEW_ORDER = itertools.count()
 _RENDER_DESCRIPTION = "views lists what this environment can draw of its data; render draws one page of a view."
 
 
@@ -219,7 +221,7 @@ def view(name: str, title: str, *, params: dict[str, list[str]] | None = None) -
         except TypeError:
             raise ValueError(f"@view {name!r} needs a method taking (params, cursor, limit) besides self, "
                              f"not {list(signature.parameters)[1:]}") from None
-        setattr(fn, _VIEW_ATTR, _ViewMarker(name, title, choices))
+        setattr(fn, _VIEW_ATTR, _ViewMarker(name, title, choices, next(_VIEW_ORDER)))
         return fn
 
     return mark
@@ -229,13 +231,14 @@ class _ViewMarker(NamedTuple):
     name: str
     title: str
     params: dict[str, tuple[str, ...]]
+    order: int
 
 
 def _view_methods(handler: Any) -> list:
-    """The render extension's ``views`` and ``render`` methods, drawn from the handler's @view methods, as
-    ``_marked_members`` yields them; none without a view."""
+    """The render extension's ``views`` and ``render`` methods, drawn from the handler's @view methods and listing
+    them in the order they were declared; none without a view."""
     drawn: dict[str, tuple[_ViewMarker, Callable]] = {}
-    for method, marker in _marked_members(handler, _VIEW_ATTR):
+    for method, marker in sorted(_marked_members(handler, _VIEW_ATTR), key=lambda member: member[1].order):
         if marker.name in drawn:
             raise ValueError(f"the view {marker.name!r} is drawn by two methods")
         drawn[marker.name] = (marker, method)
