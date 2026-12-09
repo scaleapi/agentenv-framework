@@ -14,8 +14,8 @@ import httpx
 
 from .manifest import INTERFACE_MANIFEST_PATH
 from .transfers import WriteNamespaceGrant
-from .views import DEFAULT_RENDER_LIMIT, RENDER_EXTENSION_URI, RenderReply, RenderRequest, ViewList
 from .types import CONTROL_TOKEN_HEADER, INTAKE_EXTENSION_URI, MCP_PATH, MCP_TRANSPORT, METHOD_ADD, METHOD_GET, METHOD_RESET, RPC_PATH, WELL_KNOWN_PATH, AddDataResponse, GetDataResponse, Part, ResetDataResponse
+from .views import DEFAULT_RENDER_LIMIT, RENDER_EXTENSION_URI, RenderReply, RenderRequest, ViewList
 
 logger = logging.getLogger(__name__)
 

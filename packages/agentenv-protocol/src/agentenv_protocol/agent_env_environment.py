@@ -34,8 +34,8 @@ from .tool_access import DISABLE as TOOL_DISABLE, ENABLE as TOOL_ENABLE, PATHS a
 from .tool_access import extensions as tool_access_extensions
 from .tool_context import EMPTY, ToolContext, bound, context_from_http, context_from_mcp
 from .transfers import WriteNamespaceGrant
-from .views import DEFAULT_RENDER_LIMIT, RENDER_EXTENSION_URI, RenderReply, RenderRequest, View, ViewList
 from .types import CONTROL_TOKEN_ENV, CONTROL_TOKEN_SHA256_ENV, DATA_OBJECTS_EXTENSION_URI, MCP_TRANSPORT, SKILL_EXTENSION_URI, METHOD_ADD, METHOD_GET, METHOD_RESET, RPC_PATH, WELL_KNOWN_PATH, AddDataRequest, AddDataResponse, EnvironmentCapabilities, EnvironmentCard, EnvironmentExtension, EnvironmentInterface, EnvironmentTool, GetDataResponse, ResetDataResponse, error_body
+from .views import DEFAULT_RENDER_LIMIT, RENDER_EXTENSION_URI, RenderReply, RenderRequest, View, ViewList
 
 logger = logging.getLogger(__name__)
 
@@ -1296,8 +1296,9 @@ def _discover_methods(handler: Any) -> dict:
 
 
 def _discover_extensions(handler: Any) -> list:
-    """Collect (descriptor, bound_method, route_path, http_method) for every @extension method. The methods of an
-    extension served with ``op`` share one descriptor: their ``methods`` merged beside ``extension_params(uri)``."""
+    """Collect (descriptor, bound_method, route_path, http_method) for every @extension method and the render
+    extension's methods when there are @view methods. The methods of an extension served with ``op`` share one
+    descriptor: their ``methods`` merged beside ``extension_params(uri)``."""
     ops_by_uri: dict = {}
     seen_paths: set = set()
     ordered: list = []
