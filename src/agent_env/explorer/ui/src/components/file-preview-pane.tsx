@@ -207,7 +207,7 @@ function TablePreviewView({ filename, text }: { filename: string; text: string }
         {badLines > 0 ? ` · ${badLines} line${badLines === 1 ? '' : 's'} not JSON` : ''}
       </p>
       <div className="rounded-lg border border-[var(--border)] overflow-auto max-h-[500px]">
-        <table className="text-xs font-mono">
+        <table className="min-w-full text-xs font-mono">
           <thead className="sticky top-0 bg-[var(--secondary)]">
             <tr>
               {columns.map((c, i) => (
