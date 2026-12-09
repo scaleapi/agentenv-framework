@@ -210,3 +210,22 @@ def test_the_render_extension_and_its_shapes_are_exported_from_the_package():
              "Panel"]
     assert [name for name in names if name not in agentenv_protocol.__all__] == []
     assert all(getattr(agentenv_protocol, name) is getattr(shapes, name) for name in names)
+
+
+@pytest.mark.parametrize("params, message", [
+    ({"show": "all"}, r"the view 'board' lists show's values as a list of strings, not 'all'"),
+    ({"show": ["all", 1]}, r"the view 'board' lists show's values as a list of strings, not \['all', 1\]"),
+    ({"show": ["all", "all"]}, r"the view 'board' lists show's values more than once: \['all'\]"),
+])
+def test_a_view_whose_values_are_not_a_list_of_distinct_strings_is_refused(params, message):
+    with pytest.raises(ValueError, match=message):
+        view("board", "Board", params=params)
+
+
+def test_a_view_method_that_does_not_take_params_cursor_and_limit_is_refused_when_the_class_is_defined():
+    with pytest.raises(ValueError, match=r"@view 'board' needs a method taking \(params, cursor, limit\) besides "
+                                         r"self, not \['params'\]"):
+        class _Wrong(AgentEnvEnvironment):
+            @view("board", "Board")
+            def board(self, params):
+                return {"panels": []}

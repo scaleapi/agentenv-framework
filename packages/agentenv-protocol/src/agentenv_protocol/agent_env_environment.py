@@ -203,11 +203,22 @@ def view(name: str, title: str, *, params: dict[str, list[str]] | None = None) -
     if not _VIEW_NAME.fullmatch(name):
         raise ValueError(f"a view's name is lowercase letters and digits, joined by single hyphens or underscores, "
                          f"not {name!r}")
+    for key, values in (params or {}).items():
+        if not isinstance(values, (list, tuple)) or not all(isinstance(value, str) for value in values):
+            raise ValueError(f"the view {name!r} lists {key}'s values as a list of strings, not {values!r}")
+        if repeated := sorted({value for value in values if values.count(value) > 1}):
+            raise ValueError(f"the view {name!r} lists {key}'s values more than once: {repeated}")
     choices = {key: tuple(values) for key, values in (params or {}).items()}
     if empty := sorted(key for key, values in choices.items() if not values):
         raise ValueError(f"the view {name!r} lists no values for {empty}")
 
     def mark(fn: Callable) -> Callable:
+        signature = inspect.signature(fn)
+        try:
+            signature.bind(None, None, None, None)
+        except TypeError:
+            raise ValueError(f"@view {name!r} needs a method taking (params, cursor, limit) besides self, "
+                             f"not {list(signature.parameters)[1:]}") from None
         setattr(fn, _VIEW_ATTR, _ViewMarker(name, title, choices))
         return fn
 
