@@ -248,3 +248,66 @@ async def test_views_are_listed_in_the_order_they_are_declared():
             return {"panels": []}
 
     assert [v.name for v in await _views(_Ordered())] == ["timeline", "board", "summary"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -5])
+async def test_the_client_refuses_a_limit_below_one_before_it_calls(limit):
+    with pytest.raises(ValidationError, match="greater than or equal to 1"):
+        await client.render_view("http://unreachable.invalid", {}, "board", {"show": "all"}, limit=limit)
+
+
+@pytest.mark.asyncio
+async def test_an_async_view_method_draws_its_page():
+    @environment_card(name="async-notes")
+    class _AsyncNotes(AgentEnvEnvironment):
+        @view("count", "Count")
+        async def count(self, params, cursor, limit):
+            return {"panels": [{"kind": "text", "text": f"{len(_NOTES)} notes"}]}
+
+    reply = await _render(_AsyncNotes(), "count", {})
+    assert reply.panels == [TextPanel(text="7 notes")] and reply.cursor is None
+
+
+async def _every_page(env: AgentEnvEnvironment, show: str, limit: int) -> tuple[list[dict], int]:
+    app = _app(env)
+    card = await _card(app)
+    rows, cursor, pages = [], None, 0
+    while True:
+        with patch("agentenv_protocol.client.httpx.AsyncClient", return_value=_http(app)):
+            page = await client.render_view("http://t", card, "board", {"show": show}, cursor=cursor, limit=limit)
+        rows += page.panels[0].rows
+        pages += 1
+        if (cursor := page.cursor) is None or pages > 10:
+            return rows, pages
+
+
+@pytest.mark.asyncio
+async def test_paging_at_an_exact_multiple_of_the_limit_ends_on_the_last_full_page():
+    assert await _every_page(_Notes(), "done", 3) == ([{"text": "note 0"}, {"text": "note 3"}, {"text": "note 6"}], 1)
+    assert await _every_page(_Notes(), "open", 2) == ([{"text": f"note {i}"} for i in (1, 2, 4, 5)], 2)
+
+
+@pytest.mark.asyncio
+async def test_a_view_with_no_rows_answers_one_empty_page():
+    @environment_card(name="empty")
+    class _Empty(AgentEnvEnvironment):
+        @view("board", "Board", params={"show": ["all"]})
+        def board(self, params, cursor, limit):
+            return {"panels": [{"kind": "table", "columns": [{"key": "text", "label": "Note"}], "rows": []}]}
+
+    assert await _every_page(_Empty(), "all", 3) == ([], 1)
+
+
+@pytest.mark.asyncio
+async def test_a_server_with_no_views_answers_views_and_render_as_any_undeclared_extension():
+    @environment_card(name="plain")
+    class _Plain(AgentEnvEnvironment):
+        pass
+
+    async with _http(_app(_Plain())) as http:
+        undeclared = await http.post("/agentenv/ext/nothing/here", json={})
+        views = await http.get("/agentenv/ext/render/views")
+        render = await http.post("/agentenv/ext/render/render", json={"view": "board"})
+    assert undeclared.status_code == 404
+    assert (views.status_code, views.content) == (render.status_code, render.content) == (404, undeclared.content)
