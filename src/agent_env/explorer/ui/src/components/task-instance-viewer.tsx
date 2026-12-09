@@ -50,6 +50,7 @@ import {
   type BarDownloadFile,
 } from '../lib/bar-downloads';
 import { collectedZipFiles, isAbsoluteArtifactPath } from '../lib/collected-zip-files';
+import { classifyArtifact } from '../lib/file-kinds';
 
 function renderRubricVerifierPanel(
   verifierId: string,
@@ -1845,93 +1846,6 @@ function SandboxVerifierCard({
 
 // Collected Artifacts — files pulled off the sandbox by a `collect_artifacts` step. The instance carries
 // metadata.artifacts = { filename: object_url }; the source path derives from the step's base_path config.
-
-type ArtifactKind =
-  | 'image'
-  | 'text'
-  | 'pdf'
-  | 'docx'
-  | 'xlsx'
-  | 'pptx'
-  | 'other';
-
-const _IMAGE_EXTS = new Set([
-  'png',
-  'jpg',
-  'jpeg',
-  'gif',
-  'webp',
-  'svg',
-  'bmp',
-  'ico',
-  'avif',
-]);
-
-const _TEXT_EXTS = new Set([
-  'txt',
-  'log',
-  'md',
-  'markdown',
-  'json',
-  'jsonl',
-  'yaml',
-  'yml',
-  'py',
-  'js',
-  'jsx',
-  'ts',
-  'tsx',
-  'sh',
-  'bash',
-  'zsh',
-  'sql',
-  'html',
-  'css',
-  'scss',
-  'xml',
-  'csv',
-  'patch',
-  'diff',
-  'c',
-  'cpp',
-  'h',
-  'hpp',
-  'java',
-  'rb',
-  'go',
-  'rs',
-  'conf',
-  'ini',
-  'toml',
-  'env',
-  'gitignore',
-]);
-
-// Filenames with no extension that we still treat as text. Compared case-
-// insensitively against the basename.
-const _TEXT_NAMES = new Set([
-  'dockerfile',
-  'makefile',
-  'readme',
-  'license',
-  'changelog',
-]);
-
-function classifyArtifact(filename: string): ArtifactKind {
-  const base = (filename.split('/').pop() ?? filename).toLowerCase();
-  const dot = base.lastIndexOf('.');
-  if (dot < 0) {
-    return _TEXT_NAMES.has(base) ? 'text' : 'other';
-  }
-  const ext = base.slice(dot + 1);
-  if (_IMAGE_EXTS.has(ext)) return 'image';
-  if (ext === 'pdf') return 'pdf';
-  if (ext === 'docx') return 'docx';
-  if (ext === 'xlsx') return 'xlsx';
-  if (ext === 'pptx') return 'pptx';
-  if (_TEXT_EXTS.has(ext)) return 'text';
-  return 'other';
-}
 
 // Client-side zip of the files shown in the tab, each at its precomputed base_path-relative path.
 function CollectedArtifactsZipButton({
