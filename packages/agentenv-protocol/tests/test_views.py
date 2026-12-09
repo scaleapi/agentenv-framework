@@ -9,7 +9,9 @@ import pytest
 
 pytest.importorskip("mcp.server.fastmcp")
 
+import agentenv_protocol  # noqa: E402
 from agentenv_protocol import AgentEnvEnvironment, ExtensionCallError, client, environment_card, view  # noqa: E402
+from agentenv_protocol import views as shapes  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 from agentenv_protocol.views import (  # noqa: E402
@@ -200,3 +202,11 @@ async def test_a_malformed_render_request_is_refused_as_an_invalid_argument_nami
     error = answer.json()["error"]
     assert error["code"] == "invalid_argument"
     assert error["message"].startswith(f"a render request's {field} ")
+
+
+def test_the_render_extension_and_its_shapes_are_exported_from_the_package():
+    names = ["RENDER_EXTENSION_URI", "DEFAULT_RENDER_LIMIT", "View", "ViewList", "RenderRequest", "RenderReply",
+             "TableColumn", "TablePanel", "KeyValueItem", "KeyValuePanel", "TextPanel", "FramePanel", "FilePanel",
+             "Panel"]
+    assert [name for name in names if name not in agentenv_protocol.__all__] == []
+    assert all(getattr(agentenv_protocol, name) is getattr(shapes, name) for name in names)
