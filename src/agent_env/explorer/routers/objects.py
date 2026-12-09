@@ -6,7 +6,7 @@ import mimetypes
 import os
 import re
 import tempfile
-from typing import Optional
+from typing import BinaryIO, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Header, HTTPException, Query
@@ -57,7 +57,8 @@ def object_content(object_url: str = Query(...), range_header: Optional[str] = H
     if meta is None:
         raise HTTPException(status_code=404, detail="no object at the given object_url")
 
-    # Stream from a temp file to bound memory on large blobs.
+    # Stream from a temp file to bound memory on large blobs. It is unlinked once open, so it is gone however the
+    # response ends, a client that drops it unread included.
     fd, tmp = tempfile.mkstemp(prefix="agentenv-content-")
     os.close(fd)
     try:
@@ -67,12 +68,14 @@ def object_content(object_url: str = Query(...), range_header: Optional[str] = H
             # Object existed at the metadata check above, so a read failure here is an
             # upstream store error (permission/timeout/outage), not a missing object.
             raise HTTPException(status_code=502, detail="object store failed to read the object")
-        response = _streamed(tmp, object_url, meta, range_header)
-    except BaseException:
-        # The response owns the file once it exists; until then nothing else will remove it.
+        fh = open(tmp, "rb")
+    finally:
         os.unlink(tmp)
+    try:
+        return _streamed(fh, object_url, meta, range_header)
+    except BaseException:
+        fh.close()
         raise
-    return response
 
 
 def _filename(object_url: str) -> str:
@@ -90,35 +93,35 @@ def _byte_range(header: Optional[str], size: int) -> Optional[tuple[int, int]]:
     match = _BYTE_RANGE.fullmatch(header.strip()) if header else None
     if match is None or match.groups() == ("", ""):
         return None
-    first, last = match.groups()
-    if first:
-        start = int(first)
-        end = min(int(last), size - 1) if last else size - 1
-        if last and int(last) < start:
+    try:
+        first, last = (int(n) if n else None for n in match.groups())
+    except ValueError:  # more digits than Python reads as an int
+        return None
+    if first is not None:
+        start = first
+        end = min(last, size - 1) if last is not None else size - 1
+        if last is not None and last < start:
             return None
     else:
-        start, end = max(size - int(last), 0), size - 1
+        start, end = max(size - last, 0), size - 1
     if start >= size or end < start:
         raise HTTPException(status_code=416, detail="range not satisfiable", headers={"Content-Range": f"bytes */{size}"})
     return start, end
 
 
-def _streamed(tmp: str, object_url: str, meta, range_header: Optional[str]) -> StreamingResponse:
+def _streamed(fh: BinaryIO, object_url: str, meta, range_header: Optional[str]) -> StreamingResponse:
     # A range of an encoded object would count encoded bytes the browser can't decode alone, so it is served whole.
-    size = os.path.getsize(tmp)
+    size = os.fstat(fh.fileno()).st_size
     byte_range = None if meta.content_encoding else _byte_range(range_header, size)
     start, end = byte_range or (0, size - 1)
 
-    def _stream_and_cleanup():
-        try:
-            with open(tmp, "rb") as fh:
-                fh.seek(start)
-                remaining = end - start + 1
-                while remaining > 0 and (chunk := fh.read(min(_CONTENT_STREAM_CHUNK, remaining))):
-                    yield chunk
-                    remaining -= len(chunk)
-        finally:
-            os.unlink(tmp)
+    def _stream():
+        with fh:
+            fh.seek(start)
+            remaining = end - start + 1
+            while remaining > 0 and (chunk := fh.read(min(_CONTENT_STREAM_CHUNK, remaining))):
+                yield chunk
+                remaining -= len(chunk)
 
     content_type = _content_type(object_url, meta)
     headers = {
@@ -137,7 +140,7 @@ def _streamed(tmp: str, object_url: str, meta, range_header: Optional[str]) -> S
     elif meta.size is not None:
         headers["Content-Length"] = str(meta.size)
     return StreamingResponse(
-        _stream_and_cleanup(),
+        _stream(),
         status_code=206 if byte_range else 200,
         media_type=content_type,
         headers=headers,

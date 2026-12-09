@@ -54,12 +54,13 @@ def _resolve_doc(store, collection: str, ref: Any) -> Optional[dict]:
     return found[0] if found else None
 
 
-def _file_entry(store, collection: str, filename: Optional[str], ref: Any) -> dict:
-    """One file as the UI lists it; ``filename`` defaults to the file's own."""
+def _file_entry(store, collection: str, filename: Optional[str], ref: Any, listed_as: Optional[str] = None) -> dict:
+    """One file as the UI lists it; ``filename`` defaults to the file's own, and a file with no stored document is
+    named by ``listed_as`` or its id's last segment so the UI can show it as missing."""
     fa = _resolve_doc(store, collection, ref)
     rid, ver = _ref_id_version(ref)
     return {
-        "filename": filename if filename is not None else (fa.get("filename") if fa else None),
+        "filename": filename or (fa.get("filename") if fa else None) or listed_as or (rid or "").rsplit("/", 1)[-1],
         "artifact_id": rid,
         "version": ver,
         "content_type": fa.get("content_type") if fa else None,
@@ -104,7 +105,7 @@ def _enrich_universe(doc: dict, store, collection: str) -> dict:
             })
         doc["services"] = services
         metadata = doc.get("metadata_refs") or doc.get("metadata") or {}
-        doc["metadata_files"] = [{"key": key, **_file_entry(store, collection, None, ref)}
+        doc["metadata_files"] = [{"key": key, **_file_entry(store, collection, None, ref, key)}
                                  for key, ref in metadata.items()]
     return doc
 

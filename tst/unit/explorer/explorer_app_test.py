@@ -278,6 +278,27 @@ def test_a_file_universe_answer_has_only_its_files(client):
     assert "services" not in body and "metadata_files" not in body
 
 
+def test_a_file_reference_that_points_at_no_stored_document_is_listed_as_missing(client):
+    store = get_config().get_document_store()
+    store.insert("artifacts", {"id": "db", "version": 1, "type": "environment", "service_name": "db",
+                               "file_artifact_ref": {"id": "seeds/db-file", "version": 3},
+                               "created_at_utc": "2026-01-01T00:00:00Z"})
+    store.insert("artifacts", {"id": "world", "version": 1, "type": "environment_universe",
+                               "service_artifact_refs": [{"id": "db", "version": 1}],
+                               "metadata_refs": {"notes": {"id": "readme", "version": 1}},
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+
+    body = client.get("/api/v1/artifacts/world").json()
+
+    assert body["services"][0]["files"] == [
+        {"filename": "db-file", "artifact_id": "seeds/db-file", "version": 3, "content_type": None, "object_url": None},
+    ]
+    assert body["metadata_files"] == [
+        {"key": "notes", "filename": "notes", "artifact_id": "readme", "version": 1, "content_type": None,
+         "object_url": None},
+    ]
+
+
 def test_pagination_reports_has_more(client):
     body = client.get("/api/v1/artifacts", params={"limit": 1}).json()
     assert len(body["items"]) == 1
@@ -979,7 +1000,7 @@ def test_content_forwards_the_stored_content_encoding(client):
     assert response.content == b"hello"
 
 
-_BYTES = bytes(range(256)) * 4  # 1024 bytes, each offset distinguishable
+_BYTES = b"".join(i.to_bytes(2, "big") for i in range(512))  # 1024 bytes; no three-byte run appears twice
 
 
 @pytest.fixture
@@ -1035,6 +1056,29 @@ def test_a_ranged_answer_removes_its_temp_file(client, tmp_path, monkeypatch, st
 
     response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
                           headers={"Range": "bytes=0-9"})
+
+    assert response.status_code == 206
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("range_header", ["bytes=" + "9" * 5000 + "-", "bytes=-" + "9" * 5000, "bytes=0-" + "9" * 5000],
+                         ids=["long-first", "long-suffix", "long-last"])
+def test_content_answers_a_range_it_cannot_read_with_the_whole_object(client, stored_object, range_header):
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": range_header})
+
+    assert response.status_code == 200
+    assert response.content == _BYTES
+    assert "content-range" not in response.headers
+
+
+def test_a_response_never_read_leaves_no_temp_file(client, tmp_path, monkeypatch, stored_object):
+    """A client that drops a response before reading it, as a seeking video player does, leaves nothing behind."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    response = objects_router.object_content(object_url=stored_object, range_header="bytes=0-9")
 
     assert response.status_code == 206
     assert list(scratch.iterdir()) == []
