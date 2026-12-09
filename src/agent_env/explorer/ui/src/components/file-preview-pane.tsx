@@ -20,8 +20,9 @@ import {
 import { tablePreview, tablePreviewOfStart } from '../lib/table-preview';
 import {
   RECORDING_MANIFEST,
-  parseRecordingManifest,
+  readRecordingManifest,
   recordingPlan,
+  type ManifestRead,
   type RecordingPlan,
 } from '../lib/recording';
 import {
@@ -54,6 +55,7 @@ export function FilePreviewPane({
   const [text, setText] = useState<ObjectText | null>(null);
   const [onlyStart, setOnlyStart] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [manifestRead, setManifestRead] = useState<ManifestRead | null>(null);
 
   useEffect(() => {
     if (!objectUrl || MEDIA_KINDS.includes(kind)) return;
@@ -77,11 +79,15 @@ export function FilePreviewPane({
           return;
         }
         if (size > LARGE_FILE_BYTES || !TEXT_KINDS.includes(kind)) return;
-        const read = await readObjectText(
-          url,
-          kind === 'table' ? Infinity : undefined,
-        );
-        if (!cancelled) setText(read);
+        const [read, manifest] = await Promise.all([
+          readObjectText(url, kind === 'table' ? Infinity : undefined),
+          name === RECORDING_MANIFEST
+            ? readRecordingManifest(url, size)
+            : Promise.resolve(null),
+        ]);
+        if (cancelled) return;
+        setManifestRead(manifest);
+        setText(read);
       } catch (e) {
         if (!cancelled)
           setError(e instanceof Error ? e.message : 'preview failed');
@@ -90,13 +96,15 @@ export function FilePreviewPane({
     return () => {
       cancelled = true;
     };
-  }, [objectUrl, kind]);
+  }, [objectUrl, kind, name]);
 
-  const recording = useMemo(() => {
-    if (name !== RECORDING_MANIFEST || text === null) return null;
-    const manifest = parseRecordingManifest(text.text);
-    return manifest ? recordingPlan(manifest, file.path, files) : null;
-  }, [name, text, file.path, files]);
+  const recording = useMemo(
+    () =>
+      manifestRead?.manifest
+        ? recordingPlan(manifestRead.manifest, file.path, files)
+        : null,
+    [manifestRead, file.path, files],
+  );
 
   const tooLarge =
     !MEDIA_KINDS.includes(kind) &&
@@ -147,6 +155,11 @@ export function FilePreviewPane({
       ) : (
         <>
           {recording && <RecordingPlayer plan={recording} />}
+          {manifestRead?.error && (
+            <p className="text-xs text-[var(--muted-foreground)]">
+              No recording player: {manifestRead.error}.
+            </p>
+          )}
           {kind === 'image' && <ArtifactImagePreview contentUrl={contentUrl} />}
           {kind === 'pdf' && <ArtifactPdfPreview contentUrl={contentUrl} />}
           {kind === 'docx' && sizeBytes !== null && (

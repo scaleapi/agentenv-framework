@@ -7,6 +7,7 @@ import {
 } from './universe-files';
 
 export const RECORDING_MANIFEST = 'manifest.json';
+export const RECORDING_MANIFEST_MAX_BYTES = 8 * 1024 * 1024;
 
 export type ManifestSegment = {
   index: number;
@@ -32,21 +33,49 @@ const isSegment = (v: unknown): v is ManifestSegment => {
   );
 };
 
-export function parseRecordingManifest(text: string): RecordingManifest | null {
+export type ManifestRead = {
+  manifest: RecordingManifest | null;
+  error: string | null;
+};
+
+/** A manifest read whole, apart from the text preview's cap, so a long recording still plays. `manifest` is null with
+ *  no error for a `manifest.json` that is some other document. */
+export async function readRecordingManifest(
+  contentUrl: string,
+  sizeBytes: number,
+): Promise<ManifestRead> {
+  if (sizeBytes > RECORDING_MANIFEST_MAX_BYTES)
+    return {
+      manifest: null,
+      error: 'the manifest is larger than the 8 MiB a player reads',
+    };
+  let body: string;
+  try {
+    const res = await fetch(contentUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    body = await res.text();
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    return { manifest: null, error: `could not read the manifest (${why})` };
+  }
   let doc: unknown;
   try {
-    doc = JSON.parse(text);
+    doc = JSON.parse(body);
   } catch {
-    return null;
+    return { manifest: null, error: 'the manifest is not valid JSON' };
   }
   const segments = (doc as Record<string, unknown> | null)?.segments;
-  if (!Array.isArray(segments) || !segments.every(isSegment)) return null;
+  if (!Array.isArray(segments) || !segments.every(isSegment))
+    return { manifest: null, error: null };
   return {
-    segments: segments.map(s => ({
-      index: s.index,
-      path: s.path,
-      uploaded: s.uploaded,
-    })),
+    manifest: {
+      segments: segments.map(s => ({
+        index: s.index,
+        path: s.path,
+        uploaded: s.uploaded,
+      })),
+    },
+    error: null,
   };
 }
 
