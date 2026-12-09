@@ -40,6 +40,7 @@ from agent_env.providers.env_providers.env_gateway_provider import (
     EnvironmentGatewayProvider,
     SidecarConfig,
     WebsiteConfig,
+    _compose_services,
     _redact_compose_secrets,
     mcp_server_config,
 )
@@ -1261,6 +1262,15 @@ def test_compose_hands_the_control_token_to_the_gateway_alone():
         mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")], gateway_image="agent-gateway",
         state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
         state_instance=LocalPostgresStateProvider.default_instance())
+
+
+def test_the_compose_services_a_deploy_logs_are_its_rendered_services_and_none_of_its_networks():
+    shop = WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop")
+    for compose in (_compose_with_sidecar(),
+                    _compose_for([MCPServerConfig(image="mcp-slack", environment_name="slack")], [shop])):
+        networks = yaml.safe_load(compose)["networks"]
+        assert networks and _compose_services(compose) == list(yaml.safe_load(compose)["services"])
+        assert not set(networks) & set(_compose_services(compose))
 
 
 def test_redact_compose_secrets_masks_only_secret_env_lines():

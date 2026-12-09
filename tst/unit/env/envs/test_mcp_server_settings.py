@@ -167,6 +167,22 @@ async def test_a_vm_gateway_hands_its_website_browser_its_settings_resolved_and_
 
 
 @pytest.mark.asyncio
+async def test_a_vm_gateway_logs_its_composes_services_and_leaves_its_masked_compose_to_debug(caplog, local_vm):
+    get_config().set_secret_store(LocalSecretStore({"tickets-api-key": SECRET}, use_env=False))
+    caplog.set_level(logging.DEBUG)
+
+    await _deploy_on_a_vm(_tickets(settings={"TICKETS_API_KEY": "secret:tickets-api-key", "TICKETS_PAGE_SIZE": 50}),
+                          local_vm.sandbox)
+
+    services = list(yaml.safe_load(local_vm.compose.read_text())["services"])
+    info = [record.getMessage() for record in caplog.records if record.levelno >= logging.INFO]
+    debug = [record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG]
+    assert f"Generated docker-compose.yml with {len(services)} services: {', '.join(services)}" in info
+    assert not [message for message in info if "TICKETS_" in message]
+    assert [message for message in debug if '"TICKETS_API_KEY=***"' in message and '"TICKETS_PAGE_SIZE=50"' in message]
+
+
+@pytest.mark.asyncio
 async def test_a_secret_setting_that_doesnt_resolve_stops_the_deploy_before_its_compose_is_written(caplog, local_vm):
     get_config().set_secret_store(LocalSecretStore({}, use_env=False))
     caplog.set_level(logging.DEBUG)

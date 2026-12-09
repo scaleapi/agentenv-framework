@@ -945,8 +945,10 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             control_token=control_token,
         )
         compose_content = compose()
+        services = _compose_services(compose_content)
+        logger.info(f"Generated docker-compose.yml with {len(services)} services: {', '.join(services)}")
         masked = _masked_settings(mcp_servers)
-        logger.info(f"Generated docker-compose.yml:\n{_redact_compose_secrets(compose_content, masked)}")
+        logger.debug(f"Generated docker-compose.yml:\n{_redact_compose_secrets(compose_content, masked)}")
 
         # Write files to VM
         logger.info("Writing files to VM...")
@@ -1800,6 +1802,7 @@ def _compose_name_problems(mcp_servers: list[MCPServerConfig], website_configs: 
 # `      - KEY=VALUE` env line.
 _SECRET_ENV_KEY_RE = re.compile(r"^(\s*-\s*)([A-Za-z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_KEY)[A-Za-z0-9_]*)=.*$")
 _QUOTED_ENV_LINE_RE = re.compile(r'^(\s*-\s*")([A-Za-z_][A-Za-z0-9_]*)=.*$')
+_COMPOSE_SERVICE_RE = re.compile(r"^  ([^\s#][^:]*):\s*$")
 
 
 def _compose_ps_rows(text: str) -> list[dict]:
@@ -1857,6 +1860,17 @@ _CONSOLE_PATHS = {PGWEB_SERVICE_NAME: "/", DB_MCP_SERVICE_NAME: "/mcp"}
 
 def _network_lines(*networks: str) -> list[str]:
     return ["    networks:", *(f"      - {network}" for network in networks)]
+
+
+def _compose_services(compose_content: str) -> list[str]:
+    """The services a rendered compose runs, read off its lines rather than parsed, as a YAML error quotes its line."""
+    services, in_services = [], False
+    for line in compose_content.splitlines():
+        if line[:1].strip():
+            in_services = line.rstrip() == "services:"
+        elif in_services and (service := _COMPOSE_SERVICE_RE.match(line)):
+            services.append(service[1])
+    return services
 
 
 def _masked_settings(mcp_servers: list[MCPServerConfig]) -> set[str]:
