@@ -9,8 +9,19 @@ import pytest
 
 pytest.importorskip("mcp.server.fastmcp")
 
-from agentenv_protocol import AgentEnvEnvironment, client, environment_card, view  # noqa: E402
-from agentenv_protocol.views import RENDER_EXTENSION_URI, RenderReply, TablePanel, View  # noqa: E402
+from agentenv_protocol import AgentEnvEnvironment, ExtensionCallError, client, environment_card, view  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+
+from agentenv_protocol.views import (  # noqa: E402
+    RENDER_EXTENSION_URI,
+    FilePanel,
+    FramePanel,
+    KeyValuePanel,
+    RenderReply,
+    TablePanel,
+    TextPanel,
+    View,
+)
 
 _NOTES = [{"id": f"n{i}", "text": f"note {i}", "done": i % 3 == 0} for i in range(7)]
 
@@ -42,7 +53,7 @@ async def _card(app) -> dict:
 
 
 def _render_extension(card: dict) -> dict | None:
-    return next((e for e in card["capabilities"]["extensions"] if e["uri"] == RENDER_EXTENSION_URI), None)
+    return next((e for e in card["capabilities"]["extensions"] or [] if e["uri"] == RENDER_EXTENSION_URI), None)
 
 
 @pytest.mark.asyncio
@@ -82,3 +93,85 @@ async def test_a_declared_value_changes_the_page():
     assert done.panels == [TablePanel(title="Notes", columns=[{"key": "text", "label": "Note"}],
                                       rows=[{"text": "note 0"}, {"text": "note 3"}, {"text": "note 6"}])]
     assert len(everything.panels[0].rows) == 7 and done.cursor is None and everything.cursor is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view_name, params, code, message", [
+    ("board", {"show": "archived"}, "invalid_argument",
+     "the view 'board' takes show as one of ['all', 'open', 'done'], not 'archived'"),
+    ("board", {}, "invalid_argument", "the view 'board' takes show as one of ['all', 'open', 'done'], not None"),
+    ("board", {"show": "all", "sort": "new"}, "invalid_argument", "the view 'board' takes no parameter ['sort']"),
+    ("calendar", {}, "unknown_view", "this environment has no view 'calendar'; it has ['board']"),
+])
+async def test_an_undeclared_value_and_an_unknown_view_are_refused(view_name, params, code, message):
+    with pytest.raises(ExtensionCallError) as refused:
+        await _render(_Notes(), view_name, params)
+    assert refused.value.response.status_code == 400
+    assert (refused.value.code, refused.value.detail) == (code, message)
+
+
+@pytest.mark.asyncio
+async def test_paging_returns_every_row_once_and_ends_with_no_cursor():
+    env = _Notes()
+    app = _app(env)
+    card = await _card(app)
+    rows, cursor, pages = [], None, 0
+    while True:
+        with patch("agentenv_protocol.client.httpx.AsyncClient", return_value=_http(app)):
+            page = await client.render_view("http://t", card, "board", {"show": "all"}, cursor=cursor, limit=3)
+        rows += page.panels[0].rows
+        pages += 1
+        if (cursor := page.cursor) is None or pages > 5:
+            break
+    assert pages == 3 and rows == [{"text": f"note {i}"} for i in range(7)]
+
+
+@pytest.mark.asyncio
+async def test_a_server_with_no_views_advertises_nothing():
+    @environment_card(name="plain")
+    class _Plain(AgentEnvEnvironment):
+        pass
+
+    assert _render_extension(await _card(_app(_Plain()))) is None
+
+
+def test_a_reply_reads_each_panel_kind_by_its_kind_and_ignores_fields_it_does_not_know():
+    reply = RenderReply.model_validate({"cursor": None, "later": 1, "panels": [
+        {"kind": "key_value", "items": [{"key": "open", "value": 4}], "colour": "red"},
+        {"kind": "text", "title": "About", "text": "# Notes", "markdown": True},
+        {"kind": "frame", "data": "iVBORw0KGgo=", "media_type": "image/png", "alt": "the board"},
+        {"kind": "file", "path": "notes/a.json"},
+        {"kind": "file", "recording": "session-1"},
+    ]})
+    assert [type(p) for p in reply.panels] == [KeyValuePanel, TextPanel, FramePanel, FilePanel, FilePanel]
+    assert reply.panels[0].items[0].value == 4 and reply.panels[1].markdown and reply.panels[1].title == "About"
+    assert reply.panels[3].path == "notes/a.json" and reply.panels[4].recording == "session-1"
+
+
+@pytest.mark.parametrize("panel", [{"path": "a.json", "recording": "r"}, {}, {"path": "../a.json"}])
+def test_a_file_panel_names_one_path_in_the_universe_or_one_recording(panel):
+    with pytest.raises(ValidationError):
+        FilePanel.model_validate(panel)
+
+
+@pytest.mark.parametrize("name, params, message", [
+    ("Board View", None, "a view's name is lowercase letters and digits"),
+    ("board", {"show": []}, r"the view 'board' lists no values for \['show'\]"),
+])
+def test_a_view_declared_with_a_bad_name_or_no_values_is_refused(name, params, message):
+    with pytest.raises(ValueError, match=message):
+        view(name, "Board", params=params)
+
+
+def test_two_methods_drawing_one_view_are_refused():
+    class _Twice(AgentEnvEnvironment):
+        @view("board", "Board")
+        def a(self, params, cursor, limit):
+            return {"panels": []}
+
+        @view("board", "Board again")
+        def b(self, params, cursor, limit):
+            return {"panels": []}
+
+    with pytest.raises(ValueError, match="the view 'board' is drawn by two methods"):
+        _app(_Twice())
