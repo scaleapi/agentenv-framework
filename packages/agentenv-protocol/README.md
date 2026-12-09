@@ -440,6 +440,33 @@ agent-env's `add_skills` step installs it on an agent through `env_ids`, named a
 environment name, a skill with files as a bundle of them; for an env behind a gateway, whose card
 nests its servers' cards, it installs each server's skill under that server's name.
 
+### Views for people
+
+An env can draw views of its data for a person: pages of panels. Mark each method that draws one
+with `@view`, giving its name, its title and its parameters, each a choice among listed values. It
+is called with the parameter values, a cursor and a limit, sync or async, and returns a page:
+
+```python
+@view("board", "Notes board", params={"show": ["all", "open", "done"]})
+def board(self, params, cursor, limit):
+    notes = self.notes_after(cursor, show=params["show"], limit=limit + 1)
+    more = len(notes) > limit
+    rows = [{"text": n.text} for n in notes[:limit]]
+    return {"panels": [{"kind": "table", "columns": [{"key": "text", "label": "Note"}], "rows": rows}],
+            "cursor": notes[limit - 1].id if more else None}
+```
+
+The card then declares `urn:agentenv:render/v1` (`RENDER_EXTENSION_URI`). Its `views` (GET)
+answers `ViewList`, each view's parameters as a JSON Schema whose properties are `enum`s; its
+`render` (POST) takes `view`, `params`, `cursor` and `limit` and answers `RenderReply`, the
+panels and the cursor of the next page, None on the last. A cursor depends only on the data and
+the parameters. An unknown view is refused `unknown_view`, and a parameter or value the view does
+not declare `invalid_argument`. A panel is a `table` (columns, each a key and a label, and rows),
+`key_value` (items), `text` (Markdown when `markdown`), `frame` (a picture as base64 with its
+media type and alt text) or `file` (a `path` in the loaded Universe's files, or a `recording`
+the run stored), each with an optional title. `client.list_views` and `client.render_view` call
+them. An env with no `@view` advertises nothing.
+
 ### Uploading an export through a grant
 
 An export too large to return from `data/get` can go straight to the caller's object store. A
