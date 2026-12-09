@@ -135,14 +135,15 @@ async def _deploy_on_a_vm(env: Env, sandbox: LocalSandbox, website_browser: MCPS
                 disk_size_gb=10, website_browser=website_browser)
 
 
-@pytest.mark.parametrize("deployed", [
-    _tickets,
-    lambda: MultiEnv(id="suite", version=1, mcp_server_envs=[
+@pytest.mark.parametrize(("deployed", "servers"), [
+    (_tickets, {"tickets"}),
+    (lambda: MultiEnv(id="suite", version=1, mcp_server_envs=[
         _tickets(), MCPServerEnv(id="notes", version=1, docker_image_artifact=NOTES_IMAGE, environment_name="notes")]),
+     {"tickets", "notes"}),
 ], ids=["mcp-server", "multi-env"])
 @pytest.mark.asyncio
 async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_environment_and_logs_no_secret(
-        monkeypatch, caplog, local_vm, deployed):
+        monkeypatch, caplog, local_vm, deployed, servers):
     get_config().set_secret_store(LocalSecretStore({"tickets-api-key": SECRET}, use_env=False))
     monkeypatch.setenv("TICKETS_REGION", f"eu-{MARK}")
     caplog.set_level(logging.DEBUG)
@@ -150,6 +151,7 @@ async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_enviro
     await _deploy_on_a_vm(deployed(), local_vm.sandbox)
 
     services = yaml.safe_load(local_vm.compose.read_text())["services"]
+    assert servers <= set(services)
     environment = dict(item.split("=", 1) for item in services["tickets"]["environment"])
     # Compose reads $$ as a $ and interpolates no other.
     assert {name: environment[name].replace("$$", "$") for name in SETTINGS} == {
