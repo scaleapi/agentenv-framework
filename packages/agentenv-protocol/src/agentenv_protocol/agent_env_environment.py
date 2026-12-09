@@ -33,7 +33,7 @@ from .tool_access import DISABLE as TOOL_DISABLE, ENABLE as TOOL_ENABLE, PATHS a
 from .tool_access import extensions as tool_access_extensions
 from .tool_context import EMPTY, ToolContext, bound, context_from_http, context_from_mcp
 from .transfers import WriteNamespaceGrant
-from .views import DEFAULT_RENDER_LIMIT, RENDER_EXTENSION_URI, RenderReply, View, ViewList
+from .views import DEFAULT_RENDER_LIMIT, RENDER_EXTENSION_URI, RenderReply, RenderRequest, View, ViewList
 from .types import CONTROL_TOKEN_ENV, CONTROL_TOKEN_SHA256_ENV, DATA_OBJECTS_EXTENSION_URI, MCP_TRANSPORT, SKILL_EXTENSION_URI, METHOD_ADD, METHOD_GET, METHOD_RESET, RPC_PATH, WELL_KNOWN_PATH, AddDataRequest, AddDataResponse, EnvironmentCapabilities, EnvironmentCard, EnvironmentExtension, EnvironmentInterface, EnvironmentTool, GetDataResponse, ResetDataResponse, error_body
 
 logger = logging.getLogger(__name__)
@@ -238,19 +238,26 @@ def _view_methods(handler: Any) -> list:
 
     async def render(view: str, params: dict | None = None, cursor: str | None = None,
                      limit: int = DEFAULT_RENDER_LIMIT) -> dict:
-        if view not in drawn:
-            raise AgentEnvError("unknown_view", f"this environment has no view {view!r}; it has {sorted(drawn)}")
-        marker, method = drawn[view]
-        given = params or {}
+        try:
+            request = RenderRequest.model_validate({"view": view, "params": {} if params is None else params,
+                                                    "cursor": cursor, "limit": limit})
+        except ValidationError as e:
+            first = e.errors()[0]
+            field = ".".join(str(part) for part in first["loc"])
+            raise AgentEnvError("invalid_argument",
+                                f"a render request's {field} is refused: {first['msg']}, not {first['input']!r}")
+        name, given = request.view, request.params
+        if name not in drawn:
+            raise AgentEnvError("unknown_view", f"this environment has no view {name!r}; it has {sorted(drawn)}")
+        marker, method = drawn[name]
         if unknown := sorted(set(given) - set(marker.params)):
-            raise AgentEnvError("invalid_argument", f"the view {view!r} takes no parameter {unknown}")
+            raise AgentEnvError("invalid_argument", f"the view {name!r} takes no parameter {unknown}")
         for key, choices in marker.params.items():
             if given.get(key) not in choices:
                 raise AgentEnvError("invalid_argument",
-                                    f"the view {view!r} takes {key} as one of {list(choices)}, not {given.get(key)!r}")
-        if limit < 1:
-            raise AgentEnvError("invalid_argument", f"a page's limit is at least 1, not {limit}")
-        return RenderReply.model_validate(await _maybe_await(method(given, cursor, limit))).model_dump(mode="json")
+                                    f"the view {name!r} takes {key} as one of {list(choices)}, not {given.get(key)!r}")
+        reply = await _maybe_await(method(given, request.cursor, request.limit))
+        return RenderReply.model_validate(reply).model_dump(mode="json")
 
     served = [extension(RENDER_EXTENSION_URI, op="views", method="GET", description=_RENDER_DESCRIPTION)(views),
               extension(RENDER_EXTENSION_URI, op="render", description=_RENDER_DESCRIPTION)(render)]

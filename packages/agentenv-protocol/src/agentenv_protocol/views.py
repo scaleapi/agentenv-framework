@@ -31,7 +31,7 @@ class RenderRequest(BaseModel):
     view: str
     params: dict[str, str] = {}
     cursor: Optional[str] = None
-    limit: int = Field(default=DEFAULT_RENDER_LIMIT, ge=1)
+    limit: int = Field(default=DEFAULT_RENDER_LIMIT, ge=1, strict=True)
 
 
 class TableColumn(BaseModel):

@@ -175,3 +175,28 @@ def test_two_methods_drawing_one_view_are_refused():
 
     with pytest.raises(ValueError, match="the view 'board' is drawn by two methods"):
         _app(_Twice())
+
+
+async def _post_render(app, body: dict) -> httpx.Response:
+    async with _http(app) as http:
+        return await http.post("/agentenv/ext/render/render", json=body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, field", [
+    ({"view": "board", "params": 5}, "params"),
+    ({"view": "board", "params": "ab"}, "params"),
+    ({"view": "board", "params": {"show": 1}}, "params.show"),
+    ({"view": ["board"], "params": {"show": "all"}}, "view"),
+    ({"view": "board", "params": {"show": "all"}, "limit": 2.5}, "limit"),
+    ({"view": "board", "params": {"show": "all"}, "limit": True}, "limit"),
+    ({"view": "board", "params": {"show": "all"}, "limit": 0}, "limit"),
+    ({"view": "board", "params": {"show": "all"}, "limit": -5}, "limit"),
+    ({"view": "board", "params": {"show": "all"}, "cursor": 5}, "cursor"),
+])
+async def test_a_malformed_render_request_is_refused_as_an_invalid_argument_naming_its_field(body, field):
+    answer = await _post_render(_app(_Notes()), body)
+    assert answer.status_code == 400
+    error = answer.json()["error"]
+    assert error["code"] == "invalid_argument"
+    assert error["message"].startswith(f"a render request's {field} ")
