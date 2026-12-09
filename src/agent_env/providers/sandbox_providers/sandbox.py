@@ -84,6 +84,10 @@ class NetworkPolicyUnsupportedError(NotImplementedError):
     """A backend was asked to enforce a policy it cannot."""
 
 
+class ExecDroppedError(RuntimeError):
+    """A script whose exec ended with no exit code (-1), so it may or may not have run."""
+
+
 class NetworkMode(str, Enum):
     ALLOW_ALL = "allow_all"
     ALLOWLIST = "allowlist"
@@ -280,7 +284,8 @@ class VmSandbox(Sandbox):
             if exit_code == 0:
                 return stdout
             if exit_code != -1 or attempt == max_retries:
-                raise RuntimeError(f"Script failed (exit {exit_code}):\nstdout: {stdout[-1500:]}\nstderr: {stderr[-1500:]}")
+                raise (ExecDroppedError if exit_code == -1 else RuntimeError)(
+                    f"Script failed (exit {exit_code}):\nstdout: {stdout[-1500:]}\nstderr: {stderr[-1500:]}")
             backoff = 2 ** attempt
             logger.warning(
                 f"exec_script exit -1 (transient server error), retrying in {backoff}s "
@@ -663,19 +668,27 @@ class VmSandbox(Sandbox):
             except Exception as e:
                 logger.warning(f"Removing {path} failed (ignored): {e}")
 
-    async def write_secret_file(self, data: bytes, vm_path: str) -> None:
+    async def write_secret_file(self, data: bytes, vm_path: str, *, max_retries: int = 0) -> None:
         """Write a secret to ``vm_path`` on the VM host: over the exec's stdin when this sandbox takes it, else through
-        ``write_host_file``, which keeps it off the command line only where the provider writes files through an API."""
+        ``write_host_file``, which keeps it off the command line only where the provider writes files through an API.
+        Either is written again after an exec that ended with no exit code, up to ``max_retries`` times."""
         async def once() -> AsyncIterator[bytes]:
             yield data
 
-        try:
-            exit_code, stdout, stderr = await self._exec_with_stdin(f"cat > {shlex.quote(vm_path)}", once())
-        except NotImplementedError:
-            await self.write_host_file(data, vm_path)
-            return
-        if exit_code != 0:
-            raise RuntimeError(f"Writing {vm_path} failed (exit {exit_code}): {(stderr or stdout)[-1500:]}")
+        for attempt in range(max_retries + 1):
+            try:
+                exit_code, stdout, stderr = await self._exec_with_stdin(f"cat > {shlex.quote(vm_path)}", once())
+            except NotImplementedError:
+                try:
+                    await self.write_host_file(data, vm_path)
+                    return
+                except ExecDroppedError as dropped:
+                    exit_code, stdout, stderr = -1, "", str(dropped)
+            if exit_code == 0:
+                return
+            if exit_code != -1 or attempt == max_retries:
+                raise RuntimeError(f"Writing {vm_path} failed (exit {exit_code}): {(stderr or stdout)[-1500:]}")
+            await asyncio.sleep(2 ** attempt)
 
     async def write_file_from_text(self, content: str, destination_path: str, container: str | None = None) -> None:
         vm_path = self._staging_path("wft", destination_path)
