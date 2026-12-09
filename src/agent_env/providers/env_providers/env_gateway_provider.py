@@ -12,7 +12,7 @@ import secrets
 import shlex
 import time
 from collections import Counter
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
@@ -31,7 +31,7 @@ from agentenv_protocol.website import (
 
 from agent_env.artifact.artifacts.docker_image import pull_problem
 from agent_env.attribution import Attribution
-from agent_env.config import ENV_REF_PREFIX, SECRET_REF_PREFIX, get_config
+from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
 from agent_env.env.env import DeployedGatewayEnv, _mcp_url
 from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT, ExternalChild, GatewayMode
@@ -947,8 +947,6 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         compose_content = compose()
         services = _compose_services(compose_content)
         logger.info(f"Generated docker-compose.yml with {len(services)} services: {', '.join(services)}")
-        masked = _masked_settings(mcp_servers)
-        logger.debug(f"Generated docker-compose.yml:\n{_redact_compose_secrets(compose_content, masked)}")
 
         # Write files to VM
         logger.info("Writing files to VM...")
@@ -1302,7 +1300,6 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
     @staticmethod
     async def _write_file(sandbox: VmSandbox, path: str, content: str) -> None:
-        """Write ``content`` and a newline to ``path`` on the sandbox host, off every command line where stdin is taken."""
         await sandbox.write_secret_file(f"{content}\n".encode(), path, max_retries=2)
 
     async def _compose_up(self, sandbox: VmSandbox, args: str = "") -> None:
@@ -1797,11 +1794,6 @@ def _compose_name_problems(mcp_servers: list[MCPServerConfig], website_configs: 
     return problems
 
 
-# Compose `environment:` keys whose values are secrets and must be masked before the
-# rendered compose is logged. Matches the key to the left of the first '=' on an
-# `      - KEY=VALUE` env line.
-_SECRET_ENV_KEY_RE = re.compile(r"^(\s*-\s*)([A-Za-z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_KEY)[A-Za-z0-9_]*)=.*$")
-_QUOTED_ENV_LINE_RE = re.compile(r'^(\s*-\s*")([A-Za-z_][A-Za-z0-9_]*)=.*$')
 _COMPOSE_SERVICE_RE = re.compile(r"^  ([^\s#][^:]*):\s*$")
 
 
@@ -1867,29 +1859,10 @@ def _compose_services(compose_content: str) -> list[str]:
     services, in_services = [], False
     for line in compose_content.splitlines():
         if line[:1].strip():
-            in_services = line.rstrip() == "services:"
+            in_services = line == "services:"
         elif in_services and (service := _COMPOSE_SERVICE_RE.match(line)):
             services.append(service[1])
     return services
-
-
-def _masked_settings(mcp_servers: list[MCPServerConfig]) -> set[str]:
-    """The settings a logged compose masks: each secret one, and each a reference resolves."""
-    return {name for server in mcp_servers for name, value in server.settings.items()
-            if name in server.secret_settings
-            or (isinstance(value, str) and value.startswith((ENV_REF_PREFIX, SECRET_REF_PREFIX)))}
-
-
-def _redact_compose_secrets(compose_content: str, secret_settings: Collection[str] = ()) -> str:
-    """Mask secret-valued env lines so the logged compose never carries a live secret, a site's settings among them."""
-    masked = {WEBSITE_SETTINGS_ENV, *secret_settings}
-
-    def redacted(line: str) -> str:
-        if (quoted := _QUOTED_ENV_LINE_RE.match(line)) and quoted[2] in masked:
-            return f'{quoted[1]}{quoted[2]}=***"'
-        return _SECRET_ENV_KEY_RE.sub(r"\1\2=***", line)
-
-    return "\n".join(map(redacted, compose_content.splitlines()))
 
 
 def clock_followers_environment(children: Iterable[ExternalChild]) -> dict[str, str]:

@@ -27,8 +27,7 @@ from agent_env.env.envs.website import WebsiteEnv, declared_live
 from agent_env.providers.env_providers.constants import GATEWAY_SERVICE_NAME
 from agent_env.providers.env_providers.env_computer_provider import _reaching
 from agent_env.providers.env_providers.env_gateway_provider import (EnvironmentGatewayProvider, WebsiteConfig,
-                                                                     _frontend_urls, _redact_compose_secrets,
-                                                                     website_config)
+                                                                     _frontend_urls, website_config)
 from agent_env.providers.env_state import LocalPostgresStateProvider
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
 from agent_env.utils import card_naming
@@ -195,7 +194,6 @@ def test_a_live_site_gets_no_site_route_and_its_settings_resolved_only_in_its_co
     assert json.loads(handed[WEBSITE_SETTINGS_ENV].replace("$$", "$")) == {"token": "ghp_re$$olved${HOME}", "org": "octo"}
     assert "$" not in handed[WEBSITE_SETTINGS_ENV].replace("$$", "")
     assert WEBSITE_SETTINGS_ENV not in dict(item.split("=", 1) for item in services["shop-website-backend"]["environment"])
-    assert "olved" not in _redact_compose_secrets(compose)
     assert (_frontend_urls("https://gw", [website_config(_live())]),
             _frontend_urls("https://gw", [website_config(_live()), website_config(_synthetic())])) == (
         None, {"shop": "https://gw/website/shop/"})

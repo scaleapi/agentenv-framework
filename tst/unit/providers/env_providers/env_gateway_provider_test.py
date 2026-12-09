@@ -41,7 +41,6 @@ from agent_env.providers.env_providers.env_gateway_provider import (
     SidecarConfig,
     WebsiteConfig,
     _compose_services,
-    _redact_compose_secrets,
     mcp_server_config,
 )
 from agent_env.providers.env_providers.env_provider import DeployRefused
@@ -1273,23 +1272,6 @@ def test_the_compose_services_a_deploy_logs_are_its_rendered_services_and_none_o
         assert not set(networks) & set(_compose_services(compose))
 
 
-def test_redact_compose_secrets_masks_only_secret_env_lines():
-    """The logged compose masks *SECRET/PASSWORD/TOKEN env values but leaves everything else
-    (image refs, ports, non-secret env, DATABASE_URL) intact."""
-    compose = _compose_with_sidecar()
-    redacted = _redact_compose_secrets(compose)
-    # secret value gone, key preserved
-    assert "s3cr3t-token-value" not in redacted and "ctl-token-value" not in redacted
-    assert "      - UPSTREAM_CLIENT_SECRET=***" in redacted
-    assert "      - AGENTENV_CONTROL_TOKEN=***" in redacted
-    # non-secret lines untouched
-    assert "      - UPSTREAM_URL=https://upstream.sandbox.example.com/abc" in redacted
-    assert "    image: ecr/relay:1.0.4" in redacted
-    assert '      - "18768:8000"' in redacted
-    # the un-redacted compose still carries the real secret (only the log copy is masked)
-    assert "s3cr3t-token-value" in compose
-
-
 @pytest.mark.parametrize("names", [("cf-access-client-id", "cf-access-client-secret"), ()], ids=["named", "none"])
 def test_compose_gives_the_gateway_the_names_of_the_providers_request_headers_alone(names, monkeypatch):
     from agent_env.env.envs.service_db import ServiceDBConfig
@@ -1613,7 +1595,7 @@ def test_website_backend_gets_both_service_name_and_environment_name():
     assert _env_values(frontend, "ENVIRONMENT_NAME") == []
 
 
-def test_each_website_backend_gets_a_session_secret_of_its_own_which_the_logged_compose_masks():
+def test_each_website_backend_gets_a_session_secret_of_its_own():
     compose = _compose_for([], website_configs=[
         WebsiteConfig(backend_image="ecr/shop-be:1", frontend_image=None, environment_name="shop"),
         WebsiteConfig(backend_image="ecr/notes-be:1", frontend_image=None, environment_name="notes"),
@@ -1621,7 +1603,6 @@ def test_each_website_backend_gets_a_session_secret_of_its_own_which_the_logged_
     (shop,) = _env_values(_service_block(compose, "shop-website-backend"), SESSION_SECRET_ENV)
     (notes,) = _env_values(_service_block(compose, "notes-website-backend"), SESSION_SECRET_ENV)
     assert re.fullmatch(r"[0-9a-f]{64}", shop) and re.fullmatch(r"[0-9a-f]{64}", notes) and shop != notes
-    assert shop not in _redact_compose_secrets(compose) and notes not in _redact_compose_secrets(compose)
 
 
 def test_the_gateway_is_handed_each_synthetic_sites_stored_names_and_the_sites_it_lists_by_name():
@@ -3011,7 +2992,7 @@ def test_compose_names_the_gateways_computers_with_their_own_tokens_and_logs_non
     assert "desk-own" not in caplog.text and "lap-own" not in caplog.text
 
 
-def test_compose_declares_the_children_that_follow_the_clock_by_their_read_tokens_and_logs_none_of_them():
+def test_compose_declares_the_children_that_follow_the_clock_by_their_read_tokens():
     from agent_env.env.envs.service_db import ServiceDBConfig
     from agent_env.env.gateway import ExternalChild
 
@@ -3028,8 +3009,6 @@ def test_compose_declares_the_children_that_follow_the_clock_by_their_read_token
                for name, service in services.items()}
     assert {name: items for name, items in holders.items() if items} == {
         GATEWAY_SERVICE_NAME: ["CLOCK_FOLLOWER_TOKENS=desktop=read-desk,laptop=read-lap"]}
-    redacted = _redact_compose_secrets(rendered)
-    assert "read-desk" not in redacted and "      - CLOCK_FOLLOWER_TOKENS=***" in redacted
 
 
 def test_no_service_depends_on_the_gateway_so_a_vm_deploy_can_start_them_all_before_it():

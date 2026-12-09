@@ -1,6 +1,6 @@
 """An MCP server env's settings: environment variables its server's container is handed, each of its secret settings a
 ``secret:`` or ``env:`` reference, so the env stores no secret. The record and env.toml keep the references; a gateway on
-a VM resolves them only as it writes the compose file, and the compose it logs, its errors and its log hold no secret."""
+a VM resolves them only as it writes the compose file, and no error or log holds a secret or a line of the compose."""
 
 from __future__ import annotations
 
@@ -66,9 +66,12 @@ def test_an_mcp_server_env_keeps_its_settings_as_references_in_its_record_and_it
     ({"settings": {**SETTINGS, "DATABASE_URL": "env:DB"}}, "settings.DATABASE_URL is a variable the deploy sets"),
     ({"secret_settings": []}, "settings.TICKETS_API_KEY is a secret: reference, so name it in secret_settings"),
     ({"secret_settings": "TICKETS_API_KEY"}, "secret_settings is a list of the names of its secret settings"),
+    ({"secret_settings": [["TICKETS_API_KEY"]]}, "secret_settings is a list of the names of its secret settings"),
+    ({"secret_settings": ["TICKETS_API_KEY", None]}, "secret_settings is a list of the names of its secret settings"),
     ({"settings": [("TICKETS_API_KEY", "secret:k")]}, "settings is a table of a setting's value by its name, not a list"),
 ], ids=["plain-secret", "fallback-secret", "secret-table", "bad-name", "dashed-name", "spaced-name", "list-setting",
-        "unknown-secret", "deploy-variable", "unlisted-secret-ref", "secret-settings-not-a-list", "settings-not-a-table"])
+        "unknown-secret", "deploy-variable", "unlisted-secret-ref", "secret-settings-not-a-list",
+        "secret-settings-holding-a-list", "secret-settings-holding-a-non-name", "settings-not-a-table"])
 def test_an_mcp_server_env_refuses_settings_it_cant_hand_its_server_and_never_repeats_a_secret(overrides, problem):
     with pytest.raises(ValueError, match=re.escape(problem)) as refused:
         _tickets(**overrides)
@@ -143,9 +146,7 @@ async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_enviro
     assert {name: environment[name].replace("$$", "$") for name in SETTINGS} == {
         "TICKETS_API_KEY": SECRET, "TICKETS_REGION": f"eu-{MARK}", "TICKETS_PAGE_SIZE": "50", "TICKETS_DRY_RUN": "true"}
     assert "$" not in environment["TICKETS_API_KEY"].replace("$$", "")
-    assert '"TICKETS_API_KEY=***"' in caplog.text and '"TICKETS_REGION=***"' in caplog.text
-    assert '"TICKETS_PAGE_SIZE=50"' in caplog.text and "LocalSandbox exec" in caplog.text
-    assert MARK not in caplog.text
+    assert "TICKETS_" not in caplog.text and MARK not in caplog.text and "LocalSandbox exec" in caplog.text
     assert local_vm.argvs and not any(MARK in arg for argv in local_vm.argvs for arg in argv)
 
 
@@ -163,23 +164,26 @@ async def test_a_vm_gateway_hands_its_website_browser_its_settings_resolved_and_
     services = yaml.safe_load(local_vm.compose.read_text())["services"]
     environment = dict(item.split("=", 1) for item in services["browser"]["environment"])
     assert (environment["BROWSER_TOKEN"].replace("$$", "$"), environment["BROWSER_HEADLESS"]) == (SECRET, "true")
-    assert '"BROWSER_TOKEN=***"' in caplog.text and MARK not in caplog.text
+    assert "BROWSER_" not in caplog.text and MARK not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_a_vm_gateway_logs_its_composes_services_and_leaves_its_masked_compose_to_debug(caplog, local_vm):
+async def test_a_vm_gateway_logs_its_composes_services_and_no_line_of_the_compose_at_any_level(
+        monkeypatch, caplog, local_vm):
     get_config().set_secret_store(LocalSecretStore({"tickets-api-key": SECRET}, use_env=False))
-    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("TICKETS_REGION", f"eu-{MARK}")
+    caplog.set_level(1, logger="agent_env")
+    assert logging.getLogger(EnvironmentGatewayProvider.__module__).isEnabledFor(1)
 
-    await _deploy_on_a_vm(_tickets(settings={"TICKETS_API_KEY": "secret:tickets-api-key", "TICKETS_PAGE_SIZE": 50}),
-                          local_vm.sandbox)
+    await _deploy_on_a_vm(_tickets(), local_vm.sandbox)
 
-    services = list(yaml.safe_load(local_vm.compose.read_text())["services"])
-    info = [record.getMessage() for record in caplog.records if record.levelno >= logging.INFO]
-    debug = [record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG]
-    assert f"Generated docker-compose.yml with {len(services)} services: {', '.join(services)}" in info
-    assert not [message for message in info if "TICKETS_" in message]
-    assert [message for message in debug if '"TICKETS_API_KEY=***"' in message and '"TICKETS_PAGE_SIZE=50"' in message]
+    compose = local_vm.compose.read_text()
+    services = list(yaml.safe_load(compose)["services"])
+    names = f"Generated docker-compose.yml with {len(services)} services: {', '.join(services)}"
+    records = [(record.levelno, record.getMessage()) for record in caplog.records]
+    lines = {line.strip() for line in compose.splitlines() if line.strip()}
+    assert (logging.INFO, names) in records and any(MARK in line for line in lines)
+    assert not [line for line in lines for _, message in records if message != names and line in message]
 
 
 @pytest.mark.asyncio
