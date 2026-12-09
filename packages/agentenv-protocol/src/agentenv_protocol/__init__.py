@@ -27,6 +27,7 @@ from .agent_env_environment import (
     mcp_port,
     reset_data,
     tool,
+    view,
 )
 from .tool_context import (
     DEFAULT_ROLE,
@@ -110,6 +111,7 @@ __all__ = [
     "server_instructions",
     "extension",
     "tool",
+    "view",
     "injecting",
     "ToolContext",
     "Caller",

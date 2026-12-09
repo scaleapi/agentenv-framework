@@ -14,6 +14,7 @@ import httpx
 
 from .manifest import INTERFACE_MANIFEST_PATH
 from .transfers import WriteNamespaceGrant
+from .views import DEFAULT_RENDER_LIMIT, RENDER_EXTENSION_URI, RenderReply, RenderRequest, ViewList
 from .types import CONTROL_TOKEN_HEADER, INTAKE_EXTENSION_URI, MCP_PATH, MCP_TRANSPORT, METHOD_ADD, METHOD_GET, METHOD_RESET, RPC_PATH, WELL_KNOWN_PATH, AddDataResponse, GetDataResponse, Part, ResetDataResponse
 
 logger = logging.getLogger(__name__)
@@ -390,6 +391,24 @@ async def invoke_extension(base_url: str, card: dict, uri: str, params: dict | N
         if response.status_code >= 400:
             raise ExtensionCallError(response)
         return response.json()
+
+
+async def list_views(base_url: str, card: dict, timeout: int = 30, verify: bool = True, *,
+                     headers: dict[str, str] | None = None) -> ViewList:
+    """The views an env can draw, by its card's ``RENDER_EXTENSION_URI`` ``views`` method."""
+    return ViewList.model_validate(await invoke_extension(base_url, card, RENDER_EXTENSION_URI, timeout=timeout,
+                                                          verify=verify, method="views", headers=headers))
+
+
+async def render_view(base_url: str, card: dict, view: str, params: dict[str, str] | None = None,
+                      cursor: str | None = None, limit: int = DEFAULT_RENDER_LIMIT, timeout: int = 30,
+                      verify: bool = True, *, headers: dict[str, str] | None = None) -> RenderReply:
+    """One page of an env's ``view``, by its card's ``RENDER_EXTENSION_URI`` ``render`` method; pass the cursor the
+    page before answered for the next, until one answers None."""
+    request = RenderRequest(view=view, params=params or {}, cursor=cursor, limit=limit)
+    return RenderReply.model_validate(await invoke_extension(base_url, card, RENDER_EXTENSION_URI,
+                                                             request.model_dump(mode="json"), timeout=timeout,
+                                                             verify=verify, method="render", headers=headers))
 
 
 _KEEPALIVE_IDLE_SECONDS = 30

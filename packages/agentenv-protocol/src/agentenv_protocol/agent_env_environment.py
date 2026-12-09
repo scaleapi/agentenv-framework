@@ -33,6 +33,7 @@ from .tool_access import DISABLE as TOOL_DISABLE, ENABLE as TOOL_ENABLE, PATHS a
 from .tool_access import extensions as tool_access_extensions
 from .tool_context import EMPTY, ToolContext, bound, context_from_http, context_from_mcp
 from .transfers import WriteNamespaceGrant
+from .views import DEFAULT_RENDER_LIMIT, RENDER_EXTENSION_URI, RenderReply, View, ViewList
 from .types import CONTROL_TOKEN_ENV, CONTROL_TOKEN_SHA256_ENV, DATA_OBJECTS_EXTENSION_URI, MCP_TRANSPORT, SKILL_EXTENSION_URI, METHOD_ADD, METHOD_GET, METHOD_RESET, RPC_PATH, WELL_KNOWN_PATH, AddDataRequest, AddDataResponse, EnvironmentCapabilities, EnvironmentCard, EnvironmentExtension, EnvironmentInterface, EnvironmentTool, GetDataResponse, ResetDataResponse, error_body
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,9 @@ RPC_ERROR_CODE_METHOD_NOT_FOUND = -32601
 RPC_ERROR_CODE_INVALID_PARAMS = -32602
 RPC_ERROR_CODE_SERVER_ERROR = -32000
 _SKILL_NAME = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+_VIEW_ATTR = "_aee_view"
+_VIEW_NAME = re.compile(r"[a-z0-9]+([-_][a-z0-9]+)*")
+_RENDER_DESCRIPTION = "views lists what this environment can draw of its data; render draws one page of a view."
 
 
 def reset_data(fn: Callable) -> Callable:
@@ -190,6 +194,74 @@ def agent_skill(fn: Callable) -> Callable:
     return extension(SKILL_EXTENSION_URI, op="get", method="GET",
                      description="get returns a SKILL.md for agents under the name it's given, and the skill's other "
                                  "files when it has any.")(get)
+
+
+def view(name: str, title: str, *, params: dict[str, list[str]] | None = None) -> Callable:
+    """Mark the method that draws a page of the view ``name``, called with the parameter values, a cursor and a limit;
+    it returns a ``RenderReply`` or its dict. Each parameter is a choice among its listed values. An env's views are
+    served under ``RENDER_EXTENSION_URI``, and ``render`` refuses an unknown view or value before it calls the method."""
+    if not _VIEW_NAME.fullmatch(name):
+        raise ValueError(f"a view's name is lowercase letters and digits, joined by single hyphens or underscores, "
+                         f"not {name!r}")
+    choices = {key: tuple(values) for key, values in (params or {}).items()}
+    if empty := sorted(key for key, values in choices.items() if not values):
+        raise ValueError(f"the view {name!r} lists no values for {empty}")
+
+    def mark(fn: Callable) -> Callable:
+        setattr(fn, _VIEW_ATTR, _ViewMarker(name, title, choices))
+        return fn
+
+    return mark
+
+
+class _ViewMarker(NamedTuple):
+    name: str
+    title: str
+    params: dict[str, tuple[str, ...]]
+
+
+def _view_methods(handler: Any) -> list:
+    """The render extension's ``views`` and ``render`` methods, drawn from the handler's @view methods, as
+    ``_marked_members`` yields them; none without a view."""
+    drawn: dict[str, tuple[_ViewMarker, Callable]] = {}
+    for method, marker in _marked_members(handler, _VIEW_ATTR):
+        if marker.name in drawn:
+            raise ValueError(f"the view {marker.name!r} is drawn by two methods")
+        drawn[marker.name] = (marker, method)
+    if not drawn:
+        return []
+    listed = ViewList(views=[View(name=marker.name, title=marker.title, parameters=_view_parameters(marker))
+                             for marker, _ in drawn.values()]).model_dump(mode="json")
+
+    async def views() -> dict:
+        return listed
+
+    async def render(view: str, params: dict | None = None, cursor: str | None = None,
+                     limit: int = DEFAULT_RENDER_LIMIT) -> dict:
+        if view not in drawn:
+            raise AgentEnvError("unknown_view", f"this environment has no view {view!r}; it has {sorted(drawn)}")
+        marker, method = drawn[view]
+        given = params or {}
+        if unknown := sorted(set(given) - set(marker.params)):
+            raise AgentEnvError("invalid_argument", f"the view {view!r} takes no parameter {unknown}")
+        for key, choices in marker.params.items():
+            if given.get(key) not in choices:
+                raise AgentEnvError("invalid_argument",
+                                    f"the view {view!r} takes {key} as one of {list(choices)}, not {given.get(key)!r}")
+        if limit < 1:
+            raise AgentEnvError("invalid_argument", f"a page's limit is at least 1, not {limit}")
+        return RenderReply.model_validate(await _maybe_await(method(given, cursor, limit))).model_dump(mode="json")
+
+    served = [extension(RENDER_EXTENSION_URI, op="views", method="GET", description=_RENDER_DESCRIPTION)(views),
+              extension(RENDER_EXTENSION_URI, op="render", description=_RENDER_DESCRIPTION)(render)]
+    return [(fn, getattr(fn, _EXT_ATTR)) for fn in served]
+
+
+def _view_parameters(marker: _ViewMarker) -> dict:
+    schema: dict = {"type": "object", "properties": {key: {"enum": list(values)} for key, values in marker.params.items()}}
+    if marker.params:
+        schema["required"] = list(marker.params)
+    return schema
 
 
 def _extension_slug(uri: str) -> str:
@@ -1208,7 +1280,7 @@ def _discover_extensions(handler: Any) -> list:
     ops_by_uri: dict = {}
     seen_paths: set = set()
     ordered: list = []
-    for attr, descriptor in _marked_members(handler, _EXT_ATTR):
+    for attr, descriptor in [*_marked_members(handler, _EXT_ATTR), *_view_methods(handler)]:
         route_path, http_method = getattr(attr, _EXT_ROUTE_ATTR)
         op = getattr(attr, _EXT_OP_ATTR, None)
         ops = ops_by_uri.setdefault(descriptor.uri, set())
