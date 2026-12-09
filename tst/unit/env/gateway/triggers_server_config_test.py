@@ -92,9 +92,12 @@ async def _settled(engine: TriggerEngine) -> None:
         await asyncio.sleep(0.01)
 
 
+def _servers(event: dict) -> list[dict]:
+    return event["detail"]["servers"] if event["kind"] == "action_ok" else event["servers"]
+
+
 def _outcomes(event: dict) -> list[tuple]:
-    servers = event["detail"]["servers"] if event["kind"] == "action_ok" else event["servers"]
-    return [(s["service"], s["outcome"], s.get("reason")) for s in servers]
+    return [(s["service"], s["outcome"], s.get("reason")) for s in _servers(event)]
 
 
 def _logged(tmp_path) -> list[dict]:
@@ -123,7 +126,8 @@ async def test_a_broadcast_reaches_each_server_advertising_the_extension_and_tol
                 {"service": "shop", "website": True, "outcome": "skipped", "reason": "extension_not_advertised"},
                 {"service": "browser", "outcome": "skipped", "reason": "no_env_card"},
                 {"service": "docs", "website": True, "outcome": "skipped", "reason": "no_env_card"}]
-    assert (event["kind"], event["detail"]["servers"]) == ("action_ok", outcomes)
+    assert event["kind"] == "action_ok"
+    assert event["detail"]["servers"] == outcomes
     assert sorted(host for host, _, _ in servers.calls) == ["chat", "mail"]
     [logged] = _logged(tmp_path)
     assert (logged["trigger_id"], logged["service"], logged["uri"], logged["ok"]) == ("arm", "*", SET_ERRORS, True)
@@ -200,6 +204,27 @@ async def test_a_named_server_that_cannot_take_it_fails_the_action_unless_tolera
     assert (event["kind"], name, outcome) == (("action_ok", service, "skipped") if tolerate else
                                               ("action_failed", service, "failed"))
     assert servers.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card, tolerate, kind, outcome", [
+    (None, True, "action_ok", {"outcome": "skipped", "reason": "no_env_card"}),
+    (_card(), True, "action_ok", {"outcome": "skipped", "reason": "extension_not_advertised"}),
+    (500, True, "action_failed", {"outcome": "failed", "detail": "its card answered HTTP 500"}),
+    (_card(), False, "action_failed", {"outcome": "failed", "detail": f"its card does not advertise {SET_ERRORS!r}"}),
+    (_card(SET_ERRORS), False, "action_ok", {"outcome": "applied"})],
+    ids=["no-card", "unadvertised", "card-error", "failed", "applied"])
+async def test_a_website_s_outcome_marks_it_a_website_whatever_the_outcome(tmp_path, monkeypatch, card, tolerate, kind,
+                                                                          outcome):
+    _Servers(monkeypatch, {"shop": card})
+    gw = _gateway(tmp_path, monkeypatch, {"shop": "shop"}, websites=("shop",))
+    gw._trigger_engine.register(_on_save(_config("shop", tolerate_unadvertised=tolerate)))
+
+    [event] = await _fire(gw)
+
+    assert event["kind"] == kind
+    assert _servers(event) == [{"service": "shop", "website": True, **outcome}]
+    assert [logged["servers"] for logged in _logged(tmp_path)] == [_servers(event)]
 
 
 @pytest.mark.asyncio
