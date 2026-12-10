@@ -43,8 +43,11 @@ CLAUDE_CALLS: Final[list[dict]] = [
     {"prompt_tokens": 13, "completion_tokens": 43, "total_tokens": 56, "cache_creation_input_tokens": 199,
      "cache_read_input_tokens": 10363},
 ]
-# A 100 KB PNG, the signature and zeros, written where read_file reads it.
-SHOT: Final[str] = "{ printf '\\211PNG\\r\\n\\032\\n'; head -c 102400 /dev/zero; } > /tmp/shot.png"
+# A PNG past the harness's 64,000-character cap as base64: its signature and zeros, written where read_file reads it.
+SHOT_PATH: Final[str] = "/tmp/shot.png"
+SHOT_ZEROS: Final[int] = 102400
+SHOT: Final[str] = f"{{ printf '\\211PNG\\r\\n\\032\\n'; head -c {SHOT_ZEROS} /dev/zero; }} > {SHOT_PATH}"
+SHOT_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\n" + bytes(SHOT_ZEROS)
 GPT_CALL: Final[dict] = {"prompt_tokens": 2303, "completion_tokens": 2, "total_tokens": 2305,
                          "prompt_tokens_details": {"cached_tokens": 2048}}
 
@@ -293,7 +296,6 @@ def test_a_run_past_its_timeout_mid_command_leaves_no_process_behind(state, endp
 def test_an_image_a_tool_returns_reaches_the_model_whole_and_the_copy_as_media(state, endpoint):
     """The harness caps a tool's result at 64,000 characters of its JSON, where an image is its base64: an image
     read_file read past about 48 KB reached the model as cut-off base64 text."""
-    image = b"\x89PNG\r\n\x1a\n" + bytes(102400)
     copies = {}
 
     def respond(body):
@@ -301,7 +303,7 @@ def test_an_image_a_tool_returns_reaches_the_model_whole_and_the_copy_as_media(s
         if done == 0:
             return ToolCall("shell", {"command": SHOT})
         if done == 1:
-            return ToolCall("read_file", {"path": "/tmp/shot.png"})
+            return ToolCall("read_file", {"path": SHOT_PATH})
         return Text("done")
 
     endpoint.respond = answer("pong")
@@ -323,10 +325,10 @@ def test_an_image_a_tool_returns_reaches_the_model_whole_and_the_copy_as_media(s
     assert copies["outcome"]["state"] == "completed", copies["outcome"]
     messages = endpoint.completions()[-1].body["messages"]
     tool = [message for message in messages if message["role"] == "tool"][-1]
-    assert len(json.dumps(tool["content"])) < 1000, tool
+    assert SHOT_PATH in tool["content"] and base64.b64encode(SHOT_BYTES[:30]).decode() not in tool["content"], tool
     urls = [part["image_url"]["url"] for message in messages if message["role"] == "user"
             and isinstance(message["content"], list) for part in message["content"] if part["type"] == "image_url"]
-    assert urls == [f"data:image/png;base64,{base64.b64encode(image).decode()}"], [url[:80] for url in urls]
+    assert urls == [f"data:image/png;base64,{base64.b64encode(SHOT_BYTES).decode()}"], [url[:80] for url in urls]
     results = [result for step in copies["document"]["steps"]
                for result in (step.get("observation") or {}).get("results") or ()]
     assert any(part.get("type") == "image" and part["source"]["media_type"] == "image/png"
