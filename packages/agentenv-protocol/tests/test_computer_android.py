@@ -30,11 +30,11 @@ TOP, BOTTOM = (255, 0, 0), (0, 0, 255)
 
 
 class FakeEmulator(pb_grpc.EmulatorControllerServicer):
-    """A portrait screen, red on its top half and blue below, sent bottom row first as the emulator sends it."""
+    """A portrait screen, red on its top half and blue below."""
 
     def __init__(self) -> None:
         self.booted = True
-        self.keyboard = "yes"
+        self.keyboard = "true"
         self.screen_on = True
         self.rotation = pb.Rotation.PORTRAIT
         #: Refuse raw screenshots as an emulator does when the screen hasn't changed.
@@ -58,7 +58,8 @@ class FakeEmulator(pb_grpc.EmulatorControllerServicer):
 
     async def getStatus(self, request, context):
         await self._authorized(context)
-        return pb.EmulatorStatus(version="37.3.10", booted=self.booted, platformConfig={"hw.keyboard": self.keyboard})
+        keyboard = pb.EntryList(entry=[pb.Entry(key="hw.keyboard", value=self.keyboard)])
+        return pb.EmulatorStatus(version="37.3.10", booted=self.booted, hardwareConfig=keyboard)
 
     async def getScreenshot(self, request, context):
         await self._authorized(context)
@@ -73,7 +74,7 @@ class FakeEmulator(pb_grpc.EmulatorControllerServicer):
             return pb.Image(format=fmt, image=png.getvalue())
         if self.unchanged:
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "no new frame")
-        return pb.Image(format=fmt, image=b"".join(reversed(rows)))
+        return pb.Image(format=fmt, image=b"".join(rows))
 
     async def sendTouch(self, request, context):
         await self._authorized(context)
@@ -162,7 +163,7 @@ async def test_ready_needs_the_device_booted(emulator):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version, ok", [("13", False), ("10", False), ("9", True), ("8.1.0", True), (None, False)])
 async def test_an_avd_without_a_hardware_keyboard_fails_for_good_from_android_10(emulator, version, ok):
-    emulator.keyboard = "no"
+    emulator.keyboard = "false"
     d = AndroidDriver(AndroidSettings(), platform=Platform(os="android", version=version, arch="amd64", display="none"))
     [*_, check] = await d.ready_checks()
     assert (check.name, check.ok, check.final) == ("keyboard", ok, not ok)

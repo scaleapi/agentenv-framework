@@ -179,8 +179,7 @@ class AndroidDriver(ComputerDriverEnvironment):
 
     @capture
     async def grab(self) -> Image | PILImage.Image:
-        """The frame at ``_frame_size``, resized when the emulator's scaling kept the aspect to a pixel off it. Its
-        raw rows come bottom first."""
+        """The frame at ``_frame_size``, resized when the emulator's scaling kept the aspect to a pixel off it."""
         size = self._frame_size(await self._screen_size())
         shot = await self._screenshot(*size)
         got = (shot.format.width, shot.format.height)
@@ -190,7 +189,7 @@ class AndroidDriver(ComputerDriverEnvironment):
             frame = PILImage.open(io.BytesIO(shot.image))
         else:
             try:
-                frame = PILImage.frombytes("RGB", got, shot.image).transpose(PILImage.Transpose.FLIP_TOP_BOTTOM)
+                frame = PILImage.frombytes("RGB", got, shot.image)
             except ValueError:
                 raise DeviceUnavailable(f"the emulator sent {len(shot.image)} bytes, not a {got[0]}x{got[1]} RGB "
                                         "frame") from None
@@ -203,7 +202,8 @@ class AndroidDriver(ComputerDriverEnvironment):
             return [ReadyCheck("grpc", False, e.message)]
         major = (self.platform.version or "").split(".")[0]
         older = major.isdigit() and int(major) < self.KEYBOARD_REQUIRED_FROM
-        keyboard = status.platformConfig.get("hw.keyboard", "yes") != "no" or older
+        hardware = {entry.key: entry.value for entry in status.hardwareConfig.entry}
+        keyboard = hardware.get("hw.keyboard", "true") not in ("false", "no") or older
         return [ReadyCheck("grpc", True, f"emulator {status.version}"),
                 ReadyCheck("booted", status.booted, "booted" if status.booted else "still booting"),
                 ReadyCheck("keyboard", keyboard, "hw.keyboard" if keyboard else
