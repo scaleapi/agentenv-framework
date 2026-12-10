@@ -17,6 +17,7 @@ import kotlin.math.sin
 private const val TAG = "agentenv-latency"
 private const val SPIN_PERIOD_MS = 1000.0
 private const val SPINNER_RADIUS = 120f
+private const val SPINNER_WIDTH = 24f
 
 class LatencyActivity : Activity() {
     override fun onCreate(state: Bundle?) {
@@ -27,7 +28,7 @@ class LatencyActivity : Activity() {
 
 private class Patch(context: Context) : View(context) {
     private var lit = false
-    private val spinner = Paint().apply { color = Color.GRAY; strokeWidth = 24f }
+    private val spinner = Paint().apply { color = Color.GRAY; strokeWidth = SPINNER_WIDTH }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()

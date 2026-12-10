@@ -14,12 +14,14 @@ import java.io.DataOutputStream
 
 private const val SOCKET = "agentenv-helper"
 private const val MAX_TEXT_BYTES = 1 shl 20
+private const val READ_TIMEOUT_MS = 10_000
 private val TRUSTED_UIDS = setOf(0, 2000)
 
 class HelperIme : InputMethodService() {
     private val keys = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
     private lateinit var server: LocalServerSocket
     @Volatile private var closed = false
+    @Volatile private var active: LocalSocket? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -30,6 +32,7 @@ class HelperIme : InputMethodService() {
     override fun onDestroy() {
         closed = true
         runCatching { LocalSocket().use { it.connect(LocalSocketAddress(SOCKET)) } }
+        active?.let { runCatching { it.shutdownInput(); it.close() } }
         server.close()
         super.onDestroy()
     }
@@ -40,9 +43,12 @@ class HelperIme : InputMethodService() {
         while (!closed) {
             val client = runCatching { server.accept() }.getOrNull() ?: return
             client.use {
+                active = it
+                it.soTimeout = READ_TIMEOUT_MS
                 if (!closed && it.peerCredentials.uid in TRUSTED_UIDS) {
                     runCatching { answer(it) }.onFailure { e -> Log.w(SOCKET, "request failed", e) }
                 }
+                active = null
             }
         }
     }
