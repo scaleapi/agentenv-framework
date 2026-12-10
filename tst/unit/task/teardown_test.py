@@ -437,6 +437,31 @@ def test_a_steps_teardown_with_nothing_added_takes_nothing_down(terminated, drai
     close_deployed.assert_not_awaited()
 
 
+def test_cancelling_a_steps_teardown_while_it_drains_leaves_only_what_the_step_added(terminated, monkeypatch):
+    draining = asyncio.Event()
+
+    async def drain_all(namespaces, *, within):
+        draining.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(teardown, "drain_all", drain_all)
+    box = DeployedSandbox(sandbox_name="box", sandbox_id="sb-box", sandbox_mode="vm", sandbox_type="modal")
+    before = TaskStepContext(deployed_sandboxes=[box])
+    after = TaskStepContext(deployed_sandboxes=[
+        box, DeployedSandbox(sandbox_name="new", sandbox_id="sb-new", sandbox_mode="vm", sandbox_type="modal")])
+
+    async def cancelled_while_draining():
+        running = asyncio.ensure_future(teardown_added(before, after))
+        await draining.wait()
+        running.cancel()
+        return await running
+
+    report = asyncio.run(cancelled_while_draining())
+
+    assert report == TeardownReport(left=(RecordedSandbox("sb-new", "modal", "sandbox"),))
+    assert terminated == []
+
+
 def test_a_steps_teardown_does_not_close_an_env_it_added_on_a_gateway_from_before(terminated, monkeypatch):
     close_deployed = AsyncMock()
     monkeypatch.setattr(teardown, "close_deployed", close_deployed)
