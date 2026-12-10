@@ -4,6 +4,7 @@ a VM resolves them only as it writes the compose file, and no error or log holds
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from types import SimpleNamespace
@@ -33,14 +34,18 @@ IMAGE = DockerImageArtifact(id="tickets-image", description="d", image_name="tic
                             tar_gz_object_url="s3://bucket/image.tar.gz")
 BROWSER_IMAGE = DockerImageArtifact(id="browser-image", description="d", image_name="browser-server",
                                     tar_gz_object_url="s3://bucket/browser.tar.gz")
-NOTES_IMAGE = DockerImageArtifact(id="notes-image", description="d", image_name="notes-server",
-                                  tar_gz_object_url="s3://bucket/notes.tar.gz")
 
 
 def _tickets(**overrides) -> MCPServerEnv:
     fields = dict(id="tickets", version=1, docker_image_artifact=IMAGE, environment_name="tickets", settings=SETTINGS,
                   secret_settings=["TICKETS_API_KEY"])
     return MCPServerEnv(**{**fields, **overrides})
+
+
+def _without_settings(name: str) -> MCPServerEnv:
+    image = DockerImageArtifact(id=f"{name}-image", description="d", image_name=f"{name}-server",
+                                tar_gz_object_url=f"s3://bucket/{name}.tar.gz")
+    return MCPServerEnv(id=name, version=1, docker_image_artifact=image, environment_name=name)
 
 
 def test_an_mcp_server_env_keeps_its_settings_as_references_in_its_record_and_its_env_toml(monkeypatch):
@@ -138,8 +143,7 @@ async def _deploy_on_a_vm(env: Env, sandbox: LocalSandbox, website_browser: MCPS
 @pytest.mark.parametrize(("deployed", "servers"), [
     (_tickets, {"tickets"}),
     (lambda: MultiEnv(id="suite", version=1, mcp_server_envs=[
-        _tickets(), MCPServerEnv(id="notes", version=1, docker_image_artifact=NOTES_IMAGE, environment_name="notes")]),
-     {"tickets", "notes"}),
+        _without_settings("notes"), _tickets(), _without_settings("files")]), {"notes", "tickets", "files"}),
 ], ids=["mcp-server", "multi-env"])
 @pytest.mark.asyncio
 async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_environment_and_logs_no_secret(
@@ -157,8 +161,8 @@ async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_enviro
     assert {name: environment[name].replace("$$", "$") for name in SETTINGS} == {
         "TICKETS_API_KEY": SECRET, "TICKETS_REGION": f"eu-{MARK}", "TICKETS_PAGE_SIZE": "50", "TICKETS_DRY_RUN": "true"}
     assert "$" not in environment["TICKETS_API_KEY"].replace("$$", "")
-    others = [item for name, service in services.items() if name != "tickets" for item in service.get("environment", [])]
-    assert not [item for item in others if "TICKETS_" in item or MARK in item]
+    others = {name: json.dumps(service) for name, service in services.items() if name != "tickets"}
+    assert not [name for name, service in others.items() if "TICKETS_" in service or MARK in service]
     assert "TICKETS_" not in caplog.text and MARK not in caplog.text and "LocalSandbox exec" in caplog.text
     assert local_vm.argvs and not any(MARK in arg for argv in local_vm.argvs for arg in argv)
 
