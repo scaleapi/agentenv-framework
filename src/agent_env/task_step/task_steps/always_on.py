@@ -72,7 +72,8 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   the run ended for whoever reports early ends: ``failed_turns``, ``counts["failed_turns"]`` and
   ``counts["failed_turn_kinds"]`` (each failure by its ``error_code``, else its ``error_type``), and
   ``reached_scheduled_end`` (``SCHEDULED_ENDS``). A turn that failed for an infrastructure reason, its agent's
-  ``error_type`` being ``infra_error`` or the agent having stopped answering (its sandbox died), is not the agent's
+  ``error_type`` being ``infra_error`` or the agent having stopped answering (its sandbox died: given up on mid-turn,
+  or out of time with its last request to the agent unanswered, ``_heard``), is not the agent's
   failure: the run is recorded the same way, with end reason agent_turn_infra_error and the turn's ``error_code``, and
   then the step fails with ``AgentTurnInfraError``, so a ``retry_config`` can redo it. A verifier reaches such a run
   only when the task goes on past the failed step (its ``fail_task_on_error`` off), and then leaves it ungraded, never
@@ -84,7 +85,9 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   canceled, the step waits ``CUT_OFF_GRACE_SECONDS`` more, the task's clock frozen, before it reads the turn's app
   changes and takes its messages, so a tool call the turn still had under way counts in the cut-off wake. An agent
   reports a task canceled before its cleanup ends, so a call landing after the grace is not stopped. A turn the agent
-  can't confirm canceled ends the run as before. The next wake opens with a note that the last turn was cut off
+  can't confirm canceled ends the run as before: as an infrastructure failure when nothing the stop sent was answered.
+  One that ran out of time as its agent went quiet is still asked to stop, and cut off when it answers. The next wake
+  opens with a note that the last turn was cut off
   (``CUT_OFF_TEXT``). Each cut-off is in the timeline (``wake_cut_off``, and ``cut_off`` on the turn's end), the run's
   record (``cut_off_wakes``) and what the judge reads. A turn that fails for any other reason (an agent crash, a
   protocol error) is a failed turn as above, and one that failed for an infrastructure reason fails the step. Off, a
@@ -561,6 +564,8 @@ class _Run:
         self.undo: list[tuple[str, Any]] = []  # (what, coroutine function): the gateway settings to put back at the end
         self.rules_in_system_prompt = False   # whether the agent took the rules in its system prompt
         self.turn_task_id: Optional[str] = None  # the agent's A2A task for the turn in progress, once it accepted it
+        # What the turn in progress heard from the agent, for one on a sandbox: whether its last request was answered.
+        self.turn_contact: Optional[protocol.AgentContact] = None
         self.max_turns: Optional[int] = None     # the tool-call limit the agent was given, when the step set one
         self.cut_offs: list[dict] = []           # turns that ended at a limit with continue_after_wake_limit on
         self.cut_off_notice: Optional[dict] = None  # the last of them, until the next wake tells the agent
@@ -843,9 +848,12 @@ class _Run:
     async def _agent_turn(self, parts: list[dict], msg_id: str, record) -> AgentTurn:
         """One turn of the agent on ``parts``: the task's clock runs at its rate while the agent works, and is frozen
         again after. The turn's usage is recorded as its reply arrives, before the clock is frozen. The agent's task id
-        for the turn is ``turn_task_id`` once it accepts the message."""
+        for the turn is ``turn_task_id`` once it accepts the message, and what the turn heard from an agent on a
+        sandbox ``turn_contact``."""
         step = self.step
         self.turn_task_id = None
+        sandbox_id = getattr(self.agent, "sandbox_id", None)
+        self.turn_contact = protocol.AgentContact(sandbox_id) if sandbox_id else None
 
         def accepted(task_id: str) -> None:
             self.turn_task_id = task_id
@@ -857,7 +865,7 @@ class _Run:
                 send_and_wait(self.target_url, parts, agent=self.agent, message_id=msg_id,
                               context_id=self.solver_context_id, timeout_seconds=step.timeout_seconds,
                               poll_interval_seconds=step.poll_interval_seconds, before_send=record,
-                              on_sent=accepted),
+                              on_sent=accepted, contact=self.turn_contact),
                 step.timeout_seconds + TURN_GRACE_SECONDS)
         except (TimeoutError, asyncio.CancelledError):
             self.usage.cut_off(ModelRole.SOLVER)
@@ -872,9 +880,11 @@ class _Run:
         """A turn that ran out of time, with continue_after_wake_limit on: its A2A task as the agent confirms it ended
         (``_stop_turn``), once CUT_OFF_GRACE_SECONDS more have passed, so what the turn still had under way lands
         before the wake reads its changes and messages. None, so the run ends as an error, with the setting off, for
-        an agent that stopped answering (its sandbox died, which is not the time limit), or when the stop can't be
-        confirmed."""
-        if not self.step.continue_after_wake_limit or isinstance(error, protocol.AgentUnreachableError):
+        an agent given up on before its time ran out (its sandbox died, which is not the time limit), or when the stop
+        can't be confirmed. One whose time ran out as it went quiet is still asked to stop: an agent that answers was
+        only out of reach for a moment, and its turn is cut off at the time limit like any other."""
+        if not self.step.continue_after_wake_limit or (
+                isinstance(error, protocol.AgentUnreachableError) and not error.out_of_time):
             return None
         ended = await self._stop_turn()
         if ended is not None:
@@ -885,14 +895,16 @@ class _Run:
         """Stop a turn cut off at its time limit before the run goes on: ask the agent to cancel its task (A2A
         tasks/cancel) and wait, up to STOP_TURN_SECONDS, for the agent to report the task ended. The task as it ended
         (canceled, or failed or completed when it ended on its own just then); None when that can't be confirmed: no
-        task was ever accepted, or the agent doesn't answer in time."""
+        task was ever accepted, or the agent doesn't answer in time. Whether it answered at all is kept in
+        ``turn_contact``."""
         task_id = self.turn_task_id
         if task_id is None:
             return None
+        contact = {"contact": self.turn_contact} if self.turn_contact is not None else {}
         try:
             async with asyncio.timeout(STOP_TURN_SECONDS):
-                await protocol.cancel_a2a_task(self.target_url, task_id)
-                ended = await protocol.poll_a2a_task(self.target_url, task_id, STOP_TURN_SECONDS, 1)
+                await protocol.cancel_a2a_task(self.target_url, task_id, **contact)
+                ended = await protocol.poll_a2a_task(self.target_url, task_id, STOP_TURN_SECONDS, 1, **contact)
         except Exception as e:
             logger.warning(f"always_on: wake {self.wakes}: could not confirm the agent stopped its cut-off turn "
                            f"(task {task_id}): {type(e).__name__}: {e}")
@@ -1579,11 +1591,12 @@ class _Run:
         except TimeoutError as e:
             ended = await self._stopped_at_time_limit(e)
             if ended is None:
-                state = self._no_answer(e, "wake")
+                state = self._no_answer(self._heard(e), "wake")
                 self.log("agent_turn_end", n=self.wakes, state=state, real_seconds=round(time.time() - t, 1),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
-            turn, stopped = self._stopped_turn(ended, f"agent turn timed out after {step.timeout_seconds}s: {e}")
+            turn, stopped = self._stopped_turn(ended, f"agent turn timed out after {step.timeout_seconds}s"
+                                                      f"{_timed_out_detail(e)}")
         task_id, state, term = turn.task_id, turn.state, turn.reply
         if term.tool_call_count is not None:
             self.tool_calls = (self.tool_calls or 0) + term.tool_call_count
@@ -1703,12 +1716,13 @@ class _Run:
         except TimeoutError as e:
             ended = await self._stopped_at_time_limit(e)
             if ended is None:
-                state = self._no_answer(e, "nudge")
+                state = self._no_answer(self._heard(e), "nudge")
                 self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
                          state=state, outcome=state, real_seconds=round(time.time() - t, 1),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
-            turn, stopped = self._stopped_turn(ended, f"agent nudge turn timed out after {step.timeout_seconds}s: {e}")
+            turn, stopped = self._stopped_turn(ended, f"agent nudge turn timed out after {step.timeout_seconds}s"
+                                                      f"{_timed_out_detail(e)}")
         task_id, state, term = turn.task_id, turn.state, turn.reply
         if term.tool_call_count is not None:
             self.tool_calls = (self.tool_calls or 0) + term.tool_call_count
@@ -1845,11 +1859,26 @@ class _Run:
         self.end_reason = (AGENT_TURN_INFRA_ERROR if error_type == INFRA_ERROR
                            else "agent_turn_timeout" if error_type == "agent_turn_timeout" else "agent_turn_failed")
 
+    def _heard(self, error: TimeoutError) -> TimeoutError:
+        """``error``, for a turn the agent never answered, as what the turn heard of the agent has it: one given up on
+        before its time ran out, or with no sandbox to hear from, as raised. One whose time ran out (agent-env's limit
+        for the turn, or the step's own cut-off past it) stopped answering when its last request to the agent, a poll
+        or the stop's cancel or polls (``_stop_turn``), got no answer: its sandbox may have died with the turn still
+        under way, which says nothing of the agent's work. It timed out when that request was answered."""
+        contact = self.turn_contact
+        if contact is None or (isinstance(error, protocol.AgentUnreachableError) and not error.out_of_time):
+            return error
+        if contact.unanswered:
+            return contact.unreachable(f" before its {self.step.timeout_seconds}s ran out", out_of_time=True)
+        if isinstance(error, protocol.AgentUnreachableError):  # quiet as its time ran out, but it answered since
+            return TimeoutError(f"A2A task {self.turn_task_id} did not complete within {self.step.timeout_seconds}s")
+        return error
+
     def _no_answer(self, error: TimeoutError, turn: str) -> str:
         """A turn (``turn``: "wake" or "nudge") the agent never answered, which ends the run: one that stopped
-        answering (its sandbox died) failed for an infrastructure reason; else agent-env gave up waiting on it
-        (agent_turn_timeout). That one is the agent's failure, judged, but unlike a failed turn it ends the run rather
-        than its wake: no terminal state says the turn stopped, so it may still be running in its session and its
+        answering (its sandbox died, ``_heard``) failed for an infrastructure reason; else agent-env gave up waiting
+        on it (agent_turn_timeout). That one is the agent's failure, judged, but unlike a failed turn it ends the run
+        rather than its wake: no terminal state says the turn stopped, so it may still be running in its session and its
         world, and a next wake would share both with it, its tool calls and app changes landing in another wake's
         record. Only continue_after_wake_limit cancels such a turn and goes on once the agent confirms it stopped
         (``_stopped_at_time_limit``). The state the timeline records it in."""
@@ -2422,6 +2451,12 @@ def _timed_out(task_id: Optional[str], error: str) -> AgentTurn:
     message = {"parts": [{"kind": "data", "data": {"error_message": error}}]}
     return AgentTurn(task_id=task_id or "", task={"status": {"state": "timeout", "message": message}},
                      reply=protocol.TerminalResponse.from_message(message))
+
+
+def _timed_out_detail(error: TimeoutError) -> str:
+    """What follows "timed out after Ns" for a turn stopped at its time limit: ``error``, unless it says the agent had
+    gone quiet, which its answering the stop took back."""
+    return "" if isinstance(error, protocol.AgentUnreachableError) else f": {error}"
 
 
 def _duration(seconds: float) -> str:

@@ -16,6 +16,7 @@ from starlette.testclient import TestClient
 from agent_env.a2a_agent import protocol
 from agent_env.a2a_agent.protocol import (
     UNREACHABLE_AFTER_SECONDS,
+    AgentContact,
     AgentUnreachableError,
     TerminalResponse,
     extract_terminal_response,
@@ -437,6 +438,76 @@ async def test_an_agent_answering_with_errors_is_waited_on_until_the_timeout(mon
 
     assert not isinstance(raised.value, AgentUnreachableError)
     assert agent.now >= 600
+
+
+def _quiet_from(seconds, cancel=None):
+    """An agent working until ``seconds`` in, refusing every poll after; ``cancel`` answers its tasks/cancel (default:
+    refused too, as a dead sandbox's)."""
+    def answer(method, request, agent):
+        if method == "tasks/cancel":
+            return (cancel or _refused)(request, agent)
+        return _task("working") if agent.now < seconds else _refused(request, agent)
+    return answer
+
+
+@pytest.mark.asyncio
+async def test_an_agent_that_goes_quiet_too_late_to_be_given_up_on_is_unreachable_when_its_time_runs_out(monkeypatch):
+    agent = _Agent(monkeypatch, _quiet_from(580))
+    contact = AgentContact("sb-1")
+
+    with pytest.raises(AgentUnreachableError,
+                       match=r"The agent on sandbox sb-1 stopped answering before its 600s ran out: \d+ requests in a "
+                             r"row over \d+s got no reply \(last: ConnectError") as raised:
+        await poll_a2a_task("http://agent", "t-1", 600, 2, contact=contact)
+
+    assert raised.value.out_of_time
+    assert agent.now >= 600 and agent.calls[-1] == "tasks/cancel"
+    assert contact.unanswered >= 2  # the caller's record says so too
+
+
+@pytest.mark.asyncio
+async def test_an_agent_quiet_as_its_time_runs_out_that_answers_the_cancel_times_out(monkeypatch):
+    _Agent(monkeypatch, _quiet_from(580, cancel=lambda request, agent: _task("canceled")))
+    contact = AgentContact("sb-1")
+
+    with pytest.raises(TimeoutError, match="did not complete within 600s") as raised:
+        await poll_a2a_task("http://agent", "t-1", 600, 2, contact=contact)
+
+    assert type(raised.value) is TimeoutError and contact.unanswered == 0
+
+
+@pytest.mark.asyncio
+async def test_an_agent_that_answers_until_its_time_runs_out_but_not_the_cancel_is_unreachable(monkeypatch):
+    _Agent(monkeypatch, _quiet_from(10_000))
+
+    with pytest.raises(AgentUnreachableError, match="stopped answering before its 60s ran out: 1 request in a row"):
+        await poll_a2a_task("http://agent", "t-1", 60, 2, sandbox_id="sb-1")
+
+
+@pytest.mark.asyncio
+async def test_a_poll_counts_from_what_its_caller_last_heard(monkeypatch):
+    """A caller already gone unanswered (a cancel, say) hands the poll its count: the silence runs on from there."""
+    agent = _Agent(monkeypatch, lambda method, request, agent: _refused(request, agent))
+    contact = AgentContact("sb-1")
+    contact.missed("ConnectError")
+    contact.missed("ConnectError")
+
+    with pytest.raises(AgentUnreachableError, match=r"stopped answering: 3 requests in a row"):
+        await poll_a2a_task("http://agent", "t-1", 1200, 60, contact=contact)
+
+    assert agent.calls.count("tasks/get") == 1
+
+
+def test_a_proxy_status_is_no_answer_and_any_other_is_one():
+    contact = AgentContact("sb-1")
+    request = httpx.Request("POST", "http://agent/a2a")
+    for status in (502, 503, 504):
+        contact.heard(httpx.Response(status, request=request))
+    assert (contact.unanswered, contact.last_failure) == (3, "HTTP 504")
+    contact.heard(httpx.Response(500, request=request))
+    assert contact.unanswered == 0
+    contact.failed(httpx.ConnectTimeout("", request=request))
+    assert (contact.unanswered, contact.last_failure) == (1, "ConnectTimeout")
 
 
 @pytest.mark.asyncio

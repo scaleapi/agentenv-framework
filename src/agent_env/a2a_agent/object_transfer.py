@@ -409,6 +409,7 @@ async def send_and_wait(
     before_send: Callable[[], None] | None = None,
     on_sent: Callable[[str], None] | None = None,
     shareable: Collection[str] | None = None,
+    contact: protocol.AgentContact | None = None,
 ) -> AgentTurn:
     """Send ``parts`` to the A2A peer at ``a2a_url`` and wait for its task to end, returning the turn with its
     reply and the reply's usage. A peer that is an ``agent`` agent-env deployed is sent each file part a configured store
@@ -416,7 +417,8 @@ async def send_and_wait(
     other peer, such as a human's hub, reads the store itself and is sent the parts as they are.
     ``before_send`` runs once the parts are ready, just before the message goes out, and ``on_sent`` with the
     peer's task id once it is accepted. An ``agent``'s sandbox is watched while it works, so one that dies is
-    given up on (``poll_a2a_task``)."""
+    given up on (``poll_a2a_task``); ``contact``, the caller's record of what it heard from the agent, is kept
+    current as it is, so a caller whose own timer ends the turn can tell whether the agent was still answering."""
     sending = (
         readable_parts(
             parts, a2a_url=a2a_url, card=agent.a2a_card, sandbox_type=agent.sandbox_type,
@@ -429,11 +431,14 @@ async def send_and_wait(
         if before_send is not None:
             before_send()
         task_id, _ = await protocol.send_a2a_message(a2a_url, sent, message_id, context_id, timeout_seconds)
+        if contact is not None:
+            contact.answered()  # it took the message
         if on_sent is not None:
             on_sent(task_id)
         task = await protocol.poll_a2a_task(
             a2a_url, task_id, timeout_seconds, poll_interval_seconds,
             sandbox_id=agent.sandbox_id if agent is not None else None,
+            **({"contact": contact} if contact is not None else {}),
         )
     message = (task.get("status") or {}).get("message") or {}
     return AgentTurn(task_id=task_id, task=task, reply=protocol.TerminalResponse.from_message(message))

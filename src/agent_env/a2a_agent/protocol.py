@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any, Optional
 
 import httpx
@@ -38,7 +38,54 @@ _WOKEN_FOR_SECONDS = 2.0
 
 class AgentUnreachableError(TimeoutError):
     """The agent stopped answering, as one whose sandbox died does. A ``TimeoutError``, so whatever handles an
-    agent running out of time handles this the same way, only sooner."""
+    agent running out of time handles this the same way, only sooner. ``out_of_time`` marks one whose time ran out
+    while it wasn't answering, rather than one given up on before then."""
+
+    def __init__(self, message: str, *, out_of_time: bool = False) -> None:
+        super().__init__(message)
+        self.out_of_time = out_of_time
+
+
+@dataclass
+class AgentContact:
+    """What a turn has heard from the agent on sandbox ``sandbox_id``: when it last answered a request
+    (``answered_at``, on ``time.monotonic``), and how many requests in a row since got no answer (``unanswered``),
+    the last of them failing with ``last_failure``. A request the agent didn't answer is one that failed on its way
+    (a connect error, a timeout) or got a status a proxy in front of it gives when it can't reach it; any other
+    answer, an error included, is the agent answering. Whoever polls or cancels the turn's task with it keeps it
+    current, so whoever gave up on the turn can tell whether its last request reached the agent."""
+
+    sandbox_id: str
+    answered_at: float = field(default_factory=lambda: time.monotonic())
+    unanswered: int = 0
+    last_failure: str = ""
+
+    def answered(self) -> None:
+        self.answered_at, self.unanswered = time.monotonic(), 0
+
+    def missed(self, failure: str) -> None:
+        self.unanswered, self.last_failure = self.unanswered + 1, failure
+
+    def heard(self, response: httpx.Response) -> None:
+        """Count ``response``: a gateway status is no answer, any other one is."""
+        if response.status_code in _GATEWAY_STATUSES:
+            self.missed(f"HTTP {response.status_code}")
+        else:
+            self.answered()
+
+    def failed(self, error: httpx.HTTPError) -> None:
+        """Count a request that failed on its way with ``error``."""
+        self.missed(f"{type(error).__name__}: {error}" if str(error) else type(error).__name__)
+
+    def silent_seconds(self) -> float:
+        return time.monotonic() - self.answered_at
+
+    def unreachable(self, when: str = "", *, out_of_time: bool = False) -> AgentUnreachableError:
+        """The error naming the agent's sandbox and its silence; ``when`` follows "stopped answering"."""
+        return AgentUnreachableError(
+            f"The agent on sandbox {self.sandbox_id} stopped answering{when}: {self.unanswered} "
+            f"request{'' if self.unanswered == 1 else 's'} in a row over {self.silent_seconds():.0f}s got no reply "
+            f"(last: {self.last_failure})", out_of_time=out_of_time)
 
 
 _ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -165,17 +212,23 @@ async def poll_a2a_task(
     poll_interval_seconds: int = 10,
     *,
     sandbox_id: Optional[str] = None,
+    contact: Optional[AgentContact] = None,
 ) -> dict:
     """POST /a2a tasks/get until the task reaches a terminal state, and return it. ``wake_poll(task_id)`` has it ask
     at once rather than at its next interval.
 
-    Out of time, it raises ``TimeoutError``. ``sandbox_id`` names the sandbox the agent runs on: then it raises
+    Out of time, it raises ``TimeoutError``. ``sandbox_id`` names the sandbox the agent runs on (or ``contact``,
+    the caller's record of what it heard from the agent, which the poll keeps current): then it raises
     ``AgentUnreachableError``, naming it, once the agent has gone UNREACHABLE_AFTER_SECONDS without answering,
-    rather than waiting out the timeout. Either way it first asks the agent to cancel the task, so an agent still
-    working on it stops."""
+    rather than waiting out the timeout; and out of time, it raises one too (``out_of_time``) when its last request
+    to the agent got no answer, as the agent hadn't gone quiet for long enough to be given up on, but its time ran out
+    with nothing saying it was still at work. Either way it first asks the agent to cancel the task, so an agent
+    still working on it stops."""
+    if contact is None and sandbox_id is not None:
+        contact = AgentContact(sandbox_id)
     woken = _polls.setdefault(task_id, asyncio.Event())
     try:
-        return await _poll(a2a_url, task_id, timeout_seconds, poll_interval_seconds, sandbox_id, woken)
+        return await _poll(a2a_url, task_id, timeout_seconds, poll_interval_seconds, contact, woken)
     finally:
         if _polls.get(task_id) is woken:
             del _polls[task_id]
@@ -188,12 +241,12 @@ def wake_poll(task_id: str) -> None:
 
 
 async def _poll(
-    a2a_url: str, task_id: str, timeout_seconds: int, poll_interval_seconds: int, sandbox_id: Optional[str],
+    a2a_url: str, task_id: str, timeout_seconds: int, poll_interval_seconds: int, contact: Optional[AgentContact],
     woken: asyncio.Event,
 ) -> dict:
     deadline = time.monotonic() + timeout_seconds
     consecutive_failures = 0
-    answered_at, unanswered, last_failure = time.monotonic(), 0, ""
+    heard = contact or AgentContact("")  # without a sandbox the agent's silence is only waited out, never named
     quick_until = 0.0
     while time.monotonic() < deadline:
         backoff = min(poll_interval_seconds + consecutive_failures * 5, 60)
@@ -215,16 +268,13 @@ async def _poll(
                 raise
             consecutive_failures += 1
             logger.warning(f"A2A poll got {e.response.status_code} (consec={consecutive_failures}, will retry)")
-            if e.response.status_code in _GATEWAY_STATUSES:
-                unanswered, last_failure = unanswered + 1, f"HTTP {e.response.status_code}"
-            else:
-                answered_at, unanswered = time.monotonic(), 0
+            heard.heard(e.response)
         except httpx.HTTPError as e:
             consecutive_failures += 1
             logger.warning(f"A2A poll failed (consec={consecutive_failures}, will retry): {type(e).__name__}: {e}")
-            unanswered, last_failure = unanswered + 1, f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            heard.failed(e)
         else:
-            answered_at, unanswered = time.monotonic(), 0
+            heard.answered()
             if "error" in data:
                 consecutive_failures += 1
                 logger.warning(f"A2A poll returned error (consec={consecutive_failures}, will retry): {data['error']}")
@@ -233,14 +283,15 @@ async def _poll(
             if data["result"]["status"]["state"] in _TERMINAL_TASK_STATES:
                 return data["result"]
             continue
-        silent = time.monotonic() - answered_at
-        if sandbox_id is not None and unanswered >= _UNREACHABLE_MIN_POLLS and silent >= UNREACHABLE_AFTER_SECONDS:
+        if (contact is not None and contact.unanswered >= _UNREACHABLE_MIN_POLLS
+                and contact.silent_seconds() >= UNREACHABLE_AFTER_SECONDS):
+            error = contact.unreachable()  # given up on: an answer to the cancel doesn't take that back
             await cancel_a2a_task(a2a_url, task_id)
-            raise AgentUnreachableError(
-                f"The agent on sandbox {sandbox_id} stopped answering: {unanswered} polls in a row over "
-                f"{silent:.0f}s got no reply (last: {last_failure})")
+            raise error
 
-    await cancel_a2a_task(a2a_url, task_id)
+    await cancel_a2a_task(a2a_url, task_id, contact=contact)
+    if contact is not None and contact.unanswered:
+        raise contact.unreachable(f" before its {timeout_seconds}s ran out", out_of_time=True)
     raise TimeoutError(f"A2A task {task_id} did not complete within {timeout_seconds}s")
 
 
@@ -253,15 +304,23 @@ async def _nap(woken: asyncio.Event, seconds: float) -> bool:
     return False
 
 
-async def cancel_a2a_task(a2a_url: str, task_id: str) -> None:
+async def cancel_a2a_task(a2a_url: str, task_id: str, *, contact: Optional[AgentContact] = None) -> None:
     """POST /a2a tasks/cancel, so the agent stops working on ``task_id``. Best effort: an agent that can't be
-    reached, or won't cancel, is only logged."""
+    reached, or won't cancel, is only logged. ``contact``, when given, counts whether the agent answered."""
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.post(f"{a2a_url}/a2a", json={
                 "jsonrpc": "2.0", "id": "cancel", "method": "tasks/cancel",
                 "params": {"id": task_id},
             }, timeout=_CANCEL_TIMEOUT_SECONDS)
+    except httpx.HTTPError as e:
+        if contact is not None:
+            contact.failed(e)
+        logger.warning(f"Couldn't cancel A2A task {task_id}: {type(e).__name__}: {e}")
+        return
+    if contact is not None:
+        contact.heard(resp)
+    try:
         resp.raise_for_status()
         error = resp.json().get("error")
     except (httpx.HTTPError, ValueError) as e:

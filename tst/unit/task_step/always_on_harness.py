@@ -121,6 +121,8 @@ class Rig:
         self.agent_tasks: dict[str, tuple[asyncio.Task, Slow]] = {}
         self.cancels: list[str] = []
         self.canceled: set[str] = set()  # the tasks the agent canceled, so A2A reads them canceled
+        self.contacts: list[Any] = []  # each solver turn's record of what it heard from the agent (None: no sandbox)
+        self.dead = False  # the solver's sandbox died: nothing sent to it is answered (sandbox_dies)
         self._monkeypatch = monkeypatch
         monkeypatch.setattr(ao, "POLL_SECONDS", 0)
         monkeypatch.setattr(ao, "send_and_wait", self._send_and_wait)
@@ -236,6 +238,22 @@ class Rig:
     def schedule(self, note: str, at: str) -> dict:
         return self.gw._notifications.schedule(note, at=at, to=ROLE)
 
+    # ---- the agent's sandbox ---------------------------------------------------------------------------------------
+    def sandbox_dies(self) -> None:
+        """The solver's sandbox dies: the turn's poll just now went unanswered, and so does all the step sends it from
+        here (a cancel, the stop's polls)."""
+        self.dead = True
+        self._unanswered()
+
+    def sandbox_blips(self) -> None:
+        """One poll of the solver's turn goes unanswered; the agent answers again after."""
+        self._unanswered()
+
+    def _unanswered(self) -> None:
+        contact = self.contacts[-1] if self.contacts else None
+        if contact is not None:
+            contact.missed("ConnectTimeout")
+
     async def tools(self, role: str = ROLE) -> set[str]:
         async with self.http() as client:
             r = await client.post("/step", json={"action": "list_tools"}, headers={AGENT_ENV_ROLE_HEADER: role})
@@ -309,6 +327,7 @@ class Rig:
         self.sent.append(texts)
         self.parts.append(list(parts))
         task_id = f"task-{len(self.sent)}"
+        self.contacts.append(kw.get("contact"))
         if kw.get("on_sent"):
             kw["on_sent"](task_id)
         closing = self.agent(len(self.sent), texts, self)  # a TimeoutError it raises is the turn timing out
@@ -332,10 +351,16 @@ class Rig:
             raise
         return slow.then(self) if slow.then else ""
 
-    async def _cancel_a2a_task(self, url: str, task_id: str) -> None:
-        """A2A tasks/cancel: the agent stops the task's work, unless it's one that won't."""
+    async def _cancel_a2a_task(self, url: str, task_id: str, *, contact: Any = None) -> None:
+        """A2A tasks/cancel: the agent stops the task's work, unless it's one that won't, or its sandbox died."""
         assert url == SOLVER, url
         self.cancels.append(task_id)
+        if self.dead:
+            if contact is not None:
+                contact.missed("ConnectTimeout")
+            return
+        if contact is not None:
+            contact.answered()
         work, slow = self.agent_tasks.get(task_id, (None, None))
         if work is not None and slow.stops_on_cancel:
             self.canceled.add(task_id)
@@ -344,7 +369,15 @@ class Rig:
     async def _poll_a2a_task(self, url: str, task_id: str, timeout_seconds: float, poll_interval_seconds: float = 10,
                              **kw) -> dict:
         """A2A tasks/get until the task ends: canceled as soon as the agent canceled it, its work maybe still stopping;
-        else completed once its work is done; TimeoutError past ``timeout_seconds``."""
+        else completed once its work is done; TimeoutError past ``timeout_seconds``, or at once when its sandbox died,
+        which answers nothing."""
+        contact = kw.get("contact")
+        if self.dead:
+            if contact is not None:
+                contact.missed("ConnectTimeout")
+            raise TimeoutError(f"A2A task {task_id} did not complete within {timeout_seconds}s")
+        if contact is not None:
+            contact.answered()
         if task_id in self.canceled:
             ends_as = self.agent_tasks[task_id][1].ends_as
             if ends_as is not None:
