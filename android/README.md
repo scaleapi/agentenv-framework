@@ -2,7 +2,7 @@
 
 | App | Source | What it does |
 |---|---|---|
-| `dev.agentenv.helper` | `src/agent_env/drivers/envs/android/helper/` | A keyboard with no on-screen keys that types what the driver sends it, any text |
+| `dev.agentenv.helper` | `src/agent_env/drivers/android/helper/` | A keyboard with no on-screen keys that types what the driver sends it, any text |
 | `dev.agentenv.latency` | `packages/agentenv-protocol/.../computer/bench/fixtures/android/latency/` | A screen that flips black ⇄ green on each touch or key and logs when it arrived, for `computer.bench` |
 
 Both use only Android's own APIs (no AndroidX) and run on API 33 and later.

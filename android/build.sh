@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-HELPER=src/agent_env/drivers/envs/android/helper/helper.apk
+HELPER=src/agent_env/drivers/android/helper/helper.apk
 LATENCY=packages/agentenv-protocol/src/agentenv_protocol/computer/bench/fixtures/android/latency/latency.apk
 GRADLE=(gradle --no-daemon --no-watch-fs -q assembleRelease)
 if [ "${1:-}" = --write ]; then GRADLE+=(--write-verification-metadata sha256); fi
