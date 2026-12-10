@@ -26,6 +26,7 @@ def _reset_store_singletons() -> None:
                 value()
 
 
+RUN_RECORDS_WAIT_SECONDS = 10
 _STATE_DIR = pytest.StashKey[str]()
 _PACKAGES_DIR = pytest.StashKey[str]()
 _state_home = pytest.MonkeyPatch()
@@ -113,6 +114,16 @@ def fresh_config_document():
     reset_config()
     yield
     reset_config()
+
+
+@pytest.fixture(autouse=True)
+def run_records_written(fresh_config_document):
+    """The run records a test's runs left on the record writers' threads written before the next test, so none lands in
+    a store or a log the next test reads; before the config is reset, which this asks for so that it's torn down after.
+    A process that never imported the writers has none."""
+    yield
+    if writers := sys.modules.get("agent_env.task.record_writer"):
+        writers.flush_run_records(RUN_RECORDS_WAIT_SECONDS)
 
 
 @pytest.fixture(scope="module", autouse=True)

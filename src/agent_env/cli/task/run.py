@@ -15,9 +15,11 @@ from agent_env.bundle.requires import UnmetRequirements
 from agent_env.cli._install_prompt import offer_to_install
 from agent_env.cli.banner import print_banner
 from agent_env.cli.task._checks import runnable_task
+from agent_env.config.model import role_model_overrides
 from agent_env.config.runtime import GATEWAY_OVERRIDE, SERVICE_DB_OVERRIDE, WEBSITE_BROWSER_OVERRIDE
 from agent_env.cli import submitted_runs
 from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
+from agent_env.task_step.task_steps.verifiers.judge_utils import judge_samples as judge_samples_rule
 from agent_env.cli.identity import get_agent_env_client_id
 from agent_env.cli.teardown_output import echo_finish_teardown, echo_teardown, gone
 from agent_env.cli.usage_output import cost_line, sources_line
@@ -105,6 +107,19 @@ def _format_server_config_changes(changes: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _trajectory_turn_label(pr, turn: int | None) -> str:
+    """Which turn a listed trajectory is, since the list skips turns that stored none: "turn k of n", with the wake on
+    an always_on step, whose turns count its nudges too, so turn k needn't be wake k; "last available" for a response
+    url the per-turn list lacks."""
+    if turn is None:
+        return "last available"
+    label = f"turn {turn} of {len(pr.target_agent_per_turn_trajectory_object_urls or [])}"
+    record = next(iter((pr.target_agent_per_turn_trajectories or [])[turn - 1:turn]), None)
+    if record is None or record.get("wake") is None:
+        return label
+    return f"{label} ({'nudge after wake' if record.get('nudge') else 'wake'} {record['wake']})"
+
+
 def _format_prompt_response(pr) -> str:
     indented_response = _indent(pr.response, "    ")
     lines = [
@@ -115,6 +130,9 @@ def _format_prompt_response(pr) -> str:
     ]
     if pr.agent_trajectory_object_url:
         lines.append(f"  agent_trajectory_object_url: {pr.agent_trajectory_object_url}")
+    if len(trajectories := pr.distinct_trajectory_object_urls()) > 1:
+        lines.append(f"  trajectory_object_urls ({len(trajectories)}, in turn order):")
+        lines.extend(f"    - {_trajectory_turn_label(pr, turn)}: {url}" for turn, url in trajectories)
     if pr.agent_trajectory_object_prefix:
         lines.append(f"  agent_trajectory_object_prefix: {pr.agent_trajectory_object_prefix}")
     if pr.agent_trajectory_file_path:
@@ -378,7 +396,7 @@ def _stored(task, context: TaskStepContext) -> str:
 @click.option("--judge-litellm-api-key", default=None, type=str, help="Override LITELLM_API_KEY used by rubrics_verifier judge agents (falls back to --litellm-api-key, then to config secret); a secret:KEY or env:NAME reference is resolved where it is used")
 @click.option("--apply-trajectory-filter/--no-trajectory-filter", "apply_trajectory_filter", default=None, help="Force trajectory filtering on/off for rubrics_verifier (overrides the step's trajectory_filter setting)")
 @click.option("--a2a-agent-id", default=None, type=str,
-              help="Override A2A agent id for deploy_agent steps; a user sim's agent keeps its own")
+              help="Override A2A agent id for deploy_agent and install_agent steps; an agent other than the step's own runs at its latest version, never the step's pinned one (pin it with user_overrides.a2a_agent_version in --context-json); a user sim's agent keeps its own")
 @click.option("--agent-sandbox", default=None,
               help="Override agent sandbox backend(s) for deploy_agent steps; comma-separated for fallback chain (e.g. 'modal,local')")
 @click.option("--env-sandbox", default=None,
@@ -425,14 +443,10 @@ def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, 
         initial_context.metadata.setdefault("user_overrides", {})["apply_trajectory_filter"] = apply_trajectory_filter
     if a2a_agent_id:
         initial_context.metadata.setdefault("user_overrides", {})["a2a_agent_id"] = a2a_agent_id
-    if user_model:
-        initial_context.metadata.setdefault("user_overrides", {})["user_model"] = user_model
-    if judge_model:
-        initial_context.metadata.setdefault("user_overrides", {})["judge_model"] = judge_model
-    if judge_samples:
-        initial_context.metadata.setdefault("user_overrides", {})["judge_samples"] = judge_samples
-    if min_judge_agreement is not None:
-        initial_context.metadata.setdefault("user_overrides", {})["min_judge_agreement"] = min_judge_agreement
+    if models := role_model_overrides(user_model, judge_model):
+        initial_context.metadata.setdefault("user_overrides", {}).update(models)
+    if sampled := judge_samples_rule.overrides(judge_samples, min_judge_agreement):
+        initial_context.metadata.setdefault("user_overrides", {}).update(sampled)
     if agent_sandbox:
         initial_context.metadata.setdefault("user_overrides", {})["agent_sandbox"] = agent_sandbox
     if env_sandbox:

@@ -27,9 +27,9 @@ from agent_env.runner import store as run_store
 from agent_env.runner.runner import RunRecord, RunStatus, run_outcome
 from agent_env.store.routing import namespace_routing, run_scope
 from agent_env.task.episode.proxy import InProcessProxy, ProxyClient, ProxyRefused
-from agent_env.task.store import record_task_cancelled
-from agent_env.task.task import Task, recorded_scores, substitute_seed_in_steps
-from agent_env.task.teardown import teardown_run
+from agent_env.task.result import record_cancelled_run, recorded_scores
+from agent_env.task.task import Task, substitute_seed_in_steps
+from agent_env.task.teardown import attempt_epoch, teardown_run
 from agent_env.task_step.context import DeployedAgent, TaskStepContext
 from agent_env.task_step.task_steps.deploy_agent import _mcp_add_body
 
@@ -260,10 +260,12 @@ class Episode:
         running.set()
         with namespace_routing():
             failure: BaseException | None = None
+            seeing: asyncio.Task[None] | None = None
             try:
                 # Before any await, so start() returns with the run listed; a write that fails is the run's error, and
                 # the finally below still takes the episode out of _live.
                 _record_run(self._task, self.id, self._context.metadata)
+                seeing = asyncio.create_task(self._keep_seen())
                 await self._task.run(context=self._context, instance_id=self.id)
                 self._ran = True
                 self._notify()
@@ -272,6 +274,7 @@ class Episode:
                 raise
             finally:
                 self._tearing_down = True
+                epoch = attempt_epoch(self.id)  # the run's, before anything else could take the instance on
                 try:
                     await self._release_proxies()
                     report = await teardown_run(self._context)
@@ -279,12 +282,31 @@ class Episode:
                         logger.warning("episode %s: %s may still be up", self.id,
                                        [s.sandbox_id for s in report.still_up])
                     if self._abandoned is not None:
-                        await asyncio.to_thread(_record_cancelled, self._task.id, self.id, self._abandoned)
+                        await asyncio.to_thread(_record_cancelled, self._task.id, self.id, self._abandoned,
+                                                self._seeded_steps(), self._context, epoch)
                 finally:
+                    if seeing is not None:
+                        seeing.cancel()
                     try:
                         await asyncio.to_thread(_record_ended, self._task.id, self.id, *self._outcome(failure))
                     finally:
                         del _live[self.id]
+
+    async def _keep_seen(self) -> None:
+        """Mark the run seen as a LocalRunner marks its own, through teardown, so a reconciler on another host leaves
+        it while this process plays it and fails it once it doesn't. A run already ended under it, as a reconciler
+        ends one whose owner looked gone, can't be marked again: the episode plays on and its run stays ended."""
+        while True:
+            await asyncio.sleep(run_store.OWNER_SEEN_SECONDS)
+            try:
+                if not await asyncio.to_thread(_record_seen, self._task.id, self.id):
+                    logger.warning("episode %s: run %s was ended by another process, as a reconciler ends a run whose "
+                                   "owner looks gone; the episode plays on, but its run and instance stay ended",
+                                   self.id, _run_id(self.id))
+                    return
+            except Exception:
+                logger.warning("episode %s: couldn't mark its run seen; trying again in %ss", self.id,
+                               run_store.OWNER_SEEN_SECONDS, exc_info=True)
 
     def _outcome(self, failure: BaseException | None) -> tuple[RunStatus, str | None]:
         """How the run ended, by the rule every runner records a run's end by (``run_outcome``: a step that failed
@@ -405,9 +427,9 @@ def _record_run(task: Task, instance_id: str, metadata: dict[str, Any]) -> None:
     now = datetime.now(timezone.utc).isoformat()
     with run_scope(task.id):
         run_store.insert_run(RunRecord(
-            run_id=_run_id(instance_id), runner="episode", task_id=task.id, task_version=task.version,
+            run_id=_run_id(instance_id), runner=run_store.EPISODE_RUNNER, task_id=task.id, task_version=task.version,
             instance_id=instance_id, status=RunStatus.RUNNING, started_at_utc=now,
-            owner={"host": socket.gethostname(), "pid": os.getpid(), "seen": now},
+            owner={"host": socket.gethostname(), "pid": os.getpid(), "seen": now, run_store.OWNER_RENEWS: True},
             overrides={"metadata": {key: metadata[key] for key in ("episode", "run_group_id", "seed")
                                     if key in metadata}}))
 
@@ -417,12 +439,18 @@ def _record_ended(task_id: str, instance_id: str, status: RunStatus, error: str 
         run_store.mark_terminal(_run_id(instance_id), status, error=error)
 
 
+def _record_seen(task_id: str, instance_id: str) -> bool:
+    with run_scope(task_id):
+        return run_store.see(_run_id(instance_id))
+
+
 def _run_id(instance_id: str) -> str:
     return f"episode-{instance_id}"
 
 
-def _record_cancelled(task_id: str, instance_id: str, reason: str) -> None:
-    """Marked where the run recorded its instance, as ``Task.run`` scopes it: an ``@local`` task's in the local
-    stores."""
+def _record_cancelled(task_id: str, instance_id: str, reason: str, steps: list, context: TaskStepContext,
+                      epoch: int | None) -> None:
+    """Marked, with its result, where the run recorded its instance, as ``Task.run`` scopes it: an ``@local`` task's in
+    the local stores. Both are the run's own, at ``epoch``: a later attempt's stand."""
     with run_scope(task_id):
-        record_task_cancelled(instance_id, reason, Task._utc_now_str())
+        record_cancelled_run(instance_id, reason, Task._utc_now_str(), steps, context, attempt_epoch=epoch)

@@ -26,6 +26,7 @@ from agentenv_protocol.a2a_agent import proxy as proxy_module
 
 import agent_env.task.episode.run as episode_run
 from agent_env.runner import store as run_store
+from agent_env.runner.runner import RunStatus
 from agent_env.config import get_config
 from agent_env.config.runtime import Config
 from agent_env.env.env import DeployedEnv
@@ -471,6 +472,31 @@ async def test_an_episode_is_in_the_run_index_running_then_ended_in_the_group_it
         ("FAILED", "RuntimeError: the env didn't come up")]
     assert all(run.finished_at_utc for run in ended.values())
     assert ended[abandoned].overrides["metadata"].keys() == {"episode"}
+
+
+@pytest.mark.asyncio
+async def test_a_live_episode_keeps_marking_its_run_seen(teardowns, monkeypatch):
+    monkeypatch.setattr(run_store, "OWNER_SEEN_SECONDS", 0.01)
+    episode = await _spec(ITEMS, ALICE, TURN, REPLIES).start()
+    first_seen = run_store.get_run(f"episode-{episode.id}").owner["seen"]
+
+    await _until(lambda: run_store.get_run(f"episode-{episode.id}").owner["seen"] > first_seen)
+    assert run_store.get_run(f"episode-{episode.id}").owner[run_store.OWNER_RENEWS] is True
+
+
+@pytest.mark.asyncio
+async def test_an_episode_whose_run_another_process_ended_warns_once_and_plays_on(teardowns, monkeypatch, caplog):
+    monkeypatch.setattr(run_store, "OWNER_SEEN_SECONDS", 0.01)
+    episode = await _spec(ITEMS, ALICE, TURN, REPLIES).start()
+    run_id = f"episode-{episode.id}"
+    run_store.mark_terminal(run_id, RunStatus.FAILED, error="the process running it is gone, as after a restart")
+
+    await _until(lambda: any(run_id in record.getMessage() for record in caplog.records))
+    await (await episode.next_turn()).end("Added a crate.")
+
+    assert await episode.result() == {"replies": 1.0}
+    assert [record.levelname for record in caplog.records if run_id in record.getMessage()] == ["WARNING"]
+    assert run_store.get_run(run_id).status == RunStatus.FAILED
 
 
 @pytest.mark.asyncio

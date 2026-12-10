@@ -1134,7 +1134,7 @@ def _record_grant(deployed: Optional[DeployedEnv]):
     if deployed is None:
         return protocol_v1.authorized({})
     return protocol_v1.authorized({**{url: deployed.control_headers for url in (deployed.environment_url, gateway_url_of(deployed))},
-                                   **deployed.grants})
+                                   **deployed.control_grants})
 
 
 def _hand_record_to_child_envs(env: MultiEnv, deployed: DeployedEnv) -> None:

@@ -31,6 +31,8 @@ from agentenv_protocol.computer import (
     key_up,
     navigate,
     page_state,
+    phone_button,
+    phone_open,
     pointer_down,
     pointer_move,
     pointer_position,
@@ -44,6 +46,7 @@ from agentenv_protocol.computer import (
 )
 
 LINUX = Platform(os="linux", distribution="ubuntu", version="24.04", arch="amd64", display="x11")
+ANDROID = Platform(os="android", version="13", arch="amd64", display="none")
 BACKGROUND = (255, 255, 255)
 COLOURS = {"left": (255, 0, 0), "right": (0, 0, 255), "middle": (0, 255, 0)}
 
@@ -256,6 +259,25 @@ class MinimalDriver(ComputerDriverEnvironment):
     @press
     def press_keys(self, keys):
         self.screen.log.append(("press", tuple(keys)))
+
+
+class PhoneFake(MinimalDriver):
+    """A phone beside the driver: a portrait touch screen with its own buttons, and a log of the buttons it pressed
+    and what it opened."""
+    screen_kind = "touch"
+    placement = "beside"
+    keys = ("Enter", "Backspace", "Tab")
+
+    def __init__(self) -> None:
+        super().__init__(FakeScreen(360, 800), platform=ANDROID)
+
+    @phone_button
+    async def press_button(self, button):
+        self.screen.log.append(("button", button))
+
+    @phone_open
+    async def open_target(self, target):
+        self.screen.log.append(("open", target))
 
 
 @contextlib.asynccontextmanager

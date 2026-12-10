@@ -1,6 +1,6 @@
 """The header a slot's door takes (``gateway.door``), picked out of what a call is granted.
 
-A slot's grant (``DeployedGatewayEnv.grants``) gives the door's header on every address of the slot, beside the
+A slot's grant (``DeployedGatewayEnv.control_grants``) gives the door's header on every address of the slot, beside the
 control token on the gateway's. A call that today sends no credential sends only the door's header, so the door lets
 it in and the service behind it sees nothing it didn't before; outside a slot that is nothing at all.
 """

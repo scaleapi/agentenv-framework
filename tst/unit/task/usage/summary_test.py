@@ -7,7 +7,7 @@ import json
 import pytest
 
 from agent_env.cli.usage_output import cost_line, sources_line
-from agent_env.task.usage.summary import Bound, summarize
+from agent_env.task.usage.summary import Bound, Share, summarize
 
 
 def _entry(role, model, input_tokens, output_tokens, cost, attempt=0, **more):
@@ -22,6 +22,19 @@ def _shares(summary):
 
 def _bounds(summary):
     return summary.bound, [share.bound for share in summary.shares]
+
+
+def test_an_executor_comes_after_the_judge_and_a_role_an_embedder_names_after_it():
+    summary = summarize([
+        _entry("reviewer", "gpt-4.1-mini", 10, 1, 0.001),
+        _entry("executor", "claude-sonnet-5-5", 20, 2, 0.002, attempt=None, step_id="triggers"),
+        _entry("judge", "gpt-4.1", 30, 3, 0.003),
+        _entry("solver", "gpt-4.1-mini", 50, 5, 0.005),
+    ])
+
+    assert [share.role for share in summary.shares] == ["solver", "judge", "executor", "reviewer"]
+    assert "; executor claude-sonnet-5-5 $0.0020, 20 in, 2 out;" in cost_line(summary)
+    assert summary.attempts == 1
 
 
 def test_a_ledger_is_split_by_role_in_order_then_by_model_and_summed_across_steps():
@@ -87,6 +100,35 @@ def test_a_cost_priced_on_an_assumed_rate_is_at_most_and_with_uncounted_usage_an
         "cost: estimated $0.0004 (solver gpt-4.1-mini estimated $0.0004, 1.1k in, 11 out)")
     assert cost_line(summarize([assumed, _entry("solver", "gpt-4.1-mini", 100, 1, 0.0001, running=True)])) == (
         "cost: estimated $0.0005 (solver gpt-4.1-mini estimated $0.0005, 1.1k in, 11 out, partial)")
+
+
+@pytest.mark.parametrize("low", ["below_context_tier", "default_cache_ttl"])
+def test_a_cost_priced_on_a_rate_that_errs_low_is_at_least_and_with_one_that_errs_high_an_estimate(low):
+    marked = _entry("solver", "m", 1000, 10, 0.004, cost_assumed=[low])
+    summary = summarize([marked, _entry("judge", "j", 100, 1, 0.0001)])
+
+    assert summary.lower_bound and not summary.upper_bound
+    assert _bounds(summary) == (Bound.AT_LEAST, [Bound.AT_LEAST, Bound.EXACT])
+    assert (summary.shares[0].assumed_low, summary.shares[0].assumed) == (True, False)
+    assert cost_line(summary).startswith("cost: at least $0.0041 (solver m at least $0.0040")
+    both = summarize([_entry("solver", "m", 1000, 10, 0.004, cost_assumed=[low, "cache_read_rate"])])
+    assert _bounds(both) == (Bound.ESTIMATED, [Bound.ESTIMATED])
+    assert cost_line(both).startswith("cost: estimated $0.0040 (solver m estimated $0.0040")
+
+
+def test_a_cost_priced_at_the_standard_rates_off_the_standard_tier_is_an_estimate_by_itself():
+    marked = _entry("solver", "m", 1000, 10, 0.004, cost_assumed=["standard_service_tier"])
+    summary = summarize([marked, _entry("judge", "j", 100, 1, 0.0001)])
+
+    assert summary.lower_bound and summary.upper_bound
+    assert _bounds(summary) == (Bound.ESTIMATED, [Bound.ESTIMATED, Bound.EXACT])
+    assert (summary.shares[0].assumed_low, summary.shares[0].assumed) == (True, True)
+    assert cost_line(summary).startswith("cost: estimated $0.0041 (solver m estimated $0.0040")
+
+
+def test_a_rate_this_version_doesnt_know_still_reads_as_an_upper_bound():
+    summary = summarize([_entry("solver", "m", 1000, 10, 0.004, cost_assumed=["a_later_guess"])])
+    assert _bounds(summary) == (Bound.AT_MOST, [Bound.AT_MOST])
 
 
 def test_a_per_model_row_priced_on_an_assumed_rate_bounds_its_own_share():
@@ -156,13 +198,48 @@ def test_a_summary_is_one_json_shape_with_the_bound_word_on_its_total_and_each_s
         "attempts": 2, "sources": ["harness", "litellm@1.80.0"],
         "shares": [
             {"role": "solver", "model": "gpt-4.1-mini", "cost_usd": pytest.approx(0.0005), "bound": "estimated",
-             "input_tokens": 1200, "output_tokens": 12, "unpriced": False, "assumed": True, "partial": True},
+             "input_tokens": 1200, "output_tokens": 12, "cache_read_tokens": None, "cache_write_tokens": None,
+             "unpriced": False, "unpriced_reasons": [], "assumed": True, "cost_assumed": ["cache_read_rate"], "assumed_low": False,
+             "partial": True},
             {"role": "user_simulator", "model": "gpt-4.1-nano", "cost_usd": 0.0002, "bound": "exact",
-             "input_tokens": None, "output_tokens": None, "unpriced": False, "assumed": False, "partial": False},
+             "input_tokens": None, "output_tokens": None, "cache_read_tokens": None, "cache_write_tokens": None,
+             "unpriced": False, "unpriced_reasons": [], "assumed": False, "cost_assumed": [], "assumed_low": False,
+             "partial": False},
             {"role": "judge", "model": "mystery-1", "cost_usd": None, "bound": "unpriced", "input_tokens": 300,
-             "output_tokens": 3, "unpriced": True, "assumed": False, "partial": False}]}
+             "output_tokens": 3, "cache_read_tokens": None, "cache_write_tokens": None, "unpriced": True,
+             "unpriced_reasons": ["no_price"], "assumed": False, "cost_assumed": [], "assumed_low": False,
+             "partial": False}]}
     assert json.loads(json.dumps(shape)) == shape
     assert summary.to_dict(attempts=False)["attempts"] is None
+
+
+def test_each_share_says_why_it_is_unpriced_and_which_rates_it_assumed_with_its_cache_counts():
+    rows = [{"model": "a", "input_tokens": 9, "output_tokens": 1, "cache_read_tokens": 6, "cost_usd": 0.2,
+             "cost_assumed": ["cache_write_rate"]},
+            {"model": "a", "input_tokens": 3, "output_tokens": 1, "cost_usd": None, "unpriced_reason": "no_price"}]
+    summary = summarize([
+        _entry("solver", "a", 12, 2, 0.2, models=rows),
+        _entry("solver", "a", 100, 5, 0.01, cache_read_tokens=40, cache_write_tokens=8,
+               cost_assumed=["cache_read_rate", "cache_write_rate"]),
+        _entry("judge", "j", None, None, None, unpriced_reason="no_tokens"),
+        _entry("judge", "j", 5, 1, None, unpriced_reason="no_price"),
+        _entry("judge", "j", 5, 1, None),
+    ])
+
+    solver, judge = summary.to_dict()["shares"]
+    assert (solver["cache_read_tokens"], solver["cache_write_tokens"]) == (46, 8)
+    assert solver["unpriced_reasons"] == ["no_price"]
+    assert solver["cost_assumed"] == ["cache_read_rate", "cache_write_rate"]
+    assert judge["unpriced_reasons"] == ["no_price", "no_tokens"] and judge["cost_assumed"] == []
+    assert (judge["cache_read_tokens"], judge["cache_write_tokens"]) == (None, None)
+
+
+def test_a_share_built_as_plugins_built_it_before_the_reasons_and_cache_counts_still_is():
+    share = Share("solver", "m", 1, 2, 0.5, False, True, False)
+    share.assumed = True
+
+    assert (share.cost_usd, share.unpriced, share.assumed, share.partial) == (0.5, False, True, False)
+    assert Share(role="judge", model=None, assumed=True).bound is Bound.UNPRICED
 
 
 def test_the_closing_line_names_each_source_of_the_costs():

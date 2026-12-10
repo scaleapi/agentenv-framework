@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, ClassVar, Optional
+from typing import Any, ClassVar, NamedTuple, Optional, TypeVar
 
 from agentenv_protocol.a2a_agent import Usage
 
@@ -23,8 +24,9 @@ from agent_env.a2a_agent.staging import transfer_store
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
 from agent_env.config import model_call
-from agent_env.config.model import ModelRole, no_key_for
+from agent_env.config.model import ModelRole, no_key_for, run_api_key, run_endpoint, run_model
 from agent_env.config.model_pricing import Cost, ReportedBy
+from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
 from agent_env.providers.sandbox_providers.sandbox import into_container
 from agent_env.task_step.context import (
     PromptResponse,
@@ -56,7 +58,17 @@ from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_steps.verifiers.run_context import Run, load_run_context, render_run_context
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, aggregate_score
-from agent_env.task_step.task_steps.verifiers.verifier import VERIFICATIONS_KEY, Verification, VerifierTaskStep
+from agent_env.task_step.task_steps.verifiers.verifier import (
+    JUDGE_ENDPOINT_HOST_SETTING,
+    JUDGE_SANDBOX_TYPE_SETTING,
+    OVERRIDDEN_SETTING,
+    TRAJECTORY_FORMATS_READ_SETTING,
+    TRAJECTORY_SOURCES_SETTING,
+    VERIFICATIONS_KEY,
+    Verification,
+    VerifierTaskStep,
+    trajectory_formats_read,
+)
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import (
     agent_error_text,
     fetch_container_logs,
@@ -446,7 +458,9 @@ _JUDGE_TIMEOUT_MARGIN_SECONDS = 60
 
 
 async def _terminate_auto_deployed_judge(judge: Any) -> None:
-    """Terminate the judge sandbox a verifier deployed itself; None (it used a task's agent) has nothing to release."""
+    """Terminate the judge sandbox a verifier deployed itself and, on this machine, remove its work folder, as a run's
+    teardown does for the sandboxes it records, which this one isn't; None (it used a task's agent) has nothing to
+    release."""
     if judge is None:
         return
     from agent_env.providers.sandbox_providers.sandbox_provider import build_sandbox_provider, get_agent_sandbox_provider
@@ -457,6 +471,70 @@ async def _terminate_auto_deployed_judge(judge: Any) -> None:
         logger.info(f"Terminated auto-deployed judge sandbox {judge.sandbox_id}")
     except Exception as e:
         logger.warning(f"Failed to terminate auto-deployed judge sandbox: {e}")
+        return
+    if sandbox.ON_THIS_MACHINE:
+        try:
+            await asyncio.to_thread(remove_local_work_dir, judge.sandbox_id)
+        except OSError as e:
+            logger.warning(f"Judge sandbox {judge.sandbox_id}'s work folder was not removed: {e}")
+
+
+_T = TypeVar("_T")
+
+
+class _JudgeOutcome(NamedTuple):
+    """What grading a batch gave, as ``_run_judge_with_output_retries`` returns it: its rows, the output retries it
+    took, the discrepancies they corrected and the judge's trajectory; for a sampled batch, its samples merged."""
+
+    rows: list[dict]
+    retries: int
+    discrepancies: list[dict]
+    trajectory_url: Optional[str]
+
+
+async def _side_by_side(calls: Sequence[Coroutine[Any, Any, _T]]) -> list[_T]:
+    """Each of ``calls`` run at once, their results in order. The first to fail is raised as itself, as a lone call
+    would raise it, and the rest are cancelled."""
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(call) for call in calls]
+    except ExceptionGroup as failed:
+        raise failed.exceptions[0] from failed
+    return [task.result() for task in tasks]
+
+
+def _merged_samples(outcomes: Sequence[_JudgeOutcome]) -> _JudgeOutcome:
+    """A batch's samples as one outcome: each criterion's median row (``judge_samples.median_rows``), every sample's
+    retries, each discrepancy named by its sample, and the first trajectory a sample left."""
+    return _JudgeOutcome(judge_samples_rule.median_rows([o.rows for o in outcomes]), sum(o.retries for o in outcomes),
+                         [{**d, "sample": n} for n, o in enumerate(outcomes, 1) for d in o.discrepancies],
+                         next((o.trajectory_url for o in outcomes if o.trajectory_url), None))
+
+
+@contextlib.asynccontextmanager
+async def _judge_agents(make: Callable[[], Coroutine[Any, Any, _JudgeAgent]], count: int
+                        ) -> AsyncIterator[list[_JudgeAgent]]:
+    """``count`` agent judges from ``make``, none for a direct judge, each one this step deployed terminated on the way
+    out. One is made in the caller's task, as before sampling; several are made at once, and when one can't be, those
+    that were are terminated and its error is raised as itself."""
+    if count <= 1:
+        judges = [await make()] if count else []
+    else:
+        made: list[asyncio.Task] = []
+        try:
+            async with asyncio.TaskGroup() as group:
+                made = [group.create_task(make()) for _ in range(count)]
+        except BaseException as failed:
+            await asyncio.gather(*(_terminate_auto_deployed_judge(task.result().deployed) for task in made
+                                   if task.done() and not task.cancelled() and task.exception() is None))
+            if isinstance(failed, ExceptionGroup):
+                raise failed.exceptions[0] from failed
+            raise
+        judges = [task.result() for task in made]
+    try:
+        yield judges
+    finally:
+        await asyncio.gather(*(_terminate_auto_deployed_judge(one.deployed) for one in judges))
 
 
 def _image_count(blocks: list[dict]) -> int:
@@ -745,11 +823,39 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     if self.writes_mistakes_entry else None)
         return RubricsVerdict(criteria=rows(), score=0, output=self._entry_format_fields(), mistakes_entry=mistakes)
 
+    def _not_graded(self, reason: str) -> RubricsVerdict:
+        """A true skip, no score and no rows: a run that says nothing about the agent, which an aggregate leaves out;
+        for rubric_evidence_with_mistakes the second entry is skipped too."""
+        mistakes = ({**self._mistakes_entry_fields(), "results": [], "score": None, "skipped": reason}
+                    if self.writes_mistakes_entry else None)
+        return RubricsVerdict(skipped=reason, output=self._entry_format_fields(), mistakes_entry=mistakes)
+
+    def _not_graded_reason(self, context: TaskStepContext, prompt_response: PromptResponse) -> Optional[str]:
+        """Why a run is left ungraded (``_not_graded``: no score, no rows), else None: never here, so a prompt_agent
+        turn that failed for an infrastructure reason scores 0 unjudged (a ``prompt_error`` row) as any failed prompt
+        does. always_on_agent_verifier leaves ungraded an always_on run that ended on an infrastructure failure."""
+        return None
+
+    def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """Whether a prompt response whose agent failed (an ``error_type`` that isn't ``infra_error``) is judged as it
+        stands rather than scored 0 unjudged (a ``prompt_error`` row): never here, since a prompt_agent turn that
+        failed left no answer to judge. always_on_agent_verifier judges an always_on run that ended on its agent's own
+        failure, as a whole."""
+        return False
+
+    def _judges_without_trajectory(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """Whether a run graded with use_trajectory that stored no trajectory at all is judged all the same, from what
+        else it recorded, its ``stage_trajectory`` staging the run and saying which turns have none, rather than
+        refused ("No trajectory available"): never here. always_on_agent_verifier judges so an always_on run whose
+        every turn failed, which can leave it none (a turn agent-env gave up waiting on stores none)."""
+        return False
+
     def _judge_model(self, context: TaskStepContext) -> str:
         """The model this judge asks for in this run: the run's ``judge_model``, the step's own, then the config's judge
         role and default, and claude-sonnet-5-5 last."""
         overrides = context.metadata.get("user_overrides") or {}
-        return get_config().resolve_model(ModelRole.JUDGE, run=overrides.get("judge_model"), step=self.default_model).model
+        return get_config().resolve_model(ModelRole.JUDGE, run=run_model(ModelRole.JUDGE, overrides),
+                                          step=self.default_model).model
 
     def criterion_rows(self) -> Optional[int]:
         return len(self.criteria) if isinstance(self.criteria, list) else None
@@ -896,7 +1002,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             "judge_batch_concurrency": _override_or(overrides, "judge_batch_concurrency", self.judge_batch_concurrency),
             "judge_samples": _override_or(overrides, "judge_samples", self.judge_samples),
             "min_judge_agreement": _override_or(overrides, "min_judge_agreement", self.min_judge_agreement),
-            "judge_sandbox_type": (overrides.get("agent_sandbox") or self.judge_sandbox_type)
+            JUDGE_SANDBOX_TYPE_SETTING: (overrides.get("agent_sandbox") or self.judge_sandbox_type)
             if use_agent_judge and self.agent_name is None else self.judge_sandbox_type,
         }
 
@@ -921,7 +1027,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         overridden = [key for key, value in values.items() if value != stored[key]]
         settings.update({key: values[key] for key in overridden})
         overrides = context.metadata.get("user_overrides") or {}
-        if overrides.get("judge_model") and overrides["judge_model"] != self.default_model:
+        if (judge_model := run_model(ModelRole.JUDGE, overrides)) and judge_model != self.default_model:
             overridden.append("judge_model")
         if settings.get("use_agent_judge") and self.agent_name is None and not self.judge_a2a_agent_id:
             settings["judge_a2a_agent_id"] = get_config().get_default_a2a_agent_id()
@@ -935,9 +1041,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             if judge.not_sent:
                 settings["not_sent"] = dict(judge.not_sent)
             if judge.endpoint_host:
-                settings["judge_endpoint_host"] = judge.endpoint_host
+                settings[JUDGE_ENDPOINT_HOST_SETTING] = judge.endpoint_host
         if judge is not None and judge.sources:
-            settings["trajectory_sources"] = list(judge.sources)
+            settings[TRAJECTORY_SOURCES_SETTING] = list(judge.sources)
+            settings[TRAJECTORY_FORMATS_READ_SETTING] = trajectory_formats_read(judge.sources)
         asked, bar = values.get("judge_samples"), values.get("min_judge_agreement")
         if not self._spec().samplable:
             # A run-wide judge_samples reaches every judge; one whose format can't take it grades once.
@@ -950,7 +1057,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 settings["not_sent"] = {**(settings.get("not_sent") or {}), **refused}
         elif isinstance(asked, int) and asked > 1:
             settings["min_judge_agreement"] = judge_samples_rule.DEFAULT_MIN_AGREEMENT if bar is None else bar
-        return {**settings, "overridden": overridden}
+        return {**settings, OVERRIDDEN_SETTING: overridden}
 
     def grade_fields(self, context: TaskStepContext) -> dict[str, Any]:
         """``judge_calls``, the record of each model call the run's judge made, when it made any."""
@@ -979,12 +1086,53 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         """``verdict``, failing its step once recorded when ``fail_task_when_not_passing`` and it scores under
         ``min_passing_score``, naming the rows that weren't met; one that failed already, as a judge whose samples
         split, keeps its own error."""
-        if verdict.error is not None or not self.fail_task_when_not_passing or verdict.score >= self.min_passing_score:
+        if (verdict.skipped is not None or verdict.error is not None or not self.fail_task_when_not_passing
+                or verdict.score >= self.min_passing_score):
             return verdict
         unmet = [str(row.get("id")) for row in verdict.criteria
                  if row.get("score", 1.0 if row.get("result") else 0.0) < 1]
         return replace(verdict, raise_after=VerifierNotPassingError(
             f"Verifier '{self.verifier_id}' isn't passing (score {verdict.score}); rows not met: {unmet}"))
+
+    async def _judge_agent_of(self, context: TaskStepContext, run: dict[str, Any]) -> _JudgeAgent:
+        """The agent judge to grade with, nothing staged in it yet: the task's agent ``agent_name`` names, or one this
+        step deploys (``judge_a2a_agent_id``, else the configured default) with the run's model key and endpoint."""
+        if self.agent_name is not None:
+            agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
+            if agent is None:
+                raise StepContextError(f"Agent '{self.agent_name}' not found in context.deployed_agents")
+            if not agent.sandbox_id:
+                raise RuntimeError(f"Agent '{self.agent_name}' has no sandbox_id")
+            return _JudgeAgent(a2a_url=agent.a2a_url or agent.api_url, sandbox_id=agent.sandbox_id,
+                               sandbox_type=agent.sandbox_type, card=agent.a2a_card or {}, agent=agent,
+                               container=agent.installed_container)
+        from agent_env.a2a_agent import A2AAgent
+        from agent_env.config import get_config
+
+        overrides = context.metadata.get("user_overrides", {})
+        config = get_config()
+        api_key = config.resolve_reference(run_api_key(ModelRole.JUDGE, overrides))
+        litellm_base_url = run_endpoint(ModelRole.JUDGE, overrides) or config.get_litellm_base_url()
+        if not api_key:
+            if not config.is_model_endpoint(litellm_base_url):
+                raise ConfigError(f"{self.type} '{self.id}': its judge agent: "
+                                  f"{no_key_for(litellm_base_url, _JUDGE_KEY_HOW)}")
+            api_key = config.get_litellm_api_key()
+        env_vars = {"LITELLM_API_KEY": api_key, "LITELLM_BASE_URL": litellm_base_url}
+        resolved_judge_id = self.judge_a2a_agent_id or config.get_default_a2a_agent_id()
+        try:
+            a2a_agent = A2AAgent.get(resolved_judge_id)
+        except NotFoundError:
+            if not is_local_id(resolved_judge_id):
+                raise
+            raise NotFoundError(unwritten_local_agent(resolved_judge_id, "judge_a2a_agent_id")) from None
+        deploy_kwargs = {"env_vars": env_vars}
+        if run["judge_sandbox_type"]:
+            deploy_kwargs["sandbox_type"] = run["judge_sandbox_type"]
+        deployed = await a2a_agent.deploy(**deploy_kwargs)
+        logger.info(f"Auto-deployed judge A2A agent '{resolved_judge_id}' at {deployed.a2a_url}")
+        return _JudgeAgent(a2a_url=deployed.a2a_url, sandbox_id=deployed.sandbox_id, sandbox_type=deployed.sandbox_type,
+                           card=deployed.agent_card, agent=deployed, container=None, deployed=deployed)
 
     async def _judged(self, context: TaskStepContext) -> RubricsVerdict:
         """What the judge found in this run, written by nothing: an override point, whose result ``verify`` gates."""
@@ -1005,7 +1153,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             )
         stored_response, prompt_response = prompt_response, as_of
 
-        if prompt_response.error_type:
+        if (reason := self._not_graded_reason(context, stored_response)) is not None:
+            logger.warning(f"Not grading '{self.verifier_id}': {reason}")
+            return self._not_graded(reason)
+        if prompt_response.error_type and not self._judges_failed_run(context, stored_response):
             logger.warning(f"Skipping verification '{self.verifier_id}': prompt had error_type={prompt_response.error_type}")
             return self._skipped("prompt_error", f"Skipped: prompt had error_type={prompt_response.error_type}")
         run_context = None
@@ -1017,7 +1168,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         extra_sections = await self.judge_prompt_sections(context, stored_response)
 
         per_turn_uris = [u for u in (prompt_response.target_agent_per_turn_trajectory_object_urls or []) if u]
-        if self.use_trajectory and not (per_turn_uris or prompt_response.agent_trajectory_object_url):
+        stored_any = bool(per_turn_uris or prompt_response.agent_trajectory_object_url)
+        if self.use_trajectory and not stored_any and not self._judges_without_trajectory(context, stored_response):
             raise RuntimeError(f"No trajectory available for prompt_id='{self.prompt_id}'")
         # A run whose turns are atif/1 copies reads each turn by its label; one with none keeps the native path.
         atif = atif_turns(prompt_response) if self.use_trajectory else None
@@ -1025,7 +1177,6 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             judge.read(_trajectory_sources(prompt_response))
         documents = AtifDocuments()
 
-        overrides = context.metadata.get("user_overrides", {})
         use_agent_judge = run["use_agent_judge"]
         criteria = self._resolved_criteria(context)
         # The judge sees/echoes short keys (c1..cN), not UUIDs; frame labels use them too, hence before compaction.
@@ -1061,7 +1212,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         # Single-file compaction is only needed off the multi-turn path. It reads the trajectory,
         # and for the DEFAULT filter writes a compacted copy back, so it runs on a thread.
         label_ids = {real: short for short, real in real_by_short.items()}
-        if multiturn:
+        if multiturn or not stored_any:  # none stored: what stage_trajectory stages is all the judge reads
             compacted = _CompactedTrajectory.empty()
         elif atif is not None:
             compacted = await asyncio.to_thread(self._compact_atif_turn, atif[0], documents, filter_to_apply,
@@ -1108,50 +1259,9 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         bar = judge_samples_rule.DEFAULT_MIN_AGREEMENT if bar is None else bar
 
         async def judge_agent() -> _JudgeAgent:
-            """An agent judge for the run, the trajectory staged in its sandbox: the task's agent, or one this step
-            deploys, which is terminated here too when staging fails."""
-            if self.agent_name is not None:
-                agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
-                if agent is None:
-                    raise StepContextError(f"Agent '{self.agent_name}' not found in context.deployed_agents")
-                if not agent.sandbox_id:
-                    raise RuntimeError(f"Agent '{self.agent_name}' has no sandbox_id")
-                one = _JudgeAgent(a2a_url=agent.a2a_url or agent.api_url, sandbox_id=agent.sandbox_id,
-                                  sandbox_type=agent.sandbox_type, card=agent.a2a_card or {}, agent=agent,
-                                  container=agent.installed_container)
-            else:
-                from agent_env.a2a_agent import A2AAgent
-                from agent_env.config import get_config
-
-                config = get_config()
-                api_key = config.resolve_reference(
-                    overrides.get("judge_litellm_api_key") or overrides.get("litellm_api_key"))
-                litellm_base_url = (
-                    overrides.get("judge_litellm_base_url")
-                    or overrides.get("litellm_base_url")
-                    or config.get_litellm_base_url()
-                )
-                if not api_key:
-                    if not config.is_model_endpoint(litellm_base_url):
-                        raise ConfigError(f"{self.type} '{self.id}': its judge agent: "
-                                          f"{no_key_for(litellm_base_url, _JUDGE_KEY_HOW)}")
-                    api_key = config.get_litellm_api_key()
-                env_vars = {"LITELLM_API_KEY": api_key, "LITELLM_BASE_URL": litellm_base_url}
-                resolved_judge_id = self.judge_a2a_agent_id or config.get_default_a2a_agent_id()
-                try:
-                    a2a_agent = A2AAgent.get(resolved_judge_id)
-                except NotFoundError:
-                    if not is_local_id(resolved_judge_id):
-                        raise
-                    raise NotFoundError(unwritten_local_agent(resolved_judge_id, "judge_a2a_agent_id")) from None
-                deploy_kwargs = {"env_vars": env_vars}
-                if run["judge_sandbox_type"]:
-                    deploy_kwargs["sandbox_type"] = run["judge_sandbox_type"]
-                deployed = await a2a_agent.deploy(**deploy_kwargs)
-                one = _JudgeAgent(a2a_url=deployed.a2a_url, sandbox_id=deployed.sandbox_id,
-                                  sandbox_type=deployed.sandbox_type, card=deployed.agent_card, agent=deployed,
-                                  container=None, deployed=deployed)
-                logger.info(f"Auto-deployed judge A2A agent '{resolved_judge_id}' at {one.a2a_url}")
+            """An agent judge for the run with the trajectory staged in its sandbox; one this step deployed is
+            terminated here too when staging fails."""
+            one = await self._judge_agent_of(context, run)
             # Loading the trajectory can fail (an override's staging, a transfer): the judge this step deployed is
             # released then too, not only after grading.
             try:
@@ -1168,6 +1278,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     elif one.staged is None and multiturn:
                         await self._load_per_turn_trajectories(
                             sandbox, per_turn_uris, multiturn_dir, filter_to_apply, one.container)
+                    elif one.staged is None and not stored_any:  # _judges_without_trajectory, but nothing staged
+                        raise RuntimeError(f"No trajectory available for prompt_id='{self.prompt_id}'")
                     elif one.staged is None:
                         await sandbox.write_file_from_object(compacted.container_object_url, self.TRAJECTORY_CONTAINER_PATH,
                                                              **into_container(one.container))
@@ -1180,25 +1292,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
 
         # A judge this step deploys gets a deployment of its own per sample, so no sample sees another's files; the
         # task's own judge is the one agent the task deployed, which its samples share.
-        judges: list[_JudgeAgent] = []
-        if use_agent_judge:
-            if self.agent_name is not None or samples == 1:
-                judges = [await judge_agent()]
-            else:
-                deploying: list[asyncio.Task] = []
-                try:
-                    async with asyncio.TaskGroup() as group:
-                        deploying = [group.create_task(judge_agent()) for _ in range(samples)]
-                except BaseException as failed:
-                    await asyncio.gather(*(_terminate_auto_deployed_judge(task.result().deployed) for task in deploying
-                                           if task.done() and not task.cancelled() and task.exception() is None))
-                    if isinstance(failed, ExceptionGroup):
-                        raise failed.exceptions[0] from failed
-                    raise
-                judges = [task.result() for task in deploying]
-            compacted.tool_result_files = []
-
-        try:
+        agents = 0 if not use_agent_judge else 1 if self.agent_name is not None or samples == 1 else samples
+        async with _judge_agents(judge_agent, agents) as judges:
+            if use_agent_judge:
+                compacted.tool_result_files = []
             model = self._judge_model(context)
             context.record_model(ModelRole.JUDGE.record_key, self.id, model)
             agent_prompt_text = prompt_response.prompt_text or ""
@@ -1312,10 +1409,9 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     return judges[(sample_number or 1) - 1]
                 return judges[0] if judges else None
 
-            async def call(batch: list[dict], prompt: str, one: Optional[_JudgeAgent]
-                           ) -> tuple[list[dict], int, list[dict], Optional[str]]:
+            async def call(batch: list[dict], prompt: str, one: Optional[_JudgeAgent]) -> _JudgeOutcome:
                 async with concurrency:
-                    return await self._run_judge_with_output_retries(
+                    return _JudgeOutcome(*await self._run_judge_with_output_retries(
                         eval_prompt=prompt,
                         context=context,
                         model=model,
@@ -1329,10 +1425,9 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                         image_blocks=image_blocks,
                         reject_bulk_verdicts=batch_size is not None and self._spec().checks_bulk_verdicts,
                         usage=usage,
-                    )
+                    ))
 
-            async def grade(batch: list[dict], number: Optional[int] = None
-                            ) -> tuple[list[dict], int, list[dict], Optional[str]]:
+            async def grade(batch: list[dict], number: Optional[int] = None) -> _JudgeOutcome:
                 judge_usage.batch(number)
 
                 def prompt_for(one: Optional[_JudgeAgent]) -> str:
@@ -1346,50 +1441,32 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 if samples == 1:
                     return await call(batch, prompt_for(judge_for(None)), judge_for(None))
 
-                async def sample(n: int) -> tuple[list[dict], int, list[dict], Optional[str]]:
+                async def sample(n: int) -> _JudgeOutcome:
                     judge_usage.sample(n)
                     return await call(batch, prompt_for(judge_for(n)), judge_for(n))
 
-                try:
-                    async with asyncio.TaskGroup() as group:
-                        sampled = [group.create_task(sample(n)) for n in range(1, samples + 1)]
-                except ExceptionGroup as failed:
-                    # A sample that fails fails the grade, as a batch does; the group cancels the others.
-                    raise failed.exceptions[0] from failed
-                outcomes = [task.result() for task in sampled]
-                sample_trajectory_urls[number] = [url for _, _, _, url in outcomes]
-                return (judge_samples_rule.median_rows([rows for rows, _, _, _ in outcomes]),
-                        sum(retries for _, retries, _, _ in outcomes),
-                        [{**d, "sample": n} for n, (_, _, ds, _) in enumerate(outcomes, 1) for d in ds],
-                        next((url for _, _, _, url in outcomes if url), None))
+                # A sample that fails fails the grade, as a batch does.
+                outcomes = await _side_by_side([sample(n) for n in range(1, samples + 1)])
+                sample_trajectory_urls[number] = [o.trajectory_url for o in outcomes]
+                return _merged_samples(outcomes)
 
-            if len(batches) == 1:
-                outcomes = [await grade(batches[0])]
-            else:
-                try:
-                    async with asyncio.TaskGroup() as group:
-                        graded = [group.create_task(grade(batch, number)) for number, batch in enumerate(batches, 1)]
-                except ExceptionGroup as failed:
-                    # The first batch's error, as an unbatched judge would raise it; the group cancels the rest.
-                    raise failed.exceptions[0] from failed
-                outcomes = [task.result() for task in graded]
+            outcomes = ([await grade(batches[0])] if len(batches) == 1
+                        else await _side_by_side([grade(batch, number) for number, batch in enumerate(batches, 1)]))
             if len(outcomes) == 1:
                 verification_results, judge_output_retries, judge_output_discrepancies, judge_trajectory_url = (
                     outcomes[0])
             else:
-                verification_results = [row for rows, _, _, _ in outcomes for row in rows]
-                judge_output_retries = sum(retries for _, retries, _, _ in outcomes)
+                verification_results = [row for o in outcomes for row in o.rows]
+                judge_output_retries = sum(o.retries for o in outcomes)
                 judge_output_discrepancies = [
-                    {**d, "batch": i} for i, (_, _, ds, _) in enumerate(outcomes, 1) for d in ds]
-                batch_trajectory_urls = [url for _, _, _, url in outcomes]
+                    {**d, "batch": i} for i, o in enumerate(outcomes, 1) for d in o.discrepancies]
+                batch_trajectory_urls = [o.trajectory_url for o in outcomes]
                 judge_trajectory_url = next((url for url in batch_trajectory_urls if url), None)
             # Rows come back keyed by c1..cN; restore the real criterion ids, in the cited frame labels too.
             _restore_criterion_ids(verification_results, real_by_short)
             if isinstance(verification_results, ResultRows):
                 _restore_frame_labels(verification_results, real_by_short)
                 _restore_frame_labels(verification_results.checks, real_by_short)
-        finally:
-            await asyncio.gather(*(_terminate_auto_deployed_judge(one.deployed) for one in judges))
 
         judge_call_fields: dict = {
             **dual_keyed("compact_trajectory_s3_uri", "compact_trajectory_object_url", compacted.compact_object_url),
@@ -1753,9 +1830,9 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         subclass opts in by overriding this and calling it with them."""
         overrides = context.metadata.get("user_overrides", {})
         route = model_call.resolve_route(
-            model, api_key=overrides.get("judge_litellm_api_key") or overrides.get("litellm_api_key"),
-            api_base=overrides.get("judge_litellm_base_url") or overrides.get("litellm_base_url")
-            or self.default_model_api_base, who=f"{self.type} '{self.id}'", key_how=_JUDGE_KEY_HOW)
+            model, api_key=run_api_key(ModelRole.JUDGE, overrides),
+            api_base=run_endpoint(ModelRole.JUDGE, overrides) or self.default_model_api_base,
+            who=f"{self.type} '{self.id}'", key_how=_JUDGE_KEY_HOW)
         text_blocks: list[dict] = [{"type": "text", "text": eval_prompt}]
         cached = bool(cached_prefix) and eval_prompt.startswith(cached_prefix or "") and _caches_prompts(model)
         if cached:
@@ -2078,7 +2155,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
     def _record_direct_call(usage: StepUsage, data: dict, *, model: str) -> None:
         """One direct judge call's usage in the step's ``judge`` entry, as the response carried it, the endpoint's
         bill its cost when it sent one, with or without token counts; in a judge's record, with what it was sent."""
-        read = Usage.from_model_response(data["usage"]) if data.get("usage") else None
+        read = model_call.reply_usage(data.get("usage"), data.get("service_tier"))
         if data.get("reported_cost_usd") is not None:
             read = replace(read or Usage(), cost_usd=data["reported_cost_usd"])
         extra = ({"cost": {key: data[key] for key in Cost.KEYS if key in data}, "sent": data.get("judge_input")}

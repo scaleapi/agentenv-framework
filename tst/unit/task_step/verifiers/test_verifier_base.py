@@ -63,6 +63,7 @@ def test_a_graded_verification_writes_its_named_grade_and_the_legacy_entry():
         ],
         "verifier_type": "toy_verifier", "verifier_version": None,
         "verifier_settings": {"scoring_rules": 1, "note": "n", "score_aggregator": "all_pass"},
+        "attempt_epoch": None,
     }
 
 

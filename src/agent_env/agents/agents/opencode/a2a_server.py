@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 
@@ -65,6 +65,7 @@ from pydantic import Field, field_validator
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 
+from opencode_atif import OpenCodeAtif
 from opencode_bridge import (
     ERROR_MESSAGE_LIMIT,
     OpenCodeTools,
@@ -133,9 +134,14 @@ def _changelog_backup_exclusions() -> list[str]:
 
 class OpenCodeConfig(AgentConfig):
     model: str | None = None
+    # The API the model is called on; None picks it from the model's name (opencode_api.model_api).
+    api: Literal["messages", "responses", "chat"] | None = None
     effort: str | None = None
-    # The output tokens, reasoning included, one model request may produce; None keeps OpenCode's 32,000.
+    # The output tokens, reasoning included, one model request may produce; None asks what the model's own harness
+    # would (opencode_api).
     max_output_tokens: int | None = Field(default=None, gt=0)
+    # The window the CLI auto-compacts a session against; None leaves auto-compaction off (opencode_bridge).
+    context_window: int | None = Field(default=None, gt=0)
     system_prompt: str | None = None
     output_format: dict[str, Any] | None = None
     project_id: str | None = None
@@ -144,6 +150,8 @@ class OpenCodeConfig(AgentConfig):
     max_turns: int | None = None
     # Which of the CLI's own tools it may use. With any selection, the tools of the MCP servers agent-env gives it stay.
     builtin_tools: OpenCodeTools | None = None
+    # False: the CLI's own web tools, websearch and webfetch, are off whatever builtin_tools selects.
+    web_tools: bool = True
 
     @field_validator("output_format")
     @classmethod
@@ -312,7 +320,7 @@ def memory_mb(cgroup_limit: Path = Path("/sys/fs/cgroup/memory.max")) -> int:
     config=OpenCodeConfig,
     extensions=(
         MCP_CONFIG_V1,
-        enable(TRAJECTORY_V1, live=True, native=TRAJECTORY_FORMAT),
+        enable(TRAJECTORY_V1, live=True, native=TRAJECTORY_FORMAT, atif=OpenCodeAtif),
         enable(ATTRIBUTION_PROBE_V1),
         enable(
             INSTALL_V1,
@@ -377,8 +385,10 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
                         context_id=context_id,
                         session_id=session_id,
                         model=request.config.model,
+                        api=request.config.api,
                         effort=request.config.effort,
                         max_output_tokens=request.config.max_output_tokens,
+                        context_window=request.config.context_window,
                         mcp_servers=dict(request.mcp_servers),
                         system_prompt=request.config.system_prompt,
                         output_format=request.config.output_format,
@@ -388,7 +398,9 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
                         role=request.config.role,
                         attachment_paths=attachments,
                         builtin_tools=request.config.builtin_tools,
+                        web_tools=request.config.web_tools,
                         event_callback=record,
+                        aux_callback=request.trajectory.aux if request.trajectory.builds_atif else None,
                         workspace=str(WORKSPACE_DIR),
                         max_turns=request.config.max_turns,
                     )

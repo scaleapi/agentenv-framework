@@ -3,6 +3,7 @@ import asyncio
 import json
 
 import pytest
+from agentenv_protocol.a2a_agent import Usage
 
 from tst.unit.agents.codex.agent import codex_bridge
 
@@ -410,6 +411,29 @@ def test_retry_reserves_headroom_and_cleanup(monkeypatch, tmp_path):
     )
     assert result.error is None
     assert seen[1] + codex_bridge._DEADLINE_HEADROOM_S <= 600
+
+
+def test_a_turns_service_level_is_what_every_attempts_relay_read(monkeypatch, tmp_path):
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text("{}\n")
+    tiers = iter(["priority", "default"])
+
+    async def fake_once(**kwargs):
+        kwargs["calls"].add(200, Usage(input_tokens=10, output_tokens=1, service_tier=next(tiers)), "gpt-5.4-mini")
+        if kwargs["prior_tool_calls"] == 0 and not getattr(fake_once, "retried", False):
+            fake_once.retried = True
+            return codex_bridge.CodexResult(response="", tool_call_count=0, session_id=THREAD_ID, error="HTTP 503",
+                                            trajectory=[{"type": "turn.failed", "error": {"message": "HTTP 503"}}])
+        return codex_bridge.CodexResult(response="ok", tool_call_count=0, session_id=THREAD_ID,
+                                        trajectory=[TURN_COMPLETED])
+
+    monkeypatch.setattr(codex_bridge, "_run_codex_once", fake_once)
+    monkeypatch.setattr(codex_bridge, "find_rollout_path", lambda _: rollout)
+    monkeypatch.setattr(codex_bridge, "_RETRY_BACKOFF_S", (0, 0))
+    result = asyncio.run(codex_bridge.run_codex(prompt="p", thread_id=None, timeout_s=600))
+
+    assert (result.error, result.attempts) == (None, 2)
+    assert result.service_level == {"service_tier": "mixed"}
 
 
 def test_retries_are_bounded(scripted, monkeypatch):

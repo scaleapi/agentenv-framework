@@ -33,12 +33,12 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 from agentenv_protocol import client as protocol_v1
 from agent_env.artifact import Artifact, DockerImageArtifact, EnvironmentArtifact
-from agent_env.config import ENV_REF_PREFIX, SECRET_REF_PREFIX, is_bare_reference
 from agent_env.artifact.artifacts.docker_image import ProgressCallback, refuse_local_github_build
 from agent_env.entity.refs import EntityRef
 from agent_env.env.env import Env, gateway_url_of
 from agent_env.env.envs.computer.utils.install import MAX_SHM_MB
 from agent_env.env.envs.computer.utils.sites import name_problem
+from agent_env.env.envs._settings import settings_problems
 from agent_env.store.ids import derive_id
 from agent_env.utils.card_naming import WebsiteSource
 from agent_env.env import legacy_protocol
@@ -72,7 +72,7 @@ class WebsiteEnv(Env):
                                                                      optional=True))
     toml_keys: ClassVar[dict[str, type]] = {"backend_image": object, "frontend_image": object, "environment_name": str,
                                             "health": str, "domains": list, "env_provider_type": str, "live": bool,
-                                            "allow_hosts": list, "settings": dict, "ready_timeout_s": object,
+                                            "allow_hosts": list, "settings": object, "ready_timeout_s": object,
                                             "shm_mb": object}
 
     def __init__(
@@ -268,7 +268,7 @@ class WebsiteEnv(Env):
         declared, problems = declared_live(ctx.website_source("backend_image"), live=fields.get("live"),
                                            domains=fields.get("domains"), allow_hosts=fields.get("allow_hosts"))
         problems += live_problems(declared["live"], declared.get("domains", fields.get("domains") or []),
-                                  declared["allow_hosts"], fields.get("settings") or {}, declared["secret_settings"])
+                                  declared["allow_hosts"], fields.get("settings", {}), declared["secret_settings"])
         fields.update({key: value for key, value in declared.items() if value})
         if problems:
             ctx.refuse([ctx.config_problem(problem) for problem in problems])
@@ -579,17 +579,7 @@ def live_problems(live: Any, domains: list[str], allow_hosts: list[str], setting
             problems.append("allow_hosts are the other hosts a live site's pages reach; set live = true")
         if problem := domains_problem(allow_hosts):
             problems.append(problem.replace("domains:", "allow_hosts:", 1))
-    if not isinstance(settings, dict):
-        return [*problems, f"settings is a table of a setting's value by its name, not {settings!r}"]
-    for name, value in settings.items():
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            problems.append(f"settings: {name!r} isn't a setting's name")
-        elif not isinstance(value, (str, int, float, bool)):
-            problems.append(f"settings.{name} is a string, number or boolean, not {value!r}")
-        elif name in secret_settings and not is_bare_reference(value):
-            problems.append(f"settings.{name} is a secret, so it's a {SECRET_REF_PREFIX}KEY or {ENV_REF_PREFIX}NAME "
-                            "reference with no ?default, never its value")
-    return problems
+    return [*problems, *settings_problems(settings, secret_settings)]
 
 
 def domains_problem(domains: list[str]) -> str | None:

@@ -2,13 +2,14 @@
 clock/v1 sync_time; sync_env_clock declares it a follower at the real gateway and hands it its config; from then on
 every program the agent's user runs, its CLI included, reads the env's time while the A2A server stays on real time; a
 clock write that waits for followers waits for it; and once teardown_sandboxes takes it down, writes stop waiting for
-it. An agent whose CLI speaks a protocol a stub endpoint serves, Anthropic's messages or OpenAI's chat completions,
-also runs one real turn.
+it. An agent whose CLI speaks a protocol a stub endpoint serves, Anthropic's messages or OpenAI's chat completions or
+responses, also runs one real turn.
 
 Runs over images built beforehand, from this branch: AGENTENV_E2E_AGENT_IMAGES names one per agent, as
 ``claude-code=<tag>,codex=<tag>``; an agent it doesn't name is skipped as a missing capability."""
 
 import asyncio
+import functools
 import json
 import re
 import subprocess
@@ -16,12 +17,14 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
 
 import pytest
 from agentenv_protocol.client import ExtensionCallError
 
+import agent_env
 from agent_env.a2a_agent.a2a_agent import A2AAgent
 from agent_env.a2a_agent.clock import FOLLOWING_KEY
 from agent_env.artifact import DockerImageArtifact
@@ -35,12 +38,14 @@ from agent_env.task_step.task_steps.deploy_agent import DeployAgentTaskStep
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
 from agent_env.task_step.task_steps.teardown_sandboxes import TeardownSandboxesTaskStep
+from tst.integration.agent.muse_code_env_date_test import CATALOG as MUSE_CATALOG
+from tst.integration.agent.muse_code_env_date_test import bash_then_answer
 from tst.integration.store.local_parallel_deploy_test import _seed_bootstrap_envs
 from tst.integration.task_step.test_prompt_agent_live_trajectory_local import (
     local_registry as local_registry,
 )
 from tst.integration.task_step.test_register_env_triggers_local import _deploy_items
-from tst.util import fake_openai
+from tst.util import fake_openai, fake_responses
 from tst.util.capabilities import agent_clock_image, skip_without_agent_clock_image
 from tst.util.fake_anthropic import FakeAnthropic, tool_then_answer
 
@@ -98,6 +103,74 @@ async def _letta_turn(context: TaskStepContext, endpoint: fake_openai.FakeOpenAI
     assert any(VIRTUAL in result for result in endpoint.tool_results()), endpoint.tool_results()
 
 
+async def _codex_turn(context: TaskStepContext, endpoint: fake_responses.FakeResponses) -> None:
+    """One turn of the real Codex CLI, its proxy variables set: the CLI, a static binary, stays on real time, its model
+    calls reach the turn's relay on loopback, which the egress proxy would refuse, and the date the relay gives the
+    model and a `date` the model runs are the env's."""
+    endpoint.respond = fake_responses.tool_then_answer("exec_command", {"cmd": "date -u +%FT%TZ"},
+                                                       prefix="the shell said: ")
+    # A model the CLI's catalog doesn't know, which it offers its shell to as exec_command.
+    await PromptAgentTaskStep(id="ask", version=None, prompt="What's the date? Run date.", agent_name="solver",
+                              model="gpt-x", max_conversation_turns=1).execute(context)
+    bodies = [json.dumps(call.body) for call in endpoint.calls()]
+    dated = {m for body in bodies for m in re.findall(r"<current_date>([^<]*)</current_date>", body)}
+    print("the date the model was told:", dated, "date:", endpoint.tool_results())
+    assert dated == {VIRTUAL[:10]}, dated
+    assert any(VIRTUAL in result for result in endpoint.tool_results()), endpoint.tool_results()
+    assert not [body for body in bodies if str(datetime.now(timezone.utc).date()) in body]
+
+
+async def _grok_turn(context: TaskStepContext, endpoint: fake_responses.FakeResponses) -> None:
+    """One turn of the real Grok Build CLI, its proxy variables set: the CLI, a static binary, stays on real time, its
+    model calls reach the turn's relay on loopback, which the egress proxy would refuse, and the date the relay gives
+    the model and a `date` the model runs are the env's."""
+    endpoint.respond = fake_responses.tool_then_answer(
+        "run_terminal_command", {"command": "date -u +%FT%TZ", "description": "Show the date"},
+        prefix="the shell said: ")
+    await PromptAgentTaskStep(id="ask", version=None, prompt="What's the date? Run date.", agent_name="solver",
+                              model="xai/grok-4.6", max_conversation_turns=1).execute(context)
+    bodies = [json.dumps(call.body) for call in endpoint.calls()]
+    dated = {m for body in bodies for m in re.findall(r"Today's date: ([^\\]*)\\n", body)}
+    print("the date the model was told:", dated, "date:", endpoint.tool_results())
+    assert dated == {VIRTUAL[:10]}, dated
+    assert any(VIRTUAL in result for result in endpoint.tool_results()), endpoint.tool_results()
+    assert not [body for body in bodies if str(datetime.now(timezone.utc).date()) in body]
+
+
+async def _muse_turn(context: TaskStepContext, endpoint: fake_responses.FakeResponses) -> None:
+    """One turn of the real Muse Code CLI, its proxy variables set: the CLI, a static binary, stays on real time, its
+    model calls and catalog read reach the turn's relay on loopback, which the egress proxy would refuse, and the date
+    the relay gives the model, in its session log's path, and a `date` the model runs are the env's."""
+    endpoint.respond = bash_then_answer("date -u +%FT%TZ")
+    await PromptAgentTaskStep(id="ask", version=None, prompt="What's the date? Run date.", agent_name="solver",
+                              model="meta_ai/muse-spark-1.3", max_conversation_turns=1).execute(context)
+    bodies = [json.dumps(call.body) for call in endpoint.calls()]
+    dated = {m for body in bodies for m in re.findall(r"Current session log: [^\\]*?/sessions/(\d+/\d+/\d+)/", body)}
+    print("the date the model was told:", dated, "date:", endpoint.tool_results())
+    assert dated == {VIRTUAL[:10].replace("-", "/")}, dated
+    assert any(VIRTUAL in result for result in endpoint.tool_results()), endpoint.tool_results()
+    today = datetime.now(timezone.utc).date()
+    assert not [body for body in bodies if str(today) in body or today.strftime("%Y/%m/%d") in body]
+
+
+def _muse_pinned() -> str:
+    """The Muse Code build the agent's Dockerfile pins, which its CLI's --version names."""
+    dockerfile = Path(agent_env.__file__).parent / "agents" / "agents" / "muse-code" / "Dockerfile"
+    return re.search(r"^ARG MUSE_VERSION=(\S+)$", dockerfile.read_text(), re.M).group(1)
+
+
+def _grok_pinned() -> str:
+    """The Grok Build version the agent's Dockerfile pins, which its CLI's --version names."""
+    dockerfile = Path(agent_env.__file__).parent / "agents" / "agents" / "grok-build" / "Dockerfile"
+    return re.search(r"^ARG GROK_VERSION=(\S+)$", dockerfile.read_text(), re.M).group(1)
+
+
+def _pinned(agent: str, package: str) -> str:
+    """The version of ``package`` the agent's package.json pins, which its CLI's --version names."""
+    folder = Path(agent_env.__file__).parent / "agents" / "agents" / agent
+    return json.loads((folder / "package.json").read_text())["dependencies"][package]
+
+
 @dataclass(frozen=True)
 class Agent:
     """What the test needs of an agent's image: its bridge module, a command its CLI answers without a model (which
@@ -114,9 +187,16 @@ class Agent:
 AGENTS = {
     "claude-code": Agent(bridge="claude_bridge", version=("claude", "--version"), shows="(Claude Code)",
                          turn=_claude_turn),
+    "codex": Agent(bridge="codex_bridge", version=("codex", "--version"), shows=f"codex-cli {_pinned('codex', '@openai/codex')}",
+                   turn=_codex_turn, endpoint=fake_responses.FakeResponses),
+    "grok-build": Agent(bridge="grok_bridge", version=("grok", "--version"), shows=f"grok {_grok_pinned()} ",
+                        turn=_grok_turn, endpoint=fake_responses.FakeResponses),
     "letta-code": Agent(bridge="letta_code_bridge", version=("letta", "--version"), shows="(Letta Code)",
                         turn=_letta_turn, endpoint=fake_openai.FakeOpenAI),
-    "opencode": Agent(bridge="opencode_bridge", version=("opencode", "--version"), shows="1.17.18"),
+    "muse-code": Agent(bridge="muse_bridge", version=("muse", "--version"), shows=f"({_muse_pinned()})",
+                       turn=_muse_turn,
+                       endpoint=functools.partial(fake_responses.FakeResponses, pages={"/muse-code/models": MUSE_CATALOG})),
+    "opencode": Agent(bridge="opencode_bridge", version=("opencode", "--version"), shows=_pinned("opencode", "opencode-ai")),
 }
 
 

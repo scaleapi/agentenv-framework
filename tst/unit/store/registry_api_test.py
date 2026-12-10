@@ -268,6 +268,49 @@ def test_a_manifest_and_a_blob_are_read_with_the_registrys_token_and_the_blob_ch
     assert "application/vnd.oci.image.index.v1+json" in seen[0].headers["accept"]
 
 
+def test_a_read_the_network_drops_is_sent_once_more(fake_registry, monkeypatch):
+    monkeypatch.setattr(registry_api, "_RETRY_AFTER_SECONDS", 0)
+    index = {"mediaType": "application/vnd.oci.image.index.v1+json", "manifests": []}
+
+    def drops_the_first(request):
+        if len(seen) == 1:
+            raise httpx.ReadTimeout("The read operation timed out", request=request)
+        return httpx.Response(200, json=index)
+
+    seen = fake_registry(drops_the_first)
+
+    assert read_manifest("localhost:5000/desk:1", None) == index
+    assert len(seen) == 2
+
+
+def test_a_read_dropped_twice_names_the_registry_and_what_it_hit(fake_registry, monkeypatch):
+    monkeypatch.setattr(registry_api, "_RETRY_AFTER_SECONDS", 0)
+
+    def drops(request):
+        raise httpx.ReadTimeout("The read operation timed out", request=request)
+
+    seen = fake_registry(drops)
+
+    with pytest.raises(ValueError, match="couldn't read its manifest from localhost:5000: ReadTimeout"):
+        read_manifest("localhost:5000/desk:1", None)
+    assert len(seen) == 2
+
+
+def test_a_write_the_network_drops_is_not_sent_again(fake_registry, monkeypatch):
+    monkeypatch.setattr(registry_api, "_RETRY_AFTER_SECONDS", 0)
+
+    def drops_writes(request):
+        if request.method == "PUT":
+            raise httpx.ReadTimeout("The read operation timed out", request=request)
+        return httpx.Response(200, content=b"{}", headers={"Content-Type": DOCKER_IMAGE})
+
+    seen = fake_registry(drops_writes)
+
+    with pytest.raises(ValueError, match="couldn't write its manifest to localhost:5000: ReadTimeout"):
+        registry_api.write_index("localhost:5000/desk:1", {"linux/amd64": f"localhost:5000/desk@{DIGEST}"}, None)
+    assert [r.method for r in seen] == ["GET", "PUT"]
+
+
 def test_a_blob_that_doesnt_hash_to_its_digest_is_refused_and_not_kept(fake_registry, tmp_path):
     fake_registry(lambda request: httpx.Response(200, content=b"something else"))
 

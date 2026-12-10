@@ -69,7 +69,12 @@ terminal state, `completed`, `failed` or `canceled`. Your `run()` is one turn.
   `requirements.txt` protocol floor at the first release that has them.
 - **Errors:** `agent_error`, the default, means the agent tried and failed; `infra_error` means the run couldn't
   happen, and agent-env may retry it. An exception that escapes `run()` becomes an opaque `infra_error`, its text
-  never sent.
+  never sent. prompt_agent fails its step on either. always_on goes on past an `agent_error` turn, which ends only
+  its wake (three in a row end the run), and judges the whole run, the failed turns counted against the agent: an
+  `infra_error` turn ends the run and fails the step once the run is recorded (`AgentTurnInfraError`), so no verifier
+  grades it. always_on's default `retry_config`, which a task's own replaces, redoes a failed step once from its env
+  deploy, whatever failed it. So a failure that may be the model's (a limit it ran into, a refusal, a malformed call)
+  is an `agent_error`, not an `infra_error`.
 - **Context and sessions:** turns of one `context_id` run one at a time; different contexts run concurrently, and the
   validator relies on it, so don't serialize them. Return your runtime's conversation id as `session_ref` and the next
   turn in that context gets it back; bind it before the runtime starts, so a live trajectory read or a mid-turn
@@ -162,8 +167,18 @@ other with `self.register_secret(value)`, in `run` or later, and the SDK writes 
 Reference: `enable(TRAJECTORY_V1, live=True, ...)`, `ClaudeCodeAgent.run` passing
 `event_callback=request.trajectory.append`, and `get_context_trajectory` / `upload_context_trajectory`. Its adapter,
 `claude_code_atif.py`, builds steps from stream-json with each message's time, usage and tools from the CLI's session
-transcript, which `claude_bridge.SessionTail` feeds as aux records only while `request.trajectory.builds_atif`. A runtime
-that only has a record at the end returns it with `native_trajectory(...)`: `agents/pi/pi_agent.py` `_result`.
+transcript, which `claude_bridge.SessionTail` feeds as aux records only while `request.trajectory.builds_atif`. Codex's,
+`codex_atif.py`, builds them from the CLI's rollout alone, which `codex_rollout.RolloutTail` feeds; Gemini's,
+`gemini_atif.py`, from its session transcript (`gemini_transcript.SessionTail`) and the proxy's call records. Each
+bridge follows its tail with `tail_follow.following` (`utils/tail_follow`, which its image takes in `shared_sources.toml`
+and copies beside the bridge): read while the CLI runs and once more after it exits, a read in flight when the run ends
+fed rather than dropped. Letta Code's, OpenCode's and Antigravity's adapters take each model call from the turn's model
+relay instead, which their bridges build with `Calls(sink=...)` (`utils/model_relay`) and feed as `calls` aux: every
+call the CLI makes, its side calls', sub-agents' and refused ones' included, with its model, counts and times. The
+in-process runtimes feed what their SDK holds: pydantic-ai's its hooks' delegated runs and failed calls, OpenHands' its
+LLMs' per-call metrics, browser-use's the turn's run, pruned screenshots and compaction summaries; pi's and Hermes' build
+from native alone, Hermes' plugin recording what each call returned whole. A runtime that only has a record at the end
+appends it then, with `live=False`: `agents/browser-use/a2a_server.py`.
 
 ### `skill-config/v1`, `/ext/skill-config`
 

@@ -289,6 +289,10 @@ def input_marks(operation: str, args: tuple, *, role: Optional[str], at: datetim
         marks.append(chip("dialog OK" if args[0] else "dialog Cancel"))
     elif operation == "upload":
         marks.append(chip(f"upload {_cut(', '.join(args[0]))}"))
+    elif operation == "phone_button":
+        marks.append(chip(f"button {args[0]}"))
+    elif operation == "phone_open":
+        marks.append(chip(f"open {_cut(args[0])}"))
     else:
         marks.append(chip(operation))
     if held:

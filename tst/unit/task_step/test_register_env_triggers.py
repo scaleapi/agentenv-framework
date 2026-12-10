@@ -595,3 +595,18 @@ async def test_a_gateway_without_notify_refuses_it(monkeypatch):
     context.deployed_envs = [_record()]
     await _step(triggers=notify).execute(context)
     assert json.loads(sent[0].content)["triggers"] == notify
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_without_server_config_refuses_it(monkeypatch):
+    sent = _mock_gateway(monkeypatch, {"ok": True, "added": ["outage"], "all": ["outage"]})
+    outage = [{"id": "outage", "when": {"type": "action", "tool": "t"},
+               "actions": [{"type": "server_config", "service": "mail", "uri": "urn:agentenv:set-errors/v1",
+                            "args": {"tool_name": "*", "error_rate": 1.0}}]}]
+    context = TaskStepContext(deployed_envs=[_record(_with_features("notify"))], deployed_agents=[], metadata={})
+    with pytest.raises(RuntimeError, match=r"does not declare \['server_config'\]"):
+        await _step(triggers=outage).execute(context)
+    assert sent == []
+    context.deployed_envs = [_record()]
+    await _step(triggers=outage).execute(context)
+    assert json.loads(sent[0].content)["triggers"] == outage

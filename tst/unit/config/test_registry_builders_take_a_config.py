@@ -57,7 +57,7 @@ def test_a_given_document_is_not_re_discovered(tmp_path, monkeypatch, section, b
     def no_discovery(*_a, **_k):
         raise AssertionError("discovery ran even though a document was supplied")
 
-    monkeypatch.setattr(config_snapshot.loader, "discover_config_path", no_discovery)
+    monkeypatch.setattr(config_snapshot.loader, "discover_config", no_discovery)
 
     build(source=config_with_document({}))
 

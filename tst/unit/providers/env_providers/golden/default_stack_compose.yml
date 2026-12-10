@@ -128,7 +128,6 @@ services:
       - SERVICE_DB_URL=postgresql://agentenv:agentenv@servicedb:5432/agentenv
       - CONSOLE_URLS=pgweb=http://pgweb:8081,db-mcp=http://db-mcp:8000
       - AGENTENV_CONTROL_TOKEN=ctl-token
-      - CONTROL_TOKEN_CHILDREN=desk
       - COMPUTERS=desk
     ports:
       - "10.0.0.5:19765:18765"

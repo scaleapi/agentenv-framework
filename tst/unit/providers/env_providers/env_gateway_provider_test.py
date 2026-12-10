@@ -8,7 +8,6 @@ import dataclasses
 import json
 import logging
 import re
-import shlex
 import socket
 import subprocess
 from datetime import datetime
@@ -41,18 +40,20 @@ from agent_env.providers.env_providers.env_gateway_provider import (
     EnvironmentGatewayProvider,
     SidecarConfig,
     WebsiteConfig,
-    _environment_line,
-    _redact_compose_secrets,
+    _compose_services,
+    mcp_server_config,
 )
 from agent_env.providers.env_providers.env_provider import DeployRefused
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import ChainedSandboxProvider
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
-from agent_env.providers.sandbox_providers.sandbox import Sandbox
+from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
+from agent_env.providers.sandbox_providers.sandbox import Sandbox, VmSandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import Accepts
 from agent_env.providers.env_state import LocalPostgresStateProvider
 from agent_env.config import get_config, set_document_store
 from agent_env.config.errors import ConfigError
 from agent_env.store import EcrImageStore, NotFoundError
+from agent_env.store.secret_store import LocalSecretStore
 from tst.unit.providers.env_state.fakes import (
     EXTERNAL_READINESS_SERVICE,
     EXTERNAL_STATE_TYPE,
@@ -788,6 +789,30 @@ async def test_container_mode_injects_the_registered_environment_name():
 
 
 @pytest.mark.asyncio
+async def test_a_container_deploy_hands_the_mcp_server_its_settings_resolved_and_logs_no_secret(monkeypatch, caplog):
+    get_config().set_secret_store(LocalSecretStore({"slack-bot-token": "tk-m4v8hd"}, use_env=False))
+    monkeypatch.setenv("SLACK_REGION", "eu-1")
+    caplog.set_level(logging.DEBUG)
+    slack = MCPServerEnv(id="slack", version=1, docker_image_artifact=_image("mcp-slack"), environment_name="slack",
+                         settings={"SLACK_BOT_TOKEN": "secret:slack-bot-token", "SLACK_REGION": "env:SLACK_REGION",
+                                   "SLACK_DRY_RUN": False}, secret_settings=["SLACK_BOT_TOKEN"])
+    provider, gp, calls = ModalSandboxProvider(), EnvironmentGatewayProvider(), []
+
+    async def create_container(**kwargs):
+        calls.append(kwargs)
+        return _FakeSandbox(kwargs["image_name"], kwargs["port"], f"https://{kwargs['image_name']}.modal.host")
+
+    with _slack_in_containers(gp, provider, create_container) as args:
+        await gp._deploy_via_containers(sandbox_provider=provider, **{**args, "mcp_servers": [mcp_server_config(slack)]})
+
+    [mcp] = [call["env"] for call in calls if call["image_name"] == "mcp-slack"]
+    assert {name: mcp[name] for name in slack.settings} == {
+        "SLACK_BOT_TOKEN": "tk-m4v8hd", "SLACK_REGION": "eu-1", "SLACK_DRY_RUN": "false"}
+    assert mcp["ENVIRONMENT_NAME"] == "slack" and mcp["DATABASE_URL"].startswith("postgresql")
+    assert "m4v8hd" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_nothing_set_means_nothing_sent():
     """An unsized deploy must reach the provider with no cpu at all, so its per-backend
     floor applies. Passing None would instead mean "no reservation" to the backend."""
@@ -1238,70 +1263,32 @@ def test_compose_hands_the_control_token_to_the_gateway_alone():
         state_instance=LocalPostgresStateProvider.default_instance())
 
 
-def test_a_secret_the_generator_quotes_is_masked_in_the_logged_compose():
-    lines = [_environment_line("API_KEY", "abc: def"), _environment_line("DB_PASSWORD", "line one\nline two"),
-             _environment_line("PLAIN", "a: b")]
-    assert all('"' in line for line in lines)
-    redacted = _redact_compose_secrets("\n".join(lines))
-    assert "abc" not in redacted and "line one" not in redacted
-    assert redacted.splitlines() == ['      - "API_KEY=***"', '      - "DB_PASSWORD=***"', '      - "PLAIN=a: b"']
+def test_the_compose_services_a_deploy_logs_are_its_rendered_services_and_none_of_its_networks():
+    shop = WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop")
+    for compose in (_compose_with_sidecar(),
+                    _compose_for([MCPServerConfig(image="mcp-slack", environment_name="slack")], [shop])):
+        networks = yaml.safe_load(compose)["networks"]
+        assert networks and _compose_services(compose) == list(yaml.safe_load(compose)["services"])
+        assert not set(networks) & set(_compose_services(compose))
 
 
-def test_a_quoted_or_multiline_secret_in_a_rendered_compose_is_masked_and_the_compose_still_reads_back():
-    from agent_env.env.envs.service_db import ServiceDBConfig
-
-    secrets_in = {"VENDOR_API_KEY": "first: half", "SIGNING_PASSWORD": "-----BEGIN-----\nkey body\n-----END-----"}
-    rendered = EnvironmentGatewayProvider().create_docker_compose(
-        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack", extra_env_vars=secrets_in)],
-        gateway_image="agent-gateway",
-        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
-        state_instance=LocalPostgresStateProvider.default_instance(),
-    )
-    env = dict(item.split("=", 1) for item in yaml.safe_load(rendered)["services"]["slack"]["environment"])
-    assert {key: env[key] for key in secrets_in} == secrets_in
-
-    redacted = _redact_compose_secrets(rendered)
-    assert all(fragment not in redacted for fragment in ("first", "half", "BEGIN", "key body"))
-    redacted_env = dict(item.split("=", 1) for item in yaml.safe_load(redacted)["services"]["slack"]["environment"])
-    assert {key: redacted_env[key] for key in secrets_in} == {"VENDOR_API_KEY": "***", "SIGNING_PASSWORD": "***"}
-
-
-def test_a_quoted_or_multiline_secret_in_a_slots_rendered_compose_is_masked_and_still_reads_back():
+@pytest.mark.parametrize("slot", [{}, {"door_token": "the-door-token"}], ids=["default", "slot"])
+def test_a_quoted_or_multiline_value_in_a_rendered_compose_reads_back_as_written(slot):
     from agent_env.env.envs.service_db import ServiceDBConfig
     from agent_env.providers.env_providers.stack_layout import StackLayout
 
-    secrets_in = {"VENDOR_API_KEY": "first: half", "SIGNING_PASSWORD": "-----BEGIN-----\nkey body\n-----END-----"}
+    values = {"VENDOR_API_KEY": "first: half", "SIGNING_PASSWORD": "-----BEGIN-----\nkey body\n-----END-----",
+              "PLAIN": "a: b"}
     rendered = EnvironmentGatewayProvider().create_docker_compose(
-        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack", extra_env_vars=secrets_in)],
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack", extra_env_vars=values)],
         gateway_image="agent-gateway",
         state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
         state_instance=LocalPostgresStateProvider.default_instance(),
-        stack_layout=StackLayout.for_slot(3), door_token="the-door-token",
+        **({"stack_layout": StackLayout.for_slot(3), **slot} if slot else {}),
     )
     env = dict(item.split("=", 1) for item in yaml.safe_load(rendered)["services"]["slack"]["environment"])
-    assert {key: env[key] for key in secrets_in} == secrets_in
-
-    redacted = _redact_compose_secrets(rendered)
-    assert all(fragment not in redacted for fragment in ("first", "half", "BEGIN", "key body", "the-door-token"))
-    redacted_env = dict(item.split("=", 1) for item in yaml.safe_load(redacted)["services"]["slack"]["environment"])
-    assert {key: redacted_env[key] for key in secrets_in} == {"VENDOR_API_KEY": "***", "SIGNING_PASSWORD": "***"}
-
-
-def test_redact_compose_secrets_masks_only_secret_env_lines():
-    """The logged compose masks *SECRET/PASSWORD/TOKEN env values but leaves everything else
-    (image refs, ports, non-secret env, DATABASE_URL) intact."""
-    compose = _compose_with_sidecar()
-    redacted = _redact_compose_secrets(compose)
-    # secret value gone, key preserved
-    assert "s3cr3t-token-value" not in redacted and "ctl-token-value" not in redacted
-    assert "      - UPSTREAM_CLIENT_SECRET=***" in redacted
-    assert "      - AGENTENV_CONTROL_TOKEN=***" in redacted
-    # non-secret lines untouched
-    assert "      - UPSTREAM_URL=https://upstream.sandbox.example.com/abc" in redacted
-    assert "    image: ecr/relay:1.0.4" in redacted
-    assert '      - "18768:8000"' in redacted
-    # the un-redacted compose still carries the real secret (only the log copy is masked)
-    assert "s3cr3t-token-value" in compose
+    assert {key: env[key] for key in values} == values
+    assert _compose_services(rendered).count("slack") == 1
 
 
 @pytest.mark.parametrize("names", [("cf-access-client-id", "cf-access-client-secret"), ()], ids=["named", "none"])
@@ -1627,7 +1614,7 @@ def test_website_backend_gets_both_service_name_and_environment_name():
     assert _env_values(frontend, "ENVIRONMENT_NAME") == []
 
 
-def test_each_website_backend_gets_a_session_secret_of_its_own_which_the_logged_compose_masks():
+def test_each_website_backend_gets_a_session_secret_of_its_own():
     compose = _compose_for([], website_configs=[
         WebsiteConfig(backend_image="ecr/shop-be:1", frontend_image=None, environment_name="shop"),
         WebsiteConfig(backend_image="ecr/notes-be:1", frontend_image=None, environment_name="notes"),
@@ -1635,7 +1622,6 @@ def test_each_website_backend_gets_a_session_secret_of_its_own_which_the_logged_
     (shop,) = _env_values(_service_block(compose, "shop-website-backend"), SESSION_SECRET_ENV)
     (notes,) = _env_values(_service_block(compose, "notes-website-backend"), SESSION_SECRET_ENV)
     assert re.fullmatch(r"[0-9a-f]{64}", shop) and re.fullmatch(r"[0-9a-f]{64}", notes) and shop != notes
-    assert shop not in _redact_compose_secrets(compose) and notes not in _redact_compose_secrets(compose)
 
 
 def test_the_gateway_is_handed_each_synthetic_sites_stored_names_and_the_sites_it_lists_by_name():
@@ -1900,19 +1886,76 @@ async def test_a_gateway_deploy_refuses_a_name_that_isnt_one_before_anything_sta
     launch.assert_not_awaited()
 
 
+class _BashVm(VmSandbox):
+    """A VM host that runs each script with bash in ``cwd`` and takes no stdin on exec; each of its execs counted in
+    ``drops``, from 0, ends with no exit code and runs nothing."""
+
+    def __init__(self, cwd, drops=()):
+        self.sandbox_id, self.cwd, self.drops, self.execs = "vm-bash", cwd, set(drops), 0
+
+    async def exec_with_output(self, *args):
+        self.execs += 1
+        if self.execs - 1 in self.drops:
+            return -1, "", "closed with no exit"
+        done = subprocess.run(["bash", "-c", args[-1]], cwd=self.cwd, capture_output=True, text=True)
+        return done.returncode, done.stdout, done.stderr
+
+    async def exec(self, *command):
+        raise AssertionError("not used")
+
+    async def terminate(self):
+        pass
+
+
 @pytest.mark.asyncio
-async def test_a_written_file_holds_its_content_as_it_is_and_runs_none_of_it(tmp_path):
+@pytest.mark.parametrize("over_stdin", [True, False], ids=["stdin", "exec"])
+async def test_a_written_file_holds_its_content_as_it_is_and_runs_none_of_it(tmp_path, over_stdin):
     content = "services:\nCOMPOSE_EOF\ntouch pwned\nINIT_EOF\n$(touch pwned) `touch pwned` 'it''s' %s \\n"
-    target = tmp_path / "docker-compose.yml"
-    host = MagicMock(exec_script=AsyncMock(side_effect=lambda script, **_: subprocess.run(
-        ["bash", "-c", script], cwd=tmp_path, check=True)))
-    await EnvironmentGatewayProvider._write_file(host, str(target), content)
-    assert target.read_text() == content + "\n"
+    host = LocalSandbox(work_dir=tmp_path) if over_stdin else _BashVm(tmp_path)
+    path = "/app/docker-compose.yml" if over_stdin else str(tmp_path / "docker-compose.yml")
+
+    await EnvironmentGatewayProvider._write_file(host, path, content)
+
+    assert (tmp_path / "docker-compose.yml").read_text() == content + "\n"
     assert not (tmp_path / "pwned").exists()
 
 
 @pytest.mark.asyncio
-async def test_a_vm_deploy_writes_its_compose_file_as_one_quoted_argument():
+@pytest.mark.parametrize("dropped", [0, 1], ids=["mkdir", "write"])
+async def test_a_file_written_over_exec_is_written_again_after_an_exec_that_ended_with_no_exit(
+        tmp_path, monkeypatch, dropped):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    host = _BashVm(tmp_path, drops={dropped})
+
+    await EnvironmentGatewayProvider._write_file(host, str(tmp_path / "docker-compose.yml"), "services: {}")
+
+    assert (tmp_path / "docker-compose.yml").read_text() == "services: {}\n"
+
+
+@pytest.mark.asyncio
+async def test_a_file_written_over_exec_whose_every_try_ends_with_no_exit_is_raised(tmp_path, monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    with pytest.raises(RuntimeError, match=r"Writing .*docker-compose.yml failed \(exit -1\)"):
+        await EnvironmentGatewayProvider._write_file(_BashVm(tmp_path, drops={0, 1, 2}),
+                                                     str(tmp_path / "docker-compose.yml"), "services: {}")
+
+
+@pytest.mark.asyncio
+async def test_a_file_written_over_exec_whose_script_fails_is_raised_after_one_try_naming_its_exit(tmp_path, monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    (tmp_path / "a-file").write_text("")
+    host = _BashVm(tmp_path)
+
+    with pytest.raises(RuntimeError, match=r"Script failed \(exit 1\)"):
+        await EnvironmentGatewayProvider._write_file(host, str(tmp_path / "a-file" / "sub" / "docker-compose.yml"),
+                                                     "services: {}")
+
+    assert host.execs == 1
+
+
+@pytest.mark.asyncio
+async def test_a_vm_deploy_writes_its_compose_file_over_stdin_on_no_command_line():
     from agent_env.env.gateway import GatewayMode
     from agent_env.providers.env_state import DatabaseStateProvider
 
@@ -1937,9 +1980,9 @@ async def test_a_vm_deploy_writes_its_compose_file_as_one_quoted_argument():
                 gateway_mode=GatewayMode.PERFORMANCE, ttl_seconds=60, disk_size_gb=10,
             )
 
-    scripts = [call.args[0] for call in sandbox.exec_script.await_args_list]
-    assert ["printf", "%s\\n", compose, ">", f"{GATEWAY_APP_DIR}/docker-compose.yml"] in map(shlex.split, scripts)
-    assert not any("<<" in script for script in scripts)
+    sandbox.write_secret_file.assert_any_await(f"{compose}\n".encode(), f"{GATEWAY_APP_DIR}/docker-compose.yml",
+                                               max_retries=2)
+    assert not any("COMPOSE_EOF" in call.args[0] for call in sandbox.exec_script.await_args_list)
 
 
 _PROBE_CARD = {"name": "env1234", "children_environments": [
@@ -2150,7 +2193,7 @@ async def test_deploy_returns_the_gateway_record_for_the_env(caplog):
     gp, external = EnvironmentGatewayProvider(), MagicMock(state_type="remote", instance_id="st-ext")
     state_provider = MagicMock(spec=DatabaseStateProvider, prepare=AsyncMock(), teardown=AsyncMock())
     vm = MagicMock(sandbox_id="vm-1", type="modal_vm", tunnel_urls={18765: "https://vm.example"}, host_port=lambda port: port, host_ips=(),
-                   load_docker_images=AsyncMock(), exec_script=AsyncMock(), exec_with_output=AsyncMock(return_value=(0, "gateway", "")))
+                   load_docker_images=AsyncMock(), exec_script=AsyncMock(), write_secret_file=AsyncMock(), exec_with_output=AsyncMock(return_value=(0, "gateway", "")))
     env = MagicMock(id="crm-env", version=3, environment_name="slack", docker_image_artifact=_loadable("mcp-slack"))
     card = {"name": "env1234", "children_environments": []}
     acquire = AsyncMock(return_value=external)
@@ -2199,7 +2242,7 @@ async def test_a_deploy_with_websites_records_the_card_read_once_they_are_ready(
     gp, external = EnvironmentGatewayProvider(), MagicMock(state_type="remote", instance_id="st-ext")
     state_provider = MagicMock(spec=DatabaseStateProvider, prepare=AsyncMock(), teardown=AsyncMock())
     vm = MagicMock(sandbox_id="vm-1", type="modal_vm", tunnel_urls={18765: "https://vm.example"}, host_port=lambda port: port, host_ips=(),
-                   load_docker_images=AsyncMock(), exec_script=AsyncMock(), exec_with_output=AsyncMock(return_value=(0, "gateway", "")))
+                   load_docker_images=AsyncMock(), exec_script=AsyncMock(), write_secret_file=AsyncMock(), exec_with_output=AsyncMock(return_value=(0, "gateway", "")))
     env = WebsiteEnv(id="web-shop", version=1, backend_docker_image_artifact=_loadable("shop-be"),
                      frontend_docker_image_artifact=_loadable("shop-fe"), environment_name="shop")
     before, after = {"name": "env1234", "children_environments": []}, {"name": "env1234", "children_environments": [{"name": "shop"}]}
@@ -2960,7 +3003,7 @@ def test_compose_fronts_each_external_child_as_an_mcp_server_and_a_rest_route_by
     assert "CLOCK_FOLLOWER_TOKENS" not in env
 
 
-def test_compose_names_the_gateways_computers_and_passes_its_token_on_to_them_only_when_it_has_one():
+def test_compose_names_the_gateways_computers_with_their_own_tokens_and_logs_none_of_them(caplog):
     from agent_env.env.envs.service_db import ServiceDBConfig
     from agent_env.env.gateway import ExternalChild
 
@@ -2969,16 +3012,24 @@ def test_compose_names_the_gateways_computers_and_passes_its_token_on_to_them_on
             mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")], gateway_image="agent-gateway",
             state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
             state_instance=LocalPostgresStateProvider.default_instance(), control_token=control_token,
-            external_children=(ExternalChild("desktop", "https://desk.example/mcp", "https://desk.example"),
-                               ExternalChild("laptop", "https://lap.example/mcp", "https://lap.example")))
+            external_children=(ExternalChild("desktop", "https://desk.example/mcp", "https://desk.example",
+                                             control_token="desk-own"),
+                               ExternalChild("laptop", "https://lap.example/mcp", "https://lap.example",
+                                             control_token="lap-own")))
         return dict(line.split("=", 1) for line in yaml.safe_load(rendered)["services"][GATEWAY_SERVICE_NAME]["environment"])
 
-    assert gateway_env("gw-token")["CONTROL_TOKEN_CHILDREN"] == "desktop,laptop"
-    assert "CONTROL_TOKEN_CHILDREN" not in gateway_env(None)
+    caplog.set_level(logging.DEBUG)
+    assert gateway_env("gw-token")["CHILD_CONTROL_TOKENS"] == gateway_env(None)["CHILD_CONTROL_TOKENS"] == \
+        "desktop=desk-own,laptop=lap-own"
+    assert "CONTROL_TOKEN_CHILDREN" not in gateway_env("gw-token")
+    assert gateway_env("gw-token")["AGENTENV_CONTROL_TOKEN"] == "gw-token"
+    assert "AGENTENV_CONTROL_TOKEN_SHA256" not in gateway_env("gw-token")
+    assert "AGENTENV_CONTROL_TOKEN" not in gateway_env(None)
     assert gateway_env("gw-token")["COMPUTERS"] == gateway_env(None)["COMPUTERS"] == "desktop,laptop"
+    assert "desk-own" not in caplog.text and "lap-own" not in caplog.text
 
 
-def test_compose_declares_the_children_that_follow_the_clock_by_their_read_tokens_and_logs_none_of_them():
+def test_compose_declares_the_children_that_follow_the_clock_by_their_read_tokens():
     from agent_env.env.envs.service_db import ServiceDBConfig
     from agent_env.env.gateway import ExternalChild
 
@@ -2995,8 +3046,6 @@ def test_compose_declares_the_children_that_follow_the_clock_by_their_read_token
                for name, service in services.items()}
     assert {name: items for name, items in holders.items() if items} == {
         GATEWAY_SERVICE_NAME: ["CLOCK_FOLLOWER_TOKENS=desktop=read-desk,laptop=read-lap"]}
-    redacted = _redact_compose_secrets(rendered)
-    assert "read-desk" not in redacted and "      - CLOCK_FOLLOWER_TOKENS=***" in redacted
 
 
 def test_no_service_depends_on_the_gateway_so_a_vm_deploy_can_start_them_all_before_it():
@@ -3028,8 +3077,8 @@ async def test_a_vm_deploy_starts_its_children_beside_its_services_and_the_gatew
     sandbox.url_from_sandbox = MagicMock(side_effect=lambda url: url.replace("localhost", "host.docker.internal"))
     order, composes = [], []
 
-    async def children(reach, control_token):
-        order.append(("children", reach, control_token))
+    async def children(reach):
+        order.append(("children", reach))
         return [ExternalChild("desktop", "http://localhost:20001/mcp", "http://localhost:20001", "read-desk")]
 
     def compose(**kwargs):
@@ -3055,12 +3104,12 @@ async def test_a_vm_deploy_starts_its_children_beside_its_services_and_the_gatew
             gateway_port=18765, website_configs=None, website_images=None, gateway_mode=GatewayMode.PERFORMANCE, ttl_seconds=60,
             disk_size_gb=10, children=children, control_token="gw-token")
 
-    assert sorted(order[:2]) == [("children", "https://gw.example", "gw-token"), ("up", f"--scale {GATEWAY_SERVICE_NAME}=0")]
+    assert sorted(order[:2]) == [("children", "https://gw.example"), ("up", f"--scale {GATEWAY_SERVICE_NAME}=0")]
     assert order[2:] == [("up", "")]
     assert composes == [(), (ExternalChild("desktop", "http://host.docker.internal:20001/mcp", "http://host.docker.internal:20001",
                                            "read-desk"),)]
-    written = [shlex.split(call.args[0]) for call in sandbox.exec_script.await_args_list]
-    assert ["printf", "%s\\n", "compose 2", ">", f"{GATEWAY_APP_DIR}/docker-compose.yml"] in written
+    written = [call.args[:2] for call in sandbox.write_secret_file.await_args_list]
+    assert (b"compose 2\n", f"{GATEWAY_APP_DIR}/docker-compose.yml") in written
 
 
 @pytest.mark.asyncio
@@ -3074,7 +3123,7 @@ async def test_a_vm_deploy_whose_children_or_services_fail_raises_once_both_have
     gp._state_instance = MagicMock()
     ended = []
 
-    async def children(reach, control_token):
+    async def children(reach):
         await asyncio.sleep(0.05)
         ended.append("children")
         if failing == "children":
@@ -3118,9 +3167,9 @@ async def test_container_mode_starts_children_beside_its_servers_and_hands_the_g
             return _FakeSandbox(f"db-{port}", port, f"tcp://db.modal.host:{port}")
         return _FakeSandbox(f"sb-{kwargs['image_name']}-{port}", port, f"https://{kwargs['image_name']}.modal.host")
 
-    async def children(reach, control_token):
-        reaches.append((reach, control_token))
-        return [ExternalChild("desktop", "https://desk.example/mcp", "https://desk.example", "read-desk")]
+    async def children(reach):
+        reaches.append(reach)
+        return [ExternalChild("desktop", "https://desk.example/mcp", "https://desk.example", "read-desk", "desk-own")]
 
     gateway_env = MagicMock(docker_image_artifact=_image("agent-gateway"))
     db_env = MagicMock()
@@ -3139,11 +3188,12 @@ async def test_container_mode_starts_children_beside_its_servers_and_hands_the_g
             control_token="gw-token")
 
     env = create_calls[-1]["env"]
-    assert reaches == [(None, "gw-token")]
+    assert reaches == [None]
     assert env["INTERNAL_MCP_SERVERS"].split(",")[-1] == "desktop=https://desk.example/mcp"
     assert env["REST_PROXY_URLS"].split(",")[-1] == "desktop=https://desk.example"
     assert env["CLOCK_FOLLOWER_TOKENS"] == "desktop=read-desk"
-    assert env["CONTROL_TOKEN_CHILDREN"] == "desktop"
+    assert env["CHILD_CONTROL_TOKENS"] == "desktop=desk-own"
+    assert "CONTROL_TOKEN_CHILDREN" not in env
     assert env["COMPUTERS"] == "desktop"
 
 

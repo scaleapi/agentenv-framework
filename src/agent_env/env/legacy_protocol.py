@@ -162,6 +162,13 @@ def _on_own_sandboxes(servers: list[BackingServer], child_envs: dict[str, dict])
     return [server for server in servers if server.environment_name not in child_envs] + own
 
 
+def named_server(servers: list[BackingServer], environment_name: str) -> Optional[BackingServer]:
+    """The server of ``servers`` that a name picks: its MCP server when a website shares the name, as a MultiEnv's load
+    does, else the first of the name; None when none has it."""
+    named = [s for s in servers if s.environment_name == environment_name]
+    return next((s for s in named if s.mcp), named[0] if named else None)
+
+
 async def server_card(server: BackingServer, gateway_url: Optional[str], timeout: int = 10) -> tuple[Optional[str], Optional[dict]]:
     """A server's card and the base its endpoints resolve against: as the env's card lists it, None for a server the
     card lists none for, else read live at its gateway path (``child_env_card``)."""

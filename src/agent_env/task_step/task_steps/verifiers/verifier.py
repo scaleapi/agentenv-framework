@@ -12,14 +12,11 @@ import uuid
 from abc import abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from importlib.metadata import packages_distributions
-from typing import Any, ClassVar, Optional, TypedDict
-
-from packaging.utils import canonicalize_name
+from typing import Any, ClassVar, Iterable, Mapping, Optional, TypedDict
 
 from agent_env.config import get_config
-from agent_env.plugins import _requirements
-from agent_env.task_step.context import TaskStepContext
+from agent_env.plugins import distribution_version
+from agent_env.task_step.context import ATTEMPT_EPOCH, TaskStepContext
 from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, aggregate_score
 from agent_env.task_step.thread_work import finish_on_thread
@@ -32,6 +29,19 @@ VERIFICATIONS_KEY = "verifications"
 # The version of the rules the base applies to every verifier's rows and pass rule; a change that can move a grade
 # bumps it, and every grade records it in its verifier_settings.
 SCORING_RULES = 1
+# Keys a verifier's settings may hold that record how its grading went, not what it graded with: the host its judge's
+# calls reached, the trajectory source of each turn it read and the formats those were, and which settings a run's
+# overrides changed, whose values the settings hold too. A comparison of two runs' settings reads these apart
+# (``agent_env.task.drift``).
+JUDGE_ENDPOINT_HOST_SETTING = "judge_endpoint_host"
+TRAJECTORY_SOURCES_SETTING = "trajectory_sources"
+TRAJECTORY_FORMATS_READ_SETTING = "trajectory_formats_read"
+OVERRIDDEN_SETTING = "overridden"
+GRADING_EVIDENCE_SETTINGS = frozenset({JUDGE_ENDPOINT_HOST_SETTING, TRAJECTORY_SOURCES_SETTING,
+                                       TRAJECTORY_FORMATS_READ_SETTING, OVERRIDDEN_SETTING})
+# Settings that say where a verifier's judge runs, as a run's sandbox overrides do, not what it grades with.
+JUDGE_SANDBOX_TYPE_SETTING = "judge_sandbox_type"
+PLACEMENT_SETTINGS = frozenset({JUDGE_SANDBOX_TYPE_SETTING})
 DEFAULT_MIN_PASSING_SCORE = 1.0
 OUTPUT_INLINE_BYTES = 16 * 1024
 SETTING_INLINE_BYTES = 1024
@@ -41,7 +51,6 @@ REASONING_CHARS = 2000
 # min_passing_score, which the grade holds itself.
 _NOT_SETTINGS = ("id", "type", "version", "depends_on", "fail_task_on_error", "retry_config", "verifier_id",
                  "min_passing_score")
-_FRAMEWORK = "agentenv-framework"
 
 
 class VerifierStatus(str, Enum):
@@ -63,14 +72,16 @@ class _GradeFields(TypedDict):
     verifier_type: str
     verifier_version: Optional[str]
     verifier_settings: dict[str, Any]
+    attempt_epoch: Optional[int]
 
 
 class Grade(_GradeFields, total=False):
     """A verifier step's named grade, as ``context.metadata["grades"][<step id>]`` holds it. ``verifier_status`` is a
     ``VerifierStatus`` value, and ``score`` is None unless it is ``graded``; each ``verifier_criteria`` row has ``id``,
-    ``score``, ``passed``, ``weight`` and ``skipped``, besides any other keys the verifier gave it. The two
-    ``verifier_output`` fields here are written only for a large output; ``judge_calls``, a judge's record of each model
-    call it made, only by a judge (``grade_fields``)."""
+    ``score``, ``passed``, ``weight`` and ``skipped``, besides any other keys the verifier gave it. ``attempt_epoch``
+    is the attempt epoch the step ran under (``ATTEMPT_EPOCH``), None outside ``Task.run``, so a reader can tell a grade
+    an attempt wrote from one its resume restored. The two ``verifier_output`` fields here are written only for a large
+    output; ``judge_calls``, a judge's record of each model call it made, only by a judge (``grade_fields``)."""
 
     verifier_output_ref: dict[str, Any]
     verifier_output_offload_error: str
@@ -221,8 +232,9 @@ class VerifierTaskStep(TaskStep):
             verifier_output=None,
             verifier_criteria=rows,
             verifier_type=self.type,
-            verifier_version=_providing_version(type(self).__module__),
-            verifier_settings=self._settings(context),
+            verifier_version=distribution_version(type(self)),
+            verifier_settings=self.recorded_settings(context),
+            attempt_epoch=ATTEMPT_EPOCH.get(),
             **self.grade_fields(context),
         )
 
@@ -233,9 +245,10 @@ class VerifierTaskStep(TaskStep):
             return verification.score
         return aggregate_score(verification.criteria or [], self.score_aggregator)
 
-    def _settings(self, context: TaskStepContext) -> dict[str, Any]:
-        """``verifier_settings`` as the grade records it, compacted; a failing one is recorded rather than raised, since a
-        failed grade records settings too and must not lose the verifier's own error."""
+    def recorded_settings(self, context: TaskStepContext) -> dict[str, Any]:
+        """``verifier_settings`` as a record keeps them, compacted: the grade, and a run's lock at its start
+        (``agent_env.task.run_lock``); a failing one is recorded rather than raised, since a failed grade records
+        settings too and must not lose the verifier's own error."""
         try:
             settings = {k: _compact(v) for k, v in self.verifier_settings(context).items()}
         except Exception as exc:
@@ -289,6 +302,14 @@ def _capped(text: Optional[str]) -> Optional[str]:
     return f"{text[:REASONING_CHARS]}… ({len(text)} characters)"
 
 
+def trajectory_formats_read(sources: Iterable[Mapping[str, Any]]) -> list[str]:
+    """The distinct formats a judge's ``trajectory_sources`` read its turns as, an ATIF copy's with its adapter's
+    version, however many turns it read: a few names, which stay whole where the per-turn list, past
+    ``SETTING_INLINE_BYTES``, is kept as its hash."""
+    return sorted({f"{source.get('format')}@{source['adapter_version']}" if source.get("adapter_version")
+                   else str(source.get("format")) for source in sources})
+
+
 def _compact(value: Any) -> Any:
     body = canonical_json(value)
     if len(body) <= SETTING_INLINE_BYTES:
@@ -301,13 +322,3 @@ def _store_output(instance_id: Optional[str], step_id: str, body: bytes) -> str:
     key = (f"{config.get_artifact_key_prefix()}verifier-outputs/instance_id={instance_id}/"
            f"{step_id}-{uuid.uuid4().hex}.json")
     return config.get_object_store().put(key, body, content_type="application/json")
-
-
-@functools.cache
-def _providing_version(module: str) -> Optional[str]:
-    """The version of the installed package that holds ``module``: agentenv-framework's for agent_env's own; None when
-    no one package does, as for a module on the path or an editable plugin."""
-    if module.partition(".")[0] == "agent_env":
-        return _requirements.installed(_FRAMEWORK)
-    name = _requirements.distribution_holding(module, packages_distributions())
-    return _requirements.installed(canonicalize_name(name)) if name else None

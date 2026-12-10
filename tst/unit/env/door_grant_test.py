@@ -41,7 +41,7 @@ def _record(door_token: str | None) -> DeployedGatewayEnv:
 
 def test_the_default_stacks_grant_is_its_control_token_on_its_address_alone():
     record = _record(None)
-    assert record.grants == {GATEWAY: CONTROL}
+    assert record.control_grants == {GATEWAY: CONTROL}
     assert record.control_headers == CONTROL
     for url in (GATEWAY, PGWEB, DB_MCP):
         assert record.door_headers_for(url) == {}
@@ -49,7 +49,7 @@ def test_the_default_stacks_grant_is_its_control_token_on_its_address_alone():
 
 def test_a_slots_grant_carries_the_door_header_to_its_gateway_and_the_consoles_under_it_and_nowhere_else():
     record = _record("door-tok")
-    assert record.grants == {GATEWAY: {**DOOR, **CONTROL}}
+    assert record.control_grants == {GATEWAY: {**DOOR, **CONTROL}}
     assert record.control_headers == {**DOOR, **CONTROL}
     assert record.control_headers_for(f"{GATEWAY}/svc/mcp-slack/api/reset") == {**DOOR, **CONTROL}
     assert record.control_headers_for(DB_MCP) == {**DOOR, **CONTROL}
@@ -82,20 +82,20 @@ def seen(monkeypatch) -> list[httpx.Request]:
 async def _legacy_calls(base: str) -> None:
     await legacy_protocol.reset_via_rest(base)
     await legacy_protocol.add_via_rest(base, "/data/x.json")
-    await legacy_protocol._export_state_at(base, timeout=5, verify=True)
+    await legacy_protocol._export_state_at(base, timeout=5, verify=True, headers=None)
     await legacy_protocol.v1_base_url(None, GATEWAY, "slack")
     await _resolve_manifest_endpoint(base, "slack")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("door_token", "sent"), [(None, {}), ("door-tok", DOOR)])
-async def test_legacy_calls_under_a_grant_send_the_door_header_alone(seen, door_token, sent):
-    with protocol_v1.authorized(_record(door_token).grants):
+@pytest.mark.parametrize(("door_token", "door"), [(None, {}), ("door-tok", DOOR)])
+async def test_legacy_calls_under_a_grant_send_the_grant_and_card_reads_the_door_header_alone(seen, door_token, door):
+    with protocol_v1.authorized(_record(door_token).control_grants):
         await _legacy_calls(f"{GATEWAY}/svc/mcp-slack")
-    assert len(seen) == 5
-    for request in seen:
-        assert {k: v for k, v in request.headers.items() if k in (SLOT_TOKEN_HEADER.lower(), "authorization")} == \
-            {k.lower(): v for k, v in sent.items()}
+    sent = [{k: v for k, v in request.headers.items() if k in (SLOT_TOKEN_HEADER.lower(), "authorization")}
+            for request in seen]
+    assert sent == [*[{k.lower(): v for k, v in {**door, **CONTROL}.items()}] * 3,
+                    *[{k.lower(): v for k, v in door.items()}] * 2]
 
 
 @pytest.mark.asyncio
@@ -168,7 +168,7 @@ def _door_sent(requests: list[httpx.Request]) -> set[str | None]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("door_token", "sent"), [(None, None), ("door-tok", "door-tok")])
 async def test_the_legacy_mcp_reset_sends_the_door_header_under_a_slots_grant(served, door_token, sent):
-    with protocol_v1.authorized(_record(door_token).grants):
+    with protocol_v1.authorized(_record(door_token).control_grants):
         assert await legacy_protocol.offers_tool(f"{GATEWAY}/mcp", "crm_reset")
         assert not (await legacy_protocol.reset_via_mcp_tool(f"{GATEWAY}/mcp", "crm", max_retries=1)).isError
     assert {request.url.path for request in served} == {"/mcp"}
@@ -178,7 +178,7 @@ async def test_the_legacy_mcp_reset_sends_the_door_header_under_a_slots_grant(se
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("door_token", "sent"), [(None, None), ("door-tok", "door-tok")])
 async def test_the_legacy_export_state_stream_sends_the_door_header_under_a_slots_grant(served, tmp_path, door_token, sent):
-    with protocol_v1.authorized(_record(door_token).grants):
+    with protocol_v1.authorized(_record(door_token).control_grants):
         suffix = await SnapshotEnvTaskStep._export_environment_to_file(GATEWAY, "slack", str(tmp_path / "out"), 30)
     assert suffix == ".json"
     assert served[-1].url.path == "/svc/mcp-slack/export-state"

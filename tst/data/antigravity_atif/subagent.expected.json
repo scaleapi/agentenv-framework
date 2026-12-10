@@ -1,0 +1,287 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-antigravity-subagent",
+ "agent": {
+  "name": "Antigravity",
+  "version": "1.0.0",
+  "model_name": "anthropic/claude-sonnet-5-5"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-28T17:40:16.189905Z",
+   "source": "user",
+   "message": "Use your invoke_subagent tool to have a subagent create notes.txt holding the word forty-two and report back, then run `cat notes.txt` yourself and reply with only what it prints.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-antigravity-subagent",
+     "task_id": "f105a930-4965-46cd-9303-8cf258cc1e54",
+     "message_id": "5484d344ae404ff9b4dea9d6c5ccf360",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-28T17:40:18.673Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "bdc220635a250d578342d687f49e9e5b:1",
+     "function_name": "invoke_subagent",
+     "arguments": {}
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "bdc220635a250d578342d687f49e9e5b:1",
+      "content": "Creating notes file",
+      "subagent_trajectory_ref": [
+       {
+        "trajectory_id": "subagent-2"
+       }
+      ]
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 19448,
+    "cached_tokens": 0,
+    "completion_tokens": 180,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-28T17:40:20.619Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 19853,
+    "cached_tokens": 0,
+    "completion_tokens": 170,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-28T17:40:22.434Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "Subagent still running; I'll wait for its report.",
+   "metrics": {
+    "prompt_tokens": 20174,
+    "cached_tokens": 0,
+    "completion_tokens": 111,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-28T17:40:24.639Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 20462,
+    "cached_tokens": 0,
+    "completion_tokens": 167,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 6,
+   "timestamp": "2026-11-28T17:40:26.519Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "bdc220635a250d578342d687f49e9e5b:7",
+     "function_name": "run_command",
+     "arguments": {
+      "command_line": "cat notes.txt",
+      "working_dir": "/app"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "bdc220635a250d578342d687f49e9e5b:7",
+      "content": "{\"output\": \"forty-two\\r\\n\"}"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 21094,
+    "cached_tokens": 0,
+    "completion_tokens": 172,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 7,
+   "timestamp": "2026-11-28T17:40:27.626Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "forty-two",
+   "metrics": {
+    "prompt_tokens": 21331,
+    "cached_tokens": 0,
+    "completion_tokens": 6,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "subagent_trajectories": [
+  {
+   "schema_version": "ATIF-v1.8",
+   "trajectory_id": "subagent-2",
+   "agent": {
+    "name": "subagent-2",
+    "version": "unknown"
+   },
+   "steps": [
+    {
+     "step_id": 1,
+     "timestamp": "2026-11-28T17:40:20.875Z",
+     "source": "agent",
+     "model_name": "anthropic/claude-sonnet-5-5",
+     "message": "",
+     "tool_calls": [
+      {
+       "tool_call_id": "85bccfd893f6e6cbc3a84744bb8e5934:1",
+       "function_name": "edit_file",
+       "arguments": {
+        "file_path": "/app/notes.txt"
+       }
+      }
+     ],
+     "observation": {
+      "results": [
+       {
+        "source_call_id": "85bccfd893f6e6cbc3a84744bb8e5934:1",
+        "content": "Creating notes file",
+        "extra": {
+         "agentenv": {
+          "arrived": {
+           "step_id": 3
+          }
+         }
+        }
+       }
+      ]
+     },
+     "metrics": {
+      "prompt_tokens": 17084,
+      "cached_tokens": 0,
+      "completion_tokens": 200,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 0
+       }
+      }
+     },
+     "llm_call_count": 1
+    },
+    {
+     "step_id": 2,
+     "timestamp": "2026-11-28T17:40:22.962Z",
+     "source": "agent",
+     "model_name": "anthropic/claude-sonnet-5-5",
+     "message": "",
+     "metrics": {
+      "prompt_tokens": 17382,
+      "cached_tokens": 0,
+      "completion_tokens": 181,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 0
+       }
+      }
+     },
+     "llm_call_count": 1
+    },
+    {
+     "step_id": 3,
+     "timestamp": "2026-11-28T17:40:24.344Z",
+     "source": "agent",
+     "model_name": "anthropic/claude-sonnet-5-5",
+     "message": "I created [notes.txt](file:///app/notes.txt) with exactly `forty-two` and no other text. I've reported back to the parent agent.",
+     "metrics": {
+      "prompt_tokens": 17635,
+      "cached_tokens": 0,
+      "completion_tokens": 49,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 0
+       }
+      }
+     },
+     "llm_call_count": 1
+    }
+   ]
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 174463,
+  "total_completion_tokens": 1236,
+  "total_cached_tokens": 0,
+  "total_steps": 7,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "antigravity-sdk/1",
+   "adapter": {
+    "name": "antigravity-sdk-atif",
+    "version": "0.2.2"
+   }
+  }
+ }
+}

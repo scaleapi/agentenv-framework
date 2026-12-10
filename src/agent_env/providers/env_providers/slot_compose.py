@@ -81,7 +81,7 @@ def slot_compose(compose: str, layout: StackLayout, *, door_image: str, door_tok
 
 class _OneLineDumper(yaml.SafeDumper):
     """Writes a string with a line break double-quoted on one line, as the default generator does, so each env entry
-    stays one line and the logged compose's line-based masking (``_redact_compose_secrets``) covers all of it."""
+    stays one line and the line-based read of a compose's services (``_compose_services``) sees only real services."""
 
 
 def _one_line_str(dumper: yaml.SafeDumper, value: str) -> yaml.ScalarNode:

@@ -17,7 +17,7 @@ def test_turns_that_disagree_on_whether_input_counts_the_cache_leave_the_flag_un
     role.add(Usage(input_tokens=10, output_tokens=1, input_includes_cache=True))
     role.add(Usage(input_tokens=20, output_tokens=2))
 
-    entry = role.entry()
+    entry = role.entry(PriceTable())
 
     assert (entry["input_tokens"], entry["input_includes_cache"], entry["partial"]) == (30, None, False)
 
@@ -26,7 +26,7 @@ def test_a_proxy_turn_short_of_some_calls_counts_is_partial():
     role = RoleUsage("solver")
     role.add(Usage(input_tokens=10, output_tokens=1, provider_details={"unreported": {"cost_usd": 2}}))
 
-    entry = role.entry()
+    entry = role.entry(PriceTable())
 
     assert entry["partial"] is True and "unreported_calls" not in entry
 
@@ -39,7 +39,7 @@ def test_the_entry_carries_the_attempt_its_step_ran_under():
         ATTEMPT_EPOCH.reset(token)
     role.add(None)
 
-    entry = role.entry()
+    entry = role.entry(PriceTable())
 
     assert (entry["attempt"], entry["model"], entry["turns"], entry["tool_call_count"]) == (3, "claude-haiku-4-5", 1, None)
 
@@ -144,7 +144,7 @@ def test_a_turn_that_reported_any_token_count_makes_a_turn_that_reported_none_pa
     role.add(Usage(total_tokens=100))
     role.add(None)
 
-    entry = role.entry()
+    entry = role.entry(PriceTable())
 
     assert (entry["total_tokens"], entry["input_tokens"], entry["partial"]) == (100, None, True)
 
@@ -154,7 +154,7 @@ def test_an_entry_keeps_the_first_turns_unreadable_values_and_counts_them_all():
     for n in range(8):
         role.add(None, {"input_tokens": -n})
 
-    entry = role.entry()
+    entry = role.entry(PriceTable())
 
     assert entry["unparsed"] == [{"input_tokens": -n} for n in range(5)] and entry["unparsed_turns"] == 8
 
@@ -165,7 +165,7 @@ PRICES = PriceTable({"gpt-4o-mini": ModelPrice(input=0.15, output=0.6, cache_rea
 def _step_entry(monkeypatch) -> dict:
     """The entry a step records for one solver turn on openai/gpt-4o-mini that reported a million input tokens, a
     hundred thousand output tokens and its own cost of $0.50."""
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, "openai/gpt-4o-mini",
@@ -188,7 +188,7 @@ def test_usage_on_the_configured_endpoint_is_priced_with_the_agents_own_cost_kep
 
 def test_turns_that_disagree_on_whether_input_counts_the_cache_are_each_charged_for_their_cached_input_once(
         monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, "gpt-4o-mini", DeployedAgent(agent_name="a", api_url="u"))
@@ -209,7 +209,7 @@ def test_turns_that_disagree_on_whether_input_counts_the_cache_are_each_charged_
 ], ids=["output-only", "input-only", "total-only"])
 def test_a_turn_without_input_or_output_leaves_the_entry_unpriced_rather_than_priced_short(
         monkeypatch, second, why):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, "gpt-4o-mini", DeployedAgent(agent_name="a", api_url="u"))
@@ -221,7 +221,7 @@ def test_a_turn_without_input_or_output_leaves_the_entry_unpriced_rather_than_pr
 
 
 def test_a_turn_that_reported_no_tokens_beside_priced_ones_leaves_a_partial_lower_bound(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "solve")
     usage.start(ModelRole.SOLVER, "gpt-4o-mini", DeployedAgent(agent_name="a", api_url="u"))
@@ -234,7 +234,7 @@ def test_a_turn_that_reported_no_tokens_beside_priced_ones_leaves_a_partial_lowe
 
 
 def test_a_judges_calls_start_its_role_at_the_first_and_an_endpoints_bill_wins_over_the_map(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "grade")
     billed = Usage(input_tokens=1_000_000, output_tokens=100_000, input_includes_cache=True, cost_usd=0.5)
@@ -249,7 +249,7 @@ def test_a_judges_calls_start_its_role_at_the_first_and_an_endpoints_bill_wins_o
 
 
 def test_an_agents_own_cost_still_gives_way_to_the_map(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     StepUsage(context, "grade").call(ModelRole.JUDGE, Usage(input_tokens=1_000_000, output_tokens=100_000,
                                                             input_includes_cache=True, cost_usd=0.5),
@@ -259,7 +259,7 @@ def test_an_agents_own_cost_still_gives_way_to_the_map(monkeypatch):
 
 
 def test_an_endpoint_that_billed_only_some_calls_has_the_map_price_them_all(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "grade")
     counts = {"input_tokens": 1_000_000, "output_tokens": 100_000, "input_includes_cache": True}
@@ -271,7 +271,7 @@ def test_an_endpoint_that_billed_only_some_calls_has_the_map_price_them_all(monk
 
 
 def test_a_judges_call_cut_off_before_any_answered_starts_its_role_as_a_lower_bound(monkeypatch):
-    monkeypatch.setattr(usage_module, "litellm_prices", lambda: PRICES)
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
     usage = StepUsage(context, "grade")
     usage.cut_off_call(ModelRole.JUDGE, model="gpt-4o-mini", endpoint_host="proxy:4000", reported_by=ReportedBy.PROVIDER)
@@ -283,3 +283,61 @@ def test_a_judges_call_cut_off_before_any_answered_starts_its_role_as_a_lower_bo
     assert (entry["turns"], entry["partial"], entry["cost_status"]) == (2, True, "priced")
     assert entry["cost_usd"] == pytest.approx(0.21)
 
+
+
+def _tiered_entry(*tiers: tuple) -> dict:
+    """A solver entry on gpt-4o-mini from one turn per (service tier, speed), each a million input tokens and a
+    hundred thousand output tokens."""
+    role = RoleUsage("solver", "gpt-4o-mini")
+    for tier, speed in tiers:
+        role.add(Usage(input_tokens=1_000_000, output_tokens=100_000, input_includes_cache=True, service_tier=tier,
+                       speed=speed))
+    return role.entry(PRICES)
+
+
+def test_an_entry_keeps_the_tier_and_speed_its_turns_agree_on_the_standard_names_counting_as_one():
+    entry = _tiered_entry(("standard", "standard"), ("default", None), (None, "standard"))
+
+    assert (entry["service_tier"], entry["speed"]) == ("standard", "standard")
+    assert entry["cost_usd"] == pytest.approx(3 * 0.21) and "cost_assumed" not in entry
+
+
+def test_turns_that_disagree_on_their_tier_give_mixed_and_a_cost_marked_as_an_estimate():
+    entry = _tiered_entry(("standard", "standard"), ("priority", "standard"))
+
+    assert (entry["service_tier"], entry["speed"]) == ("mixed", "standard")
+    assert entry["cost_usd"] == pytest.approx(2 * 0.21)
+    assert entry["cost_assumed"] == [Assumed.STANDARD_SERVICE_TIER.value]
+
+
+def test_one_turn_reporting_a_tier_beside_others_that_report_none_gives_its_tier():
+    entry = _tiered_entry((None, None), ("flex", "fast"))
+
+    assert (entry["service_tier"], entry["speed"]) == ("flex", "fast")
+    assert entry["cost_assumed"] == [Assumed.STANDARD_SERVICE_TIER.value]
+
+
+def test_turns_that_report_no_tier_or_speed_leave_both_out():
+    entry = _tiered_entry((None, None), (None, None))
+
+    assert "service_tier" not in entry and "speed" not in entry and "cost_assumed" not in entry
+
+
+def test_a_judge_call_records_the_tier_its_response_named_beside_its_usage_and_the_speed_in_it():
+    context = TaskStepContext()
+    usage = StepUsage(context, "talk")
+    usage.reply(ModelRole.JUDGE, ModelReply(
+        "{}", "judge-m", None, {"input_tokens": 50, "output_tokens": 5, "speed": "fast"},
+        Cost(0.002, CostStatus.REPORTED, "provider", 0.002), "priority"))
+
+    [entry] = context.metadata["step_usage"]["talk"]
+    assert (entry["service_tier"], entry["speed"]) == ("priority", "fast")
+
+
+def test_a_judge_call_with_a_tier_and_a_bill_but_no_counts_keeps_its_tier():
+    context = TaskStepContext()
+    StepUsage(context, "talk").reply(ModelRole.JUDGE, ModelReply(
+        "{}", "judge-m", None, None, Cost(0.002, CostStatus.REPORTED, "provider", 0.002), "priority"))
+
+    [entry] = context.metadata["step_usage"]["talk"]
+    assert (entry["service_tier"], entry["input_tokens"], entry["cost_usd"]) == ("priority", None, 0.002)

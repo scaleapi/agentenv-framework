@@ -216,6 +216,7 @@ async def test_a_judge_that_reads_the_trajectory_records_its_sources_in_its_sett
     grade = await _grade(step, context)
 
     assert grade["verifier_settings"]["trajectory_sources"] == [{"turn": 1, "format": "claude-code-stream-json"}]
+    assert grade["verifier_settings"]["trajectory_formats_read"] == ["claude-code-stream-json"]
 
 
 def _answering_judge(monkeypatch) -> list[str]:

@@ -1,7 +1,7 @@
 """The validator's builtin_tools check: an agent whose agent-config doesn't take the field is recorded as not
 supporting it and nothing is deployed; otherwise a second agent, deployed with {"disable": "*"} and no envs, must
-refuse an unknown tool, read the selection back, and make no tool call when asked to run a shell command, or say it
-has no tool when it reports no count."""
+refuse an unknown tool, read the selection back, and, asked to run a shell command, make no tool call or say it has no
+tool that can, as an agent that searches its MCP tools first does."""
 
 import json
 
@@ -114,3 +114,12 @@ async def test_an_agent_that_reports_no_count_must_say_it_has_no_tool(wired, rep
     wired(None, reply)
 
     assert (await _verify(_card("name", "builtin_tools")))["passed"] is passed
+
+
+@pytest.mark.asyncio
+async def test_an_agent_that_searched_its_tools_and_says_it_has_none_passes(wired):
+    wired(2, "NO-TOOLS")
+
+    verified = await _verify(_card("name", "builtin_tools"))
+
+    assert (verified["passed"], verified["no_tool_calls"], verified["answered_no_tools"]) == (True, False, True)

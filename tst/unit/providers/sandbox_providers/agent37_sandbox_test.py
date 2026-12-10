@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ssl
 
 import httpx
@@ -93,3 +94,13 @@ async def test_truncated_output_is_returned_with_a_warning(api, sandbox, caplog)
     api.exec_answers = [{"exit_code": 0, "stdout": "head…tail", "stderr": "", "truncated": True}]
     assert (await sandbox.exec_with_output("cat", "big"))[1] == "head…tail"
     assert "512 KB" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_file_written_over_a_command_whose_output_is_cut_leaves_none_of_its_bytes_in_the_log(api, sandbox, caplog):
+    api.exec_result = lambda body: {"exit_code": 0, "stdout": "", "stderr": "", "truncated": True}
+
+    await sandbox.write_secret_file(b"tk-w8n3vf", "/app/settings.env")
+
+    assert "512 KB" in caplog.text and any(base64.b64encode(b"tk-w8n3vf").decode() in body["command"] for body in api.execs)
+    assert base64.b64encode(b"tk-w8n3vf").decode() not in caplog.text and "w8n3vf" not in caplog.text

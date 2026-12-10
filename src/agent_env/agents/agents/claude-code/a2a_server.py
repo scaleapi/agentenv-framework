@@ -54,8 +54,10 @@ from agentenv_protocol.a2a_agent import (
     TaskResult,
     TextPart,
     ModelUsage,
+    SERVICE_LEVEL_FIELDS,
     Usage,
     a2a_agent,
+    agreed_service_level,
     enable,
     extension,
 )
@@ -146,6 +148,8 @@ class ClaudeCodeConfig(AgentConfig):
     builtin_tools: ClaudeCodeTools | None = None
     # Whether a turn gets the SDK's peer_agents MCP tools, to message the task's other agents.
     peer_tools: bool = True
+    # False: the CLI's own web tools, WebSearch and WebFetch, are off whatever builtin_tools selects.
+    web_tools: bool = True
 
 
 def _rewrite_session_ids(jsonl_text: str, session_id: str) -> tuple[list[str], int]:
@@ -455,7 +459,8 @@ def _usage(result: ClaudeResult) -> Usage:
     rate. When it can't be (a resumed session this process hasn't run before), the counts are the `result` events',
     and the subagents' calls are counted in ``unreported_calls``, which makes the turn a lower bound. A run cut off
     before its `result` counts its model calls there too. The cache writes' 5-minute and 1-hour split and the
-    thinking tokens are kept in ``provider_details``."""
+    thinking tokens are kept in ``provider_details``, and the service tier and speed the `result` events agree on are
+    the turn's (``agreed_service_level``)."""
     unreported = result.unreported_calls
     if not result.run_usage and not result.model_usage:
         details = {"unreported_calls": unreported + result.subagent_calls} if unreported + result.subagent_calls else {}
@@ -479,6 +484,10 @@ def _usage(result: ClaudeResult) -> Usage:
                                      for key in _CACHE_WRITE_SPLIT}
         thinking = total(lambda run: (run.get("output_tokens_details") or {}).get("thinking_tokens"))
         unreported += result.subagent_calls
+    for name in SERVICE_LEVEL_FIELDS:
+        named = (value if isinstance(value := run.get(name), str) else None for run in result.run_usage)
+        if (agreed := agreed_service_level(named)) is not None:
+            counted[name] = agreed
     usage = Usage.from_model_response(counted)
     return replace(usage, tool_call_count=result.tool_call_count, cost_usd=cost, models=models, provider_details={
         **usage.provider_details, **({"unreported_calls": unreported} if unreported else {}),
@@ -604,6 +613,7 @@ class ClaudeCodeAgent(DurableSessionRefs, AgentEnvAgent):
                 max_turns=cfg.max_turns,
                 max_thinking_tokens=cfg.max_thinking_tokens,
                 builtin_tools=cfg.builtin_tools,
+                web_tools=cfg.web_tools,
                 event_callback=request.trajectory.append,
                 **self._atif_feed(request),
             )

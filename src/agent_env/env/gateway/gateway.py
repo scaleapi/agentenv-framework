@@ -11,7 +11,7 @@ import posixpath
 import socket
 import subprocess
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,6 +93,7 @@ from .rest_proxy import (
     WebsiteRoute,
     declared_site_names,
     called_tools,
+    canonical_path,
     fallback_name,
     served_names,
     website_card_name,
@@ -104,6 +105,7 @@ from .rest_proxy import (
     lowered,
     operations,
     reaches_child_mcp,
+    read_child_card,
     refuse_websocket,
     relay_websocket,
     rewrite_child_card,
@@ -161,6 +163,9 @@ class Gateway:
     STARTUP_DISCOVERY_TIMEOUT_S = 60.0  # startup discovery past it fails open, like a failed one; uvicorn must come up
     BARRIER_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024  # a larger sized body held by a barrier streams, its window to the last byte
     TRIGGER_BARRIER_TIMEOUT_S = 30.0  # a barrier may ask for less; past it the call is answered anyway
+    SERVER_CONFIG_TIMEOUT_S = 30.0  # one config extension call, as long as apply_server_config gives one by default
+    SERVER_CONFIG_REPLY_EXCERPT_CHARS = 200
+    SERVER_CONFIG_DETAIL_MAX_CHARS = 300
     # Must be >= the largest timeout any client can ask for, or the proxy severs a load the
     # client was still legitimately waiting on -- the ordering this module's constants file
     # documents (client add_data >= gateway REST proxy >= actual load time). Clients now
@@ -182,6 +187,7 @@ class Gateway:
         service_db_url: str | None = None,
         control_token: str | None = None,
         control_token_children: Iterable[str] = (),
+        child_control_tokens: Mapping[str, str] | None = None,
         computers: Iterable[str] = (),
         provider_headers: Iterable[str] = (),
         clock_followers: Mapping[str, str] | None = None,
@@ -195,8 +201,11 @@ class Gateway:
         followers of its clock, each with the read token its watch carries. `site_names` are each site's names as its
         env stores them, the names its card declares standing in for a site's that stores none: a site reached at one
         takes it as its ``Host``. ``list_website_urls`` gives each site `listed_by_name` at its first name, as a browser
-        computer opens it, and the others at their ``website_urls``. `control_token_children` are the children its
-        /svc routes pass its control token on to, a multi env's computers, which take it. `computers` are its children
+        computer opens it, and the others at their ``website_urls``. `child_control_tokens` are its children's own
+        control tokens, a multi env's computers', by name: a request to one's /svc routes with the gateway's token goes
+        on with the child's instead, and a child's token goes on only to that child and to the clock watch, where the
+        child sends it as its read token. `control_token_children` are the children its /svc routes pass its own token on
+        to unchanged, the computers an older agent-env booted with it. `computers` are its children
         that are computers, a multi env's: an input call to one's tools makes its caller the role driving it, which the
         requests its browser sends take. `console_urls` are the env's SQL consoles by key, each served at /svc/<key>/
         only with the control token or, on pgweb, a session minted from it, and not at all without one;
@@ -210,7 +219,6 @@ class Gateway:
         self._site_names = {site: lowered(names) for site, names in (site_names or {}).items()}
         self._listed_by_name = frozenset(listed_by_name)
         self._mcp_endpoints = mcp_endpoints(internal_mcp_servers, self.website_urls, self.rest_proxy_urls)
-        self._token_paths = token_paths(internal_mcp_servers, self.website_urls, self.rest_proxy_urls)
         self._site_cards: dict[str, SiteCard] = {}
         self._withheld = frozenset(name.strip().lower().encode() for name in provider_headers if name.strip())
         self._browsers = BrowserRoutes(self.rest_proxy_urls, self.REST_PROXY_TIMEOUT, self._log_event,
@@ -224,6 +232,9 @@ class Gateway:
         self._service_db_url = service_db_url
         self._control_bearer = f"Bearer {control_token}".encode() if control_token else None
         self._control_token_children = frozenset(control_token_children)
+        self._child_bearers = {name: f"Bearer {token}".encode() for name, token in (child_control_tokens or {}).items()}
+        self._token_paths = token_paths(self._mcp_endpoints, self.rest_proxy_urls,
+                                        {*self._control_token_children, *self._child_bearers})
         self._consoles = dict(console_urls or {}) if control_token else {}
         self._console_session = ConsoleSession(control_token) if PGWEB_CONSOLE in self._consoles else None
         self._console_csp = " ".join(["frame-ancestors 'self'", *console_frame_ancestors]).encode()
@@ -388,6 +399,10 @@ class Gateway:
         @self._mcp.custom_route("/triggers/state", methods=["GET"])
         async def triggers_state(request: Request) -> Response:
             return self._json_response(self._deferred.in_state(self._trigger_engine.state()), 200)
+
+        @self._mcp.custom_route("/triggers/usage", methods=["GET"])
+        async def triggers_usage(request: Request) -> Response:
+            return self._json_response(self._trigger_engine.usage(), 200)
 
         @self._mcp.custom_route("/clock/set-time", methods=["PUT"])
         async def clock_set_time(request: Request) -> Response:
@@ -612,13 +627,21 @@ class Gateway:
     # by every tools/call of that session (and the role is the one its initialize request carried, which that task
     # inherited). Process: child sessions and the time-trigger driver, outer to the MCP session manager's lifespan.
 
-    def _keeps_control_token(self, path: str) -> bool:
-        """Whether a request to ``path`` keeps the gateway's control token: its clock watch, where a computer it fronts
-        sends the token as its read token, and its /svc route to one of those computers, which takes the token."""
-        if path == CLOCK_WATCH_PATH:
-            return True
-        child = path.removeprefix("/svc/").split("/", 1)[0] if path.startswith("/svc/") else None
-        return child in self._control_token_children
+    def _passed_authorization(self, path: str, value: bytes) -> bytes | None:
+        """The ``Authorization`` a request to ``path`` that carries ``value`` goes on with, None for none. The gateway's
+        token goes on as a child's own token to that child's /svc routes, as itself to the clock watch, which reads it,
+        and to an older agent-env's computers (``control_token_children``), and nowhere else. A child's token goes on
+        only to that child's /svc routes and to the clock watch, where the child sends it as its read token. Any other
+        value goes on as it came."""
+        child = route[0] if (route := svc_route(path)) else None
+        if self._control_bearer is not None and hmac.compare_digest(value, self._control_bearer):
+            if child in self._child_bearers:
+                return self._child_bearers[child]
+            return value if path == CLOCK_WATCH_PATH or child in self._control_token_children else None
+        owner = next((name for name, bearer in self._child_bearers.items() if hmac.compare_digest(value, bearer)), None)
+        if owner is None:
+            return value
+        return value if path == CLOCK_WATCH_PATH or child == owner else None
 
     def _asgi_app(self):
         """The served app: FastMCP's Starlette app with the request's caller bound around it, the control routes behind
@@ -629,30 +652,30 @@ class Gateway:
             inner.router.routes.append(WebSocketRoute(BROWSER_ROUTE, self._browsers.relay))
 
         async def app(scope, receive, send):
-            if self._control_bearer and scope["type"] in ("http", "websocket"):
+            if (self._control_bearer or self._child_bearers) and scope["type"] in ("http", "websocket"):
                 headers = scope.get("headers", ())
                 pgweb = scope["type"] == "http" and self._console_session is not None and self._is_pgweb(scope)
                 link = self._console_session.opening_link(scope) if pgweb else None
-                bearer = hmac.compare_digest(dict(headers).get(b"authorization", b""), self._control_bearer)
+                bearer = self._control_bearer is not None and hmac.compare_digest(
+                    dict(headers).get(b"authorization", b""), self._control_bearer)
                 session = pgweb and not bearer and self._console_session.admits(scope)
                 if pgweb:
                     send = self._pgweb_send(send, renew=session and self._console_session.renews(scope))
                 if link is not None and self._console_session.opens(link):
                     await self._console_opened(scope)(scope, receive, send)
                     return
-                if scope["type"] == "http" and self._takes_control_token(scope) and not bearer and not session:
+                if self._control_bearer and scope["type"] == "http" and self._takes_control_token(scope) and \
+                        not bearer and not session:
                     reason, error = (("its pgweb link is spent, expired or not this env's",
                                       "this link is not valid for this env") if link is not None
                                      else ("it takes the env's control token", "this route takes the env's control token"))
                     logger.warning("refused %s %s: %s", scope["method"], scope["path"], reason)
                     await self._json_response({"ok": False, "error": error}, 401)(scope, receive, send)
                     return
-                # Only the clock watch reads the token, which the computers the gateway fronts send it, and only they
-                # receive it, through their /svc routes; every other request goes on without it.
-                if not self._keeps_control_token(scope["path"]):
-                    headers = [(name, value) for name, value in headers if not (
-                        name == b"authorization" and hmac.compare_digest(value, self._control_bearer))]
-                scope = {**scope, "headers": without_session_cookie(headers)}
+                passed = [(name, self._passed_authorization(scope["path"], value) if name == b"authorization" else value)
+                          for name, value in headers]
+                scope = {**scope, "headers": without_session_cookie(
+                    [(name, value) for name, value in passed if value is not None])}
             if scope["type"] != "http":
                 await inner(scope, receive, send)
                 return
@@ -702,11 +725,10 @@ class Gateway:
         path = scope["path"]
         if path in CONTROL_ROUTES or is_child_mcp_path(path, RPC_PATH):
             return True
-        prefix, _, rest = path.lstrip("/").partition("/")
-        service, _, rest = rest.partition("/")
-        if prefix == "svc" and service in self._consoles:
+        service, rest = svc_route(path) or (None, "")
+        if service in self._consoles:
             return True
-        guarded = self._token_paths.get(service, ()) if prefix == "svc" else ()
+        guarded = self._token_paths.get(service, ())
         raw, base = scope.get("raw_path") or path.encode(), self.rest_proxy_urls.get(service, "")
         return any(reaches(base, raw, path, rest, endpoint) for endpoint in guarded)
 
@@ -1204,6 +1226,57 @@ class Gateway:
             "children_environments": children,
         }
         return self._json_response(card, 200)
+
+    async def _configure_servers(self, service: str, uri: str, args: dict, *, tolerate: bool) -> list[dict]:
+        """Invoke config extension ``uri`` on the server ``service`` names (an MCP server before a website) or on each for
+        ``*``, at its own address: never through the gateway's routes, which a bundle's lock may have closed."""
+        if service == WILDCARD:
+            keys = list(self.rest_proxy_urls)
+        else:
+            named = [key for key in self.rest_proxy_urls if self._environment_name(key) == service]
+            keys = [next((key for key in named if key not in self.website_urls), named[0])] if named else []
+        if not keys:
+            detail = "the env has no backing servers" if service == WILDCARD else f"no backing server is named {service!r}"
+            return [{"service": service, "outcome": "failed", "detail": detail}]
+        async with httpx.AsyncClient() as client:
+            return list(await asyncio.gather(*(self._configure_server(client, key, uri, args, broadcast=service == WILDCARD,
+                                                                      tolerate=tolerate) for key in keys)))
+
+    async def _configure_server(self, client: httpx.AsyncClient, key: str, uri: str, args: dict, *, broadcast: bool,
+                                tolerate: bool) -> dict:
+        """One server's outcome: a live card that 404s or lacks ``uri`` is skipped if lenient, else failed; any other
+        card failure or a missing endpoint fails; a 2xx reply to ``args`` applies, whatever its body; any other fails."""
+        website = key in self.website_urls
+        lenient = tolerate or (broadcast and website)
+        outcome = {"service": self._environment_name(key), **({"website": True} if website else {})}
+        base = self.rest_proxy_urls[key].rstrip("/")
+        try:
+            card = await read_child_card(client, base)
+            if card is None and lenient:
+                return {**outcome, "outcome": "skipped", "reason": "no_env_card"}
+            if card is None:
+                raise ValueError(f"it serves no env card, so it advertises no {uri!r}")
+            ext = next((e for e in (card.get("capabilities") or {}).get("extensions") or []
+                        if isinstance(e, dict) and e.get("uri") == uri), None)
+            if ext is None and lenient:
+                return {**outcome, "outcome": "skipped", "reason": "extension_not_advertised"}
+            if ext is None:
+                raise ValueError(f"its card does not advertise {uri!r}")
+            ops = operations(ext["params"]) if isinstance(ext.get("params"), dict) else []
+            if not ops:
+                raise ValueError(f"its card names no endpoint for {uri!r}")
+            _, _, _, verb, endpoint = ops[0]
+            body = {"params": args} if verb == "GET" else {"json": args}
+            response = await client.request(verb, f"{base}{endpoint}", timeout=self.SERVER_CONFIG_TIMEOUT_S, **body)
+            if not response.is_success:
+                excerpt = response.text[:self.SERVER_CONFIG_REPLY_EXCERPT_CHARS]
+                raise ValueError(f"{uri!r} answered HTTP {response.status_code}: {excerpt}")
+        except httpx.HTTPStatusError as e:
+            return {**outcome, "outcome": "failed", "detail": f"its card answered HTTP {e.response.status_code}"}
+        except Exception as e:  # any one server's failure is its outcome, so a broadcast still tries every other
+            detail = str(e) or type(e).__name__
+            return {**outcome, "outcome": "failed", "detail": detail[:self.SERVER_CONFIG_DETAIL_MAX_CHARS]}
+        return {**outcome, "outcome": "applied"}
 
     def _jsonrpc_error(self, request_id: Any, code: int, message: str) -> Response:
         return self._json_response({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}, 200)
@@ -1898,10 +1971,10 @@ def _normalized(path: str) -> str:
 
 def reserved_site_path(path: str, reserved: frozenset[str] = frozenset()) -> bool:
     """Whether ``path``, as a site's server would route it, is its data plane or its env card, or one of the paths
-    ``reserved`` names (``site_reserved_paths``), or under one."""
-    normalized = _normalized(path)
-    return normalized == WELL_KNOWN_PATH or any(normalized == base or normalized.startswith(base.rstrip("/") + "/")
-                                                for base in (RPC_PATH, *reserved))
+    ``reserved`` names (``site_reserved_paths``), or under one, judged as the /svc guard judges
+    (``is_child_mcp_path``)."""
+    return canonical_path(path) == WELL_KNOWN_PATH or any(is_child_mcp_path(path, base)
+                                                          for base in (RPC_PATH, *reserved))
 
 
 def route_environment_name(key: str, base_url: str, servers: list[InternalMCPServer], *, website: bool) -> str:
@@ -1959,17 +2032,24 @@ def mcp_endpoints(servers: list[InternalMCPServer], website_urls: dict[str, str]
     return endpoints
 
 
-def token_paths(servers: list[InternalMCPServer], website_urls: dict[str, str],
-                rest_proxy_urls: dict[str, str]) -> dict[str, tuple[str, ...]]:
+def svc_route(path: str) -> tuple[str, str] | None:
+    """The child a /svc/<child>/<rest> path is routed to and the rest of its path, None for a path outside /svc."""
+    prefix, _, rest = path.lstrip("/").partition("/")
+    if prefix != "svc":
+        return None
+    child, _, rest = rest.partition("/")
+    return child, rest
+
+
+def token_paths(endpoints: Mapping[str, str], rest_proxy_urls: dict[str, str],
+                children: Collection[str]) -> dict[str, tuple[str, ...]]:
     """The paths under /svc/<key>/ that take the gateway's control token, by key: every backing server's data plane,
-    extensions included, its LEGACY_STATE_ROUTES, and an MCP server's own endpoint (``mcp_endpoints``), which skips
-    the gateway's trajectory and triggers. A child env registered under its own name, a computer, takes its own token,
-    so none of its paths are here."""
-    endpoints = mcp_endpoints(servers, website_urls, rest_proxy_urls)
+    extensions included, its LEGACY_STATE_ROUTES, and an MCP server's own endpoint as ``endpoints`` names it
+    (``mcp_endpoints``), which skips the gateway's trajectory and triggers. Only the ``children`` the gateway was told
+    take a token of their own, a multi env's computers, are left out; any other key is guarded whatever its name, a
+    live site's that an MCP server shares included."""
     return {key: (RPC_PATH, *LEGACY_STATE_ROUTES, *((endpoints[key],) if key in endpoints else ()))
-            for key, base in rest_proxy_urls.items()
-            if key in website_urls or route_environment_name(key, base, servers, website=False) != key
-            or not any(server.name == key for server in servers)}
+            for key in rest_proxy_urls if key not in children}
 
 
 class CardURL(NamedTuple):

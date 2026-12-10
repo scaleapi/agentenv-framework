@@ -4,7 +4,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable, Mapping
-from typing import ClassVar, Optional
+from typing import Any, ClassVar, Optional
+from urllib.parse import urlsplit
 
 import httpx
 from agentenv_protocol.a2a_agent import (
@@ -29,8 +30,8 @@ from agent_env.a2a_agent.object_transfer import (
     snapshot_load_call,
 )
 from agent_env.a2a_agent.staging import StagedObjectStore, transfer_store
-from agent_env.config import get_config
-from agent_env.config.model import ModelRole, endpoint_host
+from agent_env.config import ConfigError, get_config
+from agent_env.config.model import ModelRole, endpoint_host, run_api_key, run_endpoint
 from agent_env.env.env import DeployedEnv, DeployedSandboxEnv, Env
 from agent_env.env.gateway import AGENT_ENV_ROLE_HEADER
 from agent_env.providers.sandbox_providers.local_docker.provider import host_url_for
@@ -45,7 +46,9 @@ from agent_env.task_step.context import DeployedAgent, StepContextError, TaskSte
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps import egress_proxy as proxying
 from agent_env.task_step.task_steps.mcp_cli_builder.codegen import ROLE_ENV_VAR
+from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import find_agent_container
 from agent_env.attribution import deploy_attribution
 from agent_env.store.base import NotFoundError
 from agent_env.store.ids import is_local_id
@@ -93,6 +96,12 @@ def _choose_mcp_url(agent, env) -> str:
     return reachable_url(env.mcp_url, from_sandbox_type=env.sandbox_type, to_sandbox_type=agent.sandbox_type)
 
 
+def _env_endpoints(env_deployments: Mapping[str, Optional[DeployedEnv]]) -> dict[str, str]:
+    """Each env's MCP URL before a sandbox's rewrite: its deployment's, else the live endpoint the env names. The one
+    source for both the agent's registrations and the hosts egress_proxy keeps off the proxy."""
+    return {env_id: d.mcp_url if d is not None else live_mcp_url(env_id) for env_id, d in env_deployments.items()}
+
+
 def live_mcp_url(env_id: str) -> str:
     """The MCP URL of an env that is referenced by id but never deployed here.
 
@@ -136,6 +145,18 @@ def bound_deployment(
     return matches[0] if matches else None
 
 
+def picks_another_agent(user_overrides: Mapping, stored_id: Optional[str]) -> bool:
+    """Whether a run-wide ``a2a_agent_id`` names an agent other than the step's own, which the step's pinned version
+    says nothing about."""
+    picked = user_overrides.get("a2a_agent_id")
+    if not picked or stored_id:
+        return bool(picked) and picked != stored_id
+    try:
+        return picked != get_config().get_default_a2a_agent_id()
+    except ConfigError:  # a pick needs no default agent, so an unreadable one must not fail the run
+        return True
+
+
 def _skill_fields(skill: dict) -> dict:
     """A ``skills`` entry as ``A2AAgent.register_skill`` arguments. ``content`` is an older name for
     ``skill_md``, and ``skill_s3_url`` and ``s3_uri`` for ``object_url``; ``skill_md`` is sent verbatim."""
@@ -159,16 +180,8 @@ def _config_request(agent_config: dict | None) -> dict:
 def _check_builtin_tools(agent_config: dict | None, agent_name: str, selection: dict) -> None:
     """Refuse a selection of the agent's own tools that its card's agent-config extension can't take: it has no
     ``builtin_tools``, or its schema doesn't name a tool the selection does."""
-    request = _config_request(agent_config)
-    if "builtin_tools" not in request.get("supported", []):
-        raise RuntimeError(f"Agent '{agent_name}' cannot have its own tools selected: its card's "
-                           f"{AGENT_CONFIG_V1.uri} takes no 'builtin_tools'")
-    schema = request.get("schema") or {}
-    field = (schema.get("properties") or {}).get("builtin_tools")
-    if field is not None:
-        error = best_match(Draft202012Validator({**field, "$defs": schema.get("$defs", {})}).iter_errors(selection))
-        if error is not None:
-            raise RuntimeError(f"Agent '{agent_name}' can't take builtin_tools {selection}: {error.message}")
+    if (problem := _builtin_tools_problem(agent_config, selection)) is not None:
+        raise RuntimeError(f"Agent '{agent_name}' {problem}")
 
 
 def _check_peer_tools(agent_config: dict | None, agent_name: str) -> None:
@@ -195,6 +208,8 @@ class DeployAgentTaskStep(TaskStep):
                     "env_vars": FieldScope.USER, "sandbox_type": FieldScope.USER, "litellm_base_url": FieldScope.USER}
     # Whether a card that can't take the step's system prompt fails the step; off, it is skipped with a warning.
     system_prompt_required: ClassVar[bool] = False
+    # The role the deployed agent's model calls play, whose run overrides name its endpoint and key.
+    model_role: ClassVar[ModelRole] = ModelRole.SOLVER
 
     def __init__(
         self,
@@ -222,10 +237,12 @@ class DeployAgentTaskStep(TaskStep):
         role: Optional[str] = None,
         builtin_tools: Optional[dict] = None,
         peer_tools: Optional[bool] = None,
+        web_tools: Optional[bool] = None,
         enable_agent_changelog: bool = False,
         agent_changelog_toolcall_position_exclusive: Optional[int] = None,
         sandbox_name: Optional[str] = None,
         enable_docker: bool = False,
+        egress_proxy: Optional[dict] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
         metadata: Optional[dict] = None,
@@ -259,6 +276,10 @@ class DeployAgentTaskStep(TaskStep):
         if peer_tools is not None and not isinstance(peer_tools, bool):
             raise ValueError(f"peer_tools must be true or false, not {peer_tools!r}")
         self.peer_tools = peer_tools
+        # False: the agent's own web search and fetch tools are off, whichever agent it is; its MCP tools stay.
+        if web_tools is not None and not isinstance(web_tools, bool):
+            raise ValueError(f"web_tools must be true or false, not {web_tools!r}")
+        self.web_tools = web_tools
         self.enable_agent_changelog = enable_agent_changelog
         self.agent_changelog_object_url = agent_changelog_object_url
         self.agent_changelog_toolcall_position_exclusive = agent_changelog_toolcall_position_exclusive
@@ -272,6 +293,7 @@ class DeployAgentTaskStep(TaskStep):
         self.sandbox_name = sandbox_name
         # Rootless Docker-in-Docker for the agent (not the VM socket); VM mode only.
         self.enable_docker = enable_docker
+        self.egress_proxy = proxying.EgressProxy.from_dict(egress_proxy) if egress_proxy is not None else None
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -298,11 +320,13 @@ class DeployAgentTaskStep(TaskStep):
         base["role"] = self.role
         base["builtin_tools"] = self.builtin_tools
         base["peer_tools"] = self.peer_tools
+        base["web_tools"] = self.web_tools
         base["enable_agent_changelog"] = self.enable_agent_changelog
         base["agent_changelog_object_url"] = self.agent_changelog_object_url
         base["agent_changelog_toolcall_position_exclusive"] = self.agent_changelog_toolcall_position_exclusive
         base["sandbox_name"] = self.sandbox_name
         base["enable_docker"] = self.enable_docker
+        base["egress_proxy"] = self.egress_proxy.to_dict() if self.egress_proxy else None
         return base
 
     @classmethod
@@ -332,12 +356,19 @@ class DeployAgentTaskStep(TaskStep):
             role=data.get("role"),
             builtin_tools=data.get("builtin_tools"),
             peer_tools=data.get("peer_tools"),
+            web_tools=data.get("web_tools"),
             enable_agent_changelog=data.get("enable_agent_changelog", False),
             agent_changelog_object_url=data.get("agent_changelog_object_url"),
             agent_changelog_toolcall_position_exclusive=data.get("agent_changelog_toolcall_position_exclusive"),
             sandbox_name=data.get("sandbox_name"),
             enable_docker=data.get("enable_docker", False),
+            egress_proxy=data.get("egress_proxy"),
         )
+
+    def run_fields(self, context: TaskStepContext) -> dict[str, Any]:
+        fields = super().run_fields(context)
+        fields["a2a_agent_id"], fields["a2a_agent_version"] = self._resolve_agent_ref(context)
+        return fields
 
     def _resolve_agent_ref(self, context: TaskStepContext) -> tuple[str, Optional[int]]:
         """Agent id and version for this run: this step's ``step_overrides`` win over the run-wide override and the stored values; an overridden id takes the override's version (latest when unset), never the stored agent's pin."""
@@ -350,7 +381,7 @@ class DeployAgentTaskStep(TaskStep):
             return agent_id, step_overrides["a2a_agent_version"]
         if "a2a_agent_version" in user_overrides:
             return agent_id, user_overrides["a2a_agent_version"]
-        return agent_id, self.a2a_agent_version
+        return agent_id, None if picks_another_agent(user_overrides, self.a2a_agent_id) else self.a2a_agent_version
 
     def _run_system_prompt(self, context: TaskStepContext) -> Optional[str]:
         """The system prompt this run sets on the agent: ``system_prompt`` with the run's ``<seed>`` placeholders
@@ -431,6 +462,20 @@ class DeployAgentTaskStep(TaskStep):
         if self.role is not None:
             env_vars.setdefault(ROLE_ENV_VAR, self.role)  # the generated MCP CLI sends its role from here
 
+        _policy_override = user_overrides.get("network_policy")
+        resolved_policy = _policy_override if _policy_override is not None else self.network_policy
+        proxied = None
+        if self.egress_proxy is not None:
+            proxy_url = proxying.proxy_url(context, self.egress_proxy)
+            policy = proxying.restricted_to(
+                NetworkPolicy.from_dict(resolved_policy) if resolved_policy is not None else None, proxy_url)
+            resolved_policy = policy.to_dict()
+            reached = [agent.model_base_url(env_vars, config) or "", *_env_endpoints(env_deployments).values()]
+            env_vars = {**env_vars, **proxying.proxy_env(
+                proxy_url, proxying.direct_hosts(reached, proxy_url), env_vars)}
+            ca = await proxying.read_ca(context, self.egress_proxy) if self.egress_proxy.ca_cert_path else None
+            proxied = {"host": urlsplit(proxy_url).hostname, "ca_sha256": ca[1] if ca else None}
+
         resolved_sandbox_type = user_overrides.get("agent_sandbox") or self.sandbox_type
         deploy_kwargs = {"env_vars": env_vars if env_vars else None}
         if agent_disk_size_gb is not None:
@@ -444,8 +489,6 @@ class DeployAgentTaskStep(TaskStep):
         if self.memory_mb is not None:
             deploy_kwargs["memory"] = self.memory_mb
         deploy_kwargs["attribution"] = deploy_attribution(self, context)
-        _policy_override = user_overrides.get("network_policy")
-        resolved_policy = _policy_override if _policy_override is not None else self.network_policy
         if resolved_policy is not None:
             deploy_kwargs["network_policy"] = NetworkPolicy.from_dict(resolved_policy)
         if self.enable_docker:
@@ -454,12 +497,15 @@ class DeployAgentTaskStep(TaskStep):
             deploy_kwargs["sandbox"] = linked_sandbox
         deployed = await agent.deploy(**deploy_kwargs)
         deployed_agents.append(agent)
+        if proxied is not None and proxied["ca_sha256"]:
+            await self._trust_proxy_ca(deployed, ca[0])
         a2a_url = deployed.a2a_url
         card = deployed.agent_card
         logger.info(f"A2A agent '{a2a_agent_id}' deployed at {a2a_url}")
 
         mcp_ext = A2AAgent.find_extension(card, A2AAgent.EXT_MCP_CONFIG)
         registrations: list[tuple[str, dict]] = []
+        endpoints = _env_endpoints(env_deployments)
         for env_id in self.env_ids:
             deployed_env = env_deployments[env_id]
             if deployed_env is not None:
@@ -468,7 +514,7 @@ class DeployAgentTaskStep(TaskStep):
                 if not card_name:
                     logger.warning(f"Env {env_id} has no env card name; the agent will pick its own MCP alias")
             else:
-                url = host_url_for(live_mcp_url(env_id), deployed.sandbox_type)
+                url = host_url_for(endpoints[env_id], deployed.sandbox_type)
                 card_name = None
             if mcp_ext:
                 door = deployed_env.door_headers_for(deployed_env.mcp_url or "") if deployed_env is not None else {}
@@ -480,16 +526,34 @@ class DeployAgentTaskStep(TaskStep):
             identity_payload["description"] = self.agent_description
         if self.role is not None:
             identity_payload["role"] = self.role
-        if self.builtin_tools is not None:
+        agent_config = A2AAgent.find_extension(card, A2AAgent.EXT_AGENT_CONFIG)
+        builtin_tools, web_off = _web_tools_from_selection(agent_config, self.builtin_tools)
+        web_tools = False if web_off else self.web_tools
+        if web_off:
+            logger.warning(f"Agent '{self.agent_name}' doesn't name the web tools builtin_tools "
+                           f"{self.builtin_tools} turns off; turning its own web tools off with web_tools instead")
+        if builtin_tools is not None:
             # Before the first request to the agent, so an agent that would keep its own tools never runs the task.
-            _check_builtin_tools(A2AAgent.find_extension(card, A2AAgent.EXT_AGENT_CONFIG), self.agent_name,
-                                 self.builtin_tools)
-            identity_payload["builtin_tools"] = self.builtin_tools
+            _check_builtin_tools(agent_config, self.agent_name, builtin_tools)
+            identity_payload["builtin_tools"] = builtin_tools
         if self.peer_tools is not None:
             if not self.peer_tools:
                 # Before the first request to the agent, as for builtin_tools.
-                _check_peer_tools(A2AAgent.find_extension(card, A2AAgent.EXT_AGENT_CONFIG), self.agent_name)
+                _check_peer_tools(agent_config, self.agent_name)
             identity_payload["peer_tools"] = self.peer_tools
+        if web_tools is None and resolved_policy and NetworkPolicy.from_dict(resolved_policy).restricts_egress:
+            # Hosted search reaches the model provider through the endpoint any such policy allows, so only the agent
+            # can turn it off. Best effort: an agent that can't is deployed as it is, as before the policy had a say.
+            if _takes_web_tools(agent_config):
+                web_tools = False
+            else:
+                logger.warning(f"Agent '{self.agent_name}' keeps its own web tools under a network policy that "
+                               f"restricts egress: its card's {AGENT_CONFIG_V1.uri} takes no 'web_tools'")
+        if web_tools is not None:
+            if not web_tools:
+                # Before the first request to the agent, as for builtin_tools.
+                _check_web_tools(agent_config, self.agent_name)
+            identity_payload["web_tools"] = web_tools
         identity = A2AAgent.negotiate_agent_config(card, identity_payload)
         if self.role is not None:
             carried_by = [via for via, carried in (
@@ -581,11 +645,25 @@ class DeployAgentTaskStep(TaskStep):
                           for env_id, d in env_deployments.items() if d is not None},
             control_token=deployed.control_token,
             model_endpoint_host=endpoint_host(agent.model_base_url(env_vars, get_config())),
+            egress_proxy=proxied,
         ))
         # An agent deployed while a clock is armed follows it, as sync_env_clock had every agent then.
         from agent_env.a2a_agent.clock import follow_armed_clocks
         await follow_armed_clocks(context, context.deployed_agents[-1])
         return context
+
+    @staticmethod
+    async def _trust_proxy_ca(deployed, pem: bytes) -> None:
+        """Add the proxy's CA to the deployed agent's trust files, in its container on a VM."""
+        from agent_env.providers.sandbox_providers.sandbox_provider import (
+            build_sandbox_provider,
+            get_agent_sandbox_provider,
+        )
+
+        provider = build_sandbox_provider(deployed.sandbox_type) if deployed.sandbox_type else get_agent_sandbox_provider()
+        sandbox = await provider.get_sandbox(deployed.sandbox_id)
+        container = await find_agent_container(sandbox) if sandbox.mode == SANDBOX_MODE_VM else None
+        await proxying.trust_ca(sandbox, container, pem)
 
     def _model_endpoint(self, context: TaskStepContext) -> dict[str, str]:
         """The agent's ``LITELLM_API_KEY`` and ``LITELLM_BASE_URL`` in this run: this step's ``step_params`` over the
@@ -593,9 +671,9 @@ class DeployAgentTaskStep(TaskStep):
         step's."""
         overrides = {**context.metadata.get("user_overrides", {}), **self.step_param_overrides(context)}
         endpoint = {}
-        if overrides.get("litellm_api_key"):
-            endpoint["LITELLM_API_KEY"] = get_config().resolve_reference(overrides["litellm_api_key"])
-        if base_url := overrides.get("litellm_base_url") or self.litellm_base_url:
+        if api_key := run_api_key(self.model_role, overrides):
+            endpoint["LITELLM_API_KEY"] = get_config().resolve_reference(api_key)
+        if base_url := run_endpoint(self.model_role, overrides) or self.litellm_base_url:
             endpoint["LITELLM_BASE_URL"] = base_url
         return endpoint
 
@@ -780,3 +858,58 @@ class DeployAgentTaskStep(TaskStep):
                 "source_artifact_id": universe.id,
                 "source_artifact_version": universe.version,
             })
+
+
+# The built-in agents' web search and fetch tools, by their own names. A task written for one agent turns those off with
+# builtin_tools; another agent deployed in its place can't take the names, so the step turns its web tools off with
+# web_tools instead. Kept until tasks name web_tools themselves.
+_OTHER_AGENTS_WEB_TOOLS = frozenset({
+    "WebSearch", "WebFetch",                # Claude Code
+    "web_search",                           # Codex, Grok Build, Muse Code
+    "websearch", "webfetch",                # OpenCode
+    "google_web_search", "web_fetch",       # Gemini CLI; web_fetch Muse Code's too
+    "search_web", "read_url_content",       # Antigravity
+    "x_search",                             # Grok Build
+})
+
+
+def _takes_web_tools(agent_config: dict | None) -> bool:
+    """Whether the card's agent-config extension takes ``web_tools``."""
+    return "web_tools" in _config_request(agent_config).get("supported", [])
+
+
+def _check_web_tools(agent_config: dict | None, agent_name: str) -> None:
+    """Refuse to turn off the web tools of an agent whose card's agent-config extension can't take ``web_tools``: it
+    would keep them."""
+    if not _takes_web_tools(agent_config):
+        raise RuntimeError(f"Agent '{agent_name}' cannot have its web tools turned off: its card's "
+                           f"{AGENT_CONFIG_V1.uri} takes no 'web_tools'")
+
+
+def _web_tools_from_selection(agent_config: dict | None, selection: dict | None) -> tuple[dict | None, bool]:
+    """A ``{"disable": [...]}`` selection the agent can't take only because it names other agents' web tools: the
+    selection without those names (None when nothing is left) and True, so the step turns the agent's web tools off
+    instead. Any other selection, None included, comes back unchanged with False, and is checked as written."""
+    disable = (selection or {}).get("disable")
+    if not isinstance(disable, list):
+        return selection, False
+    unknown = [name for name in disable if _builtin_tools_problem(agent_config, {"disable": [name]}) is not None]
+    if not unknown or not set(unknown) <= _OTHER_AGENTS_WEB_TOOLS:
+        return selection, False
+    kept = [name for name in disable if name not in unknown]
+    return ({"disable": kept} if kept else None), True
+
+
+def _builtin_tools_problem(agent_config: dict | None, selection: dict) -> str | None:
+    """Why the card's agent-config extension can't take a selection of the agent's own tools, worded to follow
+    "Agent '<name>'", or None when it can."""
+    request = _config_request(agent_config)
+    if "builtin_tools" not in request.get("supported", []):
+        return f"cannot have its own tools selected: its card's {AGENT_CONFIG_V1.uri} takes no 'builtin_tools'"
+    schema = request.get("schema") or {}
+    field = (schema.get("properties") or {}).get("builtin_tools")
+    if field is not None:
+        error = best_match(Draft202012Validator({**field, "$defs": schema.get("$defs", {})}).iter_errors(selection))
+        if error is not None:
+            return f"can't take builtin_tools {selection}: {error.message}"
+    return None

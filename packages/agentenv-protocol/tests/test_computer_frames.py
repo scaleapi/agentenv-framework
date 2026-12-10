@@ -1,5 +1,6 @@
-"""Frames: screenshots as frames by id, native crops that map back exactly, encodings, retention, staleness after a
-display change, HiDPI mapping, and each caller's latest frame."""
+"""Frames: screenshots as frames by id, native crops that map back exactly, encodings made once and only when asked,
+a driver's bytes sent as they came, retention, staleness after a display change, HiDPI mapping, and each caller's
+latest frame."""
 from __future__ import annotations
 
 import base64
@@ -12,10 +13,13 @@ pytest.importorskip("PIL")
 
 from computer_fake import FakeDriver, FakeScreen, http_client, mcp_session  # noqa: E402
 from PIL import Image as PILImage  # noqa: E402
+from PIL import ImageFile  # noqa: E402
 
 from agentenv_protocol import ROLE_META_KEY  # noqa: E402
-from agentenv_protocol.computer.frames import KEEP  # noqa: E402
-from agentenv_protocol.computer.results import CAPTURED_AT_META  # noqa: E402
+from agentenv_protocol.computer import Image, capture  # noqa: E402
+from agentenv_protocol.computer.frames import KEEP, FrameStore, to_pil  # noqa: E402
+from agentenv_protocol.computer.operations import Display  # noqa: E402
+from agentenv_protocol.computer.results import CAPTURED_AT_META, IMAGE_BYTES_META  # noqa: E402
 
 
 def _image(result) -> PILImage.Image:
@@ -33,6 +37,7 @@ async def test_a_screenshot_is_a_native_frame_with_its_geometry():
     assert data["summary"] == "Captured f1: 1280×800 of the 1280×800 display"
     assert "captured_at" not in data  # the driver's real time, which would tell an agent the real date
     assert first.meta[CAPTURED_AT_META].endswith("Z")  # kept for whoever lines frames up with a recording
+    assert first.meta[IMAGE_BYTES_META] == len(base64.b64decode(first.content[1].data))
     assert first.content[0].text == data["summary"] and first.content[1].mimeType == "image/png"
     assert _image(first).size == (1280, 800)
     assert second.structuredContent["frame_id"] == "f2" and second.content[1].mimeType == "image/jpeg"
@@ -154,3 +159,90 @@ async def test_each_caller_has_its_own_latest_frame():
         carol = await session.call_tool("computer_click", {"x": 1, "y": 1}, meta={ROLE_META_KEY: "carol"})
     assert alice.structuredContent["summary"].endswith("in f2") and bob.structuredContent["summary"].endswith("in f3")
     assert carol.structuredContent["code"] == "stale_frame"
+
+
+@pytest.fixture
+def saves(monkeypatch):
+    """Every format Pillow encodes, in order."""
+    seen: list[str] = []
+    real = PILImage.Image.save
+
+    def counting(self, fp, format=None, **kwargs):
+        seen.append(format)
+        return real(self, fp, format=format, **kwargs)
+
+    monkeypatch.setattr(PILImage.Image, "save", counting)
+    return seen
+
+
+def _add(store: FrameStore, colour: str = "red"):
+    return store.add(PILImage.new("RGB", (40, 20), colour), Display(40, 20), (0, {}), identity="default")
+
+
+def test_a_frame_is_encoded_only_when_asked_and_once(saves):
+    frame = _add(FrameStore())
+    assert saves == []
+    frame.encode()
+    frame.encode()
+    assert saves == ["PNG"]
+
+
+def test_a_jpeg_is_made_from_raw_pixels_not_from_a_png(saves):
+    _data, mime = _add(FrameStore()).encode("jpeg")
+    assert mime == "image/jpeg" and saves == ["JPEG"]
+
+
+def test_only_the_newest_frame_keeps_its_raw_pixels(saves):
+    store = FrameStore()
+    first = _add(store)
+    second = _add(store, "blue")
+    assert first.raw is None and second.raw is not None and saves == ["PNG"]
+    _data, mime = first.encode()
+    assert mime == "image/png" and saves == ["PNG"]
+
+
+def test_an_older_frame_asked_for_only_in_jpeg_keeps_its_pixels_lossless():
+    store = FrameStore()
+    detail = PILImage.effect_noise((40, 20), 100).convert("RGB")
+    first = store.add(detail.copy(), Display(40, 20), (0, {}), identity="default")
+    first.encode("jpeg", 1)
+    _add(store)
+    assert first.raw is None and list(first.image.getdata()) == list(detail.getdata())
+
+
+def _encoded(image: PILImage.Image, fmt: str) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_a_drivers_png_is_sent_as_it_came(saves, monkeypatch):
+    sent = _encoded(PILImage.new("RGB", (1280, 800), "red"), "PNG")
+    saves.clear()
+    loads = []
+    real_load = ImageFile.ImageFile.load
+    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: loads.append(self) or real_load(self))
+
+    class Encoding(FakeDriver):
+        @capture
+        async def grab(self):
+            return Image(1280, 800, sent, "png")
+
+    async with mcp_session(Encoding()) as session:
+        shot = await session.call_tool("computer_screenshot", {})
+    assert base64.b64decode(shot.content[1].data) == sent and saves == [] and loads == []
+
+
+def _image_of(data: str) -> PILImage.Image:
+    return PILImage.open(io.BytesIO(base64.b64decode(data)))
+
+
+def test_an_older_frame_from_a_jpeg_driver_still_answers_in_png():
+    sent = _encoded(PILImage.new("RGB", (40, 20), "red"), "JPEG")
+    store = FrameStore()
+    first = store.add(to_pil(Image(40, 20, sent, "jpeg"), Display(40, 20)), Display(40, 20), (0, {}),
+                      identity="default", encoded={("jpeg", None): sent})
+    _add(store)
+    assert first.raw is None and first.encode("jpeg")[0] == base64.b64encode(sent).decode()
+    assert _image_of(first.encode()[0]).size == (40, 20)

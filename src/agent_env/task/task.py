@@ -19,12 +19,15 @@ from typing import TYPE_CHECKING, Callable, ClassVar, Optional
 from agentenv_protocol import client as protocol_v1
 
 from agent_env.config import run_env_ids
+from agent_env.entity.pins import run_pins
 from agent_env.plugins import _registration
 from agent_env.plugins._requirements import unmet_problems
 from agent_env.store.document_store import UnknownDocumentTypeError
 from agent_env.store.routing import run_scope
 from agent_env.task_step.preflight import pinned
 from agent_env.task.outcome import FailedStep
+from agent_env.task.result import record_cancelled_run, record_run_end
+from agent_env.task.run_lock import run_recorded, step_dispatched, step_ended
 from agent_env.task.teardown import env_record_ids
 from agent_env.task.usage.ledger import entries_of
 from agent_env.task.usage.running import running_usage
@@ -121,6 +124,12 @@ def _overlapping_survivors(
     )
 
 
+def _own_retry(step: "TaskStep") -> Optional[RetryConfig]:
+    """The ``retry_config`` a task gave ``step``, not a type default a task put on it."""
+    retry_config = getattr(step, "retry_config", None)
+    return retry_config if retry_config is not None and not retry_config.implied else None
+
+
 def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskStep"]:
     """Round-trip each step through its own to_dict/from_dict with ``<key>``
     seed placeholders replaced in every string leaf, in one left-to-right pass
@@ -150,18 +159,6 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
             keep(step)
         out.append(seeded)
     return out
-
-
-def recorded_scores(steps: list["TaskStep"], context: TaskStepContext) -> dict[str, float]:
-    """Every score a run of ``steps`` recorded, by the id of the step that recorded it, or by its verification's key
-    when that isn't a step's verifier id."""
-    step_ids = {step.verifier_id: step.id for step in steps if getattr(step, "verifier_id", None)}
-    scores = {}
-    for key, verification in (context.metadata.get("verifications") or {}).items():
-        score = verification.get("score")
-        if isinstance(score, (int, float)):
-            scores[step_ids.get(key, key)] = float(score)
-    return scores
 
 
 def _dependency_ids(steps: list["TaskStep"]) -> dict[str, set[str]]:
@@ -382,9 +379,14 @@ class Task:
         requires: Sequence[str] | None = None,
         entity_ids: Mapping[str, str] | None = None,
         headline_verifiers: Sequence[str] | None = None,
+        *,
+        implied_retries: bool = True,
     ):
         self.id = id
         self.version = version
+        # False for a run that takes no step type's default retry (``retry_config_of``), as an episode's copy, whose
+        # steps a rollback could replay an outside player's turn in.
+        self.implied_retries = implied_retries
         self.steps: list[TaskStep] = steps or []
         self.requires: list[str] | None = list(requires) if requires is not None else None
         self.entity_ids: dict[str, str] | None = dict(entity_ids) if entity_ids else None
@@ -392,6 +394,47 @@ class Task:
         self._validate_dag(self.steps)
         self._validate_pairings(self.steps)
         self._validate_headlines(self.headline_verifiers, self.steps)
+        # Each step's type default, by step id: this task's own, so steps it shares with another task are never changed.
+        self._implied: dict[str, RetryConfig] = self._implied_retry_configs(self.steps) if implied_retries else {}
+
+    def retry_config_of(self, step: TaskStep) -> Optional[RetryConfig]:
+        """The retry this task runs ``step`` with: its own ``retry_config``, else its type's default unless this task
+        takes none (``implied_retries``). A seeded run works its defaults out from its seeded steps."""
+        return _own_retry(step) or self._implied.get(step.id)
+
+    def _run_implied_retries(self, steps: list[TaskStep]) -> dict[str, RetryConfig]:
+        """The defaults a run of ``steps`` takes: this task's own, or, for a run whose seed rebuilt its steps (ids and
+        resume points with their placeholders filled in), those the seeded steps imply. Kept per run, never on the task,
+        so concurrent runs with different seeds don't share them."""
+        if steps is self.steps or not self.implied_retries:
+            return self._implied
+        return self._implied_retry_configs(steps)
+
+    @staticmethod
+    def _implied_retry_configs(steps: list[TaskStep]) -> dict[str, RetryConfig]:
+        """For each step the task left without a ``retry_config``, the one its type implies
+        (``TaskStep.default_retry_config``), when its rollback covers everything the step depends on: each of the step's
+        ancestors comes before the step it resumes from or after it, none beside it, which a rollback would leave as the
+        failed attempt left it. A step built without TaskStep, as some tests build one, has none."""
+        deps: dict[str, set[str]] | None = None  # built only for a task with such a step: it costs a pass per step
+        implied_by_id: dict[str, RetryConfig] = {}
+        for step in steps:
+            current = getattr(step, "retry_config", None)
+            if (current is not None and not current.implied) or not hasattr(step, "default_retry_config"):
+                continue
+            deps = deps if deps is not None else _dependency_ids(steps)
+            ancestors = _ancestor_ids(step.id, deps)
+            implied = step.default_retry_config([s for s in steps if s.id in ancestors])
+            if implied is None:
+                continue
+            start = implied.retry_from_step_id
+            before = _ancestor_ids(start, deps)
+            if beside := [a for a in ancestors - before - {start} if start not in _ancestor_ids(a, deps)]:
+                logger.info("%s: no default retry from %s, which doesn't redo %s; give it a retry_config",
+                            step.id, start, ", ".join(sorted(beside)))
+                continue
+            implied_by_id[step.id] = implied
+        return implied_by_id
 
     @staticmethod
     def _validate_headlines(headlines: list[str] | None, steps: list[TaskStep]) -> None:
@@ -501,7 +544,7 @@ class Task:
             from agent_env.task_step.task_step import attach_base_fields
 
             steps.append(attach_base_fields(step_cls.from_dict(step_dict), step_dict))
-        return cls(
+        task = cls(
             id=data["id"],
             version=data.get("version"),
             steps=steps,
@@ -509,6 +552,12 @@ class Task:
             entity_ids=data["entity_ids"] if isinstance(data.get("entity_ids"), dict) else None,
             headline_verifiers=data["headline_verifiers"] if isinstance(data.get("headline_verifiers"), list) else None,
         )
+        # These steps are this task's alone, so each carries its default too, for a runner that reads a step's
+        # retry_config rather than asking the task (a hub worker reads them off Task.get).
+        for step in steps:
+            if step.retry_config is None and (implied := task._implied.get(step.id)) is not None:
+                step.retry_config = implied
+        return task
 
     async def run(
         self,
@@ -524,9 +573,11 @@ class Task:
         """Run steps per their depends_on DAG. Per-step `fail_task_on_error`
         (default True) controls halt-on-failure; failures land in
         context.metadata['failed_steps']. The run is scoped to this task's id, so under namespace
-        routing an ``@local`` task's records stay in the local stores.
+        routing an ``@local`` task's records stay in the local stores, and an env, agent or artifact
+        it reads at its latest is read at the version its ``user_overrides["pins"]`` name, if any.
         """
-        with run_scope(self.id), run_env_ids((context.metadata.get("user_overrides") or {}) if context else {}):
+        overrides = (context.metadata.get("user_overrides") or {}) if context else {}
+        with run_scope(self.id), run_env_ids(overrides), run_pins(overrides):
             return await self._run(
                 on_step_start, on_step_complete, agent_model, agent_artifact_id,
                 start_step, end_step, context, instance_id,
@@ -544,6 +595,7 @@ class Task:
         instance_id: str | None,
     ) -> TaskStepContext:
         from .store import (
+            EVAL_SLOT_KEY,
             TaskStepResult,
             TaskStepStatus,
             register_task_instance,
@@ -609,6 +661,7 @@ class Task:
             start_step,
             instance_id=instance_id,
             completed_steps=completed_steps,
+            eval_slot=context.metadata.get(EVAL_SLOT_KEY),
         )
         instance_id = instance.instance_id if instance else None
         context.instance_id = instance_id
@@ -618,13 +671,16 @@ class Task:
         state = self._build_scheduler_state(steps, start_step, end_step)
         if instance:
             state.epoch = instance.attempt_epoch
-        # _drive_dag drains in-flight steps and records the failure itself if it raises.
-        first_error, first_error_step_id = await self._drive_dag(
-            steps, state, total, context, instance_id,
-            on_step_start, on_step_complete, log_prefix,
-        )
-        if first_error is not None:
-            await self._handle_failure(first_error_step_id, first_error, context, instance_id, state.epoch)
+        async with run_recorded(instance_id, self, steps, context, state.epoch):
+            # _drive_dag drains in-flight steps and records the failure itself if it raises.
+            first_error, first_error_step_id = await self._drive_dag(
+                steps, state, total, context, instance_id,
+                on_step_start, on_step_complete, log_prefix,
+            )
+            if first_error is not None:
+                await self._handle_failure(first_error_step_id, first_error, steps, context, instance_id, state.epoch)
+            elif instance_id and (end_step is None or end_step == total):
+                await record_run_end(instance_id, steps, context, state.epoch)
         return context
 
     async def _drive_dag(
@@ -655,6 +711,7 @@ class Task:
         """
         from agent_env.task import store as _store
 
+        implied = self._run_implied_retries(steps)
         index_of = {s.id: i for i, s in enumerate(steps)}
         active_ids = set(state.step_by_id)
 
@@ -714,13 +771,15 @@ class Task:
             started_utc = datetime.now(timezone.utc).isoformat()
             # This step's own asyncio task, so a sibling dispatched alongside it doesn't see it.
             ATTEMPT_EPOCH.set(dispatch_epoch)
+            step_dispatched(step.id)
             try:
-                with protocol_v1.authorized({url: sent for d in context.deployed_envs for url, sent in d.grants.items()}):
+                with protocol_v1.authorized({url: sent for d in context.deployed_envs for url, sent in d.control_grants.items()}):
                     async with running_usage(instance_id, step.id, context):
                         await step.execute(context)
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
+                step_ended(step.id, exc)
                 duration = time.monotonic() - started_mono
                 fatal = getattr(step, "fail_task_on_error", True)
                 context.metadata.setdefault("failed_steps", []).append(FailedStep.from_exception(
@@ -729,6 +788,7 @@ class Task:
                 if not fatal:
                     await _heartbeat_step(step, pre_context, _store.TaskStepStatus.FAILURE, dispatch_epoch)
                 raise
+            step_ended(step.id)
             duration = time.monotonic() - started_mono
             await _heartbeat_step(step, pre_context, _store.TaskStepStatus.SUCCESS, dispatch_epoch)
             logger.info(
@@ -790,7 +850,7 @@ class Task:
                         if first_error is None:
                             first_error, first_error_step_id = exc, step_id
                         continue
-                    retry_cfg = getattr(step_obj, "retry_config", None)
+                    retry_cfg = _own_retry(step_obj) or implied.get(step_obj.id)
                     if (retry_cfg is not None and retry_counts.get(step_id, 0) < retry_cfg.max_retries
                             and not isinstance(exc, VerifierNotPassingError)):
                         retryable.append((step_obj, retry_cfg, exc))
@@ -843,17 +903,18 @@ class Task:
             await _drain_in_flight()
             if instance_id and first_error is None and isinstance(exc, asyncio.CancelledError):
                 await asyncio.to_thread(
-                    _store.record_task_cancelled, instance_id, str(exc) or "cancelled", Task._utc_now_str(), state.epoch,
-                    entries_of(context.metadata.get(STEP_USAGE_KEY)),
+                    record_cancelled_run, instance_id, str(exc) or "cancelled", Task._utc_now_str(), steps, context,
+                    attempt_epoch=state.epoch, usage=entries_of(context.metadata.get(STEP_USAGE_KEY)),
                 )
             elif instance_id:
                 # Record with the fatal step's attribution: a cancellation landing
                 # during the drain would otherwise overwrite the instance record
                 # with the CancelledError and a null failing-step id.
+                error = first_error if first_error is not None else exc
                 await _store.record_task_failure(
-                    instance_id, first_error_step_id, context,
-                    first_error if first_error is not None else exc, Task._utc_now_str(), state.epoch,
+                    instance_id, first_error_step_id, context, error, Task._utc_now_str(), state.epoch,
                 )
+                await record_run_end(instance_id, steps, context, state.epoch, error=error)
             raise
 
         return first_error, first_error_step_id
@@ -906,17 +967,19 @@ class Task:
     async def _handle_failure(
         failing_step_id: str | None,
         error: BaseException,
+        steps: list[TaskStep],
         context: TaskStepContext,
         instance_id: str | None,
         attempt_epoch: int,
     ) -> None:
-        """Record the terminal failure on the instance and re-raise it."""
+        """Record the terminal failure and the run's result on the instance, and re-raise it."""
         from .store import record_task_failure
 
         if instance_id:
             await record_task_failure(
                 instance_id, failing_step_id, context, error, Task._utc_now_str(), attempt_epoch,
             )
+            await record_run_end(instance_id, steps, context, attempt_epoch, error=error)
         raise error
 
     @staticmethod

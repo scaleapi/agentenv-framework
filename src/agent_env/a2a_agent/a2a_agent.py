@@ -17,7 +17,8 @@ from agentenv_protocol.types import CONTROL_TOKEN_ENV
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
 from agent_env.config.model import MODEL_HEADERS_ENV, no_key_for
-from agent_env.entity.refs import EntityRef
+from agent_env.entity.pins import note_read, pinned_version
+from agent_env.entity.refs import EntityKind, EntityRef
 from agent_env.plugins._bundles import installed_aliases
 from agent_env.store.base import NotFoundError
 from agent_env.providers.sandbox_providers.sandbox import (
@@ -217,10 +218,25 @@ class A2AAgent:
 
     @staticmethod
     def tool_settings(card: dict) -> dict:
-        """The agent's own-tool selection and peer-tools setting as deploy_agent stamped them on its card
-        (``builtin_tools``, ``peer_tools``); only the ones set. Sent again with each conversation's config, so an
-        agent that restarted since its deploy doesn't get its tools back."""
-        return {k: card[k] for k in ("builtin_tools", "peer_tools") if card.get(k) is not None}
+        """The agent's own-tool selection, peer-tools and web-tools settings as deploy_agent stamped them on its card
+        (``builtin_tools``, ``peer_tools``, ``web_tools``); only the ones set. Sent again with each conversation's
+        config, so an agent that restarted since its deploy doesn't get its tools back."""
+        return {k: card[k] for k in ("builtin_tools", "peer_tools", "web_tools") if card.get(k) is not None}
+
+    @staticmethod
+    def nullable_config_fields(card: dict) -> frozenset[str]:
+        """The agent-config fields whose schema on the card takes null, the unset value of such a field: a step that
+        leaves one unset sends null, so a value an earlier step set doesn't stay set on the agent."""
+        ext = A2AAgent.find_extension(card, A2AAgent.EXT_AGENT_CONFIG) or {}
+        request = (ext.get("params") or {}).get("methods", {}).get("set", {}).get("request", {})
+        properties = (request.get("schema") or {}).get("properties") or {}
+        return frozenset(name for name, schema in properties.items() if A2AAgent._takes_null(schema))
+
+    @staticmethod
+    def _takes_null(schema: dict) -> bool:
+        kind = schema.get("type")
+        return (kind == "null" or (isinstance(kind, list) and "null" in kind)
+                or any(isinstance(option, dict) and A2AAgent._takes_null(option) for option in schema.get("anyOf") or ()))
 
     @staticmethod
     def negotiate_agent_config(card: dict, desired: dict) -> Optional[NegotiatedAgentConfig]:
@@ -475,11 +491,13 @@ class A2AAgent:
     def get(cls, id: str, version: Optional[int] = None) -> A2AAgent:
         """The agent ``id`` names: the store's agent of that id, else the agent an installed bundle gives the alias
         ``id``, which the store holds once a run of a bundle has used it. An alias takes no version, and a version the
-        store's agent of that id lacks is missing. Raises NotFoundError."""
+        store's agent of that id lacks is missing. With no ``version``, the run's pin for ``id`` stands for it
+        (``agent_env.entity.pins``). Raises NotFoundError."""
         from .store import get_a2a_agent_store
-        store = get_a2a_agent_store()
+        store, asked = get_a2a_agent_store(), version
+        version = pinned_version(EntityKind.AGENT, id, version)
         try:
-            return store.get(id, version)
+            agent = store.get(id, version)
         except NotFoundError:
             if not isinstance(id, str) or id.startswith("@") or "/" in id:  # neither an alias nor close to one
                 raise
@@ -496,11 +514,16 @@ class A2AAgent:
             if version is not None:
                 raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with "
                                     f"{named.declared_by}, so it has no fixed version; drop the pin") from None
+        else:
+            note_read(EntityKind.AGENT, id, asked, agent)
+            return agent
         try:
-            return store.get(named.target_id)
+            agent = store.get(named.target_id)
         except NotFoundError:
             raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with {named.declared_by} and "
                                 "isn't in the store yet: an `agent-env run` of a bundle that uses it writes it") from None
+        note_read(EntityKind.AGENT, id, asked, agent, alias=True)
+        return agent
 
     @classmethod
     def put(cls, **kwargs) -> A2AAgent:

@@ -1,0 +1,173 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-antigravity-retried",
+ "agent": {
+  "name": "Antigravity",
+  "version": "1.0.0",
+  "model_name": "anthropic/claude-sonnet-5-5"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-28T17:39:54.616477Z",
+   "source": "user",
+   "message": "Run `echo first` with your shell tool, then run `echo second` with it, then reply with both outputs on one line.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-antigravity-retried",
+     "task_id": "69e27d4b-8537-434d-97a2-9be10883a619",
+     "message_id": "65799f0f6b844842be6192ae8bce5fcd",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-28T17:39:56.798Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "ce5b2ffd75071f5e82b6c11b2f0b9746:1",
+     "function_name": "run_command",
+     "arguments": {
+      "command_line": "echo first",
+      "working_dir": "/app"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "ce5b2ffd75071f5e82b6c11b2f0b9746:1",
+      "content": "{\"output\": \"first\\r\\n\"}"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 19430,
+    "cached_tokens": 0,
+    "completion_tokens": 166,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-28T17:39:56.815Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 503)"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-28T17:40:01.823Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 503)"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-28T17:40:11.231Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "ce5b2ffd75071f5e82b6c11b2f0b9746:4",
+     "function_name": "run_command",
+     "arguments": {
+      "command_line": "echo second",
+      "working_dir": "/app"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "ce5b2ffd75071f5e82b6c11b2f0b9746:4",
+      "content": "{\"output\": \"second\\r\\n\"}"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 19658,
+    "cached_tokens": 0,
+    "completion_tokens": 166,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 6,
+   "timestamp": "2026-11-28T17:40:12.299Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "first second",
+   "metrics": {
+    "prompt_tokens": 19886,
+    "cached_tokens": 0,
+    "completion_tokens": 4,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 58974,
+  "total_completion_tokens": 336,
+  "total_cached_tokens": 0,
+  "total_steps": 6,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "antigravity-sdk/1",
+   "adapter": {
+    "name": "antigravity-sdk-atif",
+    "version": "0.2.2"
+   }
+  }
+ }
+}

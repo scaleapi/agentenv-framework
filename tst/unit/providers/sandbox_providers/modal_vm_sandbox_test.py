@@ -54,6 +54,256 @@ async def test_exec_strips_sudo():
 
 
 @pytest.mark.asyncio
+async def test_exec_past_modals_arg_limit_sends_the_argv_over_stdin():
+    # A parallel load of many signed image URLs runs past Modal's exec limit; the argv goes over stdin instead.
+    sb = MagicMock()
+    sb.object_id = "sb-test"
+    captured: dict = {}
+    process = MagicMock()
+    process.stdin.drain.aio = AsyncMock()
+
+    async def fake_exec(*cmd, text=False):
+        captured["cmd"] = cmd
+        return process
+
+    sb.exec.aio = fake_exec
+    script = " & ".join(f"(curl -fsSL 'https://b/img{i}?{'x' * 2400}' | docker load)" for i in range(36)) + " & wait"
+    await ModalVmSandbox(sb, {}).exec("sudo", "bash", "-c", script)
+
+    assert captured["cmd"] == ("bash", "-c", mvs._FROM_STDIN)
+    sent = b"".join(call.args[0] for call in process.stdin.write.call_args_list)
+    token, *argv, end = sent[:-1].split(b"\0")  # the argv sits between two copies of a per-exec token
+    assert sent.endswith(b"\0") and end == token and argv == [b"bash", b"-c", script.encode()]
+    assert all(len(call.args[0]) <= mvs._STDIN_WRITE_BYTES for call in process.stdin.write.call_args_list)
+    process.stdin.write_eof.assert_called_once()
+
+
+def _sent_over_stdin(argv: list[str]) -> bytes:
+    """What ModalVmSandbox.exec writes to the wrapper's stdin for argv, with the threshold at 0 so any argv goes."""
+    import asyncio
+
+    process = MagicMock()
+    process.stdin.drain.aio = AsyncMock()
+    sb = MagicMock()
+    sb.exec.aio = AsyncMock(return_value=process)
+    with patch.object(mvs, "_MAX_EXEC_ARG_BYTES", 0):
+        asyncio.run(ModalVmSandbox(sb, {}).exec(*argv))
+    return b"".join(call.args[0] for call in process.stdin.write.call_args_list)
+
+
+def test_each_exec_over_stdin_has_its_own_token():
+    first, second = (_sent_over_stdin(["echo", "x"]).split(b"\0")[0] for _ in range(2))
+    assert first != second
+
+
+@pytest.mark.asyncio
+async def test_exec_over_stdin_rejects_an_argument_with_a_nul_before_sending_anything():
+    # Over stdin a NUL would silently split one argument in two; subprocess refuses it, and so does this.
+    sb = MagicMock()
+    sb.object_id = "sb-test"
+    sb.exec.aio = AsyncMock()
+    vm = ModalVmSandbox(sb, {})
+
+    with pytest.raises(ValueError, match="null"):
+        await vm.exec("bash", "-c", "x" * mvs._MAX_EXEC_ARG_BYTES, "a\0b")
+    sb.exec.aio.assert_not_called()
+
+    await vm.exec("echo", "a\0b")  # under the threshold nothing changes: it goes to Modal as it always did
+    sb.exec.aio.assert_awaited_once_with("echo", "a\0b", text=False)
+
+
+@pytest.mark.asyncio
+async def test_exec_a_full_file_write_chunk_stays_plain_argv():
+    # A 32 KiB chunk of a file write (`_write_bytes_to_vm_path`) is under Modal's cap, so it goes as argv, not stdin.
+    sb = MagicMock()
+    sb.object_id = "sb-test"
+    captured: dict = {}
+
+    async def fake_exec(*cmd, text=False):
+        captured["cmd"] = cmd
+        return MagicMock()
+
+    sb.exec.aio = fake_exec
+    script = f"printf '%s' '{'A' * ModalVmSandbox._WFT_CHUNK_BYTES}' >> /tmp/f.b64"
+    await ModalVmSandbox(sb, {}).exec("bash", "-c", script)
+
+    assert captured["cmd"] == ("bash", "-c", script)
+
+
+@pytest.mark.asyncio
+async def test_exec_switches_to_stdin_just_past_the_argv_limit():
+    sb = MagicMock()
+    sb.object_id = "sb-test"
+    seen: list = []
+    process = MagicMock()
+    process.stdin.drain.aio = AsyncMock()
+
+    async def fake_exec(*cmd, text=False):
+        seen.append(cmd)
+        return process
+
+    sb.exec.aio = fake_exec
+    fixed = len(b"bash") + len(b"-c") + 2  # the two other args and their NULs/separators
+    at_limit = "x" * (mvs._MAX_EXEC_ARG_BYTES - fixed - 1)
+    await ModalVmSandbox(sb, {}).exec("bash", "-c", at_limit)
+    await ModalVmSandbox(sb, {}).exec("bash", "-c", at_limit + "xx")
+
+    assert seen[0] == ("bash", "-c", at_limit)
+    assert seen[1] == ("bash", "-c", mvs._FROM_STDIN)
+
+
+def _bash_has_mapfile_d() -> bool:
+    import subprocess
+
+    return subprocess.run(["bash", "-c", 'mapfile -d "" a </dev/null'], capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+def test_from_stdin_runs_a_nul_separated_argv():
+    # The wrapper reads the argv back intact: quotes, spaces, newlines and all.
+    import subprocess
+
+    argv = ["bash", "-c", 'printf "%s|" "$@"', "_", "a b", "it's", "x\ny"]
+    out = subprocess.run(["bash", "-c", mvs._FROM_STDIN], input=_sent_over_stdin(argv),
+                         capture_output=True, check=True)
+    assert out.stdout == b"a b|it's|x\ny|"
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+def test_from_stdin_runs_a_script_past_linuxs_128_kib_argument_limit(tmp_path):
+    # One argument past MAX_ARG_STRLEN can't be exec'd; the -c script runs from a file, with its $0 and $@, and the
+    # file is gone after.
+    import os
+    import subprocess
+
+    script = "# " + "x" * (200 * 1024) + '\nprintf "%s|" "$0" "$@"'
+    argv = ["bash", "-c", script, "name", "a b", "c"]
+    out = subprocess.run(["bash", "-c", mvs._FROM_STDIN], input=_sent_over_stdin(argv),
+                         capture_output=True, check=True, env={**os.environ, "TMPDIR": str(tmp_path)})
+    assert out.stdout == b"name|a b|c|"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+def test_from_stdin_leaves_another_programs_dash_c_as_it_is(tmp_path):
+    # Only a shell's -c is a shell script; python3 -c gets its own source, not the eval.
+    import os
+    import shutil
+    import subprocess
+
+    python = shutil.which("python3")
+    source = "# " + "x" * (40 * 1024) + "\nimport sys; print(sys.argv[1:])"
+    argv = [python, "-c", source, "a b"]
+    out = subprocess.run(["bash", "-c", mvs._FROM_STDIN], input=_sent_over_stdin(argv),
+                         capture_output=True, check=True, env={**os.environ, "TMPDIR": str(tmp_path)})
+    assert out.stdout == b"['a b']\n"
+    assert list(tmp_path.iterdir()) == []
+
+
+def _wrapper(stream: bytes, env: dict | None = None):
+    import os
+    import subprocess
+
+    return subprocess.run(["bash", "-c", mvs._FROM_STDIN], input=stream, capture_output=True,
+                          env={**os.environ, **(env or {})})
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+def test_from_stdin_quotes_its_temp_path_so_a_tmpdir_with_a_space_still_runs_the_script(tmp_path):
+    tmp = tmp_path / "a dir"
+    tmp.mkdir()
+    out = _wrapper(_sent_over_stdin(["bash", "-c", 'printf "%s|" "$0" "$@"', "name", "a b"]), {"TMPDIR": str(tmp)})
+    assert (out.returncode, out.stdout) == (0, b"name|a b|")
+    assert list(tmp.iterdir()) == []
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+def test_from_stdin_fails_with_one_line_on_stderr_when_the_script_file_is_gone_before_it_is_read(tmp_path):
+    # A shell that clears the temp dir before it starts stands in for a file removed between its write and its read.
+    import shutil
+
+    shim = tmp_path / "bash"
+    shim.write_text(f'#!/bin/sh\nrm -f "$TMPDIR"/tmp.*\nexec {shutil.which("bash")} "$@"\n')
+    shim.chmod(0o755)
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    out = _wrapper(_sent_over_stdin([str(shim), "-c", "echo SCRIPT-RAN"]), {"TMPDIR": str(tmp)})
+    assert out.returncode != 0
+    assert b"SCRIPT-RAN" not in out.stdout
+    assert len(out.stderr.splitlines()) == 1
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+def test_from_stdin_fails_with_one_line_on_stderr_when_it_cannot_create_the_script_file(tmp_path):
+    out = _wrapper(_sent_over_stdin(["bash", "-c", "echo SCRIPT-RAN"]), {"TMPDIR": str(tmp_path / "missing")})
+    assert out.returncode != 0
+    assert b"SCRIPT-RAN" not in out.stdout
+    assert len(out.stderr.splitlines()) == 1
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+def test_from_stdin_leaves_the_environment_as_a_direct_run_sees_it():
+    # The caller's variables named like the wrapper's own scratch ones (a, f) reach the script untouched, and nothing
+    # of the wrapper is left set beside them.
+    import os
+    import subprocess
+
+    script = 'printf "a=[%s] f=[%s]\\n" "$a" "$f"; compgen -v | grep -c "^_ae_"; true'
+    env = {**os.environ, "a": "ENVA", "f": "ENVF"}
+    direct = subprocess.run(["bash", "-c", script], capture_output=True, env=env)
+    out = _wrapper(_sent_over_stdin(["bash", "-c", script]), env)
+    assert direct.stdout == b"a=[ENVA] f=[ENVF]\n0\n"
+    assert out.stdout == direct.stdout
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+@pytest.mark.parametrize("argv, code", [
+    (["/nonexistent/bash", "-c", "echo hi"], 127),
+    (["bash", "-c", "echo hi", "name", "x" * (200 * 1024)], 126),  # one argument past Linux's 128 KiB cap
+], ids=["program missing", "argument too long"])
+def test_from_stdin_removes_its_temp_file_when_the_exec_fails(tmp_path, argv, code):
+    out = _wrapper(_sent_over_stdin(argv), {"TMPDIR": str(tmp_path)})
+    assert out.returncode == code
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+def test_from_stdin_runs_nothing_from_a_truncated_stream(tmp_path):
+    # However short the stream is cut (empty, inside an argument, at an argument's end), nothing runs and it fails;
+    # only the full stream, or one missing just its last NUL, does.
+    work, tmp = tmp_path / "work", tmp_path / "tmp"
+    work.mkdir()
+    tmp.mkdir()
+    full = _sent_over_stdin(["bash", "-c", f"cd {work} && touch ran-first && touch ran-second", "name", "a b"])
+    for cut in range(len(full) - 1):
+        out = _wrapper(full[:cut], {"TMPDIR": str(tmp)})
+        assert out.returncode != 0, cut
+        assert list(work.iterdir()) == [], cut
+        assert list(tmp.iterdir()) == [], cut
+    assert _wrapper(full, {"TMPDIR": str(tmp)}).returncode == 0
+    assert sorted(p.name for p in work.iterdir()) == ["ran-first", "ran-second"]
+
+
+@pytest.mark.skipif(not _bash_has_mapfile_d(), reason="needs bash 4.4+ (mapfile -d), as the VM has")
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+@pytest.mark.parametrize("script", [
+    "echo a \\\n",  # a line continuation at the very end
+    "cat <<EOF\nbody\n\n",  # a here-document that never ends: its trailing newlines are part of its body
+    "echo before\nif true; then\necho in",  # a syntax error still runs what came before and fails
+    "-foo",  # not a script at all: bash/sh read it as options
+    "echo ok\n\n\n",
+    "echo $LINENO\n\necho $LINENO",  # the script's first line is line 1
+], ids=["line continuation", "here-document never ends", "syntax error", "leading dash", "trailing newlines", "LINENO"])
+def test_from_stdin_runs_a_script_the_way_bash_c_runs_it(shell, script):
+    import subprocess
+
+    argv = [shell, "-c", script, "name", "a b"]
+    direct = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL)
+    out = _wrapper(_sent_over_stdin(argv))
+    assert (out.returncode, out.stdout) == (direct.returncode, direct.stdout)
+
+
+@pytest.mark.asyncio
 async def test_setup_starts_dockerd_polls_until_ready_and_skips_iptables():
     s = _sandbox()
     s._VM_READY_POLL_INTERVAL = 0  # don't actually sleep between polls

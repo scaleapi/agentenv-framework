@@ -491,7 +491,7 @@ class CollectArtifactsTaskStep(TaskStep):
             stdout = process.stdout
             with open(local_path, "wb") as fh:
                 if hasattr(stdout, "__aiter__"):
-                    # Async-iterable stdout (websocket exec): stream, decoding 4-char-aligned base64.
+                    # Async-iterable stdout (websocket exec, Modal): stream, decoding 4-char-aligned base64.
                     pending = bytearray()
                     async for chunk in stdout:
                         pending += chunk.translate(None, b"\r\n")  # strip 76-col wrap
@@ -502,7 +502,7 @@ class CollectArtifactsTaskStep(TaskStep):
                     if pending:
                         fh.write(base64.b64decode(pending))
                 else:
-                    # Modal stdout has read() but no __aiter__: read all, decode once.
+                    # A stdout with read() but no __aiter__: read all, decode once.
                     data = (await stdout.read()).translate(None, b"\r\n")
                     fh.write(base64.b64decode(data))
             exit_code = await process.wait()

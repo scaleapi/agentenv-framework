@@ -206,6 +206,63 @@ async def test_an_image_with_no_tarball_is_pulled_after_logging_in_to_the_regist
     assert sorted([pull, other_pull]) == sorted([f"docker pull {PRIVATE}", f"docker pull {PUBLIC}"])
 
 
+class _DroppingVm(_StdinVm):
+    """Its exec ends with no exit frame (-1) the first ``drops`` times, then exits ``then``."""
+
+    def __init__(self, drops: int, then: int = 0):
+        super().__init__()
+        self.exits = [-1] * drops + [then]
+
+    async def _exec_with_stdin(self, script, stdin):
+        await super()._exec_with_stdin(script, stdin)
+        return self.exits.pop(0), "", "closed"
+
+
+@pytest.mark.asyncio
+async def test_a_secret_file_is_written_again_after_an_exec_that_ended_with_no_exit(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", lambda seconds: _no_wait())
+    sandbox = _DroppingVm(drops=2)
+
+    await sandbox.write_secret_file(b"token", "/app/docker-compose.yml", max_retries=2)
+
+    assert sandbox.stdin == {"cat > /app/docker-compose.yml": b"token"} and sandbox.exits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drops, then, retries", [(0, 1, 2), (1, 0, 0)], ids=["script-failed", "no-retries"])
+async def test_a_secret_file_write_that_fails_otherwise_or_past_its_retries_is_raised(monkeypatch, drops, then, retries):
+    monkeypatch.setattr(asyncio, "sleep", lambda seconds: _no_wait())
+
+    with pytest.raises(RuntimeError, match="Writing /app/docker-compose.yml failed"):
+        await _DroppingVm(drops, then).write_secret_file(b"token", "/app/docker-compose.yml", max_retries=retries)
+
+
+async def _no_wait() -> None:
+    return None
+
+
+class _ExitingVm(_RecordingVmSandbox):
+    """Each of its scripts exits ``exit_code``."""
+
+    def __init__(self, exit_code: int):
+        super().__init__()
+        self.exit_code = exit_code
+
+    async def exec_with_output(self, *args):
+        await super().exec_with_output(*args)
+        return self.exit_code, "", "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code, error", [(1, RuntimeError), (-1, sandbox_module.ExecDroppedError)],
+                         ids=["failed", "dropped"])
+async def test_a_failed_script_is_told_apart_from_one_whose_exec_ended_with_no_exit(exit_code, error):
+    with pytest.raises(RuntimeError, match=rf"Script failed \(exit {exit_code}\)") as raised:
+        await _ExitingVm(exit_code).exec_script("true")
+
+    assert type(raised.value) is error
+
+
 class _FileApiVm(_RecordingVmSandbox):
     """Writes VM files through its own API, as sail_vm, daytona, tensorlake and vercel do."""
 

@@ -53,12 +53,15 @@ IMAGES = {
     "agentenv-db-web": "src/agent_env/env/envs/service_db/Dockerfile.db-web",
     "agentenv-db-mcp": "src/agent_env/env/envs/service_db/Dockerfile.db-mcp",
     "agentenv-playwright-mcp": "src/agent_env/env/envs/playwright_mcp/Dockerfile",
+    "agentenv-antigravity": "src/agent_env/agents/agents/antigravity/Dockerfile",
     "agentenv-browser-use": "src/agent_env/agents/agents/browser-use/Dockerfile",
     "agentenv-claude-code": "src/agent_env/agents/agents/claude-code/Dockerfile",
     "agentenv-codex": "src/agent_env/agents/agents/codex/Dockerfile",
     "agentenv-gemini": "src/agent_env/agents/agents/gemini/Dockerfile",
+    "agentenv-grok-build": "src/agent_env/agents/agents/grok-build/Dockerfile",
     "agentenv-hermes": "src/agent_env/agents/agents/hermes/Dockerfile",
     "agentenv-letta-code": "src/agent_env/agents/agents/letta-code/Dockerfile",
+    "agentenv-muse-code": "src/agent_env/agents/agents/muse-code/Dockerfile",
     "agentenv-opencode": "src/agent_env/agents/agents/opencode/Dockerfile",
     "agentenv-openhands": "src/agent_env/agents/agents/openhands/Dockerfile",
     "agentenv-pi": "src/agent_env/agents/agents/pi/Dockerfile",
@@ -107,10 +110,12 @@ _PUSHES = (["docker", "push"], ["docker", "buildx", "imagetools", "create"])
 _RETRY_WAITS_SECONDS = (30, 60, 120)
 
 # Each image's check, beyond its build: the gateway imports its server, Postgres turns healthy, the sidecars and the
-# browser answer their own commands, Claude Code's, Codex's, Gemini's, Hermes', OpenCode's and pi's agents run their
-# CLIs and import their servers, OpenHands' imports its server, which loads the OpenHands SDK, Pydantic AI's imports its
-# server, which loads Pydantic AI, Browser Use's loads browser-use in its own environment and imports its server, the proxy imports its
-# server, the mail example's env imports its server, and the base computer's desktop comes up, every program running.
+# browser answer their own commands, Claude Code's, Codex's, Gemini's, Grok Build's, Hermes', Muse Code's, OpenCode's and pi's
+# agents run their CLIs and import their servers, Antigravity's imports its server and starts its SDK's harness, which
+# refuses the config it isn't given, OpenHands' imports its server, which loads the OpenHands SDK, Pydantic AI's imports
+# its server, which loads Pydantic AI, Browser Use's loads browser-use in its own environment and imports its server,
+# the proxy imports its server, the mail example's env imports its server, and the base computer's desktop comes up,
+# every program running.
 _SMOKES = {
     "agentenv-gateway": ["docker", "run", "--rm", "--entrypoint", "python", "{image}", "-c", "import gateway.entrypoint"],
     "agentenv-db-web": ["docker", "run", "--rm", "--entrypoint", "/usr/bin/pgweb", "{image}", "--version"],
@@ -120,16 +125,24 @@ _SMOKES = {
                                 " && ls -d /root/.cache/ms-playwright/chromium-*"],
     "agentenv-claude-code": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
                              'claude --version && python -c "import a2a_server"'],
+    "agentenv-antigravity": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
+                             'python -c "import a2a_server" && "$(python -c "import google.antigravity as ag, pathlib; '
+                             'print(pathlib.Path(ag.__file__).parent / \'bin\' / \'localharness\')")" < /dev/null 2>&1 '
+                             '| grep -q "Failed to read InputConfig"'],
     "agentenv-browser-use": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
                              '/opt/browser-use/bin/python -c "import agent" && python -c "import a2a_server"'],
     "agentenv-codex": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
                        'codex --version && mcp-remote --help >/dev/null && python -c "import a2a_server"'],
     "agentenv-gemini": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
                         'gemini --version && python -c "import a2a_server"'],
+    "agentenv-grok-build": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
+                            'grok --version && python -c "import a2a_server"'],
     "agentenv-hermes": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
                         'hermes --version && python -c "import a2a_server"'],
     "agentenv-letta-code": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
                             'letta --version && python -c "import a2a_server"'],
+    "agentenv-muse-code": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
+                           'muse --version && python -c "import a2a_server"'],
     "agentenv-opencode": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
                           'opencode --version && python -c "import a2a_server"'],
     "agentenv-openhands": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c", 'python -c "import a2a_server"'],

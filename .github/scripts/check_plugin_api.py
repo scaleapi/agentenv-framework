@@ -34,6 +34,7 @@ BASES = (
     "agent_env.providers.env_providers.env_provider.EnvironmentProvider",
     "agent_env.explorer.plugin.ExplorerPlugin",
     "agent_env.runner.runner.Runner",
+    "agent_env.config.model_pricing.PriceSource",
 )
 USED = (
     "agent_env.task_step.context.TaskStepContext", "agent_env.task_step.context.HEARTBEAT_KEY", "agent_env.plugins",
@@ -41,6 +42,10 @@ USED = (
     # What a plugin reads of recorded runs.
     "agent_env.task.store.task_instances", "agent_env.task.store.count_task_instances",
     "agent_env.task.store.find_task_instance", "agent_env.task.store.TaskInstance",
+    # What a price source builds and returns, and what an embedder prices usage with.
+    "agent_env.config.model_pricing.Listed", "agent_env.config.model_pricing.ModelPrice",
+    "agent_env.config.model_pricing.ContextTier", "agent_env.config.model_pricing.PriceTable",
+    "agent_env.config.model_pricing.configured_prices", "agent_env.config.model_pricing.litellm_prices",
     # What a reader of a run's usage sums its ledger with and shows.
     "agent_env.task.usage.summary.summarize", "agent_env.task.usage.summary.UsageSummary",
     "agent_env.task.usage.summary.Share", "agent_env.task.usage.summary.Bound",
