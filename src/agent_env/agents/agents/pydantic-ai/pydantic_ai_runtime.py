@@ -21,6 +21,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import Skills
 from pydantic_ai_harness.coder import Coder
+from pydantic_core import to_json
 
 from pydantic_ai_agent import MESSAGES, Outcome, Turn, effort_sent, to_completion, turn_usage
 from pydantic_ai_atif import CANCELLED, DELEGATE_TOOL, DELEGATED, FAILED, TURN
@@ -36,6 +37,8 @@ _PROVIDERS: Final = {"openai": OpenAIProvider, "vllm": VLLMProvider}
 # The delegate_task call the running delegated run works for: the run that made the call (None for the turn's own) and
 # the call's id; None in the turn's own run. Set while the call runs, so the run it starts, inside it, reads it.
 _DELEGATION: Final[ContextVar[tuple[str | None, str] | None]] = ContextVar("pydantic_ai_a2a_delegation", default=None)
+# The capability inside Coder that caps each tool's result, by its id.
+_OUTPUT_LIMITS: Final[str] = "coder_tool_output_limits"
 
 
 def _model(turn: Turn) -> OpenAIChatModel:
@@ -45,6 +48,27 @@ def _model(turn: Turn) -> OpenAIChatModel:
         provider, name = OpenAIProvider, turn.config.model
     return OpenAIChatModel(name, provider=provider(base_url=turn.endpoint.base_url,
                                                    api_key=turn.endpoint.api_key or _NO_KEY))
+
+
+def _measured(value: Any) -> str:
+    """A tool's result as Coder's cap measures and cuts it, each file a mark of its type and size: the cap measures a
+    file as its base64 otherwise, so an image over about 48 KB, a screenshot or a file read_file read, reached the model
+    as cut-off base64 text rather than an image."""
+    marked = [_mark(item) for item in value] if isinstance(value, list) else _mark(value)
+    return to_json(marked, fallback=repr, bytes_mode="base64").decode()
+
+
+def _mark(value: Any) -> Any:
+    return f"[{value.media_type}, {len(value.data)} bytes]" if isinstance(value, BinaryContent) else value
+
+
+def _coder() -> Coder:
+    """The harness's Coder, its cap on a tool's result measuring files by their marks, so they reach the model whole
+    while text stays capped."""
+    coder = Coder(unrestricted_filesystem=True)
+    (limits,) = (capability for capability in coder.capabilities if capability.id == _OUTPUT_LIMITS)
+    limits.serializer = _measured
+    return coder
 
 
 def _settings(turn: Turn) -> ModelSettings:
@@ -90,7 +114,7 @@ def _agent(turn: Turn, model: OpenAIChatModel, responses: list[ModelResponse]) -
         return response
 
     # The agent runs in a sandbox of its own, so its file tools reach the files attached outside the workspace.
-    capabilities: list[Any] = [LocalWorkspace(turn.workspace), Coder(unrestricted_filesystem=True)]
+    capabilities: list[Any] = [LocalWorkspace(turn.workspace), _coder()]
     if turn.skill_names:
         capabilities.append(Skills(turn.skills_dir, include=turn.skill_names))
     capabilities.append(Hooks(before_model_request=sent if turn.on_aux else None, after_model_request=keep,

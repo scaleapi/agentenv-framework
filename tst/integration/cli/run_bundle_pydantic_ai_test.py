@@ -3,6 +3,7 @@ with real docker, the real Pydantic AI and harness, and a fake OpenAI Chat Compl
 endpoint, so no model key is needed. Needs a Docker daemon and network access for the image's downloads."""
 
 import asyncio
+import base64
 import json
 import logging
 import time
@@ -42,6 +43,8 @@ CLAUDE_CALLS: Final[list[dict]] = [
     {"prompt_tokens": 13, "completion_tokens": 43, "total_tokens": 56, "cache_creation_input_tokens": 199,
      "cache_read_input_tokens": 10363},
 ]
+# A 100 KB PNG, the signature and zeros, written where read_file reads it.
+SHOT: Final[str] = "{ printf '\\211PNG\\r\\n\\032\\n'; head -c 102400 /dev/zero; } > /tmp/shot.png"
 GPT_CALL: Final[dict] = {"prompt_tokens": 2303, "completion_tokens": 2, "total_tokens": 2305,
                          "prompt_tokens_details": {"cached_tokens": 2048}}
 
@@ -285,6 +288,49 @@ def test_a_run_past_its_timeout_mid_command_leaves_no_process_behind(state, endp
     assert outcomes["seconds"] < 30, outcomes
     assert outcomes["after"]["state"] == "completed", outcomes
     assert "ps -eo args" in outcomes["after"]["text"] and "sleep 120" not in outcomes["after"]["text"], outcomes
+
+
+def test_an_image_a_tool_returns_reaches_the_model_whole_and_the_copy_as_media(state, endpoint):
+    """The harness caps a tool's result at 64,000 characters of its JSON, where an image is its base64: an image
+    read_file read past about 48 KB reached the model as cut-off base64 text."""
+    image = b"\x89PNG\r\n\x1a\n" + bytes(102400)
+    copies = {}
+
+    def respond(body):
+        done = sum(message["role"] == "tool" for message in body["messages"])
+        if done == 0:
+            return ToolCall("shell", {"command": SHOT})
+        if done == 1:
+            return ToolCall("read_file", {"path": "/tmp/shot.png"})
+        return Text("done")
+
+    endpoint.respond = answer("pong")
+
+    async def steps(context):
+        base_url, headers = await _deployed(context)
+        async with httpx.AsyncClient(timeout=60) as client:
+            prescribed = await client.post(f"{base_url}/ext/trajectory/prescribe", json={"formats": ["atif/1"]},
+                                           headers=headers)
+            prescribed.raise_for_status()
+            endpoint.respond = respond
+            outcome = copies["outcome"] = await _send(base_url, "ctx", "Look at the screenshot.")
+            read = await client.post(f"{base_url}/ext/trajectory",
+                                     json={"task_id": outcome["task_id"], "format": "atif/1"}, headers=headers)
+        copies["document"] = read.json()["trajectory"]
+
+    _with_agent(state, steps)
+
+    assert copies["outcome"]["state"] == "completed", copies["outcome"]
+    messages = endpoint.completions()[-1].body["messages"]
+    tool = [message for message in messages if message["role"] == "tool"][-1]
+    assert len(json.dumps(tool["content"])) < 1000, tool
+    urls = [part["image_url"]["url"] for message in messages if message["role"] == "user"
+            and isinstance(message["content"], list) for part in message["content"] if part["type"] == "image_url"]
+    assert urls == [f"data:image/png;base64,{base64.b64encode(image).decode()}"], [url[:80] for url in urls]
+    results = [result for step in copies["document"]["steps"]
+               for result in (step.get("observation") or {}).get("results") or ()]
+    assert any(part.get("type") == "image" and part["source"]["media_type"] == "image/png"
+               for result in results for part in result.get("content") or () if isinstance(part, dict)), results
 
 
 def test_a_delegated_runs_tool_result_reaches_the_atif_copy_though_the_call_carrying_it_failed(state, endpoint):
