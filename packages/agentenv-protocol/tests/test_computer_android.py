@@ -160,10 +160,12 @@ async def test_ready_needs_the_device_booted(emulator):
 
 
 @pytest.mark.asyncio
-async def test_an_avd_without_a_hardware_keyboard_fails_for_good(emulator):
+@pytest.mark.parametrize("version, ok", [("13", False), ("10", False), ("9", True), ("8.1.0", True)])
+async def test_an_avd_without_a_hardware_keyboard_fails_for_good_from_android_10(emulator, version, ok):
     emulator.keyboard = "no"
-    [*_, check] = await driver().ready_checks()
-    assert (check.name, check.ok, check.final) == ("keyboard", False, True)
+    d = AndroidDriver(AndroidSettings(), platform=Platform(os="android", version=version, arch="amd64", display="none"))
+    [*_, check] = await d.ready_checks()
+    assert (check.name, check.ok, check.final) == ("keyboard", ok, not ok)
 
 
 @pytest.mark.asyncio
