@@ -29,7 +29,9 @@ mostly the lxml and Pillow they depend on, and their pins match the Codex and Ge
 task's documents read the same way in each. A `deploy_agent` `builtin_tools`
 selection picks the CLI's own tools: `{"disable": "*"}` and `{"only": [...]}` become its `--tools` list, a list to
 turn off becomes `--disallowedTools`, which keeps the CLI's defaults for the rest, and any selection adds
-`--strict-mcp-config`, so its MCP servers are only the task env's. Tool search is off unless the agent's environment sets
+`--strict-mcp-config`, so its MCP servers are only the task env's. A `deploy_agent` `peer_tools: false` also leaves out the peer_agents MCP
+server, so the agent can't message the task's other agents; an agent whose agent-config takes no `peer_tools` fails
+the deploy. Tool search is off unless the agent's environment sets
 `ENABLE_TOOL_SEARCH`, so the CLI sends the env's tools and its own up front. The names are `ClaudeCodeTool`'s in
 `claude_bridge.py`: every tool the pinned CLI has, though which it offers by default depends on the model. A test fails
 when the Dockerfile's `CLAUDE_CODE_VERSION` moves, until `ClaudeCodeTool` and `TOOLS_CLI_VERSION` move with it.
@@ -113,7 +115,7 @@ framework: each turn is one `opencode run --format json` run, resumed in the con
 MCP servers go to the run's own inline config, and its JSON events are the turn's trajectory. Name it as `opencode`, its
 alias, or by its id, `@local/agentenv-framework/agents/opencode`. It calls the `[model]` endpoint as an
 OpenAI-compatible one, `<base>/v1/chat/completions`, and takes its model from the prompt, else
-`anthropic/claude-sonnet-4-6`. It declares `install/v1` too, into a container or onto a `vm` sandbox's Linux host,
+`anthropic/claude-sonnet-5-5`. It declares `install/v1` too, into a container or onto a `vm` sandbox's Linux host,
 with glibc. Its folder's `README.md` covers the extensions it implements.
 
 `agents/letta-code/` runs [Letta Code](https://github.com/letta-ai/letta-code) behind the protocol's A2A agent

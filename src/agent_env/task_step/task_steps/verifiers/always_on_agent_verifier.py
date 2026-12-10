@@ -22,8 +22,8 @@ verifier), and a change seen before a wake's turn, a contact's reply say, is fil
 wake file is in the order things happened. A change that record lacks keeps only its summary, and the entry counts it
 (``trajectory_staging.app_change_values``).
 
-For a run of the PSI neutral harness (its trace carries ``harness.*`` labels), the judge is told whose a compaction
-summary's losses are, by who wrote it (``harness.compaction.written_by``: the assistant's own model, graded as its own,
+For a run of the PSI neutral harness (its trace carries ``harness.*`` labels), or one whose trajectories hold a
+compaction (Claude Code's, natively or from atif/1), the judge is told whose a compaction summary's losses are, by who wrote it (``harness.compaction.written_by``: the assistant's own model, graded as its own,
 or the harness, not held against the assistant), and, with a per-criterion format, says for each failed criterion
 whether it traces to context a compaction lost (``context_loss`` on the row; the entry counts them): reported next to
 the score, never changing it. A trajectory whose compaction doesn't say who wrote its summary leaves the run ungraded
@@ -63,11 +63,15 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format im
     JudgeOutputFormatSpec,
     get_judge_output_format_spec,
 )
+from agent_env.task_step.task_steps.verifiers.judge_utils.atif_turns import AtifDocuments, TurnSource
+from agent_env.task_step.task_steps.verifiers.judge_utils.atif_turns import turns as turn_sources
 from agent_env.task_step.task_steps.verifiers.judge_utils.turn_events import (
     TrajectoryFormatError,
     TurnEvents,
+    atif_turn_events,
     turn_events,
 )
+from agent_env.task_step.task_steps.verifiers.judge_utils import judge_usage
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import (
     RUN_CONTEXT_PARTS,
     RubricsVerdict,
@@ -126,16 +130,19 @@ ran (a nudge's turn is one of its own), not a wake of the run. It has the text t
 the turn's own events, and no times, app changes, messages to the user or reads of them: for those, use the run wake \
 by wake and the user's chat in this prompt."""
 # Added to _FILES_NOTE for a run whose trajectories carry the PSI harness's labels (compaction, memory, helpers), where
-# these lines appear; a run without them gets none of it.
-_HARNESS_NOTE = """
+# these lines appear, or hold a compaction, which gets the first and last of them; a run with neither gets none of it.
+_HARNESS_LINES = """
 - "harness_note" lines are from the harness that runs the assistant, never from the assistant or the user: a message \
-the harness sent the assistant, or a compaction summary that replaced older history in what the assistant sees.
+the harness sent the assistant, or a compaction summary that replaced older history in what the assistant sees."""
+_LABELLED_LINES = """
 - Lines with "step": "pre_compaction_save" are a turn the harness asked for before a compaction. What the assistant \
 wrote there went to the harness, not the user, and it ran before the assistant saw that wake's message.
 - Tool calls marked "internal" are tools the harness itself provides (notes, look-ups of past wakes). They count as \
 what the assistant did, but they change nothing in any app.
-- Lines with "subagent" are from a helper agent the assistant started.
+- Lines with "subagent" are from a helper agent the assistant started."""
+_NOTES_ORDER = """
 - Harness notes have no "at": read them in file order."""
+_HARNESS_NOTE = _HARNESS_LINES + _LABELLED_LINES + _NOTES_ORDER
 # Added to _FILES_NOTE for a run staged with full_app_changes (its record's "app_change_values").
 _FULL_CHANGES_NOTE = """
 - Each "app_change" line is one change to an app's data. "by" says whose: "agent" is the assistant's own, "others" \
@@ -170,9 +177,17 @@ wake held the fact, or "" when false. This is reported next to the score and nev
 # The per-criterion row fields a judge of such a run may add, and the formats whose rows take them.
 CONTEXT_LOSS_FIELDS = {"context_loss": {"type": "boolean"}, "context_loss_evidence": {"type": "string"}}
 _CONTEXT_LOSS_FORMATS = frozenset({JudgeOutputFormat.RUBRIC_BINARY, JudgeOutputFormat.RUBRIC_PARTIAL})
-# Whether the run being graded (this task's context) has the harness's agent labels and a per-criterion format, so its
-# judge is asked for context loss: set by stage_trajectory, read by _spec, per run (one step serves concurrent runs).
-_CONTEXT_LOSS_RUN: ContextVar[bool] = ContextVar("always_on_context_loss_run", default=False)
+
+
+@dataclasses.dataclass
+class _ContextLoss:
+    """Whether the run being graded has the harness's agent labels or a compaction, and a per-criterion format, so its
+    judge is asked for context loss: one per run (one step serves concurrent runs), set by stage_trajectory, read by _spec. A holder,
+    so staging in a task of its own, as each sample's judge is staged, sets it for the run."""
+    asked: bool = False
+
+
+_CONTEXT_LOSS_RUN: ContextVar[Optional[_ContextLoss]] = ContextVar("always_on_context_loss_run", default=None)
 
 
 class UngradableRunError(RuntimeError):
@@ -214,6 +229,8 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         judge_sandbox_type: Optional[str] = None,
         judge_batch_size: Optional[int] = None,
         judge_batch_concurrency: Optional[int] = None,
+        judge_samples: Optional[int] = None,
+        min_judge_agreement: Optional[float] = None,
         judge_timeout_retries: Optional[int] = None,
         judge_max_turns: Optional[int] = None,
         full_app_changes: bool = False,
@@ -241,7 +258,8 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
             default_model=default_model, default_model_api_base=default_model_api_base, effort=effort,
             max_thinking_tokens=max_thinking_tokens, judge_a2a_agent_id=judge_a2a_agent_id,
             judge_sandbox_type=judge_sandbox_type, judge_batch_size=judge_batch_size,
-            judge_batch_concurrency=judge_batch_concurrency,
+            judge_batch_concurrency=judge_batch_concurrency, judge_samples=judge_samples,
+            min_judge_agreement=min_judge_agreement,
             judge_timeout_retries=(self.DEFAULT_JUDGE_TIMEOUT_RETRIES if judge_timeout_retries is None
                                    else judge_timeout_retries),
             judge_max_turns=self.DEFAULT_JUDGE_MAX_TURNS if judge_max_turns is None else judge_max_turns,
@@ -289,7 +307,8 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
     async def _judged(self, context: TaskStepContext) -> RubricsVerdict:
         """rubrics_verifier's verdict, refused for a run whose overrides cut the prompt or take the wakes from its judge;
         then, for a staged run, what each judge call read of it (``judge_reads``); for a run with agent labels (the PSI
-        harness's), how many failed criteria the judge traced to a compaction (``context_loss``); and for every run,
+        harness's) or a compaction, how many failed criteria the judge traced to a compaction (``context_loss``); and
+        for every run,
         the assistant's harness as the run records it (``assistant_harness``)."""
         if "grade_up_to_turn" in self.step_param_overrides(context):
             raise RuntimeError(f"Verifier '{self.verifier_id}': grade_up_to_turn can't cut an always_on step's "
@@ -297,26 +316,27 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         if self.use_trajectory and (context.metadata.get("user_overrides") or {}).get("use_agent_judge") is False:
             raise RuntimeError(f"Verifier '{self.verifier_id}': use_trajectory needs the agent judge; this run's "
                                "use_agent_judge=False would grade without the wakes it was set to read.")
-        token = _CONTEXT_LOSS_RUN.set(False)
+        loss = _ContextLoss()
+        token = _CONTEXT_LOSS_RUN.set(loss)
         try:
             verdict = await super()._judged(context)
-            asked = _CONTEXT_LOSS_RUN.get()
         finally:
             _CONTEXT_LOSS_RUN.reset(token)
         output = dict(verdict.output)
         if "trajectory_staging" in output:
             output["trajectory_staging"]["judge_reads"] = await self._judge_reads(output)
-        if asked:
+        if loss.asked:
             output["context_loss"] = context_loss(verdict.criteria)
         if harness := await self._assistant_harness(context, staged="trajectory_staging" in output):
             output["assistant_harness"] = harness
         return dataclasses.replace(verdict, output=output)
 
     def _spec(self) -> JudgeOutputFormatSpec:
-        """rubrics_verifier's format; for a run with agent labels (``_CONTEXT_LOSS_RUN``), its rows also take ``context_loss`` and
-        ``context_loss_evidence``."""
+        """rubrics_verifier's format; for a run with agent labels or a compaction (``_CONTEXT_LOSS_RUN``), its rows also
+        take ``context_loss`` and ``context_loss_evidence``."""
         spec = super()._spec()
-        return _with_context_loss(spec) if _CONTEXT_LOSS_RUN.get() else spec
+        loss = _CONTEXT_LOSS_RUN.get()
+        return _with_context_loss(spec) if loss is not None and loss.asked else spec
 
     async def _assistant_harness(self, context: TaskStepContext, *, staged: bool) -> dict:
         """The graded assistant's harness as the run records it: its agent name, its A2A card's name and version, and,
@@ -335,6 +355,9 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
                 out["agent_card"] = card
         urls = [u for u in (response.target_agent_per_turn_trajectory_object_urls or []) if u]
         url = urls[-1] if urls else response.agent_trajectory_object_url
+        stored = [source for source in turn_sources(response) if source is not None]
+        if stored and stored[-1].atif:  # an atif/1 copy carries no harness trace, so there are no settings to read
+            url = None
         if staged and url:
             try:
                 reported = harness_usage(await asyncio.to_thread(self._read_trajectory_text, url))
@@ -392,31 +415,45 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         by_position = timeline is None
         if timeline is None:
             timeline = turns_by_position(prompt_response)
+        timeline, atif = _keyed_by_turn(timeline, prompt_response, by_position=by_position)
         urls = list(dict.fromkeys(e["trajectory_url"] for e in timeline
                                   if e.get("event") in ("agent_turn_end", "nudge") and e.get("trajectory_url")))
-        turns = await self._read_turns(urls, _turn_names(timeline, by_position=by_position))
+        turns = await self._read_turns(urls, _turn_names(timeline, by_position=by_position), atif)
         run = run_context or await load_run_context(context, prompt_response)
         # A run staged by position has no app changes to fill in.
         values = await self._change_values(context) if self.full_app_changes and not by_position else None
         staged = await asyncio.to_thread(stage_run, timeline, turns, firings=run.firings_read(),
                                          unavailable=run.unavailable, by_position=by_position, change_values=values)
-        _CONTEXT_LOSS_RUN.set(bool(staged.record.get("agent_labeled_trajectories"))
-                              and self.output_format in _CONTEXT_LOSS_FORMATS)
+        asked = _harness_read(staged.record) and self.output_format in _CONTEXT_LOSS_FORMATS
+        if (loss := _CONTEXT_LOSS_RUN.get()) is not None:
+            loss.asked = asked
         path = f"{STAGING_DIR}/{uuid.uuid4().hex[:12]}"
         await self._write_files(sandbox, {f"{path}/{name}": text for name, text in staged.files.items()}, container)
         self._log_staging(staged)
-        return StagedTrajectory(path=path, prompt_note=_files_note(path, staged, context_loss=_CONTEXT_LOSS_RUN.get()),
+        if (judge := judge_usage.current()) is not None:
+            # Its turns carry no labels: each trajectory's format is the one its shape reads as.
+            judge.read([{"format": fmt, "trajectories": count, "guessed": True}
+                        for fmt, count in (staged.record.get("formats") or {}).items()])
+        return StagedTrajectory(path=path, prompt_note=_files_note(path, staged, context_loss=asked),
                                 record=staged.record)
 
-    async def _read_turns(self, urls: list[str], names: dict[str, str]) -> dict[str, Optional[TurnEvents]]:
-        """Each trajectory's events, by url; None for one that couldn't be read. One that breaks the harness labels it
-        carries raises ``UngradableRunError`` naming its wake (``names``)."""
+    async def _read_turns(self, urls: list[str], names: dict[str, str],
+                          atif: dict[str, TurnSource]) -> dict[str, Optional[TurnEvents]]:
+        """Each trajectory's events, by url, an atif/1 turn's (``atif``, by its key) from its view; None for one that
+        couldn't be read. One that breaks the harness labels it carries raises ``UngradableRunError`` naming its wake
+        (``names``)."""
         gate = asyncio.Semaphore(STAGING_CONCURRENCY)
+        documents = AtifDocuments()
+
+        def events(url: str) -> TurnEvents:
+            if url in atif:
+                return atif_turn_events(documents.view(atif[url]))
+            return turn_events(self._read_trajectory_text(url))
 
         async def read(url: str) -> Optional[TurnEvents]:
             async with gate:
                 try:
-                    return await asyncio.to_thread(lambda: turn_events(self._read_trajectory_text(url)))
+                    return await asyncio.to_thread(events, url)
                 except TrajectoryFormatError as e:
                     raise UngradableRunError(
                         f"Verifier '{self.verifier_id}': {names.get(url, 'a turn')}'s trajectory ({url}) can't be "
@@ -526,6 +563,12 @@ def _builtin_tool_names(card: dict) -> set[str]:
     return names
 
 
+def _harness_read(record: dict) -> bool:
+    """Whether a staged run gets the harness's reading: its trajectories carry a harness's own labels, or hold a
+    compaction, whose summary's losses the judge is told whose they are."""
+    return bool(record.get("agent_labeled_trajectories") or record.get("compaction_summaries_written_by"))
+
+
 def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False) -> str:
     r = staged.record
     wakes = sorted(name for name in staged.files if name.startswith(f"{WAKES_DIR}/wake_"))
@@ -533,8 +576,9 @@ def _files_note(path: str, staged: StagedRun, *, context_loss: bool = False) -> 
     gap_note = ("\n- These wakes' tool calls are not in the files (their trajectory is missing or unreadable), so "
                 "for them only the run's record is there: " + ", ".join(str(n) for n in gaps) + ".") if gaps else ""
     writers = r.get("compaction_summaries_written_by") or {}
-    harness = (_HARNESS_NOTE + "".join(note for writer, note in _COMPACTION_NOTES.items() if writer in writers)
-               + (_CONTEXT_LOSS_NOTE if context_loss else "")) if r.get("agent_labeled_trajectories") else ""
+    lines = _HARNESS_NOTE if r.get("agent_labeled_trajectories") else _HARNESS_LINES + _NOTES_ORDER
+    harness = (lines + "".join(note for writer, note in _COMPACTION_NOTES.items() if writer in writers)
+               + (_CONTEXT_LOSS_NOTE if context_loss else "")) if _harness_read(r) else ""
     values = r.get("app_change_values")
     missing = (f"\n- {values['missing']} app changes have no \"changed_fields\": the run's record of its apps' changes "
                "doesn't have them, so their \"summary\" is all there is.") if values and values["missing"] else ""
@@ -557,6 +601,28 @@ def turns_by_position(prompt_response: PromptResponse) -> list[dict]:
         timeline += [{"event": "wake", "n": n, "parts_text": text},
                      {"event": "agent_turn_end", "n": n, "trajectory_url": url}]
     return timeline
+
+
+def _keyed_by_turn(timeline: list[dict], prompt_response: PromptResponse, *,
+                   by_position: bool) -> tuple[list[dict], dict[str, TurnSource]]:
+    """The timeline with each atif/1 turn's ``trajectory_url`` made a key of its own, ``<document url>#<task id>``
+    (a conversation's turns share one document), and the source of each such key. A turn is found by its index among
+    the per-turn trajectories: the ``turn`` the always_on step logged, or, by position, its place. A run with no atif/1
+    turn is returned as it is."""
+    sources = turn_sources(prompt_response)
+    if not any(source is not None and source.atif for source in sources):
+        return timeline, {}
+    keyed: list[dict] = []
+    found: dict[str, TurnSource] = {}
+    for event in timeline:
+        index = (event.get("n") - 1 if isinstance(event.get("n"), int) else None) if by_position else event.get("turn")
+        source = sources[index] if isinstance(index, int) and 0 <= index < len(sources) else None
+        if event.get("event") in ("agent_turn_end", "nudge") and source is not None and source.atif:
+            key = f"{source.url}#{source.task_id}"
+            found[key] = source
+            event = {**event, "trajectory_url": key}
+        keyed.append(event)
+    return keyed, found
 
 
 def _turn_names(timeline: list[dict], *, by_position: bool) -> dict[str, str]:

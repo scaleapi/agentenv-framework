@@ -25,7 +25,6 @@ from agentenv_protocol.transfers import WriteNamespaceGrant
 from agentenv_protocol.types import FileWithBytes
 
 from agent_env.a2a_agent.object_transfer import ObjectLimits, namespace_grant
-from agent_env.env.door_headers import granted_door_headers
 from agent_env.env.gateway.constants import CHANGES_PAGE_MAX, EXT_CHANGES_URI, EXT_TRAJECTORY_URI
 from agent_env.store import get_config
 from agent_env.store.base import GrantUnavailableError
@@ -537,7 +536,7 @@ class SnapshotEnvTaskStep(TaskStep):
         if base_url is None and not mcp:
             return None
         if base_url is not None:
-            headers = deployed.control_headers_for(base_url) if deployed is not None else None
+            headers = deployed.control_headers_or_grant(base_url) if deployed is not None else None
             if returns_file_tree(card or {}):
                 upload = await asyncio.to_thread(_snapshot_upload, card or {}, timeout_seconds,
                                                  getattr(deployed, "sandbox_type", None), FILE_TREE_LIMITS)
@@ -583,13 +582,16 @@ class SnapshotEnvTaskStep(TaskStep):
                         raise ValueError(
                             f"FilePart for '{environment_name}' names {uri!r}, which is not on its service's address {base_url}"
                         )
-                    async with httpx.AsyncClient(headers=granted_door_headers(uri)) as client:
+                    # The service names this url, so it gets the token only where it resolves under the service.
+                    uri_headers = protocol_v1.granted_headers(uri, {base_url: protocol_v1.request_headers(base_url, headers)})
+                    async with httpx.AsyncClient() as client:
                         async with client.stream(
                             "GET",
                             uri,
                             timeout=httpx.Timeout(
                                 timeout_seconds, connect=_CONNECT_TIMEOUT_SECONDS
                             ),
+                            headers=uri_headers,
                         ) as resp_file:
                             resp_file.raise_for_status()
                             with open(tmp_path, "wb") as f:
@@ -602,11 +604,13 @@ class SnapshotEnvTaskStep(TaskStep):
             return ".json"
 
         legacy_url = f"{legacy_protocol.environment_base_url(gateway_url, environment_name, mcp=True)}/export-state"
-        async with httpx.AsyncClient(headers=granted_door_headers(legacy_url)) as client:
+        legacy_headers = deployed.control_headers_or_grant(legacy_url) if deployed is not None else None
+        async with httpx.AsyncClient() as client:
             async with client.stream(
                 "GET",
                 legacy_url,
                 timeout=httpx.Timeout(timeout_seconds, connect=_CONNECT_TIMEOUT_SECONDS),
+                headers=protocol_v1.request_headers(legacy_url, legacy_headers),
             ) as resp:
                 resp.raise_for_status()
                 seen_first_bytes = False
