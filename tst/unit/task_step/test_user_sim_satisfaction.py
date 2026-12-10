@@ -109,8 +109,7 @@ def test_the_rating_ask_word_for_word():
     read = {"time": "2026-11-24T05:00:00Z", "assistant_messages": [
         {"at": "2026-11-24T04:55:00Z", "text": "All set: flights, the Castro Street flat, both dinners.\n\nEnjoy!"}]}
     assert us.render_rating(PERSON, SATISFIED, read) == (
-        "It's Mon, Nov 23, 9:00 PM. The job is over: your AI assistant won't see this, or anything you write from now "
-        "on.\n"
+        "It's Mon, Nov 23, 9:00 PM. The job is over. Your AI assistant gets none of what you write from now on.\n"
         "\nNEW FROM YOUR AI ASSISTANT (you haven't read this yet):\n"
         "  [8:55 PM]\n"
         "    All set: flights, the Castro Street flat, both dinners.\n"

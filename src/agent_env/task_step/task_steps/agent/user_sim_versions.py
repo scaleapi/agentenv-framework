@@ -141,7 +141,9 @@ SCORES = (1, 2, 3, 4, 5)
 RATING_TITLE = "HOW YOU'D RATE THE JOB"
 RATING_TAG = "S"
 RATING_LINE = '{"outcome": "done", "score": 1 | 2 | 3 | 4 | 5, "message": "...", "used": "..."}'
-RATING_OVER = "The job is over: your AI assistant won't see this, or anything you write from now on."
+# Worded so a model endpoint's content filter lets it through: it stopped the earlier "The job is over: your AI
+# assistant won't see this, or anything you write from now on.", which left every rating empty.
+RATING_OVER = "The job is over. Your AI assistant gets none of what you write from now on."
 RATING_UNREAD = "\nNEW FROM YOUR AI ASSISTANT (you haven't read this yet):"
 RATING_ASK = ("As {first}, rate how the job went, from everything you've seen: 5 if it was done perfectly, 3 if it "
               "wasn't perfect but was fine, 1 if you'd have done it yourself; 2 and 4 are in between. HOW YOU'D RATE "
