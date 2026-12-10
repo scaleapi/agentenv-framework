@@ -777,10 +777,10 @@ class TaskInstanceStore:
         total_steps: int,
         completed_at_utc: str,
         attempt_epoch: int = 0,
-    ) -> None:
+    ) -> bool:
         """Journal the step's diff, then upsert the step into ``completed_steps`` (moved to the
         end) and derive ``current_step``/``status`` under an optimistic compare-and-swap on
-        ``rev`` (retried).
+        ``rev`` (retried). Whether the completion landed: False when the instance is missing.
 
         Journal first but fail open: a failed journal write is logged and the completion still
         lands, leaving a completion with no entry, which is what undo refuses to replay over.
@@ -875,6 +875,7 @@ class TaskInstanceStore:
             error = SupersededAttemptError(instance_id, step_id, declined[0])
             logger.warning("%s", error)
             raise error
+        return result is not None
 
     def record_task_failure_sync(
         self,
@@ -1137,7 +1138,7 @@ async def record_step_complete(
     completed_at_utc: str,
     status: TaskStepStatus = TaskStepStatus.SUCCESS,
     attempt_epoch: int = 0,
-) -> None:
+) -> bool:
     """Union the step into ``completed_steps`` and derive ``current_step`` /
     ``status`` / ``completed_at_utc`` under an optimistic compare-and-swap on
     ``rev`` (read -> compute in Python -> conditional write, retried on
@@ -1145,12 +1146,14 @@ async def record_step_complete(
     entries; ``completed_steps`` keeps first-appearance order. ``attempt_epoch``
     fences a write from a rolled-back attempt (see ``record_step_complete_sync``).
 
-    A store error is logged, not raised. A completion a later attempt fenced off raises
-    ``SupersededAttemptError``: retrying it cannot land, so a dispatcher should end the step.
+    Whether the step and its context diff landed: a caller whose next step loads the context from the store must
+    not go on without them. False when the instance is missing, or on a store error, which is logged, not raised.
+    A completion a later attempt fenced off raises ``SupersededAttemptError``: retrying it cannot land, so a
+    dispatcher should end the step.
     """
     entry = dataclasses.asdict(TaskStepResult(step_id=step_id, status=status))
     try:
-        await asyncio.to_thread(
+        return await asyncio.to_thread(
             get_task_instance_store().record_step_complete_sync,
             instance_id, entry, ops, total_steps, completed_at_utc, attempt_epoch,
         )
@@ -1161,6 +1164,7 @@ async def record_step_complete(
             "Failed to record step complete for instance_id=%s step_id=%s",
             instance_id, step_id, exc_info=True,
         )
+        return False
 
 
 async def record_running_usage(instance_id: str, usage: list[dict]) -> bool:

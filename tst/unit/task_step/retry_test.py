@@ -983,8 +983,19 @@ async def test_record_step_complete_raises_a_fenced_write_and_still_only_logs_a_
 
     monkeypatch.setattr(store, "record_step_complete_sync", store_down)
     with caplog.at_level(logging.ERROR):
-        await store_mod.record_step_complete(iid, "s0", _ops({}, {"s0": 1}), 3, "now", attempt_epoch=1)
+        assert await store_mod.record_step_complete(iid, "s0", _ops({}, {"s0": 1}), 3, "now", attempt_epoch=1) is False
     assert "Failed to record step complete" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_record_step_complete_returns_whether_the_step_landed(store):
+    iid = _seeded(store)
+    assert await store_mod.record_step_complete(iid, "s0", _ops({}, {"s0": 1}), 3, "now") is True
+    d = _doc(store, iid)
+    assert d["context"]["metadata"] == {"s0": 1} and [c["step_id"] for c in d["completed_steps"]] == ["s0"]
+
+    assert await store_mod.record_step_complete("missing", "s0", _ops({}, {"s0": 1}), 3, "now") is False
+    assert _doc(store, "missing") is None and _rows(store, "missing") == []
 
 
 class _Gated:
