@@ -18,7 +18,8 @@ from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProv
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox, remove_local_work_dir
 from agent_env.task import teardown
 from agent_env.task.task import _rolled_back_sandboxes
-from agent_env.task.teardown import TORN_DOWN_KEY, RecordedSandbox, TeardownReport, recorded_sandboxes, teardown_run
+from agent_env.task.teardown import (TORN_DOWN_KEY, RecordedSandbox, TeardownReport, recorded_sandboxes, teardown_added,
+                                     teardown_run)
 from agent_env.task_step.context import DeployedAgent, DeployedSandbox, TaskStepContext
 
 
@@ -350,6 +351,104 @@ def test_a_skipped_teardown_leaves_everything_not_yet_torn_down():
 
     assert [sandbox.sandbox_id for sandbox in TeardownReport.skipped(context).left] == [
         "sb-box", "sb-db", "sb-vm", "sb-solver"]
+
+
+def _added(before, after) -> TeardownReport:
+    return asyncio.run(teardown_added(before, after))
+
+
+@pytest.fixture
+def drained(monkeypatch):
+    staging_urls = []
+
+    async def drain_all(namespaces, *, within):
+        staging_urls.extend(namespace.staging_url for namespace in namespaces)
+        return []
+
+    monkeypatch.setattr(teardown, "drain_all", drain_all)
+    return staging_urls
+
+
+def _changelog(agent_name: str) -> dict:
+    return {"agent_name": agent_name, "object_url": f"file:///changelog/{agent_name}",
+            "staging_url": f"http://{agent_name}/staging"}
+
+
+def test_a_steps_teardown_terminates_the_sandbox_it_added_and_leaves_one_from_before_up(terminated):
+    box = DeployedSandbox(sandbox_name="box", sandbox_id="sb-box", sandbox_mode="vm", sandbox_type="modal")
+    before = TaskStepContext(deployed_sandboxes=[box])
+    after = TaskStepContext(
+        deployed_sandboxes=[box, DeployedSandbox(sandbox_name="new", sandbox_id="sb-new", sandbox_mode="vm",
+                                                 sandbox_type="modal")],
+        deployed_agents=[DeployedAgent(agent_name="on-box", api_url="http://b", sandbox_id="sb-box", sandbox_type="modal")],
+    )
+
+    report = _added(before, after)
+
+    assert terminated == [("modal", "sb-new")]
+    assert report == TeardownReport(terminated=(RecordedSandbox("sb-new", "modal", "sandbox"),))
+    assert after.metadata[TORN_DOWN_KEY] == ["sb-new"]
+
+
+def test_a_steps_teardown_drains_closes_and_ends_recordings_only_for_the_env_and_agent_it_added(
+        terminated, drained, monkeypatch):
+    steps = []
+
+    async def close_deployed(deployed, env_class):
+        steps.append(("close", deployed.env_id))
+
+    async def end_open_recordings(context, env_ids):
+        steps.append(("end", env_ids))
+
+    monkeypatch.setattr(teardown, "close_deployed", close_deployed)
+    monkeypatch.setattr(teardown, "end_open_recordings", end_open_recordings)
+    monkeypatch.setattr(teardown, "register_open_recordings", lambda context, env_ids: steps.append(("register", env_ids)))
+    monkeypatch.setattr(teardown.Env, "get", lambda env_id, version: _Shop())
+    before = TaskStepContext(
+        deployed_envs=[_gateway("old", {})],
+        deployed_agents=[DeployedAgent(agent_name="old", api_url="http://old", sandbox_id="sb-old", sandbox_type="modal")],
+        metadata={"agent_changelog": [_changelog("old")]},
+    )
+    after = TaskStepContext.from_dict(before.to_dict())
+    after.deployed_envs.append(DeployedGatewayEnv(env_id="new", env_version=1, gateway_url="http://g2",
+                                                  sandbox_id="sb-gw2", sandbox_type="modal"))
+    after.deployed_agents.append(DeployedAgent(agent_name="new", api_url="http://new", sandbox_id="sb-new",
+                                               sandbox_type="modal"))
+    after.metadata["agent_changelog"].append(_changelog("new"))
+
+    report = _added(before, after)
+
+    assert drained == ["http://new/staging"]
+    assert steps == [("end", ["new"]), ("close", "new"), ("register", ["new"])]
+    assert sorted(terminated) == [("modal", "sb-gw2"), ("modal", "sb-new")]
+    assert report.still_up == ()
+
+
+def test_a_steps_teardown_with_nothing_added_takes_nothing_down(terminated, drained, monkeypatch):
+    close_deployed = AsyncMock()
+    monkeypatch.setattr(teardown, "close_deployed", close_deployed)
+    before = _context()
+    before.metadata["agent_changelog"] = [_changelog("solver")]
+
+    report = _added(before, TaskStepContext.from_dict(before.to_dict()))
+
+    assert report == TeardownReport()
+    assert terminated == [] and drained == []
+    close_deployed.assert_not_awaited()
+
+
+def test_a_steps_teardown_does_not_close_an_env_it_added_on_a_gateway_from_before(terminated, monkeypatch):
+    close_deployed = AsyncMock()
+    monkeypatch.setattr(teardown, "close_deployed", close_deployed)
+    monkeypatch.setattr(teardown.Env, "get", lambda env_id, version: _Shop())
+    first = _gateway("first", {"gateway": "sb-gw", "mcp_server": {"a": "sb-a"}})
+    later = _gateway("later", {"gateway": "sb-gw", "mcp_server": {"a": "sb-a", "b": "sb-b"}})
+
+    report = _added(TaskStepContext(deployed_envs=[first]), TaskStepContext(deployed_envs=[first, later]))
+
+    close_deployed.assert_not_awaited()
+    assert terminated == [("modal", "sb-b")]
+    assert report.terminated == (RecordedSandbox("sb-b", "modal", "env"),)
 
 
 @pytest.fixture

@@ -2,11 +2,12 @@
 
 ``teardown_run`` takes down everything a run's context records: its bare sandboxes, its envs and its agents. It
 removes compute only; the instance, its outputs and the artifacts it collected stay. What has to reach the stores goes
-first: the changelogs staged on its agents (``before_teardown``), the recordings the run left open, ended with fresh
+first: the changelogs staged on its agents, the recordings the run left open, ended with fresh
 grants whatever env serves them, and what each env saves as it closes (``Env.close``); a recording still open after
 that is registered from what its namespace holds. Then every sandbox is terminated by id, and a local one's work
-folder goes once it's down. ``agent-env run`` and ``agent-env eval run`` call it after each run, and the
-``teardown_sandboxes`` step takes down part of a run the same way (``tear_down``). ``Task.run`` never does, so a
+folder goes once it's down. ``agent-env run`` and ``agent-env eval run`` call it after each run; the
+``teardown_sandboxes`` step takes down part of a run the same way (``tear_down``), and ``teardown_added`` what one
+step added. ``Task.run`` never does, so a
 caller that keeps a run's environment up, as the hub and the worker do, owns its teardown.
 """
 
@@ -127,12 +128,27 @@ async def teardown_run(context: TaskStepContext, *, timeout: float = TERMINATE_T
     ``teardown_sandboxes`` step or an earlier call, isn't terminated again, though a local one's folder
     still goes. Under ``Interrupts.gather`` the first signal spares it. Cancelling it stops it early: it
     returns what it reached, with the rest in ``left``, rather than raising."""
+    return await teardown_added(TaskStepContext(), context, timeout=timeout)
+
+
+async def teardown_added(before: TaskStepContext, after: TaskStepContext, *,
+                         timeout: float = TERMINATE_TIMEOUT_SECONDS) -> TeardownReport:
+    """Take down what ``after`` records and ``before`` doesn't, as ``teardown_run`` does a whole run: what one step
+    deployed, for a runner that drops the context of a step that failed or was cancelled. An added env that shares a
+    sandbox with ``before`` isn't closed, so that sandbox stays up; the step's own sandboxes still go by id."""
     tearing_down()
+    kept = {sandbox.sandbox_id for sandbox in recorded_sandboxes(before)}
+    sandboxes = tuple(sandbox for sandbox in recorded_sandboxes(after) if sandbox.sandbox_id not in kept)
+    known = [env.instance_id or env for env in before.deployed_envs]
+    envs = [env for env in after.deployed_envs if (env.instance_id or env) not in known
+            and not any(sandbox_id in kept for sandbox_id, _ in env_sandbox_ids(env))]
+    staged = {namespace.staging_url for namespace in staged_changelogs(before.metadata)}
     try:
-        await before_teardown(context, timeout)
+        await drain_all([namespace for namespace in staged_changelogs(after.metadata)
+                         if namespace.staging_url not in staged], within=timeout)
     except asyncio.CancelledError:
-        return TeardownReport.skipped(context)
-    return await tear_down(context, recorded_sandboxes(context), context.deployed_envs, timeout=timeout)
+        return TeardownReport(left=_pending(after, sandboxes))
+    return await tear_down(after, sandboxes, envs, timeout=timeout)
 
 
 async def _end_recordings(context: TaskStepContext, env_ids: list[str], timeout: float) -> None:

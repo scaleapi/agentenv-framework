@@ -51,6 +51,7 @@ USED = (
     "agent_env.task.usage.summary.Share", "agent_env.task.usage.summary.Bound",
     # What a runner calls and returns, and the run index it records each run in.
     "agent_env.task.task.Task.get", "agent_env.task.task.Task.run", "agent_env.task.teardown.teardown_run",
+    "agent_env.task.teardown.teardown_added",
     "agent_env.runner.runner.run_outcome",
     "agent_env.runner.runner.RunStatus", "agent_env.runner.runner.RunHandle", "agent_env.runner.runner.RunRecord",
     "agent_env.runner.store.ensure_indexes", "agent_env.runner.store.insert_run", "agent_env.runner.store.get_run",
