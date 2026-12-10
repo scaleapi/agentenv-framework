@@ -43,12 +43,7 @@ SCROLL_STEP_PX = 200
 SCROLL_SWIPE_MS = 300
 #: The emulator warns that more than about 1 KB of text at once can overrun the keyboard's buffer.
 TEXT_CHUNK = 256
-#: From this Android release (API 29), an AVD with hw.keyboard = no gets only the system keys.
-KEYBOARD_REQUIRED_FROM = 10
 _ABI_ARCH = {"x86_64": "amd64", "arm64-v8a": "arm64"}
-#: Answers that mean the emulator refused a call before acting on it.
-_REFUSED = {grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.INVALID_ARGUMENT,
-            grpc.StatusCode.UNIMPLEMENTED}
 
 
 class AndroidSettings(ComputerSettings):
@@ -81,6 +76,8 @@ class AndroidDriver(ComputerDriverEnvironment):
     keys = ("Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
             "Home", "End", "PageUp", "PageDown")
     Settings = AndroidSettings
+    #: From this Android release (API 29), an AVD with hw.keyboard = no gets only the system keys.
+    KEYBOARD_REQUIRED_FROM = 10
 
     def __init__(self, settings: ComputerSettings | None = None, platform: Platform | None = None) -> None:
         super().__init__(settings, platform if platform is not None else device_platform())
@@ -102,8 +99,7 @@ class AndroidDriver(ComputerDriverEnvironment):
         except grpc.aio.AioRpcError as e:
             if rpc == "getScreenshot" and e.code() == grpc.StatusCode.FAILED_PRECONDITION:
                 raise _NoNewFrame from None
-            refused = DeviceUnavailable if e.code() in _REFUSED else failure
-            raise refused(f"the emulator's {rpc} failed: {e.code().name}: {e.details()}") from None
+            raise failure(f"the emulator's {rpc} failed: {e.code().name}: {e.details()}") from None
 
     async def _screenshot(self, width: int = 0, height: int = 0) -> Any:
         """A frame at ``width`` x ``height``, or at the screen's size when they are 0: raw RGB, or PNG when the screen
@@ -206,7 +202,7 @@ class AndroidDriver(ComputerDriverEnvironment):
         except DeviceUnavailable as e:
             return [ReadyCheck("grpc", False, e.message)]
         major = (self.platform.version or "").split(".")[0]
-        older = major.isdigit() and int(major) < KEYBOARD_REQUIRED_FROM
+        older = major.isdigit() and int(major) < self.KEYBOARD_REQUIRED_FROM
         keyboard = status.platformConfig.get("hw.keyboard", "yes") != "no" or older
         return [ReadyCheck("grpc", True, f"emulator {status.version}"),
                 ReadyCheck("booted", status.booted, "booted" if status.booted else "still booting"),

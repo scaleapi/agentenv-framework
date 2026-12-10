@@ -173,9 +173,6 @@ async def test_without_the_token_the_emulator_is_unavailable(emulator, monkeypat
     monkeypatch.delenv(GRPC_TOKEN_ENV)
     [check] = await driver().ready_checks()
     assert (check.name, check.ok) == ("grpc", False) and "UNAUTHENTICATED" in check.detail
-    with pytest.raises(DeviceUnavailable) as e:
-        await driver().click_at(540, 1200, "left", 1, [])
-    assert e.value.applied == "no"
 
 
 @pytest.mark.asyncio
