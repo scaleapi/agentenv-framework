@@ -271,8 +271,8 @@ Version 2.0: the folder's `LICENSE` is the license file Harbor's wheel ships, wh
 `src/agentenv_protocol/computer/_emulator/emulator_controller.proto` is the Android Emulator's gRPC API, copied
 unchanged, with its copyright header, from the `emulator/lib/` folder of the emulator 37.3.10 (build 16970787) Linux
 download from Google's SDK repository. The folder's `emulator_controller_pb2*` modules are generated from it by
-grpcio-tools; the folder's `__init__.py` records the command. It is licensed under the Apache License, Version 2.0, as
-the download's `emulator/LICENSE` says.
+grpcio-tools. It is licensed under the Apache License, Version 2.0: the folder's `LICENSE` is the download's
+`emulator/LICENSE`. The folder's `VENDORED.md` records the download's and the proto's sha256 and the command.
 
 - Source: <https://android.googlesource.com/platform/external/qemu/> (`emulator-linux_x64-16970787.zip`)
 - Author: The Android Open Source Project

@@ -1,6 +1,10 @@
 """AndroidDriver against a stand-in emulator: an in-process gRPC server that records the touches and keys it gets."""
 from __future__ import annotations
 
+import hashlib
+import re
+from importlib.resources import files
+
 import pytest
 import pytest_asyncio
 
@@ -153,3 +157,10 @@ async def test_text_the_emulator_would_drop_is_refused_before_anything_is_typed(
 async def test_a_chord_presses_in_order_and_releases_in_reverse(emulator):
     await driver().press_keys(["Escape", "Tab"])
     assert emulator.keys == [("down", "Escape"), ("down", "Tab"), ("up", "Tab"), ("up", "Escape")]
+
+
+def test_the_vendored_proto_is_the_one_its_record_names_with_its_license_beside_it():
+    api = files("agentenv_protocol.computer._emulator")
+    [(name, digest)] = re.findall(r"^\| `([^`]+)` \| `([0-9a-f]{64})` \|$", api.joinpath("VENDORED.md").read_text(), re.M)
+    assert hashlib.sha256(api.joinpath(name).read_bytes()).hexdigest() == digest
+    assert "Apache License" in api.joinpath("LICENSE").read_text()
