@@ -53,6 +53,7 @@ USED = (
     "agent_env.task.task.Task.get", "agent_env.task.task.Task.run", "agent_env.task.teardown.teardown_run",
     "agent_env.runner.runner.run_outcome",
     "agent_env.runner.runner.RunStatus", "agent_env.runner.runner.RunHandle", "agent_env.runner.runner.RunRecord",
+    "agent_env.runner.runner.KEEP_KEY", "agent_env.task.store.new_instance_id", "agent_env.task.teardown.TERMINATE_TIMEOUT_SECONDS",
     "agent_env.runner.store.ensure_indexes", "agent_env.runner.store.insert_run", "agent_env.runner.store.get_run",
     "agent_env.runner.store.list_runs", "agent_env.runner.store.count_runs", "agent_env.runner.store.active_runs",
     "agent_env.runner.store.set_running", "agent_env.runner.store.mark_terminal",
