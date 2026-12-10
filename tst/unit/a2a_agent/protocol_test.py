@@ -498,6 +498,43 @@ async def test_a_poll_counts_from_what_its_caller_last_heard(monkeypatch):
     assert agent.calls.count("tasks/get") == 1
 
 
+@pytest.mark.asyncio
+async def test_a_poll_request_its_caller_stops_waiting_on_leaves_the_contact_asking(monkeypatch):
+    """Cut off by its caller's own deadline, a request neither failed nor was answered: the contact says so."""
+    async def hangs(request):
+        await asyncio.Event().wait()
+
+    transport = httpx.MockTransport(hangs)
+    client = httpx.AsyncClient
+    monkeypatch.setattr(protocol.httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw))
+    contact = AgentContact("sb-1")
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.2):
+            await poll_a2a_task("http://agent", "t-1", 600, 0, contact=contact)
+
+    assert (contact.asking, contact.unanswered) == (True, 0)
+
+
+@pytest.mark.asyncio
+async def test_asking_the_agent_once_counts_any_reply_but_a_proxys(monkeypatch):
+    def not_found(request, agent):
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": "ask",
+                                         "error": {"code": -32001, "message": "Task not found"}})
+
+    replies = iter([_refused, lambda request, agent: httpx.Response(502), not_found])
+    agent = _Agent(monkeypatch, lambda method, request, agent: next(replies)(request, agent))
+    contact = AgentContact("sb-1")
+
+    await protocol.ask_agent("http://agent", "t-1", contact)
+    assert (contact.unanswered, contact.asking, contact.last_failure) == (1, False, "ConnectError: Connection refused")
+    await protocol.ask_agent("http://agent", "t-1", contact)
+    assert (contact.unanswered, contact.last_failure) == (2, "HTTP 502")
+    await protocol.ask_agent("http://agent", "t-1", contact)  # an error for a task it doesn't know is the agent's
+    assert (contact.unanswered, contact.asking) == (0, False)
+    assert agent.calls == ["tasks/get"] * 3
+
+
 def test_a_proxy_status_is_no_answer_and_any_other_is_one():
     contact = AgentContact("sb-1")
     request = httpx.Request("POST", "http://agent/a2a")

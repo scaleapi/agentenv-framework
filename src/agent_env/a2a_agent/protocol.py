@@ -28,6 +28,7 @@ _UNREACHABLE_MIN_POLLS = 3
 # What a proxy in front of the agent answers when it can't reach it; any other status is the agent answering.
 _GATEWAY_STATUSES = frozenset({502, 503, 504})
 _CANCEL_TIMEOUT_SECONDS = 10
+_POLL_REQUEST_SECONDS = 30  # how long one tasks/get may take to answer
 # The A2A tasks ``poll_a2a_task`` is polling in this process, or that ``wake_poll`` woke before their poll began, each
 # with the event ``wake_poll`` sets. A task its waker just ended can show as working for a moment longer, so a woken
 # poll asks again every _WOKEN_POLL_SECONDS for up to _WOKEN_FOR_SECONDS before going back to its interval.
@@ -52,19 +53,26 @@ class AgentContact:
     (``answered_at``, on ``time.monotonic``), and how many requests in a row since got no answer (``unanswered``),
     the last of them failing with ``last_failure``. A request the agent didn't answer is one that failed on its way
     (a connect error, a timeout) or got a status a proxy in front of it gives when it can't reach it; any other
-    answer, an error included, is the agent answering. Whoever polls or cancels the turn's task with it keeps it
-    current, so whoever gave up on the turn can tell whether its last request reached the agent."""
+    answer, an error included, is the agent answering. ``asking`` marks a request still out with neither: one its
+    caller's own deadline cut off, once the caller has stopped waiting, which says nothing either way. Whoever polls
+    or cancels the turn's task with it keeps it current, so whoever gave up on the turn can tell whether its last
+    request reached the agent."""
 
     sandbox_id: str
     answered_at: float = field(default_factory=lambda: time.monotonic())
     unanswered: int = 0
     last_failure: str = ""
+    asking: bool = False
+
+    def ask(self) -> None:
+        """A request goes out to the agent."""
+        self.asking = True
 
     def answered(self) -> None:
-        self.answered_at, self.unanswered = time.monotonic(), 0
+        self.answered_at, self.unanswered, self.asking = time.monotonic(), 0, False
 
     def missed(self, failure: str) -> None:
-        self.unanswered, self.last_failure = self.unanswered + 1, failure
+        self.unanswered, self.last_failure, self.asking = self.unanswered + 1, failure, False
 
     def heard(self, response: httpx.Response) -> None:
         """Count ``response``: a gateway status is no answer, any other one is."""
@@ -255,12 +263,13 @@ async def _poll(
         if await _nap(woken, backoff):
             quick_until = time.monotonic() + _WOKEN_FOR_SECONDS
         woken.clear()
+        heard.ask()
         try:
             async with httpx.AsyncClient() as client:
                 resp = await client.post(f"{a2a_url}/a2a", json={
                     "jsonrpc": "2.0", "id": "poll", "method": "tasks/get",
                     "params": {"id": task_id},
-                }, timeout=30)
+                }, timeout=_POLL_REQUEST_SECONDS)
             resp.raise_for_status()
             data = resp.json()
         except httpx.HTTPStatusError as e:
@@ -304,9 +313,26 @@ async def _nap(woken: asyncio.Event, seconds: float) -> bool:
     return False
 
 
+async def ask_agent(a2a_url: str, task_id: str, contact: AgentContact) -> None:
+    """Ask the agent about ``task_id`` once (A2A tasks/get), only to count in ``contact`` whether it answers: any reply
+    but a gateway's counts, an error for a task it doesn't know included, as only the agent's server sends one."""
+    contact.ask()
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(f"{a2a_url}/a2a", json={
+                "jsonrpc": "2.0", "id": "ask", "method": "tasks/get", "params": {"id": task_id},
+            }, timeout=_POLL_REQUEST_SECONDS)
+    except httpx.HTTPError as e:
+        contact.failed(e)
+        return
+    contact.heard(resp)
+
+
 async def cancel_a2a_task(a2a_url: str, task_id: str, *, contact: Optional[AgentContact] = None) -> None:
     """POST /a2a tasks/cancel, so the agent stops working on ``task_id``. Best effort: an agent that can't be
     reached, or won't cancel, is only logged. ``contact``, when given, counts whether the agent answered."""
+    if contact is not None:
+        contact.ask()
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.post(f"{a2a_url}/a2a", json={

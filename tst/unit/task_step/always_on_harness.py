@@ -123,11 +123,15 @@ class Rig:
         self.canceled: set[str] = set()  # the tasks the agent canceled, so A2A reads them canceled
         self.contacts: list[Any] = []  # each solver turn's record of what it heard from the agent (None: no sandbox)
         self.dead = False  # the solver's sandbox died: nothing sent to it is answered (sandbox_dies)
+        self.hangs = False  # a poll of the solver's turn waits on a request that never comes back
+        self.dies_on_cancel = False  # the solver's sandbox dies just after it answers a cancel, its next poll hanging
+        self.asked: list[str] = []  # the task ids the step asked the solver about once more (protocol.ask_agent)
         self._monkeypatch = monkeypatch
         monkeypatch.setattr(ao, "POLL_SECONDS", 0)
         monkeypatch.setattr(ao, "send_and_wait", self._send_and_wait)
         monkeypatch.setattr(ao.protocol, "cancel_a2a_task", self._cancel_a2a_task)
         monkeypatch.setattr(ao.protocol, "poll_a2a_task", self._poll_a2a_task)
+        monkeypatch.setattr(ao.protocol, "ask_agent", self._ask_agent)
         monkeypatch.setattr(ao._Run, "_load_plugin", self._load_plugin)
         if takes_config:
             async def post(url, fields, headers=None):
@@ -249,6 +253,18 @@ class Rig:
         """One poll of the solver's turn goes unanswered; the agent answers again after."""
         self._unanswered()
 
+    def sandbox_dies_while_asked(self) -> None:
+        """The solver's sandbox dies with a poll of its turn out to it: that request neither fails nor comes back
+        before the step stops waiting on it, and nothing sent to the sandbox after is answered."""
+        self.dead = True
+        self.request_out()
+
+    def request_out(self) -> None:
+        """A poll of the solver's turn goes out and is still waiting on its answer."""
+        contact = self.contacts[-1] if self.contacts else None
+        if contact is not None:
+            contact.ask()
+
     def _unanswered(self) -> None:
         contact = self.contacts[-1] if self.contacts else None
         if contact is not None:
@@ -351,6 +367,15 @@ class Rig:
             raise
         return slow.then(self) if slow.then else ""
 
+    async def _ask_agent(self, url: str, task_id: str, contact: Any) -> None:
+        """A2A tasks/get, asked once only to hear whether the agent answers: it does, unless its sandbox died."""
+        assert url == SOLVER, url
+        self.asked.append(task_id)
+        if self.dead:
+            contact.missed("ConnectTimeout")
+        else:
+            contact.answered()
+
     async def _cancel_a2a_task(self, url: str, task_id: str, *, contact: Any = None) -> None:
         """A2A tasks/cancel: the agent stops the task's work, unless it's one that won't, or its sandbox died."""
         assert url == SOLVER, url
@@ -361,6 +386,8 @@ class Rig:
             return
         if contact is not None:
             contact.answered()
+        if self.dies_on_cancel:
+            self.dead = self.hangs = True
         work, slow = self.agent_tasks.get(task_id, (None, None))
         if work is not None and slow.stops_on_cancel:
             self.canceled.add(task_id)
@@ -372,6 +399,10 @@ class Rig:
         else completed once its work is done; TimeoutError past ``timeout_seconds``, or at once when its sandbox died,
         which answers nothing."""
         contact = kw.get("contact")
+        if self.hangs:
+            if contact is not None:
+                contact.ask()
+            await asyncio.Event().wait()  # until whoever polls stops waiting
         if self.dead:
             if contact is not None:
                 contact.missed("ConnectTimeout")

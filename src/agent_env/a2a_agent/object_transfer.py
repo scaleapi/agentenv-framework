@@ -430,6 +430,8 @@ async def send_and_wait(
     async with sending as sent:
         if before_send is not None:
             before_send()
+        if contact is not None:
+            contact.ask()
         task_id, _ = await protocol.send_a2a_message(a2a_url, sent, message_id, context_id, timeout_seconds)
         if contact is not None:
             contact.answered()  # it took the message

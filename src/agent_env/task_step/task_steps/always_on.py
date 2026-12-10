@@ -1591,7 +1591,7 @@ class _Run:
         except TimeoutError as e:
             ended = await self._stopped_at_time_limit(e)
             if ended is None:
-                state = self._no_answer(self._heard(e), "wake")
+                state = self._no_answer(await self._heard(e), "wake")
                 self.log("agent_turn_end", n=self.wakes, state=state, real_seconds=round(time.time() - t, 1),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
@@ -1716,7 +1716,7 @@ class _Run:
         except TimeoutError as e:
             ended = await self._stopped_at_time_limit(e)
             if ended is None:
-                state = self._no_answer(self._heard(e), "nudge")
+                state = self._no_answer(await self._heard(e), "nudge")
                 self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
                          state=state, outcome=state, real_seconds=round(time.time() - t, 1),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
@@ -1859,15 +1859,19 @@ class _Run:
         self.end_reason = (AGENT_TURN_INFRA_ERROR if error_type == INFRA_ERROR
                            else "agent_turn_timeout" if error_type == "agent_turn_timeout" else "agent_turn_failed")
 
-    def _heard(self, error: TimeoutError) -> TimeoutError:
+    async def _heard(self, error: TimeoutError) -> TimeoutError:
         """``error``, for a turn the agent never answered, as what the turn heard of the agent has it: one given up on
         before its time ran out, or with no sandbox to hear from, as raised. One whose time ran out (agent-env's limit
-        for the turn, or the step's own cut-off past it) stopped answering when its last request to the agent, a poll
-        or the stop's cancel or polls (``_stop_turn``), got no answer: its sandbox may have died with the turn still
-        under way, which says nothing of the agent's work. It timed out when that request was answered."""
+        for the turn, or the step's own cut-off past it) stopped answering when its last request to the agent, the
+        send, a poll or the stop's cancel or polls (``_stop_turn``), got no answer: its sandbox may have died with the
+        turn still under way, which says nothing of the agent's work. It timed out when that request was answered. A
+        last request that deadline cut off before any answer came says neither, so the agent is asked once more
+        (``protocol.ask_agent``), and its answer decides."""
         contact = self.turn_contact
         if contact is None or (isinstance(error, protocol.AgentUnreachableError) and not error.out_of_time):
             return error
+        if contact.asking and not contact.unanswered:
+            await protocol.ask_agent(self.target_url, self.turn_task_id or "", contact)
         if contact.unanswered:
             return contact.unreachable(f" before its {self.step.timeout_seconds}s ran out", out_of_time=True)
         if isinstance(error, protocol.AgentUnreachableError):  # quiet as its time ran out, but it answered since

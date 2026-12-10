@@ -191,6 +191,42 @@ async def test_a_sandbox_that_dies_as_the_cut_off_turn_is_stopped_ends_as_infra(
     assert (turn["state"], turn["stop"]) == ("unreachable", "unconfirmed")
 
 
+@pytest.mark.asyncio
+@ON_OFF
+async def test_a_wake_out_of_time_with_a_poll_still_out_to_its_dead_sandbox_ends_as_infra(monkeypatch, tmp_path,
+                                                                                         continue_after_wake_limit):
+    """The sandbox died with a poll out to it that neither failed nor came back before the step's own cut-off stopped
+    waiting on it, so nothing yet said the agent went quiet. Off, the agent is asked once more, and doesn't answer; on,
+    the stop's cancel finds it gone first."""
+    def agent(n, texts, rig):
+        rig.message("on it: comparing the three houses")
+        asyncio.get_running_loop().call_later(0.3, rig.sandbox_dies_while_asked)
+        return Slow(5)
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    ctx, record = await _run_unreachable(rig, continue_after_wake_limit=continue_after_wake_limit)
+
+    assert "stopped answering before its 1s ran out" in record["error"]
+    assert rig.asked == ([] if continue_after_wake_limit else ["task-1"])
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_that_dies_after_answering_the_stops_cancel_ends_as_infra(monkeypatch, tmp_path):
+    """The agent answered the stop's cancel, then its sandbox died with the stop's poll out to it, which the stop's own
+    limit cut off before it failed: the agent is asked once more, and doesn't answer."""
+    def agent(n, texts, rig):
+        return Slow(5)
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    rig.dies_on_cancel = True
+    ctx, record = await _run_unreachable(rig, continue_after_wake_limit=True)
+
+    assert "stopped answering before its 1s ran out: 1 request in a row" in record["error"]
+    assert rig.cancels == rig.asked == ["task-1"]
+    [turn] = rig.events(ctx, "agent_turn_end")
+    assert (turn["state"], turn["stop"]) == ("unreachable", "unconfirmed")
+
+
 # ---- an agent that answers is the model's to judge -------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -243,6 +279,43 @@ async def test_an_agent_answering_as_its_time_runs_out_still_times_out(monkeypat
     record = rig.record(ctx)
     assert (record["end_reason"], record["error_type"]) == ("agent_turn_timeout", "agent_turn_timeout")
     assert record["error"].startswith("agent turn timed out after 1s")
+
+
+@pytest.mark.asyncio
+async def test_an_agent_whose_poll_was_only_slow_as_its_time_ran_out_still_times_out(monkeypatch, tmp_path):
+    """A poll was out to the agent when the step's own cut-off stopped waiting on it, but the agent answers when asked
+    once more: its turn ran out of time, the model's to judge."""
+    def agent(n, texts, rig):
+        asyncio.get_running_loop().call_later(0.3, rig.request_out)
+        return Slow(5)
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    ctx = await _run(rig, _on_a_sandbox(rig))
+
+    assert rig.asked == ["task-1"]
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_type"]) == ("agent_turn_timeout", "agent_turn_timeout")
+
+
+@pytest.mark.asyncio
+async def test_an_agent_that_answers_the_cancel_and_is_only_slow_to_confirm_the_stop_still_times_out(
+        monkeypatch, tmp_path):
+    def agent(n, texts, rig):
+        return Slow(5)
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    cancel = rig._cancel_a2a_task
+
+    async def then_slow(url, task_id, **kw):
+        await cancel(url, task_id, **kw)
+        rig.hangs = True
+
+    monkeypatch.setattr(ao.protocol, "cancel_a2a_task", then_slow)
+    ctx = await _run(rig, _on_a_sandbox(rig), continue_after_wake_limit=True)
+
+    assert rig.cancels == rig.asked == ["task-1"]
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_type"]) == ("agent_turn_timeout", "agent_turn_timeout")
 
 
 @pytest.mark.asyncio
