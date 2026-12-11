@@ -313,40 +313,52 @@ def _unreported_calls(usage: Usage) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+# A role a run's ledger records usage under: one core names (``ModelRole``), or the name of one a step outside core
+# names, as the ledger's roles are names.
+RoleName = ModelRole | str
+
+
+def _role_name(role: RoleName) -> str:
+    """``role``'s name in the ledger: a ``ModelRole``'s value, or the name itself."""
+    return role.value if isinstance(role, ModelRole) else role
+
+
 class StepUsage:
-    """A prompt step's usage, role by role: each role ``start``ed with its model and agent, each of its finished turns
+    """A step's usage, role by role: each role ``start``ed with its model and agent, each of its finished turns
     recorded with ``turn``, and the entries, priced from ``configured_prices``, written to
-    ``metadata["step_usage"][step_id]`` after every turn."""
+    ``metadata["step_usage"][step_id]`` after every turn. A role is a ``RoleName``: one core names, or one a step
+    outside core records its calls under."""
 
     def __init__(self, context: TaskStepContext, step_id: str) -> None:
         self._context = context
         self._step_id = step_id
-        self._roles: dict[ModelRole, RoleUsage] = {}
+        self._roles: dict[str, RoleUsage] = {}
         self._prices = configured_prices()
 
-    def start(self, role: ModelRole, model: Optional[str], agent: Optional[DeployedAgent]) -> None:
+    def start(self, role: RoleName, model: Optional[str], agent: Optional[DeployedAgent]) -> None:
         """Count ``role``'s turns on ``model``, recording the model and the host of the endpoint ``agent`` was given in
         ``metadata.model_endpoints``, under the role's own name."""
         host = agent.model_endpoint_host if agent else None
-        self._context.record_model_endpoint(role.value, self._step_id, model, host)
-        self._roles[role] = RoleUsage(role.value, model, host)
+        name = _role_name(role)
+        self._context.record_model_endpoint(name, self._step_id, model, host)
+        self._roles[name] = RoleUsage(name, model, host)
 
-    def turn(self, role: ModelRole, reply: TerminalResponse) -> None:
+    def turn(self, role: RoleName, reply: TerminalResponse) -> None:
         """One finished turn of ``role``, written at once, so a step that raises later keeps it. A role that wasn't
         started, a human peer's, is skipped."""
-        usage = self._roles.get(role)
+        usage = self._roles.get(_role_name(role))
         if usage is not None:
             usage.add(reply.usage, reply.usage_unparsed)
             self.entries()
 
-    def call(self, role: ModelRole, usage: Optional[Usage], *, model: Optional[str],
+    def call(self, role: RoleName, usage: Optional[Usage], *, model: Optional[str],
              endpoint_host: Optional[str], reported_by: ReportedBy = ReportedBy.HARNESS) -> None:
         """One model call of ``role`` that isn't an agent's turn, as a judge's, written at once. The role starts at its
         first call, with the model and the endpoint host that call reached; ``reported_by`` says whose figure a call's
         ``cost_usd`` is, and the role keeps its first call's."""
         self._add_call(role, usage, model, endpoint_host, reported_by)
 
-    def reply(self, role: ModelRole, reply: ModelReply) -> None:
+    def reply(self, role: RoleName, reply: ModelReply) -> None:
         """One model call the step made itself as ``role`` through ``model_call`` (a user-sim gate's judge), written
         at once. Its cost is kept as the call was costed (``_combined`` sums them); one with no cost leaves the entry a
         lower bound, as ``cut_off`` does."""
@@ -358,32 +370,33 @@ class StepUsage:
         usage.add(counts)
         self.entries()
 
-    def _role_for_call(self, role: ModelRole, model: Optional[str], endpoint_host: Optional[str],
+    def _role_for_call(self, role: RoleName, model: Optional[str], endpoint_host: Optional[str],
                        reported_by: ReportedBy) -> RoleUsage:
         """The role a call is counted under, started at its first call."""
-        if role not in self._roles:
-            self._context.record_model_endpoint(role.value, self._step_id, model, endpoint_host)
-            self._roles[role] = RoleUsage(role.value, model, endpoint_host, reported_by=reported_by)
-        return self._roles[role]
+        name = _role_name(role)
+        if name not in self._roles:
+            self._context.record_model_endpoint(name, self._step_id, model, endpoint_host)
+            self._roles[name] = RoleUsage(name, model, endpoint_host, reported_by=reported_by)
+        return self._roles[name]
 
-    def cut_off(self, role: ModelRole) -> None:
+    def cut_off(self, role: RoleName) -> None:
         """A turn of ``role`` that was sent but never replied: cut off by a time limit, by a cancel, or by its agent no
         longer answering (``AgentUnreachableError``, a ``TimeoutError``). Its calls are billed but their usage is
         unknown, so it counts as a turn of unknown usage, marking the role's entry a lower bound. A role that wasn't
         started, a human peer's, is skipped."""
-        usage = self._roles.get(role)
+        usage = self._roles.get(_role_name(role))
         if usage is not None:
             usage.add(unreported())
             self.entries()
 
-    def cut_off_call(self, role: ModelRole, *, model: Optional[str], endpoint_host: Optional[str],
+    def cut_off_call(self, role: RoleName, *, model: Optional[str], endpoint_host: Optional[str],
                      reported_by: ReportedBy = ReportedBy.HARNESS) -> None:
         """A model call of ``role`` that was sent but never answered, cut off by a time limit or a cancel: a call of
         unknown usage, marking the role's entry a lower bound as ``cut_off`` marks a turn's, recorded as ``call``
         records one, so it starts the role when it's the first."""
         self._add_call(role, unreported(), model, endpoint_host, reported_by)
 
-    def _add_call(self, role: ModelRole, usage: Optional[Usage], model: Optional[str],
+    def _add_call(self, role: RoleName, usage: Optional[Usage], model: Optional[str],
                   endpoint_host: Optional[str], reported_by: ReportedBy) -> None:
         self._role_for_call(role, model, endpoint_host, reported_by).add(usage)
         self.entries()

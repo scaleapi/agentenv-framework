@@ -46,6 +46,9 @@ USED = (
     "agent_env.config.model_pricing.Listed", "agent_env.config.model_pricing.ModelPrice",
     "agent_env.config.model_pricing.ContextTier", "agent_env.config.model_pricing.PriceTable",
     "agent_env.config.model_pricing.configured_prices", "agent_env.config.model_pricing.litellm_prices",
+    # What a step outside core calls models with and records their usage by, and an embedder writes a run's ledger with.
+    "agent_env.config.model_call.resolve_route", "agent_env.config.model_call.complete",
+    "agent_env.task_step.usage.StepUsage", "agent_env.task.store.record_usage",
     # What a reader of a run's usage sums its ledger with and shows.
     "agent_env.task.usage.summary.summarize", "agent_env.task.usage.summary.UsageSummary",
     "agent_env.task.usage.summary.Share", "agent_env.task.usage.summary.Bound",
