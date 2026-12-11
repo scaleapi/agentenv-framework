@@ -201,10 +201,11 @@ class ReadRecord:
 class SandboxRecord:
     """A sandbox an attempt ran on: the deployment that ran on it, its ``kind`` (``env``, ``agent`` or ``sandbox``) and
     ``name`` (the env's id, the agent's name in the run, or the agent's id for one the run keeps out of its context, as a
-    judge's own; the sandbox's name), its id, and its provider's type."""
+    judge's own; the sandbox's name; None for a deployment a retry rolled back, whose record keeps no name), its id, and
+    its provider's type."""
 
     kind: str
-    name: str
+    name: Optional[str]
     sandbox_id: str
     type: Optional[str] = None
 
@@ -213,7 +214,7 @@ class SandboxRecord:
 
     @classmethod
     def from_dict(cls, data: dict) -> SandboxRecord:
-        return cls(kind=data["kind"], name=data["name"], sandbox_id=data["sandbox_id"], type=data.get("type"))
+        return cls(kind=data["kind"], name=data.get("name"), sandbox_id=data["sandbox_id"], type=data.get("type"))
 
 
 @dataclass

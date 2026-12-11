@@ -346,13 +346,14 @@ def _type_drift(key: Key, a: Records, b: Records) -> Drift:
 
 
 def _sandboxes(records: Records) -> Optional[dict[Key, Any]]:
-    """The providers of the sandboxes the attempt's deployments ran on, by each deployment's kind and name, sorted, as
-    a gateway's containers come up in any order; None when the attempt doesn't record them."""
+    """The providers of the sandboxes the attempt's deployments ran on, by each deployment's kind and name, those a
+    retry rolled back by their kind alone, sorted, as a gateway's containers come up in any order; None when the
+    attempt doesn't record them."""
     if records.lock.sandboxes is None:
         return None
     found: dict[Key, list[str]] = {}
     for sandbox in records.lock.sandboxes:
-        found.setdefault((sandbox.kind, sandbox.name), []).append(sandbox.type or "-")
+        found.setdefault((sandbox.kind, sandbox.name or "rolled back"), []).append(sandbox.type or "-")
     return {key: tuple(sorted(types)) for key, types in found.items()}
 
 

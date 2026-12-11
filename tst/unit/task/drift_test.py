@@ -534,6 +534,16 @@ def test_a_type_only_one_attempt_used_is_a_difference_though_neither_can_name_it
         (("envs", "office"), None, "unknown", SOFT), (("sandbox_providers", "kitflaky"), None, "unknown", NEVER)]
 
 
+def test_a_sandbox_a_retry_rolled_back_is_compared_by_its_kind_as_its_record_names_no_deployment():
+    def change(records):
+        records.lock.sandboxes.append(SandboxRecord("env", None, "gone", "modal"))
+
+    [difference] = compare(_records(), _changed(change)).differences
+
+    assert (difference.row, difference.key, difference.old, difference.new, difference.drift) == (
+        "sandboxes ran on", ("env", "rolled back"), None, ("modal",), NEVER)
+
+
 def test_sandboxes_are_compared_by_where_each_deployment_ran_not_by_their_ids_or_their_order():
     """Each attempt deploys its sandboxes anew, and a gateway's containers come up in any order."""
     def change(records):

@@ -515,17 +515,18 @@ orchestrators call it the same way. What callers rely on:
   entity version the run read, each image with its `image_identity`; and the steps it ran, `steps_run`, and whether each
   reached its end, a verdict included, `completed`, from what `Task.run` notes as it dispatches each step,
   `step_dispatched` and `step_ended`; and, as its evidence, every sandbox its deployments ran on, `sandboxes`, each with
-  what was deployed on it, an env, agent or `deploy_sandbox` sandbox, and its provider: those of the deployments its
-  context keeps when it ends, a multi env's computers and a resume's earlier deployments among them, and of an agent a
-  step deploys and keeps out of its context, as a judge's own, which `A2AAgent.deploy` notes as it succeeds,
-  `providers/sandbox_providers/deployed.py`; a deployment that failed, as a fallback chain's link that didn't serve,
-  names none). Each is written `started` and then `finished`, however the run ends, by writer threads of their own
-  (`task/record_writer.py`, never awaited; `flush_run_records` waits for them, and an exit waits 10 s at most), under a
-  counter of their own (`run_records_rev`) that the instance's other writes don't check, nor these theirs (on DynamoDB,
-  which conditions a write on the whole item, one still retries the other); the store keeps the finished record
-  whichever lands last, and a resume adds its own. An instance leaves out, with a warning, a record this version can't
-  read. A worker that runs a task's steps itself enters `run_recorded` around them, once per attempt in the process that
-  runs them all, and notes each step as `Task.run` does, as it sets `run_pins`.
+  what was deployed on it, an env, agent or `deploy_sandbox` sandbox, and its provider: every sandbox its context
+  records when it ends, as teardown finds them (`recorded_sandboxes`), a multi env's computers, a resume's earlier
+  deployments and a retry's rolled-back ones among them, and of an agent a step deploys and keeps out of its context, as
+  a judge's own, which `A2AAgent.deploy` notes as it succeeds, `providers/sandbox_providers/deployed.py`; a deployment
+  that failed, as a fallback chain's link that didn't serve, names none). Each is written `started` and then `finished`,
+  however the run ends, by writer threads of their own (`task/record_writer.py`, never awaited; `flush_run_records`
+  waits for them, and an exit waits 10 s at most), under a counter of their own (`run_records_rev`) that the instance's
+  other writes don't check, nor these theirs (on DynamoDB, which conditions a write on the whole item, one still retries
+  the other); the store keeps the finished record whichever lands last, and a resume adds its own. An instance leaves
+  out, with a warning, a record this version can't read. A worker that runs a task's steps itself enters `run_recorded`
+  around them, once per attempt in the process that runs them all, and notes each step as `Task.run` does, as it sets
+  `run_pins`.
 - `task/drift.py` (`compare`) classes every difference between two attempts' records by the lock table, its rows `ROWS`:
   `hard` when they ran different things, `regrade` too for the result rules or a verifier's settings; `soft` for what's
   meant to change under a run, as an upgraded package or where its sandboxes were asked to run, by an override or the

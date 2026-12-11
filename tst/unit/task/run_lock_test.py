@@ -149,6 +149,24 @@ class _Deploys(TaskStep):
         return context
 
 
+class _DeploysABox(TaskStep):
+    """Deploys a sandbox of its own each time it runs, as a ``deploy_sandbox`` step a retry runs again does."""
+
+    type = "run_lock_test_deploys_a_box"
+    entity_refs = ()
+    deployed = 0
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data))
+
+    async def execute(self, context):
+        _DeploysABox.deployed += 1
+        context.deployed_sandboxes.append(DeployedSandbox("box", f"sb-box-{_DeploysABox.deployed}", "vm",
+                                                          sandbox_type="local"))
+        return context
+
+
 class _JudgesWithAnAgentOfItsOwn(VerifierTaskStep):
     """Grades with an agent it deploys and keeps out of the context, as an agent judge does."""
 
@@ -163,7 +181,8 @@ class _JudgesWithAnAgentOfItsOwn(VerifierTaskStep):
 @pytest.fixture(autouse=True)
 def registries(monkeypatch, local_stores):
     steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score, _Flaky.type: _Flaky,
-             _Deploys.type: _Deploys, _JudgesWithAnAgentOfItsOwn.type: _JudgesWithAnAgentOfItsOwn}
+             _Deploys.type: _Deploys, _JudgesWithAnAgentOfItsOwn.type: _JudgesWithAnAgentOfItsOwn,
+             _DeploysABox.type: _DeploysABox}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
     entities.office(source_digest=SOURCE, agent_id=None)
     entities.agent("solver", image_digest=DIGEST)
@@ -224,6 +243,16 @@ def test_an_attempt_records_each_sandbox_its_deployments_ran_on_once_a_judges_ow
         ("env", "office", "sb-desktop", "modal_vm"), ("agent", "solver", "sb-solver", "modal"),
         ("agent", "judge-agent", "sb-judge", "local")]
     assert set(runtime.types["sandbox_providers"]) == {"local", "modal", "modal_vm"}
+
+
+def test_a_deployment_a_retry_rolled_back_is_listed_with_the_one_it_redeployed():
+    """The rollback takes the first deployment out of the context, and only its marker still names it."""
+    task = _task(_DeploysABox(id="deploy", version=None), _Flaky(id="flaky", version=None, fails=1, retry_from="deploy"))
+    _, context = _run(task)
+
+    [lock] = find_task_instance(context.instance_id).run_locks
+    assert [(s.kind, s.name, s.type) for s in lock.sandboxes] == [("sandbox", "box", "local"), ("sandbox", None, "local")]
+    assert len({s.sandbox_id for s in lock.sandboxes}) == 2
 
 
 def test_a_resume_lists_the_deployments_it_carries_on_from_its_earlier_attempt():

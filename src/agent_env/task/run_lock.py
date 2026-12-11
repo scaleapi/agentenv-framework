@@ -16,9 +16,9 @@ returns, and the two may land in either order: the store keeps the finished one 
 around them the same way, once per attempt, in the process that runs all of the attempt's steps: a second block on the
 same attempt replaces the first's finished records. Reads made on a thread that doesn't carry the run's context, as
 the computer composer's pool, aren't listed. Its evidence is every sandbox its deployments ran on, with what was
-deployed on it and its provider: those of the deployments its context keeps when it ends, a resume's earlier ones among
-them, and of those it keeps out of its context, as a judge's own agent, which ``A2AAgent.deploy`` notes as it succeeds
-(``providers.sandbox_providers.deployed``). A part of the records that can't be made is recorded as None, logged, the
+deployed on it and its provider: every sandbox its context records when it ends, as teardown finds them, a resume's
+earlier deployments and a retry's rolled-back ones among them, and those of the agents it keeps out of its context, as a
+judge's own, which ``A2AAgent.deploy`` notes as it succeeds (``providers.sandbox_providers.deployed``). A part of the records that can't be made is recorded as None, logged, the
 rest kept.
 """
 
@@ -67,7 +67,7 @@ from agent_env.task.run_records import (
     registry_name,
 )
 from agent_env.task.store import record_run_records
-from agent_env.task.teardown import env_sandbox_ids
+from agent_env.task.teardown import env_sandbox_ids, recorded_sandboxes
 from agent_env.task_step.context import StepContextError, TaskStepContext, VerifierNotPassingError
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.prompt_agent import prescribed_formats
@@ -230,19 +230,24 @@ def read_records(reads: Iterable[Read]) -> list[ReadRecord]:
 
 
 def ran_on(context: TaskStepContext, deployments: Iterable[Deployed] = ()) -> list[SandboxRecord]:
-    """Every sandbox the deployments of a run ran on, each once, as the first to name it: its context's deployed
-    sandboxes, envs, each sandbox its record names (a multi env's computers among them, ``env_sandbox_ids``), and
-    agents (one installed into another deployment's sandbox is that deployment's), then the ``deployments`` it noted and
-    kept out of its context."""
-    found = [SandboxRecord("sandbox", s.sandbox_name, s.sandbox_id, s.sandbox_type) for s in context.deployed_sandboxes]
-    found += [SandboxRecord("env", env.env_id, sandbox_id, sandbox_type)
-              for env in context.deployed_envs for sandbox_id, sandbox_type in env_sandbox_ids(env)]
-    found += [SandboxRecord("agent", a.agent_name, a.sandbox_id, a.sandbox_type)
-              for a in context.deployed_agents if a.sandbox_id]
-    found += [SandboxRecord(d.kind, d.name, d.sandbox_id, d.sandbox_type) for d in deployments]
-    records: dict[str, SandboxRecord] = {}
-    for record in found:
-        records.setdefault(record.sandbox_id, record)
+    """Every sandbox the deployments of a run ran on, each once: every sandbox its context records, as teardown finds
+    them (``recorded_sandboxes``: its deployed sandboxes, every sandbox an env's record names, a multi env's computers
+    among them, its agents', one installed into another deployment's sandbox being that deployment's, and those a retry
+    rolled back), each named as the deployment its context keeps names it, None for one a retry rolled back; then the
+    ``deployments`` it noted and kept out of its context."""
+    names: dict[str, str] = {}
+    for sandbox in context.deployed_sandboxes:
+        names.setdefault(sandbox.sandbox_id, sandbox.sandbox_name)
+    for env in context.deployed_envs:
+        for sandbox_id, _ in env_sandbox_ids(env):
+            names.setdefault(sandbox_id, env.env_id)
+    for agent in context.deployed_agents:
+        if agent.sandbox_id:
+            names.setdefault(agent.sandbox_id, agent.agent_name)
+    records = {r.sandbox_id: SandboxRecord(r.slot, names.get(r.sandbox_id), r.sandbox_id, r.sandbox_type)
+               for r in recorded_sandboxes(context)}
+    for d in deployments:
+        records.setdefault(d.sandbox_id, SandboxRecord(d.kind, d.name, d.sandbox_id, d.sandbox_type))
     return list(records.values())
 
 
