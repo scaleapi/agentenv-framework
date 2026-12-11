@@ -347,6 +347,22 @@ async def test_a_script_on_an_envs_host_gets_the_envs_address_and_mcp_endpoint_a
 
 
 @pytest.mark.asyncio
+async def test_a_script_for_a_server_env_on_a_vm_runs_on_its_host():
+    ctx = _make_context(with_agent=False)
+    ctx.deployed_envs[0] = DeployedSandboxEnv(
+        env_id="env-x", env_version=1, sandbox_id="sb-env", env_provider_type="server",
+        environment_card_url=_CARD_URL, environment_card={"name": "srv"},
+    )
+    with _sandbox([(0, "", ""), (0, "2", ""), (0, "{}", "")], agent_mode=False) as sandbox:
+        sandbox.tunnel_urls = {18765: "https://abc.modal.host"}
+        await _step(env_id="env-x").execute(ctx)
+
+    assert _written_input(sandbox)["env"] == {
+        "id": "env-x", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp", "headers": {},
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_script_for_an_env_in_a_container_sandbox_runs_in_that_container_and_reaches_the_env_there(tmp_path):
     sandbox = _ContainerEnvSandbox({18765: "https://abc.modal.host"})
     provider = MagicMock()
@@ -437,6 +453,16 @@ async def test_a_file_written_in_a_slots_container_arrives_whole(tmp_path, conte
     await target.write_file(str(path), content)
 
     assert path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.asyncio
+async def test_a_file_in_a_folder_written_in_a_slots_container_gets_its_folder(tmp_path):
+    target = _run_code_module._SlotTarget(_RunsHere(), (), "gw-cid", _SLOT)
+    path = tmp_path / "src" / "pkg" / "run.py"
+
+    await target.write_file(str(path), "print(1)\n")
+
+    assert path.read_text(encoding="utf-8") == "print(1)\n"
 
 
 def test_an_address_of_an_env_in_a_slot_off_its_gateway_is_left_out():

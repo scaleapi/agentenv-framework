@@ -43,7 +43,7 @@ from agentenv_protocol.computer import COMPUTER_EXEC
 
 from agent_env.artifact import Artifact, FileArtifact
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
-from agent_env.env.env import DeployedSandboxEnv, require_sandbox
+from agent_env.env.env import DeployedGatewayEnv, DeployedSandboxEnv, require_sandbox
 from agent_env.env.envs.computer.utils import inside
 from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT
 from agent_env.providers.env_providers.constants import GATEWAY_SERVICE_NAME
@@ -73,9 +73,13 @@ _RESERVED_MEMBERS = frozenset({"runner.py", "input.json", "output.json", "runner
 # How a file is written in a slot's container: base64 text appended in pieces of this many characters, each one
 # command's argument, well under the kernel's limit on one argument.
 _SLOT_WRITE_CHUNK = 64 * 1024
-_APPEND_B64 = ("import base64, sys\n"
+_APPEND_B64 = ("import base64, os, sys\n"
+               "os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)\n"
                "with open(sys.argv[1], sys.argv[2] + 'b') as f:\n"
                "    f.write(base64.b64decode(sys.argv[3]))\n")
+
+# The most characters of a failed command's output a slot error quotes, kept from the end.
+_SLOT_ERROR_TAIL_CHARS = 300
 
 # Where a single-file FileArtifact is always staged, regardless of its own filename.
 _STAGED_SCRIPT = "script.py"
@@ -446,9 +450,10 @@ class RunCodeTaskStep(TaskStep):
         # An env in a container sandbox has no host to run on: the script runs in the container, beside its server.
         if not isinstance(sandbox, VmSandbox):
             return _AgentTarget(sandbox, prefix=())
-        layout = StackLayout.from_record(deployed.stack_layout)
-        if layout.is_slot:
-            return await self._slot_target(sandbox, layout)
+        if isinstance(deployed, DeployedGatewayEnv):
+            layout = StackLayout.from_record(deployed.stack_layout)
+            if layout.is_slot:
+                return await self._slot_target(sandbox, layout)
         return _HostTarget(sandbox)
 
     async def _slot_target(self, sandbox: Any, layout: StackLayout) -> _SlotTarget:
@@ -459,7 +464,7 @@ class RunCodeTaskStep(TaskStep):
         if exit_code != 0 or not container or len(container.split()) != 1:
             raise StepContextError(f"env '{self.env_id}' is in slot {layout.compose_project}, whose gateway container "
                                    f"isn't running, so there is nowhere in the slot to run the script: "
-                                   f"{(stderr or stdout).strip()[-300:]}")
+                                   f"{(stderr or stdout).strip()[-_SLOT_ERROR_TAIL_CHARS:]}")
         return _SlotTarget(sandbox, ("sudo", "docker", "exec", "-u", "0", container), container, layout)
 
     def _driver_target(self, deployed: DeployedSandboxEnv) -> _DriverTarget:
@@ -686,7 +691,7 @@ class _SlotTarget(_AgentTarget):
         for i, chunk in enumerate(chunks):
             exit_code, _, stderr = await self.run("python3", "-c", _APPEND_B64, path, "w" if i == 0 else "a", chunk)
             if exit_code != 0:
-                raise OSError(f"couldn't write {path} in the slot's gateway container: {stderr[-300:]}")
+                raise OSError(f"couldn't write {path} in the slot's gateway container: {stderr[-_SLOT_ERROR_TAIL_CHARS:]}")
 
     def endpoints(self, deployed: DeployedSandboxEnv) -> dict:
         return {"id": deployed.env_id, "url": self._in_slot(deployed.environment_url),
