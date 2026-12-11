@@ -24,6 +24,7 @@ from agent_env.providers.sandbox_providers.daytona.provider import DaytonaSandbo
 from agent_env.providers.sandbox_providers.daytona.sandbox import DaytonaSandbox
 from agent_env.providers.sandbox_providers.e2b.provider import E2BSandboxProvider
 from agent_env.providers.sandbox_providers.e2b.sandbox import E2BSandbox
+from agent_env.providers.sandbox_providers.floo.provider import FlooSandboxProvider
 from agent_env.providers.sandbox_providers.kosa8.provider import Kosa8SandboxProvider
 from agent_env.providers.sandbox_providers.kosa8.sandbox import Kosa8Sandbox
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox, LocalSandboxProvider
@@ -50,6 +51,7 @@ PROVIDERS = SRC / "providers" / "sandbox_providers"
 LOADABLE, NAME, NAME_OR_CONTEXT = Accepts.LOADABLE, Accepts.NAME, Accepts.NAME_OR_CONTEXT
 PROVIDER_CLASSES = [LocalSandboxProvider, ModalSandboxProvider, ModalVmSandboxProvider, E2BSandboxProvider,
                     SailVmSandboxProvider, TensorlakeSandboxProvider, TenkiSandboxProvider, BoxdSandboxProvider,
+                    FlooSandboxProvider,
                     CoreWeaveSandboxProvider, DaytonaSandboxProvider, BoatSandboxProvider, Agent37SandboxProvider,
                     Kosa8SandboxProvider, ChainedSandboxProvider]
 
@@ -63,12 +65,13 @@ PROVIDER_CLASSES = [LocalSandboxProvider, ModalSandboxProvider, ModalVmSandboxPr
     (TensorlakeSandboxProvider, False, True, LOADABLE, NAME, False, False),
     (TenkiSandboxProvider, False, True, LOADABLE, NAME, False, True),
     (BoxdSandboxProvider, False, True, LOADABLE, NAME, False, True),
+    (FlooSandboxProvider, False, False, NAME, NAME, False, False),
     (CoreWeaveSandboxProvider, False, True, NAME, NAME, False, True),
     (DaytonaSandboxProvider, False, True, LOADABLE, NAME, False, False),
     (BoatSandboxProvider, False, True, LOADABLE, NAME, False, True),
     (Agent37SandboxProvider, False, True, LOADABLE, NAME, False, True),
     (Kosa8SandboxProvider, False, True, LOADABLE, NAME, False, True),
-], ids=["local", "modal", "modal_vm", "e2b", "sail_vm", "tensorlake", "tenki", "boxd", "coreweave", "daytona", "boat",
+], ids=["local", "modal", "modal_vm", "e2b", "sail_vm", "tensorlake", "tenki", "boxd", "floo", "coreweave", "daytona", "boat",
         "agent37", "kosa8"])
 def test_each_provider_declares_where_it_runs_and_the_images_it_runs(cls, on_this_machine, creates_vms, sandbox,
                                                                     container, private_network, websockets):
