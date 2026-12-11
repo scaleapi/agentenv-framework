@@ -155,6 +155,26 @@ class EnvSnapshotResult:
     total: int
 
 
+#: Where a run resumed mid-conversation names the checkpoint it goes on from (``task run --resume-from``), with the
+#: changelog files its envs held before it (conversation_checkpoint.py).
+RESUME_KEY = "conversation_resume"
+
+
+def joined_changes(metadata: dict, env_id: str) -> list[dict]:
+    """The changelog files a resumed run's envs held before it, oldest first, which its record of the run's changes
+    puts first; [] for a run that wasn't resumed."""
+    out: list[dict] = []
+    for key, files in ((metadata.get(RESUME_KEY) or {}).get("env_changes") or {}).items():
+        if key.split("@", 1)[0] == env_id:
+            out.extend(files)
+    return out
+
+
+def segment_of(metadata: dict) -> int:
+    """This run's segment: 0 for a run that wasn't resumed, else one more than the run it was resumed from."""
+    return int((metadata.get(RESUME_KEY) or {}).get("segment") or 0)
+
+
 class SnapshotEnvTaskStep(TaskStep):
     """Snapshot a deployed env's current service state into a new
     ``EnvironmentUniverseArtifact``.
@@ -417,14 +437,12 @@ class SnapshotEnvTaskStep(TaskStep):
         In a run resumed from a conversation checkpoint, the env this run deployed holds only the changes since the
         resume, so the changes the runs it went on from made before their checkpoints go first, as recorded at each
         checkpoint, and every row says which run it came from (``run_segment``: 0 the first, 1 its first resume ...)."""
-        from agent_env.task_step.task_steps import conversation_checkpoint as checkpoints
-
         method, url = _changes_route(deployed, self.gateway_url)
         headers = deployed.control_headers_for(url) if deployed is not None else None
         counts = {"change_count": 0, "attributed_count": 0, "ambiguous_count": 0}
         timeout = httpx.Timeout(_CHANGES_CAPTURE_BUDGET_SECONDS, connect=_CONNECT_TIMEOUT_SECONDS)
-        earlier = checkpoints.joined_changes(context.metadata, env_id)
-        segment = checkpoints.segment_of(context.metadata) if earlier or context.metadata.get(checkpoints.RESUME_KEY) else None
+        earlier = joined_changes(context.metadata, env_id)
+        segment = segment_of(context.metadata) if earlier or context.metadata.get(RESUME_KEY) else None
         tmp = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False)
         try:
             for part in earlier:
@@ -670,8 +688,8 @@ class SnapshotEnvTaskStep(TaskStep):
         unless every environment's is.
 
         ``only`` exports just the services it names, and the universe takes each other service's EnvironmentArtifact
-        from ``reuse`` (by its environment_name) instead: a conversation checkpoint re-exports only the services whose
-        changelog moved since the export it reuses. A service in neither is left out of the universe.
+        from ``reuse`` (by its environment_name) instead: a conversation checkpoint exports again only the services it
+        can't take unchanged from its last export. A service in neither is left out of the universe.
 
         A classmethod so callers that have no step instance can reuse it."""
         from agent_env.artifact import FileArtifact, EnvironmentArtifact, EnvironmentUniverseArtifact

@@ -1,22 +1,37 @@
 """prompt_agent's turn checkpoints and the resume of a conversation from one (conversation_checkpoint.py): a run that
 dies mid-conversation goes on from its last turn boundary with the same message, the agents' sessions, the user sim's
-reads, the hooks' records and the usage so far, and its PromptResponse is the whole conversation."""
+reads, the hooks' records and the usage so far, and its PromptResponse is the whole conversation; whatever a resume
+can't put back as it was, it refuses."""
 
 from __future__ import annotations
 
 import importlib
+import io
 import json
 import textwrap
+import zipfile
+from types import SimpleNamespace
 
+import click
 import pytest
 
-from agent_env.artifact import FileArtifact
+from agent_env.a2a_agent import conversation_store
+from agent_env.artifact import EnvironmentArtifact, EnvironmentUniverseArtifact, FileArtifact
+from agent_env.entity.pins import Read, recording
+from agent_env.entity.refs import EntityKind
+from agent_env.env import legacy_protocol
+from agent_env.env.env import Env
+from agent_env.env.legacy_protocol import BackingServer
 from agent_env.store import get_config
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.task_step.task_steps import conversation_checkpoint as cp
+from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
-from tst.unit.task_step.test_prompt_agent_built_in_user_sim import PROMPT, _context, said
+from agent_env.task_step.task_steps.snapshot_env import EnvSnapshotResult, SnapshotEnvTaskStep
+from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _CONFIG_CARD, PROMPT, _context, said
 from tst.unit.task_step.test_prompt_agent_user_side import AGENT, USER, Peers, pattern_judge, text  # noqa: F401
+
+run_cli = importlib.import_module("agent_env.cli.task.run")
 
 pytestmark = pytest.mark.usefixtures("local_stores", "pattern_judge")
 
@@ -58,11 +73,11 @@ class Sessions:
         monkeypatch.setattr(cp, "load_agent", load)
 
 
-def _hooked_step(turns: int = 6) -> PromptAgentTaskStep:
+def _hooked_step(turns: int = 6, model: str | None = None) -> PromptAgentTaskStep:
     FileArtifact.put_bytes("counting-hook", description="counting", filename="hook.py",
                            content=textwrap.dedent(_COUNTING_HOOK).encode())
     return PromptAgentTaskStep(id="talk", version=None, prompt=PROMPT, prompt_id="talk-prompt", agent_name="solver",
-                               user_agent_name="hannah",
+                               user_agent_name="hannah", model=model,
                                poll_interval_seconds=0, max_conversation_turns=turns,
                                post_turn_hooks=[{"file_artifact_id": "counting-hook"}])
 
@@ -71,21 +86,46 @@ def _checkpoint(ctx: TaskStepContext) -> dict:
     return cp.read_json(ctx.metadata[cp.CHECKPOINTS_KEY]["talk"]["object_url"])
 
 
-async def _dead_run(monkeypatch) -> tuple[TaskStepContext, Sessions]:
+async def _configurable_context(monkeypatch) -> TaskStepContext:
+    """The run of ``_context`` with a solver whose card takes a model, so the step sends it the one it runs."""
+    ctx = await _context(monkeypatch)
+    ctx.deployed_agents[0] = DeployedAgent(agent_name="solver", api_url=AGENT, a2a_url=AGENT, a2a_card=_CONFIG_CARD)
+    return ctx
+
+
+async def _dead_run(monkeypatch, model: str = "model-a") -> tuple[TaskStepContext, Sessions]:
     """A run whose agent answers twice, then is rate limited on its third turn."""
     global _PEERS
     _PEERS = Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two"), _RATE_LIMITED],
-                        USER: [said("reply", "make it shorter", "D1"), said("reply", "add the dates")]})
+                                 USER: [said("reply", "make it shorter", "D1"), said("reply", "add the dates")]})
     sessions = Sessions(monkeypatch)
-    ctx = await _context(monkeypatch)
-    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0}
+    ctx = await _configurable_context(monkeypatch)
+    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0,
+                                      "litellm_api_key": "sk-secret", "litellm_base_url": "https://u:pw@llm.test/v1"}
+    ctx.deployed_agents[0].control_token = "agent-control-token"
     with pytest.raises(RuntimeError, match="A2A task failed"):
-        await _hooked_step().execute(ctx)
+        await _hooked_step(model=model).execute(ctx)
+    return ctx, sessions
+
+
+async def _resumed_context(monkeypatch, dead: TaskStepContext, replies: dict, instance: str = "ti-2",
+                           **resume) -> tuple[TaskStepContext, Sessions]:
+    """The fresh run of a resume of ``dead``'s latest checkpoint, its agents scripted with ``replies``."""
+    _PEERS.replies = replies
+    _PEERS.raw.clear()
+    sessions = Sessions(monkeypatch)
+    ctx = await _configurable_context(monkeypatch)
+    ctx.instance_id = instance
+    ctx.metadata["user_overrides"] = {cp.INTERVAL_OVERRIDE: 0}
+    record = _checkpoint(dead)
+    ctx.metadata[cp.RESUME_KEY] = {"checkpoint_url": dead.metadata[cp.CHECKPOINTS_KEY]["talk"]["object_url"],
+                                   "step_id": "talk", "turn": record["turn"], "segment": record["segment"] + 1,
+                                   "env_changes": {}, **resume}
     return ctx, sessions
 
 
 @pytest.mark.asyncio
-async def test_a_checkpoint_is_written_at_each_turn_boundary_with_what_a_resume_needs(monkeypatch):
+async def test_a_checkpoint_is_written_at_each_turn_boundary_with_what_a_resume_needs_and_no_secret(monkeypatch):
     ctx, sessions = await _dead_run(monkeypatch)
 
     conversation = ctx.metadata["a2a_conversations"]["talk"]
@@ -97,10 +137,19 @@ async def test_a_checkpoint_is_written_at_each_turn_boundary_with_what_a_resume_
     assert record["state"]["source_agent_per_turn_prompt_parts"] == [None, text("make it shorter")]
     assert [h["answer"]["message"] for h in record["state"]["built_in_user_sim"]["history"]] == [
         "make it shorter", "add the dates"]
+    # The models the conversation ran: the solver's as sent to it, the built-in user sim's as deployed.
+    assert record["models"] == {"solver": {"agent": "solver", "model": "model-a"},
+                                "user_sim": {"agent": "hannah", "model": "sim-model"}}
     saved_md = record["context"]["metadata"]
     assert [r["seen_before"] for r in saved_md["post_turn_hooks"]["talk"]] == [0, 1]
     assert [r["turn"] for r in saved_md["user_sim_reads"]["talk"]] == [1, 2]
-    assert "litellm_api_key" not in json.dumps(saved_md.get("user_overrides"))
+    # No key, no URL's credentials, no agent's control token: only the metadata, the endpoint as its host.
+    raw = json.dumps(record)
+    assert "sk-secret" not in raw and "pw@" not in raw and "agent-control-token" not in raw
+    assert set(record["context"]) == {"instance_id", "metadata"}
+    assert saved_md["user_overrides"]["litellm_base_url"] == "llm.test"
+    # Each agent's session is saved below the checkpoint's own folder, an attempt's own.
+    assert all(f"/{record['attempt']}/turn-0002/agent-" in prefix for *_, prefix in sessions.saved[2:])
 
 
 @pytest.mark.asyncio
@@ -108,22 +157,14 @@ async def test_a_resume_goes_on_at_the_next_turn_with_sessions_reads_hook_record
     dead, _ = await _dead_run(monkeypatch)
     record = _checkpoint(dead)
     conversation = dead.metadata["a2a_conversations"]["talk"]
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three"), text("glad to help")],
+                                                               USER: [said("done", "perfect, thanks!")]})
 
-    peers = _PEERS   # the same scripted agents now answer the fresh run's
-    peers.replies = {AGENT: [text("draft three"), text("glad to help")], USER: [said("done", "perfect, thanks!")]}
-    peers.raw.clear()
-    sessions = Sessions(monkeypatch)
-    ctx = await _context(monkeypatch)   # the fresh run's own deploys
-    ctx.instance_id = "ti-2"
-    ctx.metadata["user_overrides"] = {cp.INTERVAL_OVERRIDE: 0}
-    ctx.metadata[cp.RESUME_KEY] = {"checkpoint_url": dead.metadata[cp.CHECKPOINTS_KEY]["talk"]["object_url"],
-                                   "step_id": "talk", "turn": 2, "segment": 1, "env_changes": {}}
-
-    result = await _hooked_step().execute(ctx)
+    result = await _hooked_step(model="model-a").execute(ctx)
 
     # Both sessions come back under the conversation's own context id before anything is sent.
     assert sessions.loaded == [("solver", conversation), ("hannah", conversation)]
-    sent = [(url, body["params"]["message"]) for _, url, body, _ in peers.raw
+    sent = [(url, body["params"]["message"]) for _, url, body, _ in _PEERS.raw
             if body and body.get("method") == "message/send"]
     # The first message is the one the dead run was about to send, in the same session: no opening is sent again.
     assert sent[0] == (f"{AGENT}/a2a", {**sent[0][1], "parts": text("add the dates"), "contextId": conversation})
@@ -134,6 +175,14 @@ async def test_a_resume_goes_on_at_the_next_turn_with_sessions_reads_hook_record
     assert response.source_agent_per_turn_prompt_parts == [
         None, text("make it shorter"), text("add the dates"), text("perfect, thanks!")]
     assert response.a2a_context_id == conversation
+    # The stored conversation judges read is the same: the turn the dead run had after the checkpoint (its message and
+    # the rate limited reply) is gone, and the resumed turns follow the checkpoint's.
+    stored = conversation_store.get_conversation(conversation)
+    assert [(m["role"], m["parts"]) for m in stored["messages"]] == [
+        ("user", text(PROMPT)), ("agent", text("draft one")), ("user", text("make it shorter")),
+        ("agent", text("draft two")), ("user", text("add the dates")), ("agent", text("draft three")),
+        ("user", text("perfect, thanks!")), ("agent", text("glad to help"))]
+    assert stored["task_instance_id"] == "ti-2" and len(stored["a2a_tasks"]) == 4
     # The user sim's reads and the hook's records go on from the checkpoint's: the hook saw 0, 1, then 2 turns.
     assert [r["turn"] for r in ctx.metadata["user_sim_reads"]["talk"]] == [1, 2, 3]
     assert [r["seen_before"] for r in ctx.metadata["post_turn_hooks"]["talk"]] == [0, 1, 2, 3]
@@ -144,14 +193,112 @@ async def test_a_resume_goes_on_at_the_next_turn_with_sessions_reads_hook_record
         {**entry, "carried_from_checkpoint": True} for entry in prior]
     assert not any(e.get("carried_from_checkpoint") for e in ctx.metadata["step_usage"]["talk"][len(prior):])
     # The checkpoint it went on from is under its own instance too, so it can be resumed by its id before its first.
-    assert cp.read_json(cp.latest_in("ti-2", "talk"))["turn"] in (2, 3)
-    carried = get_config().get_object_store().object_url(f"{cp.run_prefix_key('ti-2', 'talk')}turn-0002/{cp.CHECKPOINT_FILE}")
-    assert cp.read_json(carried)["carried_from"] == ctx.metadata[cp.RESUME_KEY]["checkpoint_url"]
+    carried = [key for key in get_config().get_object_store().list(cp.run_prefix_key("ti-2", "talk"))
+               if key.endswith("turn-0002/" + cp.CHECKPOINT_FILE)]
+    assert len(carried) == 1
+    assert cp.read_json(get_config().get_object_store().object_url(carried[0]))["carried_from"] == \
+        ctx.metadata[cp.RESUME_KEY]["checkpoint_url"]
     resumed = ctx.metadata[cp.RESUMED_KEY]["talk"]
     assert [(r["turn"], r["from_instance_id"], r["segment"]) for r in resumed] == [(2, "ti-1", 1)]
-    # The resumed run checkpoints too, after turn 3, carrying its resume.
+    # The resumed run checkpoints too, after turn 3, carrying its resume, and that is the latest of its instance.
     again = _checkpoint(ctx)
     assert again["turn"] == 3 and again["segment"] == 1 and len(again["resumes"]) == 1
+    assert cp.read_json(cp.latest_in("ti-2", "talk"))["turn"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_run_resumes_again_from_its_own_checkpoint(monkeypatch):
+    dead, _ = await _dead_run(monkeypatch)
+    first, _ = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three"), _RATE_LIMITED],
+                                                          USER: [said("reply", "and the hotel")]})
+    with pytest.raises(RuntimeError, match="A2A task failed"):
+        await _hooked_step(model="model-a").execute(first)
+    second, sessions = await _resumed_context(monkeypatch, first, {AGENT: [text("booked")],
+                                                                   USER: [said("done", "")]}, instance="ti-3")
+
+    result = await _hooked_step(model="model-a").execute(second)
+
+    assert result.prompt_responses[-1].source_agent_per_turn_prompt_parts == [
+        None, text("make it shorter"), text("add the dates"), text("and the hotel")]
+    assert [(r["turn"], r["from_instance_id"], r["segment"]) for r in second.metadata[cp.RESUMED_KEY]["talk"]] == [
+        (2, "ti-1", 1), (3, "ti-2", 2)]
+    assert [r["seen_before"] for r in second.metadata["post_turn_hooks"]["talk"]] == [0, 1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_a_resume_refuses_to_run_the_conversation_on_another_model(monkeypatch):
+    dead, _ = await _dead_run(monkeypatch, model="model-a")
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+
+    with pytest.raises(StepContextError, match="solver model: 'model-a' in the conversation, 'model-b' now"):
+        await _hooked_step(model="model-b").execute(ctx)
+    assert sessions.loaded == []
+
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+    ctx.metadata[USER_SIMS_KEY]["hannah"]["model"] = "sim-model-2"
+    with pytest.raises(StepContextError, match="user_sim model: 'sim-model' in the conversation, 'sim-model-2' now"):
+        await _hooked_step(model="model-a").execute(ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_resume_refuses_a_run_that_registers_triggers_and_such_a_run_writes_no_checkpoint(monkeypatch):
+    dead, _ = await _dead_run(monkeypatch)
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+    ctx.metadata["env_trigger_registrations"] = [{"env_id": "py9", "triggers": ["t"]}]
+    with pytest.raises(StepContextError, match="registers triggers"):
+        await _hooked_step(model="model-a").execute(ctx)
+    assert sessions.loaded == []
+
+    _PEERS.replies = {AGENT: [text("draft one"), text("ok")], USER: [said("done", "thanks")]}
+    sessions = Sessions(monkeypatch)
+    ctx = await _context(monkeypatch)
+    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0}
+    ctx.metadata["env_trigger_registrations"] = [{"env_id": "py9", "triggers": ["t"]}]
+    await _hooked_step().execute(ctx)
+    assert sessions.saved == [] and "registers triggers" in ctx.metadata[cp.CHECKPOINTS_KEY]["talk"]["disabled"]
+
+
+@pytest.mark.asyncio
+async def test_a_resume_refuses_an_env_the_checkpoint_holds_no_state_of(monkeypatch):
+    dead, _ = await _dead_run(monkeypatch)
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+    ctx.deployed_envs.append(Clocked(ops=(), env_id="extra", step="deploy-extra"))
+    with pytest.raises(StepContextError, match=r"no state of env\(s\) \['extra@deploy-extra'\]"):
+        await _hooked_step(model="model-a").execute(ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_restored_env_that_differs_from_its_checkpoint_or_cant_be_checked_stops_the_resume(monkeypatch):
+    dead, _ = await _dead_run(monkeypatch)
+    store = get_config().get_object_store()
+    key = store.get_object_key(dead.metadata[cp.CHECKPOINTS_KEY]["talk"]["object_url"])
+    record = cp.read_json(store.object_url(key))
+    record["envs"] = {"py9@deploy": {"env_id": "py9", "deploy_step_id": "deploy", "clock": None,
+                                     "universe": {"id": "u", "version": 1}, "exported_services": ["gdocs"]}}
+    store.put(key, json.dumps(record).encode(), allow_overwrite=True)
+    loads = []
+
+    async def restore(context, step_id, saved):
+        loads.append(saved["universe"])
+        return {"env_id": saved["env_id"], "universe": saved["universe"], "clock": None}
+
+    monkeypatch.setattr(cp, "restore_env", restore)
+    for check, why in (({"checked": True, "equal": False, "differences": {"gdocs": "/docs: 2 vs 3 rows"}},
+                        "differs from its checkpoint"),
+                       ({"checked": False, "error": "ReadTimeout"}, "couldn't be checked")):
+        ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+        ctx.deployed_envs.append(Clocked(ops=()))
+
+        async def verify(context, step_id, saved, check=check):
+            return check
+
+        monkeypatch.setattr(cp, "verify_env", verify)
+        with pytest.raises(StepContextError, match=why):
+            await _hooked_step(model="model-a").execute(ctx)
+        # Nothing was sent, no session loaded; the record says what the check found.
+        assert sessions.loaded == [] and not any(b and b.get("method") == "message/send" for _, _, b, _ in _PEERS.raw)
+        assert ctx.metadata[cp.RESUMED_KEY]["talk"][-1]["envs"][0]["check"] == check
+    assert loads == [{"id": "u", "version": 1}] * 2
 
 
 @pytest.mark.asyncio
@@ -194,6 +341,37 @@ async def test_a_resume_of_another_step_or_past_the_last_turn_is_refused(monkeyp
         await _hooked_step(turns=2).execute(ctx)
 
 
+@pytest.mark.asyncio
+async def test_a_checkpoint_interval_skips_boundaries_too_soon_after_the_last_checkpoint(monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("one"), text("two"), text("three")],
+                        USER: [said("reply", "again"), said("done", "thanks")]})
+    sessions = Sessions(monkeypatch)
+    ctx = await _context(monkeypatch)
+    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 3600}
+
+    await _hooked_step().execute(ctx)
+
+    assert sessions.saved == []   # every boundary came within the hour since the conversation started
+    assert cp.CHECKPOINTS_KEY not in ctx.metadata
+
+
+def test_a_conversation_is_rewound_to_what_it_held_at_the_checkpoint_and_never_forward():
+    conversation_store.create_conversation("conv-1", "ti-1", "hannah", "solver")
+    for n in range(3):
+        conversation_store.add_a2a_task("conv-1", text(f"ask {n}"), f"task-{n}", "user")
+        conversation_store.complete_a2a_task("conv-1", text(f"answer {n}"), "agent")
+    conversation_store.mark_closed("conv-1")
+
+    doc = conversation_store.rewind("conv-1", 4, 2, "ti-2")
+
+    assert [m["parts"] for m in doc["messages"]] == [text("ask 0"), text("answer 0"), text("ask 1"), text("answer 1")]
+    assert [t["a2a_task_id"] for t in doc["a2a_tasks"]] == ["task-0", "task-1"]
+    assert (doc["status"], doc["task_instance_id"]) == ("active", "ti-2")
+    with pytest.raises(ValueError, match="fewer than"):
+        conversation_store.rewind("conv-1", 6, 3, "ti-3")
+    assert conversation_store.rewind("conv-gone", 0, 0, "ti-3") is None
+
+
 def test_checkpoints_are_on_by_override_then_step_and_always_in_a_resumed_run():
     ctx = TaskStepContext()
     assert not cp.enabled(ctx, None) and cp.enabled(ctx, True)
@@ -216,21 +394,28 @@ def test_only_the_steps_own_records_are_carried():
                      "models": {"talk": "fresh"}}
 
 
-def test_the_latest_checkpoint_is_found_from_a_context_json_a_folder_an_instance_id_or_a_url(tmp_path):
+def test_the_latest_checkpoint_is_the_latest_attempts_and_is_found_from_a_context_json_a_folder_an_id_or_a_url(
+        tmp_path):
     store = get_config().get_object_store()
-    urls = {turn: store.put(f"{cp.run_prefix_key('ti-9', 'talk')}turn-{turn:04d}/{cp.CHECKPOINT_FILE}", b"{}")
-            for turn in (1, 2, 10)}
-    assert cp.resolve("ti-9") == urls[10] == cp.latest_in("ti-9", "talk")
-    assert cp.resolve(urls[2]) == urls[2]
-    assert cp.resolve(store.object_url(cp.run_prefix_key("ti-9", "talk"))) == urls[10]
-    context = {"instance_id": "ti-9", "metadata": {cp.CHECKPOINTS_KEY: {"talk": {"turn": 2, "object_url": urls[2]}}},
+    first, retry = "attempt-20261211T190000000000Z-aaaaaa", "attempt-20261211T193000000000Z-bbbbbb"
+
+    def put(attempt, turn):
+        return store.put(cp.checkpoint_key("ti-9", "talk", attempt, turn) + cp.CHECKPOINT_FILE, b"{}")
+
+    urls = {(first, turn): put(first, turn) for turn in (1, 2, 10)} | {(retry, 1): put(retry, 1)}
+    store.put(cp.checkpoint_key("ti-9", "talk", retry, 3) + "agent-solver/trajectory", b"")  # a checkpoint cut off
+    # A retry of the step under the same instance started over: its checkpoints are the run's latest state.
+    assert cp.resolve("ti-9") == urls[(retry, 1)] == cp.latest_in("ti-9", "talk")
+    assert cp.resolve(urls[(first, 2)]) == urls[(first, 2)]
+    assert cp.resolve(store.object_url(cp.run_prefix_key("ti-9", "talk") + first + "/")) == urls[(first, 10)]
+    context = {"instance_id": "ti-9", "metadata": {cp.CHECKPOINTS_KEY: {"talk": {"turn": 2, "object_url": urls[(first, 2)]}}},
                "prompt_responses": []}
     (tmp_path / "task_1.json").write_text(json.dumps(context))
-    assert cp.resolve(str(tmp_path / "task_1.json")) == urls[2]
-    assert cp.resolve(str(tmp_path)) == urls[2]
+    assert cp.resolve(str(tmp_path / "task_1.json")) == urls[(first, 2)]
+    assert cp.resolve(str(tmp_path)) == urls[(first, 2)]
     del context["metadata"][cp.CHECKPOINTS_KEY]
     (tmp_path / "task_1.json").write_text(json.dumps(context))
-    assert cp.resolve(str(tmp_path)) == urls[10]
+    assert cp.resolve(str(tmp_path)) == urls[(retry, 1)]
     (tmp_path / "empty").mkdir()
     with pytest.raises(cp.CheckpointNotFound, match="instance id"):
         cp.resolve(str(tmp_path / "empty"))
@@ -246,6 +431,99 @@ def test_a_resumed_runs_env_changes_start_with_the_changes_before_its_checkpoint
     assert cp.joined_changes({}, "py9") == [] and cp.segment_of(metadata) == 2 and cp.segment_of({}) == 0
 
 
+# ---- clocks --------------------------------------------------------------------------------------------------------
+class Clocked:
+    """A deployed env with a gateway clock: its state, and each clock call made."""
+
+    def __init__(self, armed=True, rate=60.0, ops=("state", "set_rate", "set_time"), fail=(), env_id="py9",
+                 step="deploy"):
+        self.env_id, self.metadata, self.calls = env_id, {"deploy_step_id": step}, []
+        self.armed, self.rate, self.ops, self.fail = armed, rate, ops, set(fail)
+
+    def supports(self, uri, method):
+        return method in self.ops
+
+    async def invoke(self, uri, method, params=None, **kw):
+        self.calls.append((method, params))
+        if method in self.fail:
+            raise RuntimeError(f"{method} refused")
+        if method == "set_rate":
+            self.rate = params["virtual_seconds_per_real_second"]
+        if not self.armed:
+            return {"armed": False, "version": "b.1"}
+        return {"armed": True, "virtual_time": "2023-04-12T15:00:00Z", "virtual_seconds_per_real_second": self.rate,
+                "t0": "2023-04-12T09:00:00Z", "followers": {"x": 1}, "env_get_time_url": "http://gw/get_time"}
+
+
+def _checkpointer(ctx: TaskStepContext) -> cp.Checkpointer:
+    return cp.Checkpointer("talk", "talk-prompt", ctx, [], {"solver": {"agent": "solver"}})
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_holds_each_clock_still_while_it_is_written_and_records_the_rate_it_ran_at(monkeypatch):
+    env = Clocked()
+    seen = []
+
+    async def save_env(context, deployed, *args, clock=None, **kw):
+        seen.append((env.rate, clock))
+        return {"universe": {"id": "u", "version": 1}, "changes": {"last_id": 0}, "clock": clock}
+
+    monkeypatch.setattr(cp, "save_env", save_env)
+    ctx = TaskStepContext(instance_id="ti-1", deployed_envs=[env])
+
+    assert await _checkpointer(ctx).save(1, {}) is not None
+
+    # Still while the env was exported, its time as it stood, its rate the one it ran at, then going again.
+    assert seen == [(0, {"armed": True, "virtual_time": "2023-04-12T15:00:00Z", "t0": "2023-04-12T09:00:00Z",
+                         "virtual_seconds_per_real_second": 60.0})]
+    assert [c for c in env.calls if c[0] == "set_rate"] == [("set_rate", {"virtual_seconds_per_real_second": 0}),
+                                                            ("set_rate", {"virtual_seconds_per_real_second": 60.0})]
+    assert env.rate == 60.0
+
+
+@pytest.mark.asyncio
+async def test_a_clock_that_cant_be_read_fails_the_checkpoint_and_one_that_cant_be_set_going_fails_the_run(monkeypatch):
+    async def save_env(*args, **kw):
+        return {"universe": {"id": "u", "version": 1}, "changes": {"last_id": 0}}
+
+    monkeypatch.setattr(cp, "save_env", save_env)
+    monkeypatch.setattr(cp.asyncio, "sleep", lambda s: _noop())
+    unreadable = Clocked(ops=("state",), fail=("state",))
+    ctx = TaskStepContext(instance_id="ti-1", deployed_envs=[unreadable])
+    assert await _checkpointer(ctx).save(1, {}) is None
+    assert "state refused" in ctx.metadata[cp.CHECKPOINTS_KEY]["talk"]["last_error"]["error"]
+
+    stuck = Clocked()
+    original = stuck.invoke
+
+    async def invoke(uri, method, params=None, **kw):
+        if method == "set_rate" and params["virtual_seconds_per_real_second"]:
+            raise RuntimeError("gateway gone")
+        return await original(uri, method, params, **kw)
+
+    stuck.invoke = invoke
+    with pytest.raises(cp.ClockThawError, match="couldn't be set going"):
+        await _checkpointer(TaskStepContext(instance_id="ti-1", deployed_envs=[stuck])).save(1, {})
+
+
+async def _noop():
+    return None
+
+
+@pytest.mark.asyncio
+async def test_a_resume_refuses_a_clock_it_cant_put_where_the_checkpoint_had_it(monkeypatch):
+    saved = {"env_id": "py9", "deploy_step_id": "deploy", "clock": {"armed": True, "virtual_time": "2023-04-12T15:00:00Z"}}
+    no_set_time = Clocked(ops=("state",))
+    with pytest.raises(StepContextError, match="can't set it there"):
+        await cp.restore_clock(TaskStepContext(deployed_envs=[no_set_time]), "talk", saved)
+    armed_now = Clocked()
+    with pytest.raises(StepContextError, match="wasn't armed at the checkpoint"):
+        await cp.restore_clock(TaskStepContext(deployed_envs=[armed_now]), "talk", {**saved, "clock": {"armed": False}})
+    assert await cp.restore_clock(TaskStepContext(deployed_envs=[Clocked(armed=False)]), "talk",
+                                  {**saved, "clock": {"armed": False}}) is None
+    assert await cp.restore_clock(TaskStepContext(deployed_envs=[Clocked(ops=())]), "talk", {**saved, "clock": None}) is None
+
+
 def test_the_clock_rate_comes_from_the_clock_state_else_the_runs_sync():
     class Deployed:
         env_id = "py9"
@@ -259,60 +537,213 @@ def test_the_clock_rate_comes_from_the_clock_state_else_the_runs_sync():
     assert cp.clock_rate(TaskStepContext(), Deployed(), {}) == 1.0
 
 
-def test_exports_compare_equal_whatever_order_their_rows_and_zip_members_are_in():
-    import io
-    import zipfile
+# ---- which services a checkpoint exports ---------------------------------------------------------------------------
+class _Universe:
+    def __init__(self, names):
+        self._artifacts = [SimpleNamespace(environment_name=name, id=f"art-{name}") for name in names]
 
-    def zipped(members: dict) -> bytes:
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as z:
-            for name, data in members.items():
-                z.writestr(name, data)
-        return buffer.getvalue()
-
-    rows = [{"id": 1, "title": "alpha"}, {"id": 2, "title": "beta"}]
-    same = zipped({"docs.json": json.dumps({"docs": rows}), "meta.json": "{}"})
-    reordered = zipped({"meta.json": "{}", "docs.json": json.dumps({"docs": rows[::-1]})})
-    assert cp._data_difference("gdocs.zip", same, reordered) is None
-    changed = zipped({"docs.json": json.dumps({"docs": [rows[0], {"id": 2, "title": "gamma"}]}), "meta.json": "{}"})
-    assert "beta" in cp._data_difference("gdocs.zip", same, changed)
-    assert cp._data_difference("x.json", b'{"a": [1]}', b'{"a": [1, 2]}') == "/a: 1 vs 2 rows"
+    def get_environment_artifacts(self):
+        return self._artifacts
 
 
+def _multi_env_world(monkeypatch, changed_rows):
+    """A multi env of two MCP servers on its database (gdocs, gdrive), one it never loaded (fresh), the website browser,
+    and a computer on a sandbox of its own (desktop); whose changelog shows ``changed_rows``. What snapshot_env_state
+    was asked to export, and which artifacts it was given to reuse."""
+    calls = []
+    env = SimpleNamespace(id="py9", version=1, mcp_server_envs=[SimpleNamespace(environment_name=n)
+                                                                for n in ("gdocs", "gdrive", "fresh")],
+                          website_envs=[])
+    servers = [BackingServer("gdocs"), BackingServer("gdrive"), BackingServer("fresh"), BackingServer("playwright"),
+               BackingServer("desktop", record=SimpleNamespace())]
+
+    async def backing_servers(deployed, gateway, e, timeout=10):
+        return servers
+
+    async def read_changes(deployed, after_id):
+        return [{"id": i + 1, "schema_name": name} for i, name in enumerate(changed_rows)], after_id + len(changed_rows)
+
+    async def snapshot_env_state(**kw):
+        calls.append((set(kw["only"]), sorted(a.environment_name for a in kw["reuse"])))
+        return EnvSnapshotResult(environment_universe_artifact_id="cp-u", environment_universe_artifact_version=2,
+                                 environments_snapshotted=sorted(kw["only"] | {a.environment_name for a in kw["reuse"]}),
+                                 total=5)
+
+    monkeypatch.setattr(legacy_protocol, "backing_servers", backing_servers)
+    monkeypatch.setattr(cp, "read_changes", read_changes)
+    monkeypatch.setattr(cp, "clock_state", lambda deployed: _noop())
+    monkeypatch.setattr(Env, "get", staticmethod(lambda env_id, version=None: env))
+    monkeypatch.setattr(SnapshotEnvTaskStep, "snapshot_env_state", staticmethod(snapshot_env_state))
+    monkeypatch.setattr(SnapshotEnvTaskStep, "_resolve_loaded_universe_ref", staticmethod(lambda d: ("py9-s2", 5)))
+    monkeypatch.setattr(EnvironmentUniverseArtifact, "get", staticmethod(
+        lambda id, version=None: _Universe(["gdocs", "gdrive", "playwright", "desktop"])))
+    return SimpleNamespace(env_id="py9", env_version=1, metadata={"deploy_step_id": "deploy"}), calls
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_exports_every_service_whose_changes_the_changelog_doesnt_show(monkeypatch):
+    deployed, calls = _multi_env_world(monkeypatch, ["gdocs"])
+    ctx = TaskStepContext(instance_id="ti-1")
+
+    entry = await cp.save_env(ctx, deployed, "talk", "cp/", 0)
+
+    # gdrive's changes all show in the changelog, which shows none since the universe loaded, so its artifact is taken
+    # from there; the computer, the website browser and a server the env never loaded (no changelog triggers) are
+    # exported whatever the changelog says, and gdocs, which it shows changed.
+    assert calls == [({"gdocs", "fresh", "playwright", "desktop"}, ["gdrive"])]
+    assert entry["reused"] == ["gdrive"] and entry["exported"] == ["desktop", "fresh", "gdocs", "playwright"]
+    assert entry["exported_services"] == ["desktop", "fresh", "gdocs", "playwright"]
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_exports_everything_when_the_changelog_names_a_service_it_doesnt_know(monkeypatch):
+    deployed, calls = _multi_env_world(monkeypatch, ["gdocs", "unknown_schema"])
+    await cp.save_env(TaskStepContext(instance_id="ti-1"), deployed, "talk", "cp/", 0)
+    assert calls == [({"gdocs", "gdrive", "fresh", "playwright", "desktop"}, [])]
+
+
+# ---- comparing exports ---------------------------------------------------------------------------------------------
+def _zipped(members: dict) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        for name, data in members.items():
+            z.writestr(name, data)
+    return buffer.getvalue()
+
+
+def _universe(uid: str, services: dict) -> tuple[str, int]:
+    """A universe ``uid`` of ``services``: each a {path: bytes} file tree, or (filename, bytes) for one exported file."""
+    environments = []
+    for name, files in services.items():
+        if isinstance(files, tuple):
+            filename, data = files
+            file = FileArtifact.put_bytes(f"{uid}-{name}-file", description=name, filename=filename, content=data)
+            environments.append(EnvironmentArtifact.put(id=f"{uid}-{name}", environment_name=name, file_artifact=file))
+        else:
+            refs = {path: FileArtifact.put_bytes(f"{uid}-{name}-{i}", description=path, filename=path.rsplit("/")[-1],
+                                                 content=data) for i, (path, data) in enumerate(files.items())}
+            environments.append(EnvironmentArtifact.put(id=f"{uid}-{name}", environment_name=name,
+                                                        file_artifacts=refs))
+    universe = EnvironmentUniverseArtifact.put(id=uid, environment_artifacts=environments)
+    return universe.id, universe.version
+
+
+def test_exports_compare_by_path_so_a_file_at_another_path_is_a_difference():
+    before = _universe("cmp-a", {"desktop": {"Downloads/a.txt": b"same bytes"}})
+    after = _universe("cmp-b", {"desktop": {"Downloads/b.txt": b"same bytes"}})
+    assert cp.compare_universes(before, after) == {
+        "desktop": "files ['Downloads/a.txt'] only in the checkpoint, ['Downloads/b.txt'] only in the restored env"}
+    same = _universe("cmp-c", {"desktop": {"Downloads/a.txt": b"same bytes"}})
+    assert cp.compare_universes(before, same) == {}
+
+
+def test_exports_compare_equal_across_a_generated_file_name_zip_timestamps_and_row_order_and_nothing_else():
+    rows = [{"id": 1, "name": "general"}, {"id": 2, "name": "random"}]
+    zip_a = _zipped({"channels.json": json.dumps(rows), "data.json": "{}"})
+    zip_b = _zipped({"channels.json": json.dumps(rows[::-1]), "data.json": "{}"})
+    before = _universe("cmp-d", {"gdrive": ("gdrive-ay7fi20m.zip", zip_a), "contacts": ("contacts-6186gkne.json", b"[1]")})
+    after = _universe("cmp-e", {"gdrive": ("gdrive-jcrga_7o.zip", zip_b), "contacts": ("contacts-ietvposg.json", b"[1]")})
+    assert cp.compare_universes(before, after) == {}
+    # A key that held nothing and is now gone, a folder entry, or a value changed, is a difference.
+    emptied = _universe("cmp-f", {"gdrive": ("gdrive-aaaaaaaa.zip", _zipped({"channels.json": json.dumps(rows),
+                                                                              "data.json": '{"groups": []}'})),
+                                  "contacts": ("contacts-bbbbbbbb.json", b"[1]")})
+    assert cp.compare_universes(before, emptied) == {"gdrive": "gdrive.zip: data.json: /groups only in the restored env"}
+    foldered = _universe("cmp-g", {"gdrive": ("gdrive.zip", _zipped({"root/": "", "channels.json": json.dumps(rows),
+                                                                      "data.json": "{}"})),
+                                   "contacts": ("contacts.json", b"[1]")})
+    assert cp.compare_universes(before, foldered) == {"gdrive": "gdrive.zip: members ['root/'] in one export only"}
+    changed = _universe("cmp-h", {"gdrive": ("gdrive.zip", zip_a), "contacts": ("contacts.json", b"[2]")})
+    assert cp.compare_universes(before, changed, {"contacts"}) == {"contacts": "contacts.json: [0]: '1' vs '2'"}
+
+
+def test_exports_are_compared_from_files_on_disk_member_by_member_never_whole_in_memory(monkeypatch):
+    big = {f"root/file-{i}.bin": bytes([i % 251]) * 4096 for i in range(64)}
+    before = _universe("cmp-i", {"gdrive": ("gdrive-aaaaaaaa.zip", _zipped({**big, "data.json": "[1, 2]"}))})
+    after = _universe("cmp-j", {"gdrive": ("gdrive-bbbbbbbb.zip", _zipped({**big, "data.json": "[2, 1]"}))})
+    read = []
+    real_read = zipfile.ZipFile.read
+
+    def tracked_read(self, name, pwd=None):
+        read.append(name)
+        return real_read(self, name, pwd)
+
+    def whole_file(self):
+        raise AssertionError("a file was read whole into memory")
+
+    monkeypatch.setattr(FileArtifact, "load", whole_file)
+    monkeypatch.setattr(zipfile.ZipFile, "read", tracked_read)
+
+    assert cp.compare_universes(before, after) == {}
+    assert read == ["data.json", "data.json"]   # only the member whose bytes differ, once from each export
+
+
+@pytest.mark.asyncio
+async def test_a_resume_check_exports_the_conversations_services_again_and_tries_a_failed_export_once_more(monkeypatch):
+    checkpoint = _universe("chk-a", {"gdocs": ("gdocs.zip", _zipped({"data.json": "[1]"})), "slack": {"a.json": b"[]"}})
+    restored = _universe("chk-b", {"gdocs": ("gdocs.zip", _zipped({"data.json": "[1]"}))})
+    asked = []
+
+    async def snapshot_env_state(**kw):
+        asked.append((kw["only"], kw["reuse"]))
+        if len(asked) == 1:
+            raise RuntimeError("1/1 services were not exported: export-state request failed (ReadTimeout)")
+        return EnvSnapshotResult(environment_universe_artifact_id=restored[0],
+                                 environment_universe_artifact_version=restored[1],
+                                 environments_snapshotted=["gdocs"], total=1)
+
+    monkeypatch.setattr(SnapshotEnvTaskStep, "snapshot_env_state", staticmethod(snapshot_env_state))
+    monkeypatch.setattr(Env, "get", staticmethod(lambda env_id, version=None: SimpleNamespace(id=env_id)))
+    deployed = Clocked(ops=())
+    deployed.env_version = 1
+    saved = {"env_id": "py9", "deploy_step_id": "deploy", "exported_services": ["gdocs"],
+             "universe": {"id": checkpoint[0], "version": checkpoint[1]}}
+
+    check = await cp.verify_env(TaskStepContext(instance_id="ti-2", deployed_envs=[deployed]), "talk", saved)
+
+    # Only what the conversation exported is exported and compared; slack came unchanged from the loaded universe.
+    assert asked == [({"gdocs"}, [])] * 2
+    assert check["checked"] and check["equal"] and check["compared"] == ["gdocs"]
+
+
+# ---- the CLI -------------------------------------------------------------------------------------------------------
 def _stored_checkpoint(**record) -> str:
     body = {"format": cp.FORMAT, "task_id": "t", "task_version": 3, "step_id": "talk", "turn": 2, "segment": 0,
-            "instance_id": "ti-1", "agent_model": "claude-haiku-4-5", "env_changes_segments": {"py9": []},
-            "context": {"metadata": {"user_overrides": {"user_model": "sim-a", "judge_model": "j"},
+            "instance_id": "ti-1", "agent_model": None, "env_changes_segments": {"py9": []},
+            "models": {"solver": {"agent": "solver", "model": "claude-haiku-4-5"},
+                       "user_sim": {"agent": "hannah", "model": "sim-a"}},
+            "pins": {"agent": {"claude-code-cli": 61}, "env": {"py9": 9}},
+            "context": {"metadata": {"user_overrides": {"user_model": "sim-a", "judge_model": "j",
+                                                        "litellm_base_url": "llm.test",
+                                                        "pins": {"env": {"py9": 8}}},
                                      "seed": {"name": "s"}}}, **record}
     return get_config().get_object_store().put("cp/turn-0002/checkpoint.json", json.dumps(body).encode(),
                                                allow_overwrite=True)
 
 
-def test_task_run_resumes_with_the_checkpoints_version_model_overrides_and_seed_and_refuses_others():
-    import click
-
-    run_cli = importlib.import_module("agent_env.cli.task.run")
-
+def test_task_run_resumes_with_the_checkpoints_version_overrides_pins_and_seed_and_refuses_other_models():
     url = _stored_checkpoint()
     got = run_cli._checkpoint_to_resume(url, "t", None, None)
-    assert (got["task_version"], got["agent_model"], got["seed"]) == (3, "claude-haiku-4-5", {"name": "s"})
-    assert got["user_overrides"] == {"user_model": "sim-a", "judge_model": "j"}
+    assert (got["task_version"], got["agent_model"], got["seed"]) == (3, None, {"name": "s"})
+    # The dead run's overrides but its endpoint, which a checkpoint keeps as its host; what it read, pinned, its own
+    # pins first.
+    assert got["user_overrides"] == {"user_model": "sim-a", "judge_model": "j",
+                                     "pins": {"env": {"py9": 8}, "agent": {"claude-code-cli": 61}}}
     assert got["resume"] == {"checkpoint_url": url, "step_id": "talk", "turn": 2, "from_instance_id": "ti-1",
                              "segment": 1, "env_changes": {"py9": []}}
+    assert run_cli._checkpoint_to_resume(url, "t", None, "claude-haiku-4-5")["agent_model"] == "claude-haiku-4-5"
     for args, why in ((("other", None, None), "task 't'"), (("t", 4, None), "version 3"),
-                      (("t", None, "claude-opus-5-5"), "solver ran")):
+                      (("t", None, "claude-opus-5-5"), "solver ran 'claude-haiku-4-5'")):
         with pytest.raises(click.ClickException, match=why):
             run_cli._checkpoint_to_resume(url, *args)
     with pytest.raises(click.ClickException, match="user sim ran"):
         run_cli._check_resumed_models(got, {"user_model": "sim-b"})
     run_cli._check_resumed_models(got, {"user_model": "sim-a"})
+    with pytest.raises(click.ClickException, match="not a conversation checkpoint this agent-env reads"):
+        run_cli._checkpoint_to_resume(_stored_checkpoint(format="agentenv-conversation-checkpoint/1"), "t", None, None)
 
 
-def test_task_run_refuses_to_resume_a_conversation_after_another_one():
-    import click
-
-    run_cli = importlib.import_module("agent_env.cli.task.run")
-
+def test_task_run_refuses_to_resume_a_conversation_after_another_one_or_a_task_that_registers_triggers():
     class Step:
         def __init__(self, id, type):
             self.id, self.type = id, type
@@ -326,34 +757,17 @@ def test_task_run_refuses_to_resume_a_conversation_after_another_one():
     with pytest.raises(click.ClickException, match="no step"):
         run_cli._check_resumable(Task(), "gone")
     run_cli._check_resumable(Task(), "first")
+    Task.steps = [Step("env", "deploy_env"), Step("triggers", "register_env_triggers"), Step("first", "prompt_agent")]
+    with pytest.raises(click.ClickException, match=r"registers triggers \(\['triggers'\]\)"):
+        run_cli._check_resumable(Task(), "first")
 
 
-@pytest.mark.asyncio
-async def test_a_checkpoint_interval_skips_boundaries_too_soon_after_the_last_checkpoint(monkeypatch):
-    Peers(monkeypatch, {AGENT: [text("one"), text("two"), text("three")],
-                        USER: [said("reply", "again"), said("done", "thanks")]})
-    sessions = Sessions(monkeypatch)
-    ctx = await _context(monkeypatch)
-    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 3600}
-
-    await _hooked_step().execute(ctx)
-
-    assert sessions.saved == []   # every boundary came within the hour since the conversation started
-    assert cp.CHECKPOINTS_KEY not in ctx.metadata
-
-
-def test_exports_compare_equal_without_folder_entries_or_keys_that_hold_nothing():
-    import io
-    import zipfile
-
-    def zipped(members: dict) -> bytes:
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as z:
-            for name, data in members.items():
-                z.writestr(name, data)
-        return buffer.getvalue()
-
-    plain = zipped({"root/a.txt": "x", "data.json": json.dumps({"rows": [1], "groups": []})})
-    foldered = zipped({"root/": "", "root/a.txt": "x", "data.json": json.dumps({"rows": [1]})})
-    assert cp._data_difference("svc.zip", plain, foldered) is None
-    assert cp._data_difference("svc.zip", plain, zipped({"root/a.txt": "y", "data.json": "{}"})) is not None
+def test_a_checkpoint_pins_the_env_and_agent_versions_the_run_read_at_their_latest():
+    with recording() as reads:
+        reads.add(Read(EntityKind.AGENT, "claude-code-cli", None, 61))
+        reads.add(Read(EntityKind.ENV, "py9", 9, 9))                   # asked by version: nothing to pin
+        reads.add(Read(EntityKind.ENV, "default-db", None, 4))
+        reads.add(Read(EntityKind.ARTIFACT, "ti-1__snapshot", None, 2))  # an artifact: a run writes its own
+        reads.add(Read(EntityKind.AGENT, "bundled", None, 1, alias=True))
+        assert cp.run_pins() == {"agent": {"claude-code-cli": 61}, "env": {"default-db": 4}}
+    assert cp.run_pins() == {}

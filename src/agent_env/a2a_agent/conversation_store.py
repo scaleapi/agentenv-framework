@@ -370,6 +370,26 @@ def reopen(conversation_id: str) -> Optional[dict]:
     return _end_working_tasks(conversation_id, "active")
 
 
+def rewind(conversation_id: str, messages: int, a2a_tasks: int, task_instance_id: str) -> Optional[dict]:
+    """Keep only the first ``messages`` messages and ``a2a_tasks`` a2a_tasks, as the conversation stood when a turn
+    checkpoint was written, and set it `active` for ``task_instance_id``, the run that resumes it: the turns an
+    earlier run had after the checkpoint are dropped, as the resume runs them again. Both arrays only grow, and every
+    a2a_task before a turn boundary had ended, so what is kept is what was there. Returns the post-update doc, or None
+    if not found; raises ValueError when it holds fewer than that, which is no conversation the checkpoint saw."""
+    now = datetime.now(timezone.utc)
+
+    def _mutate(doc: dict) -> UpdateSpec:
+        held, tasks = doc.get("messages", []), doc.get("a2a_tasks", [])
+        if len(held) < messages or len(tasks) < a2a_tasks:
+            raise ValueError(f"conversation {conversation_id} holds {len(held)} messages and {len(tasks)} a2a_tasks, "
+                             f"fewer than the {messages} and {a2a_tasks} it held at the checkpoint")
+        return UpdateSpec(set={"messages": held[:messages], "a2a_tasks": tasks[:a2a_tasks], "status": "active",
+                               "pending": False, "task_instance_id": task_instance_id, "updated_at_utc": now})
+
+    return compare_and_swap(_doc_store(), _COLLECTION_NAME, Filter.of(conversation_id=conversation_id), _mutate,
+                            counter_field=_REV)
+
+
 def list_pending(limit: int = 50) -> list[dict]:
     """Return active conversations awaiting a user reply, most-recently-updated first.
 

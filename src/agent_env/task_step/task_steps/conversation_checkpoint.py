@@ -1,42 +1,30 @@
 """prompt_agent's turn checkpoints, and the resume of a conversation from one.
 
-A run that dies hours into a long conversation (a rate limit that outlasts the agent's retries, a sandbox that stops
-answering, a provider that stops the run) would otherwise start again from turn 1. With checkpoints on (the run's
-``user_overrides.checkpoint_turns``, set by ``agent-env task run --checkpoint-turns``, or the step's own
-``checkpoint_turns``), prompt_agent writes one at every turn boundary, after the user side answered and right before
-the next message goes to the agent, so nothing it holds is still changing:
+With checkpoints on (``user_overrides.checkpoint_turns``, ``agent-env task run --checkpoint-turns``, or the step's
+``checkpoint_turns``), prompt_agent writes one at a turn boundary, once the user side answered and before the next
+message goes to the agent: each agent's snapshot/v1 session, each deployed env's state (an export into one versioned
+EnvironmentUniverseArtifact per run and env, with its clock, held still while the checkpoint is written, and its
+changelog rows since the last checkpoint), the models the conversation runs, and the step's own records and state.
+``checkpoint.json`` is written last, so a checkpoint whose record exists is whole; a checkpoint that fails is recorded
+in ``metadata["conversation_checkpoints"]`` and never fails the conversation.
 
-- the agent's session, and the user sim's when the user side is an agent agent-env deployed: each agent's snapshot/v1
-  ``save`` (its transcript and workspace), written below the checkpoint's own prefix in the object store, not
-  registered as an artifact;
-- each deployed env's state, exported through the same data plane ``snapshot_env`` reads into one versioned
-  EnvironmentUniverseArtifact per run and env (a version per checkpoint), with the env's clock state and the
-  changelog rows (changes/v1) written since the last checkpoint;
-- what the step holds in memory: the turn count, the message the agent is sent next, the per-turn trajectory urls
-  and prompt parts so far, the user side's history (and the built-in user sim's reads), the usage so far, and the
-  whole run context, whose metadata holds what post-turn hooks recorded (their state: a milestone gate reads its own
-  records) and every other record the step made.
-
-``checkpoint.json`` is written last, so a checkpoint whose record exists is whole. A checkpoint that fails is logged
-and recorded in ``metadata["conversation_checkpoints"]``; it never fails the conversation.
-
-A resume (``agent-env task run --resume-from``) runs the task from its first step on fresh sandboxes, as any run, with
-``metadata["conversation_resume"]`` naming the checkpoint. The checkpointed prompt_agent step then, before it sends
-anything: loads each env's checkpoint universe into the fresh env (a load resets each service to the exported state,
-ids and all) and sets its clock to the checkpoint's virtual time and rate; loads each agent's snapshot under the
-context id it had; puts back the step's records; and goes on at the next turn with the same message the dead run was
-about to send. Turns up to the checkpoint are kept as they were and never sent again; a turn the dead run had started
-after it is dropped, its env writes and agent work with it, and run again from the checkpoint. The PromptResponse it
-records is the whole conversation, so verifiers grade the run as one.
+A resume (``agent-env task run --resume-from``) runs the task again on fresh sandboxes. The checkpointed step, before
+it sends anything, loads each env's checkpoint universe, exports the env again and refuses to go on unless it equals
+the checkpoint, loads each agent's session under its context id, puts back its records, sets each env's clock to the
+checkpoint's time, and goes on with the message the dead run was about to send. Anything it can't restore, it refuses.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -55,41 +43,65 @@ from agent_env.a2a_agent.object_transfer import (
     snapshot_save_call,
 )
 from agent_env.a2a_agent.staging import transfer_store
+from agent_env.artifact import EnvironmentUniverseArtifact
+from agent_env.config.model import RUN_ENDPOINT_OVERRIDES, without_credentials
+from agent_env.entity.pins import reads_so_far
+from agent_env.entity.refs import EntityKind
+from agent_env.env import legacy_protocol
+from agent_env.env.env import Env, gateway_url_of
 from agent_env.env.gateway.constants import CHANGES_PAGE_MAX, EXT_CLOCK_URI
 from agent_env.store import get_config
 from agent_env.store.ids import derive_id
-from agent_env.task_step.context import DeployedAgent, TaskStepContext
+from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext, strip_redacted_keys
+from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
+from agent_env.task_step.task_steps.snapshot_env import (  # noqa: F401 - joined_changes re-exported
+    RESUME_KEY, SnapshotEnvTaskStep, _changes_route, joined_changes, segment_of,
+)
+from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
 
 logger = logging.getLogger(__name__)
 
-FORMAT = "agentenv-conversation-checkpoint/1"
+FORMAT = "agentenv-conversation-checkpoint/2"
 #: The run override (and the step field) that turns checkpoints on.
 CHECKPOINT_OVERRIDE = "checkpoint_turns"
 #: The run override that spaces checkpoints out: a turn boundary less than this many seconds after the last checkpoint
 #: (or the start of the conversation) is skipped; 0 checkpoints every boundary.
 INTERVAL_OVERRIDE = "checkpoint_min_interval_seconds"
-#: Its default: a checkpoint re-exports each service whose data changed, which takes minutes on a large one (a 6 GB
-#: drive took 4-10 minutes), so by default a run checkpoints at most every 15 minutes, and a failure costs at most
-#: about that much conversation and the turn it was in.
+#: A checkpoint re-exports each service whose data changed, minutes on a large one (a 6 GB drive took 4-10), so by
+#: default a run checkpoints at most every 15 minutes.
 INTERVAL_DEFAULT_SECONDS = 900.0
-#: Where a resumed run names the checkpoint it goes on from (set by ``task run --resume-from``).
-RESUME_KEY = "conversation_resume"
 #: Where each step records its latest checkpoint, or why the last one failed.
 CHECKPOINTS_KEY = "conversation_checkpoints"
 #: Where a resumed step records each resume it is made of, oldest first.
 RESUMED_KEY = "conversation_resumed"
 CHECKPOINT_FILE = "checkpoint.json"
+#: The steps whose state lives in the gateway or an agent's memory, out of any export: a run that has them registers
+#: triggers that would start over, and fire again, in a resumed run.
+TRIGGER_REGISTRATIONS = ("env_trigger_registrations", "agent_trigger_registrations")
 _KEY_DIR = "conversation_checkpoints"
-_TURN_DIR = re.compile(r"/turn-(\d+)/" + re.escape(CHECKPOINT_FILE) + "$")
-#: Metadata keys keyed by step id that the step's resume does not carry over from the checkpoint: what the fresh
-#: run's own steps record again (models, endpoints, conversation ids, prescriptions), what is carried another way
-#: (usage, checkpoints, resumes) and what describes sandboxes that are gone.
+# Each execution of a step writes its checkpoints below an attempt folder of its own, named so the latest sorts last.
+_CHECKPOINT_KEY = re.compile(r"/(attempt-\d{8}T\d{12}Z-[0-9a-f]{6})/turn-(\d+)/" + re.escape(CHECKPOINT_FILE) + "$")
+# Metadata keys keyed by step id a resume doesn't carry over: what the fresh run's steps record again, what is carried
+# another way, and what describes sandboxes that are gone.
 _NOT_CARRIED = frozenset({
     "models", "model_endpoints", "a2a_conversations", "trajectory_formats", "step_usage", CHECKPOINTS_KEY, RESUMED_KEY,
     "env_trigger_state", "agent_trigger_state", "server_fault_logs", "agent_loaded_snapshots",
 })
 _ENV_EXPORT_TIMEOUT_SECONDS = 1800  # a large service (a 6 GB drive) can take minutes to export
 _CHANGES_TIMEOUT_SECONDS = 120
+_CLOCK_TIMEOUT_SECONDS = 30
+# A JSON file or zip member that differs byte for byte is parsed to compare its rows only up to this size.
+_JSON_COMPARE_MAX_BYTES = 256 * 1024 * 1024
+# What mkstemp adds to the name of a service's one exported file (snapshot_env's ``<service>-XXXXXXXX.<ext>``).
+_GENERATED_NAME = re.compile(r"^(?P<stem>.+)-[a-z0-9_]{8}(?P<ext>\.[^./]+)?$")
+
+
+class CheckpointNotFound(RuntimeError):
+    pass
+
+
+class ClockThawError(RuntimeError):
+    """A clock a checkpoint held still couldn't be set going again: the conversation can't go on at a stopped time."""
 
 
 def enabled(context: TaskStepContext, step_value: Optional[bool]) -> bool:
@@ -104,14 +116,27 @@ def enabled(context: TaskStepContext, step_value: Optional[bool]) -> bool:
 
 
 def verifies(context: TaskStepContext) -> bool:
-    """Whether a resume exports each restored env again to check it against its checkpoint (``conversation_resume``'s
-    ``verify_env``, on unless set false): one more export per env, once per resume."""
+    """Whether a resume exports each restored env again and refuses to go on unless it equals its checkpoint
+    (``conversation_resume``'s ``verify_env``, on unless set false)."""
     return (context.metadata.get(RESUME_KEY) or {}).get("verify_env", True) is not False
 
 
+def registered_triggers(context: TaskStepContext) -> list[str]:
+    """The trigger registrations the run made, which a checkpoint can't keep."""
+    return [name for name in TRIGGER_REGISTRATIONS if context.metadata.get(name)]
+
+
 def run_prefix_key(instance_id: str, step_id: str) -> str:
-    """The object key below which a run's checkpoints of a step are written, one ``turn-NNNN/`` each."""
+    """The object key below which a run's checkpoints of a step are written."""
     return f"{get_config().get_artifact_key_prefix()}{_KEY_DIR}/instance_id={instance_id}/{step_id}/"
+
+
+def new_attempt() -> str:
+    return f"attempt-{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}Z-{uuid.uuid4().hex[:6]}"
+
+
+def checkpoint_key(instance_id: str, step_id: str, attempt: str, turn: int) -> str:
+    return f"{run_prefix_key(instance_id, step_id)}{attempt}/turn-{turn:04d}/"
 
 
 def env_key(deployed) -> str:
@@ -124,40 +149,43 @@ def now_utc() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _safe_name(key: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "-", key)
+
+
 # ---- reading a checkpoint -----------------------------------------------------------------------------------------
-class CheckpointNotFound(RuntimeError):
-    pass
-
-
 def read_json(object_url: str) -> dict:
-    data = get_config().get_object_store_at(object_url).get(object_url)
-    return json.loads(data)
+    return json.loads(get_config().get_object_store_at(object_url).get(object_url))
+
+
+def _latest(urls: list[str]) -> Optional[str]:
+    """The checkpoint of ``urls`` written last: the latest attempt's, and of it the latest turn."""
+    found = [(m.group(1), int(m.group(2)), url) for url in urls if (m := _CHECKPOINT_KEY.search("/" + url.lstrip("/")))]
+    return max(found)[2] if found else None
 
 
 def latest_in(instance_id: str, step_id: Optional[str] = None) -> str:
     """The object url of the latest whole checkpoint a run instance wrote (of ``step_id``, else of any step)."""
     store = get_config().get_object_store()
     base = f"{get_config().get_artifact_key_prefix()}{_KEY_DIR}/instance_id={instance_id}/"
-    keys = store.list(base + (f"{step_id}/" if step_id else ""))
-    found = [(int(m.group(1)), key) for key in keys if (m := _TURN_DIR.search("/" + key.lstrip("/")))]
-    if not found:
+    key = _latest(store.list(base + (f"{step_id}/" if step_id else "")))
+    if key is None:
         raise CheckpointNotFound(f"run instance {instance_id!r} wrote no checkpoint below {store.object_url(base)}")
-    return store.object_url(max(found)[1])
+    return store.object_url(key)
 
 
 def resolve(reference: str) -> str:
-    """The object url of the checkpoint ``reference`` names: a checkpoint.json url; a run's context JSON, or the output
-    folder ``task run`` wrote it to, whose ``metadata.conversation_checkpoints`` names it (else the run's instance id
-    does); or a run instance id, whose latest checkpoint it is."""
+    """The object url of the checkpoint ``reference`` names: a checkpoint.json url, or a prefix holding checkpoints
+    (the latest); a run's context JSON, or the output folder ``task run`` wrote it to, whose
+    ``metadata.conversation_checkpoints`` names it (else the run's instance id does); or a run instance id (its
+    latest)."""
     if "://" in reference:
         if reference.rstrip("/").endswith(CHECKPOINT_FILE):
             return reference
-        store = get_config().get_object_store_at(reference)
-        keys = store.list_at(reference.rstrip("/") + "/")
-        found = [(int(m.group(1)), url) for url in keys if (m := _TURN_DIR.search(url))]
-        if not found:
+        url = _latest(get_config().get_object_store_at(reference).list_at(reference.rstrip("/") + "/"))
+        if url is None:
             raise CheckpointNotFound(f"no checkpoint below {reference}")
-        return max(found)[1]
+        return url
     path = Path(reference)
     if path.is_dir():
         contexts = sorted(p for p in path.glob("*.json") if p.is_file() and _is_context(p))
@@ -170,10 +198,10 @@ def resolve(reference: str) -> str:
         raw = json.loads(path.read_text())
         context = raw.get("context", raw)
         metadata = context.get("metadata") or {}
-        recorded = [entry for entry in (metadata.get(CHECKPOINTS_KEY) or {}).values()
+        recorded = [entry["object_url"] for entry in (metadata.get(CHECKPOINTS_KEY) or {}).values()
                     if isinstance(entry, dict) and entry.get("object_url")]
         if recorded:
-            return max(recorded, key=lambda entry: entry.get("turn") or 0)["object_url"]
+            return _latest(recorded) or recorded[-1]
         instance_id = context.get("instance_id") or metadata.get("instance_id")
         if not instance_id:
             raise CheckpointNotFound(f"{reference} names no checkpoint and no run instance")
@@ -188,6 +216,56 @@ def _is_context(path: Path) -> bool:
         return False
     context = raw.get("context", raw) if isinstance(raw, dict) else None
     return isinstance(context, dict) and "metadata" in context and "prompt_responses" in context
+
+
+def saved_metadata(metadata: dict) -> dict:
+    """The run's metadata as a checkpoint keeps it: without secrets (``strip_redacted_keys``) or a URL's credentials,
+    an endpoint override kept as its host (``without_credentials``)."""
+    return without_credentials(strip_redacted_keys(copy.deepcopy(metadata)))
+
+
+def inherited_overrides(record: dict) -> dict:
+    """The dead run's overrides a resume runs with, unless its own command sets them: all but the endpoints, which a
+    checkpoint keeps only as their hosts."""
+    overrides = ((record.get("context") or {}).get("metadata") or {}).get("user_overrides") or {}
+    return {key: value for key, value in overrides.items() if key not in RUN_ENDPOINT_OVERRIDES}
+
+
+def run_pins() -> dict[str, dict[str, int]]:
+    """The version of each env and agent the run read at its latest so far, as ``user_overrides["pins"]`` takes them,
+    so a resume deploys the env and agent builds the dead run did. Artifacts aren't pinned: a task names the ones it
+    loads, and a run writes others under ids a later read takes at their latest."""
+    pins: dict[str, dict[str, int]] = {}
+    for read in reads_so_far():
+        if read.asked is None and not read.alias and read.kind in (EntityKind.ENV, EntityKind.AGENT):
+            pins.setdefault(str(read.kind), {}).setdefault(read.id, read.version)
+    return pins
+
+
+def model_mismatches(saved: dict, now: dict) -> list[str]:
+    """What differs between the models (and their settings) a conversation ran and those a resume would run it on."""
+    out = []
+    for role in sorted(set(saved) | set(now)):
+        before, after = saved.get(role) or {}, now.get(role) or {}
+        for key in sorted(set(before) | set(after)):
+            if before.get(key) != after.get(key):
+                out.append(f"{role} {key}: {before.get(key)!r} in the conversation, {after.get(key)!r} now")
+    return out
+
+
+#: The agent config fields that change what a conversation's agent does: a resume must send each the same.
+_RUN_SETTINGS = ("model", "effort", "harness", "max_turns", "max_thinking_tokens", "max_output_tokens", "context_window",
+                 "output_format")
+
+
+def run_settings(config: dict) -> dict:
+    """What a conversation records of the config an agent was sent (``negotiate_agent_config``'s fields): its run
+    settings, and digests of its system prompt and model params, which may be long."""
+    out = {key: config[key] for key in _RUN_SETTINGS if config.get(key) is not None}
+    for key in ("system_prompt", "model_params"):
+        if config.get(key):
+            out[f"{key}_sha256"] = hashlib.sha256(json.dumps(config[key], sort_keys=True, default=str).encode()).hexdigest()
+    return out
 
 
 # ---- agents --------------------------------------------------------------------------------------------------------
@@ -243,21 +321,106 @@ async def load_agent(agent: DeployedAgent, url: str, saved: dict) -> str:
     return answer.context_id
 
 
-# ---- envs ----------------------------------------------------------------------------------------------------------
+# ---- clocks --------------------------------------------------------------------------------------------------------
 async def clock_state(deployed) -> Optional[dict]:
+    """The env's clock state; None for an env that keeps no clock. Raises when it keeps one it can't report."""
     if not deployed.supports(EXT_CLOCK_URI, "state"):
         return None
-    try:
-        return await deployed.invoke(EXT_CLOCK_URI, "state", timeout=15)
-    except Exception as e:  # noqa: BLE001 - recorded, not fatal: a checkpoint without a clock still restores state
-        logger.warning(f"checkpoint: clock state of env '{deployed.env_id}' unreadable: {e}")
+    state = await deployed.invoke(EXT_CLOCK_URI, "state", timeout=_CLOCK_TIMEOUT_SECONDS)
+    return {k: v for k, v in state.items() if k not in ("followers", "env_get_time_url")}
+
+
+async def freeze_clock(deployed) -> Optional[float]:
+    """Hold the env's clock still (clock/v1 set_rate 0, which keeps its time and its triggers' marks) while a checkpoint
+    is written, so writing it takes no time on the env's clock; the rate to set it going again at, or None when it was
+    unarmed, already still, or can't be held."""
+    if not deployed.supports(EXT_CLOCK_URI, "set_rate"):
         return None
+    state = await clock_state(deployed) or {}
+    rate = state.get("virtual_seconds_per_real_second")
+    if not state.get("armed") or not isinstance(rate, (int, float)) or rate <= 0:
+        return None
+    await deployed.invoke(EXT_CLOCK_URI, "set_rate", {"virtual_seconds_per_real_second": 0},
+                          timeout=_CLOCK_TIMEOUT_SECONDS)
+    return float(rate)
 
 
+async def thaw_clocks(frozen: dict[str, tuple[Any, float]]) -> None:
+    """Set each clock ``freeze_clock`` held going again at its rate, trying each three times; raises ClockThawError
+    naming those that stayed still."""
+    stuck = []
+    for key, (deployed, rate) in frozen.items():
+        for attempt in range(3):
+            try:
+                await deployed.invoke(EXT_CLOCK_URI, "set_rate", {"virtual_seconds_per_real_second": rate},
+                                      timeout=_CLOCK_TIMEOUT_SECONDS)
+                break
+            except Exception as e:  # noqa: BLE001 - tried again, then raised
+                logger.warning(f"checkpoint: setting env '{key}'s clock going again failed (try {attempt + 1}): {e}")
+                await asyncio.sleep(2 * attempt + 1)
+        else:
+            stuck.append(key)
+    if stuck:
+        raise ClockThawError(f"the clocks of envs {stuck} were held still for a checkpoint and couldn't be set going "
+                             "again; the conversation can't go on at a stopped time")
+
+
+def clock_rate(context: TaskStepContext, deployed, clock: dict) -> float:
+    """The clock's rate at the checkpoint: as its state reports it, else as the run's last sync_env_clock set it."""
+    for key in ("virtual_seconds_per_real_second", "rate"):
+        if isinstance(clock.get(key), (int, float)):
+            return float(clock[key])
+    configured = _clock_configurations(context, deployed)
+    return float(configured[-1].get("virtual_seconds_per_real_second", 1.0)) if configured else 1.0
+
+
+def _clock_configurations(context: TaskStepContext, deployed) -> list[dict]:
+    step = (deployed.metadata or {}).get("deploy_step_id")
+    return [c for c in context.metadata.get("clock_configurations") or []
+            if c.get("env_id") == deployed.env_id and (not step or c.get("deploy_step_id") in (None, step))]
+
+
+async def restore_clock(context: TaskStepContext, step_id: str, saved: dict) -> Optional[dict]:
+    """The env's clock back at the checkpoint's virtual time and rate, its servers following it again; run last in a
+    resume, so the time a restore takes doesn't pass on the env's clock. None for a clock that wasn't armed then and
+    isn't now; raises when the fresh env can't be put where the checkpoint's clock was."""
+    deployed = find_deployed(context, saved)
+    clock = saved.get("clock")
+    if clock is None:
+        return None
+    if clock.get("armed"):
+        if not clock.get("virtual_time") or not deployed.supports(EXT_CLOCK_URI, "set_time"):
+            raise StepContextError(f"resume: env '{saved['env_id']}'s clock was armed at the checkpoint, and this run "
+                                   "can't set it there")
+        return await resync_clock(context, step_id, deployed, clock)
+    if ((await clock_state(deployed)) or {}).get("armed"):
+        raise StepContextError(f"resume: env '{saved['env_id']}'s clock wasn't armed at the checkpoint, and this run "
+                               "armed it")
+    return None
+
+
+async def resync_clock(context: TaskStepContext, step_id: str, deployed, clock: dict) -> dict:
+    """Arm the env's clock at the checkpoint's virtual time and rate, and have its servers (and agents, as the run's
+    own sync had them) follow it again, as the run's sync_env_clock did: a load resets the servers it loads, so they
+    must be told to follow the clock again, or they answer real time. What the sync was given."""
+    configured = _clock_configurations(context, deployed)
+    last = configured[-1] if configured else {}
+    sync = SyncEnvClockTaskStep(
+        id=f"{step_id}--resume-clock", version=None, env_id=deployed.env_id,
+        env_step_id=(deployed.metadata or {}).get("deploy_step_id"),
+        virtual_time=clock["virtual_time"], virtual_seconds_per_real_second=clock_rate(context, deployed, clock),
+        # the run's own sync already refused a server it needed to follow; one that doesn't follow is left alone
+        tolerate_missing_sync_time=True,
+        timezone=clock.get("time_zone") or last.get("timezone"),
+        agent_clock=bool(last.get("agent_clock")), require_agent_clock=bool(last.get("require_agent_clock")))
+    await sync.execute(context)
+    return {"virtual_time": clock["virtual_time"], "virtual_seconds_per_real_second": sync.virtual_seconds_per_real_second,
+            **({"time_zone": sync.timezone} if sync.timezone else {})}
+
+
+# ---- envs ----------------------------------------------------------------------------------------------------------
 async def read_changes(deployed, after_id: int) -> tuple[list[dict], int]:
     """The env's changelog rows (changes/v1) after ``after_id``, oldest first, and the last row's id."""
-    from agent_env.task_step.task_steps.snapshot_env import _changes_route
-
     method, url = _changes_route(deployed, None)
     headers = deployed.control_headers_for(url)
     rows: list[dict] = []
@@ -275,21 +438,28 @@ async def read_changes(deployed, after_id: int) -> tuple[list[dict], int]:
     return rows, after_id
 
 
-async def save_env(context: TaskStepContext, deployed, step_id: str, prefix_key: str, last_change_id: int,
-                   base: Optional[tuple[str, Optional[int]]] = None, exported_before: Optional[set[str]] = None) -> dict:
-    """One deployed env at a checkpoint: its state in a new version of the run's checkpoint universe, its clock state,
-    and its changelog rows since ``last_change_id``. Only the services whose changelog moved since ``base`` (the last
-    checkpoint's universe, else the universe the env loaded) are exported again; the universe takes every other
-    service's artifact from ``base``, whose state it still is. Without a readable changelog or a base, every service
-    is exported."""
-    from agent_env.artifact import EnvironmentUniverseArtifact
-    from agent_env.env.env import Env, gateway_url_of
-    from agent_env.task_step.task_steps.snapshot_env import SnapshotEnvTaskStep
+def changelog_tracked(env, servers: list, loaded: set[str]) -> set[str]:
+    """The services whose every change the env's changelog shows: those a gateway fronts with a schema in its database
+    (``legacy_protocol.definition_servers``: a multi env's MCP servers and websites, a website env's site, an env's one
+    MCP server), whose changelog triggers a load installed (``loaded``). A computer, an app on one, the website
+    browser, or a service the env never loaded keeps changes no changelog row shows, so a checkpoint exports it
+    every time."""
+    db_clients = {(server.environment_name, server.mcp) for server in legacy_protocol.definition_servers(env)}
+    return {server.environment_name for server in servers
+            if server.record is None and (server.environment_name, server.mcp) in db_clients
+            and server.environment_name in loaded}
 
+
+async def save_env(context: TaskStepContext, deployed, step_id: str, prefix_key: str, last_change_id: int,
+                   base: Optional[tuple[str, Optional[int]]] = None, exported_before: Optional[set[str]] = None, *,
+                   clock: Optional[dict] = None) -> dict:
+    """One deployed env at a checkpoint: its state in a new version of the run's checkpoint universe, its ``clock``,
+    and its changelog rows since ``last_change_id``. A service is exported again unless the changelog shows its every
+    change (``changelog_tracked``) and shows none since ``base`` (the last checkpoint's universe, else the universe
+    the env loaded), whose artifact for it the universe then takes. Without a readable changelog every service is
+    exported."""
     key = env_key(deployed)
     instance = context.instance_id or context.metadata.get("instance_id") or f"adhoc-{uuid.uuid4().hex[:12]}"
-    snapshot_id = derive_id(instance, f"checkpoint-{step_id}-{re.sub(r'[^A-Za-z0-9_.-]', '-', key)}")
-    clock = await clock_state(deployed)
     entry: dict[str, Any] = {"env_id": deployed.env_id, "deploy_step_id": (deployed.metadata or {}).get("deploy_step_id"),
                              "clock": clock}
     changed: Optional[set[str]] = None
@@ -299,7 +469,7 @@ async def save_env(context: TaskStepContext, deployed, step_id: str, prefix_key:
         if rows:
             data = "".join(json.dumps(row, default=str) + "\n" for row in rows).encode()
             changes_url = await asyncio.to_thread(get_config().get_object_store().put,
-                                                  f"{prefix_key}env-{re.sub(r'[^A-Za-z0-9_.-]', '-', key)}-changes.jsonl",
+                                                  f"{prefix_key}env-{_safe_name(key)}-changes.jsonl",
                                                   data, content_type="application/jsonl")
         entry["changes"] = {"object_url": changes_url, "count": len(rows), "after_id": last_change_id, "last_id": last}
         schemas = {row.get("schema_name") for row in rows}
@@ -307,30 +477,39 @@ async def save_env(context: TaskStepContext, deployed, step_id: str, prefix_key:
     except Exception as e:  # noqa: BLE001 - without the changelog every service is exported
         logger.warning(f"checkpoint: changelog of env '{deployed.env_id}' unreadable, exporting every service: {e}")
         entry["changes"] = {"error": f"{type(e).__name__}: {str(e)[:200]}", "last_id": last_change_id}
-    base = base or SnapshotEnvTaskStep._resolve_loaded_universe_ref(deployed)
-    reuse = None
-    if changed is not None and base is not None:
+    env = await asyncio.to_thread(Env.get, deployed.env_id, deployed.env_version)
+    gateway = gateway_url_of(deployed)
+    servers = SnapshotEnvTaskStep._snapshot_servers(await legacy_protocol.backing_servers(deployed, gateway, env), env)
+    names = {server.environment_name for server in servers}
+    reusable: dict[str, Any] = {}
+    loaded_ref = SnapshotEnvTaskStep._resolve_loaded_universe_ref(deployed)
+    base = base or loaded_ref
+    if changed is not None and changed <= names and base is not None and loaded_ref is not None:
         try:
-            reuse = await asyncio.to_thread(
+            loaded = {a.environment_name for a in await asyncio.to_thread(
+                lambda: EnvironmentUniverseArtifact.get(loaded_ref[0], version=loaded_ref[1]).get_environment_artifacts())}
+            previous = await asyncio.to_thread(
                 lambda: EnvironmentUniverseArtifact.get(base[0], version=base[1]).get_environment_artifacts())
         except Exception as e:  # noqa: BLE001 - exporting everything is always right, only slower
-            logger.warning(f"checkpoint: base universe {base} of env '{deployed.env_id}' unreadable: {e}")
-    if reuse is not None and not changed <= {a.environment_name for a in reuse}:
-        reuse = None   # a schema the base doesn't name: the services aren't its environments one to one
-    env = await asyncio.to_thread(Env.get, deployed.env_id, deployed.env_version)
+            logger.warning(f"checkpoint: universes {loaded_ref} / {base} of env '{deployed.env_id}' unreadable: {e}")
+        else:
+            tracked = changelog_tracked(env, servers, loaded) - changed
+            reusable = {a.environment_name: a for a in previous if a.environment_name in tracked}
+    export = names - set(reusable)
     result = await SnapshotEnvTaskStep.snapshot_env_state(
-        env=env, gateway_url=gateway_url_of(deployed), snapshot_id=snapshot_id, deployed=deployed,
-        export_timeout_seconds=_ENV_EXPORT_TIMEOUT_SECONDS,
-        only=changed if reuse is not None else None, reuse=reuse)
+        env=env, gateway_url=gateway, deployed=deployed, export_timeout_seconds=_ENV_EXPORT_TIMEOUT_SECONDS,
+        snapshot_id=derive_id(instance, f"checkpoint-{step_id}-{_safe_name(key)}"),
+        only=export, reuse=list(reusable.values()))
+    snapshotted = set(result.environments_snapshotted)
     entry["universe"] = {"id": result.environment_universe_artifact_id,
                          "version": result.environment_universe_artifact_version,
                          "services": result.environments_snapshotted}
-    entry["exported"] = sorted(changed) if reuse is not None else "all"
-    entry["base"] = list(base) if reuse is not None else None
-    # Every service whose artifact in this universe is an export of this conversation's env (this checkpoint's or an
-    # earlier one's), as against one taken unchanged from the universe the run loaded: what a resume's check compares.
-    entry["exported_services"] = sorted((exported_before or set()) | changed) if reuse is not None \
-        else sorted(result.environments_snapshotted)
+    entry["exported"] = sorted(export & snapshotted)
+    entry["reused"] = sorted(reusable)
+    entry["base"] = list(base) if reusable else None
+    # Each service whose artifact in this universe is an export of this conversation's env, this checkpoint's or an
+    # earlier one's, as against one taken unchanged from the universe the run loaded: what a resume compares.
+    entry["exported_services"] = sorted((snapshotted - set(reusable)) | ((exported_before or set()) & set(reusable)))
     return entry
 
 
@@ -341,16 +520,14 @@ def find_deployed(context: TaskStepContext, saved: dict):
         named = [d for d in candidates if (d.metadata or {}).get("deploy_step_id") == saved["deploy_step_id"]]
         candidates = named or candidates
     if len(candidates) != 1:
-        raise RuntimeError(f"resume: the run has {len(candidates)} deployments of env '{saved['env_id']}' to restore "
-                           "its checkpoint into, not one")
+        raise StepContextError(f"resume: the run has {len(candidates)} deployments of env '{saved['env_id']}' to "
+                               "restore its checkpoint into, not one")
     return candidates[0]
 
 
 async def restore_env(context: TaskStepContext, step_id: str, saved: dict) -> dict:
     """Load a checkpoint's universe into the fresh env: each service reset to the exported state, ids and all. What
     was restored; its clock is set by ``restore_clock``."""
-    from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
-
     deployed = find_deployed(context, saved)
     universe = saved["universe"]
     load = LoadArtifactTaskStep(id=f"{step_id}--resume-load", version=None, env_id=deployed.env_id,
@@ -360,132 +537,159 @@ async def restore_env(context: TaskStepContext, step_id: str, saved: dict) -> di
     return {"env_id": deployed.env_id, "universe": universe, "clock": None}
 
 
-async def restore_clock(context: TaskStepContext, step_id: str, saved: dict) -> Optional[dict]:
-    """The env's clock back at the checkpoint's virtual time and rate, its servers following it again; run last in a
-    resume, right before the first message, so the time a restore takes doesn't pass on the env's clock. None when the
-    checkpoint's clock wasn't armed."""
-    deployed = find_deployed(context, saved)
-    clock = saved.get("clock") or {}
-    if clock.get("armed") and clock.get("virtual_time") and deployed.supports(EXT_CLOCK_URI, "set_time"):
-        return await resync_clock(context, step_id, deployed, clock)
-    return None
-
-
 async def verify_env(context: TaskStepContext, step_id: str, saved: dict) -> dict:
-    """Export the restored env again and compare it, service by service, with the checkpoint's export: what a resume
-    records of whether the env it goes on with is the env the conversation left. Never raises."""
-    from agent_env.env.env import Env, gateway_url_of
-    from agent_env.task_step.task_steps.snapshot_env import SnapshotEnvTaskStep
+    """Export the restored env again and compare it, service by service, with the checkpoint's export: whether the env
+    a resume goes on with is the env the conversation left. A service the checkpoint took unchanged from the universe
+    the run loaded is loaded from that same artifact again and isn't compared. A check that fails (an export that
+    timed out, say) is tried once more. Never raises; the caller refuses a check that failed or found a difference."""
+    exported = saved.get("exported_services")
+    only = set(exported) if isinstance(exported, list) else None
+    if only is not None and not only:
+        return {"checked": True, "equal": True, "differences": {}, "compared": [],
+                "not_compared": "every service was loaded from the universe the run started from, unchanged"}
+    instance = context.instance_id or context.metadata.get("instance_id") or f"adhoc-{uuid.uuid4().hex[:12]}"
+    for attempt in range(2):
+        try:
+            deployed = find_deployed(context, saved)
+            env = await asyncio.to_thread(Env.get, deployed.env_id, deployed.env_version)
+            result = await SnapshotEnvTaskStep.snapshot_env_state(
+                env=env, gateway_url=gateway_url_of(deployed), deployed=deployed, only=only, reuse=[],
+                snapshot_id=derive_id(instance, f"resume-check-{step_id}-{_safe_name(env_key(deployed))}"),
+                export_timeout_seconds=_ENV_EXPORT_TIMEOUT_SECONDS)
+            differences = await asyncio.to_thread(
+                compare_universes, (saved["universe"]["id"], saved["universe"]["version"]),
+                (result.environment_universe_artifact_id, result.environment_universe_artifact_version), only)
+        except Exception as e:  # noqa: BLE001 - tried again, then recorded; the caller refuses to go on
+            logger.warning(f"resume: couldn't check the restored env '{saved.get('env_id')}' against its checkpoint "
+                           f"(try {attempt + 1}): {e}")
+            error = f"{type(e).__name__}: {str(e)[:300]}"
+            continue
+        return {"checked": True, "equal": not differences, "differences": differences,
+                "compared": sorted(only) if only is not None else "all",
+                "restored_export": {"id": result.environment_universe_artifact_id,
+                                    "version": result.environment_universe_artifact_version}}
+    return {"checked": False, "error": error}
 
-    try:
-        deployed = find_deployed(context, saved)
-        instance = context.instance_id or context.metadata.get("instance_id") or f"adhoc-{uuid.uuid4().hex[:12]}"
-        env = await asyncio.to_thread(Env.get, deployed.env_id, deployed.env_version)
-        exported = saved.get("exported_services")
-        only = set(exported) if isinstance(exported, list) else None
-        if only is not None and not only:
-            return {"checked": True, "equal": True, "differences": {}, "compared": [],
-                    "not_compared": "every service was loaded from the universe the run started from, unchanged"}
-        result = await SnapshotEnvTaskStep.snapshot_env_state(
-            env=env, gateway_url=gateway_url_of(deployed), deployed=deployed, only=only, reuse=[] if only else None,
-            snapshot_id=derive_id(instance, f"resume-check-{step_id}-{re.sub(r'[^A-Za-z0-9_.-]', '-', env_key(deployed))}"),
-            export_timeout_seconds=_ENV_EXPORT_TIMEOUT_SECONDS)
-        differences = await asyncio.to_thread(
-            compare_universes, (saved["universe"]["id"], saved["universe"]["version"]),
-            (result.environment_universe_artifact_id, result.environment_universe_artifact_version), only)
-    except Exception as e:  # noqa: BLE001 - a check that couldn't run says so; the restore itself already succeeded
-        logger.warning(f"resume: couldn't check the restored env '{saved.get('env_id')}' against its checkpoint: {e}")
-        return {"checked": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
-    if differences:
-        logger.warning(f"resume: the restored env '{saved['env_id']}' differs from its checkpoint: {differences}")
-    return {"checked": True, "equal": not differences, "differences": differences,
-            "compared": sorted(only) if only is not None else "all",
-            **({"not_compared": "taken unchanged from the universe the run started from, and loaded from that same "
-                                "artifact again"} if only is not None else {}),
-            "restored_export": {"id": result.environment_universe_artifact_id,
-                                "version": result.environment_universe_artifact_version}}
 
-
+# ---- comparing exports ---------------------------------------------------------------------------------------------
 def compare_universes(before: tuple[str, Optional[int]], after: tuple[str, Optional[int]],
                       only: Optional[set[str]] = None) -> dict[str, str]:
-    """Each service (of ``only``, else all) whose exported state differs between two universes, with how: {} when every
-    service's files hold the same data (a zip member by member, its folders left out; a JSON file as parsed JSON, an
-    empty list, object or null the same as an absent key; any other file byte for byte)."""
-    from agent_env.artifact import EnvironmentUniverseArtifact
+    """Each service (of ``only``, else all) whose exported state differs between two universes, with how; {} when
+    each holds the same files at the same paths with the same data. One service, one file, one zip member at a time,
+    each file streamed to a temporary file and removed once compared, so memory stays bounded by the largest JSON
+    file or member that differs byte for byte (up to ``_JSON_COMPARE_MAX_BYTES``).
 
-    def files(ref: tuple[str, Optional[int]]) -> dict[str, dict[str, bytes]]:
-        universe = EnvironmentUniverseArtifact.get(ref[0], version=ref[1])
-        return {e.environment_name: {path: f.load() for path, f in e.get_file_artifacts().items()}
-                for e in universe.get_environment_artifacts() if only is None or e.environment_name in only}
-
-    left, right = files(before), files(after)
+    What two exports of the same state may differ in, as real ones did: the generated name of a service's one file
+    (``gdrive-ay7fi20m.zip`` against ``gdrive-jcrga_7o.zip``), a zip's own bytes (its members' timestamps), and the
+    order of a JSON file's rows (slack's ``channels.json``). Everything else must match: each path, each zip member's
+    name and its CRC-32 and size, or its rows."""
+    left, right = _environments(before, only), _environments(after, only)
     out: dict[str, str] = {}
     for name in sorted(set(left) | set(right)):
         if name not in left or name not in right:
             out[name] = "only in the " + ("checkpoint" if name in left else "restored env")
             continue
-        a, b = left[name], right[name]
-        if [_ext(p) for p in sorted(a)] != [_ext(p) for p in sorted(b)]:
-            out[name] = f"files {sorted(a)} vs {sorted(b)}"
+        a, b = _files_by_path(left[name]), _files_by_path(right[name])
+        if set(a) != set(b):
+            out[name] = (f"files {sorted(set(a) - set(b))[:10]} only in the checkpoint, "
+                         f"{sorted(set(b) - set(a))[:10]} only in the restored env")
             continue
-        for (pa, da), (_, db) in zip(sorted(a.items()), sorted(b.items())):
-            why = _data_difference(pa, da, db)
+        for path in sorted(a):
+            why = _file_difference(path, a[path], b[path])
             if why:
-                out[name] = why
+                out[name] = f"{path}: {why}"
                 break
     return out
 
 
-def _ext(path: str) -> str:
-    return path.rsplit(".", 1)[-1].lower() if "." in path else ""
+def _environments(ref: tuple[str, Optional[int]], only: Optional[set[str]]) -> dict:
+    universe = EnvironmentUniverseArtifact.get(ref[0], version=ref[1])
+    return {e.environment_name: e for e in universe.get_environment_artifacts()
+            if only is None or e.environment_name in only}
 
 
-def _data_difference(path: str, a: bytes, b: bytes) -> Optional[str]:
-    import io
-    import zipfile
+def _files_by_path(environment) -> dict:
+    """The environment's files by path, the generated name of a service's one exported file put back to
+    ``<service>.<ext>``."""
+    files = environment.get_file_artifacts()
+    if environment.file_artifact_refs is None and len(files) == 1:
+        (path, file), = files.items()
+        m = _GENERATED_NAME.match(path)
+        if m and m["stem"] == environment.environment_name:
+            return {f"{m['stem']}{m['ext'] or ''}": file}
+    return files
 
-    if a == b:
+
+def _file_difference(path: str, a, b) -> Optional[str]:
+    if a.object_url == b.object_url or (a.sha256 and a.sha256 == b.sha256):
         return None
-    if _ext(path) == "zip":
-        with zipfile.ZipFile(io.BytesIO(a)) as za, zipfile.ZipFile(io.BytesIO(b)) as zb:
-            names_a = sorted(n for n in za.namelist() if not n.endswith("/"))
-            names_b = sorted(n for n in zb.namelist() if not n.endswith("/"))
-            if names_a != names_b:
-                return f"members {sorted(set(names_a) ^ set(names_b))[:10]} in one export only"
-            for member in names_a:
-                why = _data_difference(member, za.read(member), zb.read(member))
-                if why:
-                    return f"{member}: {why}"
+    with tempfile.TemporaryDirectory(prefix="resume-check-") as folder:
+        pa, pb = os.path.join(folder, "a"), os.path.join(folder, "b")
+        for file, local in ((a, pa), (b, pb)):
+            get_config().get_object_store_at(file.object_url).download_to_file(file.object_url, local)
+        if _sha256(pa) == _sha256(pb):
+            return None
+        if zipfile.is_zipfile(pa) and zipfile.is_zipfile(pb):
+            return _zip_difference(pa, pb)
+        sizes = (os.path.getsize(pa), os.path.getsize(pb))
+        if _is_json(path) and max(sizes) <= _JSON_COMPARE_MAX_BYTES:
+            return _json_difference(path, Path(pa).read_bytes(), Path(pb).read_bytes())
+        return f"{sizes[0]} vs {sizes[1]} bytes differ"
+
+
+def _sha256(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _is_json(path: str) -> bool:
+    return path.lower().endswith((".json", ".jsonl", ".ndjson"))
+
+
+def _zip_difference(pa: str, pb: str) -> Optional[str]:
+    with zipfile.ZipFile(pa) as za, zipfile.ZipFile(pb) as zb:
+        ia, ib = {i.filename: i for i in za.infolist()}, {i.filename: i for i in zb.infolist()}
+        if set(ia) != set(ib):
+            return f"members {sorted(set(ia) ^ set(ib))[:10]} in one export only"
+        for name in sorted(ia):
+            x, y = ia[name], ib[name]
+            if x.CRC == y.CRC and x.file_size == y.file_size:
+                continue
+            if _is_json(name) and max(x.file_size, y.file_size) <= _JSON_COMPARE_MAX_BYTES:
+                why = _json_difference(name, za.read(name), zb.read(name))
+                if why is None:
+                    continue
+                return f"{name}: {why}"
+            return f"{name}: {x.file_size} vs {y.file_size} bytes, CRC-32 {x.CRC:08x} vs {y.CRC:08x}"
+    return None
+
+
+def _json_difference(path: str, a: bytes, b: bytes) -> Optional[str]:
+    """How two JSON (or JSON lines) files' data differ, rows in any order; None when they hold the same."""
+    try:
+        if path.lower().endswith(".json"):
+            left, right = json.loads(a), json.loads(b)
+        else:
+            left = [json.loads(line) for line in a.splitlines() if line.strip()]
+            right = [json.loads(line) for line in b.splitlines() if line.strip()]
+    except ValueError:
+        return f"{len(a)} vs {len(b)} bytes differ"
+    if _canonical(left) == _canonical(right):
         return None
-    if _ext(path) in ("json", "jsonl", "ndjson"):
-        try:
-            if _ext(path) == "json":
-                left, right = json.loads(a), json.loads(b)
-            else:
-                left = sorted(json.dumps(json.loads(x), sort_keys=True) for x in a.splitlines() if x.strip())
-                right = sorted(json.dumps(json.loads(x), sort_keys=True) for x in b.splitlines() if x.strip())
-            if _canonical(left) == _canonical(right):
-                return None
-            return _first_json_difference(left, right) or "parsed data differs"
-        except ValueError:
-            pass
-    return f"{len(a)} vs {len(b)} bytes differ"
+    return _first_json_difference(left, right) or "parsed data differs"
 
 
 def _canonical(value: Any) -> Any:
-    """``value`` with lists of rows put in one order, so an export that lists the same rows in another order compares
-    equal, and keys holding nothing (an empty list or object, null) left out."""
+    """``value`` with every list's items in one order, so the same rows listed in another order compare equal."""
     if isinstance(value, dict):
-        return {k: _canonical(v) for k, v in value.items() if v not in (None, [], {})}
+        return {k: _canonical(v) for k, v in value.items()}
     if isinstance(value, list):
-        items = [_canonical(v) for v in value]
-        return sorted(items, key=lambda v: json.dumps(v, sort_keys=True, default=str))
+        return sorted((_canonical(v) for v in value), key=lambda v: json.dumps(v, sort_keys=True, default=str))
     return value
 
 
 def _first_json_difference(a: Any, b: Any, where: str = "") -> Optional[str]:
     if isinstance(a, dict) and isinstance(b, dict):
-        a, b = ({k: v for k, v in d.items() if v not in (None, [], {})} for d in (a, b))
         for key in sorted(set(a) | set(b)):
             if key not in a or key not in b:
                 return f"{where}/{key} only in the {'checkpoint' if key in a else 'restored env'}"
@@ -507,39 +711,6 @@ def _first_json_difference(a: Any, b: Any, where: str = "") -> Optional[str]:
     return None if a == b else f"{where}: {str(a)[:80]!r} vs {str(b)[:80]!r}"
 
 
-async def resync_clock(context: TaskStepContext, step_id: str, deployed, clock: dict) -> dict:
-    """Arm the env's clock at the checkpoint's virtual time and rate, and have its servers (and agents, as the run's
-    own sync had them) follow it again, as the run's sync_env_clock did: a load resets the servers it loads, so they
-    must be told to follow the clock again, or they answer real time. What the sync was given."""
-    from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
-
-    step = (deployed.metadata or {}).get("deploy_step_id")
-    configured = [c for c in context.metadata.get("clock_configurations") or []
-                  if c.get("env_id") == deployed.env_id and (not step or c.get("deploy_step_id") in (None, step))]
-    last = configured[-1] if configured else {}
-    sync = SyncEnvClockTaskStep(
-        id=f"{step_id}--resume-clock", version=None, env_id=deployed.env_id, env_step_id=step,
-        virtual_time=clock["virtual_time"], virtual_seconds_per_real_second=clock_rate(context, deployed, clock),
-        # the run's own sync already refused a server it needed to follow; one that doesn't follow is left alone
-        tolerate_missing_sync_time=True,
-        timezone=clock.get("time_zone") or last.get("timezone"),
-        agent_clock=bool(last.get("agent_clock")), require_agent_clock=bool(last.get("require_agent_clock")))
-    await sync.execute(context)
-    return {"virtual_time": clock["virtual_time"], "virtual_seconds_per_real_second": sync.virtual_seconds_per_real_second,
-            **({"time_zone": sync.timezone} if sync.timezone else {})}
-
-
-def clock_rate(context: TaskStepContext, deployed, clock: dict) -> float:
-    """The clock's rate at the checkpoint: as its state reports it, else as the run's last sync_env_clock set it."""
-    for key in ("virtual_seconds_per_real_second", "rate"):
-        if isinstance(clock.get(key), (int, float)):
-            return float(clock[key])
-    step = (deployed.metadata or {}).get("deploy_step_id")
-    configured = [c for c in context.metadata.get("clock_configurations") or []
-                  if c.get("env_id") == deployed.env_id and (not step or c.get("deploy_step_id") in (None, step))]
-    return float(configured[-1].get("virtual_seconds_per_real_second", 1.0)) if configured else 1.0
-
-
 # ---- the step's records --------------------------------------------------------------------------------------------
 def carry_metadata(saved: dict, metadata: dict, step_id: str) -> list[str]:
     """Put back into the fresh run's ``metadata`` what the step recorded under its own id before the checkpoint (hook
@@ -553,56 +724,23 @@ def carry_metadata(saved: dict, metadata: dict, step_id: str) -> list[str]:
     return carried
 
 
-def joined_changes(metadata: dict, env_id: str) -> list[dict]:
-    """The changelog files a resumed run's envs held before it, for ``snapshot_env`` to put first in its record of
-    the run's changes; [] for a run that wasn't resumed."""
-    resume = metadata.get(RESUME_KEY) or {}
-    out: list[dict] = []
-    for key, files in (resume.get("env_changes") or {}).items():
-        if key.split("@", 1)[0] == env_id:
-            out.extend(files)
-    return out
-
-
-def segment_of(metadata: dict) -> int:
-    """This run's segment: 0 for a run that wasn't resumed, else one more than the run it was resumed from."""
-    return int((metadata.get(RESUME_KEY) or {}).get("segment") or 0)
-
-
 # ---- writing checkpoints -------------------------------------------------------------------------------------------
-def carry_forward(context: TaskStepContext, step_id: str, record: dict, source_url: str) -> Optional[str]:
-    """Store the checkpoint a run resumed from under the resumed run's own instance too, so a resume of this run (by
-    its instance id, its context JSON or its output folder) finds it even when this run dies before writing a
-    checkpoint of its own. Its objects stay where they are; the record names them. Never raises."""
-    instance = context.instance_id or context.metadata.get("instance_id")
-    if not instance:
-        return None
-    try:
-        key = f"{run_prefix_key(instance, step_id)}turn-{int(record['turn']):04d}/{CHECKPOINT_FILE}"
-        url = get_config().get_object_store().put(key, json.dumps({**record, "carried_from": source_url},
-                                                                  default=str).encode(),
-                                                  content_type="application/json", allow_overwrite=True)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"resume: couldn't store the checkpoint under this run's instance (continuing): {e}")
-        return None
-    context.metadata.setdefault(CHECKPOINTS_KEY, {})[step_id] = {
-        "turn": record["turn"], "object_url": url, "at": now_utc(), "instance_id": instance, "carried_from": source_url}
-    return url
-
-
-
 class Checkpointer:
-    """Writes a step's checkpoints, one per turn boundary. ``agents`` are the agents whose sessions a resume needs, each
-    as (agent, its A2A url, the context id of its session in this conversation). ``resumed`` is the checkpoint record
-    this run went on from, whose changelog files and resumes it carries forward."""
+    """Writes a step's checkpoints, one per turn boundary, below an attempt folder of its own. ``agents`` are the
+    agents whose sessions a resume needs, each as (agent, its A2A url, the context id of its session in this
+    conversation); ``models`` are the models and settings the conversation runs, which a resume must run too.
+    ``resumed`` is the checkpoint record this run went on from, whose changelog files and resumes it carries
+    forward."""
 
     def __init__(self, step_id: str, prompt_id: str, context: TaskStepContext,
-                 agents: list[tuple[DeployedAgent, str, str]], resumed: Optional[dict] = None) -> None:
+                 agents: list[tuple[DeployedAgent, str, str]], models: dict, resumed: Optional[dict] = None) -> None:
         self._step_id = step_id
         self._prompt_id = prompt_id
         self._context = context
         self._agents = agents
+        self._models = models
         self._instance = context.instance_id or context.metadata.get("instance_id") or f"adhoc-{uuid.uuid4().hex[:12]}"
+        self.attempt = new_attempt()
         self._segment = segment_of(context.metadata)
         # Each env's changelog files so far, oldest first, and where its changelog stood at the last checkpoint.
         self._segments: dict[str, list[dict]] = copy.deepcopy((resumed or {}).get("env_changes_segments") or {})
@@ -612,6 +750,7 @@ class Checkpointer:
         self._last_universe: dict[str, tuple[str, Optional[int]]] = {
             key: (e["universe"]["id"], e["universe"]["version"]) for key, e in saved_envs.items() if e.get("universe")}
         self._exported: dict[str, set[str]] = {key: set(e.get("exported_services") or []) for key, e in saved_envs.items()}
+        self._pins: dict = copy.deepcopy((resumed or {}).get("pins") or {})
         self._last_started: datetime = datetime.now(timezone.utc)   # the conversation's start, until a checkpoint
 
     def due(self) -> bool:
@@ -622,47 +761,70 @@ class Checkpointer:
         interval = INTERVAL_DEFAULT_SECONDS if interval is None else float(interval)
         return (datetime.now(timezone.utc) - self._last_started).total_seconds() >= interval
 
+    def pins(self) -> dict:
+        """What the run read so far, pinned, over the pins of the run it went on from."""
+        pins = copy.deepcopy(self._pins)
+        for kind, versions in run_pins().items():
+            for entity_id, version in versions.items():
+                pins.setdefault(kind, {}).setdefault(entity_id, version)
+        return pins
+
     async def save(self, turn: int, state: dict) -> Optional[str]:
-        """Write the checkpoint after ``turn`` completed turns; its url, or None when it failed (recorded, logged)."""
+        """Write the checkpoint after ``turn`` completed turns; its url, or None when it failed (recorded, logged).
+        Each env's clock is held still while it is written; one that can't be set going again raises ClockThawError,
+        which fails the conversation."""
         started = datetime.now(timezone.utc)
         self._last_started = started
-        prefix_key = f"{run_prefix_key(self._instance, self._step_id)}turn-{turn:04d}/"
+        prefix_key = checkpoint_key(self._instance, self._step_id, self.attempt, turn)
         store = get_config().get_object_store()
+        frozen: dict[str, tuple[Any, float]] = {}
         try:
-            agents = await asyncio.gather(*(
-                save_agent(agent, url, context_id, store.object_url(f"{prefix_key}agent-{agent.agent_name}/"))
-                for agent, url, context_id in self._agents))
-            envs: dict[str, dict] = {}
-            for deployed in self._context.deployed_envs:
-                key = env_key(deployed)
-                envs[key] = await save_env(self._context, deployed, self._step_id, prefix_key,
-                                           self._last_change_id.get(key, 0), self._last_universe.get(key),
-                                           self._exported.get(key))
-            segments = copy.deepcopy(self._segments)
-            for key, entry in envs.items():
-                changes = entry.get("changes") or {}
-                if changes.get("object_url"):
-                    segments.setdefault(key, []).append({"object_url": changes["object_url"], "segment": self._segment,
-                                                         "count": changes.get("count")})
-            record = {
-                "format": FORMAT, "created_at_utc": now_utc(), "instance_id": self._instance,
-                "task_id": self._context.metadata.get("task_id"),
-                "task_version": self._context.metadata.get("task_version"),
-                "step_id": self._step_id, "prompt_id": self._prompt_id, "turn": turn, "segment": self._segment,
-                "agent_model": self._context.agent_model,
-                "agents": {saved["agent_name"]: saved for saved in agents}, "envs": envs,
-                "env_changes_segments": segments,
-                "resumes": copy.deepcopy((self._context.metadata.get(RESUMED_KEY) or {}).get(self._step_id) or []),
-                "state": state, "context": self._context.to_safe_dict(),
-            }
-            url = await asyncio.to_thread(store.put, prefix_key + CHECKPOINT_FILE,
-                                          json.dumps(record, default=str).encode(), content_type="application/json")
-        except Exception as e:  # noqa: BLE001 - a checkpoint never fails the conversation
-            logger.warning(f"prompt_agent '{self._step_id}': checkpoint after turn {turn} failed (continuing): "
-                           f"{type(e).__name__}: {e}")
-            entry = self._context.metadata.setdefault(CHECKPOINTS_KEY, {}).setdefault(self._step_id, {})
-            entry["last_error"] = {"turn": turn, "error": f"{type(e).__name__}: {str(e)[:500]}", "at": now_utc()}
-            return None
+            try:
+                for deployed in self._context.deployed_envs:
+                    rate = await freeze_clock(deployed)
+                    if rate is not None:
+                        frozen[env_key(deployed)] = (deployed, rate)
+                agents = await asyncio.gather(*(
+                    save_agent(agent, url, context_id, store.object_url(f"{prefix_key}agent-{agent.agent_name}/"))
+                    for agent, url, context_id in self._agents))
+                envs: dict[str, dict] = {}
+                for deployed in self._context.deployed_envs:
+                    key = env_key(deployed)
+                    clock = await clock_state(deployed)
+                    if clock is not None and key in frozen:
+                        clock["virtual_seconds_per_real_second"] = frozen[key][1]
+                    envs[key] = await save_env(self._context, deployed, self._step_id, prefix_key,
+                                               self._last_change_id.get(key, 0), self._last_universe.get(key),
+                                               self._exported.get(key), clock=clock)
+                segments = copy.deepcopy(self._segments)
+                for key, entry in envs.items():
+                    changes = entry.get("changes") or {}
+                    if changes.get("object_url"):
+                        segments.setdefault(key, []).append({"object_url": changes["object_url"],
+                                                             "segment": self._segment, "count": changes.get("count")})
+                metadata = saved_metadata(self._context.metadata)
+                record = {
+                    "format": FORMAT, "created_at_utc": now_utc(), "instance_id": self._instance,
+                    "attempt": self.attempt, "task_id": self._context.metadata.get("task_id"),
+                    "task_version": self._context.metadata.get("task_version"),
+                    "step_id": self._step_id, "prompt_id": self._prompt_id, "turn": turn, "segment": self._segment,
+                    "models": self._models, "agent_model": self._context.agent_model, "pins": self.pins(),
+                    "agents": {saved["agent_name"]: saved for saved in agents}, "envs": envs,
+                    "env_changes_segments": segments,
+                    "resumes": copy.deepcopy((self._context.metadata.get(RESUMED_KEY) or {}).get(self._step_id) or []),
+                    "state": state, "context": {"instance_id": self._instance, "metadata": metadata},
+                }
+                url = await asyncio.to_thread(store.put, prefix_key + CHECKPOINT_FILE,
+                                              json.dumps(record, default=str).encode(),
+                                              content_type="application/json")
+            except Exception as e:  # noqa: BLE001 - a checkpoint never fails the conversation
+                logger.warning(f"prompt_agent '{self._step_id}': checkpoint after turn {turn} failed (continuing): "
+                               f"{type(e).__name__}: {e}")
+                entry = self._context.metadata.setdefault(CHECKPOINTS_KEY, {}).setdefault(self._step_id, {})
+                entry["last_error"] = {"turn": turn, "error": f"{type(e).__name__}: {str(e)[:500]}", "at": now_utc()}
+                return None
+        finally:
+            await thaw_clocks(frozen)
         for key, entry in envs.items():
             self._last_change_id[key] = int((entry.get("changes") or {}).get("last_id") or 0)
             self._last_universe[key] = (entry["universe"]["id"], entry["universe"]["version"])
@@ -672,4 +834,21 @@ class Checkpointer:
         self._context.metadata.setdefault(CHECKPOINTS_KEY, {})[self._step_id] = {
             "turn": turn, "object_url": url, "at": now_utc(), "seconds": seconds, "instance_id": self._instance}
         logger.info(f"prompt_agent '{self._step_id}': checkpoint after turn {turn} written in {seconds}s: {url}")
+        return url
+
+    def carry_forward(self, record: dict, source_url: str) -> Optional[str]:
+        """Store the checkpoint a run resumed from under the resumed run's own instance too, so a resume of this run
+        finds it even when this run dies before writing a checkpoint of its own. Its objects stay where they are; the
+        record names them. Never raises."""
+        try:
+            key = checkpoint_key(self._instance, self._step_id, self.attempt, int(record["turn"])) + CHECKPOINT_FILE
+            url = get_config().get_object_store().put(key, json.dumps({**record, "carried_from": source_url},
+                                                                      default=str).encode(),
+                                                      content_type="application/json")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"resume: couldn't store the checkpoint under this run's instance (continuing): {e}")
+            return None
+        self._context.metadata.setdefault(CHECKPOINTS_KEY, {})[self._step_id] = {
+            "turn": record["turn"], "object_url": url, "at": now_utc(), "instance_id": self._instance,
+            "carried_from": source_url}
         return url
