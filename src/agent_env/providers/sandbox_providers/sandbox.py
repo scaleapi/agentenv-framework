@@ -80,9 +80,9 @@ elif [[ $src == */. ]]; then
 else
   stage=$(mktemp -d)
   trap 'rm -rf "$stage"' EXIT
-  name=$(basename "$path")
+  name=$(basename -- "$path")
   ln "$src" "$stage/$name" 2>/dev/null || cp -a "$src" "$stage/$name"
-  tar -C "$stage" -cf - "$name" | docker exec -i -u 0 "$container" tar -xof - -C "$(dirname "$path")"
+  tar -C "$stage" -cf - "./$name" | docker exec -i -u 0 "$container" tar -xof - -C "$(dirname -- "$path")"
 fi
 if [[ $remove_source == 1 ]]; then rm -f "$src"; fi
 """

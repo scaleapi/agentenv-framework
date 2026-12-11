@@ -954,16 +954,16 @@ class _RunsDockerCp(_ArgsRecorder):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("remove_source", [False, True])
-async def test_a_file_copied_into_a_gvisor_container_lands_at_its_path(tmp_path, remove_source):
+@pytest.mark.parametrize("remove_source, name", [(False, "f1.bin"), (True, "f1.bin"), (False, "-seed.json")])
+async def test_a_file_copied_into_a_gvisor_container_lands_at_its_path(tmp_path, remove_source, name):
     sandbox = _RunsDockerCp(tmp_path, "runsc")
     (sandbox.root / "data docs").mkdir()
     source = tmp_path / "staged file"
     source.write_bytes(b"one\x00two")
 
-    await sandbox.docker_cp(str(source), "box:/data docs/f1.bin", remove_source=remove_source)
+    await sandbox.docker_cp(str(source), f"box:/data docs/{name}", remove_source=remove_source)
 
-    assert (sandbox.root / "data docs" / "f1.bin").read_bytes() == b"one\x00two"
+    assert (sandbox.root / "data docs" / name).read_bytes() == b"one\x00two"
     assert source.exists() is not remove_source
     assert not sandbox.cp_log.exists()
 
