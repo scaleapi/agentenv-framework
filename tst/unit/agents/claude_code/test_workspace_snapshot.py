@@ -344,3 +344,22 @@ def test_a_saved_conversation_holds_no_key_an_api_error_echoed(monkeypatch, tmp_
     saved = a2a_server._read_complete_session_jsonl(transcript).decode()
 
     assert key not in saved and "[redacted]" in saved and saved.startswith(f"{ok}\n")
+
+
+def test_a_loaded_session_keeps_its_task_list_under_the_session_id_the_load_gives_it(tmp_path):
+    state = tmp_path / ".claude"
+    (state / "tasks" / "old-session").mkdir(parents=True)
+    (state / "tasks" / "old-session" / "1.json").write_text('{"subject": "alpha"}')
+    (state / "tasks" / "other-session").mkdir()
+    (state / "todos").mkdir()
+    (state / "todos" / "old-session-agent-old-session.json").write_text("[]")
+    transcript = "\n".join(json.dumps({"sessionId": "old-session", "type": t}) for t in ("user", "assistant"))
+
+    assert a2a_server._session_ids(transcript + "\nnot json") == {"old-session"}
+    moved = a2a_server._rename_session_state(state, {"old-session"}, "new-session")
+
+    assert sorted(moved) == ["tasks/old-session", "todos/old-session-agent-old-session.json"]
+    assert json.loads((state / "tasks" / "new-session" / "1.json").read_text()) == {"subject": "alpha"}
+    assert (state / "todos" / "new-session-agent-new-session.json").exists()
+    assert not (state / "tasks" / "old-session").exists() and (state / "tasks" / "other-session").is_dir()
+    assert a2a_server._rename_session_state(state, {"../x", ""}, "new-session") == []

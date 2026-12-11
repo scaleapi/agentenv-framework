@@ -1127,6 +1127,9 @@ class PromptAgentTaskStep(TaskStep):
         missing = set(names) - set(record.get("agents") or {})
         if missing:
             raise StepContextError(f"prompt_agent '{self.id}': the checkpoint has no session of {sorted(missing)}")
+        # Last, so the minutes a restore takes don't pass on the env's clock before the first message.
+        for restored, saved in zip(restored_envs, (record.get("envs") or {}).values()):
+            restored["clock"] = await checkpoints.restore_clock(context, self.id, saved)
         carried = checkpoints.carry_metadata(saved_metadata, context.metadata, self.id)
         resume = context.metadata[checkpoints.RESUME_KEY]
         entry = {"from_instance_id": record.get("instance_id"), "checkpoint_url": resume["checkpoint_url"],

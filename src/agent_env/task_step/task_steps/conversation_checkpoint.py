@@ -66,8 +66,12 @@ FORMAT = "agentenv-conversation-checkpoint/1"
 #: The run override (and the step field) that turns checkpoints on.
 CHECKPOINT_OVERRIDE = "checkpoint_turns"
 #: The run override that spaces checkpoints out: a turn boundary less than this many seconds after the last checkpoint
-#: is skipped (0, the default, checkpoints every boundary). An env whose export takes minutes is checkpointed less often.
+#: (or the start of the conversation) is skipped; 0 checkpoints every boundary.
 INTERVAL_OVERRIDE = "checkpoint_min_interval_seconds"
+#: Its default: a checkpoint re-exports each service whose data changed, which takes minutes on a large one (a 6 GB
+#: drive took 4-10 minutes), so by default a run checkpoints at most every 15 minutes, and a failure costs at most
+#: about that much conversation and the turn it was in.
+INTERVAL_DEFAULT_SECONDS = 900.0
 #: Where a resumed run names the checkpoint it goes on from (set by ``task run --resume-from``).
 RESUME_KEY = "conversation_resume"
 #: Where each step records its latest checkpoint, or why the last one failed.
@@ -339,8 +343,8 @@ def find_deployed(context: TaskStepContext, saved: dict):
 
 
 async def restore_env(context: TaskStepContext, step_id: str, saved: dict) -> dict:
-    """Load a checkpoint's universe into the fresh env (each service reset to the exported state) and set its clock to
-    the checkpoint's virtual time and rate. What was restored."""
+    """Load a checkpoint's universe into the fresh env: each service reset to the exported state, ids and all. What
+    was restored; its clock is set by ``restore_clock``."""
     from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 
     deployed = find_deployed(context, saved)
@@ -349,16 +353,18 @@ async def restore_env(context: TaskStepContext, step_id: str, saved: dict) -> di
                                 env_step_id=(deployed.metadata or {}).get("deploy_step_id"),
                                 artifacts=[{"id": universe["id"], "version": universe["version"]}])
     await load.execute(context)
+    return {"env_id": deployed.env_id, "universe": universe, "clock": None}
+
+
+async def restore_clock(context: TaskStepContext, step_id: str, saved: dict) -> Optional[dict]:
+    """The env's clock back at the checkpoint's virtual time and rate, its servers following it again; run last in a
+    resume, right before the first message, so the time a restore takes doesn't pass on the env's clock. None when the
+    checkpoint's clock wasn't armed."""
+    deployed = find_deployed(context, saved)
     clock = saved.get("clock") or {}
-    restored = {"env_id": deployed.env_id, "universe": universe, "clock": None}
     if clock.get("armed") and clock.get("virtual_time") and deployed.supports(EXT_CLOCK_URI, "set_time"):
-        params: dict[str, Any] = {"virtual_time": clock["virtual_time"],
-                                  "virtual_seconds_per_real_second": clock_rate(context, deployed, clock)}
-        if clock.get("time_zone"):
-            params["time_zone"] = clock["time_zone"]
-        await deployed.invoke(EXT_CLOCK_URI, "set_time", params, timeout=30)
-        restored["clock"] = params
-    return restored
+        return await resync_clock(context, step_id, deployed, clock)
+    return None
 
 
 async def verify_env(context: TaskStepContext, step_id: str, saved: dict) -> dict:
@@ -485,6 +491,28 @@ def _first_json_difference(a: Any, b: Any, where: str = "") -> Optional[str]:
     return None if a == b else f"{where}: {str(a)[:80]!r} vs {str(b)[:80]!r}"
 
 
+async def resync_clock(context: TaskStepContext, step_id: str, deployed, clock: dict) -> dict:
+    """Arm the env's clock at the checkpoint's virtual time and rate, and have its servers (and agents, as the run's
+    own sync had them) follow it again, as the run's sync_env_clock did: a load resets the servers it loads, so they
+    must be told to follow the clock again, or they answer real time. What the sync was given."""
+    from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
+
+    step = (deployed.metadata or {}).get("deploy_step_id")
+    configured = [c for c in context.metadata.get("clock_configurations") or []
+                  if c.get("env_id") == deployed.env_id and (not step or c.get("deploy_step_id") in (None, step))]
+    last = configured[-1] if configured else {}
+    sync = SyncEnvClockTaskStep(
+        id=f"{step_id}--resume-clock", version=None, env_id=deployed.env_id, env_step_id=step,
+        virtual_time=clock["virtual_time"], virtual_seconds_per_real_second=clock_rate(context, deployed, clock),
+        # the run's own sync already refused a server it needed to follow; one that doesn't follow is left alone
+        tolerate_missing_sync_time=True,
+        timezone=clock.get("time_zone") or last.get("timezone"),
+        agent_clock=bool(last.get("agent_clock")), require_agent_clock=bool(last.get("require_agent_clock")))
+    await sync.execute(context)
+    return {"virtual_time": clock["virtual_time"], "virtual_seconds_per_real_second": sync.virtual_seconds_per_real_second,
+            **({"time_zone": sync.timezone} if sync.timezone else {})}
+
+
 def clock_rate(context: TaskStepContext, deployed, clock: dict) -> float:
     """The clock's rate at the checkpoint: as its state reports it, else as the run's last sync_env_clock set it."""
     for key in ("virtual_seconds_per_real_second", "rate"):
@@ -543,13 +571,15 @@ class Checkpointer:
         self._segments: dict[str, list[dict]] = copy.deepcopy((resumed or {}).get("env_changes_segments") or {})
         self._last_change_id: dict[str, int] = {}
         self._last_universe: dict[str, tuple[str, Optional[int]]] = {}
-        self._last_started: Optional[datetime] = None
+        self._last_started: datetime = datetime.now(timezone.utc)   # the conversation's start, until a checkpoint
 
     def due(self) -> bool:
-        """Whether this turn boundary is checkpointed: the run's ``checkpoint_min_interval_seconds`` (0 by default) has
-        passed since the last checkpoint, counted from its start."""
-        interval = float((self._context.metadata.get("user_overrides") or {}).get(INTERVAL_OVERRIDE) or 0)
-        return self._last_started is None or (datetime.now(timezone.utc) - self._last_started).total_seconds() >= interval
+        """Whether this turn boundary is checkpointed: the run's ``checkpoint_min_interval_seconds``
+        (``INTERVAL_DEFAULT_SECONDS`` when unset) has passed since the last checkpoint started, or since the
+        conversation (or its resume) started."""
+        interval = (self._context.metadata.get("user_overrides") or {}).get(INTERVAL_OVERRIDE)
+        interval = INTERVAL_DEFAULT_SECONDS if interval is None else float(interval)
+        return (datetime.now(timezone.utc) - self._last_started).total_seconds() >= interval
 
     async def save(self, turn: int, state: dict) -> Optional[str]:
         """Write the checkpoint after ``turn`` completed turns; its url, or None when it failed (recorded, logged)."""

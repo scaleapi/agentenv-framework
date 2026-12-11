@@ -78,7 +78,7 @@ async def _dead_run(monkeypatch) -> tuple[TaskStepContext, Sessions]:
                         USER: [said("reply", "make it shorter", "D1"), said("reply", "add the dates")]})
     sessions = Sessions(monkeypatch)
     ctx = await _context(monkeypatch)
-    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True}
+    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0}
     with pytest.raises(RuntimeError, match="A2A task failed"):
         await _hooked_step().execute(ctx)
     return ctx, sessions
@@ -115,6 +115,7 @@ async def test_a_resume_goes_on_at_the_next_turn_with_sessions_reads_hook_record
     sessions = Sessions(monkeypatch)
     ctx = await _context(monkeypatch)   # the fresh run's own deploys
     ctx.instance_id = "ti-2"
+    ctx.metadata["user_overrides"] = {cp.INTERVAL_OVERRIDE: 0}
     ctx.metadata[cp.RESUME_KEY] = {"checkpoint_url": dead.metadata[cp.CHECKPOINTS_KEY]["talk"]["object_url"],
                                    "step_id": "talk", "turn": 2, "segment": 1, "env_changes": {}}
 
@@ -154,7 +155,7 @@ async def test_without_snapshot_support_checkpoints_are_off_and_say_why(monkeypa
     Peers(monkeypatch, {AGENT: [text("draft one"), text("ok")], USER: [said("done", "thanks")]})
     monkeypatch.setattr(cp, "can_snapshot", lambda agent: agent is not None and agent.agent_name != "solver")
     ctx = await _context(monkeypatch)
-    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True}
+    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0}
 
     await _hooked_step().execute(ctx)
 
@@ -171,7 +172,7 @@ async def test_a_failed_checkpoint_never_fails_the_conversation(monkeypatch):
 
     monkeypatch.setattr(cp, "save_agent", broken)
     ctx = await _context(monkeypatch)
-    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True}
+    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0}
 
     result = await _hooked_step().execute(ctx)
 
@@ -333,5 +334,5 @@ async def test_a_checkpoint_interval_skips_boundaries_too_soon_after_the_last_ch
 
     await _hooked_step().execute(ctx)
 
-    assert len(sessions.saved) == 2   # after turn 1 only: the agent's session and the user sim's
-    assert ctx.metadata[cp.CHECKPOINTS_KEY]["talk"]["turn"] == 1
+    assert sessions.saved == []   # every boundary came within the hour since the conversation started
+    assert cp.CHECKPOINTS_KEY not in ctx.metadata

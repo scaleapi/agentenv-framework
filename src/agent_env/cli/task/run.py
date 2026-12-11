@@ -417,7 +417,8 @@ def _stored(task, context: TaskStepContext) -> str:
                    "env's state and clock, the step's records), which --resume-from goes on from")
 @click.option("--checkpoint-interval", default=None, type=click.FloatRange(min=0),
               help="With --checkpoint-turns, skip a turn boundary less than this many seconds after the last checkpoint "
-                   "(each checkpoint exports the env's changed services, which takes a while on a large universe)")
+                   "or the start of the conversation (default 900; 0 checkpoints every turn). Each checkpoint re-exports "
+                   "the env's services whose data changed, which takes minutes on a large one")
 @click.option("--resume-from", default=None, type=str,
               help="Go on with a conversation a run left unfinished, from its latest turn checkpoint: the checkpoint's "
                    "checkpoint.json url, the run's context JSON or --output-dir, or its instance id. The task runs on "

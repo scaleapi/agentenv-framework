@@ -172,6 +172,42 @@ def _rewrite_session_ids(jsonl_text: str, session_id: str) -> tuple[list[str], i
     return rewritten, rewrite_count
 
 
+def _session_ids(jsonl_text: str) -> set[str]:
+    """The `sessionId`s a transcript's records carry: the session it was saved from, before a load renames it."""
+    found: set[str] = set()
+    for line in jsonl_text.splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("sessionId"), str):
+            found.add(entry["sessionId"])
+    return found
+
+
+def _rename_session_state(state_dir: Path, old_ids: Iterable[str], new_id: str) -> list[str]:
+    """Move the CLI state a session keeps beside its transcript, named by its session id, to the session a load gave
+    it: its task list (`tasks/<session>/`, the TaskCreate/TaskUpdate tools' files) and its older todo list
+    (`todos/<session>-agent-<session>.json`). Without it a resumed session's task list reads empty. The names moved."""
+    moved: list[str] = []
+    for old in old_ids:
+        if not old or old == new_id or "/" in old or old.startswith("."):
+            continue
+        tasks = state_dir / "tasks" / old
+        if tasks.is_dir() and not tasks.is_symlink():
+            target = state_dir / "tasks" / new_id
+            if not target.exists():
+                tasks.rename(target)
+                moved.append(f"tasks/{old}")
+        todos = state_dir / "todos"
+        if todos.is_dir():
+            for path in todos.glob(f"{old}*.json"):
+                if path.is_file() and not path.is_symlink():
+                    path.rename(path.with_name(path.name.replace(old, new_id)))
+                    moved.append(f"todos/{path.name}")
+    return moved
+
+
 def _restorable_link(path: Path, arcname: str) -> bool:
     """Whether the link at ``path`` restores where ``arcname`` puts it: relative, and inside the archive, as the load's
     data filter requires."""
@@ -767,6 +803,10 @@ class ClaudeCodeAgent(DurableSessionRefs, AgentEnvAgent):
                     except (tarfile.TarError, OSError, ValueError) as exc:
                         raise HTTPException(status_code=400, detail=f"invalid workspace archive: {exc}") from exc
                     _remove_restored_capture_hooks()
+                    moved = await asyncio.to_thread(_rename_session_state, CLAUDE_STATE_DIR,
+                                                    _session_ids(jsonl_text), new_session_id)
+                    if moved:
+                        logger.info(f"Snapshot load moved session state {moved} to session {new_session_id}")
                 SESSION_JSONL_DIR.mkdir(parents=True, exist_ok=True)
                 session_jsonl_path(new_session_id).write_text("\n".join(rewritten) + "\n")
                 self.set_session_ref_for_context(new_context_id, new_session_id)
