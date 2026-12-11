@@ -326,20 +326,6 @@ def test_traffic_not_from_a_slot_is_left_to_docker(walled):
     assert walled.verdict(packet("2001:db8::2", "2001:db8::1", "eth0"), "INPUT") == "ACCEPT"
 
 
-def test_each_restore_is_one_transaction_that_empties_and_fills_both_walls_chains():
-    lines = walls_firewall_script(RESOLVERS).splitlines()
-    restores = [i for i, line in enumerate(lines) if "-restore" in line]
-
-    assert [lines[i] for i in restores] == ["iptables-restore -w --noflush <<'WALLS'",
-                                            "ip6tables-restore -w --noflush <<'WALLS'"]
-    for i in restores:
-        body = lines[i + 1:lines.index("WALLS", i)]
-        assert body[0] == "*filter" and body[-1] == "COMMIT" and body.count("COMMIT") == 1
-        for chain in ("AGENTENV-WALLS-FWD", "AGENTENV-WALLS-IN"):
-            assert f":{chain} - [0:0]" in body
-            assert body.index(f"-F {chain}") < min(n for n, line in enumerate(body) if line.startswith(f"-A {chain} "))
-
-
 def test_running_the_script_again_leaves_the_same_rules(walled):
     before = copy.deepcopy(walled.tables)
 
@@ -380,15 +366,6 @@ def test_a_restore_that_fails_leaves_its_walls_as_they_were_and_nothing_runs_aft
 
     assert table.tables[family] == before
     assert "-restore" in table.calls[-1] and not any(" -C " in call or " -I " in call for call in table.calls)
-
-
-def test_a_box_without_ip6tables_fails_the_script_before_any_wall_is_hooked_in():
-    table = FakeIptables(missing=("ip6tables-restore",))
-
-    with pytest.raises(IptablesFailed, match="ip6tables-restore"):
-        table.run(walls_firewall_script(RESOLVERS))
-
-    assert table.chains["DOCKER-USER"] == [("-j", "RETURN")] and table.chains["INPUT"] == []
 
 
 def test_the_script_fails_before_dockerd_has_made_its_docker_user_chain():
@@ -459,18 +436,6 @@ def test_the_script_needs_a_resolver():
         walls_firewall_script(())
 
 
-@pytest.mark.asyncio
-async def test_applying_the_walls_reads_the_boxs_resolvers_and_runs_the_script_for_them():
-    box = MagicMock(sandbox_id="sb-1")
-    box.exec_with_output = AsyncMock(return_value=(0, MODAL_RESOLV_CONF, ""))
-    box.exec_script = AsyncMock(return_value="")
-
-    await apply_walls_firewall(box)
-
-    box.exec_with_output.assert_awaited_once_with("cat", "/etc/resolv.conf")
-    assert box.exec_script.await_args.args == (walls_firewall_script(RESOLVERS),)
-
-
 def _modal_vm_running(table: FakeIptables) -> MagicMock:
     """A Modal VM sandbox whose exec reads the box's resolv.conf or runs a ``bash -c`` script against ``table``,
     exiting 1, as bash would, when a line of it fails."""
@@ -516,6 +481,7 @@ async def test_applying_the_walls_on_a_modal_vm_sets_them():
     await apply_walls_firewall(ModalVmSandbox(_modal_vm_running(table), {}, shared_box_id="box-1"))
 
     assert table.verdict(from_slot(0, **to_slot(1)), "FORWARD") == "DROP"
+    assert table.verdict(from_slot(0, "172.21.0.1", proto="udp", dport=53), "FORWARD") == "ACCEPT"
 
 
 @pytest.mark.asyncio

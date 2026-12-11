@@ -88,20 +88,13 @@ def _token(value: str = TOKEN) -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("headers", [{}, _token("wrong"), _token(TOKEN[:-1]), {"Authorization": f"Bearer {TOKEN}"}])
+@pytest.mark.parametrize("headers", [{}, _token("wrong"), _token(TOKEN[:-1]), {"Authorization": f"Bearer {TOKEN}"},
+                                     [(SLOT_TOKEN_HEADER, TOKEN)] * 2])
 async def test_a_request_without_the_slots_token_gets_401(door_port, headers):
     async with httpx.AsyncClient() as client:
         response = await client.get(f"http://127.0.0.1:{door_port}/echo", headers=headers)
     assert response.status_code == 401
     assert SLOT_TOKEN_HEADER in response.text and "Browser sign-in" in response.text
-
-
-@pytest.mark.asyncio
-async def test_the_token_twice_is_refused(door_port):
-    async with httpx.AsyncClient() as client:
-        response = await client.get(f"http://127.0.0.1:{door_port}/echo",
-                                    headers=[(SLOT_TOKEN_HEADER, TOKEN), (SLOT_TOKEN_HEADER, TOKEN)])
-    assert response.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -205,24 +198,16 @@ async def _raw_status(port: int, request: bytes) -> int:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("target", _BAD_TARGETS)
-async def test_a_target_that_isnt_a_path_from_the_root_gets_400_and_reaches_no_other_host(door_port, other_host, target):
+@pytest.mark.parametrize("ending", [
+    pytest.param("Connection: close\r\n\r\n", id="http"),
+    pytest.param("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                 "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", id="websocket"),
+])
+async def test_a_target_that_isnt_a_path_from_the_root_gets_400_and_reaches_no_other_host(door_port, other_host, target,
+                                                                                          ending):
     other_port, seen = other_host
     target = target.format(other=other_port)
-    status = await _raw_status(door_port, f"GET {target} HTTP/1.1\r\nHost: x\r\n{SLOT_TOKEN_HEADER}: {TOKEN}\r\n"
-                                          f"Connection: close\r\n\r\n".encode())
-    assert status == 400
-    assert seen == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("target", _BAD_TARGETS)
-async def test_a_websocket_whose_target_isnt_a_path_from_the_root_gets_400_and_reaches_no_other_host(door_port, other_host,
-                                                                                                     target):
-    other_port, seen = other_host
-    target = target.format(other=other_port)
-    status = await _raw_status(door_port, (f"GET {target} HTTP/1.1\r\nHost: x\r\n{SLOT_TOKEN_HEADER}: {TOKEN}\r\n"
-                                           "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-                                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").encode())
+    status = await _raw_status(door_port, f"GET {target} HTTP/1.1\r\nHost: x\r\n{SLOT_TOKEN_HEADER}: {TOKEN}\r\n{ending}".encode())
     assert status == 400
     assert seen == []
 

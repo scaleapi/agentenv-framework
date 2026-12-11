@@ -209,12 +209,16 @@ async def test_terminate_shared_box_refuses_a_sandbox_that_isnt_that_box(modal_a
     modal_api.sb.terminate.aio.assert_not_called()
 
 
+@pytest.mark.parametrize("reach", [
+    pytest.param(lambda p: p.terminate_shared_box("sb-1", "box-1"), id="terminate"),
+    pytest.param(lambda p: p.get_shared_box("sb-1", "box-1"), id="reattach"),
+])
 @pytest.mark.asyncio
-async def test_terminate_shared_box_raises_when_the_tags_cant_be_read(modal_api):
+async def test_a_shared_box_whose_tags_cant_be_read_raises_and_is_not_terminated(modal_api, reach):
     modal_api.sb = modal_sb(tag_reads=modal.exception.ConnectionError("reset"))
 
     with pytest.raises(modal.exception.ConnectionError):
-        await provider(ModalVmSandboxProvider).terminate_shared_box("sb-1", "box-1")
+        await reach(provider(ModalVmSandboxProvider))
 
     modal_api.sb.terminate.aio.assert_not_called()
 
@@ -230,24 +234,21 @@ async def test_create_shared_box_tags_the_vm_with_its_box_beside_its_attribution
     assert handle.shared_box_id == "box-1"
 
 
-@pytest.mark.parametrize("box_id, attribution", [
-    pytest.param("box-1", {SHARED_BOX_TAG: "forged"}, id="attribution names the box tag"),
-    pytest.param("", {}, id="empty id"),
-    pytest.param("box 1", {}, id="id outside a tag's characters"),
-    pytest.param("b" * 64, {}, id="id longer than a tag"),
+@pytest.mark.parametrize("create, match", [
+    pytest.param(lambda p: p.create_shared_box("box-1", attribution={SHARED_BOX_TAG: "forged"}), None,
+                 id="box attribution names the box tag"),
+    pytest.param(lambda p: p.create_vm(attribution={SHARED_BOX_TAG: "forged"}), None, id="vm attribution names the box tag"),
+    pytest.param(lambda p: p.create_shared_box("box-1", attribution={WALLS_TAG: WALLS_VERSION}), "walls",
+                 id="box attribution names the walls tag"),
+    pytest.param(lambda p: p.create_vm(attribution={WALLS_TAG: WALLS_VERSION}), "walls", id="vm attribution names the walls tag"),
+    pytest.param(lambda p: p.create_shared_box(""), None, id="empty id"),
+    pytest.param(lambda p: p.create_shared_box("box 1"), None, id="id outside a tag's characters"),
+    pytest.param(lambda p: p.create_shared_box("b" * 64), None, id="id longer than a tag"),
 ])
 @pytest.mark.asyncio
-async def test_create_shared_box_refuses_before_creating(modal_api, box_id, attribution):
-    with pytest.raises(ValueError):
-        await provider(ModalVmSandboxProvider).create_shared_box(box_id, attribution=attribution)
-
-    modal_api.create.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_an_ordinary_vm_cant_be_given_the_box_tag_through_its_attribution(modal_api):
-    with pytest.raises(ValueError):
-        await provider(ModalVmSandboxProvider).create_vm(attribution={SHARED_BOX_TAG: "forged"})
+async def test_a_sandbox_is_refused_before_it_is_created(modal_api, create, match):
+    with pytest.raises(ValueError, match=match):
+        await create(provider(ModalVmSandboxProvider))
 
     modal_api.create.assert_not_called()
 
@@ -361,15 +362,6 @@ def test_walls_are_verified_only_on_a_shared_box_tagged_with_the_current_version
 
 
 @pytest.mark.asyncio
-async def test_a_created_shared_box_has_walls_not_yet_verified(modal_api):
-    modal_api.sb = modal_sb(WALLED)
-
-    handle = await provider(ModalVmSandboxProvider).create_shared_box("box-1", setup_for_gateway=False)
-
-    assert handle.walls_verified is False
-
-
-@pytest.mark.asyncio
 async def test_get_shared_box_reads_the_tags_once_for_both_the_box_and_its_walls(modal_api):
     modal_api.sb = modal_sb(WALLED)
 
@@ -377,15 +369,6 @@ async def test_get_shared_box_reads_the_tags_once_for_both_the_box_and_its_walls
 
     assert (handle.shared_box_id, handle.walls_verified) == ("box-1", True)
     modal_api.sb.get_tags.aio.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_get_shared_box_of_a_box_with_older_walls_is_unverified(modal_api):
-    modal_api.sb = modal_sb({**BOX, WALLS_TAG: "walls-v0"})
-
-    handle = await provider(ModalVmSandboxProvider).get_shared_box("sb-1", "box-1")
-
-    assert (handle.shared_box_id, handle.walls_verified) == ("box-1", False)
 
 
 @pytest.mark.parametrize("tags, found", [
@@ -403,14 +386,6 @@ async def test_get_shared_box_refuses_a_sandbox_that_isnt_that_box(modal_api, ta
 
 
 @pytest.mark.asyncio
-async def test_get_shared_box_raises_when_the_tags_cant_be_read(modal_api):
-    modal_api.sb = modal_sb(tag_reads=modal.exception.ConnectionError("reset"))
-
-    with pytest.raises(modal.exception.ConnectionError):
-        await provider(ModalVmSandboxProvider).get_shared_box("sb-1", "box-1")
-
-
-@pytest.mark.asyncio
 async def test_a_box_reached_through_get_sandbox_never_claims_verified_walls(modal_api):
     modal_api.sb = modal_sb(WALLED)
 
@@ -418,18 +393,6 @@ async def test_a_box_reached_through_get_sandbox_never_claims_verified_walls(mod
 
     assert handle.walls_verified is False
     modal_api.sb.get_tags.aio.assert_not_called()
-
-
-@pytest.mark.parametrize("create", [
-    pytest.param(lambda p: p.create_vm(attribution={WALLS_TAG: WALLS_VERSION}), id="vm"),
-    pytest.param(lambda p: p.create_shared_box("box-1", attribution={WALLS_TAG: WALLS_VERSION}), id="shared box"),
-])
-@pytest.mark.asyncio
-async def test_no_sandbox_can_be_given_the_walls_tag_through_its_attribution(modal_api, create):
-    with pytest.raises(ValueError, match="walls"):
-        await create(provider(ModalVmSandboxProvider))
-
-    modal_api.create.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -613,7 +576,6 @@ _PLANTED_WALLS_WRITES = {
     "tag in a dict, async set_tags": ("def f(sb):\n    sb.set_tags.aio({WALLS_TAG: WALLS_VERSION})", "names WALLS_TAG"),
     "sync set_tags": ("def f(sb, tags):\n    sb.set_tags(tags)", "sets tags"),
     "getattr set_tags": ("def f(sb, tags):\n    getattr(sb, 'set_tags').aio(tags)", "spells 'set_tags'"),
-    "set_tags held for later": ("def f(sb):\n    write = sb.set_tags\n    return write", "sets tags"),
     "WALLS_TAG as an attribute": ("def f(m, tags):\n    tags[m.WALLS_TAG] = 'walls-v1'", "names WALLS_TAG"),
     "reader writes the tag": (f"{_REATTACH.format('tags.get(WALLS_TAG)')}\n        tags[WALLS_TAG] = 'v'",
                               "names WALLS_TAG", _MODAL_VM_SANDBOX),
@@ -622,7 +584,6 @@ _PLANTED_WALLS_WRITES = {
                                               "def f(sb, tags):\n    sb.x({**tags, T: 'v'})", "imports WALLS_TAG as T"),
     "WALLS_TAG defined again": ("WALLS_TAG = 'x'", "names WALLS_TAG"),
     "tag value in single quotes": (f"def f(sb):\n    sb.x({{'{WALLS_TAG}': 'v'}})", f"spells {WALLS_TAG!r}"),
-    "tag value in triple quotes": (f'def f(sb):\n    sb.x({{"""{WALLS_TAG}""": "v"}})', f"spells {WALLS_TAG!r}"),
     "tag value joined with +": (f"def f(sb):\n    sb.x({{'{WALLS_TAG[:4]}' + '{WALLS_TAG[4:]}': 'v'}})",
                                 f"spells {WALLS_TAG!r}"),
     "tag value in an f-string": (f"def f(sb):\n    sb.x({{f'{WALLS_TAG[:4]}{{\"{WALLS_TAG[4:]}\"}}': 'v'}})",

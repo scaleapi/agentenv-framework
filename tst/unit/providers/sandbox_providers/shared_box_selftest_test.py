@@ -170,7 +170,9 @@ async def test_a_box_whose_egress_is_allowlisted_is_verified_without_the_interne
 
 
 @pytest.mark.asyncio
-async def test_a_box_not_set_up_for_a_gateway_runs_no_probe_and_stays_unverified(box_api):
+async def test_a_box_not_set_up_for_a_gateway_runs_no_probe_and_stays_unverified_even_if_tagged_verified(box_api):
+    box_api.sb.get_tags.aio.return_value = {**BOX, WALLS_TAG: WALLS_VERSION}
+
     box = await spied_provider().create_shared_box("box-1", setup_for_gateway=False)
 
     assert box.walls_verified is False
