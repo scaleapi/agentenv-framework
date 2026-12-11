@@ -1137,6 +1137,7 @@ class PromptAgentTaskStep(TaskStep):
                  "checkpoint_created_at_utc": record.get("created_at_utc"), "resumed_at_utc": checkpoints.now_utc(),
                  "envs": restored_envs, "agents": sorted(names), "metadata_carried": carried}
         context.metadata.setdefault(checkpoints.RESUMED_KEY, {})[self.id] = [*(record.get("resumes") or []), entry]
+        await asyncio.to_thread(checkpoints.carry_forward, context, self.id, record, resume["checkpoint_url"])
         logger.info(f"prompt_agent '{self.id}': resumed after turn {record['turn']} from {resume['checkpoint_url']}")
 
     def _live_trajectory_target(

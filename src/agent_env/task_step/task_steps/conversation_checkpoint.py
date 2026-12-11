@@ -554,6 +554,27 @@ def segment_of(metadata: dict) -> int:
 
 
 # ---- writing checkpoints -------------------------------------------------------------------------------------------
+def carry_forward(context: TaskStepContext, step_id: str, record: dict, source_url: str) -> Optional[str]:
+    """Store the checkpoint a run resumed from under the resumed run's own instance too, so a resume of this run (by
+    its instance id, its context JSON or its output folder) finds it even when this run dies before writing a
+    checkpoint of its own. Its objects stay where they are; the record names them. Never raises."""
+    instance = context.instance_id or context.metadata.get("instance_id")
+    if not instance:
+        return None
+    try:
+        key = f"{run_prefix_key(instance, step_id)}turn-{int(record['turn']):04d}/{CHECKPOINT_FILE}"
+        url = get_config().get_object_store().put(key, json.dumps({**record, "carried_from": source_url},
+                                                                  default=str).encode(),
+                                                  content_type="application/json", allow_overwrite=True)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"resume: couldn't store the checkpoint under this run's instance (continuing): {e}")
+        return None
+    context.metadata.setdefault(CHECKPOINTS_KEY, {})[step_id] = {
+        "turn": record["turn"], "object_url": url, "at": now_utc(), "instance_id": instance, "carried_from": source_url}
+    return url
+
+
+
 class Checkpointer:
     """Writes a step's checkpoints, one per turn boundary. ``agents`` are the agents whose sessions a resume needs, each
     as (agent, its A2A url, the context id of its session in this conversation). ``resumed`` is the checkpoint record

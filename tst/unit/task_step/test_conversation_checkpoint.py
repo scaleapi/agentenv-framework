@@ -143,6 +143,10 @@ async def test_a_resume_goes_on_at_the_next_turn_with_sessions_reads_hook_record
     assert prior and ctx.metadata["step_usage"]["talk"][:len(prior)] == [
         {**entry, "carried_from_checkpoint": True} for entry in prior]
     assert not any(e.get("carried_from_checkpoint") for e in ctx.metadata["step_usage"]["talk"][len(prior):])
+    # The checkpoint it went on from is under its own instance too, so it can be resumed by its id before its first.
+    assert cp.read_json(cp.latest_in("ti-2", "talk"))["turn"] in (2, 3)
+    carried = get_config().get_object_store().object_url(f"{cp.run_prefix_key('ti-2', 'talk')}turn-0002/{cp.CHECKPOINT_FILE}")
+    assert cp.read_json(carried)["carried_from"] == ctx.metadata[cp.RESUME_KEY]["checkpoint_url"]
     resumed = ctx.metadata[cp.RESUMED_KEY]["talk"]
     assert [(r["turn"], r["from_instance_id"], r["segment"]) for r in resumed] == [(2, "ti-1", 1)]
     # The resumed run checkpoints too, after turn 3, carrying its resume.
