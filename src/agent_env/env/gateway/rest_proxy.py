@@ -590,22 +590,27 @@ async def _replay(chunks: list[bytes], failure: Exception | None) -> AsyncIterat
 
 async def fetch_child_card(client: httpx.AsyncClient, key: str, base_url: str) -> dict | None:
     """One backing server's card as it serves it; None (omit) on 404 / error / timeout / malformed JSON."""
-    url = f"{base_url.rstrip('/')}{WELL_KNOWN_PATH}"
     try:
-        response = await client.get(url, timeout=CARD_FETCH_TIMEOUT_S)
+        return await read_child_card(client, base_url)
+    except httpx.HTTPStatusError as e:
+        logger.warning(f"env card: {key} returned HTTP {e.response.status_code}; omitting")
+    except ValueError:
+        logger.warning(f"env card: {key} returned malformed JSON; omitting")
     except Exception as e:
         logger.warning(f"env card: fetching {key} failed ({type(e).__name__}: {e}); omitting")
-        return None
+    return None
+
+
+async def read_child_card(client: httpx.AsyncClient, base_url: str) -> dict | None:
+    """One backing server's card as it serves it, None when it serves none (404); raises on any other failure."""
+    response = await client.get(f"{base_url.rstrip('/')}{WELL_KNOWN_PATH}", timeout=CARD_FETCH_TIMEOUT_S)
     if response.status_code == 404:
         return None
-    if response.status_code >= 400:
-        logger.warning(f"env card: {key} returned HTTP {response.status_code}; omitting")
-        return None
-    try:
-        return response.json()
-    except Exception:
-        logger.warning(f"env card: {key} returned malformed JSON; omitting")
-        return None
+    response.raise_for_status()
+    card = response.json()
+    if not isinstance(card, dict):
+        raise ValueError(f"its card is a JSON {type(card).__name__}, not an object")
+    return card
 
 
 def rewrite_child_card(key: str, card: dict, gateway_extensions: list[dict]) -> dict:

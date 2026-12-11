@@ -12,7 +12,7 @@ import uuid
 from abc import abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, ClassVar, Optional, TypedDict
+from typing import Any, ClassVar, Iterable, Mapping, Optional, TypedDict
 
 from agent_env.config import get_config
 from agent_env.plugins import distribution_version
@@ -29,6 +29,19 @@ VERIFICATIONS_KEY = "verifications"
 # The version of the rules the base applies to every verifier's rows and pass rule; a change that can move a grade
 # bumps it, and every grade records it in its verifier_settings.
 SCORING_RULES = 1
+# Keys a verifier's settings may hold that record how its grading went, not what it graded with: the host its judge's
+# calls reached, the trajectory source of each turn it read and the formats those were, and which settings a run's
+# overrides changed, whose values the settings hold too. A comparison of two runs' settings reads these apart
+# (``agent_env.task.drift``).
+JUDGE_ENDPOINT_HOST_SETTING = "judge_endpoint_host"
+TRAJECTORY_SOURCES_SETTING = "trajectory_sources"
+TRAJECTORY_FORMATS_READ_SETTING = "trajectory_formats_read"
+OVERRIDDEN_SETTING = "overridden"
+GRADING_EVIDENCE_SETTINGS = frozenset({JUDGE_ENDPOINT_HOST_SETTING, TRAJECTORY_SOURCES_SETTING,
+                                       TRAJECTORY_FORMATS_READ_SETTING, OVERRIDDEN_SETTING})
+# Settings that say where a verifier's judge runs, as a run's sandbox overrides do, not what it grades with.
+JUDGE_SANDBOX_TYPE_SETTING = "judge_sandbox_type"
+PLACEMENT_SETTINGS = frozenset({JUDGE_SANDBOX_TYPE_SETTING})
 DEFAULT_MIN_PASSING_SCORE = 1.0
 OUTPUT_INLINE_BYTES = 16 * 1024
 SETTING_INLINE_BYTES = 1024
@@ -287,6 +300,14 @@ def _capped(text: Optional[str]) -> Optional[str]:
     if text is None or len(text) <= REASONING_CHARS:
         return text
     return f"{text[:REASONING_CHARS]}… ({len(text)} characters)"
+
+
+def trajectory_formats_read(sources: Iterable[Mapping[str, Any]]) -> list[str]:
+    """The distinct formats a judge's ``trajectory_sources`` read its turns as, an ATIF copy's with its adapter's
+    version, however many turns it read: a few names, which stay whole where the per-turn list, past
+    ``SETTING_INLINE_BYTES``, is kept as its hash."""
+    return sorted({f"{source.get('format')}@{source['adapter_version']}" if source.get("adapter_version")
+                   else str(source.get("format")) for source in sources})
 
 
 def _compact(value: Any) -> Any:

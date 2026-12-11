@@ -28,13 +28,14 @@ import secrets
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import IO, Literal
 
 from aiohttp import ClientSession, ClientTimeout, web
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
@@ -58,9 +59,9 @@ ERROR_MESSAGE_LIMIT = 4000
 ROLE_HEADER = "AgentEnv-Role"
 # What agent-env gives an agent for [model.headers]: a JSON object of header names to values.
 MODEL_HEADERS_ENV = "LITELLM_EXTRA_HEADERS"
-# OpenCode's experimental flag for its output-token cap (32,000 by default), which alone caps a model with no
-# limit.output; the config declares none, since opencode-ai 1.17.18 refuses a limit without a limit.context, which turns
-# on auto-compaction. opencode_output_cap_test.py checks the name against the pinned CLI, which ignores unknown ones.
+# OpenCode's experimental flag for its output-token cap (32,000 by default), which alone caps a model whose
+# limit.output is 0 or absent; the config declares limit.output 0 (_compaction_limit). opencode_output_cap_test.py checks
+# the name against the pinned CLI, which ignores unknown ones.
 OUTPUT_TOKEN_MAX_ENV = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"
 
 # Root under which each A2A context_id gets its own OpenCode data dir; lives
@@ -134,10 +135,12 @@ def cli_env(context_id: str, environ: Mapping[str, str] = os.environ, *, mcp_ser
             **({"AGENTENV_REAL_TIME": "1"} if follows() else {})}
 
 
-async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int) -> tuple[int, bytes, bytes]:
-    """Run a short CLI command to its end; one that outlives ``timeout_s`` is killed."""
+async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int, stdout_file: IO[bytes] | None = None
+                      ) -> tuple[int, bytes, bytes]:
+    """Run a short CLI command to its end; one that outlives ``timeout_s`` is killed. Its stdout goes through
+    ``stdout_file`` when one is given, and is read back from it."""
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=dict(env),
+        *cmd, stdout=stdout_file or asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=dict(env),
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
@@ -146,13 +149,22 @@ async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int) -> tup
             proc.kill()
         await proc.wait()
         raise
+    if stdout_file is not None:
+        stdout_file.seek(0)
+        out = await asyncio.to_thread(stdout_file.read)
     return proc.returncode, out, err
 
 
 async def export_session(context_id: str, session_id: str, timeout_s: int = _CLI_TIMEOUT_S) -> bytes:
-    """`opencode export <session_id>` for the given context: the transcript JSON bytes."""
+    """`opencode export <session_id>` for the given context: the transcript JSON bytes.
+
+    Its stdout is a file, not a pipe: the CLI exits without waiting for a pipe to drain, so a piped export stops at
+    the pipe's buffer size."""
     env = cli_env(context_id, clock_armed=clock_armed())
-    code, out, err = await _communicate("opencode", "export", session_id, env=env, timeout_s=timeout_s)
+    with tempfile.TemporaryFile() as stdout_file:
+        code, out, err = await _communicate(
+            "opencode", "export", session_id, env=env, timeout_s=timeout_s, stdout_file=stdout_file,
+        )
     if code != 0:
         raise RuntimeError(f"opencode export failed: {err.decode(errors='replace')[:300]}")
     return out
@@ -326,6 +338,7 @@ def _build_config(
     *,
     web_tools: bool,
     api: str | None = None,
+    context_window: int | None = None,
 ) -> dict:
     """Assemble the inline OpenCode config passed via OPENCODE_CONFIG_CONTENT.
 
@@ -369,6 +382,7 @@ def _build_config(
                     "name": model,
                     "modalities": {"input": ["text", "image"], "output": ["text"]},
                     "options": model_options(api, effort),
+                    **({"limit": _compaction_limit(context_window)} if context_window else {}),
                 }},
             }
         },
@@ -394,6 +408,27 @@ def _build_config(
         config["mcp"] = mcp
 
     return config
+
+
+_COMPACTION_RESERVE = 20_000
+_CLI_OUTPUT_TOKEN_MAX = 32_000
+
+
+def _compaction_threshold(context_window: int | None, max_output_tokens: int | None) -> int | None:
+    """The tokens at which the CLI compacts a session under ``_compaction_limit(context_window)``, a turn's output cap
+    being ``max_output_tokens``, else OUTPUT_TOKEN_MAX_ENV's, else the CLI's own."""
+    if not context_window:
+        return None
+    cap = max_output_tokens or int(os.environ.get(OUTPUT_TOKEN_MAX_ENV) or _CLI_OUTPUT_TOKEN_MAX)
+    return context_window - min(_COMPACTION_RESERVE, cap)
+
+
+def _compaction_limit(context_window: int) -> dict[str, int]:
+    """The model ``limit`` that has the CLI auto-compact a session as it nears ``context_window`` tokens. opencode-ai
+    1.17.18 compacts at ``limit.input`` less 20,000 tokens (the turn's output cap when lower), and takes a limit only
+    whole: ``limit.context`` turns compaction on, and ``limit.output`` 0 is the no limit it gives an undeclared model,
+    so the turn's output cap stays OUTPUT_TOKEN_MAX_ENV's."""
+    return {"context": context_window, "input": context_window, "output": 0}
 
 
 def _call_rewrite(api: str, *, uncapped: bool) -> Callable[[bytes], Awaitable[bytes]]:
@@ -705,6 +740,7 @@ async def _run_opencode(
     steps_done: int = 0,
     base_url: str | None = None,
     max_output_tokens: int | None = None,
+    context_window: int | None = None,
     thinking: bool = False,
     api: str | None = None,
 ) -> OpencodeResult:
@@ -719,8 +755,9 @@ async def _run_opencode(
     ``steps_done`` before it against the limit.
 
     ``max_output_tokens`` raises or lowers the output tokens, reasoning included, one model request may produce; None
-    keeps OpenCode's default of 32,000 (``run_opencode`` gives a Claude model its limit and a GPT model none). ``thinking`` has the CLI print the model's reasoning too, as ``reasoning``
-    events."""
+    keeps OpenCode's default of 32,000 (``run_opencode`` gives a Claude model its limit and a GPT model none).
+    ``context_window`` turns on the CLI's auto-compaction as the session nears that many tokens (``_compaction_limit``);
+    None leaves it off. ``thinking`` has the CLI print the model's reasoning too, as ``reasoning`` events."""
     model = model or DEFAULT_MODEL
     attribution = _attribution_headers(project_id, task_id)
     if attribution:
@@ -741,7 +778,7 @@ async def _run_opencode(
     config = _build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, effort,
                            environ={**os.environ, "LITELLM_BASE_URL": base_url} if base_url else os.environ,
                            instructions=instructions, builtin_tools=builtin_tools, armed=armed,
-                           web_tools=web_tools, api=api)
+                           web_tools=web_tools, api=api, context_window=context_window)
 
     # Resume a specific session by id (multi-turn continuity). `--continue`
     # does NOT replay history to the model; `-s <session_id>` does. First turn
@@ -782,14 +819,15 @@ async def _run_opencode(
         start_new_session=True,
     ))
     _RUNNING.add(proc)
-    parser = _EventParser(event_callback)
+    parser = _EventParser(event_callback, compaction_threshold=_compaction_threshold(context_window, max_output_tokens))
 
     def at_turn_limit() -> bool:
         return max_turns is not None and parser.needs_step_past(max_turns - steps_done)
 
     try:
-        stderr = await asyncio.wait_for(_stream_cli(proc, prompt.encode(), parser.on_line, at_turn_limit),
-                                        timeout=timeout_s)
+        stderr = await asyncio.wait_for(
+            _stream_cli(proc, prompt.encode(), parser.on_line, lambda: at_turn_limit() or parser.compaction_stuck),
+            timeout=timeout_s)
     except asyncio.CancelledError:
         _kill_cli(proc)
         await _reap(proc)
@@ -815,6 +853,11 @@ async def _run_opencode(
         # Claude Code's words, which callers already read as the turn limit.
         result.error = f"Reached maximum number of turns ({max_turns})"
         result.error_code = None
+    elif parser.compaction_stuck:
+        result.error = (f"context_window {context_window} is too small: a compaction left {parser.compaction_stuck} "
+                        f"tokens of context, at or past the {parser.compaction_threshold} at which the CLI compacts, so "
+                        "it would compact again on every step; raise context_window")
+        result.error_code = "context_window_too_small"
     if output_format is not None and result.error is None:
         try:
             structured_output = json.loads(result.response)
@@ -886,6 +929,14 @@ def event_session_id(event: dict) -> str | None:
     return event.get("sessionID") or event.get("session_id") or part.get("sessionID") or part.get("session_id")
 
 
+def _prompt_tokens(tokens: dict | None) -> int | None:
+    """A step-finish's prompt, its cache included."""
+    if not tokens or not isinstance(tokens.get("input"), int):
+        return None
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    return tokens["input"] + (cache.get("read") or 0) + (cache.get("write") or 0)
+
+
 def _parse_events(stdout: bytes, stderr: bytes, returncode: int | None) -> OpencodeResult:
     """Parse a whole `--format json` JSONL event stream."""
     parser = _EventParser()
@@ -908,10 +959,18 @@ class _EventParser:
     and each event is handed to ``event_callback`` as it is parsed.
     """
 
-    def __init__(self, event_callback: Callable[[dict], None] | None = None) -> None:
+    def __init__(self, event_callback: Callable[[dict], None] | None = None, *,
+                 compaction_threshold: int | None = None) -> None:
         self._event_callback = event_callback
+        self.compaction_threshold = compaction_threshold
         self.trajectory: list[dict] = []
-        self.text_chunks: list[str] = []
+        self.text_chunks: list[tuple[str | None, str]] = []
+        self._answer_before_compaction: list[tuple[str | None, str]] = []
+        self._last_step_message: str | None = None
+        self._compacted = False
+        # The context a compaction left, once it is no smaller than compaction_threshold: the CLI would compact again
+        # on every step.
+        self.compaction_stuck = 0
         self.tool_calls: set[str] = set()
         self.steps: set[str] = set()
         self.last_step_continues = False
@@ -992,9 +1051,13 @@ class _EventParser:
             if code is not None:
                 self.error_code = str(code)
         elif etype == "text" or ptype == "text":
-            text = (part or event).get("text")
-            if isinstance(text, str) and text.strip():
-                self.text_chunks.append(text)
+            source = part or event
+            if (source.get("metadata") or {}).get("compaction_continue"):
+                self._on_compaction()
+            elif not source.get("synthetic"):
+                text = source.get("text")
+                if isinstance(text, str) and text.strip():
+                    self.text_chunks.append((source.get("messageID"), text))
         elif etype in ("tool", "tool_use") or ptype in ("tool", "tool_use"):
             # Dedupe by the tool call's id so a tool part seen in multiple
             # states (pending -> running -> completed) counts once.
@@ -1007,11 +1070,28 @@ class _EventParser:
             self.last_step_reason = reason
             tokens = (part or event).get("tokens")
             self.last_step_tokens = tokens if isinstance(tokens, dict) else None
+            self._last_step_message = (part or event).get("messageID")
+            if self._compacted:
+                self._compacted = False
+                context = _prompt_tokens(self.last_step_tokens)
+                if self.compaction_threshold is not None and context is not None and context >= self.compaction_threshold:
+                    self.compaction_stuck = context
             if reason == "stop":
                 self.completed = True
 
         if self._event_callback is not None:
             self._event_callback(event)
+
+    def _on_compaction(self) -> None:
+        """The CLI compacted the session and goes on with the turn, telling the model to continue: the step before was
+        its summary, which is the model's context from here on and not the turn's answer, and a step that stopped
+        before it no longer ends the turn. The answer is the text after the compaction, else the model's own before
+        it."""
+        kept = [chunk for chunk in self.text_chunks if chunk[0] != self._last_step_message]
+        self._answer_before_compaction = kept or self._answer_before_compaction
+        self.text_chunks = []
+        self.completed = False
+        self._compacted = True
 
     def needs_step_past(self, max_steps: int) -> bool:
         """Whether the turn has needed a model request past ``max_steps``: more steps finished, or the last step it
@@ -1042,7 +1122,8 @@ class _EventParser:
             logger.error(f"opencode failed (no terminal stop): {err}")
 
         return OpencodeResult(
-            response="\n".join(self.text_chunks).strip(),
+            response=("\n".join(text for _, text in self.text_chunks)
+                      or "\n".join(text for _, text in self._answer_before_compaction)).strip(),
             tool_call_count=len(self.tool_calls),
             session_id=self.session_id,
             trajectory=self.trajectory,

@@ -41,7 +41,7 @@ def _env(compose):
     env._sandbox = MagicMock(mode="vm", load_docker_images=AsyncMock(), host_ips=("127.0.0.1",),
                              host_port=lambda port: port + 1000,
                              exec_script=AsyncMock(side_effect=lambda script, **k: compose + "\n" if script.startswith("cat ") else ""),
-                             exec_with_output=AsyncMock(return_value=(0, "", "")))
+                             exec_with_output=AsyncMock(return_value=(0, "", "")), write_secret_file=AsyncMock())
     return env
 
 
@@ -60,9 +60,9 @@ async def _reload(env):
 
 
 def _written(env):
-    (written,) = [argv[2] for argv in map(shlex.split, (call.args[0] for call in env._sandbox.exec_script.await_args_list))
-                  if argv[:1] == ["printf"]]
-    return written
+    (written,) = env._sandbox.write_secret_file.await_args_list
+    assert written.args[1] == DEFAULT_STACK_LAYOUT.compose_file
+    return written.args[0].decode().removesuffix("\n")
 
 
 @pytest.mark.asyncio
@@ -120,16 +120,13 @@ async def test_a_service_whose_name_yaml_reads_as_another_type_is_recreated_by_i
 
 
 @pytest.mark.asyncio
-async def test_the_reload_writes_its_compose_as_one_argument():
+async def test_the_reload_writes_its_compose_over_stdin_on_no_command_line():
     env = _env(_deployed_compose().replace("  slack:\n", "  slack:\n    labels:\n      note: \"$(touch pwned) 'q' `x`\"\n", 1))
 
     await _reload(env)
 
     assert "$(touch pwned) 'q' `x`" in _written(env)
-    scripts = [call.args[0] for call in env._sandbox.exec_script.await_args_list]
-    assert any(argv[:2] == ["printf", "%s\\n"] and argv[3:] == [">", DEFAULT_STACK_LAYOUT.compose_file]
-               for argv in map(shlex.split, scripts))
-    assert not any("<<" in script for script in scripts)
+    assert not any("touch pwned" in call.args[0] for call in env._sandbox.exec_script.await_args_list)
 
 
 def test_a_second_reload_swaps_the_image_again():

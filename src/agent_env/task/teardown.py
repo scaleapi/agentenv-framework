@@ -31,13 +31,17 @@ from agent_env.providers.sandbox_providers.sandbox_provider import (
 )
 from agent_env.store.routing import run_scope
 from agent_env.task.interrupts import tearing_down
-from agent_env.task.store import get_task_instance_store
+from agent_env.task.store import get_task_instance_store, record_usage
 from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.task_steps.computer_recording import end_open_recordings, register_open_recordings
 from agent_env.task_step.task_steps.browser.recording import (end_open_browser_recordings,
                                                              register_open_browser_recordings)
 
 logger = logging.getLogger(__name__)
+
+#: How long the teardown waits for env trigger executors' calls still being read before it records them, in seconds.
+TEARDOWN_WAIT_SECONDS = 60
 
 PROVIDER_CLOSE_TIMEOUT_SECONDS = 5
 
@@ -131,9 +135,21 @@ async def teardown_run(context: TaskStepContext, *, timeout: float = TERMINATE_T
     return await tear_down(context, recorded_sandboxes(context), context.deployed_envs, timeout=timeout)
 
 
+async def _end_recordings(context: TaskStepContext, env_ids: list[str], timeout: float) -> None:
+    """End the recordings the run left open on ``env_ids``, its computers' and its browsers', within ``timeout``."""
+    try:
+        async with asyncio.timeout(timeout):
+            await end_open_recordings(context, env_ids)
+            await end_open_browser_recordings(context, env_ids)
+    except TimeoutError:
+        logger.warning("teardown: the run's open recordings weren't all ended within %gs", timeout)
+
+
 async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbox], envs: Sequence[DeployedEnv], *,
                     timeout: float) -> TeardownReport:
-    """End the recordings the run left open on ``envs``, its computers' and its browsers', with fresh grants, close each
+    """Record what ``envs``' trigger executors spent (``record_executor_usage``), waiting up to
+    ``TEARDOWN_WAIT_SECONDS`` for replies still being read while it ends the recordings the run left open
+    on them, its computers' and its browsers', with fresh grants, then close each
     env still up, register any recording still open from its namespace, then terminate each of ``sandboxes`` by id, all at once and each within
     ``timeout`` seconds, and remove a local one's work folder once it's down. A close that fails is logged: its env's sandboxes are terminated by id regardless, which leaves one the
     close took down as it is. Cancelling it returns what it reached, with the rest in ``left``."""
@@ -141,12 +157,11 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
     up = {sandbox.sandbox_id for sandbox in pending}
     env_ids = [env.env_id for env in envs]
     try:
-        try:
-            async with asyncio.timeout(timeout):
-                await end_open_recordings(context, env_ids)
-                await end_open_browser_recordings(context, env_ids)
-        except TimeoutError:
-            logger.warning("teardown: the run's open recordings weren't all ended within %gs", timeout)
+        executors, _ = await asyncio.gather(
+            record_executor_usage(context, envs, wait_seconds=TEARDOWN_WAIT_SECONDS),
+            _end_recordings(context, env_ids, timeout))
+        if executors and context.instance_id:
+            await record_usage(context.instance_id, executors)
         await asyncio.gather(*(_close(env, timeout) for env in envs
                                if any(sandbox_id in up for sandbox_id, _ in env_sandbox_ids(env))))
         await asyncio.to_thread(register_open_recordings, context, env_ids)

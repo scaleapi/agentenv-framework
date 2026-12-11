@@ -5,6 +5,7 @@ import asyncio
 import logging
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar, Optional
+from urllib.parse import urlsplit
 
 import httpx
 from agentenv_protocol.a2a_agent import (
@@ -45,7 +46,9 @@ from agent_env.task_step.context import DeployedAgent, StepContextError, TaskSte
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps import egress_proxy as proxying
 from agent_env.task_step.task_steps.mcp_cli_builder.codegen import ROLE_ENV_VAR
+from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import find_agent_container
 from agent_env.attribution import deploy_attribution
 from agent_env.store.base import NotFoundError
 from agent_env.store.ids import is_local_id
@@ -91,6 +94,12 @@ def _choose_mcp_url(agent, env) -> str:
     if not isinstance(env, DeployedSandboxEnv):
         return host_url_for(env.mcp_url, agent.sandbox_type)
     return reachable_url(env.mcp_url, from_sandbox_type=env.sandbox_type, to_sandbox_type=agent.sandbox_type)
+
+
+def _env_endpoints(env_deployments: Mapping[str, Optional[DeployedEnv]]) -> dict[str, str]:
+    """Each env's MCP URL before a sandbox's rewrite: its deployment's, else the live endpoint the env names. The one
+    source for both the agent's registrations and the hosts egress_proxy keeps off the proxy."""
+    return {env_id: d.mcp_url if d is not None else live_mcp_url(env_id) for env_id, d in env_deployments.items()}
 
 
 def live_mcp_url(env_id: str) -> str:
@@ -233,6 +242,7 @@ class DeployAgentTaskStep(TaskStep):
         agent_changelog_toolcall_position_exclusive: Optional[int] = None,
         sandbox_name: Optional[str] = None,
         enable_docker: bool = False,
+        egress_proxy: Optional[dict] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
         metadata: Optional[dict] = None,
@@ -283,6 +293,7 @@ class DeployAgentTaskStep(TaskStep):
         self.sandbox_name = sandbox_name
         # Rootless Docker-in-Docker for the agent (not the VM socket); VM mode only.
         self.enable_docker = enable_docker
+        self.egress_proxy = proxying.EgressProxy.from_dict(egress_proxy) if egress_proxy is not None else None
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -315,6 +326,7 @@ class DeployAgentTaskStep(TaskStep):
         base["agent_changelog_toolcall_position_exclusive"] = self.agent_changelog_toolcall_position_exclusive
         base["sandbox_name"] = self.sandbox_name
         base["enable_docker"] = self.enable_docker
+        base["egress_proxy"] = self.egress_proxy.to_dict() if self.egress_proxy else None
         return base
 
     @classmethod
@@ -350,6 +362,7 @@ class DeployAgentTaskStep(TaskStep):
             agent_changelog_toolcall_position_exclusive=data.get("agent_changelog_toolcall_position_exclusive"),
             sandbox_name=data.get("sandbox_name"),
             enable_docker=data.get("enable_docker", False),
+            egress_proxy=data.get("egress_proxy"),
         )
 
     def run_fields(self, context: TaskStepContext) -> dict[str, Any]:
@@ -449,6 +462,20 @@ class DeployAgentTaskStep(TaskStep):
         if self.role is not None:
             env_vars.setdefault(ROLE_ENV_VAR, self.role)  # the generated MCP CLI sends its role from here
 
+        _policy_override = user_overrides.get("network_policy")
+        resolved_policy = _policy_override if _policy_override is not None else self.network_policy
+        proxied = None
+        if self.egress_proxy is not None:
+            proxy_url = proxying.proxy_url(context, self.egress_proxy)
+            policy = proxying.restricted_to(
+                NetworkPolicy.from_dict(resolved_policy) if resolved_policy is not None else None, proxy_url)
+            resolved_policy = policy.to_dict()
+            reached = [agent.model_base_url(env_vars, config) or "", *_env_endpoints(env_deployments).values()]
+            env_vars = {**env_vars, **proxying.proxy_env(
+                proxy_url, proxying.direct_hosts(reached, proxy_url), env_vars)}
+            ca = await proxying.read_ca(context, self.egress_proxy) if self.egress_proxy.ca_cert_path else None
+            proxied = {"host": urlsplit(proxy_url).hostname, "ca_sha256": ca[1] if ca else None}
+
         resolved_sandbox_type = user_overrides.get("agent_sandbox") or self.sandbox_type
         deploy_kwargs = {"env_vars": env_vars if env_vars else None}
         if agent_disk_size_gb is not None:
@@ -462,8 +489,6 @@ class DeployAgentTaskStep(TaskStep):
         if self.memory_mb is not None:
             deploy_kwargs["memory"] = self.memory_mb
         deploy_kwargs["attribution"] = deploy_attribution(self, context)
-        _policy_override = user_overrides.get("network_policy")
-        resolved_policy = _policy_override if _policy_override is not None else self.network_policy
         if resolved_policy is not None:
             deploy_kwargs["network_policy"] = NetworkPolicy.from_dict(resolved_policy)
         if self.enable_docker:
@@ -472,12 +497,15 @@ class DeployAgentTaskStep(TaskStep):
             deploy_kwargs["sandbox"] = linked_sandbox
         deployed = await agent.deploy(**deploy_kwargs)
         deployed_agents.append(agent)
+        if proxied is not None and proxied["ca_sha256"]:
+            await self._trust_proxy_ca(deployed, ca[0])
         a2a_url = deployed.a2a_url
         card = deployed.agent_card
         logger.info(f"A2A agent '{a2a_agent_id}' deployed at {a2a_url}")
 
         mcp_ext = A2AAgent.find_extension(card, A2AAgent.EXT_MCP_CONFIG)
         registrations: list[tuple[str, dict]] = []
+        endpoints = _env_endpoints(env_deployments)
         for env_id in self.env_ids:
             deployed_env = env_deployments[env_id]
             if deployed_env is not None:
@@ -486,7 +514,7 @@ class DeployAgentTaskStep(TaskStep):
                 if not card_name:
                     logger.warning(f"Env {env_id} has no env card name; the agent will pick its own MCP alias")
             else:
-                url = host_url_for(live_mcp_url(env_id), deployed.sandbox_type)
+                url = host_url_for(endpoints[env_id], deployed.sandbox_type)
                 card_name = None
             if mcp_ext:
                 body = _mcp_add_body(mcp_ext, url, sandbox_request_headers_for_url(url), card_name, self.role)
@@ -616,11 +644,25 @@ class DeployAgentTaskStep(TaskStep):
                           for env_id, d in env_deployments.items() if d is not None},
             control_token=deployed.control_token,
             model_endpoint_host=endpoint_host(agent.model_base_url(env_vars, get_config())),
+            egress_proxy=proxied,
         ))
         # An agent deployed while a clock is armed follows it, as sync_env_clock had every agent then.
         from agent_env.a2a_agent.clock import follow_armed_clocks
         await follow_armed_clocks(context, context.deployed_agents[-1])
         return context
+
+    @staticmethod
+    async def _trust_proxy_ca(deployed, pem: bytes) -> None:
+        """Add the proxy's CA to the deployed agent's trust files, in its container on a VM."""
+        from agent_env.providers.sandbox_providers.sandbox_provider import (
+            build_sandbox_provider,
+            get_agent_sandbox_provider,
+        )
+
+        provider = build_sandbox_provider(deployed.sandbox_type) if deployed.sandbox_type else get_agent_sandbox_provider()
+        sandbox = await provider.get_sandbox(deployed.sandbox_id)
+        container = await find_agent_container(sandbox) if sandbox.mode == SANDBOX_MODE_VM else None
+        await proxying.trust_ca(sandbox, container, pem)
 
     def _model_endpoint(self, context: TaskStepContext) -> dict[str, str]:
         """The agent's ``LITELLM_API_KEY`` and ``LITELLM_BASE_URL`` in this run: this step's ``step_params`` over the

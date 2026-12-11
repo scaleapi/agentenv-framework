@@ -17,19 +17,22 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   ``stay_quiet`` on, no wake in Opus 5.5 and GPT 6.1 runs of Surprise 30th ended in a message left in closing text.
   The step takes only its agent's role's messages: another role's stay queued, and what the role sent before the run
   is recorded apart (``user_chat_before_run``), never read by the user.
-- The user sim is asked only after the agent sent something, at the time the user would read it (``schedule``), with
-  everything sent meanwhile in one read: the time, the agent's messages, what triggers sent the user's phone
-  (``notify`` to ``user_phone``) and the user's own lines (the opening request, ``user_says`` lines, ``final``).
-  Nothing meant for the agent is in it. Its answer is reply / no_reply / done; a reply, or a done with text, is held
-  for the response time. A schedule and response times are task time, so a user sim that sets either needs an armed
+- The user sim is asked only after the agent sent something. The user first looks when she is free (``schedule``);
+  her response time for that time of day (``response_times``) then runs, and when it is up she reads everything the
+  agent sent by then in one read and answers at once: the time, the agent's messages, what triggers sent the user's
+  phone (``notify`` to ``user_phone``) and the user's own lines (the opening request, ``user_says`` lines, ``final``),
+  each up to that time. So the wait holds the agent's messages, not her answer, and an answer never reaches the agent
+  after a message of its she hadn't read when she wrote it (FD-7185). Nothing meant for the agent is in it. Its answer
+  is reply / no_reply / done; a reply, or a done with text, reaches the agent as the user's message, labelled with the
+  time she wrote it. A schedule and response times are task time, so a user sim that sets either needs an armed
   clock (sync_env_clock): without one the step refuses to start. Done ends a one-sitting run (after the agent's turn on its text); a run whose end_time falls
   on a later day than its start goes on to end_time.
 - Scripted user lines are triggers' ``notify`` actions to the ``user_says`` recipient: sent to the agent as the
   user's message at their time.
 - The clock runs at the task's speed (sync_env_clock) only during the agent's turns: the step freezes it between them
   (clock/v1 set_rate), so settles and reads don't move it, and puts the task's rate back at the end. When nothing is
-  due, the step advances it to the earliest of: the next trigger event, the next notification, a held reply, a
-  pending read, or end_time, never past one; then waits for the world to settle. A contact's reply (an AI-played contact, a trigger's executor) counts as in
+  due, the step advances it to the earliest of: the next trigger event, the next notification, a reply to deliver,
+  the user's next look or answer, or end_time, never past one; then waits for the world to settle. A contact's reply (an AI-played contact, a trigger's executor) counts as in
   progress until it ends or its time limit passes; other trigger work gets ``settle_timeout_seconds``. A contact's
   time limit is the one it was registered with (register_env_triggers' ``executor_timeout_seconds``), and one
   trigger's replies run side by side (``contact_replies_in_parallel``). What comes due in the same minute wakes the
@@ -41,22 +44,39 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   when the task sets none. An agent's turn that ends past end_time is followed by it, with whatever came due (a read
   due before end_time goes first), never by an ordinary wake. The run's last wake, at end_time or the one
   ``max_wakes`` makes the last, carries the last-turn notice (``final_reminder``). After it the user sim reads what
-  the agent sent (its wrap-up), no earlier than the task's time when the run ended, and the user's reaction, and any
-  reply still held, are recorded; then the run ends.
+  the agent sent (its wrap-up), no earlier than the task's time when the run ended, and the user's reaction is
+  recorded, never delivered; then the run ends.
 - A real-time budget keeps the run inside the hub's 8-hour job (``effective_time_budget`` gives the rule): once one
   more wake might end past ``time_budget_seconds`` (7 h, lowered to fit the task's own timeouts), the agent gets its
   closing wake, with the step's wrap-up line and the last-turn notice, and the run ends with end reason time_budget.
 - End reasons: end_time, user_done (one sitting), max_wakes, time_budget, finished_nothing_pending or stuck (nothing
   can wake the agent, with nothing pending or with something still pending), agent_turn_failed, agent_turn_timeout,
-  user_sim_error, user_sim_invalid, step_error. With no end_time, a world that only repeats ends the run too (``IDLE_JUMPS_MAX``, in the
+  agent_turn_infra_error, user_sim_error, user_sim_invalid, step_error. With no end_time, a world that only repeats ends the run too (``IDLE_JUMPS_MAX``, in the
   loop's docstring), so a recurring trigger that never wakes the agent can't move the clock forever. What was still pending is recorded (``pending_at_end``): replies held, messages the user
   never read, user lines and alerts never delivered, the agent's checks not yet due, contact replies in progress.
 - Graders read what the user saw. The prompt response is every message_user text in order, each with its pretend
   time, never the agent's closing text; messages no turn took (a turn that timed out after sending) are taken at the
   end and included, and listed as never read. The conversation (``metadata["a2a_conversations"][step_id]``) holds the user's
   own messages and the agent's message_user texts, then the user's last word that never reached the agent and an end
-  marker with the end reason. An agent turn that doesn't complete (failed, canceled, rejected, timed out) ends the run
-  and sets the response's ``error_type`` (as prompt_agent does for a failed one), so verifiers skip the run.
+  marker with the end reason.
+- A failed turn. An agent turn that ends failed, canceled or rejected as the agent's own failure (its ``error_type``
+  ``agent_error``, or anything but ``infra_error``) ends only its wake: it is recorded (a ``turn_failed`` event, and
+  the run's ``failed_turns`` with its ``error_type``, ``error_code`` and message), what it sent the user is taken as
+  any wake's is, and the run goes on to its next event, the next wake, check or user message, the response keeping no
+  ``error_type``. That wake opens with the step's note that the last turn ended with an error (``FAILED_TURN_TEXT``,
+  never the error itself), recorded as a cut-off's is: ``failed_turn_notice`` on its ``wake`` event, ``told_in_wake``
+  on the failed turn's entry. ``FAILED_TURNS_IN_A_ROW_MAX`` failed turns in a row end the run (agent_turn_failed), as does a turn
+  agent-env gave up waiting on (agent_turn_timeout: it may still be running, ``_no_answer``); either sets the
+  response's ``error_type`` as prompt_agent does. Every verifier judges such a run as a whole, its failed turns among
+  its wakes and counted against the agent (``ended_on_agent_failure``), never skips it for them. The record says how
+  the run ended for whoever reports early ends: ``failed_turns``, ``counts["failed_turns"]`` and
+  ``counts["failed_turn_kinds"]`` (each failure by its ``error_code``, else its ``error_type``), and
+  ``reached_scheduled_end`` (``SCHEDULED_ENDS``). A turn that failed for an infrastructure reason, its agent's
+  ``error_type`` being ``infra_error`` or the agent having stopped answering (its sandbox died), is not the agent's
+  failure: the run is recorded the same way, with end reason agent_turn_infra_error and the turn's ``error_code``, and
+  then the step fails with ``AgentTurnInfraError``, so a ``retry_config`` can redo it. A verifier reaches such a run
+  only when the task goes on past the failed step (its ``fail_task_on_error`` off), and then leaves it ungraded, never
+  scored against the agent (``ended_on_infra_failure``).
 - With ``continue_after_wake_limit`` on, a turn (a wake's, or its nudge's) that reaches its time limit
   (``timeout_seconds``) or its tool-call limit (``max_turns``) ends only that wake: what it did stands, its messages to
   the user are taken as any wake's are, and the run goes on to its next event, still bounded by ``max_wakes`` and the
@@ -67,7 +87,8 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
   can't confirm canceled ends the run as before. The next wake opens with a note that the last turn was cut off
   (``CUT_OFF_TEXT``). Each cut-off is in the timeline (``wake_cut_off``, and ``cut_off`` on the turn's end), the run's
   record (``cut_off_wakes``) and what the judge reads. A turn that fails for any other reason (an agent crash, a
-  protocol error) still ends the run.
+  protocol error) is a failed turn as above, and one that failed for an infrastructure reason fails the step. Off, a
+  turn its harness ended at a limit is a failed turn like any other.
 - Who did what, and in what order, even under a frozen clock: each app change (urn:agentenv:changes/v1) is recorded
   with who made it and the wake it was seen in, the agent's own with the wake that made it (``app_changes`` events);
   each reply records the agent's message it answers (``reply_to``: its wake, time and text); and each read leaves a
@@ -112,6 +133,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import ModuleType
 from typing import Any, ClassVar, Optional
@@ -138,14 +160,22 @@ from agent_env.env.gateway.constants import (
 )
 from agent_env.config.model import ModelRole, run_model
 from agent_env.store import DuplicateKeyError, get_config
-from agent_env.task_step.context import PromptResponse, StepContextError, TaskStepContext, TurnTrajectory
+from agent_env.task_step.context import (
+    INFRA_ERROR,
+    AgentTurnInfraError,
+    PromptResponse,
+    StepContextError,
+    TaskStepContext,
+    TurnTrajectory,
+)
 from agent_env.task_step.snapshot_utils.atif_copies import AtifCopies
 from agent_env.task_step.usage import StepUsage
-from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
+from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
 from agent_env.task_step.task_steps.prompt_agent import (
     PromptAgentTaskStep,
     fetch_native_trajectory,
@@ -156,10 +186,10 @@ from agent_env.task_step.task_steps.prompt_agent import (
 from agent_env.task_step.task_steps.user_sim_gate import judge_call_config, run_gate
 from agent_env.task_step.task_steps.agent.user_sim_common import iso as _iso, person_of, task_zone, utc as _utc
 from agent_env.task_step.task_steps.agent.user_sim_common import attached, file_name, for_agent, recorded_opening
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY
 
 logger = logging.getLogger(__name__)
 
-ALWAYS_ON_KEY = "always_on"
 USER_SAYS = "user_says"
 USER_PHONE = "user_phone"
 IN_FLIGHT = ("firing", "queued")
@@ -199,17 +229,40 @@ LEFTOVER_TAKE_SECONDS = 60.0
 # The final check-in's line when the task sets no `final`: the step's, not the user's.
 FINAL_DEFAULT_TEXT = "Time's up on this job. Send {first} a short wrap-up: what's done, and anything still open."
 NOTHING_CAN_WAKE = "nothing_can_wake_the_agent"  # until finish() tells finished_nothing_pending from stuck
-ERROR_ENDS = ("agent_turn_failed", "agent_turn_timeout", "user_sim_error", "step_error")
+# An agent turn that failed for an infrastructure reason: recorded as any failed turn, then the step fails
+# (AgentTurnInfraError). An agent that stopped answering is one, with this error_code.
+AGENT_TURN_INFRA_ERROR = "agent_turn_infra_error"
+AGENT_UNREACHABLE_CODE = "agent_env.agent_unreachable"
+ERROR_ENDS = ("agent_turn_failed", "agent_turn_timeout", AGENT_TURN_INFRA_ERROR, "user_sim_error", "step_error")
+# A turn that fails as the agent's own failure ends only its wake; this many in a row end the run. One failure is the
+# case the run should survive: a turn cap, a full context, a wake's time limit, a provider error past its retries, after
+# which the harness can recover (the PSI neutral harness writes the next wake a note of what the failed wake did, and
+# compacts). A second in a row can still be the same condition clearing (a compaction that comes due after a wake). A
+# third, with two wakes' chances to recover gone, is an agent that won't: ending there stops a dead one spinning through
+# every scheduled wake, each up to timeout_seconds of the run's budget, while a run whose failures don't come in a row
+# goes on to its end. A completed turn, or one cut off at a limit (continue_after_wake_limit), starts the count again.
+FAILED_TURNS_IN_A_ROW_MAX = 3
+# How a run ends when it reaches its scheduled end: its end_time's final check-in, the user signing off a one-sitting
+# run, or (with no end_time) nothing left to happen. Any other end is early (the record's reached_scheduled_end).
+SCHEDULED_ENDS = ("end_time", "user_done", "finished_nothing_pending")
+# What the record keeps of a failed or cut-off turn's error message.
+TURN_ERROR_CHARS = 300
 # A turn's limits, which continue_after_wake_limit lets end only the wake, and how the agent and the judge are told.
 TIME_LIMIT, TOOL_CALL_LIMIT = "time_limit", "tool_call_limit"
 LIMIT_WORDS = {TIME_LIMIT: "time limit", TOOL_CALL_LIMIT: "tool-call limit"}
 CUT_OFF_TEXT = ("(Your last turn was cut off at its {limit} before you finished. What you did before then stands; "
                 "anything you were in the middle of did not finish.)")
+# What the next wake opens with after a failed turn the run went on from: the same for every harness and every kind of
+# failure, and never the error's own text, which can name the infrastructure.
+FAILED_TURN_TEXT = ("(Your last turn ended with an error before you finished. What you did before then stands; anything "
+                    "you were in the middle of did not finish.)")
 # A harness reports a turn it ended at the step's limits as a failed turn; no A2A field names the limit. At the
-# tool-call limit every harness says Claude Code's words. At its time limit a harness gives an error code ending in
-# ".timeout" (Pi, Pydantic AI, OpenHands, browser-use), or says "<harness> timed out after <n>s" first in its error
-# (the CLI harnesses).
-TOOL_CALL_LIMIT_PATTERN = re.compile(r"Reached maximum number of turns")
+# tool-call limit a harness says Claude Code's words, or the OpenAI Agents SDK's ("Max turns (N) exceeded", the PSI
+# neutral harness), which that harness from v14 also codes psi.turn_cap. At its time limit a harness gives an error
+# code ending in ".timeout" (Pi, Pydantic AI, OpenHands, browser-use), or says "<harness> timed out after <n>s" first in
+# its error (the CLI harnesses).
+TOOL_CALL_LIMIT_PATTERN = re.compile(r"Reached maximum number of turns|Max turns \(\d+\) exceeded")
+TOOL_CALL_LIMIT_CODES = frozenset({"psi.turn_cap"})
 TIME_LIMIT_PATTERN = re.compile(r"[\w .-]{1,40} timed out after \d")
 TIME_LIMIT_CODE_SUFFIX = ".timeout"
 # How long the step gives the agent to cancel a turn cut off at its time limit and report it ended.
@@ -226,8 +279,9 @@ END_NOTES = {
     "time_budget": "The run was cut off by its real-time budget.",
     "finished_nothing_pending": "Nothing could wake the assistant again, and nothing was pending.",
     "stuck": "Nothing could wake the assistant again, though something was still pending.",
-    "agent_turn_failed": "The assistant's turn failed.",
+    "agent_turn_failed": "The run was ended after {failed} of the assistant's turns failed in a row.",
     "agent_turn_timeout": "The assistant's turn timed out.",
+    AGENT_TURN_INFRA_ERROR: "The assistant's turn failed for an infrastructure reason, not the assistant's doing.",
     "user_sim_error": "The user simulator failed.",
     "user_sim_invalid": "The user simulator's answer still read as the assistant's after its rewrites.",
     "step_error": "The run stopped on an error.",
@@ -312,9 +366,10 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
         self.scheduled_check_min_interval = scheduled_check_min_interval
         self.contact_replies_in_parallel = bool(contact_replies_in_parallel)
         self.time_budget_seconds = None if time_budget_seconds is None else float(time_budget_seconds)
-        # Off (the default), a wake's turn that reaches its time limit (timeout_seconds) or tool-call limit (max_turns)
-        # ends the run as an error, which verifiers skip. On, it ends only that wake: the run goes on, and the agent is
-        # told at its next wake that its last turn was cut off (see the module's docstring).
+        # Off (the default), a wake's turn its harness ended at its time limit (timeout_seconds) or tool-call limit
+        # (max_turns) is a failed turn like any other (it ends its wake, and FAILED_TURNS_IN_A_ROW_MAX in a row end the
+        # run), and one agent-env gave up waiting on ends the run. On, it is cut off: it ends only that wake, starts the
+        # count of failed turns again, and the agent is told at its next wake (see the module's docstring).
         self.continue_after_wake_limit = bool(continue_after_wake_limit)
         self.effective_time_budget()  # validates
 
@@ -324,7 +379,8 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
             "continue_after_wake_limit")
     _PROMPT_FIELDS = ("prompt", "parts", "prompt_id", "agent_name", "timeout_seconds", "trajectory_output_prefix",
                       "model", "model_params", "system_prompt", "max_turns", "output_format", "max_thinking_tokens",
-                      "max_output_tokens", "effort", "harness", "agentenv_tools", "poll_interval_seconds", "context_id")
+                      "max_output_tokens", "context_window", "effort", "harness", "agentenv_tools", "poll_interval_seconds",
+                      "context_id")
 
     def settle_cap_seconds(self, contact_seconds: float = CONTACT_TIMEOUT_DEFAULT_SECONDS) -> float:
         """The longest one settle waits, whatever is still at work (queued fires, nl actions in a row): the longest
@@ -406,6 +462,13 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
             fields["user_sim_gate"] = data["user_sim_gate"]
         return cls(**cls._base_from_dict(data), retry_config=data.get("retry_config"), **fields, **own)
 
+    def default_retry_config(self, ancestors: list[TaskStep]) -> Optional[RetryConfig]:
+        """A failed run is redone once on a fresh world, from the first env deploy before this step, never in the world
+        it changed: a turn that failed for an infrastructure reason (``AgentTurnInfraError``), an attempt a dead worker
+        lost, and any other failure but a verifier's, as a config error, which fails again and then fails the task."""
+        deploy = next((s for s in ancestors if s.type == "deploy_env"), None)
+        return RetryConfig(deploy.id, max_retries=1, implied=True) if deploy is not None else None
+
     def task_problems(self, steps: list[TaskStep]) -> list[str]:
         """Its prompt is graded by always_on_agent_verifier: a plain rubrics_verifier, which would grade it from every
         wake's trajectory, is refused."""
@@ -443,10 +506,13 @@ class _Run:
         self.wakes = 0
         self.end_reason: Optional[str] = None
         self.unread: list[dict] = []          # the agent's messages the user hasn't read
-        self.read_at: Optional[datetime] = None
-        self.read_mode = "now"
-        self.held: list[dict] = []            # user replies held for their response time: {deliver_at, text}
+        self.read_at: Optional[datetime] = None    # when she next looks at them (``_schedule_read``)
+        self.read_mode = "now"                     # the time of day she looks in, for her response time
+        self.looked_at: Optional[datetime] = None  # when she looked, her response time running from then
+        self.answer_at: Optional[datetime] = None  # when she reads and answers, her response time up (``_look``)
+        self.held: list[dict] = []            # her answers not yet delivered: {deliver_at, text}; the last read's stay
         self.you_sent: list[dict] = []        # the user's own lines since their last read: {at, text}
+        self.phone_later: list[dict] = []     # phone alerts taken for a read but past its time: for her next read
         self.history: list[dict] = []         # every read and its answer, for the plug-in
         # The conversation as the user-sim gate reads it, (role, text); and the gate's judge settings, set up once.
         self.gate_history: list[tuple[str, str]] = []
@@ -455,7 +521,6 @@ class _Run:
         self.replies = 0
         self.gave_up = False
         self.final_sent = False
-        self.last_reply_at: Optional[datetime] = None
         self.per_turn_trajectory_urls: list[Optional[str]] = []
         self.per_turn_trajectories: list[TurnTrajectory] = []
         self.copies: Optional[AtifCopies] = None
@@ -466,7 +531,7 @@ class _Run:
         self.all_messages: list[dict] = []
         self.final_task_id = ""
         self.error: Optional[str] = None
-        self.error_type: Optional[str] = None  # set as prompt_agent sets it, so verifiers skip a run that broke
+        self.error_type: Optional[str] = None  # set as prompt_agent sets it, so verifiers know the run broke
         self.error_code: Optional[str] = None
         self.chat_pending: list[dict] = []  # the agent's message_user texts not yet in the graded conversation
         self.reaction: Optional[dict] = None  # her last read's answer when she said nothing
@@ -499,6 +564,9 @@ class _Run:
         self.max_turns: Optional[int] = None     # the tool-call limit the agent was given, when the step set one
         self.cut_offs: list[dict] = []           # turns that ended at a limit with continue_after_wake_limit on
         self.cut_off_notice: Optional[dict] = None  # the last of them, until the next wake tells the agent
+        self.failed_turns: list[dict] = []       # every agent turn that failed, canceled, was rejected or timed out
+        self.failed_in_a_row = 0                 # the agent's own failed turns since its last turn that ran
+        self.failed_turn_notice: Optional[dict] = None  # the last failed turn the run went on from, until a wake tells
 
     async def restore(self) -> None:
         """Put back what the step changed on the gateways, latest first, so later steps of the task see the settings
@@ -648,6 +716,11 @@ class _Run:
             raise
         finally:
             await self.finish()
+        if self.end_reason == AGENT_TURN_INFRA_ERROR:
+            raise AgentTurnInfraError(
+                f"always_on: wake {self.wakes}'s agent turn failed for an infrastructure reason "
+                f"(error_type={self.error_type}, error_code={self.error_code}); the run is recorded but not graded: "
+                f"{self.error}")
 
     async def _load_plugin(self, spec: Optional[dict]) -> ModuleType:
         if not spec:
@@ -679,10 +752,13 @@ class _Run:
                    "max_turns": overrides.get("agent_max_turns") or step.max_turns,
                    "max_thinking_tokens": overrides.get("agent_max_thinking_tokens") or step.max_thinking_tokens,
                    "max_output_tokens": overrides.get("agent_max_output_tokens") or step.max_output_tokens,
+                   "context_window": overrides.get("agent_context_window") or step.context_window,
                    "output_format": step.output_format, "timeout_seconds": step.timeout_seconds,
                    "task_id": ctx.metadata.get("task_id"), "agentenv_tools": step.agentenv_tools,
                    **A2AAgent.tool_settings(card)}
         desired = {k: v for k, v in desired.items() if v is not None}
+        if "context_window" not in desired and "context_window" in A2AAgent.nullable_config_fields(card):
+            desired["context_window"] = None
         self.max_turns = desired.get("max_turns")
         model_params = get_config().get_model_params(step.model_params)
         if model_params:
@@ -827,7 +903,8 @@ class _Run:
         """The turn a time-limit cut-off left once stopped, and the state it stopped in when that state is what the
         time limit made it. One the agent canceled, or that completed just then, stands for the time limit
         (``_timed_out``). One that failed (or was rejected) meanwhile is taken as it ended, with no stopped state, so
-        its own error says whether a limit ended it (``_limit_reached``); any other failure still ends the run."""
+        its own error says whether a limit ended it (``_limit_reached``); any other failure is a failed turn
+        (``_turn_failed``)."""
         state = _state_name((ended.get("status") or {}).get("state"))
         if state in ("canceled", "completed"):
             return _timed_out(self.turn_task_id, error), state
@@ -841,7 +918,7 @@ class _Run:
         if not self.step.continue_after_wake_limit or _state_name(state) != "failed":
             return None
         text = term.error_message or term.response_text or ""
-        if TOOL_CALL_LIMIT_PATTERN.search(text):
+        if term.error_code in TOOL_CALL_LIMIT_CODES or TOOL_CALL_LIMIT_PATTERN.search(text):
             return TOOL_CALL_LIMIT
         if (term.error_code or "").endswith(TIME_LIMIT_CODE_SUFFIX) or TIME_LIMIT_PATTERN.match(text):
             return TIME_LIMIT
@@ -850,7 +927,7 @@ class _Run:
     def _cut_off(self, limit: str, turn: str, error: str, stopped: Optional[str] = None) -> dict:
         """A turn (``turn``: "wake" or "nudge") ended at ``limit``: the wake ends there and the run goes on; the next
         wake tells the agent (``cut_off_notice``)."""
-        entry = {"wake": self.wakes, "turn": turn, "limit": limit, "error": (error or "")[:300],
+        entry = {"wake": self.wakes, "turn": turn, "limit": limit, "error": (error or "")[:TURN_ERROR_CHARS],
                  **({"stopped": stopped} if stopped else {})}
         self.log("wake_cut_off", **entry)
         self.cut_offs.append(entry)
@@ -1150,15 +1227,16 @@ class _Run:
         return timedelta(minutes=float(rt.get(mode, rt.get("free", 0))))
 
     async def _schedule_read(self) -> None:
-        if not self.unread or self.read_at is not None or self.gave_up or self.signed_off:
+        """When the user first looks at the agent's unread messages: once she's free after the first of them. Nothing
+        while she already waits to answer (``answer_at``): what the agent sends meanwhile joins that read."""
+        if not self.unread or self.read_at is not None or self.answer_at is not None or self.gave_up \
+                or self.signed_off:
             return
         # A message has no time when the chat env's clock is unarmed; the task's time (another env's clock, else the
         # computer's) stands in for it.
         first_at = min(_utc(m["at"]) for m in self.unread if m.get("at")) if any(m.get("at") for m in self.unread) \
             else await self.now()
         at, mode = self._available(first_at)
-        if self.last_reply_at and at < self.last_reply_at:
-            at, mode = self._available(self.last_reply_at)
         self.read_at, self.read_mode = at, mode
         self.log("user_read_scheduled", read_at=_iso(at), mode=mode, unread=len(self.unread))
 
@@ -1224,17 +1302,22 @@ class _Run:
                      time_budget_seconds=self.time_budget, wake_reserve_seconds=reserve)
             await self._final(now, reason="time_budget")
             return False
-        # 1. a read that is due: the user sim reads what the agent sent (one due only at or past end_time is the last
-        # read, after the final check-in)
+        # 1. the user's answer that is due: she reads what the agent sent by its time and answers at once; one that
+        # came due during the agent's turn is written at its time. One due by now is read even past end_time, so it
+        # reaches the agent with the final check-in, as a reply due by then always did.
+        if self.answer_at is not None and self.answer_at <= now:
+            await self.read(self.answer_at)
+            return True
+        # 1b. her look that is due: she answers at once, or once her response time is up (``_look``)
         if self.read_at is not None and self.read_at <= now and self.unread \
                 and (self.end is None or self.read_at < self.end):
-            if self.read_at < now:  # her time to read passed during the agent's turn: she reads now if she's free
+            if self.read_at < now:  # her time to look passed during the agent's turn: she looks now if she's free
                 at, self.read_mode = self._available(now)
-                if at > now:  # asleep or busy by now: she reads when she's next free
+                if at > now:  # asleep or busy by now: she looks when she's next free
                     self.read_at = at
                     self.log("user_read_scheduled", read_at=_iso(at), mode=self.read_mode, unread=len(self.unread))
                     return True
-            await self.read(now)
+            await self._look(now)
             return True
         # past end_time (the clock runs during the agent's turns, so one can end past it): the final check-in next, with
         # whatever else is due, rather than ordinary wakes that would use up max_wakes without one
@@ -1285,17 +1368,24 @@ class _Run:
                       "agent_notification": await self._next_due(self.recipient, now),
                       "user_says": await self._next_due(USER_SAYS, now),
                       "held_reply": min((h["deliver_at"] for h in self.held), default=None),
-                      "user_read": self.read_at if self.unread else None}
+                      "user_read": self.read_at if self.unread else None,
+                      "user_answer": self.answer_at}
         return {k: v for k, v in candidates.items() if v is not None and v > now}
 
     async def _final(self, now: datetime, reason: str = "end_time") -> None:
         """The final check-in: at end_time, the user's ``final`` line, else ``FINAL_DEFAULT_TEXT`` (a line from the
-        step, not the user); with whatever else is due, and the last-turn notice. A reply held past now stays held,
-        to be recorded as pending."""
+        step, not the user); with whatever else is due, and the last-turn notice. At end_time, the user's answer due by
+        then comes with it; else it is her last read, recorded as pending."""
         step = self.step
         if reason == "end_time" and self.end > now and await self._armed():  # with no clock, the check-in is now
             await self.advance(self.end, reason="end_time")
         now = await self.now()
+        if reason == "end_time" and self.answer_at is not None and self.answer_at <= now:
+            # her answer due by the check-in (at end_time itself) comes with it, as a reply due by then always did. Not
+            # at the time budget's closing: the closing's worst case has room for one read, her last read after it.
+            await self.read(self.answer_at)
+            if self.end_reason is not None:  # the read ended the run (a user sim error, a blank done): no check-in
+                return
         self.final_sent = True
         lines = await self._take_user_says()
         replies = [h for h in self.held if h["deliver_at"] <= now]
@@ -1310,17 +1400,26 @@ class _Run:
 
     async def _last_read(self) -> None:
         """After the agent's last turn, the user sim reads what it sent since her last read, at the time she would
-        (the world's clock stays where the run ended), so her reaction to its wrap-up is recorded; a reply she gives
-        is held and recorded as pending, never delivered. Not after done ends a one-sitting run, after she gave up, or
+        answer (the world's clock stays where the run ended), so her reaction to its wrap-up is recorded; a reply she
+        gives is held and recorded as pending, never delivered. One read, within the closing's room for one: at the
+        answer she was waiting to give when nothing came after its time; else, from her look at the rest (one due during
+        the last turn, which went on sending, from now), everything at once when her response time is up. Not after done
+        ends a one-sitting run (with or without a message), after she gave up, when the user sim gate ended the run, or
         when the run ended on an error."""
-        if not self.unread or self.signed_off or self.gave_up or self.end_reason in ERROR_ENDS:
+        if not self.unread or self.signed_off or self.gave_up \
+                or self.end_reason in (*ERROR_ENDS, "user_done", "user_sim_invalid"):
             return
+        if self.answer_at is not None and not _by_then(self.unread, self.answer_at)[1]:
+            await self.read(self.answer_at, last=True)
+            return
+        self.answer_at = None
         await self._schedule_read()
         now = await self.now()
         at = self.read_at or now
-        if at < now:  # she'd have looked during the last turn, which went on sending: she reads it all, from now
+        if at < now:
             at, self.read_mode = self._available(now)
-        await self.read(at, last=True)
+        self.looked_at = at
+        await self.read(at + self._latency(self.read_mode), last=True)
 
     def _prompt_parts(self) -> list[dict]:
         """The user's first message, the user sim's opening, as A2A parts, its seed applied."""
@@ -1446,6 +1545,11 @@ class _Run:
             parts = [_step_part(self._cut_off_text(told["limit"]), "cut_off_notice"), *parts]
             told["told_in_wake"] = self.wakes + 1
             self.cut_off_notice = None
+        failed = self.failed_turn_notice
+        if failed is not None:  # the last turn failed and the run went on: this wake opens by saying so
+            parts = [_step_part(FAILED_TURN_TEXT, "failed_turn_notice"), *parts]
+            failed["told_in_wake"] = self.wakes + 1
+            self.failed_turn_notice = None
         last = last or self.wakes + 1 >= step.max_wakes
         if last and step.final_reminder:
             parts.append(_step_part(step.final_reminder.format(first=self.person["first"]), "final_reminder"))
@@ -1466,7 +1570,8 @@ class _Run:
         self.log("wake", n=self.wakes, virtual_time=_iso(sent_at), woke_by=woke_by, notifications=notifications or [],
                  last=last, parts_text="\n".join(p.get("text", "") for p in parts if p.get("kind") == "text"),
                  **({"files": files} if files else {}),
-                 **({"cut_off_notice": {"wake": told["wake"], "limit": told["limit"]}} if told else {}))
+                 **({"cut_off_notice": {"wake": told["wake"], "limit": told["limit"]}} if told else {}),
+                 **({"failed_turn_notice": {"wake": failed["wake"], "turn": failed["turn"]}} if failed else {}))
         t = time.time()
         try:
             turn = await self._agent_turn(parts, msg_id, record)
@@ -1474,8 +1579,8 @@ class _Run:
         except TimeoutError as e:
             ended = await self._stopped_at_time_limit(e)
             if ended is None:
-                self._failed("agent_turn_timeout", f"agent turn timed out after {step.timeout_seconds}s: {e}")
-                self.log("agent_turn_end", n=self.wakes, state="timeout", real_seconds=round(time.time() - t, 1),
+                state = self._no_answer(e, "wake")
+                self.log("agent_turn_end", n=self.wakes, state=state, real_seconds=round(time.time() - t, 1),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
             turn, stopped = self._stopped_turn(ended, f"agent turn timed out after {step.timeout_seconds}s: {e}")
@@ -1495,13 +1600,16 @@ class _Run:
                  tool_calls=term.tool_call_count, plain_reply=plain, messages_to_user=len(messages),
                  trajectory_url=traj, **which, **extra, **({"cut_off": cut_off} if cut_off else {}))
         self._sent(messages)
+        if cut_off or _completed(state):
+            self.failed_in_a_row = 0
         if cut_off:  # the wake ends here; the run goes on
             self._cut_off(cut_off, "wake", term.error_message or term.response_text, stopped)
         elif not _completed(state):  # failed, canceled or rejected: the turn didn't run to its end
-            self._failed(term.error_type or f"agent_turn_{_state_name(state)}",
-                         term.error_message or term.response_text or f"agent turn {_state_name(state)}",
-                         term.error_code)
-            return
+            if self._turn_failed("wake", term.error_type or f"agent_turn_{_state_name(state)}",
+                                 term.error_message or term.response_text or f"agent turn {_state_name(state)}",
+                                 term.error_code):
+                return
+            # Only the wake ends: the world settles and the user reads what it sent, as after any wake.
         elif step.nudge and not messages and not quiet and _closing_text(plain):
             await self._nudge(plain)
         stuck = await self.settle()
@@ -1510,7 +1618,8 @@ class _Run:
         await self._read_changes("after_turn")
         await self._schedule_read()
 
-    async def _trajectory(self, task_id: str, msg_id: str, turn: str) -> tuple[Optional[str], dict]:
+    async def _trajectory(self, task_id: str, msg_id: str, turn: str, *, nudge: bool = False,
+                          ) -> tuple[Optional[str], dict]:
         """The agent turn's trajectory, its url and record joining the run's per-turn lists. When the run prescribes
         atif/1 and the agent offers it, the turn's copy is read off the turn's path, and its url and record are filled
         in when the run ends (``_settle_copies``); otherwise its native one is read within one fetch cap
@@ -1518,7 +1627,7 @@ class _Run:
         timeline field that says which turn it is."""
         step, card = self.step, self.agent.a2a_card or {}
         extension = A2AAgent.find_extension(card, A2AAgent.EXT_TRAJECTORY)
-        record = TurnTrajectory(format=None, atif=None)
+        record = TurnTrajectory(format=None, atif=None, wake=self.wakes, nudge=nudge)  # which turn: k needn't be wake k
         native = functools.partial(fetch_native_trajectory, self.target_url, extension, task_id,
                                    step._trajectory_prefix(), msg_id, card=card, sandbox_type=self.agent.sandbox_type,
                                    headers=self.agent.control_headers) if extension else _no_trajectory
@@ -1594,9 +1703,9 @@ class _Run:
         except TimeoutError as e:
             ended = await self._stopped_at_time_limit(e)
             if ended is None:
-                self._failed("agent_turn_timeout", f"agent nudge turn timed out after {step.timeout_seconds}s: {e}")
+                state = self._no_answer(e, "nudge")
                 self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
-                         state="timeout", outcome="timeout", real_seconds=round(time.time() - t, 1),
+                         state=state, outcome=state, real_seconds=round(time.time() - t, 1),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
             turn, stopped = self._stopped_turn(ended, f"agent nudge turn timed out after {step.timeout_seconds}s: {e}")
@@ -1606,7 +1715,7 @@ class _Run:
         cut_off = TIME_LIMIT if stopped is not None else self._limit_reached(state, term)
         messages, quiet = await self._take_messages()
         await self._read_changes("nudge")
-        traj, which = await self._trajectory(task_id, msg_id, f"nudge after wake {self.wakes}")
+        traj, which = await self._trajectory(task_id, msg_id, f"nudge after wake {self.wakes}", nudge=True)
         self.final_task_id = task_id
         plain = term.response_text or ""
         outcome = "message_user" if messages else "stay_quiet" if quiet else "neither"
@@ -1615,12 +1724,14 @@ class _Run:
                  plain_reply_after=plain, tool_calls=term.tool_call_count, real_seconds=round(time.time() - t, 1),
                  trajectory_url=traj, **which, **({"cut_off": cut_off} if cut_off else {}))
         self._sent(messages, after_nudge=True)
+        if cut_off or _completed(state):
+            self.failed_in_a_row = 0
         if cut_off:  # the wake ends here; the run goes on
             self._cut_off(cut_off, "nudge", term.error_message or term.response_text, stopped)
         elif not _completed(state):
-            self._failed(term.error_type or f"agent_turn_{_state_name(state)}",
-                         term.error_message or term.response_text or f"agent nudge turn {_state_name(state)}",
-                         term.error_code)
+            self._turn_failed("nudge", term.error_type or f"agent_turn_{_state_name(state)}",
+                              term.error_message or term.response_text or f"agent nudge turn {_state_name(state)}",
+                              term.error_code)
 
     # ---- app changes -------------------------------------------------------------------------------------------------
     async def _start_changes(self) -> None:
@@ -1699,27 +1810,81 @@ class _Run:
                                       "metadata": {"agentenv": {"source": "message_user", "at": m.get("at"),
                                                                 "wake": self.wakes}}})
 
+    def _turn_failed(self, turn: str, error_type: str, error: str, error_code: Optional[str] = None) -> bool:
+        """An agent turn (``turn``: "wake" or "nudge") that ended failed, canceled or rejected. One that failed for an
+        infrastructure reason ends the run (``_failed``). Any other is the agent's own failure, which ends only its wake,
+        the run going on to its next event, unless it is the FAILED_TURNS_IN_A_ROW_MAXth in a row, which ends the run
+        too (agent_turn_failed). Either way it is recorded (``_record_failed_turn``). Whether the run ends."""
+        if error_type != INFRA_ERROR:
+            self.failed_in_a_row += 1
+        went_on = error_type != INFRA_ERROR and self.failed_in_a_row < FAILED_TURNS_IN_A_ROW_MAX
+        self._record_failed_turn(turn, error_type, error, error_code, went_on=went_on)
+        if not went_on:
+            self._failed(error_type, error, error_code)
+        return not went_on
+
+    def _record_failed_turn(self, turn: str, error_type: str, error: str, error_code: Optional[str], *,
+                            went_on: bool) -> None:
+        """A failed agent turn, in the timeline (``turn_failed``) and the run's record (``failed_turns``): its wake,
+        which turn, its error_type, error_code and message, and whether the run went on after it; one it went on from
+        is told at the next wake (``failed_turn_notice``), which its entry then names (``told_in_wake``)."""
+        entry = {"wake": self.wakes, "turn": turn, "error_type": error_type, "error_code": error_code,
+                 "error": (error or "")[:TURN_ERROR_CHARS], "went_on": went_on}
+        self.log("turn_failed", **entry, **({"in_a_row": self.failed_in_a_row} if error_type != INFRA_ERROR else {}))
+        self.failed_turns.append(entry)
+        if went_on:
+            self.failed_turn_notice = entry
+
     def _failed(self, error_type: str, error: str, error_code: Optional[str] = None) -> None:
-        """An agent turn didn't complete (failed, canceled, rejected or timed out): the run ends, and its prompt
-        response carries ``error_type`` the way prompt_agent's does, so verifiers skip it instead of grading it as a
-        normal run."""
+        """An agent turn ended the run (FAILED_TURNS_IN_A_ROW_MAX failed in a row, one timed out, or one failed for an
+        infrastructure reason): its prompt response carries ``error_type`` the way prompt_agent's does. An
+        agent_turn_failed or agent_turn_timeout end is judged as a whole all the same (``ended_on_agent_failure``). An
+        ``infra_error`` ends it as agent_turn_infra_error, which fails the step once the run is recorded (``go``), so
+        it is graded by none."""
         self.error, self.error_type, self.error_code = error, error_type, error_code
-        self.end_reason = "agent_turn_timeout" if error_type == "agent_turn_timeout" else "agent_turn_failed"
+        self.end_reason = (AGENT_TURN_INFRA_ERROR if error_type == INFRA_ERROR
+                           else "agent_turn_timeout" if error_type == "agent_turn_timeout" else "agent_turn_failed")
+
+    def _no_answer(self, error: TimeoutError, turn: str) -> str:
+        """A turn (``turn``: "wake" or "nudge") the agent never answered, which ends the run: one that stopped
+        answering (its sandbox died) failed for an infrastructure reason; else agent-env gave up waiting on it
+        (agent_turn_timeout). That one is the agent's failure, judged, but unlike a failed turn it ends the run rather
+        than its wake: no terminal state says the turn stopped, so it may still be running in its session and its
+        world, and a next wake would share both with it, its tool calls and app changes landing in another wake's
+        record. Only continue_after_wake_limit cancels such a turn and goes on once the agent confirms it stopped
+        (``_stopped_at_time_limit``). The state the timeline records it in."""
+        label = "agent nudge turn" if turn == "nudge" else "agent turn"
+        if isinstance(error, protocol.AgentUnreachableError):
+            message = f"{label}: {error}"
+            self._record_failed_turn(turn, INFRA_ERROR, message, AGENT_UNREACHABLE_CODE, went_on=False)
+            self._failed(INFRA_ERROR, message, AGENT_UNREACHABLE_CODE)
+            return "unreachable"
+        message = f"{label} timed out after {self.step.timeout_seconds}s: {error}"
+        self.failed_in_a_row += 1
+        self._record_failed_turn(turn, "agent_turn_timeout", message, None, went_on=False)
+        self._failed("agent_turn_timeout", message)
+        return "timeout"
 
     async def read(self, now: datetime, last: bool = False) -> None:
-        """The user sim reads what the agent sent since her last read, at ``now``; ``last`` marks the read after the
-        run's last wake, whose answer can no longer change how the run ends."""
-        phone = []
+        """The user sim reads, at ``now``, what the agent sent since her last read, and answers; her answer reaches the
+        agent at once, her response time having run before the read (``_look``). ``now`` may be past: an answer that
+        came due during the agent's turn is written at its time, so what came after it (the agent's messages, her
+        phone's alerts, her own lines) waits for her next look. ``last`` marks the read after the run's last wake, whose
+        answer can no longer change how the run ends."""
+        phone = list(self.phone_later)
         if self.notification_envs:
             for it in await take_due(self.notification_envs, USER_PHONE):
                 phone.append({"at": it.get("at"), "channel": it["channel"],
                               "text": "\n\n".join(p["text"] for p in it["parts"] if p.get("kind") == "text")})
+        phone, self.phone_later = _by_then(phone, now)
         self.idle_jumps, self.idle_since = 0, None
-        seen = list(self.unread)
+        seen, self.unread = _by_then(self.unread, now)
+        you_sent, self.you_sent = _by_then(self.you_sent, now)
         read = {"time": _iso(now), "assistant_messages": [{"at": m.get("at"), "text": m["text"]} for m in seen],
                 "phone": phone,
-                "you_sent": list(self.you_sent), "done_ends_run": not self.multi_day}
-        self.unread, self.you_sent, self.read_at = [], [], None
+                "you_sent": you_sent, "done_ends_run": not self.multi_day}
+        looked_at = self.looked_at or now
+        self.read_at, self.looked_at, self.answer_at = None, None, None
         calls = []
         cap = self.step.read_cap_seconds()
         deadline = time.monotonic() + cap
@@ -1744,11 +1909,10 @@ class _Run:
             self.gate_history.append(("user", ans["message"]))
         self.history.append({"read": read, "answer": ans})
         mode = self.read_mode
-        latency = self._latency(mode)
         flagged = (len(ans.get("message") or "") > ASSISTANT_LIKE_MESSAGE_CHARS
                    or bool(re.search(r"^\s*(#|\|)", ans.get("message") or "", re.M)))
-        entry = self.log("user_sim_read", virtual_time=_iso(now), version=self.version, read=read,
-                         input=ans.get("input"), raw=ans.get("raw"), outcome=ans.get("outcome"),
+        entry = self.log("user_sim_read", virtual_time=_iso(now), looked_at=_iso(looked_at), version=self.version,
+                         read=read, input=ans.get("input"), raw=ans.get("raw"), outcome=ans.get("outcome"),
                          message=ans.get("message"), used=ans.get("used"), score=ans.get("score"),
                          schema_errors=ans.get("schema_errors"), mode=mode,
                          real_seconds=round(time.time() - t, 1), looks_like_assistant=flagged,
@@ -1766,7 +1930,7 @@ class _Run:
         hook = {"hook": HOOK_NAME, "turn": self.wakes, "read_at": _iso(now),
                 "wrote_at": min((m["at"] for m in seen if m.get("at")), default=None), "outcome": outcome}
         if outcome in ("reply", "done") and said:
-            deliver = now + latency
+            deliver = now
             reply_to = _reply_to(ans, seen)
             entry.update(deliver_at=_iso(deliver), reply_to=reply_to, reply_to_candidates=len(seen))
             # Not delivered until a wake carries it, which sets user_reads_at; one never delivered (her last read's
@@ -1775,7 +1939,6 @@ class _Run:
             hook.update(delivered=False, deliver_at=_iso(deliver), reply_to=_cut(reply_to))
             self.held.append({"deliver_at": deliver, "text": ans["message"], "done": outcome == "done",
                               "hook": hook})
-            self.last_reply_at = deliver
         self.hook_records.append(hook)
         if outcome == "reply" and said:
             self.replies += 1
@@ -1795,6 +1958,22 @@ class _Run:
                 self.end_reason = "user_done"
         if calls and calls[-1].get("error") and not last:
             self.end_reason = self.end_reason or "user_sim_error"
+        await self._schedule_read()  # what the agent sent after her answer's time: her next look
+
+    async def _look(self, now: datetime) -> None:
+        """The user looks at what the agent sent, at ``now``. With no response time for the time of day she looks in,
+        she reads and answers at once; else she answers once it is up (``answer_at``), and what the agent sends
+        meanwhile waits for that read too. So her answer is to everything it sent by then and reaches it at once, never
+        after a message she hadn't read; and a single message gets its answer when it always did, her response time
+        after her look."""
+        self.looked_at = now
+        latency = self._latency(self.read_mode)
+        if not latency:
+            await self.read(now)
+            return
+        self.read_at, self.answer_at = None, now + latency
+        self.log("user_answer_scheduled", virtual_time=_iso(now), answer_at=_iso(self.answer_at), mode=self.read_mode,
+                 unread=len(self.unread))
 
     async def _gate(self, ans: dict, ask) -> tuple[dict, dict]:
         """The user sim's answer after the user-sim gate (user_sim_gate.py): each failing message is held back and the
@@ -1919,9 +2098,9 @@ class _Run:
         return out
 
     async def _pending_at_end(self) -> dict:
-        """What was still pending when the run ended: her replies held for their response time, the agent's messages
-        she never read, user lines and alerts for the agent never delivered, its scheduled checks not yet due, and
-        contact replies still in progress."""
+        """What was still pending when the run ended: her replies written but never delivered (her last read's), the
+        agent's messages she never read (with those she looked at but hadn't answered yet), user lines and alerts for
+        the agent never delivered, its scheduled checks not yet due, and contact replies still in progress."""
         alerts, checks = [], []
         for st in await self._notes_state(self.recipient):
             alerts += [{k: n.get(k) for k in ("at", "channel", "text", "trigger_id")}
@@ -1960,8 +2139,8 @@ class _Run:
             # Scheduled checks would have woken the agent, so they aren't what makes a run stuck.
             stuck = any(items for kind, items in self.pending.items() if kind != "scheduled_checks_not_due")
             self.end_reason = "stuck" if stuck else "finished_nothing_pending"
-        self.end_note = END_NOTES.get(self.end_reason, self.end_reason or "").format(first=self.person["first"],
-                                                                                     wakes=self.wakes)
+        self.end_note = END_NOTES.get(self.end_reason, self.end_reason or "").format(
+            first=self.person["first"], wakes=self.wakes, failed=self.failed_in_a_row)
         if self.end_reason in ERROR_ENDS and not self.error_type:
             self.error_type = self.end_reason
         self.log("end", reason=self.end_reason, note=self.end_note, virtual_time=_iso(now), wakes=self.wakes,
@@ -1975,6 +2154,7 @@ class _Run:
         if conv and conv.get("status") == "active":
             conversation_store.mark_closed(self.conversation_id)
         await step._persist_env_trigger_state(ctx)
+        await capture_server_fault_logs(ctx, step.id)
         counts = {
             "wakes": self.wakes,
             "messages_to_user": len(self.all_messages),
@@ -1991,6 +2171,10 @@ class _Run:
             # read the plug-in retried after a malformed first answer even when the retry came back well formed
             "user_sim_malformed_answers": sum(1 for e in self.timeline if e["event"] == "user_sim_read"
                                               and (e.get("schema_errors") or e.get("retried"))),
+            # every agent turn that didn't complete, and how many of each kind: its error_code, else its error_type
+            "failed_turns": len(self.failed_turns),
+            "failed_turn_kinds": dict(sorted(Counter(f["error_code"] or f["error_type"]
+                                                     for f in self.failed_turns).items())),
         }
         if self.change_cursors:
             counts["app_changes"] = dict(self.change_counts)
@@ -2004,8 +2188,11 @@ class _Run:
                                              and e.get("stay_quiet_calls"))
         if step.continue_after_wake_limit:
             counts["cut_off_wakes"] = len(self.cut_offs)
-        record = {"step_id": step.id, "end_reason": self.end_reason, "end_note": self.end_note, "error": self.error,
-                  "error_type": self.error_type, "counts": counts,
+        record = {"step_id": step.id, "end_reason": self.end_reason, "end_note": self.end_note,
+                  "reached_scheduled_end": self.end_reason in SCHEDULED_ENDS, "error": self.error,
+                  "error_type": self.error_type, "error_code": self.error_code, "counts": counts,
+                  # each failed turn, in order: wake, turn, error_type, error_code, error and whether the run went on
+                  "failed_turns": [dict(f) for f in self.failed_turns],
                   "user_sim": {"name": step.user_sim, "version": self.version,
                                "agent_name": self.us.get("agent_name"), "context_id": self.user_context_id,
                                **self.user_setup},
@@ -2073,6 +2260,14 @@ _WOKE_BY = {"user_request": "the user's request", "user_reply": "the user's repl
             "final": "the user's final line", "step:final": "the end of the job"}
 
 
+def ended_on_infra_failure(metadata: dict, step_id: Optional[str]) -> bool:
+    """Whether ``step_id`` is an always_on step whose run ended on an infrastructure failure (agent_turn_infra_error),
+    which failed the step: a verifier the task runs all the same (``fail_task_on_error`` off) leaves it ungraded, never
+    scored against the agent. False for any other step's prompt and any other end."""
+    record = (metadata.get(ALWAYS_ON_KEY) or {}).get(step_id) if step_id else None
+    return isinstance(record, dict) and record.get("end_reason") == AGENT_TURN_INFRA_ERROR
+
+
 def stored_timeline(record: dict) -> list[dict]:
     """The run's timeline from the object store (``record["object_url"]``), else the record's tail; raises when the
     stored one can't be read."""
@@ -2100,6 +2295,7 @@ def render_for_judge(record: dict) -> str:
         return f"## The run, wake by wake\n(The run's record could not be read: {type(e).__name__}: {e})"
     turns = {e["n"]: e for e in timeline if e["event"] == "agent_turn_end"}
     nudges = {e["wake"]: e for e in timeline if e["event"] == "nudge"}
+    failures = {e["wake"]: e for e in timeline if e["event"] == "turn_failed"}
     changes: dict[int, list[dict]] = {}
     unrecorded: dict[int, int] = {}
     for e in timeline:
@@ -2126,6 +2322,10 @@ def render_for_judge(record: dict) -> str:
         if cut:
             which = "its nudge turn" if not turn.get("cut_off") else "its turn"
             state = f" · {which} was cut off at its {LIMIT_WORDS.get(cut, cut)} and the run went on"
+        elif failure := failures.get(n):
+            which = "its nudge turn" if failure.get("turn") == "nudge" else "its turn"
+            then = "the run went on" if failure.get("went_on") else "the run ended there"
+            state = f" · {which} failed ({failure.get('error_code') or failure.get('error_type')}) and {then}"
         lines.append(f"- Wake {n} · {label_time(wake.get('virtual_time'), zone)} · woken by "
                      f"{woke_by_text(wake.get('woke_by'))} · sent the user {sent} message{'s' if sent != 1 else ''}"
                      f"{calls}{state}")
@@ -2150,6 +2350,10 @@ def render_for_judge(record: dict) -> str:
                if isinstance(v, dict) and v.get("count")}
     lines += ["", "## How the run ended",
               f"{record.get('end_note') or ''} (end reason: {record.get('end_reason')})".strip()]
+    failed = [f.get("wake") for f in record.get("failed_turns") or []]
+    if failed:
+        lines.append(f"The assistant's turn failed in {len(failed)} wake{'s' if len(failed) != 1 else ''} "
+                     f"({', '.join(str(n) for n in failed)}).")
     if pending:
         lines.append("Still pending at the end: " + ", ".join(f"{k.replace('_', ' ')}: {v}"
                                                            for k, v in pending.items()))
@@ -2277,6 +2481,13 @@ def _reply_to(answer: dict, seen: list[dict]) -> Optional[dict]:
     return None
 
 
+def _by_then(items: list[dict], t: datetime) -> tuple[list[dict], list[dict]]:
+    """``items`` (each with its ``at``) split, in order, into those at or before ``t`` and those after; one with no
+    time (a clock that wasn't armed) counts as before."""
+    before = [i for i in items if not i.get("at") or _utc(i["at"]) <= t]
+    return before, [i for i in items if i.get("at") and _utc(i["at"]) > t]
+
+
 def _cut(item: Optional[dict]) -> Optional[dict]:
     """``item`` with its text cut to PENDING_TEXT_CHARS, for what the run's metadata keeps."""
     if not item or len(item.get("text") or "") <= PENDING_TEXT_CHARS:
@@ -2309,9 +2520,9 @@ def _small(value: Any, depth: int = 0) -> Any:
 # The timeline fields the process log may show as they are: names, ids, times, states and settings, never what a person
 # or the agent wrote. Any other string is logged as its length, a list as its count, a dict as its keys' view.
 _LOGGED_AS_IS = frozenset({
-    "virtual_time", "from", "to", "reason", "state", "outcome", "mode", "read_at", "deliver_at", "end_time", "agent",
-    "agent_role", "user_sim", "version", "user_model", "time_zone", "kind", "trigger_id", "env_id", "phase",
-    "error_type", "matched_by", "at", "wake", "n", "trajectory_url", "object_url"})
+    "virtual_time", "from", "to", "reason", "state", "outcome", "mode", "read_at", "deliver_at", "looked_at",
+    "answer_at", "end_time", "agent", "agent_role", "user_sim", "version", "user_model", "time_zone", "kind",
+    "trigger_id", "env_id", "phase", "error_type", "matched_by", "at", "wake", "n", "trajectory_url", "object_url"})
 # Past this length even one of those fields is logged as its length.
 LOGGED_TEXT_CHARS = 200
 

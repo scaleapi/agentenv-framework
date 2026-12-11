@@ -32,7 +32,28 @@ turn off becomes `--disallowedTools`, which keeps the CLI's defaults for the res
 `--strict-mcp-config`, so its MCP servers are only the task env's. A `deploy_agent` `peer_tools: false` also leaves out the peer_agents MCP
 server, so the agent can't message the task's other agents; an agent whose agent-config takes no `peer_tools` fails
 the deploy. A `deploy_agent` `web_tools: false` adds `WebSearch` and `WebFetch` to `--disallowedTools`, whatever
-`builtin_tools` selects. Tool search is off unless the agent's environment sets
+`builtin_tools` selects. A `deploy_agent` `egress_proxy` (`sandbox_name` and `port` of a `deploy_sandbox` step that
+serves an explicit HTTP proxy, optionally `container_name` and `ca_cert_path`) sends the agent's web traffic through
+that proxy: the step needs an allowlist `network_policy`, adds the proxy's exact tunnel host to it, and sets the
+`HTTP(S)_PROXY` and `ALL_PROXY` variables, which the CLI and the commands it runs read. `NO_PROXY` keeps loopback,
+the model endpoint, the envs it is registered with and any host the step's own `NO_PROXY` names direct; other
+allowlisted hosts stay on the proxy, since `NO_PROXY` also matches their subdomains. A step that sets its own proxy
+variables is refused. As
+under any restricting policy, the agent's own web tools are off unless the step sets `web_tools: true`, which also
+turns on hosted search, a path that doesn't go through the proxy. The proxy must take forward requests and `CONNECT`
+through the provider's tunnel, which is up to the provider. With `ca_cert_path`, for a proxy that intercepts TLS, the step reads that one public
+certificate from the proxy's sandbox, refuses anything but a single CA certificate with no key, appends it to the
+agent's `/etc/agentenv/ca.pem` and `ca-bundle.pem` before the agent's first prompt, and records its SHA-256 on the
+deployed agent; nothing is stored. While an agent clock is armed the image's own clock proxy takes the CLI's proxy
+variables, so an agent behind `egress_proxy` should not be armed. `egress_proxy` can't be combined with the step's
+`sandbox_name`: a restricting policy can't be applied to an existing sandbox, so the deploy is refused. `NO_PROXY` is
+fixed at deploy, so a host the agent learns later (another agent's URL, an env outside `env_ids`) goes through the
+proxy. Only the antigravity, claude-code, codex, grok-build, letta-code, muse-code and opencode images ship those two
+files and point `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` at them. On any other image
+`ca_cert_path` fails: the step closes the agent and raises `egress_proxy could not add the proxy's CA to the agent's
+trust files: no /etc/agentenv/ca.pem`. A client that ignores those variables rejects an intercepting proxy. The CA is
+appended as root in the agent's container on a VM, and as the provider's exec user otherwise; the step fails if any
+append fails. Tool search is off unless the agent's environment sets
 `ENABLE_TOOL_SEARCH`, so the CLI sends the env's tools and its own up front. The names are `ClaudeCodeTool`'s in
 `claude_bridge.py`: every tool the pinned CLI has, though which it offers by default depends on the model. A test fails
 when the Dockerfile's `CLAUDE_CODE_VERSION` moves, until `ClaudeCodeTool` and `TOOLS_CLI_VERSION` move with it.

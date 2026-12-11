@@ -20,9 +20,10 @@ What always_on reads from the record (``metadata["user_sims"][agent_name]``):
 
 - ``name`` (the agent name), ``display_name`` and ``first_name`` (else the display name's first word): how the agent's
   wakes and the user sim name the user; ``agent_name``: the deployed agent always_on asks (``ask`` below).
-- ``schedule`` (``wake``, ``sleep``, ``work``, ``work_days``, ``busy``): when the user reads, where ``sleep`` may be
-  past midnight (wake 08:00, sleep 00:30); ``response_times`` (minutes by ``morning`` / ``work`` / ``free``): how long
-  a reply is held; ``max_replies``: after that many replies the user stops reading. ``schedule`` and
+- ``schedule`` (``wake``, ``sleep``, ``work``, ``work_days``, ``busy``): when the user first looks, where ``sleep`` may
+  be past midnight (wake 08:00, sleep 00:30); ``response_times`` (minutes by ``morning`` / ``work`` / ``free``): how
+  long after that look she reads and answers, what the agent sends meanwhile joining that read; ``max_replies``: after
+  that many replies the user stops reading. ``schedule`` and
   ``response_times`` need the task's clock (``sync_env_clock``): always_on refuses to start a run that sets either
   with no clock armed. The user's time zone is the task clock's.
 - ``description``, ``permissions``, ``keep_private``: in ``person``, for the reads.
@@ -65,10 +66,10 @@ returns ``{"text", "structured", "trajectory_url"}``, or ``{"text": None, "struc
 
 ``answer`` returns ``{"outcome": "reply" | "no_reply" | "done", "message": str, "used": str | None}``, and may add
 ``input``, ``raw``, ``score``, ``schema_errors``, ``turns``, ``retried``, ``first_answer``, ``shown`` and
-``past_turn_cap``, which always_on records. A ``reply`` or ``done`` with text is held for the response time, then
-wakes the agent as the user's message; the recorded extras (``used``, ``score``, ...) never reach the agent. A reply
-that never reaches the agent (one still held when the run ends, or the answer to the last read below) is recorded with
-``delivered: false``. ``done`` ends a one-sitting run after the agent's turn on that message, or at once when it has
+``past_turn_cap``, which always_on records. A ``reply`` or ``done`` with text wakes the agent as the user's message at
+once, labelled with the read's time (her response time ran before the read); the recorded extras (``used``,
+``score``, ...) never reach the agent. A reply that never reaches the agent (the answer to the last read below) is
+recorded with ``delivered: false``. ``done`` ends a one-sitting run after the agent's turn on that message, or at once when it has
 no text, with no further reads; in a multi-day run it is only recorded.
 When the last ``ask`` of a read returned an error, the run ends (``user_sim_error``).
 
@@ -155,8 +156,8 @@ def schedule_problems(schedule: Any, response_times: Any, max_replies: Any) -> l
         if not (isinstance(busy, list) and all(isinstance(b, dict) and _local_time(b.get("start"))
                                                and _local_time(b.get("end")) for b in busy)):
             out.append('schedule.busy must be a list of {start, end} local times, like "2026-11-12T09:00"')
-    if response_times is not None and not schedule:  # no schedule, or {}: the user reads at once, nothing is held
-        out.append("response_times needs a schedule (an empty one counts as none); without one, replies are never held")
+    if response_times is not None and not schedule:  # no schedule, or {}: the user reads and answers at once
+        out.append("response_times needs a schedule (an empty one counts as none); without one, the user answers at once")
     if response_times is not None:
         if not isinstance(response_times, dict):
             out.append(f"response_times must be an object of minutes by {list(RESPONSE_TIME_KEYS)}")

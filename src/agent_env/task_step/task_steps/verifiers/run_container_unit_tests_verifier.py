@@ -54,7 +54,7 @@ from agent_env.task_step.context import StepContextError, TaskStepContext, dual_
 from agent_env.task_step.task_step import TaskStepDependency
 from agent_env.task_step.task_steps.run_code import _DriverTarget
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator
-from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
+from agent_env.task_step.task_steps.verifiers.verifier import OVERRIDDEN_SETTING, Verification, VerifierTaskStep
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +218,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         ) if changed]
         settings["command"] = overrides.get("command", self.command)
         settings["env_vars"] = sorted({*self.env_vars, *override_env})
-        return {**settings, "overridden": overridden}
+        return {**settings, OVERRIDDEN_SETTING: overridden}
 
     def _resolve_command(self, context: TaskStepContext) -> tuple[str, dict[str, str]]:
         """Resolve ``(command, extra_env)`` for this run, so a value can vary without a
