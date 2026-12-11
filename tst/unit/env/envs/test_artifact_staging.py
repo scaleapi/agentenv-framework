@@ -49,7 +49,9 @@ def host(tmp_path, monkeypatch):
     sandbox.load_object_file = load_object_file
 
     def docker_calls() -> list[list[str]]:
-        return [call.strip("\n").split("\n") for call in log.read_text().split("---\n")[:-1]] if log.exists() else []
+        """Each docker call but the runtime lookup a copy into a container starts with."""
+        calls = [call.strip("\n").split("\n") for call in log.read_text().split("---\n")[:-1]] if log.exists() else []
+        return [call for call in calls if call[0] != "inspect"]
 
     return SimpleNamespace(sandbox=sandbox, root=tmp_path, docker_calls=docker_calls)
 

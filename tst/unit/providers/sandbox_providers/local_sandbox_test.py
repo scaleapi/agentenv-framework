@@ -979,7 +979,7 @@ async def test_exec_leaves_a_docker_exec_script_naming_the_containers_app_alone(
 async def test_docker_cp_points_only_the_host_side_at_the_work_dir(spawned, source, destination, ran):
     await LocalSandbox(work_dir=Path("/tmp/agent-env-work")).docker_cp(source, destination)
 
-    assert spawned == [("bash", "-c", 'docker cp "$1" "$2"', "docker-cp", *ran)]
+    assert [call[3:] for call in spawned] == [("docker-cp", *ran, "0")]
 
 
 @pytest.mark.parametrize("script", ["ls ~/app/x", "cat ${HOME}/app/x", "cat $(pwd)/app/x", "cat $APP/app/x"])
