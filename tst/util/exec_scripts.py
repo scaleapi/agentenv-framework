@@ -9,7 +9,11 @@ from pathlib import Path
 
 
 def script_run(args: tuple[str, ...]) -> str:
-    """The script of ``("sudo", "bash", "-c", script, name, *params)``, each ``"$n"`` replaced by its param."""
+    """The script of ``("sudo", "bash", "-c", script, name, *params)``, each ``"$n"`` replaced by its param. A
+    ``docker_cp`` exec reads as the ``docker cp`` it makes, followed by `` && rm -f source`` when it removes the source."""
+    if args[4:5] == ("docker-cp",):
+        source, destination, remove_source = args[5:8]
+        return f"docker cp {source} {destination}" + (f" && rm -f {source}" if remove_source == "1" else "")
     script = args[3]
     for n, param in enumerate(args[5:], 1):
         script = script.replace(f'"${n}"', param)

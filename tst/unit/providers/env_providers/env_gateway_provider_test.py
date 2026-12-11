@@ -1272,6 +1272,25 @@ def test_the_compose_services_a_deploy_logs_are_its_rendered_services_and_none_o
         assert not set(networks) & set(_compose_services(compose))
 
 
+@pytest.mark.parametrize("slot", [{}, {"door_token": "the-door-token"}], ids=["default", "slot"])
+def test_a_quoted_or_multiline_value_in_a_rendered_compose_reads_back_as_written(slot):
+    from agent_env.env.envs.service_db import ServiceDBConfig
+    from agent_env.providers.env_providers.stack_layout import StackLayout
+
+    values = {"VENDOR_API_KEY": "first: half", "SIGNING_PASSWORD": "-----BEGIN-----\nkey body\n-----END-----",
+              "PLAIN": "a: b"}
+    rendered = EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack", extra_env_vars=values)],
+        gateway_image="agent-gateway",
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+        **({"stack_layout": StackLayout.for_slot(3), **slot} if slot else {}),
+    )
+    env = dict(item.split("=", 1) for item in yaml.safe_load(rendered)["services"]["slack"]["environment"])
+    assert {key: env[key] for key in values} == values
+    assert _compose_services(rendered).count("slack") == 1
+
+
 @pytest.mark.parametrize("names", [("cf-access-client-id", "cf-access-client-secret"), ()], ids=["named", "none"])
 def test_compose_gives_the_gateway_the_names_of_the_providers_request_headers_alone(names, monkeypatch):
     from agent_env.env.envs.service_db import ServiceDBConfig
@@ -1676,6 +1695,24 @@ def test_extra_env_vars_overriding_only_service_name_diverges_the_pair():
     assert _env_values(block, "ENVIRONMENT_NAME") == [_ENV_NAME]
 
 
+@pytest.mark.parametrize("value", ["a\nprivileged: true", "x\n  evil:\n    image: busybox", "k: v", "\x07bell", " #x"])
+def test_an_env_value_stays_one_string_and_adds_no_key_or_service(value):
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    compose = yaml.safe_load(EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image=_ENV_IMAGE, environment_name=_ENV_NAME, extra_env_vars={"V": value})],
+        sidecars=[SidecarConfig(environment_name="relay", image_artifact=_FakeImageArtifact("ecr/relay:1.0.4"),
+                                container_port=8000, host_port=18768, env={"V": value})],
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+    ))
+    services = compose["services"]
+    assert set(services) == {"servicedb", _ENV_NAME, "gateway", "relay"}
+    for name in (_ENV_NAME, "relay"):
+        assert "privileged" not in services[name]
+        assert services[name]["environment"][-1] == f"V={value}"
+
+
 def test_service_name_still_emitted_until_fd1730_removes_it():
     """REGRESSION GUARD — the dual-inject is additive-only: SERVICE_NAME must keep being emitted
     for MCP servers AND website backends, because the deployed fleet still reads it. Dropping that
@@ -1977,10 +2014,10 @@ async def test_probe_compares_the_gateway_tools_with_the_stored_card(monkeypatch
     assert record.levelno == (logging.INFO if status == "ok" else logging.WARNING)
     assert f"env_id=crm-suite status={status} tools={len(tools)} " in record.getMessage()
     assert record.getMessage().endswith(f" children=a,b missing={missing}")
-    env_gateway_provider._tool_names.assert_awaited_once_with("https://gw.example/mcp")
+    env_gateway_provider._tool_names.assert_awaited_once_with("https://gw.example/mcp", headers=None)
 
 
-async def _never_answers(_mcp_url: str) -> set[str]:
+async def _never_answers(_mcp_url: str, **_) -> set[str]:
     await asyncio.sleep(60)
     return set()
 
@@ -2175,7 +2212,7 @@ async def test_deploy_returns_the_gateway_record_for_the_env(caplog):
         record = await gp.deploy(env, _vm_provider(create_vm=AsyncMock(return_value=vm)), gateway_mode=GatewayMode.CONSISTENT,
                                    ttl_seconds=60, env_state_type="remote")
 
-    clashes_checked.assert_awaited_once_with("https://vm.example")
+    clashes_checked.assert_awaited_once_with("https://vm.example", headers={})
 
     acquire.assert_awaited_once_with(env_state_type="remote", ttl_seconds=60, name_hint="crm-env", env_state_instance_id=None)
     [server] = compose.call_args.kwargs["mcp_servers"]

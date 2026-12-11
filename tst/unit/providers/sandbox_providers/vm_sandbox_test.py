@@ -916,17 +916,95 @@ class _ArgsRecorder(VmSandbox):
         return self._exit_code, "", "no such container"
 
 
+_FAKE_DOCKER = """#!/bin/sh
+case "$1" in
+  inspect) echo "$RUNTIME" ;;
+  cp) shift; printf '%s\\n' "$@" >> "$CP_LOG" ;;
+  exec)
+    shift; [ "$1" = -i ] && shift; shift 3
+    case "$1" in
+      mkdir) mkdir -p "$ROOT$3" ;;
+      tar) tar -xof - -C "$ROOT$5" ;;
+      *) exit 99 ;;
+    esac ;;
+esac
+"""
+
+
+class _RunsDockerCp(_ArgsRecorder):
+    """Runs ``docker_cp``'s script under bash, its ``docker`` a fake: the container's root is ``root``, and the
+    runtime it reports ``runtime``."""
+
+    def __init__(self, tmp_path, runtime: str):
+        super().__init__()
+        self.root = tmp_path / "container"
+        self.root.mkdir()
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "docker").write_text(_FAKE_DOCKER)
+        (bin_dir / "docker").chmod(0o755)
+        self.cp_log = tmp_path / "cp.log"
+        self.env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "RUNTIME": runtime, "ROOT": str(self.root),
+                    "CP_LOG": str(self.cp_log)}
+
+    async def exec_with_output(self, *args):
+        assert args[:3] == ("sudo", "bash", "-c")
+        ran = subprocess.run(["bash", "-c", *args[3:]], capture_output=True, text=True, env=self.env)
+        return ran.returncode, ran.stdout, ran.stderr
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("remove_source, script", [
-    (False, 'docker cp "$1" "$2"'),
-    (True, 'docker cp "$1" "$2" && rm -f "$1"'),
+@pytest.mark.parametrize("remove_source, name", [(False, "f1.bin"), (True, "f1.bin"), (False, "-seed.json")])
+async def test_a_file_copied_into_a_gvisor_container_lands_at_its_path(tmp_path, remove_source, name):
+    sandbox = _RunsDockerCp(tmp_path, "runsc")
+    (sandbox.root / "data docs").mkdir()
+    source = tmp_path / "staged file"
+    source.write_bytes(b"one\x00two")
+
+    await sandbox.docker_cp(str(source), f"box:/data docs/{name}", remove_source=remove_source)
+
+    assert (sandbox.root / "data docs" / name).read_bytes() == b"one\x00two"
+    assert source.exists() is not remove_source
+    assert not sandbox.cp_log.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_folders_contents_copied_into_a_gvisor_container_land_in_its_destination(tmp_path):
+    sandbox = _RunsDockerCp(tmp_path, "runsc")
+    staged = tmp_path / "stage"
+    (staged / "sub").mkdir(parents=True)
+    (staged / "a.txt").write_text("a")
+    (staged / "sub" / "b.txt").write_text("b")
+
+    await sandbox.docker_cp(f"{staged}/.", "box:/etc/agentenv")
+
+    assert (sandbox.root / "etc/agentenv/a.txt").read_text() == "a"
+    assert (sandbox.root / "etc/agentenv/sub/b.txt").read_text() == "b"
+
+
+@pytest.mark.asyncio
+async def test_a_copy_into_a_gvisor_container_whose_folder_is_missing_fails(tmp_path):
+    sandbox = _RunsDockerCp(tmp_path, "runsc")
+    source = tmp_path / "f"
+    source.write_text("x")
+
+    with pytest.raises(RuntimeError, match="docker cp"):
+        await sandbox.docker_cp(str(source), "box:/missing/f", remove_source=True)
+    assert source.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime, source, destination", [
+    ("runc", "/tmp/a b", "box:/app/x"),
+    ("", "/tmp/a b", "gone:/app/x"),
+    ("runsc", "box:/app/out.txt", "/tmp/out.txt"),
 ])
-async def test_docker_cp_passes_its_paths_as_arguments(remove_source, script):
-    sandbox = _ArgsRecorder()
+async def test_any_other_copy_is_a_plain_docker_cp(tmp_path, runtime, source, destination):
+    sandbox = _RunsDockerCp(tmp_path, runtime)
 
-    await sandbox.docker_cp("/tmp/a b", "c:/app/x", remove_source=remove_source)
+    await sandbox.docker_cp(source, destination)
 
-    assert sandbox.calls == [("sudo", "bash", "-c", script, "docker-cp", "/tmp/a b", "c:/app/x")]
+    assert sandbox.cp_log.read_text().splitlines() == [source, destination]
 
 
 @pytest.mark.asyncio

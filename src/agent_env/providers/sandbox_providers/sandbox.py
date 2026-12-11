@@ -67,6 +67,26 @@ _RUN_FAILED = ("returned a non-zero code", "did not complete successfully")
 _RATE_LIMITED = ("toomanyrequests", "429 too many requests")
 _RATE_LIMIT_WAITS_SECONDS = (10, 30)
 
+_DOCKER_CP = r"""
+set -euo pipefail
+src=$1 dst=$2 remove_source=$3
+container=${dst%%:*} path=${dst#*:}
+runtime=$(docker inspect -f '{{.HostConfig.Runtime}}' "$container" 2>/dev/null || true)
+if [[ $dst == /* || $runtime != runsc ]]; then
+  docker cp "$src" "$dst"
+elif [[ $src == */. ]]; then
+  docker exec -u 0 "$container" mkdir -p "$path"
+  tar -C "${src%/.}" -cf - . | docker exec -i -u 0 "$container" tar -xof - -C "$path"
+else
+  stage=$(mktemp -d)
+  trap 'rm -rf "$stage"' EXIT
+  name=$(basename -- "$path")
+  ln "$src" "$stage/$name" 2>/dev/null || cp -a "$src" "$stage/$name"
+  tar -C "$stage" -cf - "./$name" | docker exec -i -u 0 "$container" tar -xof - -C "$(dirname -- "$path")"
+fi
+if [[ $remove_source == 1 ]]; then rm -f "$src"; fi
+"""
+
 # A VM file is read off its host one range per exec, whose base64 every provider's exec returns in one response. A
 # provider serves each exec a fraction of its bandwidth, so many ranges are in flight.
 _READ_RANGE_BYTES = 4 * 1024 * 1024
@@ -181,7 +201,7 @@ class Sandbox(ABC):
     @property
     def walls_verified(self) -> bool:
         """Whether the framework itself set up and tested the walls between slots on this sandbox, so stacks of
-        different runs may share it. False for every sandbox today: nothing sets up those walls yet."""
+        different runs may share it. False here; only a Modal VM shared box whose walls passed their self-test says so."""
         return False
 
     def url_from_sandbox(self, url: str) -> str:
@@ -569,9 +589,15 @@ class VmSandbox(Sandbox):
     async def docker_cp(self, source: str, destination: str, *, remove_source: bool = False) -> None:
         """``docker cp source destination``, one side ``container:path``. The paths go as arguments, not
         script text, so a sandbox that maps its paths (the local one maps /app) maps only the host side.
-        ``remove_source`` deletes the copied host file in the same exec."""
-        script = 'docker cp "$1" "$2"' + (' && rm -f "$1"' if remove_source else "")
-        exit_code, stdout, stderr = await self.exec_with_output("sudo", "bash", "-c", script, "docker-cp", source, destination)
+        ``remove_source`` deletes the copied host file in the same exec.
+
+        Into a container that runs under gVisor (``runsc``, as on a shared box), the files go as a tar stream through
+        ``docker exec``, extracted by the container's own ``tar`` and owned by root as ``docker cp`` leaves them:
+        gVisor never sees a file ``docker cp`` writes into a running container. The destination is then a file's full
+        path, or a directory a ``dir/.`` source's contents go into."""
+        exit_code, stdout, stderr = await self.exec_with_output(
+            "sudo", "bash", "-c", _DOCKER_CP, "docker-cp", source, destination, "1" if remove_source else "0"
+        )
         if exit_code != 0:
             raise RuntimeError(
                 f"docker cp {source} {destination} failed (exit {exit_code}):\nstdout: {stdout[-1500:]}\nstderr: {stderr[-1500:]}"

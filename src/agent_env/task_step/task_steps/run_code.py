@@ -15,7 +15,10 @@ file can import its siblings; non-``.py`` members are skipped. ``script_file`` n
 the entry, defaulting to the sole ``.py`` member or to ``run.py``.
 
 Target: with ``env_id`` set, the script runs on that env's VM host, or in its container for an
-env in a container sandbox, whose image needs python3 (no agent, no LLM key); for an env whose card
+env in a container sandbox, whose image needs python3 (no agent, no LLM key); for an env in one slot of a VM other
+runs share, in that slot's gateway container, as root there, since the VM's host is every slot's: it reaches the
+gateway on loopback, inside the slot's door, and any other address of the env as the slot's own services do; for an
+env whose card
 serves computer-exec/v1 (a computer), inside the computer as its session user, through the driver:
 staged under ``~/.agentenv/run_code/<step id>/`` with ``data/add``, run with ``run``, its result read
 with ``data/get``, and the folder then removed, since the agent can read the home; with
@@ -27,6 +30,7 @@ it can see the agent's workspace.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -39,8 +43,11 @@ from agentenv_protocol.computer import COMPUTER_EXEC
 
 from agent_env.artifact import Artifact, FileArtifact
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
-from agent_env.env.env import DeployedSandboxEnv, require_sandbox
+from agent_env.env.env import DeployedGatewayEnv, DeployedSandboxEnv, require_sandbox
 from agent_env.env.envs.computer.utils import inside
+from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT
+from agent_env.providers.env_providers.constants import GATEWAY_SERVICE_NAME
+from agent_env.providers.env_providers.stack_layout import StackLayout
 from agent_env.providers.sandbox_providers.sandbox import into_container
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
@@ -62,6 +69,17 @@ _RUNNER_TOOL = ("python3", "-I", "-c", _RUNNER_SOURCE)
 
 # A universe member with one of these names would shadow run_code's own staging files.
 _RESERVED_MEMBERS = frozenset({"runner.py", "input.json", "output.json", "runner.lock", "runner.pid"})
+
+# How a file is written in a slot's container: base64 text appended in pieces of this many characters, each one
+# command's argument, well under the kernel's limit on one argument.
+_SLOT_WRITE_CHUNK = 64 * 1024
+_APPEND_B64 = ("import base64, os, sys\n"
+               "os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)\n"
+               "with open(sys.argv[1], sys.argv[2] + 'b') as f:\n"
+               "    f.write(base64.b64decode(sys.argv[3]))\n")
+
+# The most characters of a failed command's output a slot error quotes, kept from the end.
+_SLOT_ERROR_TAIL_CHARS = 300
 
 # Where a single-file FileArtifact is always staged, regardless of its own filename.
 _STAGED_SCRIPT = "script.py"
@@ -430,7 +448,24 @@ class RunCodeTaskStep(TaskStep):
         )
         sandbox = await provider.get_sandbox(deployed.sandbox_id)
         # An env in a container sandbox has no host to run on: the script runs in the container, beside its server.
-        return _HostTarget(sandbox) if isinstance(sandbox, VmSandbox) else _AgentTarget(sandbox, prefix=())
+        if not isinstance(sandbox, VmSandbox):
+            return _AgentTarget(sandbox, prefix=())
+        if isinstance(deployed, DeployedGatewayEnv):
+            layout = StackLayout.from_record(deployed.stack_layout)
+            if layout.is_slot:
+                return await self._slot_target(sandbox, layout)
+        return _HostTarget(sandbox)
+
+    async def _slot_target(self, sandbox: Any, layout: StackLayout) -> _SlotTarget:
+        """In the gateway container of ``layout``'s slot, the one place in the slot every gateway stack has."""
+        command = ("sudo", *layout.compose_argv, "ps", "-q", GATEWAY_SERVICE_NAME)
+        exit_code, stdout, stderr = await sandbox.exec_with_output(*command)
+        container = stdout.strip()
+        if exit_code != 0 or not container or len(container.split()) != 1:
+            raise StepContextError(f"env '{self.env_id}' is in slot {layout.compose_project}, whose gateway container "
+                                   f"isn't running, so there is nowhere in the slot to run the script: "
+                                   f"{(stderr or stdout).strip()[-_SLOT_ERROR_TAIL_CHARS:]}")
+        return _SlotTarget(sandbox, ("sudo", "docker", "exec", "-u", "0", container), container, layout)
 
     def _driver_target(self, deployed: DeployedSandboxEnv) -> _DriverTarget:
         """Inside the computer, through its driver, once its card serves what the run needs and allows its timeout."""
@@ -636,6 +671,40 @@ class _AgentTarget:
 
     async def run(self, *command: str) -> tuple[int, str, str]:
         return await self.sandbox.exec_with_output(*self.prefix, *command)
+
+
+@dataclass
+class _SlotTarget(_AgentTarget):
+    """Runs the script in the gateway container of one slot of a shared VM (``layout``), where the gateway is on
+    loopback. An address of the env under the gateway's tunnel comes back on loopback; any other the env's record
+    holds is published through the slot's door, which a container in the slot can't reach, so it comes back None.
+
+    Files are written by a process in the container, not copied in from the host: gVisor caches what the container's
+    root filesystem holds, so a file ``docker cp`` adds can stay unseen inside (gVisor's FAQ, "I can't see a file
+    copied with: docker cp")."""
+
+    layout: StackLayout | None = None
+
+    async def write_file(self, path: str, content: str) -> None:
+        data = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        chunks = [data[i:i + _SLOT_WRITE_CHUNK] for i in range(0, len(data), _SLOT_WRITE_CHUNK)] or [""]
+        for i, chunk in enumerate(chunks):
+            exit_code, _, stderr = await self.run("python3", "-c", _APPEND_B64, path, "w" if i == 0 else "a", chunk)
+            if exit_code != 0:
+                raise OSError(f"couldn't write {path} in the slot's gateway container: {stderr[-_SLOT_ERROR_TAIL_CHARS:]}")
+
+    def endpoints(self, deployed: DeployedSandboxEnv) -> dict:
+        return {"id": deployed.env_id, "url": self._in_slot(deployed.environment_url),
+                "mcp_url": self._in_slot(deployed.mcp_url), "headers": deployed.control_headers}
+
+    def _in_slot(self, url: str | None) -> str | None:
+        tunnel = (self.sandbox.tunnel_urls or {}).get(self.layout.host_port(AGENT_ENV_GATEWAY_MCP_PORT))
+        if not url or not tunnel:
+            return None
+        base = tunnel.rstrip("/")
+        if url != base and not url.startswith(f"{base}/"):
+            return None
+        return f"http://127.0.0.1:{AGENT_ENV_GATEWAY_MCP_PORT}{url[len(base):]}"
 
 
 @dataclass
