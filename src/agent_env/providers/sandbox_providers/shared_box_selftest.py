@@ -128,7 +128,6 @@ class ProbePlan:
     facts: BoxFacts
     slots: tuple[ProbeSlot, ProbeSlot]
     no_new_privileges: bool
-    open_egress: bool
 
     @property
     def inside(self) -> ProbeSlot:
@@ -145,8 +144,6 @@ class Probe:
     expected: frozenset[str]
     timeout_s: float
     run: Callable[[VmSandbox, ProbePlan], Awaitable[str]]
-    #: Run only when the box's egress is open: under an allowlist, the internet and its names aren't the walls' to give.
-    needs_open_egress: bool = False
 
 
 async def run_walls_probes(box: VmSandbox, *, dockerd_config: Mapping) -> list[ProbeResult]:
@@ -179,9 +176,6 @@ async def run_walls_probes(box: VmSandbox, *, dockerd_config: Mapping) -> list[P
 
     await attempt("box_facts", frozenset({"read"}), 30, read_plan)
     for probe in PROBES:
-        if probe.needs_open_egress and not plan.open_egress:
-            logger.info(f"walls probe {probe.name} not run on {box.sandbox_id}: its egress is allowlisted")
-            continue
         await attempt(probe.name, probe.expected, probe.timeout_s, lambda probe=probe: probe.run(box, plan))
     return results
 
@@ -209,10 +203,8 @@ async def _plan(box: VmSandbox, dockerd_config: Mapping) -> ProbePlan:
         facts = BoxFacts(**json.loads(answer))
     except (ValueError, TypeError):
         raise RuntimeError(f"the box's address, kernel and resolv.conf weren't read: {answer}") from None
-    policy = box.network_policy
     return ProbePlan(facts, tuple(_probe_slot(StackLayout.for_slot(i)) for i in _PROBE_SLOTS),
-                     no_new_privileges=bool(dockerd_config.get("no-new-privileges")),
-                     open_egress=policy is None or not policy.restricts_egress)
+                     no_new_privileges=bool(dockerd_config.get("no-new-privileges")))
 
 
 def _probe_slot(layout: StackLayout) -> ProbeSlot:
@@ -432,8 +424,8 @@ PROBES: tuple[Probe, ...] = (
     _blocked_from_inside("a_to_box_ip", lambda plan: [f"{plan.facts.address}:{port}" for port in (22, 80, 2375)]),
     _blocked_from_inside("a_to_private_ranges", _private_range_targets),
     _blocked_from_inside("a_ipv6", lambda plan: list(_PUBLIC_IPV6)),
-    Probe("dns", frozenset({"answers"}), ONE_COMMAND_S, _dns_answers_through_the_mounted_resolv_conf, needs_open_egress=True),
-    Probe("internet", frozenset({"204"}), CONNECTIONS_S, _internet_is_reachable, needs_open_egress=True),
+    Probe("dns", frozenset({"answers"}), ONE_COMMAND_S, _dns_answers_through_the_mounted_resolv_conf),
+    Probe("internet", frozenset({"204"}), CONNECTIONS_S, _internet_is_reachable),
     Probe("door", frozenset({"401 401 200 400"}), CONNECTIONS_S, _door_takes_only_its_token),
     Probe("probe_slots_torn_down", frozenset({"torn down"}), BOX_STATE_S, _probe_slots_tear_down),
 )

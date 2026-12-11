@@ -25,7 +25,6 @@ from agent_env.providers.env_providers.stack_layout import StackLayout
 from agent_env.providers.sandbox_providers import modal_vm_sandbox, shared_box_selftest
 from agent_env.providers.sandbox_providers.modal_sandbox import WALLS_TAG, WALLS_VERSION
 from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandbox, ModalVmSandboxProvider
-from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
 from agent_env.providers.sandbox_providers.shared_box_selftest import PROBE_MARKER, PROBES, WallsNotVerified
 from tst.unit.providers.sandbox_providers.modal_shared_box_test import BOX, _offline, modal_api, modal_sb, provider
 
@@ -160,16 +159,6 @@ async def test_a_probe_that_doesnt_answer_in_time_leaves_the_box_untagged_and_en
 
 
 @pytest.mark.asyncio
-async def test_a_box_whose_egress_is_allowlisted_is_verified_without_the_internet_probes(box_api):
-    policy = NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=("pypi.org",))
-
-    box = await spied_provider().create_shared_box("box-1", network_policy=policy)
-
-    assert box.walls_verified is True
-    assert box_api.box.events == [e for e in EVERY_PROBE if e not in ("dns", "internet")][:-1] + [TEARDOWN] * 2 + ["tag"]
-
-
-@pytest.mark.asyncio
 async def test_a_box_not_set_up_for_a_gateway_runs_no_probe_and_stays_unverified_even_if_tagged_verified(box_api):
     box_api.sb.get_tags.aio.return_value = {**BOX, WALLS_TAG: WALLS_VERSION}
 
@@ -287,4 +276,4 @@ def test_a_slot_must_not_reach_a_private_resolver_off_dns_but_may_reach_a_public
 
 def _plan_stub() -> shared_box_selftest.ProbePlan:
     return shared_box_selftest.ProbePlan(facts=shared_box_selftest.BoxFacts("", "", ""), slots=(None, None),
-                                         no_new_privileges=False, open_egress=True)
+                                         no_new_privileges=False)

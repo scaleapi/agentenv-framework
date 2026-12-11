@@ -509,9 +509,14 @@ class ModalVmSandboxProvider(SandboxProvider):
         later ``set_tags`` would replace its attribution tags. Set up for a gateway, it has the walls between its slots
         too, and returns only once ``verify_walls`` has verified them; a box whose walls fail it is ended through
         ``terminate_shared_box`` and its error raised. Its handle's terminate, and ``terminate_sandbox``, refuse to end
-        it: only ``terminate_shared_box`` does."""
+        it: only ``terminate_shared_box`` does. One set up for a gateway under a network policy that restricts egress is
+        refused before it's created: the self-test pulls its probe image and the door's packages on the box, which an
+        allowlist would block."""
         if not _MODAL_TAG_KEY.fullmatch(box_id):
             raise ValueError(f"shared box id {box_id!r} can't be a Modal tag: use 1-63 of a-z A-Z 0-9 . _ -")
+        if setup_for_gateway and network_policy is not None and network_policy.restricts_egress:
+            raise ValueError(f"shared box {box_id} can't restrict egress ({network_policy.mode.value}): its walls' "
+                             f"self-test needs the probe image's registry and PyPI")
         box = await self._created(_KEEPALIVE_CMD, _SHARED_BOX_IMAGE, cpu=cpu, memory=memory, timeout=timeout,
                                   ports=list(exposed_ports or []), attribution=attribution,
                                   network_policy=network_policy, setup_for_gateway=setup_for_gateway,

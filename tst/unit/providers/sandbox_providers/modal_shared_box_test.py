@@ -33,6 +33,7 @@ from agent_env.providers.sandbox_providers.modal_vm_sandbox import (
     ModalVmSandboxProvider,
     _mark_walls_verified,
 )
+from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
 from tst.unit.store.fakes import FakeImageStore
 
 BOX = {SHARED_BOX_TAG: "box-1"}
@@ -244,6 +245,8 @@ async def test_create_shared_box_tags_the_vm_with_its_box_beside_its_attribution
     pytest.param(lambda p: p.create_shared_box(""), None, id="empty id"),
     pytest.param(lambda p: p.create_shared_box("box 1"), None, id="id outside a tag's characters"),
     pytest.param(lambda p: p.create_shared_box("b" * 64), None, id="id longer than a tag"),
+    pytest.param(lambda p: p.create_shared_box("box-1", network_policy=NetworkPolicy(
+        mode=NetworkMode.ALLOWLIST, allow_hosts=("pypi.org",))), "restrict egress", id="egress allowlisted"),
 ])
 @pytest.mark.asyncio
 async def test_a_sandbox_is_refused_before_it_is_created(modal_api, create, match):
