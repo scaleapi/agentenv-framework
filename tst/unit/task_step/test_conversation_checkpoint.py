@@ -340,3 +340,20 @@ async def test_a_checkpoint_interval_skips_boundaries_too_soon_after_the_last_ch
 
     assert sessions.saved == []   # every boundary came within the hour since the conversation started
     assert cp.CHECKPOINTS_KEY not in ctx.metadata
+
+
+def test_exports_compare_equal_without_folder_entries_or_keys_that_hold_nothing():
+    import io
+    import zipfile
+
+    def zipped(members: dict) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as z:
+            for name, data in members.items():
+                z.writestr(name, data)
+        return buffer.getvalue()
+
+    plain = zipped({"root/a.txt": "x", "data.json": json.dumps({"rows": [1], "groups": []})})
+    foldered = zipped({"root/": "", "root/a.txt": "x", "data.json": json.dumps({"rows": [1]})})
+    assert cp._data_difference("svc.zip", plain, foldered) is None
+    assert cp._data_difference("svc.zip", plain, zipped({"root/a.txt": "y", "data.json": "{}"})) is not None

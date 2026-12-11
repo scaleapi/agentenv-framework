@@ -276,7 +276,7 @@ async def read_changes(deployed, after_id: int) -> tuple[list[dict], int]:
 
 
 async def save_env(context: TaskStepContext, deployed, step_id: str, prefix_key: str, last_change_id: int,
-                   base: Optional[tuple[str, Optional[int]]] = None) -> dict:
+                   base: Optional[tuple[str, Optional[int]]] = None, exported_before: Optional[set[str]] = None) -> dict:
     """One deployed env at a checkpoint: its state in a new version of the run's checkpoint universe, its clock state,
     and its changelog rows since ``last_change_id``. Only the services whose changelog moved since ``base`` (the last
     checkpoint's universe, else the universe the env loaded) are exported again; the universe takes every other
@@ -327,6 +327,10 @@ async def save_env(context: TaskStepContext, deployed, step_id: str, prefix_key:
                          "services": result.environments_snapshotted}
     entry["exported"] = sorted(changed) if reuse is not None else "all"
     entry["base"] = list(base) if reuse is not None else None
+    # Every service whose artifact in this universe is an export of this conversation's env (this checkpoint's or an
+    # earlier one's), as against one taken unchanged from the universe the run loaded: what a resume's check compares.
+    entry["exported_services"] = sorted((exported_before or set()) | changed) if reuse is not None \
+        else sorted(result.environments_snapshotted)
     return entry
 
 
@@ -377,32 +381,42 @@ async def verify_env(context: TaskStepContext, step_id: str, saved: dict) -> dic
         deployed = find_deployed(context, saved)
         instance = context.instance_id or context.metadata.get("instance_id") or f"adhoc-{uuid.uuid4().hex[:12]}"
         env = await asyncio.to_thread(Env.get, deployed.env_id, deployed.env_version)
+        exported = saved.get("exported_services")
+        only = set(exported) if isinstance(exported, list) else None
+        if only is not None and not only:
+            return {"checked": True, "equal": True, "differences": {}, "compared": [],
+                    "not_compared": "every service was loaded from the universe the run started from, unchanged"}
         result = await SnapshotEnvTaskStep.snapshot_env_state(
-            env=env, gateway_url=gateway_url_of(deployed), deployed=deployed,
+            env=env, gateway_url=gateway_url_of(deployed), deployed=deployed, only=only, reuse=[] if only else None,
             snapshot_id=derive_id(instance, f"resume-check-{step_id}-{re.sub(r'[^A-Za-z0-9_.-]', '-', env_key(deployed))}"),
             export_timeout_seconds=_ENV_EXPORT_TIMEOUT_SECONDS)
         differences = await asyncio.to_thread(
             compare_universes, (saved["universe"]["id"], saved["universe"]["version"]),
-            (result.environment_universe_artifact_id, result.environment_universe_artifact_version))
+            (result.environment_universe_artifact_id, result.environment_universe_artifact_version), only)
     except Exception as e:  # noqa: BLE001 - a check that couldn't run says so; the restore itself already succeeded
         logger.warning(f"resume: couldn't check the restored env '{saved.get('env_id')}' against its checkpoint: {e}")
         return {"checked": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
     if differences:
         logger.warning(f"resume: the restored env '{saved['env_id']}' differs from its checkpoint: {differences}")
     return {"checked": True, "equal": not differences, "differences": differences,
+            "compared": sorted(only) if only is not None else "all",
+            **({"not_compared": "taken unchanged from the universe the run started from, and loaded from that same "
+                                "artifact again"} if only is not None else {}),
             "restored_export": {"id": result.environment_universe_artifact_id,
                                 "version": result.environment_universe_artifact_version}}
 
 
-def compare_universes(before: tuple[str, Optional[int]], after: tuple[str, Optional[int]]) -> dict[str, str]:
-    """Each service whose exported state differs between two universes, with how: {} when every service's files hold
-    the same data (a zip member by member, a JSON file as parsed JSON, any other file byte for byte)."""
+def compare_universes(before: tuple[str, Optional[int]], after: tuple[str, Optional[int]],
+                      only: Optional[set[str]] = None) -> dict[str, str]:
+    """Each service (of ``only``, else all) whose exported state differs between two universes, with how: {} when every
+    service's files hold the same data (a zip member by member, its folders left out; a JSON file as parsed JSON, an
+    empty list, object or null the same as an absent key; any other file byte for byte)."""
     from agent_env.artifact import EnvironmentUniverseArtifact
 
     def files(ref: tuple[str, Optional[int]]) -> dict[str, dict[str, bytes]]:
         universe = EnvironmentUniverseArtifact.get(ref[0], version=ref[1])
         return {e.environment_name: {path: f.load() for path, f in e.get_file_artifacts().items()}
-                for e in universe.get_environment_artifacts()}
+                for e in universe.get_environment_artifacts() if only is None or e.environment_name in only}
 
     left, right = files(before), files(after)
     out: dict[str, str] = {}
@@ -434,7 +448,8 @@ def _data_difference(path: str, a: bytes, b: bytes) -> Optional[str]:
         return None
     if _ext(path) == "zip":
         with zipfile.ZipFile(io.BytesIO(a)) as za, zipfile.ZipFile(io.BytesIO(b)) as zb:
-            names_a, names_b = sorted(za.namelist()), sorted(zb.namelist())
+            names_a = sorted(n for n in za.namelist() if not n.endswith("/"))
+            names_b = sorted(n for n in zb.namelist() if not n.endswith("/"))
             if names_a != names_b:
                 return f"members {sorted(set(names_a) ^ set(names_b))[:10]} in one export only"
             for member in names_a:
@@ -459,9 +474,9 @@ def _data_difference(path: str, a: bytes, b: bytes) -> Optional[str]:
 
 def _canonical(value: Any) -> Any:
     """``value`` with lists of rows put in one order, so an export that lists the same rows in another order compares
-    equal."""
+    equal, and keys holding nothing (an empty list or object, null) left out."""
     if isinstance(value, dict):
-        return {k: _canonical(v) for k, v in value.items()}
+        return {k: _canonical(v) for k, v in value.items() if v not in (None, [], {})}
     if isinstance(value, list):
         items = [_canonical(v) for v in value]
         return sorted(items, key=lambda v: json.dumps(v, sort_keys=True, default=str))
@@ -470,6 +485,7 @@ def _canonical(value: Any) -> Any:
 
 def _first_json_difference(a: Any, b: Any, where: str = "") -> Optional[str]:
     if isinstance(a, dict) and isinstance(b, dict):
+        a, b = ({k: v for k, v in d.items() if v not in (None, [], {})} for d in (a, b))
         for key in sorted(set(a) | set(b)):
             if key not in a or key not in b:
                 return f"{where}/{key} only in the {'checkpoint' if key in a else 'restored env'}"
@@ -591,7 +607,11 @@ class Checkpointer:
         # Each env's changelog files so far, oldest first, and where its changelog stood at the last checkpoint.
         self._segments: dict[str, list[dict]] = copy.deepcopy((resumed or {}).get("env_changes_segments") or {})
         self._last_change_id: dict[str, int] = {}
-        self._last_universe: dict[str, tuple[str, Optional[int]]] = {}
+        # A resumed run's env holds its checkpoint's universe, whose exported services stay exported ones.
+        saved_envs = (resumed or {}).get("envs") or {}
+        self._last_universe: dict[str, tuple[str, Optional[int]]] = {
+            key: (e["universe"]["id"], e["universe"]["version"]) for key, e in saved_envs.items() if e.get("universe")}
+        self._exported: dict[str, set[str]] = {key: set(e.get("exported_services") or []) for key, e in saved_envs.items()}
         self._last_started: datetime = datetime.now(timezone.utc)   # the conversation's start, until a checkpoint
 
     def due(self) -> bool:
@@ -616,7 +636,8 @@ class Checkpointer:
             for deployed in self._context.deployed_envs:
                 key = env_key(deployed)
                 envs[key] = await save_env(self._context, deployed, self._step_id, prefix_key,
-                                           self._last_change_id.get(key, 0), self._last_universe.get(key))
+                                           self._last_change_id.get(key, 0), self._last_universe.get(key),
+                                           self._exported.get(key))
             segments = copy.deepcopy(self._segments)
             for key, entry in envs.items():
                 changes = entry.get("changes") or {}
@@ -645,6 +666,7 @@ class Checkpointer:
         for key, entry in envs.items():
             self._last_change_id[key] = int((entry.get("changes") or {}).get("last_id") or 0)
             self._last_universe[key] = (entry["universe"]["id"], entry["universe"]["version"])
+            self._exported[key] = set(entry.get("exported_services") or [])
         self._segments = segments
         seconds = round((datetime.now(timezone.utc) - started).total_seconds(), 1)
         self._context.metadata.setdefault(CHECKPOINTS_KEY, {})[self._step_id] = {
