@@ -48,6 +48,10 @@ def _without_settings(name: str) -> MCPServerEnv:
     return MCPServerEnv(id=name, version=1, docker_image_artifact=image, environment_name=name)
 
 
+def _suite(*servers: MCPServerEnv) -> MultiEnv:
+    return MultiEnv(id="suite", version=1, mcp_server_envs=list(servers))
+
+
 def test_an_mcp_server_env_keeps_its_settings_as_references_in_its_record_and_its_env_toml(monkeypatch):
     env = _tickets()
     monkeypatch.setattr(Artifact, "get", classmethod(lambda cls, id, version=None: IMAGE))
@@ -142,9 +146,10 @@ async def _deploy_on_a_vm(env: Env, sandbox: LocalSandbox, website_browser: MCPS
 
 @pytest.mark.parametrize(("deployed", "servers"), [
     (_tickets, {"tickets"}),
-    (lambda: MultiEnv(id="suite", version=1, mcp_server_envs=[
-        _without_settings("notes"), _tickets(), _without_settings("files")]), {"notes", "tickets", "files"}),
-], ids=["mcp-server", "multi-env"])
+    (lambda: _suite(_tickets(), _without_settings("notes")), {"tickets", "notes"}),
+    (lambda: _suite(_without_settings("notes"), _tickets(), _without_settings("files")), {"notes", "tickets", "files"}),
+    (lambda: _suite(_without_settings("notes"), _tickets()), {"notes", "tickets"}),
+], ids=["mcp-server", "multi-env-first", "multi-env-middle", "multi-env-last"])
 @pytest.mark.asyncio
 async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_environment_and_logs_no_secret(
         monkeypatch, caplog, local_vm, deployed, servers):
@@ -161,8 +166,8 @@ async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_enviro
     assert {name: environment[name].replace("$$", "$") for name in SETTINGS} == {
         "TICKETS_API_KEY": SECRET, "TICKETS_REGION": f"eu-{MARK}", "TICKETS_PAGE_SIZE": "50", "TICKETS_DRY_RUN": "true"}
     assert "$" not in environment["TICKETS_API_KEY"].replace("$$", "")
-    others = {name: json.dumps(service) for name, service in services.items() if name != "tickets"}
-    assert not [name for name, service in others.items() if "TICKETS_" in service or MARK in service]
+    dumped = {name: json.dumps(service) for name, service in services.items() if name != "tickets"}
+    assert not [name for name, text in dumped.items() if "TICKETS_" in text or MARK in text]
     assert "TICKETS_" not in caplog.text and MARK not in caplog.text and "LocalSandbox exec" in caplog.text
     assert local_vm.argvs and not any(MARK in arg for argv in local_vm.argvs for arg in argv)
 
