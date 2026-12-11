@@ -748,9 +748,11 @@ class PromptAgentTaskStep(TaskStep):
         if checkpoints.enabled(context, self.checkpoint_turns):
             unsaveable = [a.agent_name for a, _, _ in session_agents if not checkpoints.can_snapshot(a)]
             triggers = checkpoints.registered_triggers(context)
-            if unsaveable or triggers:
+            if unsaveable or triggers or atif_copies.replaces_native:
                 why = (f"no snapshot/v1 on {unsaveable}" if unsaveable else
-                       f"the run registers triggers ({triggers}), whose state a checkpoint can't keep")
+                       f"the run registers triggers ({triggers}), whose state a checkpoint can't keep" if triggers else
+                       "the run's atif/1 copies replace native trajectories, and a turn's copy is read only once the "
+                       "conversation ends, so a checkpoint has no trajectory of the turns before it")
                 logger.warning(f"prompt_agent '{self.id}': checkpoints are off: {why}")
                 context.metadata.setdefault(checkpoints.CHECKPOINTS_KEY, {})[self.id] = {"disabled": why}
             else:
@@ -1128,6 +1130,9 @@ class PromptAgentTaskStep(TaskStep):
         if mismatches:
             raise StepContextError(f"prompt_agent '{self.id}': the resumed conversation would run differently: "
                                    + "; ".join(mismatches))
+        if checkpointer is None:
+            raise StepContextError(f"prompt_agent '{self.id}': {context.metadata[checkpoints.CHECKPOINTS_KEY][self.id]['disabled']}"
+                                   ", so the conversation can't be resumed")
         if triggers := checkpoints.registered_triggers(context):
             raise StepContextError(f"prompt_agent '{self.id}': the run registers triggers ({triggers}), whose state "
                                    "a checkpoint can't keep: resumed, they would start over and fire again")

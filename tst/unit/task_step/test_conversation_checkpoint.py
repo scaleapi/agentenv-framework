@@ -27,6 +27,7 @@ from agent_env.task_step.context import DeployedAgent, StepContextError, TaskSte
 from agent_env.task_step.task_steps import conversation_checkpoint as cp
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
+from agent_env.task_step.snapshot_utils.atif_copies import AtifCopies
 from agent_env.task_step.task_steps.snapshot_env import EnvSnapshotResult, SnapshotEnvTaskStep
 from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _CONFIG_CARD, PROMPT, _context, said
 from tst.unit.task_step.test_prompt_agent_user_side import AGENT, USER, Peers, pattern_judge, text  # noqa: F401
@@ -256,6 +257,22 @@ async def test_a_resume_refuses_a_run_that_registers_triggers_and_such_a_run_wri
     ctx.metadata["env_trigger_registrations"] = [{"env_id": "py9", "triggers": ["t"]}]
     await _hooked_step().execute(ctx)
     assert sessions.saved == [] and "registers triggers" in ctx.metadata[cp.CHECKPOINTS_KEY]["talk"]["disabled"]
+
+
+@pytest.mark.asyncio
+async def test_atif_copies_in_place_of_native_trajectories_turn_checkpoints_off_and_a_resume_down(monkeypatch):
+    dead, _ = await _dead_run(monkeypatch)
+    real_init = AtifCopies.__init__
+
+    def replacing(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        self.replaces_native = True
+
+    monkeypatch.setattr(AtifCopies, "__init__", replacing)
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+    with pytest.raises(StepContextError, match="atif/1 copies replace native trajectories"):
+        await _hooked_step(model="model-a").execute(ctx)
+    assert sessions.loaded == []
 
 
 @pytest.mark.asyncio
