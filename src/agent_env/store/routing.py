@@ -130,6 +130,24 @@ def run_scope(owner_id: str) -> Iterator[None]:
         _run_namespace.reset(token)
 
 
+_running_task: ContextVar[Optional[tuple[str, Optional[int]]]] = ContextVar("agent_env_running_task", default=None)
+
+
+@contextmanager
+def task_running(task_id: str, version: Optional[int]) -> Iterator[None]:
+    """The task ``Task.run`` runs, by id and version, for a step that records which task version it ran under."""
+    token = _running_task.set((task_id, version))
+    try:
+        yield
+    finally:
+        _running_task.reset(token)
+
+
+def running_task() -> Optional[tuple[str, Optional[int]]]:
+    """The id and version of the task ``Task.run`` is running, None outside one."""
+    return _running_task.get()
+
+
 def local_run_namespace() -> Optional[str]:
     """The local namespace of the task running, which its records go to; None outside a local run."""
     namespace = _run_namespace.get()
