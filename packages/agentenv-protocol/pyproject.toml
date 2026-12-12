@@ -53,6 +53,12 @@ computer = [
     "uvicorn>=0.30",
     "websockets>=13",
 ]
+# A website's own server: WebsiteEnvironment.serve() runs it with uvicorn, which needs a WebSocket library to answer a
+# page's WebSocket at all; without one it serves the upgrade as a plain request, which the site answers 404.
+website = [
+    "uvicorn>=0.30",
+    "websockets>=13",
+]
 # A macOS driver on MacOSDriver: ScreenCaptureKit captures the display and Quartz events send its input, through PyObjC.
 macos = [
     "pyobjc-framework-Quartz>=11; sys_platform == 'darwin'",
