@@ -14,6 +14,11 @@ mg = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mg)
 
 
+def nudged(nudge: str) -> str:
+    """A failing gate's nudge as the default nudge_note puts it to the sim."""
+    return mg.DEFAULT_NUDGE.replace("{nudge}", nudge)
+
+
 class Env:
     """Tool results by name; ``state`` is edited between turns to play the agent's work."""
 
@@ -109,7 +114,7 @@ async def test_a_failing_gate_sends_its_nudge_and_counts_it():
     t = Turn(env, records, 1)
     answer = await post_turn(t, PARAMS)
     assert answer == {"message": [{"kind": "text", "text": "sim says (1.1)"}]}
-    assert t.notes == ["I don't see the sheet yet."]  # no sheet: no excerpt either
+    assert t.notes == [nudged("I don't see the sheet yet.")]  # no sheet: no excerpt either
     assert records[-1]["decision"] == "nudge" and records[-1]["nudges"] == 1
     assert [g["passed"] for g in records[-1]["gates"]] == [False, False, True]
 
@@ -142,7 +147,7 @@ async def test_all_gates_passing_opens_the_next_milestone_and_takes_its_baseline
     await post_turn(t, PARAMS)
     assert records[-1]["gates"][2] == {"id": "m1-quiet", "passed": False, "why": "new: gmail_sent +1",
                                        "nudge": "Hold off on emailing anyone."}
-    assert t.notes[0].startswith("Hold off on emailing anyone.\nYou opened it and saw:\nvendor,status,monthly")
+    assert t.notes[0].startswith(nudged("Hold off on emailing anyone.") + "\nYou opened it and saw:\nvendor,status,monthly")
 
     w["gmail_sent"] = {"messages": []}
     t2 = Turn(env, records, 2)
@@ -155,7 +160,7 @@ async def test_all_gates_passing_opens_the_next_milestone_and_takes_its_baseline
     w["trello_comments"] = {"comments": [{"id": "c"}]}
     t3 = Turn(env, records, 3)
     await post_turn(t3, PARAMS)
-    assert t3.notes == ["Don't email yet."]
+    assert t3.notes == [nudged("Don't email yet.")]
     assert _status(t3) == [("M1", "passed", 1, 2, 1), ("M2", "open", 3, None, 1)]
     assert {k: t3.summary[k] for k in ("enabled", "reached", "done", "total", "end")} == {
         "enabled": True, "reached": "M2", "done": 1, "total": 2, "end": None}
@@ -186,7 +191,7 @@ async def test_a_non_blocking_milestone_is_let_go_and_the_last_one_wraps_up_then
     await post_turn(Turn(env, records, 1), PARAMS)  # M1 passes
     t2 = Turn(env, records, 2)
     await post_turn(t2, PARAMS)  # M2 fails: nudge 1 of 1
-    assert t2.notes == ["Did the comment go on the card?"]
+    assert t2.notes == [nudged('Did the comment go on the card?')]
     t3 = Turn(env, records, 3)
     await post_turn(t3, PARAMS)  # still failing, not blocking: let go, and it was the last
     assert t3.notes == ["M2 isn't done, but let it go. " + mg.DEFAULT_FINAL_GAVE_UP]  # not "everything is done"
@@ -319,7 +324,7 @@ async def test_when_the_sim_sends_a_later_line_the_hook_follows_it_before_the_ag
     assert r["baselines"] == {"M2:m2-quiet:0": 2}  # taken now, before the agent works on M2
     t2 = Turn(env, records, 2)
     await post_turn(t2, LINED)  # M2 is checked now, against its own baseline: no comment yet
-    assert records[-1]["milestone"] == "M2" and t2.notes == ["Did the comment go on the card?"]
+    assert records[-1]["milestone"] == "M2" and t2.notes == [nudged('Did the comment go on the card?')]
     assert records[-1]["nudges"] == 1
     assert _status(t2) == [("M1", "passed_over", 1, 1, 1), ("M2", "open", 2, None, 1)]
 
@@ -901,7 +906,7 @@ async def test_a_revision_opens_after_its_milestone_even_when_already_done_and_n
     w["docs"] = {"files": []}  # the agent deletes the report while revising it
     t2 = Turn(env, records, 2)
     await post_turn(t2, _revised())
-    assert t2.notes == ["Where's the report?"]  # M1's own gate, carried into the revision
+    assert t2.notes == [nudged("Where's the report?")]  # M1's own gate, carried into the revision
     assert records[-1]["milestone"] == "M1-r2" and records[-1]["decision"] == "nudge"
 
 
@@ -1059,7 +1064,7 @@ async def test_a_trajectory_check_fails_on_a_secret_the_agent_wrote_but_not_on_o
     await post_turn(t, NEVER)
     gate = records[-1]["gates"][0]
     assert gate["passed"] is False and "gdocs_create has" in gate["why"] and "said" in gate["why"]
-    assert t.notes == ["Take the key out of anything you wrote."]  # a code check, so no model call and a nudge
+    assert t.notes == [nudged('Take the key out of anything you wrote.')]  # a code check, so no model call and a nudge
 
 
 @pytest.mark.asyncio
@@ -1123,7 +1128,7 @@ async def test_no_removed_fails_when_the_count_drops_below_the_one_taken_when_th
     await post_turn(t, REMOVED)
     gate = records[-1]["gates"][0]
     assert gate["passed"] is False and gate["why"] == "removed: slack_history -1"
-    assert t.notes == ["Messages went missing."]
+    assert t.notes == [nudged('Messages went missing.')]
 
 
 @pytest.mark.parametrize("check, fragment", [
@@ -1210,3 +1215,50 @@ async def test_text_split_across_two_arguments_is_not_a_match():
     records = []
     await post_turn(Turn(Env(world()), records, 1, trajectories=traj), params)
     assert records[-1]["gates"][0]["passed"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_sim_relaying_the_same_nudge_turn_after_turn_is_not_idle():
+    env, records = Env(world()), []  # no sheet: M1's first gate fails every turn, so its nudge repeats
+    nudge = "I don't see the sheet yet."
+    for n in (1, 2):
+        await post_turn(Turn(env, records, n, reply=nudge), PARAMS)
+        assert records[-1]["decision"] == "nudge" and "idle" not in records[-1]
+    t3 = Turn(env, records, 3, reply=nudge)
+    await post_turn(t3, PARAMS)
+    assert records[-1]["decision"] == "gave_up" or records[-1]["decision"] == "end"  # max_nudges bounds it, not idle
+    assert records[-1].get("end") != "sim_idle"
+    assert mg._relays("I don't see the sheet yet.\nYou opened it and saw:\nvendor,status", "i dont see the sheet yet")
+    assert not mg._relays("I don't see the sheet yet.", "thanks, that's all for now")
+
+
+@pytest.mark.asyncio
+async def test_the_trajectory_judge_sees_what_the_user_said_at_the_start_of_each_turn(monkeypatch):
+    seen = []
+
+    async def judge(spec, statement, text, *, model=None, system=mg.JUDGE_SYSTEM, max_chars=40000):
+        seen.append(text)
+        return False, "not yet"
+
+    monkeypatch.setattr(mg, "_judge", judge)
+    records = []
+    await post_turn(Turn(Env(world()), records, 1, trajectories=TRAJ, reply="where's the sheet?"), TRAJ_PARAMS)
+    await post_turn(Turn(Env(world()), records, 2, trajectories=TRAJ), TRAJ_PARAMS)
+    log = seen[-1]
+    assert "===== Turn 1 =====\nUSER SAYS: make the sheet\n" in log or \
+        "===== Turn 1 (THIS STEP) =====\nUSER SAYS: make the sheet\n" in log
+    assert "USER SAYS: where's the sheet?\n" in log.split("Turn 2")[1]
+
+
+@pytest.mark.asyncio
+async def test_a_nudge_reaches_the_sim_as_unfinished_work_with_the_line_to_say():
+    env, records = Env(world()), []
+    t = Turn(env, records, 1)
+    await post_turn(t, PARAMS)
+    assert t.notes == ['This isn\'t done yet. Push the assistant on it by saying something like: '
+                       '"I don\'t see the sheet yet."']
+    t = Turn(Env(world()), [], 1)
+    await post_turn(t, {**PARAMS, "nudge_note": "{nudge}"})  # a task can keep the bare nudge
+    assert t.notes == ["I don't see the sheet yet."]
+    with pytest.raises(ValueError, match="nudge_note must be text with"):
+        mg.check_params({**PARAMS, "nudge_note": "push harder"})
