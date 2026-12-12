@@ -111,6 +111,7 @@ EXT_USER_CHAT_URI = "urn:agentenv:user-chat/v1"
 EXT_WEBSITE_URI = "urn:agentenv:website/v1"
 EXT_BROWSER_URI = "urn:agentenv:browser/v1"
 EXT_COMPUTER_APP_URI = "urn:agentenv:computer-app/v1"
+EXT_CLI_INTERFACE_URI = "urn:agentenv:cli-interface/v1"
 WEBSITE_READY_OP = "ready"
 WEBSITE_BROWSE_URL_PARAM = "browse_url"
 
@@ -197,6 +198,11 @@ GATEWAY_TRAJECTORY_FILE = os.environ.get(
 )
 
 AGENT_ENV_ROLE_HEADER = "AgentEnv-Role"
+# Sent on an agent's MCP connection: the services, comma-separated, it reaches through installed CLIs instead, whose
+# tools that connection then doesn't list or call. It only hides tools; the role's rules still apply.
+AGENT_ENV_CLI_SERVICES_HEADER = "AgentEnv-CLI-Services"
+# Sent by an installed CLI (`cli`): recorded on the trajectory rows of its /step calls as `via`. A label, never access.
+AGENT_ENV_VIA_HEADER = "AgentEnv-Via"
 # Sent by a computer's site proxy: the computer whose browser made the request, which takes the role driving it now.
 AGENT_ENV_COMPUTER_HEADER = "AgentEnv-Computer"
 # Sent by a computer's site proxy, which serves a website's route at the root of the site's own name.
@@ -337,6 +343,12 @@ GATEWAY_EXTENSIONS = [
         "description": "State (urn:agentenv:state/v1): the env's MCP servers and their tools, any tool name more than one of them serves, its changelog id and its role rules.",
         "params": {"endpoint": "/state", "methods": {
             "get": {"method": "GET", "endpoint": "/state"}}},
+        "required": False,
+    },
+    {
+        "uri": EXT_CLI_INTERFACE_URI,
+        "description": "CLI interface (urn:agentenv:cli-interface/v1): an MCP connection naming services in the AgentEnv-CLI-Services header neither lists nor calls their tools (the caller reaches them through CLIs, over /step); a /step call's AgentEnv-Via header is recorded on its trajectory rows as via.",
+        "params": {"headers": {"cli_services": AGENT_ENV_CLI_SERVICES_HEADER, "via": AGENT_ENV_VIA_HEADER}},
         "required": False,
     },
     {
