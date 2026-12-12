@@ -700,7 +700,9 @@ async def test_a_shutdown_teardown_that_runs_out_of_time_is_reported(docs, monke
 @pytest.mark.parametrize("case", conformance.CASES, ids=lambda case: case.__name__)
 async def test_conformance(case, local_stores, monkeypatch):
     steps = {**Config().task_step_registry(), conformance.Step.type: conformance.Step}
+    sandboxes = {**Config().sandbox_registry(), conformance.Provider.type: {"impl": conformance.Provider}}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
+    monkeypatch.setattr(Config, "sandbox_registry", lambda self: sandboxes)
     runner = LocalRunner()
     try:
         await case(runner)
