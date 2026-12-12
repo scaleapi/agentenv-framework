@@ -186,25 +186,24 @@ def _session_ids(jsonl_text: str) -> set[str]:
 
 
 def _rename_session_state(state_dir: Path, old_ids: Iterable[str], new_id: str) -> list[str]:
-    """Move the CLI state a session keeps beside its transcript, named by its session id, to the session a load gave
-    it: its task list (`tasks/<session>/`, the TaskCreate/TaskUpdate tools' files) and its older todo list
-    (`todos/<session>-agent-<session>.json`). Without it a resumed session's task list reads empty. The names moved."""
+    """Move the CLI state a session keeps under its session id to the session a load gave it: every path below the
+    CLI's state directory whose name holds the old id (its task list `tasks/<session>/`, its todo file
+    `todos/<session>-agent-<session>.json`, its subagents' transcripts `projects/<project>/<session>/`, its file
+    history), each renamed with the new id, so the resumed session reads them as its own. Its transcript
+    `projects/<project>/<session>.jsonl` stays, as the load writes the new one. The paths moved, relative."""
     moved: list[str] = []
     for old in old_ids:
         if not old or old == new_id or "/" in old or old.startswith("."):
             continue
-        tasks = state_dir / "tasks" / old
-        if tasks.is_dir() and not tasks.is_symlink():
-            target = state_dir / "tasks" / new_id
-            if not target.exists():
-                tasks.rename(target)
-                moved.append(f"tasks/{old}")
-        todos = state_dir / "todos"
-        if todos.is_dir():
-            for path in todos.glob(f"{old}*.json"):
-                if path.is_file() and not path.is_symlink():
-                    path.rename(path.with_name(path.name.replace(old, new_id)))
-                    moved.append(f"todos/{path.name}")
+        # Shallowest first, so a folder moves whole with what it holds before anything below it is visited.
+        for path in sorted(state_dir.rglob(f"*{old}*"), key=lambda p: len(p.parts)):
+            if not path.exists() or path.is_symlink() or path.name == f"{old}.jsonl" and path.parent.parent.name == "projects":
+                continue
+            target = path.with_name(path.name.replace(old, new_id))
+            if target.exists():
+                continue
+            path.rename(target)
+            moved.append(str(path.relative_to(state_dir)))
     return moved
 
 

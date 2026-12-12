@@ -14,6 +14,7 @@ import zipfile
 from types import SimpleNamespace
 
 import click
+import httpx
 import pytest
 
 from agent_env.a2a_agent import conversation_store
@@ -80,8 +81,8 @@ class Sessions:
             return {"agent_name": agent.agent_name, "context_id": context_id, "prefix_url": prefix_url,
                     "files": ["trajectory", "workspace"]}
 
-        async def load(agent, url, saved):
-            self.loaded.append((agent.agent_name, saved["context_id"]))
+        async def load(agent, url, saved, context_id=None):
+            self.loaded.append((agent.agent_name, context_id or saved["context_id"]))
             store = get_config().get_object_store_at(saved["prefix_url"])
             base = saved["prefix_url"].rstrip("/") + "/"
             lines = [json.loads(line) for line in store.get(base + "trajectory").splitlines()]
@@ -94,7 +95,7 @@ class Sessions:
                                                "lines": [{**line, "sessionId": new} for line in lines[:-1]]}
             if self.after_load is not None:
                 self.after_load(self.sessions[agent.agent_name])
-            return saved["context_id"]
+            return context_id or saved["context_id"]
 
         monkeypatch.setattr(cp, "save_agent", save)
         monkeypatch.setattr(cp, "load_agent", load)
@@ -209,8 +210,11 @@ async def test_a_resume_goes_on_at_the_next_turn_with_sessions_reads_hook_record
 
     result = await _hooked_step(model="model-a").execute(ctx)
 
-    # Both sessions come back under the conversation's own context id before anything is sent.
-    assert sessions.loaded == [("solver", conversation), ("hannah", conversation)]
+    # Both sessions come back before anything is sent: the agent's under the conversation's own context id, the user
+    # sim's under the id of the resumed run's own conversation record, which starts as the dead run's stood.
+    resumed_conversation = ctx.metadata["a2a_conversations"]["talk"]
+    assert resumed_conversation.startswith(f"{conversation}-resumed-")
+    assert sessions.loaded == [("solver", conversation), ("hannah", resumed_conversation)]
     sent = [(url, body["params"]["message"]) for _, url, body, _ in _PEERS.raw
             if body and body.get("method") == "message/send"]
     # The first message is the one the dead run was about to send, in the same session: no opening is sent again.
@@ -224,12 +228,14 @@ async def test_a_resume_goes_on_at_the_next_turn_with_sessions_reads_hook_record
     assert response.a2a_context_id == conversation
     # The stored conversation judges read is the same: the turn the dead run had after the checkpoint (its message and
     # the rate limited reply) is gone, and the resumed turns follow the checkpoint's.
-    stored = conversation_store.get_conversation(conversation)
+    stored = conversation_store.get_conversation(resumed_conversation)
     assert [(m["role"], m["parts"]) for m in stored["messages"]] == [
         ("user", text(PROMPT)), ("agent", text("draft one")), ("user", text("make it shorter")),
         ("agent", text("draft two")), ("user", text("add the dates")), ("agent", text("draft three")),
         ("user", text("perfect, thanks!")), ("agent", text("glad to help"))]
     assert stored["task_instance_id"] == "ti-2" and len(stored["a2a_tasks"]) == 4
+    # The dead run's own record is left as it was.
+    assert len(conversation_store.get_conversation(conversation)["messages"]) == 6
     # The user sim's reads and the hook's records go on from the checkpoint's: the hook saw 0, 1, then 2 turns.
     assert [r["turn"] for r in ctx.metadata["user_sim_reads"]["talk"]] == [1, 2, 3]
     assert [r["seen_before"] for r in ctx.metadata["post_turn_hooks"]["talk"]] == [0, 1, 2, 3]
@@ -298,6 +304,19 @@ async def test_a_restored_agent_session_that_differs_from_the_checkpoints_in_any
         await _hooked_step(model="model-a").execute(ctx)
     assert not any(b and b.get("method") == "message/send" for _, _, b, _ in _PEERS.raw)
     assert ctx.metadata[cp.RESUMED_KEY]["talk"][-1]["agent_checks"]["solver"]["equal"] is False
+
+
+def test_a_session_an_agent_saves_as_an_archive_is_compared_member_by_member():
+    store = get_config().get_object_store()
+
+    def saved(name: str, files: dict) -> dict:
+        store.put(f"arch/{name}/trajectory", _tarred(files), allow_overwrite=True)
+        return {"prefix_url": store.object_url(f"arch/{name}"), "files": ["trajectory"]}
+
+    session = {"session/history.json": b'[{"turn": 1}]', "session/state.db": b"\x00\x01"}
+    assert cp.compare_agent_sessions(saved("a", session), saved("b", dict(session))) == []
+    assert cp.compare_agent_sessions(saved("a", session), saved("c", {**session, "session/state.db": b"\x00"})) == [
+        "transcript archive: workspace: ['session/state.db'] changed or missing"]
 
 
 @pytest.mark.asyncio
@@ -470,21 +489,24 @@ async def test_a_checkpoint_interval_skips_boundaries_too_soon_after_the_last_ch
     assert cp.CHECKPOINTS_KEY not in ctx.metadata
 
 
-def test_a_conversation_is_rewound_to_what_it_held_at_the_checkpoint_and_never_forward():
+def test_a_resumed_conversation_is_a_record_of_its_own_holding_what_the_dead_one_held_at_the_checkpoint():
     conversation_store.create_conversation("conv-1", "ti-1", "hannah", "solver")
     for n in range(3):
         conversation_store.add_a2a_task("conv-1", text(f"ask {n}"), f"task-{n}", "user")
         conversation_store.complete_a2a_task("conv-1", text(f"answer {n}"), "agent")
-    conversation_store.mark_closed("conv-1")
 
-    doc = conversation_store.rewind("conv-1", 4, 2, "ti-2")
+    doc = conversation_store.fork("conv-1", "conv-1-resumed-a", 4, 2, "ti-2")
+    other = conversation_store.fork("conv-1", "conv-1-resumed-b", 2, 1, "ti-3")
 
     assert [m["parts"] for m in doc["messages"]] == [text("ask 0"), text("answer 0"), text("ask 1"), text("answer 1")]
     assert [t["a2a_task_id"] for t in doc["a2a_tasks"]] == ["task-0", "task-1"]
-    assert (doc["status"], doc["task_instance_id"]) == ("active", "ti-2")
+    assert (doc["status"], doc["task_instance_id"], doc["source_agent_name"]) == ("active", "ti-2", "hannah")
+    conversation_store.add_a2a_task("conv-1-resumed-a", text("ask 2 again"), "task-x", "user")
+    assert len(conversation_store.get_conversation("conv-1-resumed-b")["messages"]) == 2 == len(other["messages"])
+    assert len(conversation_store.get_conversation("conv-1")["messages"]) == 6
     with pytest.raises(ValueError, match="fewer than"):
-        conversation_store.rewind("conv-1", 6, 3, "ti-3")
-    assert conversation_store.rewind("conv-gone", 0, 0, "ti-3") is None
+        conversation_store.fork("conv-1", "conv-1-resumed-c", 8, 3, "ti-4")
+    assert conversation_store.fork("conv-gone", "x", 0, 0, "ti-4") is None
 
 
 def test_checkpoints_are_on_by_override_then_step_and_always_in_a_resumed_run():
@@ -619,6 +641,27 @@ async def test_a_clock_that_cant_be_read_fails_the_checkpoint_and_one_that_cant_
     stuck.invoke = invoke
     with pytest.raises(cp.ClockThawError, match="couldn't be set going"):
         await _checkpointer(TaskStepContext(instance_id="ti-1", deployed_envs=[stuck])).save(1, {})
+
+
+@pytest.mark.asyncio
+async def test_a_clock_whose_hold_answer_was_lost_is_still_set_going_again(monkeypatch):
+    async def save_env(*args, **kw):
+        return {"universe": {"id": "u", "version": 1}, "changes": {"last_id": 0}}
+
+    monkeypatch.setattr(cp, "save_env", save_env)
+    env = Clocked()
+    original = env.invoke
+
+    async def lost(uri, method, params=None, **kw):
+        state = await original(uri, method, params, **kw)
+        if method == "set_rate" and params["virtual_seconds_per_real_second"] == 0:
+            raise httpx.ReadTimeout("the answer was lost")   # the gateway held the clock still all the same
+        return state
+
+    env.invoke = lost
+    ctx = TaskStepContext(instance_id="ti-1", deployed_envs=[env])
+    assert await _checkpointer(ctx).save(1, {}) is None
+    assert env.rate == 60.0 and env.calls[-1] == ("set_rate", {"virtual_seconds_per_real_second": 60.0})
 
 
 async def _noop():

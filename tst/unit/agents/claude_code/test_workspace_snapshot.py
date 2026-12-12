@@ -353,12 +353,19 @@ def test_a_loaded_session_keeps_its_task_list_under_the_session_id_the_load_give
     (state / "tasks" / "other-session").mkdir()
     (state / "todos").mkdir()
     (state / "todos" / "old-session-agent-old-session.json").write_text("[]")
+    (state / "projects" / "-app" / "old-session" / "subagents").mkdir(parents=True)
+    (state / "projects" / "-app" / "old-session" / "subagents" / "agent-1.jsonl").write_text("{}")
+    (state / "projects" / "-app" / "old-session.jsonl").write_text("{}")
     transcript = "\n".join(json.dumps({"sessionId": "old-session", "type": t}) for t in ("user", "assistant"))
 
     assert a2a_server._session_ids(transcript + "\nnot json") == {"old-session"}
     moved = a2a_server._rename_session_state(state, {"old-session"}, "new-session")
 
-    assert sorted(moved) == ["tasks/old-session", "todos/old-session-agent-old-session.json"]
+    assert sorted(moved) == ["projects/-app/old-session", "tasks/old-session",
+                             "todos/old-session-agent-old-session.json"]
+    # Its subagents' transcripts move with it; its own transcript stays, as the load writes the new one.
+    assert (state / "projects" / "-app" / "new-session" / "subagents" / "agent-1.jsonl").exists()
+    assert (state / "projects" / "-app" / "old-session.jsonl").exists()
     assert json.loads((state / "tasks" / "new-session" / "1.json").read_text()) == {"subject": "alpha"}
     assert (state / "todos" / "new-session-agent-new-session.json").exists()
     assert not (state / "tasks" / "old-session").exists() and (state / "tasks" / "other-session").is_dir()

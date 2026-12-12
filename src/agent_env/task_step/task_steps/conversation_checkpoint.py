@@ -90,6 +90,10 @@ _NOT_CARRIED = frozenset({
 _ENV_EXPORT_TIMEOUT_SECONDS = 1800  # a large service (a 6 GB drive) can take minutes to export
 _CHANGES_TIMEOUT_SECONDS = 120
 _CLOCK_TIMEOUT_SECONDS = 30
+# How many times a clock held still for a checkpoint is asked to go again before the run fails.
+_THAW_ATTEMPTS = 3
+# How many times a resume exports the restored env and compares it before it refuses to go on.
+_ENV_CHECK_ATTEMPTS = 2
 # A JSON file or zip member that differs byte for byte is parsed to compare its rows only up to this size.
 _JSON_COMPARE_MAX_BYTES = 256 * 1024 * 1024
 # What mkstemp adds to the name of a service's one exported file (snapshot_env's ``<service>-XXXXXXXX.<ext>``).
@@ -299,9 +303,10 @@ async def save_agent(agent: DeployedAgent, url: str, context_id: str, prefix_url
     return {"agent_name": agent.agent_name, "context_id": context_id, "prefix_url": prefix_url, "files": names}
 
 
-async def load_agent(agent: DeployedAgent, url: str, saved: dict) -> str:
-    """Restore a snapshot ``save_agent`` wrote into the freshly deployed ``agent``, under the context id it was saved
-    from; the context id the agent answers with."""
+async def load_agent(agent: DeployedAgent, url: str, saved: dict, context_id: Optional[str] = None) -> str:
+    """Restore a snapshot ``save_agent`` wrote into the freshly deployed ``agent``, under ``context_id``, else the
+    context id it was saved from; the context id the agent answers with."""
+    target = context_id or saved["context_id"]
     card = agent.a2a_card or {}
     if not can_snapshot(agent):
         raise RuntimeError(f"agent '{agent.agent_name}' advertises no snapshot/v1 load, so its session can't be restored")
@@ -310,14 +315,14 @@ async def load_agent(agent: DeployedAgent, url: str, saved: dict) -> str:
     store = transfer_store(get_config().get_object_store(), url, card, sandbox_type=agent.sandbox_type)
     call = await asyncio.to_thread(snapshot_load_call, method, store, agent_name=agent.agent_name,
                                    bundle_url=saved["prefix_url"], file_names=set(saved["files"]),
-                                   target_context_id=saved["context_id"], sandbox_type=agent.sandbox_type,
+                                   target_context_id=target, sandbox_type=agent.sandbox_type,
                                    state=A2AAgent.keeps_snapshot_state(card))
     answer = await invoke_transfer(url + path, call, verb="PUT", operation="snapshot load",
                                    timeout=TRANSFER_TIMEOUT_SECONDS, response_model=ObjectSnapshotLoadResponse,
                                    store=store, headers=agent.control_headers)
-    if answer.context_id != saved["context_id"]:
+    if answer.context_id != target:
         raise RuntimeError(f"agent '{agent.agent_name}' loaded its snapshot as context {answer.context_id!r}, not "
-                           f"{saved['context_id']!r}")
+                           f"{target!r}")
     return answer.context_id
 
 
@@ -344,6 +349,15 @@ def compare_agent_sessions(saved: dict, restored: dict) -> list[str]:
                 get_config().get_object_store_at(url).download_to_file(url, path)
         old_lines = _jsonl(local[("saved", SNAPSHOT_TRAJECTORY_OBJECT_NAME)])
         new_lines = _jsonl(local[("restored", SNAPSHOT_TRAJECTORY_OBJECT_NAME)])
+        if old_lines is None or new_lines is None:
+            # A transcript that isn't JSON lines (an agent that saves its session as an archive): the same members,
+            # or else the same bytes, with no id to put back.
+            pa, pb = (local[(side, SNAPSHOT_TRAJECTORY_OBJECT_NAME)] for side in ("saved", "restored"))
+            if tarfile.is_tarfile(pa) and tarfile.is_tarfile(pb):
+                out += [f"transcript archive: {d}" for d in _workspace_differences(pa, pb, {})]
+            elif _sha256(pa) != _sha256(pb):
+                out.append("transcript: its bytes differ")
+            old_lines = new_lines = []
         ids = _id_mapping(old_lines, new_lines)
         if ids is None:
             out.append("the restored transcript's session ids don't map one to one onto the saved one's")
@@ -364,9 +378,13 @@ def compare_agent_sessions(saved: dict, restored: dict) -> list[str]:
     return out
 
 
-def _jsonl(path: str) -> list:
-    with open(path, "rb") as f:
-        return [json.loads(line) for line in f if line.strip()]
+def _jsonl(path: str) -> Optional[list]:
+    """The JSON records of a JSON lines file; None for a file that isn't one."""
+    try:
+        with open(path, "rb") as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except (ValueError, UnicodeDecodeError):
+        return None
 
 
 def _session_ids(lines: list) -> set[str]:
@@ -467,27 +485,27 @@ async def clock_state(deployed) -> Optional[dict]:
     return {k: v for k, v in state.items() if k not in ("followers", "env_get_time_url")}
 
 
-async def freeze_clock(deployed) -> Optional[float]:
+async def freeze_clock(deployed, frozen: dict[str, tuple[Any, float]]) -> None:
     """Hold the env's clock still (clock/v1 set_rate 0, which keeps its time and its triggers' marks) while a checkpoint
-    is written, so writing it takes no time on the env's clock; the rate to set it going again at, or None when it was
-    unarmed, already still, or can't be held."""
+    is written, so writing it takes no time on the env's clock, adding it to ``frozen`` with the rate to set it going
+    again at before the write, so a write whose answer is lost is undone too. An unarmed or still clock is left be."""
     if not deployed.supports(EXT_CLOCK_URI, "set_rate"):
-        return None
+        return
     state = await clock_state(deployed) or {}
     rate = state.get("virtual_seconds_per_real_second")
     if not state.get("armed") or not isinstance(rate, (int, float)) or rate <= 0:
-        return None
+        return
+    frozen[env_key(deployed)] = (deployed, float(rate))
     await deployed.invoke(EXT_CLOCK_URI, "set_rate", {"virtual_seconds_per_real_second": 0},
                           timeout=_CLOCK_TIMEOUT_SECONDS)
-    return float(rate)
 
 
 async def thaw_clocks(frozen: dict[str, tuple[Any, float]]) -> None:
-    """Set each clock ``freeze_clock`` held going again at its rate, trying each three times; raises ClockThawError
+    """Set each clock ``freeze_clock`` held going again at its rate, trying each ``_THAW_ATTEMPTS`` times; raises ClockThawError
     naming those that stayed still."""
     stuck = []
     for key, (deployed, rate) in frozen.items():
-        for attempt in range(3):
+        for attempt in range(_THAW_ATTEMPTS):
             try:
                 await deployed.invoke(EXT_CLOCK_URI, "set_rate", {"virtual_seconds_per_real_second": rate},
                                       timeout=_CLOCK_TIMEOUT_SECONDS)
@@ -712,7 +730,7 @@ async def verify_env(context: TaskStepContext, step_id: str, saved: dict) -> dic
         return {"checked": True, "equal": True, "differences": {}, "compared": [],
                 "not_compared": "every service was loaded from the universe the run started from, unchanged"}
     instance = context.instance_id or context.metadata.get("instance_id") or f"adhoc-{uuid.uuid4().hex[:12]}"
-    for attempt in range(2):
+    for attempt in range(_ENV_CHECK_ATTEMPTS):
         try:
             deployed = find_deployed(context, saved)
             env = await asyncio.to_thread(Env.get, deployed.env_id, deployed.env_version)
@@ -963,9 +981,7 @@ class Checkpointer:
         try:
             try:
                 for deployed in self._context.deployed_envs:
-                    rate = await freeze_clock(deployed)
-                    if rate is not None:
-                        frozen[env_key(deployed)] = (deployed, rate)
+                    await freeze_clock(deployed, frozen)
                 agents = await asyncio.gather(*(
                     save_agent(agent, url, context_id, store.object_url(f"{prefix_key}agent-{agent.agent_name}/"))
                     for agent, url, context_id in self._agents))

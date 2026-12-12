@@ -688,8 +688,10 @@ class PromptAgentTaskStep(TaskStep):
                     f"max_conversation_turns={self.max_conversation_turns} (<2); the trigger engine is never invoked")
 
         solver_context_id = a2a_context_id
-        if resumed is not None:  # the conversation the dead run kept, which this run goes on with
-            conversation_id = resumed["state"]["conversation_id"]
+        if resumed is not None:
+            # A record of its own, which starts as the dead run's stood at the checkpoint; the user sim's session is
+            # loaded under its id, as the record's id is the user side's session.
+            conversation_id = f"{resumed['state']['conversation_id']}-resumed-{uuid.uuid4().hex[:12]}"
         elif self.context_id:
             run_component = context.instance_id or uuid.uuid4().hex
             conversation_id = f"{self.context_id}-{run_component}-{len(run_component)}"
@@ -799,12 +801,11 @@ class PromptAgentTaskStep(TaskStep):
             }
 
         if resumed is not None:
-            # As it stood at the checkpoint: the turns the dead run had after it are run again, so they go.
             kept = resumed["state"]["conversation_record"]
-            if conversation_store.rewind(conversation_id, kept["messages"], kept["a2a_tasks"],
-                                         context.instance_id or "") is None:
-                raise StepContextError(f"prompt_agent '{self.id}': conversation {conversation_id} the checkpoint "
-                                       "goes on with isn't in the store")
+            if conversation_store.fork(resumed["state"]["conversation_id"], conversation_id, kept["messages"],
+                                       kept["a2a_tasks"], context.instance_id or "") is None:
+                raise StepContextError(f"prompt_agent '{self.id}': conversation {resumed['state']['conversation_id']} "
+                                       "the checkpoint goes on with isn't in the store")
         # A re-run under the same instance id (a retry) takes back the conversation its earlier run closed.
         elif conversation_store.reopen(conversation_id) is not None:
             logger.info(f"Reusing existing conversation {conversation_id} on re-run")
@@ -826,7 +827,8 @@ class PromptAgentTaskStep(TaskStep):
 
         if resumed is not None:
             # What the step holds now must be what it held at the checkpoint, field for field; then the clocks go.
-            if differing := checkpoints.state_differences(resumed["state"], checkpoint_state(start_turn)):
+            expected = {**resumed["state"], "conversation_id": conversation_id}
+            if differing := checkpoints.state_differences(expected, checkpoint_state(start_turn)):
                 raise StepContextError(f"prompt_agent '{self.id}': the resumed step's state differs from the "
                                        f"checkpoint's at {differing}")
             resumed_entry = context.metadata[checkpoints.RESUMED_KEY][self.id][-1]
@@ -1145,6 +1147,7 @@ class PromptAgentTaskStep(TaskStep):
             raise StepContextError(f"prompt_agent '{self.id}': the run registers triggers ({triggers}), whose state "
                                    "a checkpoint can't keep: resumed, they would start over and fire again")
         names = {a.agent_name: (a, url) for a, url, _ in session_agents}
+        contexts = {a.agent_name: context_id for a, _, context_id in session_agents}
         if set(names) != set(record.get("agents") or {}):
             raise StepContextError(f"prompt_agent '{self.id}': the checkpoint saved the sessions of "
                                    f"{sorted(record.get('agents') or {})}, and this run talks to {sorted(names)}")
@@ -1173,11 +1176,11 @@ class PromptAgentTaskStep(TaskStep):
                         + "; conversation_resume.verify_env false goes on without the check")
         for name, saved in record["agents"].items():
             agent, url = names[name]
-            await checkpoints.load_agent(agent, url, saved)
+            await checkpoints.load_agent(agent, url, saved, contexts[name])
             if checkpoints.verifies(context):
                 # The session saved again from the agent it was loaded into must be the one the checkpoint saved.
                 prefix = checkpointer.restore_check_prefix(record["turn"]) + f"agent-{name}/"
-                again = await checkpoints.save_agent(agent, url, saved["context_id"], prefix)
+                again = await checkpoints.save_agent(agent, url, contexts[name], prefix)
                 differences = await asyncio.to_thread(checkpoints.compare_agent_sessions, saved, again)
                 entry.setdefault("agent_checks", {})[name] = {"equal": not differences, "differences": differences,
                                                              "restored_export": again["prefix_url"]}
