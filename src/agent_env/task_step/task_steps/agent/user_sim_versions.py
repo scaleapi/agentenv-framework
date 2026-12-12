@@ -50,6 +50,7 @@ SECTIONS: tuple[tuple[str, str, str], ...] = (
 SECTION_KEYS = tuple(key for key, _, _ in SECTIONS)
 RULES_TITLE = "YOUR RULES FOR THE ASSISTANT (it may not know them: tell it a rule when it comes up)"
 PRIVATE_TITLE = "PRIVATE"
+RULES_TAG, PRIVATE_TAG = "A", "P"  # the two sections' tag letters
 RULES_AFTER = "decisions"
 # A description section that isn't one, with where its lines go: a task that has it is refused at load with that.
 MOVED_SECTIONS: dict[str, str] = {
@@ -303,8 +304,8 @@ def _sections(person: dict) -> list[tuple[str, str, list[str]]]:
     for key, title, tag in SECTIONS:
         out.append((title, tag, _who(person) if key == "who_you_are" else list(person["description"].get(key) or [])))
         if key == RULES_AFTER:
-            out.append((RULES_TITLE, "A", rule_lines(person.get("permissions") or {})))
-            out.append((PRIVATE_TITLE, "P", list(person.get("keep_private") or [])))
+            out.append((RULES_TITLE, RULES_TAG, rule_lines(person.get("permissions") or {})))
+            out.append((PRIVATE_TITLE, PRIVATE_TAG, list(person.get("keep_private") or [])))
     return out
 
 
