@@ -150,3 +150,18 @@ async def test_trigger_internal_calls_are_stamped_only_when_an_as_role_is_given(
 def test_the_dead_session_predicates(exc, dead, retry):
     assert is_dead_session(exc) is dead
     assert call_never_reached_child(exc) is retry
+
+
+def test_the_mcp_proxy_lists_a_child_tool_with_the_annotations_its_server_gave_it():
+    """A client such as Gemini asks the user before every call to a tool that does not say `readOnlyHint`."""
+    from mcp.types import ToolAnnotations
+    gw = _gateway(_RecordingSession())
+    reads = MCPTool(name="svc_list", description="", inputSchema={"type": "object", "properties": {}},
+                    annotations=ToolAnnotations(readOnlyHint=True))
+    gw._create_and_register_proxy_tool(URL, reads)
+    gw._create_and_register_proxy_tool(URL, TOOL)
+
+    listed = {tool.name: tool for tool in asyncio.run(gw._mcp.list_tools())}
+    assert listed["svc_list"].annotations == ToolAnnotations(readOnlyHint=True)
+    assert listed["svc_list"].model_dump(exclude_none=True)["annotations"] == {"readOnlyHint": True}
+    assert listed[TOOL.name].annotations is None  # a server that says nothing is listed saying nothing
