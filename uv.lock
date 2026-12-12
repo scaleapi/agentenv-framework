@@ -218,7 +218,7 @@ requires-dist = [
     { name = "agentenv-framework-protocol", extras = ["computer"], editable = "packages/agentenv-protocol" },
     { name = "anyio", marker = "extra == 'vercel'", specifier = ">=4,<5" },
     { name = "av", marker = "extra == 'dev'", specifier = ">=17" },
-    { name = "boat-sdk", marker = "extra == 'boat'", specifier = "~=1.13.0" },
+    { name = "boat-sdk", marker = "extra == 'boat'", specifier = "~=1.15.0" },
     { name = "boto3", marker = "extra == 'aws'", specifier = ">=1.35.0" },
     { name = "botocore", marker = "extra == 'aws'", specifier = ">=1.35.0" },
     { name = "boxd", marker = "extra == 'boxd'", specifier = "~=0.2.17" },
@@ -914,7 +914,7 @@ wheels = [
 
 [[package]]
 name = "boat-sdk"
-version = "1.13.0"
+version = "1.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
@@ -922,9 +922,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3c/9b/64dce867b101234a753e18248fda3cae9fd2511034e6b672a406488c14a7/boat_sdk-1.13.0.tar.gz", hash = "sha256:c06a2e3991e8c90f0dca5dfb0408e2e253398008525d1577ca652e1c7f6862e0", size = 228320, upload-time = "2026-10-28T00:43:34.736Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/df/7269581af3a144d2d5ecc61564e428cff33a7380392625c87c4ba6b35e5e/boat_sdk-1.15.0.tar.gz", hash = "sha256:3ef9e5970089aaf7b4cbab8c0e8d48c3deaf9d2429d2fcc6a522686bdf36f1cc", size = 249594, upload-time = "2026-12-02T16:43:36.496Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b3/53/cbe59c0102952fb093f49ffb840f7c29dffe2961e1f54d8239924f0608fb/boat_sdk-1.13.0-py3-none-any.whl", hash = "sha256:259cdd2d4114a165d08f6e4b67616565e25a971bdc90eb76cef8f269cc181ff9", size = 498388, upload-time = "2026-10-28T00:43:33.252Z" },
+    { url = "https://files.pythonhosted.org/packages/28/36/20168cd6c3d2037918ab33c84d1ccebe21d95cc9f27962fc7e46fc4ed587/boat_sdk-1.15.0-py3-none-any.whl", hash = "sha256:b8cd9b6776bbc90254c8d7efe5b2fd4d11c8fc49567092dbba77664afc481b24", size = 536201, upload-time = "2026-12-02T16:43:34.936Z" },
 ]
 
 [[package]]

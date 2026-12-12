@@ -2,7 +2,8 @@
 
 Runs when the resolved config can build the ``boat`` sandbox provider (the ``boat`` extra and
 ``[sandbox.providers.boat.config]`` with ``api_key = "secret:boat_api_key"``), the ``remote_sandbox`` capability, and
-skips with the declared reason otherwise. The test never reads or prints the API key.
+skips with the declared reason otherwise. The key needs the ``network.write`` action for the allowlist test. The test
+never reads or prints the API key.
 """
 
 from __future__ import annotations
@@ -15,11 +16,12 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
+from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError, build_sandbox_provider
 from tst.util.capabilities import skip_without_remote_sandbox
 
 _PORT = 8080
+_IMAGE = "public.ecr.aws/docker/library/nginx:alpine"
 
 pytestmark = [
     pytest.mark.integration,
@@ -53,9 +55,7 @@ async def boat_sandbox(boat_provider):
     """One boat sandbox serving on ``_PORT`` from a container, always deleted after the module."""
     sandbox = await boat_provider.create_vm(cpu=2, memory=4096, exposed_ports=[_PORT], timeout=1800)
     try:
-        await sandbox.exec_script(
-            f"docker run -d --name smoke -p {_PORT}:80 public.ecr.aws/docker/library/nginx:alpine"
-        )
+        await sandbox.exec_script(f"docker run -d --name smoke -p {_PORT}:80 {_IMAGE}")
         await _wait_for_200(sandbox.tunnel_urls[_PORT])
         yield sandbox
     finally:
@@ -109,6 +109,34 @@ async def test_a_cancelled_exec_stops_its_command_in_the_sandbox(boat_sandbox):
             return
         await asyncio.sleep(1)
     pytest.fail("a cancelled exec left its command running")
+
+
+async def test_boat_allowlisted_sandbox_reaches_its_environment_and_nothing_else(boat_provider, boat_sandbox):
+    """An allowlisted sandbox reaches an allowed host and another boat sandbox's hosted port, and nothing else, from
+    the VM and from a container in it. It needs an API key with the ``network.write`` action."""
+    policy = NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=("example.com",))
+    agent = await boat_provider.create_vm(cpu=2, memory=4096, timeout=600, setup_for_gateway=False,
+                                          network_policy=policy)
+    try:
+        async def fetch(url: str) -> int:
+            return (await agent.exec_with_output("curl", "-fsS", "-o", "/dev/null", "--max-time", "15", url))[0]
+
+        assert await fetch("https://example.com") == 0
+        assert await fetch(boat_sandbox.tunnel_urls[_PORT]) == 0
+        assert await fetch("https://www.wikipedia.org") != 0
+        # The registry is not allowed either, so the daemon, which the same policy covers, cannot pull.
+        assert (await agent.exec_with_output("sudo", "docker", "pull", "-q", _IMAGE))[0] != 0
+
+        fresh = build_sandbox_provider("boat")
+        try:
+            reconnected = await fresh.get_sandbox(agent.sandbox_id)
+            assert reconnected.network_policy == agent.network_policy
+            assert reconnected.network_policy.restricts_egress
+            assert {"example.com", "*.on.boat.dev"} <= set(reconnected.network_policy.allow_hosts)
+        finally:
+            await fresh.close()
+    finally:
+        await agent.terminate()
 
 
 async def test_boat_terminate_twice_then_the_sandbox_is_not_found(boat_provider):
