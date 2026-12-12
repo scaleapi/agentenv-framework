@@ -3,7 +3,16 @@ native log as ``atif/1``, plus agentenv's optional ``extra.agentenv`` profile. `
 vendored; ``PROFILE.md`` beside this module is the profile's spec. The package needs only the protocol's base
 dependencies, so anything can read a document or write an adapter."""
 from .adapter import Adapter, AdapterSpec, Native, Selector, atif_adapter, aux, finish, native
-from .builder import AtifTurn, Document, Media, TurnContext, timestamp
+from .builder import (
+    AtifTurn,
+    Document,
+    Media,
+    TurnContext,
+    decode_base64,
+    decode_data_url,
+    timestamp,
+    timestamp_ms,
+)
 from .models import (
     Agent,
     AudioSource,
@@ -74,12 +83,12 @@ __all__ = [
     "Adapter", "AdapterRef", "AdapterRun", "AdapterSpec", "Agent", "AgentProfile", "Arrival", "atif_adapter",
     "AtifError", "AtifTurn", "AudioSource", "aux", "AuxEntry", "check", "check_adapter", "check_media", "Compaction",
     "COMPACTION_TRIGGERS", "ContentItem", "ContentPart",
-    "Document", "dump_profile", "errors_in", "Fed", "FinalMetrics", "FinalMetricsProfile", "Finding", "finish",
+    "decode_base64", "decode_data_url", "Document", "dump_profile", "errors_in", "Fed", "FinalMetrics", "FinalMetricsProfile", "Finding", "finish",
     "FORMAT", "ImageSource", "is_prefix", "is_token_count", "KIT_RULES", "KitResult", "load", "Media", "MEDIA_PATH", "media_file", "media_paths", "MediaInfo",
     "MediaItem", "MediaRef", "media_refs", "Metrics", "MetricsProfile", "Native", "native", "Observation", "ObservationResult",
     "ObservationResultProfile", "PROFILE_KEY", "profile_of", "PROFILE_VERSION", "PROFILES", "RAW_ARGUMENTS",
     "read_profile", "ReasoningBlock", "RecordedTask", "replay", "Rule", "RULES", "SCHEMA_VERSION", "Selector",
     "ServedData", "ServedError", "ServedMedia", "ServedTurn", "Step", "StepData", "StepError", "StepProfile", "StoredMedia",
-    "strip_profile", "SubagentTrajectoryRef", "SUMMARY_WRITERS", "SubagentTrajectoryRefProfile", "Task", "task_document", "tasks", "tasks_document", "timestamp", "ToolCall",
+    "strip_profile", "SubagentTrajectoryRef", "SUMMARY_WRITERS", "SubagentTrajectoryRefProfile", "Task", "task_document", "tasks", "tasks_document", "timestamp", "timestamp_ms", "ToolCall",
     "ToolCallProfile", "Trajectory", "TrajectoryProfile", "TurnContext", "validate", "validate_live", "validate_media", "VOCABULARIES",
 ]
