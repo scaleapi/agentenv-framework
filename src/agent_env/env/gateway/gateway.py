@@ -160,6 +160,9 @@ class Gateway:
     """Gateway that aggregates MCP tools and REST proxies for website backends."""
 
     TOOL_CALL_TIMEOUT_S = 600.0
+    # The trigger engine's own child calls (world actions, state checks): a world event is a short write or read, and
+    # one stuck on a child must fail in minutes, not hold the next one behind it (FD-7164).
+    TRIGGER_TOOL_CALL_TIMEOUT_S = 120.0
     STARTUP_DISCOVERY_TIMEOUT_S = 60.0  # startup discovery past it fails open, like a failed one; uvicorn must come up
     BARRIER_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024  # a larger sized body held by a barrier streams, its window to the last byte
     TRIGGER_BARRIER_TIMEOUT_S = 30.0  # a barrier may ask for less; past it the call is answered anyway
@@ -1317,7 +1320,8 @@ class Gateway:
         await self._sessions.close()
 
     async def _call_child_tool(self, server_url: str, tool_name: str, arguments: dict, *,
-                               caller: Caller | None = None, report: bool) -> CallToolResult:
+                               caller: Caller | None = None, report: bool,
+                               timeout: float | None = None) -> CallToolResult:
         """Every child tools/call (MCP proxy, /step, trigger engine, deferred calls), with the caller's `_meta` stamp
         (none for an unattributed trigger action), on its child's session (see child_sessions). Discovery is not redone
         on a reconnect; the registered proxies look their child up by URL. The deferred calls a result declares are taken
@@ -1327,7 +1331,8 @@ class Gateway:
         meta = caller.meta() if caller is not None else None
         role = caller.role if caller is not None else DEFAULT_ROLE
         self._drive(role, tool_name)
-        result = await self._sessions.call(server_url, tool_name, arguments, meta, timeout=self.TOOL_CALL_TIMEOUT_S)
+        result = await self._sessions.call(server_url, tool_name, arguments, meta,
+                                           timeout=self.TOOL_CALL_TIMEOUT_S if timeout is None else timeout)
         return self._deferred.take(result, server_url, role, report=report)
 
     async def _ensure_tools_discovered(self) -> None:

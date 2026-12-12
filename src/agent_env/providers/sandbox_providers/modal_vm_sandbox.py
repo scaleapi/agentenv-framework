@@ -83,38 +83,47 @@ _VM_IMAGE = (
 # The sandbox MAIN process. Two decoupled parts, both for robustness:
 #  1. A best-effort log forwarder run as a *child* of this process — NOT a separate `exec`.
 #     Modal reaps an exec'd process tree when the exec call returns (that killed an earlier
-#     nohup'd forwarder); a child of the everlasting main process is not. It polls
-#     `docker ps` and, per container, streams `docker logs -f` (name-prefixed, `sed -u`
-#     unbuffered) to THIS process's stdout. Because the forwarder is a child it inherits
-#     that stdout, which Modal captures into the dashboard — so logs reach Modal with no
-#     intermediate file. There is therefore no second on-disk copy: Docker's own json-file
-#     logs (what `docker logs` reads) are the single on-disk copy, and they are size-capped
-#     at dockerd start (see _ensure_dockerd_running) so they can't fill the disk. Uses
-#     `docker ps -aq` (not `-q`) so containers that have already exited are also followed:
-#     `docker logs` persists after exit, and `docker logs -f` on an exited container just
-#     dumps its logs and returns. That keeps startup/crash logs of a short-lived or failed
-#     service (often the ones you need) instead of dropping them. New containers (compose
-#     services / the agent-api container) are picked up by the poll loop as they appear.
+#     nohup'd forwarder); a child of the everlasting main process is not. Per container it
+#     streams `docker logs -f` (name-prefixed, `sed -u` unbuffered) to THIS process's stdout,
+#     which the child inherits and Modal captures into the dashboard — so logs reach Modal with
+#     no intermediate file. Docker's own json-file logs (what `docker logs` reads) are the single
+#     on-disk copy, size-capped at dockerd start (see _ensure_dockerd_running).
+#     It waits for dockerd, follows the containers that already exist (`docker ps -a`: an
+#     exited one's logs are dumped once, which keeps a failed service's crash output), then
+#     follows every container *start* from `docker events`, with `--since` the start time. A
+#     follower ends when its container stops, so following on each start is what catches:
+#     compose creating every service before starting it, `restart:` policies, recreated
+#     containers, and short-lived ones (their logs outlive them). The earlier form polled
+#     `docker ps -a` and followed each container id once: at boot compose had created but not
+#     yet started all but the first service, those followers exited at once, and only the
+#     servicedb's logs ever reached Modal (FD-7164). A start event in the same second as the
+#     first scan, for a container the scan already followed, is skipped so it isn't doubled.
 #  2. A keepalive that never exits, so liveness is fully decoupled from logging: if the
 #     forwarder child dies, this loop keeps the sandbox alive — equivalent to the previous
 #     `sleep infinity` main process. Logging can never take the env down.
 _MAIN_SCRIPT = r'''
 (
-  seen=""
-  while true; do
-    for c in $(docker ps -aq 2>/dev/null); do
-      case " $seen " in
-        *" $c "*) ;;
-        *)
-          seen="$seen $c"
-          n=$(docker inspect -f '{{.Name}}' "$c" 2>/dev/null | sed 's#^/##')
-          ( docker logs -f --tail 200 --timestamps "$c" 2>&1 | sed -u "s/^/[$n] /" ) &
-          ;;
-      esac
-    done
-    sleep 3
+  until docker info >/dev/null 2>&1; do sleep 1; done
+  follow() {
+    sh -c 'docker logs -f --timestamps "$@" 2>&1 | sed -u "s/^/[$0] /"' "$@" </dev/null &
+  }
+  since=$(date +%s)
+  existing=$(echo $(timeout 20 docker ps -aq --no-trunc 2>/dev/null))
+  for c in $existing; do
+    n=$(timeout 10 docker inspect -f '{{.Name}}' "$c" 2>/dev/null | sed 's#^/##')
+    follow "${n:-$c}" --tail 200 "$c"
   done
-) &
+  while true; do
+    docker events --since "$since" --filter type=container --filter event=start \
+        --format '{{.Actor.ID}} {{.Time}} {{index .Actor.Attributes "name"}}' 2>/dev/null |
+      while read -r c t n; do
+        if [ "$t" -le "$since" ]; then case " $existing " in *" $c "*) continue ;; esac; fi
+        follow "${n:-$c}" --since "$t" "$c"
+      done
+    since=$(date +%s); existing=""
+    sleep 1
+  done
+) </dev/null &
 while true; do sleep 3600; done
 '''
 _KEEPALIVE_CMD = ("sh", "-c", _MAIN_SCRIPT)
