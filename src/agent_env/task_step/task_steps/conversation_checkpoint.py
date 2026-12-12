@@ -57,7 +57,6 @@ from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.snapshot_env import (  # noqa: F401 - joined_changes re-exported
     RESUME_KEY, SnapshotEnvTaskStep, _changes_route, joined_changes, segment_of,
 )
-from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
 
 logger = logging.getLogger(__name__)
 
@@ -403,6 +402,9 @@ async def resync_clock(context: TaskStepContext, step_id: str, deployed, clock: 
     """Arm the env's clock at the checkpoint's virtual time and rate, and have its servers (and agents, as the run's
     own sync had them) follow it again, as the run's sync_env_clock did: a load resets the servers it loads, so they
     must be told to follow the clock again, or they answer real time. What the sync was given."""
+    # Here, not at the top: sync_env_clock imports a2a_agent.clock, which imports the task steps, this one among them.
+    from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep
+
     configured = _clock_configurations(context, deployed)
     last = configured[-1] if configured else {}
     sync = SyncEnvClockTaskStep(
