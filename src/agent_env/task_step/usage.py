@@ -329,11 +329,15 @@ class StepUsage:
     ``metadata["step_usage"][step_id]`` after every turn. A role is a ``RoleName``: one core names, or one a step
     outside core records its calls under."""
 
-    def __init__(self, context: TaskStepContext, step_id: str) -> None:
+    def __init__(self, context: TaskStepContext, step_id: str, prior: Optional[list[dict]] = None) -> None:
+        """``prior``: the step's entries from before a resume (conversation_checkpoint.py), kept first in what it
+        writes, as they were recorded and marked ``carried_from_checkpoint``, so the step's usage is the whole
+        conversation's and a reader that already counted the run it was resumed from can leave them out."""
         self._context = context
         self._step_id = step_id
         self._roles: dict[str, RoleUsage] = {}
         self._prices = configured_prices()
+        self._prior: list = [{**entry, "carried_from_checkpoint": True} for entry in prior or []]
 
     def start(self, role: RoleName, model: Optional[str], agent: Optional[DeployedAgent]) -> None:
         """Count ``role``'s turns on ``model``, recording the model and the host of the endpoint ``agent`` was given in
@@ -404,7 +408,7 @@ class StepUsage:
     def entries(self) -> Optional[list[UsageEntry]]:
         """The entries of the roles that ran turns, written to ``metadata["step_usage"]``; None, and nothing written,
         when none did."""
-        entries = [usage.entry(self._prices) for usage in self._roles.values() if usage.turns]
+        entries = [*self._prior, *(usage.entry(self._prices) for usage in self._roles.values() if usage.turns)]
         if not entries:
             return None
         self._context.metadata.setdefault(STEP_USAGE_KEY, {})[self._step_id] = entries
