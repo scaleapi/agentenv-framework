@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import tarfile
 import tempfile
 import time
@@ -311,6 +312,26 @@ class _LimitedWriter:
 
     def tell(self):
         return self.written
+
+
+# What Codex keeps of a thread in CODEX_HOME's stores beside its rollout, which a snapshot doesn't carry: a save
+# refuses while any of them holds rows, rather than leave a resumed thread without them. The thread index and its
+# history projection are rebuilt from the rollout, so they aren't among them.
+_UNCARRIED_STORES = {"goals_*.sqlite": ("thread_goals", "thread_goal_continuation_deferrals"),
+                     "memories_*.sqlite": ("stage1_outputs", "jobs"),
+                     "queue_*.sqlite": ("queued_items", "queued_thread_revisions")}
+
+
+def _uncarried_state(codex_home: Path) -> list[str]:
+    """The tables of Codex's stores beside the rollout that hold rows (``_UNCARRIED_STORES``)."""
+    held = []
+    for pattern, tables in _UNCARRIED_STORES.items():
+        for path in sorted(codex_home.glob(pattern)):
+            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+                present = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                held += [f"{path.name}:{table}" for table in tables if table in present
+                         and db.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]]
+    return held
 
 
 def _build_workspace_archive(path: Path) -> None:
@@ -926,6 +947,10 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
                     status_code=409,
                     detail="another context is mid-turn; retry after it completes",
                 )
+            held = await asyncio.to_thread(_uncarried_state, SESSIONS_DIR.parent)
+            if held:
+                raise HTTPException(status_code=409, detail=(
+                    f"Codex holds state a snapshot doesn't carry ({held}); a resumed thread would go on without it"))
             rollout_path = find_rollout_path(thread_id)
             if rollout_path is None:
                 raise HTTPException(

@@ -51,6 +51,7 @@ from agent_env.task_step.usage import StepUsage
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps import conversation_checkpoint as checkpoints
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, labels_zone, next_message, take_due
 from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.task_steps.post_turn_hooks import PostTurnHooks, run_post_turn_hooks, validate_hook_specs
@@ -238,6 +239,7 @@ class PromptAgentTaskStep(TaskStep):
         live_trajectory: bool = False,
         post_turn_hooks: Optional[list[dict]] = None,
         user_sim_gate: Optional[UserSimGate | dict] = None,
+        checkpoint_turns: Optional[bool] = None,
     ):
         # `prompt` is the legacy text-only field; `parts` is the multimodal
         # form that's the authoritative A2A wire shape. Exactly one must be set:
@@ -289,6 +291,9 @@ class PromptAgentTaskStep(TaskStep):
         self.snapshot_config = snapshot_config
         self.live_trajectory = live_trajectory
         self.post_turn_hooks = post_turn_hooks
+        # Write a checkpoint at every turn boundary, which `task run --resume-from` goes on from
+        # (conversation_checkpoint.py); the run's user_overrides.checkpoint_turns wins over it.
+        self.checkpoint_turns = checkpoint_turns
         # Checks each user-sim message before the agent gets it (user_sim_gate.py). A dict is accepted
         # too, as JSON task files and the kwargs form of put() carry it.
         self.user_sim_gate = (UserSimGate.from_dict(user_sim_gate) if isinstance(user_sim_gate, dict)
@@ -361,6 +366,8 @@ class PromptAgentTaskStep(TaskStep):
             base["post_turn_hooks"] = self.post_turn_hooks
         if self.user_sim_gate is not None:
             base["user_sim_gate"] = self.user_sim_gate.to_dict()
+        if self.checkpoint_turns is not None:
+            base["checkpoint_turns"] = self.checkpoint_turns
         return base
 
     @classmethod
@@ -401,6 +408,7 @@ class PromptAgentTaskStep(TaskStep):
             live_trajectory=data.get("live_trajectory", False),
             post_turn_hooks=data.get("post_turn_hooks"),
             user_sim_gate=data.get("user_sim_gate"),
+            checkpoint_turns=data.get("checkpoint_turns"),
         )
 
     def _trajectory_prefix(self) -> str:
@@ -517,9 +525,13 @@ class PromptAgentTaskStep(TaskStep):
         self._built_in_user_sim(context)
         # Minted here, not in `_execute_conversation`, so the series can address the
         # same session before the first turn.
-        a2a_context_id = self.context_id or uuid.uuid4().hex
+        resumed = await self._resume_record(context)
+        a2a_context_id = (resumed["state"]["a2a_context_id"] if resumed is not None
+                          else self.context_id or uuid.uuid4().hex)
+        # Only a resume passes it, so a subclass or test that replaces _execute_conversation needn't take it.
+        resuming = {"resumed": resumed} if resumed is not None else {}
         if not self.snapshot_config:
-            return await self._execute_conversation(context, a2a_context_id=a2a_context_id)
+            return await self._execute_conversation(context, a2a_context_id=a2a_context_id, **resuming)
         series = SnapshotSeries(
             step_id=self.id,
             agent_name=self.agent_name,
@@ -533,7 +545,7 @@ class PromptAgentTaskStep(TaskStep):
         series.start(context)
         try:
             result = await self._execute_conversation(
-                context, a2a_context_id=a2a_context_id, series=series
+                context, a2a_context_id=a2a_context_id, series=series, **resuming
             )
         finally:
             # On failure too: a run that died is still a point worth grading.
@@ -548,10 +560,12 @@ class PromptAgentTaskStep(TaskStep):
         *,
         a2a_context_id: str,
         series: Optional[SnapshotSeries] = None,
+        resumed: Optional[dict] = None,
     ) -> TaskStepContext:
         hooks = await PostTurnHooks.load(self.post_turn_hooks, self.id) if self.post_turn_hooks else None
         try:
-            return await self._converse(context, a2a_context_id=a2a_context_id, series=series, hooks=hooks)
+            return await self._converse(context, a2a_context_id=a2a_context_id, series=series, hooks=hooks,
+                                        **({"resumed": resumed} if resumed is not None else {}))
         finally:
             if hooks is not None:
                 hooks.close()
@@ -563,6 +577,7 @@ class PromptAgentTaskStep(TaskStep):
         a2a_context_id: str,
         series: Optional[SnapshotSeries],
         hooks: Optional[PostTurnHooks],
+        resumed: Optional[dict] = None,
     ) -> TaskStepContext:
         agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
         if agent is None:
@@ -624,13 +639,19 @@ class PromptAgentTaskStep(TaskStep):
         # A model the agent's card doesn't accept is never sent, and the agent runs its own.
         solver_model = negotiated.fields.get("model") if negotiated else None
         context.record_model(ModelRole.SOLVER.record_key, self.id, solver_model)
-        usage = StepUsage(context, self.id)
+        # What the agent runs as, which a resume of this conversation must run as too (conversation_checkpoint.py).
+        conversation_models = {"solver": {"agent": self.agent_name, **checkpoints.run_settings(
+            negotiated.fields if negotiated else {})}}
+        # A resumed conversation's usage before its checkpoint stays in its record, before this run's own.
+        prior_usage = (((resumed or {}).get("context") or {}).get("metadata") or {}).get("step_usage", {}).get(self.id)
+        usage = StepUsage(context, self.id, prior=prior_usage)
         usage.start(ModelRole.SOLVER, solver_model, agent)
 
         is_user_sim = user_sim is not None and self.user_a2a_url is None
         if built_in is not None:  # deploy_user_sim_agent set its model and answer format
             await resend_tool_settings(user_sim, user_url)
             context.record_model(ModelRole.USER_SIMULATOR.record_key, self.id, built_in[0].get("model"))
+            conversation_models["user_sim"] = {"agent": self.user_agent_name, "model": built_in[0].get("model")}
             usage.start(ModelRole.USER_SIMULATOR, built_in[0].get("model"), user_sim)
         elif is_user_sim:
             user_output_format = self.user_output_format or _DEFAULT_USER_SIM_OUTPUT_FORMAT
@@ -646,6 +667,8 @@ class PromptAgentTaskStep(TaskStep):
                 logger.info(f"Configured user-sim '{self.user_agent_name}' with structured output_format for done-signal")
             user_model = negotiated.fields.get("model") if negotiated else None
             context.record_model(ModelRole.USER_SIMULATOR.record_key, self.id, user_model)
+            conversation_models["user_sim"] = {"agent": self.user_agent_name, **checkpoints.run_settings(
+                negotiated.fields if negotiated else {})}
             usage.start(ModelRole.USER_SIMULATOR, user_model, user_sim)
 
         triggers_registered = is_user_sim and any(
@@ -665,7 +688,11 @@ class PromptAgentTaskStep(TaskStep):
                     f"max_conversation_turns={self.max_conversation_turns} (<2); the trigger engine is never invoked")
 
         solver_context_id = a2a_context_id
-        if self.context_id:
+        if resumed is not None:
+            # A record of its own, which starts as the dead run's stood at the checkpoint; the user sim's session is
+            # loaded under its id, as the record's id is the user side's session.
+            conversation_id = f"{resumed['state']['conversation_id']}-resumed-{uuid.uuid4().hex[:12]}"
+        elif self.context_id:
             run_component = context.instance_id or uuid.uuid4().hex
             conversation_id = f"{self.context_id}-{run_component}-{len(run_component)}"
         else:
@@ -715,9 +742,72 @@ class PromptAgentTaskStep(TaskStep):
                            "agent-env deployed; no message is checked")
         # Set by a user's done with a message: the agent answers it, then the conversation ends for this reason.
         end_after: Optional[str] = None
+        # The agents whose sessions a checkpoint saves: the agent's, and the user sim's when agent-env deployed one.
+        session_agents = [(agent, target_url, solver_context_id)]
+        if is_user_sim and user_sim is not None:
+            session_agents.append((user_sim, user_url, conversation_id))
+        checkpointer = None
+        if checkpoints.enabled(context, self.checkpoint_turns):
+            unsaveable = [a.agent_name for a, _, _ in session_agents if not checkpoints.can_snapshot(a)]
+            triggers = checkpoints.registered_triggers(context)
+            if unsaveable or triggers or atif_copies.replaces_native:
+                why = (f"no snapshot/v1 on {unsaveable}" if unsaveable else
+                       f"the run registers triggers ({triggers}), whose state a checkpoint can't keep" if triggers else
+                       "the run's atif/1 copies replace native trajectories, and a turn's copy is read only once the "
+                       "conversation ends, so a checkpoint has no trajectory of the turns before it")
+                logger.warning(f"prompt_agent '{self.id}': checkpoints are off: {why}")
+                context.metadata.setdefault(checkpoints.CHECKPOINTS_KEY, {})[self.id] = {"disabled": why}
+            else:
+                checkpointer = checkpoints.Checkpointer(self.id, self.prompt_id, context, session_agents,
+                                                        conversation_models, resumed=resumed)
+        start_turn = 0
+        if resumed is not None:
+            state = resumed["state"]
+            start_turn = int(resumed["turn"])
+            await self._restore_from_checkpoint(context, resumed, session_agents, conversation_models, checkpointer)
+            current_user_parts = state["next_parts"]
+            end_after = state.get("end_after")
+            conversation_tool_call_count = state.get("tool_call_count")
+            final_task_id = state.get("final_task_id") or ""
+            final_state = state.get("final_state") or final_state
+            final_terminal = protocol.TerminalResponse(**state.get("final_terminal") or {"response_text": ""})
+            per_turn_trajectory_urls[:] = state.get("per_turn_trajectory_urls") or []
+            hook_trajectory_urls[:] = state.get("hook_trajectory_urls") or []
+            per_turn_trajectories[:] = [TurnTrajectory(**t) for t in state.get("per_turn_trajectories") or []]
+            source_agent_per_turn_prompt_parts[:] = state.get("source_agent_per_turn_prompt_parts") or []
+            sent_to_target.update(state.get("sent_to_target") or [])
+            user_side.restore(state.get("user_side") or {})
+            if sim is not None:
+                sim.restore(state.get("built_in_user_sim") or {})
 
+        def checkpoint_state(turn: int) -> dict:
+            """What the step holds after ``turn`` completed turns, for a resume to go on from."""
+            stored = conversation_store.get_conversation(conversation_id) or {}
+            return {
+                "a2a_context_id": solver_context_id, "conversation_id": conversation_id,
+                "next_parts": current_user_parts, "end_after": end_after,
+                "tool_call_count": conversation_tool_call_count, "final_task_id": final_task_id,
+                "final_state": str(getattr(final_state, "value", final_state)),
+                "final_terminal": {k: getattr(final_terminal, k) for k in (
+                    "response_text", "tool_call_count", "error_type", "error_code", "error_class", "error_message",
+                    "structured_output")},
+                "per_turn_trajectory_urls": list(per_turn_trajectory_urls),
+                "hook_trajectory_urls": list(hook_trajectory_urls),
+                "per_turn_trajectories": [dict(t) for t in per_turn_trajectories],
+                "source_agent_per_turn_prompt_parts": list(source_agent_per_turn_prompt_parts),
+                "sent_to_target": sorted(sent_to_target),
+                "user_side": user_side.state(), "built_in_user_sim": sim.state() if sim is not None else None,
+                "conversation_record": {key: len(stored.get(key) or []) for key in ("messages", "a2a_tasks")},
+            }
+
+        if resumed is not None:
+            kept = resumed["state"]["conversation_record"]
+            if conversation_store.fork(resumed["state"]["conversation_id"], conversation_id, kept["messages"],
+                                       kept["a2a_tasks"], context.instance_id or "") is None:
+                raise StepContextError(f"prompt_agent '{self.id}': conversation {resumed['state']['conversation_id']} "
+                                       "the checkpoint goes on with isn't in the store")
         # A re-run under the same instance id (a retry) takes back the conversation its earlier run closed.
-        if conversation_store.reopen(conversation_id) is not None:
+        elif conversation_store.reopen(conversation_id) is not None:
             logger.info(f"Reusing existing conversation {conversation_id} on re-run")
         else:
             try:
@@ -735,8 +825,21 @@ class PromptAgentTaskStep(TaskStep):
             f"between {self.user_agent_name} and {self.agent_name}"
         )
 
+        if resumed is not None:
+            # What the step holds now must be what it held at the checkpoint, field for field; then the clocks go.
+            expected = {**resumed["state"], "conversation_id": conversation_id}
+            if differing := checkpoints.state_differences(expected, checkpoint_state(start_turn)):
+                raise StepContextError(f"prompt_agent '{self.id}': the resumed step's state differs from the "
+                                       f"checkpoint's at {differing}")
+            resumed_entry = context.metadata[checkpoints.RESUMED_KEY][self.id][-1]
+            for restored, saved in zip(resumed_entry["envs"], (resumed.get("envs") or {}).values()):
+                await checkpoints.start_clock(context, saved, restored.get("clock"))
         try:
-            for turn in range(self.max_conversation_turns):
+            for turn in range(start_turn, self.max_conversation_turns):
+                if checkpointer is not None and turn > start_turn and checkpointer.due():
+                    # A turn boundary: the agent answered, the user side and the hooks have spoken, and the next
+                    # message is ready; a resume goes on from here with that message.
+                    await checkpointer.save(turn, checkpoint_state(turn))
                 # `target_a2a_task_id` is the client A2A message id sent to the target
                 # agent and recorded on the conversation as `a2a_task_id`.
                 # This id is also used as part of the key name for the trajectory S3 object.
@@ -1008,6 +1111,94 @@ class PromptAgentTaskStep(TaskStep):
 
         return context
 
+    async def _resume_record(self, context: TaskStepContext) -> Optional[dict]:
+        """The checkpoint this step goes on from when the run resumes it (``metadata["conversation_resume"]``, which
+        ``task run --resume-from`` sets), checked against this step; None when the run resumes no step, or another."""
+        resume = context.metadata.get(checkpoints.RESUME_KEY)
+        if not resume or resume.get("step_id") != self.id:
+            return None
+        record = await asyncio.to_thread(checkpoints.read_json, resume["checkpoint_url"])
+        if record.get("format") != checkpoints.FORMAT:
+            raise StepContextError(f"prompt_agent '{self.id}': {resume['checkpoint_url']} is not a conversation "
+                                   f"checkpoint ({record.get('format')!r})")
+        if record.get("step_id") != self.id or record.get("prompt_id") != self.prompt_id:
+            raise StepContextError(f"prompt_agent '{self.id}': the checkpoint is of step {record.get('step_id')!r} "
+                                   f"(prompt {record.get('prompt_id')!r}), not this one")
+        if not 1 <= int(record["turn"]) < self.max_conversation_turns:
+            raise StepContextError(f"prompt_agent '{self.id}': the checkpoint is after turn {record['turn']}, and the "
+                                   f"step has {self.max_conversation_turns} turns")
+        return record
+
+    async def _restore_from_checkpoint(self, context: TaskStepContext, record: dict,
+                                       session_agents: list[tuple[DeployedAgent, str, str]], models: dict,
+                                       checkpointer: Optional[checkpoints.Checkpointer]) -> None:
+        """Before the resumed conversation's first message: each env back to its state at the checkpoint, checked by
+        exporting it again, and its clock to the checkpoint's time, each agent's session back under its context id,
+        and the step's records back in the run's metadata. Raises when any of it can't be, or the conversation would
+        run on other models: a conversation half restored would grade a different run."""
+        mismatches = checkpoints.model_mismatches(record.get("models") or {}, models)
+        if mismatches:
+            raise StepContextError(f"prompt_agent '{self.id}': the resumed conversation would run differently: "
+                                   + "; ".join(mismatches))
+        if checkpointer is None:
+            raise StepContextError(f"prompt_agent '{self.id}': {context.metadata[checkpoints.CHECKPOINTS_KEY][self.id]['disabled']}"
+                                   ", so the conversation can't be resumed")
+        if triggers := checkpoints.registered_triggers(context):
+            raise StepContextError(f"prompt_agent '{self.id}': the run registers triggers ({triggers}), whose state "
+                                   "a checkpoint can't keep: resumed, they would start over and fire again")
+        names = {a.agent_name: (a, url) for a, url, _ in session_agents}
+        contexts = {a.agent_name: context_id for a, _, context_id in session_agents}
+        if set(names) != set(record.get("agents") or {}):
+            raise StepContextError(f"prompt_agent '{self.id}': the checkpoint saved the sessions of "
+                                   f"{sorted(record.get('agents') or {})}, and this run talks to {sorted(names)}")
+        saved_envs = record.get("envs") or {}
+        unsaved = sorted(checkpoints.env_key(d) for d in context.deployed_envs
+                         if checkpoints.env_key(d) not in saved_envs)
+        if unsaved:
+            raise StepContextError(f"prompt_agent '{self.id}': the checkpoint holds no state of env(s) {unsaved}, "
+                                   "which this run deployed")
+        resume = context.metadata[checkpoints.RESUME_KEY]
+        entry = {"from_instance_id": record.get("instance_id"), "checkpoint_url": resume["checkpoint_url"],
+                 "turn": record["turn"], "segment": checkpoints.segment_of(context.metadata),
+                 "checkpoint_created_at_utc": record.get("created_at_utc"), "resumed_at_utc": checkpoints.now_utc(),
+                 "envs": [], "agents": sorted(names)}
+        context.metadata.setdefault(checkpoints.RESUMED_KEY, {})[self.id] = [*(record.get("resumes") or []), entry]
+        for saved in saved_envs.values():
+            restored = await checkpoints.restore_env(context, self.id, saved)
+            entry["envs"].append(restored)
+            if checkpoints.verifies(context):
+                restored["check"] = check = await checkpoints.verify_env(context, self.id, saved)
+                if not check.get("equal"):
+                    raise StepContextError(
+                        f"prompt_agent '{self.id}': the restored env '{saved['env_id']}' "
+                        + (f"differs from its checkpoint: {check['differences']}" if check.get("checked") else
+                           f"couldn't be checked against its checkpoint ({check.get('error')})")
+                        + "; conversation_resume.verify_env false goes on without the check")
+        for name, saved in record["agents"].items():
+            agent, url = names[name]
+            await checkpoints.load_agent(agent, url, saved, contexts[name])
+            if checkpoints.verifies(context):
+                # The session saved again from the agent it was loaded into must be the one the checkpoint saved.
+                prefix = checkpointer.restore_check_prefix(record["turn"]) + f"agent-{name}/"
+                again = await checkpoints.save_agent(agent, url, contexts[name], prefix)
+                differences = await asyncio.to_thread(checkpoints.compare_agent_sessions, saved, again)
+                entry.setdefault("agent_checks", {})[name] = {"equal": not differences, "differences": differences,
+                                                             "restored_export": again["prefix_url"]}
+                if differences:
+                    raise StepContextError(f"prompt_agent '{self.id}': agent '{name}''s restored session differs "
+                                           f"from its checkpoint: {differences}; conversation_resume.verify_env "
+                                           "false goes on without the check")
+        # Last, held still at the checkpoint's time until the first message, so no restore time passes on it.
+        for restored, saved in zip(entry["envs"], saved_envs.values()):
+            restored["clock"] = await checkpoints.restore_clock(context, self.id, saved)
+        saved_metadata = (record.get("context") or {}).get("metadata") or {}
+        entry["metadata_carried"] = checkpoints.carry_metadata(saved_metadata, context.metadata, self.id)
+        if differing := checkpoints.record_differences(saved_metadata, context.metadata, self.id):
+            raise StepContextError(f"prompt_agent '{self.id}': records {differing} differ from the checkpoint's")
+        if checkpointer is not None:
+            await asyncio.to_thread(checkpointer.carry_forward, record, resume["checkpoint_url"])
+        logger.info(f"prompt_agent '{self.id}': resumed after turn {record['turn']} from {resume['checkpoint_url']}")
+
     def _live_trajectory_target(
         self, context: TaskStepContext, card: dict, target_url: str, trajectory_output_prefix: str
     ) -> Optional[tuple[str, ObjectStore, str]]:
@@ -1260,6 +1451,17 @@ class _UserSide:
         # Set once a user-sim message fails the gate after its rewrites, with on_fail "fail".
         self.gate_failure: Optional[str] = None
         self._end_after: Optional[str] = None
+
+    def state(self) -> dict:
+        """What a checkpoint keeps of the user side between turns."""
+        return {"history": [list(entry) for entry in self._history], "end_after": self._end_after,
+                "gate_failure": self.gate_failure}
+
+    def restore(self, state: dict) -> None:
+        """Back to what ``state`` kept, in a resumed conversation."""
+        self._history = [(role, text) for role, text in state.get("history") or []]
+        self._end_after = state.get("end_after")
+        self.gate_failure = state.get("gate_failure")
 
     async def ask(self, number: int, solver_message: str, agent_parts: list[dict], note: Optional[str] = None) -> dict:
         """The user side's answer: ``{"message": parts}``, or ``{"end": reason}`` with any closing message to record. A
@@ -1586,6 +1788,23 @@ class _BuiltInUserSim:
         if outcome == "done" and said:
             return {"message": [{"kind": "text", "text": ans["message"]}], "end_after": "user_done"}
         return {"end": "user_done" if outcome == "done" else "user_no_reply"}
+
+    def state(self) -> dict:
+        """What a checkpoint keeps of the user between turns: who they are (with the opening as first sent), what they
+        were shown and answered, and their reply count."""
+        return {"person": self.person, "history": self.history, "replies": self.replies, "you_sent": self._you_sent,
+                "error": self.error}
+
+    def restore(self, state: dict) -> None:
+        """Back to what ``state`` kept, in a resumed conversation; the instructions stay those the run recorded."""
+        if not state:
+            return
+        self.person = state.get("person") or self.person
+        self._max_replies = self.person.get("max_replies")
+        self.history = list(state.get("history") or [])
+        self.replies = int(state.get("replies") or 0)
+        self._you_sent = list(state.get("you_sent") or [])
+        self.error = state.get("error")
 
     def withhold(self) -> None:
         """The gate held the read's answer back for good (its rewrites failed too): as in always_on, the read's record

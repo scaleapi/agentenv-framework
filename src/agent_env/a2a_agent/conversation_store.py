@@ -370,6 +370,29 @@ def reopen(conversation_id: str) -> Optional[dict]:
     return _end_working_tasks(conversation_id, "active")
 
 
+def fork(source_id: str, conversation_id: str, messages: int, a2a_tasks: int, task_instance_id: str) -> Optional[dict]:
+    """A new conversation ``conversation_id`` for ``task_instance_id``, the run that resumes ``source_id`` from a turn
+    checkpoint, holding the first ``messages`` messages and ``a2a_tasks`` a2a_tasks of it, as it stood when the
+    checkpoint was written: the turns the source had after the checkpoint aren't in it, as the resume runs them
+    again, and two runs resumed from one checkpoint each have their own. Both arrays only grow, and every a2a_task
+    before a turn boundary had ended, so what is copied is what was there. None if ``source_id`` isn't found; raises
+    ValueError when it holds fewer than that, which is no conversation the checkpoint saw."""
+    source = get_conversation(source_id)
+    if source is None:
+        return None
+    held, tasks = source.get("messages", []), source.get("a2a_tasks", [])
+    if len(held) < messages or len(tasks) < a2a_tasks:
+        raise ValueError(f"conversation {source_id} holds {len(held)} messages and {len(tasks)} a2a_tasks, fewer than "
+                         f"the {messages} and {a2a_tasks} it held at the checkpoint")
+    now = datetime.now(timezone.utc)
+    doc = {**{k: source[k] for k in ("source_agent_name", "target_agent_name")}, "conversation_id": conversation_id,
+           "task_instance_id": task_instance_id, "messages": held[:messages], "a2a_tasks": tasks[:a2a_tasks],
+           "pending": False, "status": "active", _REV: 0, "created_at_utc": now, "updated_at_utc": now,
+           "resumed_from": source_id}
+    _doc_store().insert(_COLLECTION_NAME, doc)
+    return doc
+
+
 def list_pending(limit: int = 50) -> list[dict]:
     """Return active conversations awaiting a user reply, most-recently-updated first.
 

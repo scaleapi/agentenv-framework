@@ -172,6 +172,44 @@ def _rewrite_session_ids(jsonl_text: str, session_id: str) -> tuple[list[str], i
     return rewritten, rewrite_count
 
 
+def _session_ids(jsonl_text: str) -> set[str]:
+    """The `sessionId`s a transcript's records carry: the session it was saved from, before a load renames it."""
+    found: set[str] = set()
+    for line in jsonl_text.splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("sessionId"), str):
+            found.add(entry["sessionId"])
+    return found
+
+
+def _rename_session_state(state_dir: Path, old_ids: Iterable[str], new_id: str) -> list[str]:
+    """Move the CLI state a session keeps under its session id to the session a load gave it: every path below the
+    CLI's state directory whose name holds the old id (its task list `tasks/<session>/`, its todo file
+    `todos/<session>-agent-<session>.json`, its subagents' transcripts `projects/<project>/<session>/`, its file
+    history), each renamed with the new id, so the resumed session reads them as its own. Its transcript
+    `projects/<project>/<session>.jsonl` stays, as the load writes the new one. The paths moved, relative."""
+    moved: list[str] = []
+    for old in old_ids:
+        if not old or old == new_id or "/" in old or old.startswith("."):
+            continue
+        # Shallowest first, so a folder moves whole with what it holds before anything below it is visited.
+        for path in sorted(state_dir.rglob(f"{old}*"), key=lambda p: len(p.parts)):
+            # Named by the id: the id itself, or it then `-` or `.` (`<id>-agent-<id>.json`), never a name it is in.
+            if path.name != old and not path.name.startswith((f"{old}-", f"{old}.")):
+                continue
+            if not path.exists() or path.is_symlink() or path.name == f"{old}.jsonl" and path.parent.parent.name == "projects":
+                continue
+            target = path.with_name(path.name.replace(old, new_id))
+            if target.exists():
+                continue
+            path.rename(target)
+            moved.append(str(path.relative_to(state_dir)))
+    return moved
+
+
 def _restorable_link(path: Path, arcname: str) -> bool:
     """Whether the link at ``path`` restores where ``arcname`` puts it: relative, and inside the archive, as the load's
     data filter requires."""
@@ -322,6 +360,14 @@ def _restore_workspace_archive(archive_path: Path, keep: Iterable[Path] = ()) ->
         with tarfile.open(archive_path, mode="r:gz") as tar:
             # The data filter refuses absolute paths, traversal, devices and unsafe links before anything is written.
             tar.extractall(stage, filter="data")
+            # The data filter leaves directories at the default mode; each gets the mode it was saved with, under
+            # the same rule the filter keeps for files: no group or other write.
+            root = stage.resolve()
+            for member in tar.getmembers():
+                path = stage / member.name.lstrip("/")
+                if (member.isdir() and path.is_dir() and not path.is_symlink()
+                        and (path.resolve() == root or root in path.resolve().parents)):
+                    path.chmod(member.mode & 0o755)
         staged_state = stage / ".claude"
         if not staged_state.is_dir() or staged_state.is_symlink():
             raise ValueError("workspace archive is missing Claude internal state")
@@ -767,6 +813,10 @@ class ClaudeCodeAgent(DurableSessionRefs, AgentEnvAgent):
                     except (tarfile.TarError, OSError, ValueError) as exc:
                         raise HTTPException(status_code=400, detail=f"invalid workspace archive: {exc}") from exc
                     _remove_restored_capture_hooks()
+                    moved = await asyncio.to_thread(_rename_session_state, CLAUDE_STATE_DIR,
+                                                    _session_ids(jsonl_text), new_session_id)
+                    if moved:
+                        logger.info(f"Snapshot load moved session state {moved} to session {new_session_id}")
                 SESSION_JSONL_DIR.mkdir(parents=True, exist_ok=True)
                 session_jsonl_path(new_session_id).write_text("\n".join(rewritten) + "\n")
                 self.set_session_ref_for_context(new_context_id, new_session_id)
