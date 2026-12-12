@@ -17,11 +17,13 @@ from agent_env.config import get_config, reset_config
 from agent_env.config.runtime import Config
 from agent_env.entity.pins import recording
 from agent_env.entity.refs import EntityRef
-from agent_env.env.env import Env
+from agent_env.env.env import DeployedGatewayEnv, Env
 from agent_env.eval.intent import content_hash
 from agent_env.eval.lock import RoleModel
 from agent_env.plugins import _provenance
 from agent_env.plugins._requirements import installed
+from agent_env.providers.sandbox_providers import sandbox_provider
+from agent_env.providers.sandbox_providers.deployed import deployed_on
 from agent_env.store.document_store import UpdateSpec, compare_and_swap
 from agent_env.store.query import Filter
 from agent_env.store.routing import namespace_routing
@@ -33,6 +35,7 @@ from agent_env.task.run_records import (
     RunIntent,
     RunLock,
     RunRuntime,
+    SandboxRecord,
     Stage,
     VerifierRecord,
 )
@@ -42,7 +45,7 @@ from agent_env.task.store import (
     find_task_instance,
     get_task_instance_store,
 )
-from agent_env.task_step.context import TaskStepContext, VerifierNotPassingError
+from agent_env.task_step.context import DeployedAgent, DeployedSandbox, TaskStepContext, VerifierNotPassingError
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.verifiers.aggregate_verifiers import AggregateVerifiersTaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
@@ -124,9 +127,62 @@ class _Score(VerifierTaskStep):
         return Verification(score=1.0)
 
 
+class _Deploys(TaskStep):
+    """Keeps in the context what a run's deploy steps keep: an env whose gateway runs on one provider and a computer of
+    it on another, an agent on a sandbox of its own and one installed into the env's, and a ``deploy_sandbox`` sandbox."""
+
+    type = "run_lock_test_deploys"
+    entity_refs = ()
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data))
+
+    async def execute(self, context):
+        context.deployed_envs.append(DeployedGatewayEnv(
+            env_id="office", env_version=1, gateway_url="https://gw.example", sandbox_id="gw", sandbox_type="local",
+            sandbox_ids={"gateway_server": "gw", "modal_vm": {"desktop": "sb-desktop"}},
+            environment_card_url="https://gw.example/card", mcp_url="https://gw.example/mcp"))
+        context.deployed_agents += [DeployedAgent("solver", "http://solver", sandbox_id="sb-solver", sandbox_type="modal"),
+                                    DeployedAgent("installed", "http://installed", sandbox_id="gw", sandbox_type="local")]
+        context.deployed_sandboxes.append(DeployedSandbox("box", "sb-box", "vm", sandbox_type="local"))
+        return context
+
+
+class _DeploysABox(TaskStep):
+    """Deploys a sandbox of its own each time it runs, as a ``deploy_sandbox`` step a retry runs again does."""
+
+    type = "run_lock_test_deploys_a_box"
+    entity_refs = ()
+    deployed = 0
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data))
+
+    async def execute(self, context):
+        _DeploysABox.deployed += 1
+        context.deployed_sandboxes.append(DeployedSandbox("box", f"sb-box-{_DeploysABox.deployed}", "vm",
+                                                          sandbox_type="local"))
+        return context
+
+
+class _JudgesWithAnAgentOfItsOwn(VerifierTaskStep):
+    """Grades with an agent it deploys and keeps out of the context, as an agent judge does."""
+
+    type = "run_lock_test_judges"
+    entity_refs = ()
+
+    async def verify(self, context):
+        deployed_on("agent", "judge-agent", "sb-judge", "local")
+        return Verification(score=1.0)
+
+
 @pytest.fixture(autouse=True)
 def registries(monkeypatch, local_stores):
-    steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score, _Flaky.type: _Flaky}
+    steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score, _Flaky.type: _Flaky,
+             _Deploys.type: _Deploys, _JudgesWithAnAgentOfItsOwn.type: _JudgesWithAnAgentOfItsOwn,
+             _DeploysABox.type: _DeploysABox}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
     entities.office(source_digest=SOURCE, agent_id=None)
     entities.agent("solver", image_digest=DIGEST)
@@ -174,6 +230,62 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
     assert {r.id: r.image_identity for r in lock.reads if r.kind == "artifact"} == {
         "crm-image": f"source:{SOURCE}", "desk-image": f"source:{SOURCE}", "solver-image": f"registry:{DIGEST}",
         "data": None}
+
+
+def test_an_attempt_records_each_sandbox_its_deployments_ran_on_once_a_judges_own_agent_included():
+    _, context = _run(_task(_Deploys(id="deploy", version=None),
+                            _JudgesWithAnAgentOfItsOwn(id="judge", version=None, verifier_id="judge")))
+    instance = find_task_instance(context.instance_id)
+
+    [runtime], [lock] = instance.runtimes, instance.run_locks
+    assert [(s.kind, s.name, s.sandbox_id, s.type) for s in lock.sandboxes] == [
+        ("sandbox", "box", "sb-box", "local"), ("env", "office", "gw", "local"),
+        ("env", "office", "sb-desktop", "modal_vm"), ("agent", "solver", "sb-solver", "modal"),
+        ("agent", "judge-agent", "sb-judge", "local")]
+    assert set(runtime.types["sandbox_providers"]) == {"local", "modal", "modal_vm"}
+
+
+def test_a_deployment_a_retry_rolled_back_is_listed_with_the_one_it_redeployed():
+    """The rollback takes the first deployment out of the context, and only its marker still names it."""
+    task = _task(_DeploysABox(id="deploy", version=None), _Flaky(id="flaky", version=None, fails=1, retry_from="deploy"))
+    _, context = _run(task)
+
+    [lock] = find_task_instance(context.instance_id).run_locks
+    assert [(s.kind, s.name, s.type) for s in lock.sandboxes] == [("sandbox", "box", "local"), ("sandbox", None, "local")]
+    assert len({s.sandbox_id for s in lock.sandboxes}) == 2
+
+
+def test_a_resume_lists_the_deployments_it_carries_on_from_its_earlier_attempt():
+    task = _task(_Deploys(id="deploy", version=None), _Score(id="score", version=None, verifier_id="score"))
+    _, first = _run(task)
+    restored = TaskStepContext.from_dict(find_task_instance(first.instance_id).context)
+    asyncio.run(task.run(context=restored, instance_id=first.instance_id, start_step=1))
+    assert record_writer.flush_run_records(10)
+
+    earlier, resumed = find_task_instance(first.instance_id).run_locks
+    assert resumed.steps_run == ["score"] and resumed.sandboxes == earlier.sandboxes
+
+
+def test_an_attempt_records_the_sandbox_providers_its_config_asks_for_written_as_a_chain_is_read(monkeypatch):
+    monkeypatch.setattr(sandbox_provider, "_sandbox_config", lambda source=None: {"default": " modal , local "})
+    _, context = _run(_task())
+
+    [lock] = find_task_instance(context.instance_id).run_locks
+    assert lock.intent.sandbox_defaults == {"default": "modal,local", "agent_default": "local"}
+
+
+def test_a_part_of_the_records_that_cant_be_made_is_none_and_the_rest_is_kept(monkeypatch, caplog):
+    def broken(*args):
+        raise RuntimeError("can't be made")
+
+    monkeypatch.setattr(run_lock, "sandbox_defaults", broken)
+    monkeypatch.setattr(run_lock, "ran_on", broken)
+    _, context = _run(_task(_Deploys(id="deploy", version=None), _Score(id="score", version=None, verifier_id="score")))
+
+    [lock] = find_task_instance(context.instance_id).run_locks
+    assert lock.finished and lock.completed and lock.steps_run == ["deploy", "score"]
+    assert (lock.intent.sandbox_defaults, lock.sandboxes) == (None, None)
+    assert "the config asks for couldn't be recorded" in caplog.text and "ran on couldn't be recorded" in caplog.text
 
 
 @pytest.mark.parametrize("overrides, formats", [({}, []), ({"trajectory_formats": ["atif/1"]}, ["atif/1"]),
@@ -461,19 +573,23 @@ def test_every_field_of_the_records_survives_a_round_trip():
     intent = RunIntent(task_id="t", task_version=3, content_hash="sha256:c", steps_hash="sha256:s",
                        trajectory_formats=["atif/1"], pins={"env": {"office": 2}},
                        roles={"judge": RoleModel("j", "run", "models.example")},
-                       overrides={"judge_model": "j"}, result_rules_version=4)
+                       overrides={"judge_model": "j"}, result_rules_version=4,
+                       sandbox_defaults={"default": "modal,local", "agent_default": "local"})
     verifier = VerifierRecord(type="score", distribution="acme-steps", version="1.2.0", settings={"a": 1},
                               graded_settings={"a": 2})
     read = ReadRecord(kind="env", id="office", version=2, type="multi", latest=True, alias=True,
                       image_identity="source:sha256:x")
+    sandbox = SandboxRecord(kind="agent", name="solver", sandbox_id="sb-1", type="modal")
     lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read],
-                   steps_run=["reads", "score"], completed=True, stage=Stage.FINISHED, record_version=7)
-    for sample in (plugin, runtime, intent, verifier, read, lock):
+                   steps_run=["reads", "score"], completed=True, sandboxes=[sandbox], stage=Stage.FINISHED,
+                   record_version=7)
+    for sample in (plugin, runtime, intent, verifier, read, sandbox, lock):
         for f in dataclasses.fields(sample):
             default = f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
             assert default is dataclasses.MISSING or getattr(sample, f.name) != default, (type(sample), f.name)
         assert type(sample).from_dict(json.loads(json.dumps(sample.to_dict()))) == sample
     assert RunLock.from_dict({**lock.to_dict(), "stage": "from-a-newer-version"}).stage == "from-a-newer-version"
+    assert RunLock.from_dict({k: v for k, v in lock.to_dict().items() if k != "evidence"}).sandboxes is None
 
 
 def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):

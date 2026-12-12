@@ -17,6 +17,11 @@ An override is compared by what it changes: one naming a secret, as an API key's
 a run's sandboxes run, and an endpoint, are soft, as a role's endpoint host is, which the role rows compare as it
 resolves; any other is hard, a role's model among them, which the role rows can't tell from a step's own.
 
+The providers of the sandboxes each deployment of an attempt ran on are evidence of where it ran, never drift; so is a
+sandbox provider only one attempt used, when both record what their config asked for: a fallback chain's next link
+serving a deploy changes where it ran, not what ran. Against an attempt recorded before that, it's soft. What asked for
+another provider is soft: an override, by the override row, and the specs the config asks for (``sandbox default``).
+
 What a row can't compare it says why in the comparison's ``not_compared``.
 
 A verifier's settings record how its grading went beside what it graded with: which trajectory formats its judge read,
@@ -34,7 +39,7 @@ from functools import cached_property
 from typing import Any, Callable, Mapping, Optional
 
 from agent_env.config.model import RUN_ENDPOINT_OVERRIDES
-from agent_env.plugins import TASK_STEPS
+from agent_env.plugins import SANDBOX_PROVIDERS, TASK_STEPS
 from agent_env.task.run_records import RunLock, RunRuntime, Stage, registry_name
 from agent_env.task.store import TaskInstance
 from agent_env.task_step.context import SANDBOX_OVERRIDE_KEYS, redacted_key
@@ -58,6 +63,9 @@ _TRAJECTORY_FORMATS = "trajectory_formats"
 _NOT_GRADING_SETTINGS = GRADING_EVIDENCE_SETTINGS | PLACEMENT_SETTINGS
 # The registry of the types an attempt records from its start, its steps'; the others it records once it finishes.
 _STEP_TYPES = registry_name(TASK_STEPS)
+_SANDBOX_PROVIDERS = registry_name(SANDBOX_PROVIDERS)
+# What a type's package compares as when its attempt couldn't name it.
+_UNKNOWN_PACKAGE = "unknown"
 _READ_FIELDS = ("version", "type", "image_identity", "latest", "alias")
 
 
@@ -245,8 +253,10 @@ def compare(a: Records, b: Records) -> Comparison:
                 continue
             drift = row.classify(key, a, b) if row.classify is not None else row.drift
             differences.append(Difference(row.name, key, before, after, drift, row.regrade and drift is Drift.HARD))
-    not_compared = [f"{r.where} didn't finish, so what it read and the types it used beyond its steps' aren't recorded"
-                    for r in (a, b) if r.lock.reads is None]
+    not_compared = [f"{r.where} didn't finish, so what it read, the sandboxes it ran on and the types it used beyond "
+                    "its steps' aren't recorded" for r in (a, b) if r.lock.reads is None]
+    not_compared += [f"{r.where} was recorded before runs recorded the sandbox providers their config asks for and the "
+                     "sandboxes they ran on" for r in (a, b) if r.lock.intent.sandbox_defaults is None]
     not_compared += [f"{row}{_listed(keys)}: {why}" for (row, why), keys in unknown.items()]
     return Comparison(a, b, differences, not_compared)
 
@@ -308,7 +318,10 @@ def _version_drift(key: Key, a: Records, b: Records) -> Drift:
 
 
 def _types(records: Records) -> dict[Key, Any]:
-    return {(group, name): found for group, types in records.runtime.types.items() for name, found in types.items()}
+    """The package of each type the attempt used, by its registry and name; ``_UNKNOWN_PACKAGE`` for one it used whose
+    package it couldn't name, as a class configuration registers, which is still one only it used."""
+    return {(group, name): _UNKNOWN_PACKAGE if found is None else found
+            for group, types in records.runtime.types.items() for name, found in types.items()}
 
 
 def _types_recorded(key: Key, a: Records, b: Records) -> bool:
@@ -318,7 +331,30 @@ def _types_recorded(key: Key, a: Records, b: Records) -> bool:
 
 
 def _types_one_sided(key: Key, a: Records, b: Records) -> Optional[str]:
-    return None if key[0] == _STEP_TYPES or not (a.finished and b.finished) else _one_sided("used")(key, a, b)
+    if key[0] in (_STEP_TYPES, _SANDBOX_PROVIDERS) or not (a.finished and b.finished):
+        return None
+    return _one_sided("used")(key, a, b)
+
+
+def _type_drift(key: Key, a: Records, b: Records) -> Drift:
+    """A sandbox provider only one attempt used is where it ran, never drift, when both record what their config asked
+    for, which the ``sandbox default`` row compares; else it's the only sign the config asked for another provider, so
+    soft, as is any other change of a type's package."""
+    one_sided = key not in _types(a) or key not in _types(b)
+    asked = a.lock.intent.sandbox_defaults is not None and b.lock.intent.sandbox_defaults is not None
+    return Drift.NEVER if key[0] == _SANDBOX_PROVIDERS and one_sided and asked else Drift.SOFT
+
+
+def _sandboxes(records: Records) -> Optional[dict[Key, Any]]:
+    """The providers of the sandboxes the attempt's deployments ran on, by each deployment's kind and name, those a
+    retry rolled back by their kind alone, sorted, as a gateway's containers come up in any order; None when the
+    attempt doesn't record them."""
+    if records.lock.sandboxes is None:
+        return None
+    found: dict[Key, list[str]] = {}
+    for sandbox in records.lock.sandboxes:
+        found.setdefault((sandbox.kind, sandbox.name or "rolled back"), []).append(sandbox.type or "-")
+    return {key: tuple(sorted(types)) for key, types in found.items()}
 
 
 def _both_recorded(of: Callable[[RunLock], Any]) -> Callable[[Key, Records, Records], bool]:
@@ -485,10 +521,15 @@ ROWS: tuple[_Row, ...] = (
     _Row("plugin install", ("InstalledPlugin.origin",), Drift.SOFT,
          lambda r: {(name,): plugin.origin for name, plugin in r.runtime.plugins.items()},
          compared=_in_both(_plugins)),
-    _Row("type's package", ("RunRuntime.types",), Drift.SOFT, _types, compared=_types_recorded,
-         unknown=_types_one_sided),
+    _Row("type's package", ("RunRuntime.types",), Drift.SOFT, _types, classify=_type_drift,
+         compared=_types_recorded, unknown=_types_one_sided),
     _Row("config found by", ("RunRuntime.config_selected_by",), Drift.NEVER,
          lambda r: _one(r.runtime.config_selected_by)),
+    _Row("sandbox default", ("RunIntent.sandbox_defaults",), Drift.SOFT,
+         lambda r: None if r.lock.intent.sandbox_defaults is None else {
+             (name,): spec for name, spec in r.lock.intent.sandbox_defaults.items()}),
+    _Row("sandboxes ran on", ("SandboxRecord.kind", "SandboxRecord.name", "SandboxRecord.type"), Drift.NEVER,
+         _sandboxes),
 )
 
 # The record fields no row compares, and why.
@@ -504,4 +545,6 @@ NOT_COMPARED: Mapping[str, str] = {
     "RunIntent.roles": "compared by each role's fields",
     "RunLock.verifiers": "compared by each verifier's fields",
     "RunLock.reads": "compared by each read's fields",
+    "RunLock.sandboxes": "compared by each step's sandboxes",
+    "SandboxRecord.sandbox_id": "it names the sandbox, which each attempt deploys anew",
 }

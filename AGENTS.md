@@ -506,14 +506,20 @@ orchestrators call it the same way. What callers rely on:
   code that ran it and what it was asked to do and read (`task/run_lock.py`, `run_recorded`), as the typed records
   `task/run_records.py` declares: `RunRuntime` (the core's and protocol's versions as `packages`, the Python version,
   each installed plugin's version and install kind, how the config file was found, and the distribution of each type the
-  run used, from `agent_env.plugins`' `distribution_of`, its sandbox providers those of the deployments its context
-  records; never a path) and `RunLock` (its `intent`, the task's content hash, a hash of its steps as run, the
-  trajectory formats it prescribes, its pins, each role's model and endpoint host as this process resolves them, the
-  overrides without secrets and the result rules version, computed as the eval plan computes its own, `eval/intent.py`;
-  each verifier's settings and version at the start and as graded, by the grades that graded, neither failed nor skipped, whose `attempt_epoch` is
-  this attempt's or a retry's within it; every entity version the run read, each image with its `image_identity`; and
-  the steps it ran, `steps_run`, and whether each reached its end, a verdict included, `completed`, from what `Task.run`
-  notes as it dispatches each step, `step_dispatched` and `step_ended`). Each is written `started` and then `finished`,
+  run used, from `agent_env.plugins`' `distribution_of`, its sandbox providers those of every sandbox it ran on; never a
+  path) and `RunLock` (its `intent`, the task's content hash, a hash of its steps as run, the trajectory formats it
+  prescribes, its pins, each role's model and endpoint host as this process resolves them, the overrides without secrets
+  and the result rules version, computed as the eval plan computes its own, `eval/intent.py`, and the sandbox provider
+  specs its config asks for, `sandbox_defaults`; each verifier's settings and version at the start and as graded, by the
+  grades that graded, neither failed nor skipped, whose `attempt_epoch` is this attempt's or a retry's within it; every
+  entity version the run read, each image with its `image_identity`; and the steps it ran, `steps_run`, and whether each
+  reached its end, a verdict included, `completed`, from what `Task.run` notes as it dispatches each step,
+  `step_dispatched` and `step_ended`; and, as its evidence, every sandbox its deployments ran on, `sandboxes`, each with
+  what was deployed on it, an env, agent or `deploy_sandbox` sandbox, and its provider: every sandbox its context
+  records when it ends, as teardown finds them (`recorded_sandboxes`), a multi env's computers, a resume's earlier
+  deployments and a retry's rolled-back ones among them, and of an agent a step deploys and keeps out of its context, as
+  a judge's own, which `A2AAgent.deploy` notes as it succeeds, `providers/sandbox_providers/deployed.py`; a deployment
+  that failed, as a fallback chain's link that didn't serve, names none). Each is written `started` and then `finished`,
   however the run ends, by writer threads of their own (`task/record_writer.py`, never awaited; `flush_run_records`
   waits for them, and an exit waits 10 s at most), under a counter of their own (`run_records_rev`) that the instance's
   other writes don't check, nor these theirs (on DynamoDB, which conditions a write on the whole item, one still retries
@@ -523,10 +529,12 @@ orchestrators call it the same way. What callers rely on:
   `run_pins`.
 - `task/drift.py` (`compare`) classes every difference between two attempts' records by the lock table, its rows `ROWS`:
   `hard` when they ran different things, `regrade` too for the result rules or a verifier's settings; `soft` for what's
-  meant to change under a run, as an upgraded package or where its sandboxes ran; `never`, recorded only. Every record
-  field is in a row or in `NOT_COMPARED`, and what a row can't compare it says why (`Comparison.not_compared`).
-  `agent-env task diff` lists them, exiting 0 when the two ran the same thing, 1 on hard drift and 2 when they can't be
-  compared.
+  meant to change under a run, as an upgraded package or where its sandboxes were asked to run, by an override or the
+  config's `sandbox_defaults`; `never`, recorded only, as the providers each deployment's sandboxes ran on and a sandbox
+  provider only one attempt used, as a fallback's, when both record their `sandbox_defaults` (soft against an older
+  record). Every record field is in a row or in `NOT_COMPARED`, and what a row can't compare it says why
+  (`Comparison.not_compared`). `agent-env task diff` lists them, exiting 0 when the two ran the same thing, 1 on hard
+  drift and 2 when they can't be compared.
 - A runner that must hear from a long step puts a zero-argument callable at
   `context.metadata[HEARTBEAT_KEY]` (`task_step/context.py`); a step that blocks for long calls
   `context.heartbeat()`, a no-op without one. The key is in `_REDACTED_KEYS`, so it is never persisted.

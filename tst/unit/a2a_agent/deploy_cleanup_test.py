@@ -1,5 +1,6 @@
 """``A2AAgent.deploy`` closes the sandbox it created when the deploy fails or is cancelled, so an agent that never
-made it into a run's context doesn't outlive it. One that succeeds is recorded with a control token of its own."""
+made it into a run's context doesn't outlive it, and the run notes no deployment. One that succeeds is recorded with a
+control token of its own, and noted as a deployment on its sandbox."""
 
 import asyncio
 
@@ -9,6 +10,7 @@ from agent_env.a2a_agent.a2a_agent import DEFAULT_A2A_PORT, A2AAgent
 from agent_env.a2a_agent.store import get_a2a_agent_instance_store
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.providers.sandbox_providers import sandbox_provider
+from agent_env.providers.sandbox_providers.deployed import Deployed, recording
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER, SandboxProvider
 
 
@@ -39,15 +41,16 @@ async def test_a_deploy_that_stops_waiting_for_its_card_closes_its_sandbox(monke
     monkeypatch.setattr(sandbox_provider, "build_sandbox_provider", lambda name: _Provider())
     monkeypatch.setattr(A2AAgent, "_wait_for_agent_card", wait_for_card)
     agent = A2AAgent(id="solver", version=1, docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
-    deploying = asyncio.ensure_future(agent.deploy(
-        sandbox_type="fake", env_vars={"LITELLM_API_KEY": "k", "LITELLM_BASE_URL": "http://llm"}))
-    await waiting.wait()
+    with recording() as noted:
+        deploying = asyncio.ensure_future(agent.deploy(
+            sandbox_type="fake", env_vars={"LITELLM_API_KEY": "k", "LITELLM_BASE_URL": "http://llm"}))
+        await waiting.wait()
 
-    deploying.cancel()
-    with pytest.raises((asyncio.CancelledError, RuntimeError)):
-        await deploying
+        deploying.cancel()
+        with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            await deploying
 
-    assert sandbox.terminated
+    assert sandbox.terminated and list(noted) == []
 
 
 @pytest.mark.asyncio
@@ -69,10 +72,12 @@ async def test_each_deploy_is_recorded_with_a_control_token_of_its_own_which_the
     agent = A2AAgent(id="solver", version=1, docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
     env_vars = {"LITELLM_API_KEY": "k", "LITELLM_BASE_URL": "http://llm", "AGENTENV_CONTROL_TOKEN": "caller-chosen"}
 
-    first = await agent.deploy(sandbox_type="fake", env_vars=env_vars)
-    second = await agent.deploy(sandbox_type="fake", env_vars=env_vars)
+    with recording() as noted:
+        first = await agent.deploy(sandbox_type="fake", env_vars=env_vars)
+        second = await agent.deploy(sandbox_type="fake", env_vars=env_vars)
 
     assert first.control_token and second.control_token and first.control_token != second.control_token
     assert handed == [first.control_token, second.control_token]
     assert first.control_headers == {"AgentEnv-Control-Token": first.control_token}
     assert get_a2a_agent_instance_store().get(first.instance_id).control_token == first.control_token
+    assert list(noted) == [Deployed("agent", "solver", "sb-agent", "fake")] * 2
