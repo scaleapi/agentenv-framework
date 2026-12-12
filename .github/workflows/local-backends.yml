@@ -77,6 +77,9 @@ jobs:
       - name: Lint
         if: matrix.shard == 1
         run: .venv/bin/ruff check
+      - name: Every test file is collected by a CI job
+        if: matrix.shard == 1
+        run: .venv/bin/python .github/scripts/check_tests_collected.py
       # worksteal: a worker that runs out of tests takes queued ones from the others, so no worker idles at the end.
       - name: Unit tier
         env:
