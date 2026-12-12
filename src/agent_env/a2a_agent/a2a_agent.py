@@ -641,6 +641,8 @@ class A2AAgent:
 
             logger.info("Waiting for agent card...")
             agent_card = await self._wait_for_agent_card(a2a_url)
+            # Before its instance is saved, so a cancel during the lookup closes the sandbox and saves nothing.
+            await note_images(self._sandbox, "agent", image_name)
 
             deployed = DeployedA2AAgent(
                 agent_id=self.id, agent_version=self.version,
@@ -652,7 +654,6 @@ class A2AAgent:
             from agent_env.a2a_agent.store import get_a2a_agent_instance_store
             deployed = get_a2a_agent_instance_store().create_instance(deployed, ttl_seconds)
             logger.info(f"A2A agent '{self.id}' deployed at {a2a_url} (instance={deployed.instance_id})")
-            await note_images(self._sandbox, "agent", image_name)
             if self._owns_sandbox:
                 deployed_on("agent", self.id, self._sandbox.sandbox_id, self._sandbox.type)
             return deployed

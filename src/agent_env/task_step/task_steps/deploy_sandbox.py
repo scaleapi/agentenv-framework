@@ -176,7 +176,6 @@ class DeploySandboxTaskStep(TaskStep):
                 attribution=attribution,
                 network_policy=policy,
             )
-            await note_images(sandbox, self.sandbox_name, self.image)
 
         context.deployed_sandboxes.append(DeployedSandbox(
             sandbox_name=self.sandbox_name,
@@ -187,4 +186,6 @@ class DeploySandboxTaskStep(TaskStep):
             vnc_url=sandbox.vnc_url,
             network_policy=sandbox.network_policy.to_dict() if sandbox.network_policy else None,
         ))
+        if self.sandbox_mode != "vm":  # once recorded, so a cancel during the lookup leaves it to teardown
+            await note_images(sandbox, self.sandbox_name, self.image)
         return context
