@@ -31,10 +31,12 @@ from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.recordings import (
     ERROR_CHARS,
     end_open,
+    off_loop,
     recording_grant,
     recording_namespace,
     refuse_no_network,
     register_open,
+    register_off_loop,
     why,
 )
 
@@ -211,12 +213,12 @@ async def end_recording(context: TaskStepContext, name: str, reason: str) -> Non
         logger.warning("end_computer_recording %s: %s; registering what its namespace holds", name, e)
         entry["error"] = why(e)
         try:
-            manifest = _from_namespace(entry)
+            manifest = await off_loop(_from_namespace, entry)
         except Exception as listing:
             logger.warning("end_computer_recording %s: listing its namespace failed: %s", name, listing)
             entry["state"], entry["error"] = "failed", f"{entry['error']}; then {why(listing)}"[:ERROR_CHARS]
             return
-    _registered(context, name, entry, manifest)
+    await register_off_loop(_registered, context, name, entry, manifest)
 
 
 def _registered(context: TaskStepContext, name: str, entry: dict, manifest: RecordingManifest) -> None:

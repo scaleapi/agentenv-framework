@@ -1,13 +1,14 @@
 """What a run's recordings share, a computer's (``computer_recording``) and a website browser's
 (``browser.recording``): where each uploads and the grant it uploads under, the error its entry keeps, and teardown's
 two passes over the ones a run left open, the first ending them, the second registering from its namespace any still
-open once the envs have closed."""
+open once the envs have closed, and registering one off the event loop."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 from agent_env.a2a_agent.object_transfer import ObjectLimits, namespace_grant
 from agent_env.config import get_config
@@ -17,6 +18,8 @@ from agent_env.store.object_store.object_store import issues_grants_to
 from agent_env.task_step.context import TaskStepContext
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 #: How much longer than the env's ``max_duration_s`` a recording's grant lasts.
 GRANT_MARGIN_S = 600
@@ -63,6 +66,33 @@ def recording_grant(deployed, params: dict, namespace: str, max_objects: int, ma
     except GrantUnavailableError:
         grant = namespace_grant(store, namespace, limits=limits, expires_in=store.grant_lifetime_seconds)
     return grant.model_dump(mode="json")
+
+
+async def off_loop(blocking: Callable[..., T], *args: Any) -> T:
+    """``blocking(*args)`` in a worker thread, so the run's other steps go on meanwhile: a long recording's store writes
+    take a minute or more. Cancelled, it lets the thread finish first, then cancels, so nothing registers the same
+    recording beside it."""
+    work = asyncio.ensure_future(asyncio.to_thread(blocking, *args))
+    cancelled = False
+    while not work.done():
+        try:
+            await asyncio.wait({work})
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return work.result()
+
+
+async def register_off_loop(registered: Callable[[TaskStepContext, str, dict, Any], None], context: TaskStepContext,
+                            name: str, entry: dict, manifest: Any) -> None:
+    """``registered`` off the event loop (``off_loop``), on a copy of ``entry`` written back on the loop, so no thread
+    changes the run's metadata while a step reads it."""
+    ended = dict(entry)
+    try:
+        await off_loop(registered, context, name, ended, manifest)
+    finally:
+        entry.update(ended)
 
 
 def open_entries(context: TaskStepContext, key: str, env_ids: Optional[list[str]]) -> list[tuple[str, dict]]:
