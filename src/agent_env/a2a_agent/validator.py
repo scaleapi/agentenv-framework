@@ -864,7 +864,10 @@ class A2AAgentValidator:
         ts = int(time.time())
         universe_id = derive_id(agent.id, f"validate-install-image-v{agent.version}-{ts}")
         config = get_config()
-        prefix_url = config.get_object_store_for(universe_id).object_url(f"{config.get_artifact_key_prefix()}a2a_validator/install_test_image/{ts}/")
+        # Keyed by the universe, so agents validated in the same second, as promotions started together are, don't
+        # write the same key, which the object store refuses the second time.
+        prefix_url = config.get_object_store_for(universe_id).object_url(
+            f"{config.get_artifact_key_prefix()}a2a_validator/install_test_image/{key_segment(universe_id)}/")
 
         with tempfile.NamedTemporaryFile("w", suffix=".Dockerfile", delete=False) as f:
             f.write("FROM ubuntu:24.04\n")
