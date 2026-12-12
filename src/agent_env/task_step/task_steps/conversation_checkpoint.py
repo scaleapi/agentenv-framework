@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import tarfile
 import tempfile
 import uuid
 import zipfile
@@ -320,6 +321,143 @@ async def load_agent(agent: DeployedAgent, url: str, saved: dict) -> str:
     return answer.context_id
 
 
+def compare_agent_sessions(saved: dict, restored: dict) -> list[str]:
+    """How a session ``load_agent`` restored, saved again (``save_agent``), differs from the one the checkpoint saved;
+    [] when it is the same. Each object is streamed to a temporary file. The one difference a load makes is the
+    session's own id, which the agent mints anew (Claude Code's ``sessionId``, Codex's thread id): it is put back to
+    the saved one before comparing, so the transcript must be the same record for record, and each workspace file
+    (Claude Code's CLI state included) the same bytes and mode at the same path. A file named by the session's id
+    must also be there under the new id, as the CLI reads it under its session (a task list, a todo file), its
+    transcript excepted, which is the transcript compared. The new id is put back only where the load wrote it (a
+    load rewrites Claude Code's ``sessionId`` fields and Codex's ``session_meta`` id, and leaves the old id wherever
+    else the session named it), so nothing else may differ."""
+    out = []
+    names = set(saved["files"]) | set(restored["files"])
+    if set(saved["files"]) != set(restored["files"]):
+        out.append(f"objects {sorted(saved['files'])} saved, {sorted(restored['files'])} restored")
+    with tempfile.TemporaryDirectory(prefix="resume-agent-check-") as folder:
+        local: dict[tuple[str, str], str] = {}
+        for side, record in (("saved", saved), ("restored", restored)):
+            for name in names & set(record["files"]):
+                url = record["prefix_url"].rstrip("/") + "/" + name
+                local[(side, name)] = path = os.path.join(folder, f"{side}-{name}")
+                get_config().get_object_store_at(url).download_to_file(url, path)
+        old_lines = _jsonl(local[("saved", SNAPSHOT_TRAJECTORY_OBJECT_NAME)])
+        new_lines = _jsonl(local[("restored", SNAPSHOT_TRAJECTORY_OBJECT_NAME)])
+        ids = _id_mapping(old_lines, new_lines)
+        if ids is None:
+            out.append("the restored transcript's session ids don't map one to one onto the saved one's")
+            ids = {}
+        back = {after: before for before, after in ids.items()}
+        swapped = [json.loads(_swap(json.dumps(line), back)) for line in new_lines]
+        if swapped != old_lines:
+            first = next((i for i, (a, b) in enumerate(zip(old_lines, swapped)) if a != b), min(len(swapped),
+                                                                                                len(old_lines)))
+            out.append(f"transcript: {len(old_lines)} vs {len(new_lines)} records, first differing at record {first}")
+        if (("saved", SNAPSHOT_STATE_OBJECT_NAME) in local and ("restored", SNAPSHOT_STATE_OBJECT_NAME) in local
+                and Path(local[("saved", SNAPSHOT_STATE_OBJECT_NAME)]).read_text(errors="replace")
+                != _swap(Path(local[("restored", SNAPSHOT_STATE_OBJECT_NAME)]).read_text(errors="replace"), back)):
+            out.append("state differs")
+        if ("saved", SNAPSHOT_WORKSPACE_OBJECT_NAME) in local and ("restored", SNAPSHOT_WORKSPACE_OBJECT_NAME) in local:
+            out += _workspace_differences(local[("saved", SNAPSHOT_WORKSPACE_OBJECT_NAME)],
+                                          local[("restored", SNAPSHOT_WORKSPACE_OBJECT_NAME)], ids)
+    return out
+
+
+def _jsonl(path: str) -> list:
+    with open(path, "rb") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def _session_ids(lines: list) -> set[str]:
+    """The ids a transcript names its session by: Claude Code's ``sessionId`` on each record, Codex's thread id in its
+    ``session_meta`` record."""
+    found = set()
+    for line in lines:
+        if not isinstance(line, dict):
+            continue
+        if isinstance(line.get("sessionId"), str):
+            found.add(line["sessionId"])
+        payload = line.get("payload")
+        if line.get("type") == "session_meta" and isinstance(payload, dict) and isinstance(payload.get("id"), str):
+            found.add(payload["id"])
+    return found
+
+
+def _id_mapping(old_lines: list, new_lines: list) -> Optional[dict[str, str]]:
+    old, new = _session_ids(old_lines), _session_ids(new_lines)
+    if old == new:
+        return {}
+    if len(new) == 1:
+        return {before: next(iter(new)) for before in old}
+    return None
+
+
+def _swap(text: str, ids: dict[str, str]) -> str:
+    for before, after in ids.items():
+        text = text.replace(before, after)
+    return text
+
+
+def _members(archive: str) -> dict[str, tuple]:
+    """Each archive member by path: its kind, permission bits and content digest (a link's target); not its owner or
+    times, which a restore sets afresh."""
+    members = {}
+    with tarfile.open(archive, mode="r:*") as tar:
+        for info in tar:
+            name = info.name.rstrip("/").removeprefix("./")
+            if info.isfile():
+                digest = hashlib.sha256()
+                with tar.extractfile(info) as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        digest.update(chunk)
+                members[name] = ("file", info.mode & 0o7777, digest.hexdigest())
+            elif info.issym() or info.islnk():
+                members[name] = ("link", info.mode & 0o7777, info.linkname)
+            else:
+                members[name] = ("dir" if info.isdir() else str(info.type), info.mode & 0o7777, None)
+    return members
+
+
+def _id_named_contents(archive: str, ids: set[str]) -> dict[str, bytes]:
+    """The bytes of each file whose path names one of ``ids``: a session's own state, kept small (a task list)."""
+    contents = {}
+    with tarfile.open(archive, mode="r:*") as tar:
+        for info in tar:
+            if info.isfile() and any(i in info.name for i in ids):
+                with tar.extractfile(info) as f:
+                    contents[info.name.rstrip("/").removeprefix("./")] = f.read()
+    return contents
+
+
+def _workspace_differences(saved: str, restored: str, ids: dict[str, str]) -> list[str]:
+    before, after = _members(saved), _members(restored)
+    out = []
+    # A file named by the session's id may move to the new id's name (checked below), so only the others must stay.
+    changed = sorted(name for name, member in before.items()
+                     if after.get(name) != member and not any(old in name for old in ids))
+    if changed:
+        out.append(f"workspace: {changed[:10]} changed or missing")
+    old_contents = _id_named_contents(saved, set(ids)) if ids else {}
+    new_contents = _id_named_contents(restored, set(ids.values())) if ids else {}
+    renamed = {}
+    for name, member in before.items():
+        target = _swap(name, ids)
+        if target == name:
+            continue
+        renamed[target] = name
+        if any(name.endswith(f"{old}.jsonl") for old in ids):
+            continue   # the transcript, compared record for record
+        if target not in after or after[target][:2] != member[:2] or (
+                member[0] == "file" and old_contents.get(name, b"").decode(errors="replace")
+                != _swap(new_contents.get(target, b"").decode(errors="replace"), {v: k for k, v in ids.items()})):
+            out.append(f"workspace: {name} isn't there under the restored session as {target}")
+    extra = sorted(name for name in set(after) - set(before) if name not in renamed)
+    if extra:
+        out.append(f"workspace: {extra[:10]} only in the restored agent")
+    return out
+
+
 # ---- clocks --------------------------------------------------------------------------------------------------------
 async def clock_state(deployed) -> Optional[dict]:
     """The env's clock state; None for an env that keeps no clock. Raises when it keeps one it can't report."""
@@ -380,9 +518,10 @@ def _clock_configurations(context: TaskStepContext, deployed) -> list[dict]:
 
 
 async def restore_clock(context: TaskStepContext, step_id: str, saved: dict) -> Optional[dict]:
-    """The env's clock back at the checkpoint's virtual time and rate, its servers following it again; run last in a
-    resume, so the time a restore takes doesn't pass on the env's clock. None for a clock that wasn't armed then and
-    isn't now; raises when the fresh env can't be put where the checkpoint's clock was."""
+    """The env's clock back at the checkpoint's exact virtual time, held still there (its servers following it again)
+    until ``start_clock`` sets it going at the checkpoint's rate right before the first message, as the dead run set
+    it going when its checkpoint was written. None for a clock that wasn't armed then and isn't now; raises when the
+    fresh env can't be put exactly where the checkpoint's clock was."""
     deployed = find_deployed(context, saved)
     clock = saved.get("clock")
     if clock is None:
@@ -391,11 +530,35 @@ async def restore_clock(context: TaskStepContext, step_id: str, saved: dict) -> 
         if not clock.get("virtual_time") or not deployed.supports(EXT_CLOCK_URI, "set_time"):
             raise StepContextError(f"resume: env '{saved['env_id']}'s clock was armed at the checkpoint, and this run "
                                    "can't set it there")
-        return await resync_clock(context, step_id, deployed, clock)
+        restored = await resync_clock(context, step_id, deployed, {**clock, "virtual_seconds_per_real_second": 0})
+        now = await clock_state(deployed) or {}
+        if (not now.get("armed") or _instant(now.get("virtual_time")) != _instant(clock["virtual_time"])
+                or now.get("time_zone") != clock.get("time_zone")):
+            raise StepContextError(f"resume: env '{saved['env_id']}'s clock reads {now.get('virtual_time')!r} "
+                                   f"({now.get('time_zone')}), not the checkpoint's {clock['virtual_time']!r} "
+                                   f"({clock.get('time_zone')})")
+        return {**restored, "virtual_seconds_per_real_second": clock_rate(context, deployed, clock),
+                "checked": now.get("virtual_time")}
     if ((await clock_state(deployed)) or {}).get("armed"):
         raise StepContextError(f"resume: env '{saved['env_id']}'s clock wasn't armed at the checkpoint, and this run "
                                "armed it")
     return None
+
+
+async def start_clock(context: TaskStepContext, saved: dict, restored: Optional[dict]) -> None:
+    """Set a clock ``restore_clock`` held at the checkpoint's time going at the checkpoint's rate (clock/v1 set_rate,
+    which keeps its time)."""
+    rate = (restored or {}).get("virtual_seconds_per_real_second")
+    if rate:
+        await find_deployed(context, saved).invoke(EXT_CLOCK_URI, "set_rate", {"virtual_seconds_per_real_second": rate},
+                                                   timeout=_CLOCK_TIMEOUT_SECONDS)
+
+
+def _instant(text: Any) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 async def resync_clock(context: TaskStepContext, step_id: str, deployed, clock: dict) -> dict:
@@ -416,8 +579,7 @@ async def resync_clock(context: TaskStepContext, step_id: str, deployed, clock: 
         timezone=clock.get("time_zone") or last.get("timezone"),
         agent_clock=bool(last.get("agent_clock")), require_agent_clock=bool(last.get("require_agent_clock")))
     await sync.execute(context)
-    return {"virtual_time": clock["virtual_time"], "virtual_seconds_per_real_second": sync.virtual_seconds_per_real_second,
-            **({"time_zone": sync.timezone} if sync.timezone else {})}
+    return {"virtual_time": clock["virtual_time"], **({"time_zone": sync.timezone} if sync.timezone else {})}
 
 
 # ---- envs ----------------------------------------------------------------------------------------------------------
@@ -713,6 +875,24 @@ def _first_json_difference(a: Any, b: Any, where: str = "") -> Optional[str]:
     return None if a == b else f"{where}: {str(a)[:80]!r} vs {str(b)[:80]!r}"
 
 
+def state_differences(saved: Any, now: Any, where: str = "") -> list[str]:
+    """Where the step's state, as a resume rebuilt it, differs from the state its checkpoint saved (both as JSON)."""
+    saved, now = (json.loads(json.dumps(v, default=str)) for v in (saved, now))
+    if isinstance(saved, dict) and isinstance(now, dict):
+        return [d for key in sorted(set(saved) | set(now))
+                for d in state_differences(saved.get(key), now.get(key), f"{where}/{key}")]
+    if isinstance(saved, list) and isinstance(now, list) and len(saved) == len(now):
+        return [d for i, (a, b) in enumerate(zip(saved, now)) for d in state_differences(a, b, f"{where}[{i}]")]
+    return [] if saved == now else [where or "/"]
+
+
+def record_differences(saved: dict, metadata: dict, step_id: str) -> list[str]:
+    """The step's records (``carry_metadata``'s) that differ in the run's metadata from the checkpoint's."""
+    return [key for key, value in saved.items()
+            if key not in _NOT_CARRIED and isinstance(value, dict) and step_id in value
+            and state_differences(value[step_id], (metadata.get(key) or {}).get(step_id))]
+
+
 # ---- the step's records --------------------------------------------------------------------------------------------
 def carry_metadata(saved: dict, metadata: dict, step_id: str) -> list[str]:
     """Put back into the fresh run's ``metadata`` what the step recorded under its own id before the checkpoint (hook
@@ -837,6 +1017,11 @@ class Checkpointer:
             "turn": turn, "object_url": url, "at": now_utc(), "seconds": seconds, "instance_id": self._instance}
         logger.info(f"prompt_agent '{self._step_id}': checkpoint after turn {turn} written in {seconds}s: {url}")
         return url
+
+    def restore_check_prefix(self, turn: int) -> str:
+        """Where a resume saves each restored agent's session again, to check it against the checkpoint's."""
+        store = get_config().get_object_store()
+        return store.object_url(checkpoint_key(self._instance, self._step_id, self.attempt, turn) + "restore-check/")
 
     def carry_forward(self, record: dict, source_url: str) -> Optional[str]:
         """Store the checkpoint a run resumed from under the resumed run's own instance too, so a resume of this run

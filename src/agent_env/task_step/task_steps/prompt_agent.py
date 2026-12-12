@@ -824,6 +824,14 @@ class PromptAgentTaskStep(TaskStep):
             f"between {self.user_agent_name} and {self.agent_name}"
         )
 
+        if resumed is not None:
+            # What the step holds now must be what it held at the checkpoint, field for field; then the clocks go.
+            if differing := checkpoints.state_differences(resumed["state"], checkpoint_state(start_turn)):
+                raise StepContextError(f"prompt_agent '{self.id}': the resumed step's state differs from the "
+                                       f"checkpoint's at {differing}")
+            resumed_entry = context.metadata[checkpoints.RESUMED_KEY][self.id][-1]
+            for restored, saved in zip(resumed_entry["envs"], (resumed.get("envs") or {}).values()):
+                await checkpoints.start_clock(context, saved, restored.get("clock"))
         try:
             for turn in range(start_turn, self.max_conversation_turns):
                 if checkpointer is not None and turn > start_turn and checkpointer.due():
@@ -1166,11 +1174,24 @@ class PromptAgentTaskStep(TaskStep):
         for name, saved in record["agents"].items():
             agent, url = names[name]
             await checkpoints.load_agent(agent, url, saved)
-        # Last, so the minutes a restore takes don't pass on the env's clock before the first message.
+            if checkpoints.verifies(context):
+                # The session saved again from the agent it was loaded into must be the one the checkpoint saved.
+                prefix = checkpointer.restore_check_prefix(record["turn"]) + f"agent-{name}/"
+                again = await checkpoints.save_agent(agent, url, saved["context_id"], prefix)
+                differences = await asyncio.to_thread(checkpoints.compare_agent_sessions, saved, again)
+                entry.setdefault("agent_checks", {})[name] = {"equal": not differences, "differences": differences,
+                                                             "restored_export": again["prefix_url"]}
+                if differences:
+                    raise StepContextError(f"prompt_agent '{self.id}': agent '{name}''s restored session differs "
+                                           f"from its checkpoint: {differences}; conversation_resume.verify_env "
+                                           "false goes on without the check")
+        # Last, held still at the checkpoint's time until the first message, so no restore time passes on it.
         for restored, saved in zip(entry["envs"], saved_envs.values()):
             restored["clock"] = await checkpoints.restore_clock(context, self.id, saved)
-        entry["metadata_carried"] = checkpoints.carry_metadata(
-            (record.get("context") or {}).get("metadata") or {}, context.metadata, self.id)
+        saved_metadata = (record.get("context") or {}).get("metadata") or {}
+        entry["metadata_carried"] = checkpoints.carry_metadata(saved_metadata, context.metadata, self.id)
+        if differing := checkpoints.record_differences(saved_metadata, context.metadata, self.id):
+            raise StepContextError(f"prompt_agent '{self.id}': records {differing} differ from the checkpoint's")
         if checkpointer is not None:
             await asyncio.to_thread(checkpointer.carry_forward, record, resume["checkpoint_url"])
         logger.info(f"prompt_agent '{self.id}': resumed after turn {record['turn']} from {resume['checkpoint_url']}")

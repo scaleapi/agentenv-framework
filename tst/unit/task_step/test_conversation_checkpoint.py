@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 import io
 import json
+import tarfile
 import textwrap
 import zipfile
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from agent_env.store import get_config
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.task_step.task_steps import conversation_checkpoint as cp
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY
+from agent_env.task_step.task_steps import prompt_agent as prompt_agent_module
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.snapshot_utils.atif_copies import AtifCopies
 from agent_env.task_step.task_steps.snapshot_env import EnvSnapshotResult, SnapshotEnvTaskStep
@@ -54,24 +56,68 @@ _PEERS: Peers
 
 
 class Sessions:
-    """Stand-in for the agents' snapshot/v1: what was saved, and what was loaded where."""
+    """Stand-in for the agents' snapshot/v1, keeping each agent's session as a wrapper does: a transcript naming its
+    session id and a workspace, which a save writes to the store and a load restores under a session id of its own,
+    moving the files named by the old one (``renames``, as the claude-code wrapper does). ``after_load`` changes a
+    restored session, as a restore that went wrong would."""
 
-    def __init__(self, monkeypatch) -> None:
+    def __init__(self, monkeypatch, renames: bool = True, after_load=None) -> None:
         self.saved: list[tuple[str, str, str]] = []
         self.loaded: list[tuple[str, str]] = []
+        self.sessions: dict[str, dict] = {}
+        self.renames, self.after_load = renames, after_load
         monkeypatch.setattr(cp, "can_snapshot", lambda agent: agent is not None)
 
         async def save(agent, url, context_id, prefix_url):
             self.saved.append((agent.agent_name, context_id, prefix_url))
+            session = self.sessions.setdefault(agent.agent_name, self._new(agent.agent_name))
+            session["lines"].append({"sessionId": session["sid"], "type": "assistant", "n": len(session["lines"])})
+            store = get_config().get_object_store_at(prefix_url)
+            base = store.get_object_key(prefix_url.rstrip("/")) + "/"
+            store.put(base + "trajectory", "".join(json.dumps(line) + "\n" for line in session["lines"]).encode(),
+                      allow_overwrite=True)
+            store.put(base + "workspace", _tarred(session["files"]), allow_overwrite=True)
             return {"agent_name": agent.agent_name, "context_id": context_id, "prefix_url": prefix_url,
                     "files": ["trajectory", "workspace"]}
 
         async def load(agent, url, saved):
             self.loaded.append((agent.agent_name, saved["context_id"]))
+            store = get_config().get_object_store_at(saved["prefix_url"])
+            base = saved["prefix_url"].rstrip("/") + "/"
+            lines = [json.loads(line) for line in store.get(base + "trajectory").splitlines()]
+            old, new = lines[0]["sessionId"], f"sid-{agent.agent_name}-restored-{len(self.loaded)}"
+            files = _untarred(store.get(base + "workspace"))
+            if self.renames:
+                files = {path.replace(old, new): data for path, data in files.items()}
+            # The last record is the save's own; a save appends one, as a turn's records are the transcript's.
+            self.sessions[agent.agent_name] = {"sid": new, "files": files,
+                                               "lines": [{**line, "sessionId": new} for line in lines[:-1]]}
+            if self.after_load is not None:
+                self.after_load(self.sessions[agent.agent_name])
             return saved["context_id"]
 
         monkeypatch.setattr(cp, "save_agent", save)
         monkeypatch.setattr(cp, "load_agent", load)
+
+    @staticmethod
+    def _new(name: str) -> dict:
+        sid = f"sid-{name}"
+        return {"sid": sid, "lines": [], "files": {"notes/plan.txt": b"alpha\n", f".claude/tasks/{sid}/1.json": b'{"todo": 1}'}}
+
+
+def _tarred(files: dict) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for path, data in sorted(files.items()):
+            info = tarfile.TarInfo(path)
+            info.size, info.mode = len(data), 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def _untarred(data: bytes) -> dict:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        return {info.name: tar.extractfile(info).read() for info in tar if info.isfile()}
 
 
 def _hooked_step(turns: int = 6, model: str | None = None) -> PromptAgentTaskStep:
@@ -224,6 +270,58 @@ async def test_a_resumed_run_resumes_again_from_its_own_checkpoint(monkeypatch):
     assert [(r["turn"], r["from_instance_id"], r["segment"]) for r in second.metadata[cp.RESUMED_KEY]["talk"]] == [
         (2, "ti-1", 1), (3, "ti-2", 2)]
     assert [r["seen_before"] for r in second.metadata["post_turn_hooks"]["talk"]] == [0, 1, 2, 3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planted, why", [
+    # The claude-code-cli image before this change: the task list stays under the old session's id, unread.
+    ("no_rename", "isn't there under the restored session as .claude/tasks/sid-solver-restored-1/1.json"),
+    ("file_changed", r"\['notes/plan.txt'\] changed or missing"),
+    ("file_added", r"\['scratch.txt'\] only in the restored agent"),
+    ("transcript_cut", "transcript: 2 vs 1 records"),
+])
+async def test_a_restored_agent_session_that_differs_from_the_checkpoints_in_any_way_stops_the_resume(
+        monkeypatch, planted, why):
+    dead, _ = await _dead_run(monkeypatch)
+
+    def plant(session):
+        if planted == "file_changed":
+            session["files"]["notes/plan.txt"] = b"alpha\nplanted\n"
+        elif planted == "file_added":
+            session["files"]["scratch.txt"] = b"x"
+        elif planted == "transcript_cut":
+            session["lines"] = session["lines"][1:]
+
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+    sessions.renames, sessions.after_load = planted != "no_rename", plant
+    with pytest.raises(StepContextError, match="agent 'solver''s restored session differs from its checkpoint: .*" + why):
+        await _hooked_step(model="model-a").execute(ctx)
+    assert not any(b and b.get("method") == "message/send" for _, _, b, _ in _PEERS.raw)
+    assert ctx.metadata[cp.RESUMED_KEY]["talk"][-1]["agent_checks"]["solver"]["equal"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_step_whose_state_differs_from_the_checkpoints_never_sends(monkeypatch):
+    dead, _ = await _dead_run(monkeypatch)
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+    real = prompt_agent_module._BuiltInUserSim.restore
+
+    def forgetful(self, state):
+        real(self, state)
+        self.replies -= 1   # a counter put back wrong
+
+    monkeypatch.setattr(prompt_agent_module._BuiltInUserSim, "restore", forgetful)
+    with pytest.raises(StepContextError, match=r"state differs from the checkpoint's at \['/built_in_user_sim/replies'\]"):
+        await _hooked_step(model="model-a").execute(ctx)
+    assert not any(b and b.get("method") == "message/send" for _, _, b, _ in _PEERS.raw)
+
+
+def test_records_and_state_that_differ_from_the_checkpoints_are_named():
+    saved = {"post_turn_hooks": {"talk": [{"gate": "M1", "passed": True}]}, "models": {"talk": "x"}}
+    assert cp.record_differences(saved, {"post_turn_hooks": {"talk": [{"gate": "M1", "passed": True}]}}, "talk") == []
+    assert cp.record_differences(saved, {"post_turn_hooks": {"talk": [{"gate": "M1", "passed": False}]}}, "talk") == [
+        "post_turn_hooks"]
+    assert cp.state_differences({"a": [1, {"b": 2}], "c": None}, {"a": [1, {"b": 3}], "c": None}) == ["/a[1]/b"]
 
 
 @pytest.mark.asyncio
@@ -539,6 +637,38 @@ async def test_a_resume_refuses_a_clock_it_cant_put_where_the_checkpoint_had_it(
     assert await cp.restore_clock(TaskStepContext(deployed_envs=[Clocked(armed=False)]), "talk",
                                   {**saved, "clock": {"armed": False}}) is None
     assert await cp.restore_clock(TaskStepContext(deployed_envs=[Clocked(ops=())]), "talk", {**saved, "clock": None}) is None
+
+
+@pytest.mark.asyncio
+async def test_a_resume_holds_the_clock_at_the_checkpoints_exact_time_and_refuses_any_other(monkeypatch):
+    saved = {"env_id": "py9", "deploy_step_id": "deploy",
+             "clock": {"armed": True, "virtual_time": "2023-04-12T15:01:02.974563Z",
+                       "virtual_seconds_per_real_second": 60.0}}
+    synced = []
+
+    async def resync(context, step_id, deployed, clock):
+        synced.append(clock)
+        return {"virtual_time": clock["virtual_time"]}
+
+    monkeypatch.setattr(cp, "resync_clock", resync)
+    env = Clocked(rate=0)
+    original = env.invoke
+
+    async def reads(uri, method, params=None, **kw):
+        state = await original(uri, method, params, **kw)
+        return {**state, "virtual_time": "2023-04-12T15:01:02.974563Z"} if method == "state" else state
+
+    env.invoke = reads
+    ctx = TaskStepContext(deployed_envs=[env])
+    restored = await cp.restore_clock(ctx, "talk", saved)
+    # Armed at the checkpoint's time held still, read back exactly, then set going at its rate.
+    assert synced[0]["virtual_seconds_per_real_second"] == 0 and restored["virtual_seconds_per_real_second"] == 60.0
+    await cp.start_clock(ctx, saved, restored)
+    assert env.calls[-1] == ("set_rate", {"virtual_seconds_per_real_second": 60.0})
+
+    off = Clocked(rate=0)   # reads 15:00:00, a minute early
+    with pytest.raises(StepContextError, match="reads '2023-04-12T15:00:00Z'.*not the checkpoint's"):
+        await cp.restore_clock(TaskStepContext(deployed_envs=[off]), "talk", saved)
 
 
 def test_the_clock_rate_comes_from_the_clock_state_else_the_runs_sync():

@@ -358,6 +358,11 @@ def _restore_workspace_archive(archive_path: Path, keep: Iterable[Path] = ()) ->
         with tarfile.open(archive_path, mode="r:gz") as tar:
             # The data filter refuses absolute paths, traversal, devices and unsafe links before anything is written.
             tar.extractall(stage, filter="data")
+            # The data filter leaves directories at the default mode; each gets the mode it was saved with, under
+            # the same rule the filter keeps for files: no group or other write.
+            for member in tar.getmembers():
+                if member.isdir() and (stage / member.name).is_dir() and not (stage / member.name).is_symlink():
+                    (stage / member.name).chmod(member.mode & 0o755)
         staged_state = stage / ".claude"
         if not staged_state.is_dir() or staged_state.is_symlink():
             raise ValueError("workspace archive is missing Claude internal state")
