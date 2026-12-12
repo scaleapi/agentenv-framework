@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple, NotRequired, Optional, TypedDict
@@ -130,6 +130,21 @@ def strip_redacted_keys(value: Any) -> Any:
     if isinstance(value, list):
         return [strip_redacted_keys(v) for v in value]
     return value
+
+
+def plaintext_secrets(value: Any) -> list[str]:
+    """The paths of the values in ``value`` that ``strip_redacted_keys`` drops: a runner whose input is stored
+    outside this process refuses a run whose metadata has any, as it can keep a bare reference but not a secret."""
+    return [context_path(segments) for segments in _redacted_paths(value, [])]
+
+
+def _redacted_paths(value: Any, segments: list[str]) -> Iterator[list[str]]:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from [[*segments, k]] if _is_redacted(k, v) else _redacted_paths(v, [*segments, k])
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            yield from _redacted_paths(v, [*segments, str(i)])
 
 
 @dataclass
