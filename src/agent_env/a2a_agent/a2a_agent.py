@@ -37,6 +37,7 @@ from agent_env.a2a_agent.object_transfer import (
 from agent_env.a2a_agent.staging import transfer_store
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
 from agent_env.providers.sandbox_providers.deployed import deployed_on
+from agent_env.providers.sandbox_providers.images import note_images
 from agent_env.providers.sandbox_providers.local_docker.provider import LOCAL_TRUST_ENV, local_grant_trust, start_trusting
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
@@ -651,6 +652,7 @@ class A2AAgent:
             from agent_env.a2a_agent.store import get_a2a_agent_instance_store
             deployed = get_a2a_agent_instance_store().create_instance(deployed, ttl_seconds)
             logger.info(f"A2A agent '{self.id}' deployed at {a2a_url} (instance={deployed.instance_id})")
+            await note_images(self._sandbox, "agent", image_name)
             if self._owns_sandbox:
                 deployed_on("agent", self.id, self._sandbox.sandbox_id, self._sandbox.type)
             return deployed

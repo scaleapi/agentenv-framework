@@ -28,6 +28,7 @@ from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM
 from agent_env.utils.paths import validate_relative_filename
 
 if TYPE_CHECKING:
+    from agent_env.providers.sandbox_providers.deployed import RanImage
     from agent_env.store.object_store import ObjectStore
 
 logger = logging.getLogger(__name__)
@@ -177,6 +178,8 @@ class Sandbox(ABC):
     platform: str | None = DEFAULT_BUILD_PLATFORM
     # The host other containers on its provider's private network reach it at, ready for a URL; None when it's on none.
     private_host: str | None = None
+    # The image a container-only provider booted this sandbox from, as it ran it; None when it doesn't say.
+    booted_image: RanImage | None = None
 
     @property
     def walls_verified(self) -> bool:

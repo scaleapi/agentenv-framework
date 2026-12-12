@@ -19,6 +19,8 @@ import modal
 
 from agent_env.attribution import PIPELINE_STEP_KEY, RUN_ID_KEY, Attribution
 from agent_env.config import get_config
+from agent_env.providers.sandbox_providers.deployed import RanImage
+from agent_env.providers.sandbox_providers.images import asked
 from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_CONTAINER,
@@ -419,6 +421,7 @@ class ModalSandboxProvider(SandboxProvider):
             image, built_id = await self._context_image(prepared)
         else:
             image = await self._registry_image(self._pinned.get(image_name, image_name))
+        booted_id = built_id
 
         logger.info(
             f"Creating Modal sandbox from image {image_name} "
@@ -462,13 +465,14 @@ class ModalSandboxProvider(SandboxProvider):
             return await modal.Sandbox.create.aio(*(command or []), image=image, **create_kwargs)
 
         async def create_rebuilding_once() -> modal.Sandbox:
+            nonlocal booted_id
             try:
                 return await create(image)
             except modal.exception.NotFoundError:
                 if built_id is None:
                     raise
                 # Modal no longer holds the image this process built from the context, so it's built again, once.
-                rebuilt, _ = await self._context_image(prepared, stale=built_id)
+                rebuilt, booted_id = await self._context_image(prepared, stale=built_id)
                 return await create(rebuilt)
 
         # Modal may create the sandbox even when this create is cancelled, so the request runs on, and what it creates
@@ -520,6 +524,8 @@ class ModalSandboxProvider(SandboxProvider):
                 i6pn_address=i6pn_address,
                 network_policy=effective,
             )
+            sandbox.booted_image = (RanImage(image_name, booted_id, "modal") if booted_id
+                                    else asked(self._pinned.get(image_name, image_name)))
             if vnc_port in tunnel_urls:
                 sandbox.vnc_url = f"{tunnel_urls[vnc_port]}/vnc.html"
                 logger.info(f"Modal sandbox vnc_url: {sandbox.vnc_url}")

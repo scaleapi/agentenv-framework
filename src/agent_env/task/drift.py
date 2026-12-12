@@ -21,6 +21,8 @@ The providers of the sandboxes each deployment of an attempt ran on are evidence
 sandbox provider only one attempt used, when both record what their config asked for: a fallback chain's next link
 serving a deploy changes where it ran, not what ran. Against an attempt recorded before that, it's soft. What asked for
 another provider is soft: an override, by the override row, and the specs the config asks for (``sandbox default``).
+The digests of the images each deployment's containers ran are evidence too, never drift: an image whose identity holds
+while its digest changed, as an unchanged context built again, ran the same thing.
 
 What a row can't compare it says why in the comparison's ``not_compared``.
 
@@ -357,6 +359,24 @@ def _sandboxes(records: Records) -> Optional[dict[Key, Any]]:
     return {key: tuple(sorted(types)) for key, types in found.items()}
 
 
+def _images(records: Records) -> Optional[dict[Key, Any]]:
+    """The digests of the images each deployment's containers ran, by its kind, name and container, sorted, as one
+    container may run on several sandboxes; None when the attempt doesn't record its sandboxes."""
+    if records.lock.sandboxes is None:
+        return None
+    found: dict[Key, list[str]] = {}
+    for sandbox in records.lock.sandboxes:
+        for image in sandbox.images or ():
+            found.setdefault((sandbox.kind, sandbox.name or "rolled back", image.service), []).append(image.digest or "-")
+    return {key: tuple(sorted(digests)) for key, digests in found.items()}
+
+
+def _noted_images(key: Key, a: Records, b: Records) -> bool:
+    """Whether both attempts were recorded by a version that notes the images their sandboxes ran: one recorded
+    before isn't compared on them."""
+    return all(any(s.images is not None for s in r.lock.sandboxes or ()) for r in (a, b))
+
+
 def _both_recorded(of: Callable[[RunLock], Any]) -> Callable[[Key, Records, Records], bool]:
     return lambda key, a, b: of(a.lock) is not None and of(b.lock) is not None
 
@@ -530,6 +550,7 @@ ROWS: tuple[_Row, ...] = (
              (name,): spec for name, spec in r.lock.intent.sandbox_defaults.items()}),
     _Row("sandboxes ran on", ("SandboxRecord.kind", "SandboxRecord.name", "SandboxRecord.type"), Drift.NEVER,
          _sandboxes),
+    _Row("images ran", ("ImageRecord.service", "ImageRecord.digest"), Drift.NEVER, _images, compared=_noted_images),
 )
 
 # The record fields no row compares, and why.
@@ -547,4 +568,7 @@ NOT_COMPARED: Mapping[str, str] = {
     "RunLock.reads": "compared by each read's fields",
     "RunLock.sandboxes": "compared by each step's sandboxes",
     "SandboxRecord.sandbox_id": "it names the sandbox, which each attempt deploys anew",
+    "SandboxRecord.images": "compared by each image's fields",
+    "ImageRecord.reference": "the name it ran by, whose image's identity is compared where its artifact was read",
+    "ImageRecord.source": "compared through the digest it names",
 }

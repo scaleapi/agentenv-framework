@@ -23,13 +23,14 @@ from agent_env.eval.lock import RoleModel
 from agent_env.plugins import _provenance
 from agent_env.plugins._requirements import installed
 from agent_env.providers.sandbox_providers import sandbox_provider
-from agent_env.providers.sandbox_providers.deployed import deployed_on
+from agent_env.providers.sandbox_providers.deployed import RanImage, deployed_on, ran_image
 from agent_env.store.document_store import UpdateSpec, compare_and_swap
 from agent_env.store.query import Filter
 from agent_env.store.routing import namespace_routing
 from agent_env.task import Task, record_writer, run_lock
 from agent_env.task.result import RESULT_RULES_VERSION
 from agent_env.task.run_records import (
+    ImageRecord,
     InstalledPlugin,
     ReadRecord,
     RunIntent,
@@ -168,13 +169,20 @@ class _DeploysABox(TaskStep):
 
 
 class _JudgesWithAnAgentOfItsOwn(VerifierTaskStep):
-    """Grades with an agent it deploys and keeps out of the context, as an agent judge does."""
+    """Grades with an agent it deploys and keeps out of the context, as an agent judge does, noting the images the
+    run's sandboxes ran as their deploys would, one on a sandbox no deployment kept."""
 
     type = "run_lock_test_judges"
     entity_refs = ()
 
     async def verify(self, context):
         deployed_on("agent", "judge-agent", "sb-judge", "local")
+        ran_image("sb-judge", "agent", RanImage("claude-code:v1", "sha256:judge", "docker"))
+        ran_image("gw", "gateway", RanImage("gw:v1", "sha256:old", "docker"))
+        ran_image("gw", "gateway", RanImage("gw:v1", "sha256:gw", "docker"))
+        ran_image("gw", "email", RanImage("mail:v1", "sha256:mail", "docker"))
+        ran_image("sb-desktop", "computer", RanImage("desk@sha256:d", "sha256:d", "pinned"))
+        ran_image("sb-failed", "agent", RanImage("solver:v1", "sha256:failed", "docker"))
         return Verification(score=1.0)
 
 
@@ -243,6 +251,11 @@ def test_an_attempt_records_each_sandbox_its_deployments_ran_on_once_a_judges_ow
         ("env", "office", "sb-desktop", "modal_vm"), ("agent", "solver", "sb-solver", "modal"),
         ("agent", "judge-agent", "sb-judge", "local")]
     assert set(runtime.types["sandbox_providers"]) == {"local", "modal", "modal_vm"}
+    images = {s.sandbox_id: [(i.service, i.digest, i.source) for i in s.images or ()] for s in lock.sandboxes}
+    assert images == {"sb-box": [], "gw": [("gateway", "sha256:gw", "docker"), ("email", "sha256:mail", "docker")],
+                      "sb-desktop": [("computer", "sha256:d", "pinned")], "sb-solver": [],
+                      "sb-judge": [("agent", "sha256:judge", "docker")]}
+    assert next(s for s in lock.sandboxes if s.sandbox_id == "sb-box").images is None
 
 
 def test_a_deployment_a_retry_rolled_back_is_listed_with_the_one_it_redeployed():
@@ -579,11 +592,12 @@ def test_every_field_of_the_records_survives_a_round_trip():
                               graded_settings={"a": 2})
     read = ReadRecord(kind="env", id="office", version=2, type="multi", latest=True, alias=True,
                       image_identity="source:sha256:x")
-    sandbox = SandboxRecord(kind="agent", name="solver", sandbox_id="sb-1", type="modal")
+    image = ImageRecord(service="agent", reference="solver:v3", digest="im-1", source="modal")
+    sandbox = SandboxRecord(kind="agent", name="solver", sandbox_id="sb-1", type="modal", images=(image,))
     lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read],
                    steps_run=["reads", "score"], completed=True, sandboxes=[sandbox], stage=Stage.FINISHED,
                    record_version=7)
-    for sample in (plugin, runtime, intent, verifier, read, sandbox, lock):
+    for sample in (plugin, runtime, intent, verifier, read, image, sandbox, lock):
         for f in dataclasses.fields(sample):
             default = f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
             assert default is dataclasses.MISSING or getattr(sample, f.name) != default, (type(sample), f.name)

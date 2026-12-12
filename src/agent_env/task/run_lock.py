@@ -50,12 +50,13 @@ from agent_env.plugins import (
     installed_plugins,
 )
 from agent_env.plugins._requirements import CORE, installed
-from agent_env.providers.sandbox_providers.deployed import Deployed
+from agent_env.providers.sandbox_providers.deployed import Deployments
 from agent_env.providers.sandbox_providers.deployed import recording as recording_deployments
 from agent_env.providers.sandbox_providers.sandbox_provider import sandbox_defaults
 from agent_env.task.record_writer import write_record
 from agent_env.task.result import RESULT_RULES_VERSION
 from agent_env.task.run_records import (
+    ImageRecord,
     InstalledPlugin,
     ReadRecord,
     RunIntent,
@@ -179,14 +180,14 @@ def steps_hash(steps: Sequence[TaskStep]) -> str:
 
 def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], context: TaskStepContext,
                      ran: Optional[StepsRan] = None, steps: Sequence[TaskStep] = (), stopped: bool = False,
-                     deployments: Optional[Iterable[Deployed]] = None) -> tuple[RunRuntime, RunLock]:
+                     deployments: Optional[Deployments] = None) -> tuple[RunRuntime, RunLock]:
     """The attempt's records once its run ends: in its lock, ``reads``, every entity version it read; each verifier
     whose grade graded, neither failed nor skipped, with the settings its grade records (``graded_settings``), which a
     judge completes as it calls; and, from ``ran``, the steps it ran in the order of ``steps`` and whether each reached
     its end, which it didn't when the block was ``stopped`` (an exception other than a verdict, or a cancel), both left
     None when no step was noted and the block wasn't stopped, as for a worker that doesn't note its steps; and, as its
     evidence, the sandboxes its deployments ran on (``ran_on``), with the ``deployments`` it noted and didn't keep in
-    its context, None when it noted none, as a caller that doesn't record them. In its runtime, the types of the envs,
+    its context and the images it noted they ran, None without them, as for a caller that doesn't record them. In its runtime, the types of the envs,
     artifacts and providers it used, every sandbox's provider among them."""
     reads = list(reads)
     sandboxes = None if deployments is None else _evidence(context, deployments)
@@ -229,12 +230,13 @@ def read_records(reads: Iterable[Read]) -> list[ReadRecord]:
     return sorted(records, key=lambda record: (record.kind, record.id, record.version))
 
 
-def ran_on(context: TaskStepContext, deployments: Iterable[Deployed] = ()) -> list[SandboxRecord]:
+def ran_on(context: TaskStepContext, deployments: Optional[Deployments] = None) -> list[SandboxRecord]:
     """Every sandbox the deployments of a run ran on, each once: every sandbox its context records, as teardown finds
     them (``recorded_sandboxes``: its deployed sandboxes, every sandbox an env's record names, a multi env's computers
     among them, its agents', one installed into another deployment's sandbox being that deployment's, and those a retry
     rolled back), each named as the deployment its context keeps names it, None for one a retry rolled back; then the
-    ``deployments`` it noted and kept out of its context."""
+    ``deployments`` it noted and kept out of its context; each with the images ``deployments`` noted its containers
+    ran, the last noted for each container, None when none was noted on it."""
     names: dict[str, str] = {}
     for sandbox in context.deployed_sandboxes:
         names.setdefault(sandbox.sandbox_id, sandbox.sandbox_name)
@@ -246,12 +248,18 @@ def ran_on(context: TaskStepContext, deployments: Iterable[Deployed] = ()) -> li
             names.setdefault(agent.sandbox_id, agent.agent_name)
     records = {r.sandbox_id: SandboxRecord(r.slot, names.get(r.sandbox_id), r.sandbox_id, r.sandbox_type)
                for r in recorded_sandboxes(context)}
-    for d in deployments:
+    for d in deployments or ():
         records.setdefault(d.sandbox_id, SandboxRecord(d.kind, d.name, d.sandbox_id, d.sandbox_type))
-    return list(records.values())
+    images: dict[str, dict[str, ImageRecord]] = {}
+    for noted in deployments.images if deployments is not None else ():
+        image = noted.image
+        images.setdefault(noted.sandbox_id, {})[noted.service] = ImageRecord(noted.service, image.reference,
+                                                                            image.digest, image.source)
+    return [dataclasses.replace(record, images=tuple(by_service.values()))
+            if (by_service := images.get(record.sandbox_id)) else record for record in records.values()]
 
 
-def _evidence(context: TaskStepContext, deployments: Iterable[Deployed]) -> Optional[list[SandboxRecord]]:
+def _evidence(context: TaskStepContext, deployments: Deployments) -> Optional[list[SandboxRecord]]:
     """``ran_on``; None, logged, when it can't be made, the rest of the attempt's records kept."""
     try:
         return ran_on(context, deployments)

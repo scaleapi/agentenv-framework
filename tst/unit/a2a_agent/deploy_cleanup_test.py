@@ -10,7 +10,7 @@ from agent_env.a2a_agent.a2a_agent import DEFAULT_A2A_PORT, A2AAgent
 from agent_env.a2a_agent.store import get_a2a_agent_instance_store
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.providers.sandbox_providers import sandbox_provider
-from agent_env.providers.sandbox_providers.deployed import Deployed, recording
+from agent_env.providers.sandbox_providers.deployed import Deployed, RanImage, SandboxImage, recording
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER, SandboxProvider
 
 
@@ -81,3 +81,4 @@ async def test_each_deploy_is_recorded_with_a_control_token_of_its_own_which_the
     assert first.control_headers == {"AgentEnv-Control-Token": first.control_token}
     assert get_a2a_agent_instance_store().get(first.instance_id).control_token == first.control_token
     assert list(noted) == [Deployed("agent", "solver", "sb-agent", "fake")] * 2
+    assert noted.images == [SandboxImage("sb-agent", "agent", RanImage("img"))] * 2

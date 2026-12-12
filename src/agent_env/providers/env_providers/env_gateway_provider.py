@@ -67,6 +67,7 @@ from agent_env.providers.env_providers.constants import (
     AGENT_ENV_WEBSITE_HEALTH_PATH,
     GATEWAY_SERVICE_NAME,
     GATEWAY_SERVICE_NAMES,
+    SERVICEDB_SERVICE_NAME,
 )
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.providers.env_providers.env_provider import (
@@ -75,6 +76,7 @@ from agent_env.providers.env_providers.env_provider import (
     _size_kwargs,
     _tool_names,
 )
+from agent_env.providers.sandbox_providers.images import note_compose_images, note_images
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
 from agent_env.providers.sandbox_providers.sandbox import Sandbox, VmSandbox, port_bindings
 from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -1037,6 +1039,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             logger.info(f"Website frontend ({svc_name}): {url}")
 
         logger.info(f"Gateway URL: {gateway_url}")
+        await note_compose_images(sandbox, layout.compose_argv)
         return DeployedGateway(
             gateway_url=gateway_url, mcp_url=mcp_url, db_web_gateway_url=consoles.get(PGWEB_SERVICE_NAME), db_mcp_gateway_url=consoles.get(DB_MCP_SERVICE_NAME),
             website_frontend_urls=website_frontend_urls, mcp_server_name=mcp_server_name,
@@ -1180,6 +1183,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             )
             self._container_sandboxes.append(gateway_sb)
             self._sandbox = gateway_sb
+            await note_images(gateway_sb, GATEWAY_SERVICE_NAME, gateway_env.docker_image_artifact.image_name)
             gateway_url = gateway_sb.tunnel_urls[gateway_port]
             logger.info(f"Gateway URL: {gateway_url}")
 
@@ -1421,6 +1425,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             private_network=True,
         )
         self._container_sandboxes.append(sb)
+        await note_images(sb, spec.name, spec.image)
         return sb
 
     @property
@@ -1492,6 +1497,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         )
         self._container_sandboxes.append(db_sb)
         self._db_sandbox = db_sb
+        await note_images(db_sb, SERVICEDB_SERVICE_NAME, self._state_provider.container_store_image())
         host = db_sb.private_host
         if not host:
             raise RuntimeError("service-db has no address on the private network; cannot route postgres traffic")
@@ -1521,6 +1527,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             private_network=True,
         )
         self._container_sandboxes.append(sb)
+        await note_images(sb, cfg.environment_name, image_artifact.image_name)
         return cfg.environment_name, sb
 
     async def _deploy_gateway(
