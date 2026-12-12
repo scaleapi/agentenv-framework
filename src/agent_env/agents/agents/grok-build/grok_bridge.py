@@ -769,7 +769,7 @@ async def _run_grok(
 
 async def _drain(proc, parser: EventParser, timeout_s: float) -> tuple[bytes, str | None]:
     """Read the CLI's events until it ends its turn or exits, handing each to ``parser``; its stderr, and what stopped
-    it early, if anything: the turn's ``timeout`` or a ``stall``, no output for ``_INACTIVITY_TIMEOUT_S`` while no tool
+    it early, if anything: the turn's ``timeout`` or a ``stall``, no output for ``parser.quiet_s()`` while no tool
     call runs. Reading stops at the turn's end or error, since a process the CLI started may hold its output open, and
     a CLI that hasn't exited within ``_EXIT_WAIT_S`` of it is killed."""
     async def read_stderr() -> bytes:
@@ -789,7 +789,7 @@ async def _drain(proc, parser: EventParser, timeout_s: float) -> tuple[bytes, st
             if remaining <= 0:
                 stopped = "timeout"
                 break
-            wait = remaining if parser.tools_running() else min(remaining, _INACTIVITY_TIMEOUT_S)
+            wait = remaining if parser.tools_running() else min(remaining, parser.quiet_s())
             try:
                 chunk = await asyncio.wait_for(proc.stdout.read(_STDOUT_READ_BYTES), timeout=wait)
             except asyncio.TimeoutError:
@@ -860,6 +860,8 @@ class EventParser:
         self._response_closed = False
         self.tool_calls: set[str] = set()
         self._running: set[str] = set()
+        # When each background monitor the model started times out: the CLI prints nothing while it waits for one.
+        self._monitors: list[float] = []
         # The spawn_subagent calls running in the foreground, whose sub-agent's events the CLI prints in the stream.
         self._subagents: set[str] = set()
         self.responses = 0
@@ -872,6 +874,12 @@ class EventParser:
 
     def tools_running(self) -> bool:
         return bool(self._running)
+
+    def quiet_s(self) -> float:
+        """How long the CLI may print nothing, while no tool call runs, before the turn counts as stalled:
+        ``_INACTIVITY_TIMEOUT_S``, after the last background monitor that may still fire times out."""
+        left = max((end - time.monotonic() for end in self._monitors), default=0.0)
+        return max(0.0, left) + _INACTIVITY_TIMEOUT_S
 
     def finished(self) -> bool:
         """Whether the CLI has ended its turn or reported the error it ends on."""
@@ -912,6 +920,10 @@ class EventParser:
             if event.get("status") in ("completed", "failed"):
                 self._running.discard(call)
                 self._subagents.discard(call)
+                # A monitor completes as soon as it starts; the command it watches runs on, up to its timeout.
+                output = event.get("rawOutput")
+                if isinstance(output, dict) and output.get("type") == "Monitor" and isinstance(output.get("timeoutMs"), int):
+                    self._monitors.append(time.monotonic() + output["timeoutMs"] / 1000)
             elif kind == "tool_call" or event.get("status") in ("pending", "in_progress"):
                 self._running.add(call)
                 if kind == "tool_call" and event.get("toolName") == "spawn_subagent" and not sub_agent:
