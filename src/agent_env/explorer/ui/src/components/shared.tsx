@@ -1,4 +1,5 @@
-import { Home as HomeIcon } from 'lucide-react';
+import { useCallback, useState } from 'react';
+import { Check, Copy, Home as HomeIcon } from 'lucide-react';
 import Link from 'next/link';
 
 /** Base URL for hub API calls. Empty by default → same-origin relative paths that next.config.mjs rewrites to
@@ -17,6 +18,30 @@ export function apiFetch(input: string, init?: RequestInit): Promise<Response> {
 // Same-origin URL proxying an object-store blob through the /objects/content seam — works for any store and, being same-origin, dodges the store's CORS.
 export function objectContentUrl(objectUrl: string): string {
   return `${BACKEND_URL}/api/v1/objects/content?object_url=${encodeURIComponent(objectUrl)}`;
+}
+
+export function CopyButton({ text, label = 'Copy JSON' }: { text: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+  const handleCopy = useCallback(() => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  }, [text]);
+  return (
+    <button
+      onClick={handleCopy}
+      className="p-1 rounded hover:bg-[var(--accent)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors"
+      title={label}
+      aria-label={label}
+    >
+      {copied ? (
+        <Check size={14} className="text-green-500" />
+      ) : (
+        <Copy size={14} />
+      )}
+    </button>
+  );
 }
 
 export const SECTION_HEADER_CLASS =

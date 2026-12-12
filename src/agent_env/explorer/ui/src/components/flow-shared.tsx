@@ -3,11 +3,9 @@
 import React, {
   useState,
   useMemo,
-  useCallback,
   useEffect,
   useRef,
 } from 'react';
-import { Copy, Check } from 'lucide-react';
 import {
   ReactFlow,
   Background,
@@ -18,28 +16,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 
-export function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-  const handleCopy = useCallback(() => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
-  }, [text]);
-  return (
-    <button
-      onClick={handleCopy}
-      className="p-1 rounded hover:bg-[var(--accent)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors"
-      title="Copy JSON"
-    >
-      {copied ? (
-        <Check size={14} className="text-green-500" />
-      ) : (
-        <Copy size={14} />
-      )}
-    </button>
-  );
-}
+export { CopyButton } from './shared';
 
 /* ---- Dynamic config detail renderer ---- */
 
