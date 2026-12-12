@@ -363,3 +363,17 @@ def test_a_loaded_session_keeps_its_task_list_under_the_session_id_the_load_give
     assert (state / "todos" / "new-session-agent-new-session.json").exists()
     assert not (state / "tasks" / "old-session").exists() and (state / "tasks" / "other-session").is_dir()
     assert a2a_server._rename_session_state(state, {"../x", ""}, "new-session") == []
+
+
+def test_a_restored_directory_keeps_the_mode_it_was_saved_with(monkeypatch, tmp_path):
+    workspace, state = _snapshot_roots(monkeypatch, tmp_path)
+    (state / "sessions").mkdir(exist_ok=True)
+    (state / "sessions").chmod(0o700)
+    (workspace / "report").chmod(0o750)
+    archive = tmp_path / "workspace.tar.gz"
+
+    a2a_server._build_workspace_archive(archive)
+    a2a_server._restore_workspace_archive(archive)
+
+    assert (state / "sessions").stat().st_mode & 0o777 == 0o700
+    assert (workspace / "report").stat().st_mode & 0o777 == 0o750
