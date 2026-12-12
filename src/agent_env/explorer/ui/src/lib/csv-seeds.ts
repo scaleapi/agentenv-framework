@@ -133,7 +133,7 @@ export function validateSeeds(parsed: ParsedSeeds): void {
 }
 
 /** RFC 4180 streaming parser. Returns [cells, startLine] per row (1-based source line) so errors reference the user-visible line, not the post-collapse index. */
-function parseAllRows(
+export function parseAllRows(
   text: string,
   delimiter: string,
 ): Array<[string[], number]> {

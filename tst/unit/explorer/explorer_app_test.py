@@ -195,6 +195,110 @@ def test_detail_route_enriches_a_universe_stored_under_an_aliased_spelling(tmp_p
         reset_config()
 
 
+def _put_file(store, id, filename, content_type, version=1):
+    store.insert("artifacts", {"id": id, "version": version, "type": "file", "filename": filename,
+                               "content_type": content_type, "object_url": f"file:///objects/{id}/v{version}/{filename}",
+                               "created_at_utc": "2026-01-01T00:00:00Z"})
+
+
+def test_an_environment_universe_lists_every_file_of_its_environments_and_its_metadata(client):
+    store = get_config().get_document_store()
+    _put_file(store, "db-file", "db.json", "application/json")
+    _put_file(store, "site-index", "index.html", "text/html")
+    _put_file(store, "site-logo", "logo.png", "image/png")
+    _put_file(store, "readme", "README.md", "text/markdown")
+    store.insert("artifacts", {"id": "db", "version": 1, "type": "environment", "service_name": "db",
+                               "file_artifact_ref": {"id": "db-file", "version": 1},
+                               "created_at_utc": "2026-01-01T00:00:00Z"})
+    store.insert("artifacts", {"id": "site", "version": 1, "type": "environment", "service_name": "site",
+                               "file_artifact_refs": {"index.html": {"id": "site-index", "version": 1},
+                                                      "static/logo.png": {"id": "site-logo", "version": 1}},
+                               "created_at_utc": "2026-01-01T00:00:00Z"})
+    store.insert("artifacts", {"id": "world", "version": 1, "type": "environment_universe",
+                               "service_artifact_refs": [{"id": "db", "version": 1}, {"id": "site", "version": 1}],
+                               "metadata_refs": {"notes": {"id": "readme", "version": 1}},
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+
+    body = client.get("/api/v1/artifacts/world").json()
+
+    assert body["services"] == [
+        {"service_name": "db", "artifact_id": "db", "version": 1, "files": [
+            {"filename": "db.json", "artifact_id": "db-file", "version": 1, "content_type": "application/json",
+             "object_url": "file:///objects/db-file/v1/db.json"},
+        ]},
+        {"service_name": "site", "artifact_id": "site", "version": 1, "files": [
+            {"filename": "index.html", "artifact_id": "site-index", "version": 1, "content_type": "text/html",
+             "object_url": "file:///objects/site-index/v1/index.html"},
+            {"filename": "static/logo.png", "artifact_id": "site-logo", "version": 1, "content_type": "image/png",
+             "object_url": "file:///objects/site-logo/v1/logo.png"},
+        ]},
+    ]
+    assert body["metadata_files"] == [
+        {"key": "notes", "filename": "README.md", "artifact_id": "readme", "version": 1,
+         "content_type": "text/markdown", "object_url": "file:///objects/readme/v1/README.md"},
+    ]
+
+
+def test_an_unpinned_environment_universe_lists_its_files_at_their_latest_versions(client):
+    store = get_config().get_document_store()
+    _put_file(store, "db-file", "db.json", "application/json")
+    store.insert("artifacts", {"id": "db-file", "version": 2, "type": "file", "filename": "db.json",
+                               "content_type": "application/json", "s3_url": "s3://bucket/db-file/v2/db.json",
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+    _put_file(store, "readme", "README.md", "text/markdown")
+    store.insert("artifacts", {"id": "db", "version": 1, "type": "environment", "service_name": "db",
+                               "file_artifact_id": "db-file", "created_at_utc": "2026-01-01T00:00:00Z"})
+    store.insert("artifacts", {"id": "world", "version": 1, "type": "environment_universe",
+                               "service_artifact_ids": ["db"], "metadata": {"notes": "readme"},
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+
+    body = client.get("/api/v1/artifacts/world").json()
+
+    assert body["services"] == [{"service_name": "db", "artifact_id": "db", "version": None, "files": [
+        {"filename": "db.json", "artifact_id": "db-file", "version": None, "content_type": "application/json",
+         "object_url": "s3://bucket/db-file/v2/db.json"},
+    ]}]
+    assert body["metadata_files"] == [
+        {"key": "notes", "filename": "README.md", "artifact_id": "readme", "version": None,
+         "content_type": "text/markdown", "object_url": "file:///objects/readme/v1/README.md"},
+    ]
+
+
+def test_a_file_universe_answer_has_only_its_files(client):
+    store = get_config().get_document_store()
+    _put_file(store, "a", "a.txt", "text/plain")
+    store.insert("artifacts", {"id": "bag", "version": 1, "type": "file_artifact_universe",
+                               "file_artifact_refs": {"docs/a.txt": {"id": "a", "version": 1}},
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+
+    body = client.get("/api/v1/artifacts/bag").json()
+
+    assert body["files"] == [{"filename": "docs/a.txt", "artifact_id": "a", "version": 1, "content_type": "text/plain",
+                              "object_url": "file:///objects/a/v1/a.txt"}]
+    assert "services" not in body and "metadata_files" not in body
+
+
+def test_a_file_reference_that_points_at_no_stored_document_is_listed_as_missing(client):
+    store = get_config().get_document_store()
+    store.insert("artifacts", {"id": "db", "version": 1, "type": "environment", "service_name": "db",
+                               "file_artifact_ref": {"id": "seeds/db-file", "version": 3},
+                               "created_at_utc": "2026-01-01T00:00:00Z"})
+    store.insert("artifacts", {"id": "world", "version": 1, "type": "environment_universe",
+                               "service_artifact_refs": [{"id": "db", "version": 1}],
+                               "metadata_refs": {"notes": {"id": "readme", "version": 1}},
+                               "created_at_utc": "2026-01-02T00:00:00Z"})
+
+    body = client.get("/api/v1/artifacts/world").json()
+
+    assert body["services"][0]["files"] == [
+        {"filename": "db-file", "artifact_id": "seeds/db-file", "version": 3, "content_type": None, "object_url": None},
+    ]
+    assert body["metadata_files"] == [
+        {"key": "notes", "filename": "notes", "artifact_id": "readme", "version": 1, "content_type": None,
+         "object_url": None},
+    ]
+
+
 def test_pagination_reports_has_more(client):
     body = client.get("/api/v1/artifacts", params={"limit": 1}).json()
     assert len(body["items"]) == 1
@@ -894,6 +998,117 @@ def test_content_forwards_the_stored_content_encoding(client):
 
     assert response.headers["content-encoding"] == "gzip"
     assert response.content == b"hello"
+
+
+_BYTES = b"".join(i.to_bytes(2, "big") for i in range(512))  # 1024 bytes; no three-byte run appears twice
+
+
+@pytest.fixture
+def stored_object(client, tmp_path):
+    store = LocalFilesystemObjectStore(str(tmp_path / "obj"))
+    set_object_store(store)
+    return store.put("out/video.mp4", _BYTES, content_type="video/mp4")
+
+
+def test_content_tells_the_browser_it_can_ask_for_ranges(client, stored_object):
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object})
+
+    assert response.status_code == 200
+    assert response.content == _BYTES
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-length"] == "1024"
+
+
+@pytest.mark.parametrize("range_header, start, end", [
+    ("bytes=0-99", 0, 99),
+    ("bytes=100-", 100, 1023),
+    ("bytes=-50", 974, 1023),
+    ("bytes=1000-5000", 1000, 1023),
+])
+def test_content_answers_a_single_range_with_its_bytes(client, stored_object, range_header, start, end):
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": range_header})
+
+    assert response.status_code == 206
+    assert response.content == _BYTES[start:end + 1]
+    assert response.headers["content-range"] == f"bytes {start}-{end}/1024"
+    assert response.headers["content-length"] == str(end - start + 1)
+    assert response.headers["accept-ranges"] == "bytes"
+    assert response.headers["content-type"] == "video/mp4"
+    assert response.headers["content-security-policy"] == "script-src 'none'; frame-ancestors 'self'"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-disposition"] == 'inline; filename="video.mp4"'
+
+
+@pytest.mark.parametrize("range_header", ["bytes=1024-", "bytes=2000-3000", "bytes=-0"])
+def test_content_refuses_a_range_past_the_end(client, stored_object, range_header):
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": range_header})
+
+    assert response.status_code == 416
+    assert response.headers["content-range"] == "bytes */1024"
+
+
+def test_a_ranged_answer_removes_its_temp_file(client, tmp_path, monkeypatch, stored_object):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": "bytes=0-9"})
+
+    assert response.status_code == 206
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("range_header", ["bytes=" + "9" * 5000 + "-", "bytes=-" + "9" * 5000, "bytes=0-" + "9" * 5000],
+                         ids=["long-first", "long-suffix", "long-last"])
+def test_content_answers_a_range_it_cannot_read_with_the_whole_object(client, stored_object, range_header):
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": range_header})
+
+    assert response.status_code == 200
+    assert response.content == _BYTES
+    assert "content-range" not in response.headers
+
+
+def test_a_response_never_read_leaves_no_temp_file(client, tmp_path, monkeypatch, stored_object):
+    """A client that drops a response before reading it, as a seeking video player does, leaves nothing behind."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    response = objects_router.object_content(object_url=stored_object, range_header="bytes=0-9")
+
+    assert response.status_code == 206
+    assert list(scratch.iterdir()) == []
+
+
+def test_a_refused_range_removes_its_temp_file(client, tmp_path, monkeypatch, stored_object):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    response = client.get("/api/v1/objects/content", params={"object_url": stored_object},
+                          headers={"Range": "bytes=5000-"})
+
+    assert response.status_code == 416
+    assert list(scratch.iterdir()) == []
+
+
+def test_an_encoded_object_is_served_whole_whatever_the_range(client):
+    """Ranges of an encoded object would count encoded bytes, which the browser can't decode alone."""
+    store = FakeObjectStore()
+    set_object_store(store)
+    url = store.put("out/log.txt", gzip.compress(b"hello"), content_type="text/plain")
+    store._metadata[url] = dataclasses.replace(store._metadata[url], content_encoding="gzip")
+
+    response = client.get("/api/v1/objects/content", params={"object_url": url}, headers={"Range": "bytes=0-1"})
+
+    assert response.status_code == 200
+    assert response.content == b"hello"
+    assert "accept-ranges" not in response.headers
+    assert "content-range" not in response.headers
 
 
 def test_content_sandboxes_every_type_but_the_passive_ones(client, tmp_path):
