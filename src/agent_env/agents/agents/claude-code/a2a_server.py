@@ -196,7 +196,10 @@ def _rename_session_state(state_dir: Path, old_ids: Iterable[str], new_id: str) 
         if not old or old == new_id or "/" in old or old.startswith("."):
             continue
         # Shallowest first, so a folder moves whole with what it holds before anything below it is visited.
-        for path in sorted(state_dir.rglob(f"*{old}*"), key=lambda p: len(p.parts)):
+        for path in sorted(state_dir.rglob(f"{old}*"), key=lambda p: len(p.parts)):
+            # Named by the id: the id itself, or it then `-` or `.` (`<id>-agent-<id>.json`), never a name it is in.
+            if path.name != old and not path.name.startswith((f"{old}-", f"{old}.")):
+                continue
             if not path.exists() or path.is_symlink() or path.name == f"{old}.jsonl" and path.parent.parent.name == "projects":
                 continue
             target = path.with_name(path.name.replace(old, new_id))
