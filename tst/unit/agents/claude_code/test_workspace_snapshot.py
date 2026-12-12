@@ -384,3 +384,21 @@ def test_a_restored_directory_keeps_the_mode_it_was_saved_with(monkeypatch, tmp_
 
     assert (state / "sessions").stat().st_mode & 0o777 == 0o700
     assert (workspace / "report").stat().st_mode & 0o777 == 0o750
+
+
+def test_a_directory_mode_is_only_set_inside_the_folder_the_archive_restores_to(monkeypatch, tmp_path):
+    workspace, state = _snapshot_roots(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o755)
+    archive = tmp_path / "workspace.tar.gz"
+    with tarfile.open(archive, mode="w:gz") as tar:
+        # The data filter extracts an absolute name below the folder, so the archive restores; its mode is set there.
+        for name in (".claude", str(outside)):
+            info = tarfile.TarInfo(name)
+            info.type, info.mode = tarfile.DIRTYPE, 0o700
+            tar.addfile(info)
+
+    a2a_server._restore_workspace_archive(archive)
+
+    assert outside.stat().st_mode & 0o777 == 0o755
