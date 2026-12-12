@@ -64,6 +64,27 @@ def test_a_milestone_preset_tells_the_user_how_to_take_a_hooks_note_and_when_it_
     assert usv.DONE_MILESTONE in milestone and usv.DONE_ENDS_RUN not in milestone
 
 
+def test_a_milestone_user_answers_the_assistant_before_pressing_the_note_and_never_takes_the_work_over():
+    lines = usv.MILESTONE_LINES
+    # the answer comes first, so "send the line word for word" can't crowd out a question the assistant asked
+    assert lines.index("first answer anything the assistant asked") < lines.index("bring that up")
+    assert lines.index("bring that up") < lines.index("word for word, after any answer you owe")
+    assert "never say you'll do it yourself" in lines and "never tell it to stop" in lines
+
+
+@pytest.mark.parametrize("preset", [None, "chat", "milestone"])
+def test_a_hook_note_carries_the_answer_first_reminder_only_for_a_milestone_user(preset):
+    person = _person(done_ends_run=preset is not None, **({"preset": preset} if preset else {}))
+    read = {"time": "2026-11-16T09:00:00Z", "assistant_messages": [{"at": "2026-11-16T09:00:00Z", "text": "which one?"}],
+            "phone": [], "you_sent": [], "done_ends_run": preset is not None, "user_note": "the summary isn't there yet"}
+    rendered = usv.render(person, [], read)
+    note_at = rendered.index("  the summary isn't there yet")
+    if preset == "milestone":
+        assert rendered.index("  " + usv.MILESTONE_NOTE_REMINDER) == note_at + len("  the summary isn't there yet\n")
+    else:
+        assert usv.MILESTONE_NOTE_REMINDER not in rendered
+
+
 @pytest.mark.asyncio
 async def test_the_prompt_rebuilt_from_the_record_is_the_one_the_milestone_user_got(monkeypatch):
     deploy = _Deploy(monkeypatch)
