@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, Optional
 
 from agent_env.artifact.artifacts.docker_image import pull_problem
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
+from agent_env.providers.sandbox_providers.images import note_images
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
 from agent_env.task_step.context import DeployedSandbox, StepContextError, TaskStepContext
 from agent_env.entity.scopes import FieldScope
@@ -185,4 +186,6 @@ class DeploySandboxTaskStep(TaskStep):
             vnc_url=sandbox.vnc_url,
             network_policy=sandbox.network_policy.to_dict() if sandbox.network_policy else None,
         ))
+        if self.sandbox_mode != "vm":  # once recorded, so a cancel during the lookup leaves it to teardown
+            await note_images(sandbox, self.sandbox_name, self.image)
         return context

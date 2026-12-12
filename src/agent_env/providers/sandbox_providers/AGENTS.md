@@ -70,6 +70,11 @@ with `exposed_ports=[port]` and returns the VM, and the deploy then loads and st
   every key onto the sandbox as tags or metadata.
 - A parameter the platform cannot honour is logged as ignored, never approximated. A request it cannot satisfy (an image it
   cannot boot, a size above its largest) raises `ValueError`; do not boot something else.
+- A container backend, whose sandboxes have no Docker host agent-env can exec on, sets `booted_image` on the sandbox
+  its `create_sandbox` or `create_container` returns: the image it booted, as `deployed.RanImage(reference, digest,
+  source)`, so a run records the digest that ran (`images.py`). Without it, a run records the reference the deploy
+  asked for, whose digest is known only when it's pinned. A VM backend needs nothing: the run reads the image a
+  container runs from the VM's Docker daemon.
 - `get_sandbox` may run in another process, on a provider built fresh from config. Whatever the handle needs that the
   platform cannot report back (exposed ports, applied network policy) must be stored with the sandbox at creation, in
   platform metadata or tags, and read back there. `e2b` keeps its exposed ports in sandbox metadata for this reason.

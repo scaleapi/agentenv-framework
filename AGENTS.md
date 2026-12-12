@@ -518,23 +518,29 @@ orchestrators call it the same way. What callers rely on:
   what was deployed on it, an env, agent or `deploy_sandbox` sandbox, and its provider: every sandbox its context
   records when it ends, as teardown finds them (`recorded_sandboxes`), a multi env's computers, a resume's earlier
   deployments and a retry's rolled-back ones among them, and of an agent a step deploys and keeps out of its context, as
-  a judge's own, which `A2AAgent.deploy` notes as it succeeds, `providers/sandbox_providers/deployed.py`; a deployment
-  that failed, as a fallback chain's link that didn't serve, names none). Each is written `started` and then `finished`,
-  however the run ends, by writer threads of their own (`task/record_writer.py`, never awaited; `flush_run_records`
-  waits for them, and an exit waits 10 s at most), under a counter of their own (`run_records_rev`) that the instance's
-  other writes don't check, nor these theirs (on DynamoDB, which conditions a write on the whole item, one still retries
-  the other); the store keeps the finished record whichever lands last, and a resume adds its own. An instance leaves
-  out, with a warning, a record this version can't read. A worker that runs a task's steps itself enters `run_recorded`
-  around them, once per attempt in the process that runs them all, and notes each step as `Task.run` does, as it sets
-  `run_pins`.
+  a judge's own, which `A2AAgent.deploy` notes as it succeeds, `providers/sandbox_providers/deployed.py`; each with the
+  images its containers ran, `images`, each by the container that ran it, the reference it ran as and its digest, noted
+  as each container starts (`providers/sandbox_providers/images.py`: on a VM sandbox, the id its Docker daemon gives the
+  image, by one bounded `docker inspect`, a gateway's compose stack in one; on another, the image its provider booted it
+  from, `Sandbox.booted_image`, as Modal's pinned reference or the id of the image it built; else the reference the
+  deploy asked for, whose digest is known only when it's pinned), looked up only in a run that records them and never
+  failing a deploy; a deployment that failed, as a fallback chain's link that didn't serve, names none). Each is written
+  `started` and then `finished`, however the run ends, by writer threads of their own (`task/record_writer.py`, never
+  awaited; `flush_run_records` waits for them, and an exit waits 10 s at most), under a counter of their own
+  (`run_records_rev`) that the instance's other writes don't check, nor these theirs (on DynamoDB, which conditions a
+  write on the whole item, one still retries the other); the store keeps the finished record whichever lands last, and a
+  resume adds its own. An instance leaves out, with a warning, a record this version can't read. A worker that runs a
+  task's steps itself enters `run_recorded` around them, once per attempt in the process that runs them all, and notes
+  each step as `Task.run` does, as it sets `run_pins`.
 - `task/drift.py` (`compare`) classes every difference between two attempts' records by the lock table, its rows `ROWS`:
   `hard` when they ran different things, `regrade` too for the result rules or a verifier's settings; `soft` for what's
   meant to change under a run, as an upgraded package or where its sandboxes were asked to run, by an override or the
-  config's `sandbox_defaults`; `never`, recorded only, as the providers each deployment's sandboxes ran on and a sandbox
-  provider only one attempt used, as a fallback's, when both record their `sandbox_defaults` (soft against an older
-  record). Every record field is in a row or in `NOT_COMPARED`, and what a row can't compare it says why
-  (`Comparison.not_compared`). `agent-env task diff` lists them, exiting 0 when the two ran the same thing, 1 on hard
-  drift and 2 when they can't be compared.
+  config's `sandbox_defaults`; `never`, recorded only, as the providers each deployment's sandboxes ran on, the digests
+  of the images they ran, so an unchanged context built again ran the same thing, and a sandbox provider only one
+  attempt used, as a fallback's, when both record their `sandbox_defaults` (soft against an older record). Every record
+  field is in a row or in `NOT_COMPARED`, and what a row can't compare it says why (`Comparison.not_compared`).
+  `agent-env task diff` lists them, exiting 0 when the two ran the same thing, 1 on hard drift and 2 when they can't be
+  compared.
 - A runner that must hear from a long step puts a zero-argument callable at
   `context.metadata[HEARTBEAT_KEY]` (`task_step/context.py`); a step that blocks for long calls
   `context.heartbeat()`, a no-op without one. The key is in `_REDACTED_KEYS`, so it is never persisted.

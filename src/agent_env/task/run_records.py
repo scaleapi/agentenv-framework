@@ -198,23 +198,48 @@ class ReadRecord:
 
 
 @dataclass(frozen=True)
+class ImageRecord:
+    """An image a sandbox ran: the container ``service`` that ran it, the ``reference`` it ran as, its ``digest`` and
+    where that came from (``source``): ``docker``, the id the sandbox's Docker daemon gives it; ``pinned``, the digest
+    the reference it ran by names; ``modal``, the id of the image Modal built; None, as ``digest``, when nothing names
+    one."""
+
+    service: str
+    reference: str
+    digest: Optional[str] = None
+    source: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {"service": self.service, "reference": self.reference, "digest": self.digest, "source": self.source}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> ImageRecord:
+        return cls(service=data["service"], reference=data["reference"], digest=data.get("digest"),
+                   source=data.get("source"))
+
+
+@dataclass(frozen=True)
 class SandboxRecord:
     """A sandbox an attempt ran on: the deployment that ran on it, its ``kind`` (``env``, ``agent`` or ``sandbox``) and
     ``name`` (the env's id, the agent's name in the run, or the agent's id for one the run keeps out of its context, as a
-    judge's own; the sandbox's name; None for a deployment a retry rolled back, whose record keeps no name), its id, and
-    its provider's type."""
+    judge's own; the sandbox's name; None for a deployment a retry rolled back, whose record keeps no name), its id, its
+    provider's type, and the ``images`` its containers ran, None when the run noted none on it."""
 
     kind: str
     name: Optional[str]
     sandbox_id: str
     type: Optional[str] = None
+    images: Optional[tuple[ImageRecord, ...]] = None
 
     def to_dict(self) -> dict:
-        return {"kind": self.kind, "name": self.name, "sandbox_id": self.sandbox_id, "type": self.type}
+        return {"kind": self.kind, "name": self.name, "sandbox_id": self.sandbox_id, "type": self.type,
+                "images": None if self.images is None else [image.to_dict() for image in self.images]}
 
     @classmethod
     def from_dict(cls, data: dict) -> SandboxRecord:
-        return cls(kind=data["kind"], name=data.get("name"), sandbox_id=data["sandbox_id"], type=data.get("type"))
+        images = data.get("images")
+        return cls(kind=data["kind"], name=data.get("name"), sandbox_id=data["sandbox_id"], type=data.get("type"),
+                   images=None if images is None else tuple(ImageRecord.from_dict(image) for image in images))
 
 
 @dataclass

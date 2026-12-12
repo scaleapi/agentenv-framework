@@ -15,6 +15,7 @@ from agent_env.env.envs._settings import settings_environment
 from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT
 from agent_env.env.gateway.constants import WELL_KNOWN_PATH
 from agent_env.providers.env_providers.env_provider import _SandboxEnvironmentProvider, _size_kwargs, _tool_names
+from agent_env.providers.sandbox_providers.images import note_images
 from agent_env.providers.sandbox_providers.sandbox_provider import Accepts, SandboxProvider
 
 if TYPE_CHECKING:
@@ -95,6 +96,7 @@ class EnvironmentServerProvider(_SandboxEnvironmentProvider):
         )
         self._container_sandboxes.append(server)
         self._environment_sandboxes[name] = server
+        await note_images(server, name, env.docker_image_artifact.image_name)
         server_url = server.tunnel_urls[AGENT_ENV_GATEWAY_MCP_PORT]
         try:
             async with asyncio.timeout(_READINESS_TIMEOUT_S):

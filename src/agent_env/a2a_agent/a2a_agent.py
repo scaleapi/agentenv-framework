@@ -37,6 +37,7 @@ from agent_env.a2a_agent.object_transfer import (
 from agent_env.a2a_agent.staging import transfer_store
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
 from agent_env.providers.sandbox_providers.deployed import deployed_on
+from agent_env.providers.sandbox_providers.images import note_images
 from agent_env.providers.sandbox_providers.local_docker.provider import LOCAL_TRUST_ENV, local_grant_trust, start_trusting
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
@@ -640,6 +641,8 @@ class A2AAgent:
 
             logger.info("Waiting for agent card...")
             agent_card = await self._wait_for_agent_card(a2a_url)
+            # Before its instance is saved, so a cancel during the lookup closes the sandbox and saves nothing.
+            await note_images(self._sandbox, "agent", image_name)
 
             deployed = DeployedA2AAgent(
                 agent_id=self.id, agent_version=self.version,

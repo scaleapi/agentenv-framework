@@ -1,6 +1,7 @@
 """A container-mode deploy_sandbox runs its image by name, so a provider whose sandboxes are elsewhere can't pull one from
 this machine's registry; one on this machine can, and a chain skips the rest for it."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +11,7 @@ from agent_env.providers.sandbox_providers.chained_sandbox_provider import Chain
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.task_steps import deploy_sandbox
 from agent_env.task_step.task_steps.deploy_sandbox import DeploySandboxTaskStep
 
 
@@ -110,3 +112,21 @@ async def test_a_container_deploy_falls_back_when_the_first_provider_fails():
     second.create_container.assert_awaited_once()
     assert second.create_container.await_args.kwargs["env"] == {"MODE": "test"}
     assert context.deployed_sandboxes[0].sandbox_mode == "container"
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_cancelled_while_its_image_is_looked_up_leaves_its_sandbox_to_teardown(monkeypatch):
+    """The lookup runs once the sandbox is recorded, so teardown still finds it."""
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(deploy_sandbox, "note_images", cancelled)
+    step = DeploySandboxTaskStep(id="s", version=1, sandbox_name="box", sandbox_mode="container",
+                                 image="example.com/box:v1", port=80)
+    context = TaskStepContext()
+
+    with patch("agent_env.providers.sandbox_providers.sandbox_provider.get_sandbox_provider",
+               return_value=_provider(on_this_machine=True)), pytest.raises(asyncio.CancelledError):
+        await step.execute(context)
+
+    assert [s.sandbox_id for s in context.deployed_sandboxes] == ["sb-1"]

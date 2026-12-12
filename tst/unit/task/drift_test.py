@@ -12,6 +12,7 @@ import pytest
 from agent_env.eval.lock import RoleModel
 from agent_env.task.drift import NOT_COMPARED, ROWS, Drift, Records, compare
 from agent_env.task.run_records import (
+    ImageRecord,
     InstalledPlugin,
     ReadRecord,
     RunIntent,
@@ -24,7 +25,7 @@ from agent_env.task.run_records import (
 from agent_env.task.store import TaskInstance
 
 RECORD_CLASSES = (RunRuntime, InstalledPlugin, RunLock, RunIntent, RoleModel, VerifierRecord, ReadRecord,
-                  SandboxRecord)
+                  SandboxRecord, ImageRecord)
 HARD, SOFT, NEVER = Drift.HARD, Drift.SOFT, Drift.NEVER
 
 
@@ -55,8 +56,11 @@ def _records(instance_id="first", epoch=0) -> Records:
              ReadRecord("agent", "solver", 2, "a2a_agent", latest=True),
              ReadRecord("artifact", "solver-image", 1, "docker_image", image_identity="registry:sha256:h1"),
              ReadRecord("artifact", "macos-15", 1, "computer")]
-    sandboxes = [SandboxRecord("env", "office", f"{instance_id}-1", "local"),
-                 SandboxRecord("agent", "solver", f"{instance_id}-2", "local")]
+    sandboxes = [SandboxRecord("env", "office", f"{instance_id}-1", "local",
+                               (ImageRecord("gateway", "gw:v1", "sha256:g", "docker"),
+                                ImageRecord("email", "mail:v1", "sha256:e", "docker"))),
+                 SandboxRecord("agent", "solver", f"{instance_id}-2", "local",
+                               (ImageRecord("agent", "solver:v1", "sha256:s", "docker"),))]
     return Records(instance_id, runtime, RunLock(epoch, intent, verifiers, reads, steps_run=["deploy", "score"],
                                                  completed=True, sandboxes=sandboxes, stage=Stage.FINISHED))
 
@@ -166,6 +170,9 @@ CASES = (
     Case("sandbox default", _set("lock.intent.sandbox_defaults.default", "modal,local"), ("default",), SOFT),
     Case("sandboxes ran on", lambda r: r.lock.sandboxes.__setitem__(1, replace(r.lock.sandboxes[1], type="modal")),
          ("agent", "solver"), NEVER),
+    Case("images ran", lambda r: r.lock.sandboxes.__setitem__(1, replace(
+        r.lock.sandboxes[1], images=(ImageRecord("agent", "solver:v1", "sha256:rebuilt", "docker"),))),
+         ("agent", "solver", "agent"), NEVER),
 )
 
 
@@ -542,6 +549,26 @@ def test_a_sandbox_a_retry_rolled_back_is_compared_by_its_kind_as_its_record_nam
 
     assert (difference.row, difference.key, difference.old, difference.new, difference.drift) == (
         "sandboxes ran on", ("env", "rolled back"), None, ("modal",), NEVER)
+
+
+def test_an_image_built_again_from_an_unchanged_context_ran_the_same_thing():
+    """Its artifact's identity, the context's hash, holds, so the new digest is evidence only."""
+    def change(records):
+        records.lock.sandboxes[1] = replace(records.lock.sandboxes[1], images=(
+            ImageRecord("agent", "solver:v1", "sha256:rebuilt", "docker"),))
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.key, d.old, d.new, d.drift) for d in comparison.differences] == [
+        ("images ran", ("agent", "solver", "agent"), ("sha256:s",), ("sha256:rebuilt",), NEVER)]
+    assert comparison.like_for_like
+
+
+def test_an_attempt_recorded_before_images_were_isnt_compared_on_them():
+    def change(records):
+        records.lock.sandboxes[:] = [replace(s, images=None) for s in records.lock.sandboxes]
+
+    assert compare(_records(), _changed(change)).differences == []
 
 
 def test_sandboxes_are_compared_by_where_each_deployment_ran_not_by_their_ids_or_their_order():
