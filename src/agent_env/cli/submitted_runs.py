@@ -19,6 +19,16 @@ from agent_env.task.task import substitute_seed_in_steps
 from agent_env.task_step.context import TaskStepContext
 
 POLL_SECONDS = 2.0
+#: How long a network outage may last before following the runs gives up.
+OUTAGE_SECONDS = 600.0
+
+
+def _network_error(e: BaseException) -> bool:
+    if isinstance(e, (ConnectionError, TimeoutError)):
+        return True
+    names = {f"{c.__module__.split('.')[0]}.{c.__name__}" for c in type(e).__mro__}
+    return bool(names & {"httpx.TransportError", "pymongo.AutoReconnect", "pymongo.ServerSelectionTimeoutError",
+                         "pymongo.NetworkTimeout"})
 
 
 @dataclass
@@ -75,8 +85,25 @@ async def _submit_and_follow(submissions, runs, step_lines, *, limit=None, **sub
 
 
 async def _follow(runner, submit, pending, runs: list[SubmittedRun], limit, step_lines) -> None:
+    failing_since = None
     while True:
-        await _poll(runner, runs, step_lines)
+        try:
+            await _poll(runner, runs, step_lines)
+        except Exception as e:
+            if not _network_error(e):
+                raise
+            now = asyncio.get_running_loop().time()
+            if failing_since is None:
+                failing_since = now
+                click.echo(click.style(f"Couldn't read the runs ({type(e).__name__}: {e}); retrying for up to "
+                                       f"{OUTAGE_SECONDS:g}s", fg="yellow"), err=True)
+            if now - failing_since >= OUTAGE_SECONDS:
+                raise
+            await asyncio.sleep(POLL_SECONDS)
+            continue
+        if failing_since is not None:
+            failing_since = None
+            click.echo(click.style("Reading the runs again", fg="yellow"), err=True)
         while pending and (limit is None or sum(not run.done for run in runs) < limit):
             tag, task, metadata, instance_id = pending.pop(0)
             handle = await submit(task.id, task.version, metadata=metadata, instance_id=instance_id)
