@@ -1218,6 +1218,7 @@
   "tst/integration/task_step/test_next_env_event_hook_local.py": 218.6,
   "tst/integration/task_step/test_prompt_agent_notifications_local.py": 121.0,
   "tst/integration/task_step/test_register_env_triggers_local.py": 188.0,
+  "tst/integration/task_step/test_server_env_clock_local.py": 110.0,
   "tst/integration/training/harness_test.py": 38.2,
   "tst/integration/training/trl_test.py": 47.7,
   "tst/integration/utils/docker/prune_test.py": 13.7,

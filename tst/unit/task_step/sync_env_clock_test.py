@@ -2,13 +2,16 @@
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
+from agent_env.a2a_agent import clock as agent_clock
 from agent_env.env.env import DeployedEnv, DeployedGatewayEnv, DeployedSandboxEnv
 from agent_env.env.gateway.constants import EXT_CLOCK_URI, WELL_KNOWN_PATH
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.task_step.task_steps import sync_env_clock as mod
 from agent_env.task_step.task_steps.sync_env_clock import SyncEnvClockTaskStep, resolve_virtual_time
+from agent_env.task_step.task_steps.teardown_sandboxes import TeardownSandboxesTaskStep
 
 T0 = "2026-01-01T00:00:00Z"
 CLOCK_URL = "http://gateway:9000/clock/time"
@@ -249,11 +252,145 @@ async def test_strict_execute_skips_websites_but_not_mcp_servers_that_do_not_fol
         await _step(tolerate_missing_sync_time=False).execute(unsynced)
 
 
+@pytest.mark.asyncio
+async def test_execute_declares_and_syncs_a_server_that_advertises_follower_fields(monkeypatch):
+    sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
+    monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: _COMPOSE_WATCH)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(environment_name="email"))
+    context = TaskStepContext(deployed_envs=[_carded(await _composed_card({"mcp-email": [_FOLLOWER_EXT]}))])
+
+    await _step().execute(context)
+
+    declared = [r for r in sent if str(r.url) == f"{_CARD}/clock/followers"]
+    synced = [r for r in sent if str(r.url).endswith("/svc/mcp-email/agentenv/ext/sync_time")]
+    assert [r.method for r in declared] == ["PUT"]
+    declaration, config = json.loads(declared[0].content), json.loads(synced[0].content)
+    assert declaration == {"name": "svc-email", "read_token": config["read_token"]} and len(config["read_token"]) > 30
+    assert config == {"env_get_time_url": CLOCK_URL, "watch_url": _COMPOSE_WATCH, "name": "svc-email",
+                      "read_token": declaration["read_token"]}
+    assert [(s["service"], s["follower"]) for s in context.metadata["clock_configurations"][0]["synced"]] == [
+        ("email", "svc-email")]
+    assert context.metadata[agent_clock.SERVER_FOLLOWING_KEY] == {
+        "e1:svc-email": {"service": "email", "env_id": "e1", "deploy_step_id": None, "follower": "svc-email"}}
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_server_and_a_website_sharing_a_name_are_declared_distinct_followers(monkeypatch):
+    sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
+    monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: _COMPOSE_WATCH)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(
+        mcp_server_envs=[SimpleNamespace(environment_name="email")], website_envs=[SimpleNamespace(environment_name="email")]))
+    context = TaskStepContext(deployed_envs=[_carded(await _composed_card(
+        {"mcp-email": [_FOLLOWER_EXT], "email": [_FOLLOWER_EXT]}))])
+
+    await _step().execute(context)
+
+    declared = [json.loads(r.content) for r in sent if str(r.url) == f"{_CARD}/clock/followers"]
+    assert [d["name"] for d in declared] == ["svc-email", "site-email"]
+    assert declared[0]["read_token"] != declared[1]["read_token"]
+    assert sorted(context.metadata[agent_clock.SERVER_FOLLOWING_KEY]) == ["e1:site-email", "e1:svc-email"]
+
+
+@pytest.mark.asyncio
+async def test_execute_syncs_a_server_without_follower_fields_the_legacy_way(monkeypatch):
+    sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
+    monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: _COMPOSE_WATCH)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(environment_name="email"))
+    context = TaskStepContext(deployed_envs=[_carded(await _composed_card({"mcp-email": [_CLOCK_EXT]}))])
+
+    await _step().execute(context)
+
+    assert not any(str(r.url).endswith("/clock/followers") for r in sent)
+    sync = [r for r in sent if str(r.url).endswith("/svc/mcp-email/agentenv/ext/sync_time")]
+    assert len(sync) == 1 and json.loads(sync[0].content) == {"env_get_time_url": CLOCK_URL}
+    assert agent_clock.SERVER_FOLLOWING_KEY not in context.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_server_without_a_compose_watch_url_is_not_declared_a_follower(monkeypatch):
+    sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
+    monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: None)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(environment_name="email"))
+    context = TaskStepContext(deployed_envs=[_carded(await _composed_card({"mcp-email": [_FOLLOWER_EXT]}))])
+
+    await _step().execute(context)
+
+    assert not any(str(r.url).endswith("/clock/followers") for r in sent)
+    assert [s["service"] for s in context.metadata["clock_configurations"][0]["synced"]] == ["email"]
+
+
+@pytest.mark.asyncio
+async def test_a_follower_capable_server_on_a_gateway_that_takes_no_followers_is_synced_by_its_time_url(monkeypatch):
+    sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
+    monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: _COMPOSE_WATCH)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(environment_name="email"))
+    card = await _composed_card({"mcp-email": [_FOLLOWER_EXT]})
+    [clock] = [e for e in card["capabilities"]["extensions"] if e["uri"] == EXT_CLOCK_URI]
+    del clock["params"]["methods"]["declare_follower"]
+    context = TaskStepContext(deployed_envs=[_carded(card)])
+
+    await _step(tolerate_missing_sync_time=False).execute(context)
+
+    assert not any(str(r.url).endswith("/clock/followers") for r in sent)
+    sync = [r for r in sent if str(r.url).endswith("/svc/mcp-email/agentenv/ext/sync_time")]
+    assert len(sync) == 1 and json.loads(sync[0].content) == {"env_get_time_url": CLOCK_URL}
+    assert [s["service"] for s in context.metadata["clock_configurations"][0]["synced"]] == ["email"]
+    assert agent_clock.SERVER_FOLLOWING_KEY not in context.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_server_follower_that_fails_after_declaring_is_retired_and_the_step_raises(monkeypatch):
+    real, sent = httpx.AsyncClient, []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append((request.method, request.url.path))
+        if request.url.path.endswith("/agentenv/ext/sync_time"):
+            return httpx.Response(500, json={"detail": "boom"})
+        return httpx.Response(200, json={"env_get_time_url": CLOCK_URL} if request.url.path.endswith("/clock/state") else {})
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: _COMPOSE_WATCH)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(environment_name="email"))
+    context = TaskStepContext(deployed_envs=[_carded(await _composed_card({"mcp-email": [_FOLLOWER_EXT]}))])
+
+    with pytest.raises(RuntimeError, match="server 'email' doesn't follow the clock of env 'e1'"):
+        await _step().execute(context)
+
+    paths = [(method, "/" + "/".join(path.split("/")[-2:])) for method, path in sent]
+    assert ("PUT", "/clock/followers") in paths and ("DELETE", "/clock/followers") in paths
+    assert agent_clock.SERVER_FOLLOWING_KEY not in context.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_retires_a_declared_server_follower(monkeypatch):
+    sent = _mock_http(monkeypatch, state={"env_get_time_url": CLOCK_URL})
+    monkeypatch.setattr(mod, "_server_watch_url", lambda deployed: _COMPOSE_WATCH)
+    monkeypatch.setattr("agent_env.env.env.Env.get", lambda *a, **k: SimpleNamespace(environment_name="email"))
+    context = TaskStepContext(deployed_envs=[_carded(await _composed_card({"mcp-email": [_FOLLOWER_EXT]}))])
+    await _step().execute(context)
+    del sent[:]
+
+    async def nothing(*a, **k):
+        return SimpleNamespace(terminated=[], failed=[])
+
+    monkeypatch.setattr("agent_env.task_step.task_steps.teardown_sandboxes.before_teardown", nothing)
+    monkeypatch.setattr("agent_env.task_step.task_steps.teardown_sandboxes.tear_down", nothing)
+    await TeardownSandboxesTaskStep(id="down", version=1, env_ids=["e1"]).execute(context)
+
+    assert [(r.method, str(r.url), json.loads(r.content)) for r in sent] == [
+        ("DELETE", f"{_CARD}/clock/followers", {"name": "svc-email"})]
+    assert context.metadata[agent_clock.SERVER_FOLLOWING_KEY] == {}
+
+
 _CLOCK_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_time", "methods": {"sync_time": {"method": "POST"}}}}
 _ZONE_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_time", "methods": {"sync_time": {"method": "POST", "request": {
     "type": "object", "properties": {"env_get_time_url": {"type": "string"}, "timezone": {"type": "string"}}, "required": ["env_get_time_url"]}}}}}
 _OLD_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_time", "methods": {"sync_time": {"method": "POST", "request": {
     "type": "object", "properties": {"env_get_time_url": {"type": "string"}}, "required": ["env_get_time_url"]}}}}}
+_FOLLOWER_EXT = {"uri": EXT_CLOCK_URI, "params": {"endpoint": "/agentenv/ext/sync_time", "methods": {"sync_time": {"method": "POST", "request": {
+    "type": "object", "properties": {"env_get_time_url": {"type": "string"}, "watch_url": {"type": "string"},
+                                     "name": {"type": "string"}, "read_token": {"type": "string"}}, "required": ["env_get_time_url"]}}}}}
+_COMPOSE_WATCH = "http://gateway:18765/clock/watch"
 # The card's address differs from the gateway URL, so a call built from the stored card is told apart from one built from /svc/... itself.
 _CARD = "https://sandbox.example/sb-1"
 
@@ -286,8 +423,6 @@ def _carded(card: dict) -> DeployedEnv:
 
 def _mock_http(monkeypatch, state: dict | None = None, set_time_status: int = 200):
     """Record every request: `/clock/state` answers `state`, `/clock/set-time` `set_time_status`, anything else an empty object."""
-    import httpx
-
     sent, real = [], httpx.AsyncClient
 
     def handle(request: httpx.Request) -> httpx.Response:
