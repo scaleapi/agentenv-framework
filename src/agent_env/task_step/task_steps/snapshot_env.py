@@ -155,6 +155,26 @@ class EnvSnapshotResult:
     total: int
 
 
+#: Where a run resumed mid-conversation names the checkpoint it goes on from (``task run --resume-from``), with the
+#: changelog files its envs held before it (conversation_checkpoint.py).
+RESUME_KEY = "conversation_resume"
+
+
+def joined_changes(metadata: dict, env_id: str) -> list[dict]:
+    """The changelog files a resumed run's envs held before it, oldest first, which its record of the run's changes
+    puts first; [] for a run that wasn't resumed."""
+    out: list[dict] = []
+    for key, files in ((metadata.get(RESUME_KEY) or {}).get("env_changes") or {}).items():
+        if key.split("@", 1)[0] == env_id:
+            out.extend(files)
+    return out
+
+
+def segment_of(metadata: dict) -> int:
+    """This run's segment: 0 for a run that wasn't resumed, else one more than the run it was resumed from."""
+    return int((metadata.get(RESUME_KEY) or {}).get("segment") or 0)
+
+
 class SnapshotEnvTaskStep(TaskStep):
     """Snapshot a deployed env's current service state into a new
     ``EnvironmentUniverseArtifact``.
@@ -412,13 +432,31 @@ class SnapshotEnvTaskStep(TaskStep):
         entry["event_count"] = event_count
 
     async def _capture_env_changes(self, entry: dict, context: TaskStepContext, env_id: str, deployed) -> None:
-        """Page the gateway's changes into a JSONL upload; fill ``entry`` with its url and attribution counts."""
+        """Page the gateway's changes into a JSONL upload; fill ``entry`` with its url and attribution counts.
+
+        In a run resumed from a conversation checkpoint, the env this run deployed holds only the changes since the
+        resume, so the changes the runs it went on from made before their checkpoints go first, as recorded at each
+        checkpoint, and every row says which run it came from (``run_segment``: 0 the first, 1 its first resume ...)."""
         method, url = _changes_route(deployed, self.gateway_url)
         headers = deployed.control_headers_for(url) if deployed is not None else None
         counts = {"change_count": 0, "attributed_count": 0, "ambiguous_count": 0}
         timeout = httpx.Timeout(_CHANGES_CAPTURE_BUDGET_SECONDS, connect=_CONNECT_TIMEOUT_SECONDS)
+        earlier = joined_changes(context.metadata, env_id)
+        segment = segment_of(context.metadata) if earlier or context.metadata.get(RESUME_KEY) else None
         tmp = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False)
         try:
+            for part in earlier:
+                data = await asyncio.to_thread(lambda u=part["object_url"]: get_config().get_object_store_at(u).get(u))
+                for line in data.decode().splitlines():
+                    if not line.strip():
+                        continue
+                    change = {**json.loads(line), "run_segment": part.get("segment", 0)}
+                    tmp.write((json.dumps(change, default=str) + "\n").encode())
+                    counts["change_count"] += 1
+                    counts["attributed_count"] += len(change.get("actors") or []) == 1
+                    counts["ambiguous_count"] += len(change.get("actors") or []) > 1
+            if earlier:
+                entry["joined_from_checkpoints"] = counts["change_count"]
             after_id, has_more = 0, True
             async with httpx.AsyncClient(timeout=timeout) as client:
                 while has_more:
@@ -427,7 +465,8 @@ class SnapshotEnvTaskStep(TaskStep):
                     response.raise_for_status()
                     page = response.json()
                     for change in page["changes"]:
-                        tmp.write((json.dumps(change, default=str) + "\n").encode())
+                        row = change if segment is None else {**change, "run_segment": segment}
+                        tmp.write((json.dumps(row, default=str) + "\n").encode())
                         counts["change_count"] += 1
                         counts["attributed_count"] += len(change["actors"]) == 1
                         counts["ambiguous_count"] += len(change["actors"]) > 1
@@ -638,6 +677,8 @@ class SnapshotEnvTaskStep(TaskStep):
         export_timeout_seconds: int = DEFAULT_EXPORT_TIMEOUT_SECONDS,
         concurrency: int = DEFAULT_EXPORT_CONCURRENCY,
         data_get_params: Optional[dict[str, dict]] = None,
+        only: Optional[set[str]] = None,
+        reuse: Optional[list] = None,
     ) -> EnvSnapshotResult:
         """Export all services via the gateway, or without one (``gateway_url`` None) through
         ``deployed``'s recorded card, into a new EnvironmentUniverseArtifact ``snapshot_id``,
@@ -646,6 +687,10 @@ class SnapshotEnvTaskStep(TaskStep):
         go to the log). A file tree with no files, an app that keeps nothing yet, is left out,
         unless every environment's is.
 
+        ``only`` exports just the services it names, and the universe takes each other service's EnvironmentArtifact
+        from ``reuse`` (by its environment_name) instead: a conversation checkpoint exports again only the services it
+        can't take unchanged from its last export. A service in neither is left out of the universe.
+
         A classmethod so callers that have no step instance can reuse it."""
         from agent_env.artifact import FileArtifact, EnvironmentArtifact, EnvironmentUniverseArtifact
         from agent_env.env import legacy_protocol
@@ -653,6 +698,11 @@ class SnapshotEnvTaskStep(TaskStep):
 
         gateway = gateway_url.rstrip("/") if gateway_url else None
         servers = cls._snapshot_servers(await legacy_protocol.backing_servers(deployed, gateway, env), env)
+        reused = []
+        if only is not None:
+            reused = [a for a in reuse or [] if a.environment_name not in only
+                      and a.environment_name in {server.environment_name for server in servers}]
+            servers = [server for server in servers if server.environment_name in only]
         services = [server.environment_name for server in servers]
         # `gateway` identifies which deployment was exported: env= alone doesn't when one env_id has several.
         logger.info(
@@ -822,6 +872,7 @@ class SnapshotEnvTaskStep(TaskStep):
                 "their state is not in the snapshot"
             )
         empty = [name for name, result in zip(services, results) if result is None and name not in no_data_plane]
+        environment_artifacts += reused
         if not environment_artifacts:
             reasons = [f"{without_data_plane} serve no v1 data plane"] if without_data_plane else []
             reasons += [f"{', '.join(map(repr, empty))} returned no files to snapshot"] if empty else []
@@ -843,7 +894,7 @@ class SnapshotEnvTaskStep(TaskStep):
             environment_universe_artifact_id=universe.id,
             environment_universe_artifact_version=universe.version,
             environments_snapshotted=[sa.environment_name for sa in environment_artifacts],
-            total=len(services),
+            total=len(services) + len(reused),
         )
 
 

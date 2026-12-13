@@ -15,7 +15,8 @@ from agent_env.bundle.requires import UnmetRequirements
 from agent_env.cli._install_prompt import offer_to_install
 from agent_env.cli.banner import print_banner
 from agent_env.cli.task._checks import runnable_task
-from agent_env.config.model import role_model_overrides
+from agent_env.config.model import ModelRole, role_model_overrides, run_model
+from agent_env.entity.pins import PINS_KEY
 from agent_env.config.runtime import GATEWAY_OVERRIDE, SERVICE_DB_OVERRIDE, WEBSITE_BROWSER_OVERRIDE
 from agent_env.cli import submitted_runs
 from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
@@ -35,6 +36,7 @@ from agent_env.task_step.context import TaskStepContext, read_dual_keyed
 from agent_env.task_step.task_steps.deploy_agent import DeployAgentTaskStep
 from agent_env.task_step.context_ops import build_context_update_ops
 from agent_env.task_step.task_steps.collect_artifacts import CollectArtifactsTaskStep
+from agent_env.task_step.task_steps import conversation_checkpoint as checkpoints
 from agent_env.task_step.task_steps.prompt_agent import is_prompt_step
 
 
@@ -411,11 +413,25 @@ def _stored(task, context: TaskStepContext) -> str:
               help="Override the env state type for deploy_env steps")
 @click.option("--env-state-instance-id", default=None, type=str,
               help="Attach env to an existing EnvStateInstance")
+@click.option("--checkpoint-turns", is_flag=True,
+              help="Have each prompt_agent step write a checkpoint at turn boundaries (each agent's session, each "
+                   "env's state and clock, the models it runs, the step's records), which --resume-from goes on from")
+@click.option("--checkpoint-interval", default=None, type=click.FloatRange(min=0),
+              help="With --checkpoint-turns, skip a turn boundary less than this many seconds after the last checkpoint "
+                   "or the start of the conversation (default 900; 0 checkpoints every turn). Each checkpoint re-exports "
+                   "the env's services whose data changed, which takes minutes on a large one")
+@click.option("--resume-from", default=None, type=str,
+              help="Go on with a conversation a run left unfinished, from its latest turn checkpoint: the checkpoint's "
+                   "checkpoint.json url, the run's context JSON or --output-dir, or its instance id. The task runs on "
+                   "fresh sandboxes, at the checkpoint's task version and the env and agent versions the run read; its "
+                   "prompt_agent step restores the envs (checking each against the checkpoint), the agents' sessions "
+                   "and its records, refuses to go on with anything it can't restore or another model, and goes on at "
+                   "the next turn; grading reads the whole conversation")
 @click.option("--keep", is_flag=True,
               help="Keep what a run deployed up when it ends, print it, and tear it down on Ctrl-C; while it holds, "
                    "another terminal can resume the run with --start-step and --context-json. Without it, each run "
                    "is torn down as it ends, as Ctrl-C mid-run always does.")
-def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, agent_model: str | None, user_model: str | None, judge_model: str | None, judge_samples: int | None, min_judge_agreement: float | None, agent_artifact_id: str | None, start_step: int, context_json: str | None, litellm_api_key: str | None, judge_litellm_api_key: str | None, apply_trajectory_filter: bool | None, a2a_agent_id: str | None, agent_sandbox: str | None, env_sandbox: str | None, gateway_env_id: str | None, service_db_env_id: str | None, website_browser_env_id: str | None, env_state_type: str | None, env_state_instance_id: str | None, keep: bool):
+def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, agent_model: str | None, user_model: str | None, judge_model: str | None, judge_samples: int | None, min_judge_agreement: float | None, agent_artifact_id: str | None, start_step: int, context_json: str | None, litellm_api_key: str | None, judge_litellm_api_key: str | None, apply_trajectory_filter: bool | None, a2a_agent_id: str | None, agent_sandbox: str | None, env_sandbox: str | None, gateway_env_id: str | None, service_db_env_id: str | None, website_browser_env_id: str | None, env_state_type: str | None, env_state_instance_id: str | None, checkpoint_turns: bool, checkpoint_interval: float | None, resume_from: str | None, keep: bool):
     """Run a task through the configured [runner] and follow it.
 
     Each run's sandboxes are torn down as it ends, passed or failed; its instance and context JSON stay.
@@ -423,6 +439,18 @@ def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, 
     and exits 130 (143 for SIGTERM); a second one stops waiting."""
     if k < 1:
         raise click.BadParameter("must be at least 1", param_hint="'--k'")
+    resumed = None
+    if resume_from:
+        if k != 1:
+            raise click.BadParameter("a resume goes on with one run", param_hint="'--k'")
+        if start_step:
+            raise click.BadParameter("a resume runs the task from its first step on fresh sandboxes",
+                                     param_hint="'--start-step'")
+        if context_json:
+            raise click.BadParameter("a resume starts from the checkpoint, not a context", param_hint="'--context-json'")
+        resumed = _checkpoint_to_resume(resume_from, task_id, task_version, agent_model)
+        task_version = resumed["task_version"]
+        agent_model = resumed["agent_model"]
 
     if output_dir is None:
         output_dir = f"/tmp/taskid={fs_safe(task_id)}-run{uuid4().hex[:6]}"
@@ -461,6 +489,20 @@ def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, 
         initial_context.metadata.setdefault("user_overrides", {})[SERVICE_DB_OVERRIDE] = service_db_env_id
     if website_browser_env_id:
         initial_context.metadata.setdefault("user_overrides", {})[WEBSITE_BROWSER_OVERRIDE] = website_browser_env_id
+    if resumed is not None:
+        overrides = initial_context.metadata.setdefault("user_overrides", {})
+        for key, value in resumed["user_overrides"].items():   # the dead run's, unless this command sets one
+            overrides.setdefault(key, value)
+        _check_resumed_models(resumed, overrides)
+        if resumed.get("seed") is not None:
+            initial_context.metadata.setdefault("seed", resumed["seed"])
+        initial_context.metadata[checkpoints.RESUME_KEY] = resumed["resume"]
+        click.echo(f"Resuming {resumed['resume']['step_id']} after turn {resumed['resume']['turn']} from "
+                   f"{resumed['resume']['checkpoint_url']}")
+    if checkpoint_turns:
+        initial_context.metadata.setdefault("user_overrides", {})[checkpoints.CHECKPOINT_OVERRIDE] = True
+    if checkpoint_interval is not None:
+        initial_context.metadata.setdefault("user_overrides", {})[checkpoints.INTERVAL_OVERRIDE] = checkpoint_interval
     initial_context.metadata["start_step"] = start_step
     initial_context.metadata[KEEP_KEY] = keep
     initial_context.metadata["task_id"] = task_id
@@ -468,6 +510,9 @@ def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, 
     click.echo(f"Fetching task: id={task_id} version={task_version or 'latest'}...")
     task = _runnable(task_id, task_version, initial_context.metadata)
     click.echo(f"Found task: id={task.id} version={task.version} steps={len(task.steps)}")
+    initial_context.metadata["task_version"] = task.version
+    if resumed is not None:
+        _check_resumable(task, resumed["resume"]["step_id"])
 
     print_banner()
 
@@ -510,6 +555,78 @@ def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, 
         raise SystemExit(128 + interrupted)
     if completed < k or unexported:
         raise SystemExit(1)
+
+
+def _checkpoint_to_resume(reference: str, task_id: str, task_version: int | None, agent_model: str | None) -> dict:
+    """What a resume from the checkpoint ``reference`` names runs with: the checkpoint, the task version it was written
+    under and the dead run's solver model override (refusing another version, or a solver model other than the one
+    the conversation ran), its overrides, with the entity versions it read pinned, and its seed."""
+    try:
+        url = checkpoints.resolve(reference)
+        record = checkpoints.read_json(url)
+    except checkpoints.CheckpointNotFound as e:
+        raise click.ClickException(str(e)) from None
+    if record.get("format") != checkpoints.FORMAT:
+        raise click.ClickException(f"{url} is not a conversation checkpoint this agent-env reads "
+                                   f"({record.get('format')!r}, not {checkpoints.FORMAT!r})")
+    if record.get("task_id") and record["task_id"] != task_id:
+        raise click.ClickException(f"the checkpoint is of task {record['task_id']!r}, not {task_id!r}")
+    version = record.get("task_version")
+    if task_version is not None and version is not None and task_version != version:
+        raise click.ClickException(f"the checkpoint was written by version {version} of the task; a resume runs that "
+                                   f"version, not {task_version}")
+    solver = ((record.get("models") or {}).get("solver") or {}).get("model")
+    if agent_model and agent_model != (solver or record.get("agent_model")):
+        raise click.ClickException(f"the conversation's solver ran {solver or record.get('agent_model')!r}; a resume "
+                                   f"can't go on with {agent_model!r}")
+    overrides = checkpoints.inherited_overrides(record)
+    pins = copy.deepcopy(overrides.get(PINS_KEY) or {})
+    for pinned_kind, versions in (record.get("pins") or {}).items():
+        for entity_id, entity_version in versions.items():
+            pins.setdefault(pinned_kind, {}).setdefault(entity_id, entity_version)
+    if pins:
+        overrides[PINS_KEY] = pins
+    metadata = (record.get("context") or {}).get("metadata") or {}
+    return {
+        "task_version": task_version if task_version is not None else version,
+        "agent_model": agent_model or record.get("agent_model"),
+        "models": record.get("models") or {},
+        "user_overrides": overrides,
+        "seed": metadata.get("seed"),
+        "resume": {"checkpoint_url": url, "step_id": record["step_id"], "turn": record["turn"],
+                   "from_instance_id": record.get("instance_id"), "segment": int(record.get("segment") or 0) + 1,
+                   "env_changes": record.get("env_changes_segments") or {}},
+    }
+
+
+def _check_resumed_models(resumed: dict, overrides: dict) -> None:
+    """Refuse a resume whose user sim would run another model than the conversation's did; the step checks every
+    setting again once it knows what each agent runs."""
+    before = ((resumed.get("models") or {}).get("user_sim") or {}).get("model")
+    now = run_model(ModelRole.USER_SIMULATOR, overrides)
+    if before and now and before != now:
+        raise click.ClickException(f"the conversation's user sim ran {before!r}; a resume can't go on with {now!r}")
+
+
+#: Steps whose state a checkpoint can't keep, so a task that runs one isn't resumed.
+_UNRESUMABLE_STEPS = frozenset({"register_env_triggers", "register_agent_triggers"})
+
+
+def _check_resumable(task, step_id: str) -> None:
+    """Refuse a resume of a task whose checkpointed step isn't a step of it, follows another prompting step (a resume
+    runs every step before it again, and an earlier conversation would be had a second time), or that registers
+    triggers, which would start over and fire again."""
+    ids = [step.id for step in task.steps]
+    if step_id not in ids:
+        raise click.ClickException(f"task {task.id} v{task.version} has no step {step_id!r} to resume")
+    earlier = [step.id for step in task.steps[:ids.index(step_id)] if is_prompt_step(step)]
+    if earlier:
+        raise click.ClickException(f"step {step_id!r} follows prompting step(s) {earlier}, which a resume would run "
+                                   "again; only a task's first conversation can be resumed")
+    triggers = [step.id for step in task.steps if step.type in _UNRESUMABLE_STEPS]
+    if triggers:
+        raise click.ClickException(f"task {task.id} v{task.version} registers triggers ({triggers}), whose state a "
+                                   "checkpoint can't keep: resumed, they would start over and fire again")
 
 
 def _echo_usage(runs, k: int) -> None:

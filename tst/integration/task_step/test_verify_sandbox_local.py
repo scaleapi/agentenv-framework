@@ -23,6 +23,7 @@ from agent_env.artifact.store import reset_artifact_store
 from agent_env.config import configure, get_config, reset_config
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox, LocalSandboxProvider
 from agent_env.task import Task
+from agent_env.task.record_writer import flush_run_records
 from agent_env.task_step.context import DeployedAgent, DeployedSandbox, TaskStepContext
 from agent_env.task_step.task_steps.collect_artifacts import CollectArtifactsTaskStep
 from agent_env.task_step.task_steps.deploy_sandbox import DeploySandboxTaskStep
@@ -152,6 +153,30 @@ async def test_each_verifier_of_a_run_leaves_its_named_grade_on_the_stored_run(l
     assert grades["overall"]["verifier_settings"] == {
         "scoring_rules": 1, "verifier_ids": ["hello", "control"], "score_aggregator": "weighted_average"}
     assert ctx.metadata["verifications"]["overall"]["score"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_a_run_records_the_sandbox_its_deploy_ran_on_as_evidence(local_backends):
+    tmp_path, _ = local_backends
+    suffix = uuid.uuid4().hex[:8]
+    universe = _greeting_universe(tmp_path / "greeting", suffix)
+    task = Task.put(id=f"evidence-{suffix}", steps=[
+        DeploySandboxTaskStep(id="deploy", version=None, sandbox_name="box", sandbox_mode="vm", sandbox_type="local"),
+        LoadArtifactTaskStep(
+            id="load", version=None, artifact_id=universe.id, sandbox_name="box", destination_path="/app/greeting",
+        ),
+        _verify("hello", "hello", "python3 check.py"),
+    ])
+
+    ctx = await task.run()
+
+    assert flush_run_records(10)
+    instance = Task.get_instance(ctx.instance_id)
+    [runtime], [lock] = instance.runtimes, instance.run_locks
+    (deployed,) = ctx.deployed_sandboxes
+    assert [(s.kind, s.name, s.sandbox_id, s.type) for s in lock.sandboxes] == [
+        ("sandbox", "box", deployed.sandbox_id, "local")]
+    assert "local" in runtime.types["sandbox_providers"]
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ a VM resolves them only as it writes the compose file, and no error or log holds
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from types import SimpleNamespace
@@ -15,7 +16,9 @@ import yaml
 from agent_env.artifact import Artifact, DockerImageArtifact
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
+from agent_env.env.env import Env
 from agent_env.env.envs.mcp_server import MCPServerEnv
+from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.gateway import GatewayMode
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider, _gateway_topology
 from agent_env.providers.env_state import DatabaseStateProvider
@@ -37,6 +40,16 @@ def _tickets(**overrides) -> MCPServerEnv:
     fields = dict(id="tickets", version=1, docker_image_artifact=IMAGE, environment_name="tickets", settings=SETTINGS,
                   secret_settings=["TICKETS_API_KEY"])
     return MCPServerEnv(**{**fields, **overrides})
+
+
+def _without_settings(name: str) -> MCPServerEnv:
+    image = DockerImageArtifact(id=f"{name}-image", description="d", image_name=f"{name}-server",
+                                tar_gz_object_url=f"s3://bucket/{name}.tar.gz")
+    return MCPServerEnv(id=name, version=1, docker_image_artifact=image, environment_name=name)
+
+
+def _suite(*servers: MCPServerEnv) -> MultiEnv:
+    return MultiEnv(id="suite", version=1, mcp_server_envs=list(servers))
 
 
 def test_an_mcp_server_env_keeps_its_settings_as_references_in_its_record_and_its_env_toml(monkeypatch):
@@ -114,7 +127,7 @@ def local_vm(monkeypatch, tmp_path):
     return SimpleNamespace(sandbox=sandbox, argvs=argvs, compose=tmp_path / "docker-compose.yml")
 
 
-async def _deploy_on_a_vm(env: MCPServerEnv, sandbox: LocalSandbox, website_browser: MCPServerEnv | None = None) -> None:
+async def _deploy_on_a_vm(env: Env, sandbox: LocalSandbox, website_browser: MCPServerEnv | None = None) -> None:
     """The gateway's VM deploy of ``env`` on ``sandbox``, up to compose up."""
     gp = EnvironmentGatewayProvider()
     gp._state_provider = MagicMock(spec=DatabaseStateProvider, prepare=AsyncMock())
@@ -131,21 +144,30 @@ async def _deploy_on_a_vm(env: MCPServerEnv, sandbox: LocalSandbox, website_brow
                 disk_size_gb=10, website_browser=website_browser)
 
 
+@pytest.mark.parametrize(("deployed", "servers"), [
+    (_tickets, {"tickets"}),
+    (lambda: _suite(_tickets(), _without_settings("notes")), {"tickets", "notes"}),
+    (lambda: _suite(_without_settings("notes"), _tickets(), _without_settings("files")), {"notes", "tickets", "files"}),
+    (lambda: _suite(_without_settings("notes"), _tickets()), {"notes", "tickets"}),
+], ids=["mcp-server", "multi-env-first", "multi-env-middle", "multi-env-last"])
 @pytest.mark.asyncio
 async def test_a_vm_gateway_writes_each_setting_resolved_into_its_servers_environment_and_logs_no_secret(
-        monkeypatch, caplog, local_vm):
+        monkeypatch, caplog, local_vm, deployed, servers):
     get_config().set_secret_store(LocalSecretStore({"tickets-api-key": SECRET}, use_env=False))
     monkeypatch.setenv("TICKETS_REGION", f"eu-{MARK}")
     caplog.set_level(logging.DEBUG)
 
-    await _deploy_on_a_vm(_tickets(), local_vm.sandbox)
+    await _deploy_on_a_vm(deployed(), local_vm.sandbox)
 
     services = yaml.safe_load(local_vm.compose.read_text())["services"]
+    assert servers <= set(services)
     environment = dict(item.split("=", 1) for item in services["tickets"]["environment"])
     # Compose reads $$ as a $ and interpolates no other.
     assert {name: environment[name].replace("$$", "$") for name in SETTINGS} == {
         "TICKETS_API_KEY": SECRET, "TICKETS_REGION": f"eu-{MARK}", "TICKETS_PAGE_SIZE": "50", "TICKETS_DRY_RUN": "true"}
     assert "$" not in environment["TICKETS_API_KEY"].replace("$$", "")
+    dumped = {name: json.dumps(service) for name, service in services.items() if name != "tickets"}
+    assert not [name for name, text in dumped.items() if "TICKETS_" in text or MARK in text]
     assert "TICKETS_" not in caplog.text and MARK not in caplog.text and "LocalSandbox exec" in caplog.text
     assert local_vm.argvs and not any(MARK in arg for argv in local_vm.argvs for arg in argv)
 

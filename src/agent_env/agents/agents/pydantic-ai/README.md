@@ -12,9 +12,11 @@ capability, the coding tools CLAI is built on (`shell`, `read_file`, `write_file
 `delegate_task`), working in a `LocalWorkspace` on the workspace. Its shell commands get only `PATH`, `HOME` and the
 locale from the agent's environment, never the model key, and the harness keeps their logs under
 `.pydantic-ai-harness/` in the workspace, with a `.gitignore` of its own. The agent runs in a sandbox of its own, so the file tools
-are not confined to the workspace and reach the files attached outside it. Pydantic AI's own A2A server
-(`Agent.to_a2a`) is not used: it speaks plain A2A, while agent-env needs the protocol's extensions, which the framework
-serves.
+are not confined to the workspace and reach the files attached outside it. `Coder` cuts a tool's result to 64,000
+characters; the agent has it measure each file in a result by a short mark rather than its base64, so an image an MCP
+tool or `read_file` returns, a screenshot say, reaches the model as an image while text is still cut. Pydantic AI's own
+A2A server (`Agent.to_a2a`) is not used: it speaks plain A2A, while agent-env needs the protocol's extensions, which the
+framework serves.
 
 The model is called through the `[model]` endpoint as an OpenAI-compatible one, `<base>/chat/completions`, with
 `LITELLM_EXTRA_HEADERS` sent on every call but kept out of the persisted messages, which a snapshot uploads. The model

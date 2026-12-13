@@ -95,9 +95,9 @@ _BOOTED_WITHIN_SECONDS = 900
 _RUNNING = re.compile(r"success: (\S+) entered RUNNING")
 _PROGRAM = re.compile(r"^\[program:([^\]]+)\]", re.MULTILINE)
 _PRINTED_CHARS = 200  # of what docker printed in place of a manifest, in the error
-# What a registry answers when it rate-limits a request: ECR Public's 429, and the toomanyrequests error code GHCR and
-# Docker Hub send.
-_RATE_LIMITED = re.compile(r"429 Too Many Requests|toomanyrequests", re.IGNORECASE)
+# What a registry answers when it rate-limits a request: ECR Public's 429, the toomanyrequests error code GHCR and
+# Docker Hub send, and mirror.gcr.io's per-minute quota error.
+_RATE_LIMITED = re.compile(r"429 Too Many Requests|toomanyrequests|Quota exceeded for quota metric", re.IGNORECASE)
 # What pip in an agent image's build answers for the agentenv-framework-protocol its release published moments earlier,
 # until PyPI's index, which a CDN caches, lists it: pinned (an agent's), or a floor it names (the browser's recorder).
 _NOT_YET_SERVED = re.compile(r"No matching distribution found for agentenv-framework-protocol(\[[^\]]*\])?(==|>=)")

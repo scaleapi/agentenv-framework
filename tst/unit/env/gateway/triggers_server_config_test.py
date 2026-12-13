@@ -92,12 +92,12 @@ async def _settled(engine: TriggerEngine) -> None:
         await asyncio.sleep(0.01)
 
 
-def _servers(event: dict) -> list[dict]:
+def _server_outcomes(event: dict) -> list[dict]:
     return event["detail"]["servers"] if event["kind"] == "action_ok" else event["servers"]
 
 
 def _outcomes(event: dict) -> list[tuple]:
-    return [(s["service"], s["outcome"], s.get("reason")) for s in _servers(event)]
+    return [(s["service"], s["outcome"], s.get("reason")) for s in _server_outcomes(event)]
 
 
 def _logged(tmp_path) -> list[dict]:
@@ -187,15 +187,12 @@ async def test_a_server_whose_card_is_malformed_fails_while_the_broadcast_reache
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("service, website, card", [("notes", False, _card()), ("browser", False, None),
-                                                    ("shop", True, _card())],
-                         ids=["unadvertised", "no-card", "website"])
+@pytest.mark.parametrize("service, card", [("notes", _card()), ("browser", None)], ids=["unadvertised", "no-card"])
 @pytest.mark.parametrize("tolerate", [False, True])
 async def test_a_named_server_that_cannot_take_it_fails_the_action_unless_tolerated(tmp_path, monkeypatch, service,
-                                                                                     website, card, tolerate):
+                                                                                     card, tolerate):
     servers = _Servers(monkeypatch, {service: card})
-    gw = _gateway(tmp_path, monkeypatch, {service if website else f"mcp-{service}": service},
-                  websites=(service,) if website else ())
+    gw = _gateway(tmp_path, monkeypatch, {f"mcp-{service}": service})
     gw._trigger_engine.register(_on_save(_config(service, tolerate_unadvertised=tolerate)))
 
     [event] = await _fire(gw)
@@ -223,8 +220,8 @@ async def test_a_website_s_outcome_marks_it_a_website_whatever_the_outcome(tmp_p
     [event] = await _fire(gw)
 
     assert event["kind"] == kind
-    assert _servers(event) == [{"service": "shop", "website": True, **outcome}]
-    assert [logged["servers"] for logged in _logged(tmp_path)] == [_servers(event)]
+    assert _server_outcomes(event) == [{"service": "shop", "website": True, **outcome}]
+    assert [logged["servers"] for logged in _logged(tmp_path)] == [_server_outcomes(event)]
 
 
 @pytest.mark.asyncio
