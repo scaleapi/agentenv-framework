@@ -51,6 +51,7 @@ from agent_env.task_step.usage import StepUsage
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
+from agent_env.task_step.runtime_limit import ACTIVE_PROMPT_RUNTIME, PromptRuntime, RuntimeLimitExceeded, validate_runtime_limit
 from agent_env.task_step.task_steps import conversation_checkpoint as checkpoints
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, labels_zone, next_message, take_due
 from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
@@ -187,8 +188,9 @@ class PromptAgentTaskStep(TaskStep):
     # user_a2a_url stays the task's: setting it is also what tells a human counterpart from a simulator.
     field_scopes = {**TaskStep.field_scopes, **dict.fromkeys(
         ("model", "model_params", "effort", "max_thinking_tokens", "max_output_tokens", "harness", "user_model",
-         "trajectory_output_prefix"),
+         "trajectory_output_prefix", "runtime_limit_seconds"),
         FieldScope.USER)}
+    RUNTIME_LIMIT_SUPPORTED: ClassVar[bool] = True
     DEFAULT_PROMPT_TIMEOUT_SECONDS: ClassVar[int] = 600
     DEFAULT_POLL_INTERVAL_SECONDS: ClassVar[int] = 2
     # Whether this step type applies user_sim_gate. None: it does when it keeps prompt_agent's conversation; a
@@ -240,6 +242,7 @@ class PromptAgentTaskStep(TaskStep):
         post_turn_hooks: Optional[list[dict]] = None,
         user_sim_gate: Optional[UserSimGate | dict] = None,
         checkpoint_turns: Optional[bool] = None,
+        runtime_limit_seconds: Optional[int] = None,
     ):
         # `prompt` is the legacy text-only field; `parts` is the multimodal
         # form that's the authoritative A2A wire shape. Exactly one must be set:
@@ -267,6 +270,8 @@ class PromptAgentTaskStep(TaskStep):
         self.prompt = prompt
         self.parts = parts
         self.agent_name = agent_name or TaskStep.DEFAULT_AGENT_NAME
+        validate_runtime_limit(runtime_limit_seconds)
+        self.runtime_limit_seconds = runtime_limit_seconds
         self.timeout_seconds = timeout_seconds
         self.trajectory_output_prefix = trajectory_output_prefix
         self.model = model
@@ -337,6 +342,8 @@ class PromptAgentTaskStep(TaskStep):
         base["prompt"] = self.prompt
         base["parts"] = self.parts
         base["agent_name"] = self.agent_name
+        if self.runtime_limit_seconds is not None:
+            base["runtime_limit_seconds"] = self.runtime_limit_seconds
         base["timeout_seconds"] = self.timeout_seconds
         base["trajectory_output_prefix"] = self.trajectory_output_prefix
         base["model"] = self.model
@@ -380,6 +387,7 @@ class PromptAgentTaskStep(TaskStep):
             prompt_id=data.get("prompt_id"),
             agent_name=data.get("agent_name"),
             timeout_seconds=data.get("timeout_seconds", cls.DEFAULT_PROMPT_TIMEOUT_SECONDS),
+            runtime_limit_seconds=data.get("runtime_limit_seconds"),
             trajectory_output_prefix=data.get("trajectory_output_prefix"),
             model=data.get("model"),
             model_params=data.get("model_params"),
@@ -517,8 +525,27 @@ class PromptAgentTaskStep(TaskStep):
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
         # A changelog staged on the agent moves into the store while it works, and the rest when it is done.
+        limit = self.step_param_overrides(context).get("runtime_limit_seconds", self.runtime_limit_seconds)
+        validate_runtime_limit(limit)
         async with draining(staged_changelogs(context.metadata, agent_name=self.agent_name)):
-            return await self._execute(context)
+            if limit is None:
+                return await self._execute(context)
+            resumed = await self._resume_record(context)
+            saved_deadline = (((resumed or {}).get("context") or {}).get("metadata") or {}).get(
+                "prompt_runtime_deadlines", {}).get(self.id)
+            runtime = PromptRuntime.start(context.instance_id, self.id, limit, saved_deadline=saved_deadline)
+            context.metadata.setdefault("prompt_runtime_deadlines", {})[self.id] = runtime.deadline
+            timeout = asyncio.timeout(runtime.remaining())
+            token = ACTIVE_PROMPT_RUNTIME.set(runtime)
+            try:
+                async with timeout:
+                    return await self._execute(context)
+            except TimeoutError as exc:
+                if timeout.expired():
+                    raise RuntimeLimitExceeded("Solver runtime limit exhausted") from exc
+                raise
+            finally:
+                ACTIVE_PROMPT_RUNTIME.reset(token)
 
     async def _execute(self, context: TaskStepContext) -> TaskStepContext:
         # Refused here (always_on has its own), so a bad setting leaves no conversation, capture or model call.
@@ -611,6 +638,7 @@ class PromptAgentTaskStep(TaskStep):
         max_thinking_tokens = overrides.get("agent_max_thinking_tokens") or self.max_thinking_tokens
         max_output_tokens = overrides.get("agent_max_output_tokens") or self.max_output_tokens
         context_window = overrides.get("agent_context_window") or self.context_window
+        runtime = ACTIVE_PROMPT_RUNTIME.get()
         max_turns = overrides.get("agent_max_turns") or self.max_turns
 
         card = agent.a2a_card or {}
@@ -626,12 +654,16 @@ class PromptAgentTaskStep(TaskStep):
             **A2AAgent.tool_settings(card),
         }
         desired_config = {k: v for k, v in desired_config.items() if v is not None}
+        if runtime is not None:
+            desired_config.update(max_turns=None, timeout_seconds=runtime.timeout_seconds())
         if context_window is None and "context_window" in A2AAgent.nullable_config_fields(card):
             desired_config["context_window"] = None
         model_params = get_config().get_model_params(self.model_params)
         if model_params:
             desired_config["model_params"] = model_params
         negotiated = A2AAgent.negotiate_agent_config(card, desired_config)
+        if runtime is not None and (negotiated is None or not {"max_turns", "timeout_seconds"} <= negotiated.fields.keys()):
+            raise ValueError("runtime_limit_seconds needs an agent accepting max_turns and timeout_seconds")
         if negotiated:
             await protocol.post_agent_config(target_url + negotiated.endpoint, negotiated.fields,
                                              headers=agent.control_headers)
@@ -871,12 +903,20 @@ class PromptAgentTaskStep(TaskStep):
 
                 following = live_turns.following(target_a2a_task_id) if live_turns is not None else nullcontext(None)
                 async with following as live_turn:
+                    turn_timeout = self.timeout_seconds
+                    if runtime is not None:
+                        turn_timeout = runtime.timeout_seconds()
+                        await protocol.post_agent_config(
+                            target_url + negotiated.endpoint,
+                            {"max_turns": None, "timeout_seconds": turn_timeout}, headers=agent.control_headers,
+                        )
                     try:
                         agent_turn = await send_and_wait(
                             target_url, current_user_parts, agent=agent, message_id=target_a2a_task_id,
-                            context_id=solver_context_id, timeout_seconds=self.timeout_seconds,
+                            context_id=solver_context_id, timeout_seconds=turn_timeout,
                             poll_interval_seconds=self.poll_interval_seconds, before_send=record_turn,
                             on_sent=live_turn.follow if live_turn else None,
+                            **({"cancel_on_cancel": True} if runtime is not None else {}),
                         )
                     except _ConversationClosed:
                         if turn == 0:
@@ -1539,6 +1579,7 @@ class _UserSide:
                 agent=self._user_sim if self._user_sim.sandbox_id else None,
                 message_id=message_id, context_id=self._conversation_id,
                 timeout_seconds=step.user_agent_timeout_seconds, poll_interval_seconds=step.poll_interval_seconds,
+                **({"cancel_on_cancel": True} if ACTIVE_PROMPT_RUNTIME.get() is not None else {}),
             )
         except asyncio.CancelledError:
             self._cut_off()
@@ -1655,6 +1696,7 @@ class _UserSide:
                 shareable=self._shareable, message_id=user_a2a_task_id, context_id=self._conversation_id,
                 timeout_seconds=step.user_agent_timeout_seconds,
                 poll_interval_seconds=step.poll_interval_seconds,
+                **({"cancel_on_cancel": True} if ACTIVE_PROMPT_RUNTIME.get() is not None else {}),
             )
         except asyncio.CancelledError:
             self._cut_off()

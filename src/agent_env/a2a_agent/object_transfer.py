@@ -409,6 +409,7 @@ async def send_and_wait(
     before_send: Callable[[], None] | None = None,
     on_sent: Callable[[str], None] | None = None,
     shareable: Collection[str] | None = None,
+    cancel_on_cancel: bool = False,
 ) -> AgentTurn:
     """Send ``parts`` to the A2A peer at ``a2a_url`` and wait for its task to end, returning the turn with its
     reply and the reply's usage. A peer that is an ``agent`` agent-env deployed is sent each file part a configured store
@@ -434,6 +435,7 @@ async def send_and_wait(
         task = await protocol.poll_a2a_task(
             a2a_url, task_id, timeout_seconds, poll_interval_seconds,
             sandbox_id=agent.sandbox_id if agent is not None else None,
+            **({"cancel_on_cancel": True} if cancel_on_cancel else {}),
         )
     message = (task.get("status") or {}).get("message") or {}
     return AgentTurn(task_id=task_id, task=task, reply=protocol.TerminalResponse.from_message(message))
