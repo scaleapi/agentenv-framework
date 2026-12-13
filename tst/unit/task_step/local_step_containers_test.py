@@ -32,6 +32,11 @@ SANDBOX_ID = "local-ab12cd34"
 HOST_PORT = 50123
 
 
+def _staged() -> AsyncMock:
+    """A context universe's staging, done, with the universe it staged."""
+    return AsyncMock(return_value=types.SimpleNamespace(id="u", version=1))
+
+
 class _RecordingSandbox(LocalSandbox):
     host_ips = ("127.0.0.1",)
 
@@ -86,7 +91,7 @@ def test_only_a_shared_host_scopes_names(tmp_path):
 async def test_a_step_container_on_a_local_sandbox_is_the_sandboxs_own(tmp_path, monkeypatch):
     sandbox = _RecordingSandbox(tmp_path)
     context = _on(monkeypatch, sandbox)
-    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", AsyncMock())
+    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", _staged())
 
     context = await RunDockerContainerTaskStep(
         id="box", version=None, sandbox_name="h", docker_context_artifact_id="u", docker_context_artifact_version=1,
@@ -107,7 +112,7 @@ async def test_a_step_container_on_a_local_sandbox_is_the_sandboxs_own(tmp_path,
 async def test_a_tag_and_a_container_network_named_by_the_step_are_the_sandboxs_own(tmp_path, monkeypatch):
     sandbox = _RecordingSandbox(tmp_path)
     context = _on(monkeypatch, sandbox)
-    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", AsyncMock())
+    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", _staged())
 
     await RunDockerContainerTaskStep(
         id="box", version=None, sandbox_name="h", docker_context_artifact_id="u", docker_context_artifact_version=1,
@@ -126,7 +131,7 @@ async def test_a_dockerfile_path_and_container_name_holding_shell_syntax_run_not
 ):
     sandbox = _RecordingSandbox(tmp_path)
     context = _on(monkeypatch, sandbox)
-    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", AsyncMock())
+    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", _staged())
 
     await RunDockerContainerTaskStep(
         id="box", version=None, sandbox_name="h", docker_context_artifact_id="u", docker_context_artifact_version=1,
@@ -151,7 +156,7 @@ async def test_a_build_falls_back_to_amd64_only_for_a_base_image_without_this_pl
 ):
     sandbox = _RecordingSandbox(tmp_path, build_error=error)
     context = _on(monkeypatch, sandbox)
-    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", AsyncMock())
+    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", _staged())
     step = RunDockerContainerTaskStep(id="box", version=None, sandbox_name="h", docker_context_artifact_id="u",
                                       docker_context_artifact_version=1)
 

@@ -15,7 +15,7 @@ import pytest
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.providers.sandbox_providers import modal_image_build, modal_sandbox
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
-from agent_env.providers.sandbox_providers.sandbox import ImageSource, RanImage
+from agent_env.providers.sandbox_providers.sandbox import RanImage
 
 SERVER = {"Dockerfile": "FROM python:3.12\nCOPY . /app\n", "src/app.py": "print(1)\n", ".dockerignore": "*.log\n",
           "debug.log": "noise"}
@@ -305,7 +305,7 @@ async def test_a_container_keeps_the_id_of_the_image_it_booted_from_as_built_for
         fake.aio.side_effect = create
         sandbox = await provider.create_container(image_name=image.image_name, port=8000, env={})
 
-    assert sandbox.booted_image == RanImage(image.image_name, "im-2" if lost else "im-1", ImageSource.MODAL)
+    assert sandbox.booted_image == RanImage(image.image_name, "im-2" if lost else "im-1", "modal")
 
 
 @pytest.mark.asyncio

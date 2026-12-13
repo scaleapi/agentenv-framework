@@ -24,8 +24,9 @@ another provider is soft: an override, by the override row, and the specs the co
 The digests of the images each deployment's containers ran are evidence too. A digest's change is never drift where what
 ran is fixed by what another row compares, an artifact's identity the same in both attempts or a pinned reference, as an
 unchanged context built again ran the same thing; it's soft where nothing fixes it, as a tag that moved. Digests from
-different sources, a Docker daemon's id and Modal's, don't compare, nor does a deployment's image one attempt noted none
-for, as a resume doesn't for what the attempt it resumed deployed.
+different sources, a Docker daemon's id and Modal's, or two Docker image stores', don't compare, nor does a deployment's
+image one attempt noted none for, as a resume doesn't for what the attempt it resumed deployed. A deployment a retry
+rolled back is the sandboxes row's alone.
 
 What a row can't compare it says why in the comparison's ``not_compared``.
 
@@ -136,23 +137,23 @@ class Records:
 
     @cached_property
     def images(self) -> Optional[dict[Key, tuple[ImageRecord, ...]]]:
-        """The images each deployment's containers ran, by its kind, name and container, a deployment a retry rolled
-        back by its kind alone, as one container may run on several sandboxes; None when the attempt doesn't record
-        them, as one recorded before images were."""
+        """The images each deployment's containers ran, by its kind, name and container, as one container may run on
+        several sandboxes, as a judge's agent does once a sample; not a deployment a retry rolled back, whose sandboxes
+        the sandboxes row reports. None when the attempt doesn't record them, as one recorded before images were."""
         sandboxes = self.lock.sandboxes
         if sandboxes is None or any(sandbox.images is None for sandbox in sandboxes):
             return None
         found: dict[Key, list[ImageRecord]] = {}
         for sandbox in sandboxes:
-            for image in sandbox.images or ():
-                found.setdefault((sandbox.kind, sandbox.name or "rolled back", image.service), []).append(image)
+            for image in sandbox.images if sandbox.name is not None else ():
+                found.setdefault((sandbox.kind, sandbox.name, image.service), []).append(image)
         return {key: tuple(images) for key, images in found.items()}
 
     @cached_property
     def unnoted(self) -> frozenset[Key]:
         """The deployments, by kind and name, with a sandbox the attempt noted no image on."""
-        return frozenset((sandbox.kind, sandbox.name or "rolled back") for sandbox in self.lock.sandboxes or ()
-                         if sandbox.images == ())
+        return frozenset((sandbox.kind, sandbox.name) for sandbox in self.lock.sandboxes or ()
+                         if sandbox.name is not None and sandbox.images == ())
 
     @cached_property
     def formats_read(self) -> dict[str, tuple[str, ...]]:
@@ -386,10 +387,11 @@ def _sandboxes(records: Records) -> Optional[dict[Key, Any]]:
 
 
 def _images(records: Records) -> Optional[dict[Key, Any]]:
-    """The digests of the images each deployment's containers ran (``Records.images``), sorted."""
+    """The digests of the images each deployment's containers ran (``Records.images``), each once, sorted: how many
+    sandboxes ran one is the sandboxes row's to report."""
     if records.images is None:
         return None
-    return {key: tuple(sorted(image.digest or "-" for image in images)) for key, images in records.images.items()}
+    return {key: tuple(sorted({image.digest or "-" for image in images})) for key, images in records.images.items()}
 
 
 def _images_unknown(key: Key, a: Records, b: Records) -> Optional[str]:
@@ -399,12 +401,12 @@ def _images_unknown(key: Key, a: Records, b: Records) -> Optional[str]:
     if (ran[0] is None) != (ran[1] is None):
         other = a if ran[0] is None else b
         if key[:2] in other.unnoted:
-            return (f"{other.where} noted no image on that deployment's sandbox, as a resume doesn't on one the attempt "
-                    "it resumed deployed")
+            return (f"{other.where} noted no image on a sandbox of that deployment, as a resume doesn't on what the "
+                    "attempt it resumed deployed, nor a deploy path that notes none")
         return None
     if ran[0] and ran[1] and _sources(ran[0]) != _sources(ran[1]):
-        return ("the attempts name its digest from different sources (a Docker daemon's id, a pinned reference's "
-                "digest, Modal's id, or none), which don't compare")
+        return ("the attempts name its digest from different sources (a Docker daemon's id from one image store or "
+                "the other, a pinned reference's digest, a container provider's id, or none), which don't compare")
     return None
 
 
@@ -415,12 +417,13 @@ def _sources(images: tuple[ImageRecord, ...]) -> tuple[str, ...]:
 def _image_drift(key: Key, a: Records, b: Records) -> Drift:
     """A digest's change is never drift when what both attempts ran is fixed alike by what another row compares, each
     image's identity, else the digest its reference is pinned to; soft when anything isn't, as a tag that moved. An
-    image only one attempt ran is the sandboxes row's to report."""
+    image only one attempt ran, a deployment's or a container's, is never drift: what added it, the steps or an env's
+    version, is another row's to report."""
     ran = [(records.images or {}).get(key) for records in (a, b)]
     if ran[0] is None or ran[1] is None:
         return Drift.NEVER
-    fixed = [sorted(image.identity or asked(image.reference).digest or "" for image in images) for images in ran]
-    return Drift.NEVER if "" not in fixed[0] and fixed[0] == fixed[1] else Drift.SOFT
+    fixed = [{image.identity or asked(image.reference).digest for image in images} for images in ran]
+    return Drift.NEVER if None not in fixed[0] and fixed[0] == fixed[1] else Drift.SOFT
 
 
 def _both_recorded(of: Callable[[RunLock], Any]) -> Callable[[Key, Records, Records], bool]:

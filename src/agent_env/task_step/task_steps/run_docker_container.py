@@ -4,6 +4,8 @@ docker_image artifact's image there, and runs the container in the background.""
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import posixpath
 import shlex
@@ -11,6 +13,7 @@ from typing import ClassVar, Optional
 from urllib.parse import urlparse
 
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
@@ -198,7 +201,7 @@ class RunDockerContainerTaskStep(TaskStep):
         if self.image_artifact_id is not None:
             image = of_artifact(await self._load_image(sandbox, ds.sandbox_id))
         else:
-            image = asked(await self._build_image(sandbox, ds.sandbox_id, container, label))
+            image = asked(*await self._build_image(sandbox, ds.sandbox_id, container, label))
         image_tag = image.reference
 
         network_flag = ""
@@ -291,16 +294,21 @@ class RunDockerContainerTaskStep(TaskStep):
         await sandbox.load_docker_images([image])
         return image
 
-    async def _build_image(self, sandbox, sandbox_id: str, container: str, label: str) -> str:
-        """Stage the build context on the sandbox and build it; the image's tag."""
+    async def _build_image(self, sandbox, sandbox_id: str, container: str, label: str) -> tuple[str, Optional[str]]:
+        """Stage the build context on the sandbox and build it; the image's tag, and its identity when what it's built
+        from is fixed, a context artifact's version with the Dockerfile and build args: a hash of those, so a build
+        of the same inputs on another sandbox, whose image id differs, is the same image. None from a URL."""
         image_tag = sandbox.scoped_name(self.image_tag) if self.image_tag else f"{container}:latest"
         work_dir = f"/tmp/docker-context-{container}"
         await sandbox.exec_script(
             f"rm -rf {shlex.quote(work_dir)} && mkdir -p {shlex.quote(work_dir)}"
         )
 
+        identity = None
         if self.docker_context_artifact_id is not None:
-            await self._stage_from_universe(sandbox, sandbox_id, work_dir)
+            universe = await self._stage_from_universe(sandbox, sandbox_id, work_dir)
+            inputs = [universe.id, universe.version, self.dockerfile_path, self.build_args or {}]
+            identity = f"build:sha256:{hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()}"
         else:
             await self._stage_zip_from_url(sandbox, self.docker_context_url, work_dir)
 
@@ -329,7 +337,7 @@ class RunDockerContainerTaskStep(TaskStep):
         )
         await _build(sandbox, build_cmd)
         await sandbox.exec_script(f"rm -rf {shlex.quote(work_dir)}")
-        return image_tag
+        return image_tag, identity
 
     async def _ensure_network(self, sandbox, name: str) -> str:
         # host / none / bridge / container:<name> are Docker built-in modes, not user bridges -- nothing to create.
@@ -359,9 +367,8 @@ class RunDockerContainerTaskStep(TaskStep):
         cmd = json.loads(cmd_raw) if cmd_raw and cmd_raw != "null" else []
         return list(entrypoint or []) + list(cmd or [])
 
-    async def _stage_from_universe(self, sandbox, sandbox_id: str, work_dir: str) -> None:
-        from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
-
+    async def _stage_from_universe(self, sandbox, sandbox_id: str, work_dir: str) -> FileArtifactUniverse:
+        """Stage the context universe's files on the sandbox at ``work_dir``; the universe."""
         universe = FileArtifactUniverse.get(
             self.docker_context_artifact_id, self.docker_context_artifact_version,
         )
@@ -394,6 +401,7 @@ class RunDockerContainerTaskStep(TaskStep):
             dest_path = loaded[filename]
             logger.info(f"  [{idx}/{total}] {fa.object_url} -> {dest_path}")
             await sandbox.load_object_file(fa.object_url, dest_path)
+        return universe
 
     @staticmethod
     async def _stage_zip_from_url(sandbox, url: str, work_dir: str) -> None:

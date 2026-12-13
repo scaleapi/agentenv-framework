@@ -40,8 +40,8 @@ from agent_env.providers.env_providers.env_gateway_provider import (
     EnvironmentGatewayProvider,
     SidecarConfig,
     WebsiteConfig,
-    _asked_images,
     _compose_services,
+    _service_images,
     mcp_server_config,
 )
 from agent_env.providers.env_providers.env_provider import DeployRefused
@@ -49,7 +49,6 @@ from agent_env.providers.sandbox_providers.chained_sandbox_provider import Chain
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.providers.sandbox_providers.deployed import recording
-from agent_env.providers.sandbox_providers.images import asked
 from agent_env.providers.sandbox_providers.sandbox import RanImage, Sandbox, VmSandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import Accepts
 from agent_env.providers.env_state import LocalPostgresStateProvider
@@ -665,12 +664,13 @@ async def test_a_container_deploy_notes_the_image_each_of_its_containers_ran_wit
         args["mcp_server_images"] = [_image("mcp-slack").model_copy(update={"source_digest": "sha256:slack"})]
         await gp._deploy_via_containers(sandbox_provider=provider, **args)
 
-    assert sorted((i.sandbox_id, i.service, i.image) for i in noted.images) == [
-        ("agent-gateway", "gateway", RanImage("agent-gateway")),
-        ("db-mcp", "db-mcp", RanImage("123.dkr.ecr.us-west-2.amazonaws.com/db-mcp")),
-        ("mcp-slack", "slack", RanImage("mcp-slack", identity="source:sha256:slack")),
-        ("pgweb", "pgweb", RanImage("123.dkr.ecr.us-west-2.amazonaws.com/pgweb")),
-        ("postgres", "servicedb", RanImage("123.dkr.ecr.us-west-2.amazonaws.com/postgres"))]
+    noted_by = {(i.sandbox_id, i.service): i.image for i in noted.images}
+    assert sorted(noted_by) == [("agent-gateway", "gateway"), ("db-mcp", "db-mcp"), ("mcp-slack", "slack"),
+                                ("pgweb", "pgweb"), ("postgres", "servicedb")]
+    assert noted_by["agent-gateway", "gateway"] == RanImage("agent-gateway")
+    assert noted_by["mcp-slack", "slack"] == RanImage("mcp-slack", identity="source:sha256:slack")
+    assert all(noted_by[name, service].reference.endswith(f"/{name}")
+               for name, service in (("db-mcp", "db-mcp"), ("pgweb", "pgweb"), ("postgres", "servicedb")))
 
 
 @pytest.mark.asyncio
@@ -1106,11 +1106,10 @@ def test_compose_remote_renders_probe_and_points_at_remote():
     assert f"SERVICE_DB_URL={db_url_base}" in compose
 
 
-def test_each_service_a_compose_renders_is_asked_for_by_the_image_it_names_with_its_artifacts_identity():
-    """What a VM gateway's stack notes for a service its lookup doesn't find, and the identity it notes each with."""
+def test_each_service_a_compose_renders_is_asked_for_by_the_image_it_names():
+    """What a VM gateway's stack notes for a service its lookup doesn't find."""
     from agent_env.env.envs.service_db import ServiceDBConfig
 
-    slack = _image("mcp-slack").model_copy(update={"source_digest": "sha256:slack"})
     compose = EnvironmentGatewayProvider().create_docker_compose(
         mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")],
         gateway_image="agent-gateway",
@@ -1118,12 +1117,21 @@ def test_each_service_a_compose_renders_is_asked_for_by_the_image_it_names_with_
         state_instance=LocalPostgresStateProvider.default_instance(),
     )
 
-    images = _asked_images(compose, [slack, _image("agent-gateway")])
+    images = _service_images(compose)
 
     assert list(images) == _compose_services(compose)
-    assert images["slack"] == RanImage("mcp-slack", identity="source:sha256:slack")
-    assert images["gateway"] == RanImage("agent-gateway")
-    assert images["servicedb"] == asked(ServiceDBConfig().db_image)
+    assert (images["slack"], images["gateway"], images["servicedb"]) == ("mcp-slack", "agent-gateway",
+                                                                         ServiceDBConfig().db_image)
+
+
+def test_an_image_the_local_store_starts_is_asked_for_with_its_artifacts_identity_and_any_other_without():
+    """Container mode's servicedb, pgweb and db-mcp get the identities a VM's compose stack gives them."""
+    gp = EnvironmentGatewayProvider()
+    store = _image("pg:16").model_copy(update={"image_digest": "sha256:" + "d" * 64})
+    gp._state_provider = MagicMock(store_images_to_load=lambda: [store, _image("pgweb:v1")])
+
+    assert gp._asked_store_image("pg:16") == RanImage("pg:16", identity="registry:sha256:" + "d" * 64)
+    assert gp._asked_store_image("postgres:16-alpine") == RanImage("postgres:16-alpine")
 
 
 def test_compose_local_still_renders_servicedb():

@@ -20,7 +20,7 @@ import modal
 from agent_env.attribution import PIPELINE_STEP_KEY, RUN_ID_KEY, Attribution
 from agent_env.config import get_config
 from agent_env.providers.sandbox_providers.images import asked
-from agent_env.providers.sandbox_providers.sandbox import ImageSource, NetworkMode, NetworkPolicy, RanImage, Sandbox
+from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy, RanImage, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_CONTAINER,
     Accepts,
@@ -523,7 +523,7 @@ class ModalSandboxProvider(SandboxProvider):
                 i6pn_address=i6pn_address,
                 network_policy=effective,
             )
-            sandbox.booted_image = RanImage(image_name, booted_id, ImageSource.MODAL) if booted_id else asked(pulled)
+            sandbox.booted_image = RanImage(image_name, booted_id, sandbox.type) if booted_id else asked(pulled)
             if vnc_port in tunnel_urls:
                 sandbox.vnc_url = f"{tunnel_urls[vnc_port]}/vnc.html"
                 logger.info(f"Modal sandbox vnc_url: {sandbox.vnc_url}")

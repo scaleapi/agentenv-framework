@@ -1092,14 +1092,15 @@ def boots(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_computer_env_notes_the_image_it_booted_with_its_composed_key_as_its_identity(base, driver, docker, boots):
+async def test_a_computer_env_notes_the_image_it_booted_by_its_name_with_its_composed_key_as_its_identity(
+        base, driver, docker, boots):
     env = _put(base, driver, display={"width": 1600, "height": 900})
 
     with recording() as noted:
         await Env.get(env.id).deploy()
 
     composed = Env.get(env.id).metadata["composed"]["container"]["arm64"]
-    assert noted.images == [SandboxImage("local-1", "computer", asked(composed["image"], f"composed:{composed['key']}"))]
+    assert noted.images == [SandboxImage("local-1", "desktop", asked(composed["image"], f"composed:{composed['key']}"))]
 
 
 @pytest.mark.asyncio

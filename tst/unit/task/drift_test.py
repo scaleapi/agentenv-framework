@@ -584,8 +584,8 @@ def test_a_resume_isnt_compared_on_the_images_of_what_the_attempt_it_resumed_dep
 
     assert comparison.differences == []
     assert comparison.not_compared == [
-        "images ran of env office email, env office gateway: attempt 0 of second noted no image on that deployment's "
-        "sandbox, as a resume doesn't on one the attempt it resumed deployed"]
+        "images ran of env office email, env office gateway: attempt 0 of second noted no image on a sandbox of that "
+        "deployment, as a resume doesn't on what the attempt it resumed deployed, nor a deploy path that notes none"]
 
 
 def _ran(reference: str, digest: str, source: str = "docker", identity: str | None = None):
@@ -608,14 +608,42 @@ def test_a_digest_change_is_never_drift_only_where_an_identity_or_pin_fixes_what
     assert (difference.row, difference.key, difference.drift) == ("images ran", ("sandbox", "box", "box"), drift)
 
 
-def test_digests_from_different_sources_arent_compared():
-    """A Docker daemon's id and Modal's name the same image differently, and a lookup that failed names none."""
-    comparison = compare(_changed(_ran("box:v1", "sha256:a")), _changed(_ran("box:v1", "im-1", "modal")))
+@pytest.mark.parametrize("other", [("box:v1", "im-1", "modal"), ("box:v1", "sha256:b", "docker-containerd")],
+                         ids=["a provider's own id", "the containerd image store's"])
+def test_digests_from_different_sources_arent_compared(other):
+    """A Docker daemon's id, Modal's and a containerd store's name the same image differently; a failed lookup none."""
+    comparison = compare(_changed(_ran("box:v1", "sha256:a")), _changed(_ran(*other)))
 
     assert comparison.differences == []
     assert comparison.not_compared == [
-        "images ran of sandbox box box: the attempts name its digest from different sources (a Docker daemon's id, a "
-        "pinned reference's digest, Modal's id, or none), which don't compare"]
+        "images ran of sandbox box box: the attempts name its digest from different sources (a Docker daemon's id from "
+        "one image store or the other, a pinned reference's digest, a container provider's id, or none), which don't "
+        "compare"]
+
+
+def test_how_many_sandboxes_ran_an_image_is_the_sandboxes_rows_to_report_and_a_rolled_back_ones_too():
+    """A judge's agent runs once a sample, and a retry rolls back as many deployments as failed."""
+    def more(records):
+        image = records.lock.sandboxes[1].images[0]
+        records.lock.sandboxes.append(SandboxRecord("agent", "solver", "again", "local", (image,)))
+        records.lock.sandboxes.append(SandboxRecord("agent", None, "rolled", "local", (replace(image, digest="sha256:x"),)))
+
+    comparison = compare(_records(), _changed(more))
+
+    assert [(d.row, d.key, d.drift) for d in comparison.differences] == [
+        ("sandboxes ran on", ("agent", "rolled back"), NEVER), ("sandboxes ran on", ("agent", "solver"), NEVER)]
+
+
+def test_a_container_only_one_attempt_ran_in_a_deployment_both_ran_is_never_drift():
+    """What added it, an env's version or the steps, is another row's to report."""
+    def more(records):
+        office = records.lock.sandboxes[0]
+        records.lock.sandboxes[0] = replace(office, images=(*office.images, ImageRecord("pgweb", "pgweb:v1", "sha256:p")))
+
+    [difference] = compare(_records(), _changed(more)).differences
+
+    assert (difference.row, difference.key, difference.old, difference.drift) == (
+        "images ran", ("env", "office", "pgweb"), None, NEVER)
 
 
 def test_sandboxes_are_compared_by_where_each_deployment_ran_not_by_their_ids_or_their_order():

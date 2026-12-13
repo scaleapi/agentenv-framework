@@ -155,24 +155,26 @@ class NetworkPolicy:
 
 
 class ImageSource(StrEnum):
-    """Where an image's digest came from, each a different kind of id, so two compare only from the same source:
-    ``docker``, the id the Docker daemon a container runs on gives its image; ``pinned``, the registry digest the
-    reference it ran by names; ``modal``, the id of the image Modal built from its context."""
+    """Where agent-env read an image's digest, each a different kind of id: ``docker``, the id a Docker daemon with its
+    classic image store gives the image a container runs, its config's digest; ``docker-containerd``, the id a daemon
+    with the containerd image store gives it, its manifest's or index's digest; ``pinned``, the registry digest the
+    reference it ran by names. A container provider that booted it names its own source, its ``type``."""
 
     DOCKER = "docker"
+    DOCKER_CONTAINERD = "docker-containerd"
     PINNED = "pinned"
-    MODAL = "modal"
 
 
 @dataclass(frozen=True)
 class RanImage:
-    """An image a container ran: the ``reference`` it ran by, its ``digest`` and that digest's ``source``, None both
-    when nothing names one, as for a tag a provider runs by its name alone; and its ``identity``, what the image is
-    whichever build of it ran (``DockerImageArtifact.image_identity``), when the deploy took it from an artifact."""
+    """An image a container ran: the ``reference`` it ran by, its ``digest`` and that digest's ``source``, an
+    ``ImageSource`` or the type of the provider that booted it, two digests comparing only from the same source; None
+    both when nothing names one, as for a tag a provider runs by its name alone. Its ``identity`` is what the image is
+    whichever build of it ran, when the deploy took it from an artifact (``DockerImageArtifact.image_identity``)."""
 
     reference: str
     digest: Optional[str] = None
-    source: Optional[ImageSource] = None
+    source: Optional[str] = None
     identity: Optional[str] = None
 
 

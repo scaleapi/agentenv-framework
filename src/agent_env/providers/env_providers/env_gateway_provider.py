@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 import httpx
+import yaml
 from agentenv_protocol.client import control_headers
 from agentenv_protocol.website import (
     SESSION_SECRET_ENV,
@@ -67,7 +68,6 @@ from agent_env.providers.env_providers.constants import (
     AGENT_ENV_WEBSITE_HEALTH_PATH,
     GATEWAY_SERVICE_NAME,
     GATEWAY_SERVICE_NAMES,
-    SERVICEDB_SERVICE_NAME,
 )
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.providers.env_providers.env_provider import (
@@ -76,7 +76,7 @@ from agent_env.providers.env_providers.env_provider import (
     _size_kwargs,
     _tool_names,
 )
-from agent_env.providers.sandbox_providers.images import asked, note_compose_images, note_image, of_artifact
+from agent_env.providers.sandbox_providers.images import asked, identities, note_compose_images, note_image, of_artifact
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
 from agent_env.providers.sandbox_providers.sandbox import RanImage, Sandbox, VmSandbox, port_bindings
 from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -1039,7 +1039,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             logger.info(f"Website frontend ({svc_name}): {url}")
 
         logger.info(f"Gateway URL: {gateway_url}")
-        await note_compose_images(sandbox, layout.compose_argv, _asked_images(compose_content, all_images))
+        await note_compose_images(sandbox, layout.compose_argv, _service_images(compose_content),
+                                  identities(all_images))
         return DeployedGateway(
             gateway_url=gateway_url, mcp_url=mcp_url, db_web_gateway_url=consoles.get(PGWEB_SERVICE_NAME), db_mcp_gateway_url=consoles.get(DB_MCP_SERVICE_NAME),
             website_frontend_urls=website_frontend_urls, mcp_server_name=mcp_server_name,
@@ -1411,6 +1412,11 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         )
         return bool(stdout.strip()), stdout
 
+    def _asked_store_image(self, reference: str) -> RanImage:
+        """``reference``, an image the local state store starts, as asked for, with its artifact's identity if it's one
+        of the store's own."""
+        return asked(reference, identities(self._state_provider.store_images_to_load()).get(reference))
+
     async def _provision_sidecar(self, deploy: _ContainerDeploy, spec) -> Sandbox:
         logger.info(f"Provisioning {spec.name} from {spec.image}...")
         sb = await deploy.sandbox_provider.create_container(
@@ -1425,7 +1431,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             private_network=True,
         )
         self._container_sandboxes.append(sb)
-        await note_image(sb, spec.name, asked(spec.image))
+        await note_image(sb, spec.name, self._asked_store_image(spec.image))
         return sb
 
     @property
@@ -1497,7 +1503,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         )
         self._container_sandboxes.append(db_sb)
         self._db_sandbox = db_sb
-        await note_image(db_sb, SERVICEDB_SERVICE_NAME, asked(self._state_provider.container_store_image()))
+        await note_image(db_sb, DATABASE_SERVICE_NAME,
+                         self._asked_store_image(self._state_provider.container_store_image()))
         host = db_sb.private_host
         if not host:
             raise RuntimeError("service-db has no address on the private network; cannot route postgres traffic")
@@ -1802,7 +1809,6 @@ def _compose_name_problems(mcp_servers: list[MCPServerConfig], website_configs: 
 
 
 _COMPOSE_SERVICE_RE = re.compile(r"^  ([^\s#][^:]*):\s*$")
-_COMPOSE_IMAGE_RE = re.compile(r"^    image:\s*(\S+)\s*$")
 
 
 def _compose_ps_rows(text: str) -> list[dict]:
@@ -1864,30 +1870,19 @@ def _network_lines(*networks: str) -> list[str]:
 
 def _compose_services(compose_content: str) -> list[str]:
     """The services a rendered compose runs, read off its lines rather than parsed, as a YAML error quotes its line."""
-    return list(_compose_service_images(compose_content))
-
-
-def _compose_service_images(compose_content: str) -> dict[str, Optional[str]]:
-    """Each service a rendered compose runs, with the image it names, None for one that names none."""
-    services: dict[str, Optional[str]] = {}
-    current = None
+    services, in_services = [], False
     for line in compose_content.splitlines():
         if line[:1].strip():
-            current = "" if line == "services:" else None
-        elif current is not None and (service := _COMPOSE_SERVICE_RE.match(line)):
-            current = service[1]
-            services[current] = None
-        elif current and (image := _COMPOSE_IMAGE_RE.match(line)):
-            services[current] = image[1]
+            in_services = line == "services:"
+        elif in_services and (service := _COMPOSE_SERVICE_RE.match(line)):
+            services.append(service[1])
     return services
 
 
-def _asked_images(compose_content: str, images: Iterable[DockerImageArtifact]) -> dict[str, RanImage]:
-    """The image each service of a rendered compose was asked to run, with the identity of the artifact among
-    ``images`` it was loaded from, if any."""
-    by_name = {image.image_name: image for image in images}
-    return {service: of_artifact(by_name[name]) if name in by_name else asked(name)
-            for service, name in _compose_service_images(compose_content).items() if name}
+def _service_images(compose_content: str) -> dict[str, str]:
+    """The image each service of a rendered compose names, by its service; BaseLoader keeps every name a string."""
+    services = yaml.load(compose_content, Loader=yaml.BaseLoader)["services"]
+    return {name: service["image"] for name, service in services.items() if service.get("image")}
 
 
 def clock_followers_environment(children: Iterable[ExternalChild]) -> dict[str, str]:

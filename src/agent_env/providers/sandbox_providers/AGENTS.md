@@ -72,7 +72,8 @@ with `exposed_ports=[port]` and returns the VM, and the deploy then loads and st
   cannot boot, a size above its largest) raises `ValueError`; do not boot something else.
 - A container backend, whose sandboxes have no Docker host agent-env can exec on, sets `booted_image` on the sandbox
   its `create_sandbox` or `create_container` returns: the image it booted, as `RanImage(reference, digest, source)`
-  (`sandbox.py`, its source an `ImageSource`), so a run records the digest that ran (`images.py`). It's set at creation
+  (`sandbox.py`), its source the backend's own `type` when the digest is an id of its own, as Modal's built image's is,
+  so a run records the digest that ran (`images.py`). It's set at creation
   only: `get_sandbox` doesn't restore it, so nothing reads it off a reattached sandbox. Without it, a run records the
   reference the deploy asked for, whose digest is known only when it's pinned. A VM backend needs nothing: the run
   reads the image a container runs from the VM's Docker daemon.
