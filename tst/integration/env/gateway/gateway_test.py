@@ -19,6 +19,7 @@ from typing import NamedTuple
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
+from websockets.asyncio.client import connect as connect_websocket
 
 # Each test deploys a real GatewayEnv + MCP servers on sandbox VMs
 # (~5-15 min per test). Mark the entire module as slow.
@@ -385,6 +386,30 @@ def agentenv_website_env() -> WebsiteEnv:
     )
     logger.info(f"Created v1 WebsiteEnv: {env.id} version={env.version}")
     return env
+
+
+@pytest.fixture(scope="module")
+def socket_website_env() -> WebsiteEnv:
+    """A WebsiteEnvironment site whose mounted app answers a WebSocket, its image installing this checkout's protocol
+    package with the website extra, as a site's image installs the released one."""
+    package = REPO_ROOT / "packages" / "agentenv-protocol"
+    server_dir = TST_DATA_DIR / "socket_website"
+    with tempfile.TemporaryDirectory() as build_dir:
+        bd = Path(build_dir)
+        shutil.copytree(package, bd / "agentenv-protocol",
+                        ignore=shutil.ignore_patterns("__pycache__", "tests", "examples", ".venv", ".pytest_cache"))
+        shutil.copy(server_dir / "server.py", bd / "server.py")
+        shutil.copy(server_dir / "Dockerfile", bd / "Dockerfile")
+        result = subprocess.run(
+            ["docker", "build", "--platform", "linux/amd64", "-t", "agentenv-socket-website", str(bd)],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"socket website build failed: {result.stderr}")
+    image = DockerImageArtifact.put(id="integ-test-socket-website-image", description="A website answering a WebSocket",
+                                    image_name="agentenv-socket-website")
+    return WebsiteEnv.put(id="integ-test-socket-website", backend_docker_image_artifact=image,
+                          environment_name="sockets")
 
 
 @pytest.fixture(params=[
@@ -2574,6 +2599,30 @@ async def test_gateway_with_website_env_v1(agentenv_website_env, monkeypatch, tm
         assert not (tmp_path / "pwned").exists()
     finally:
         await env.close()
+
+
+_SOCKET_OPEN_TIMEOUT_S = 60
+_SOCKET_MESSAGE_TIMEOUT_S = 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_gateway_relays_a_website_environments_websocket(socket_website_env):
+    """A WebSocket a WebsiteEnvironment's mounted app answers reaches a client through the gateway's site route: the
+    site's opening messages arrive on connect and a ping is answered. Without a WebSocket library in the site's image,
+    uvicorn serves the upgrade as a plain request and the site answers 404."""
+    env = Env.get(socket_website_env.id, version=socket_website_env.version)
+    try:
+        result = await env.deploy()
+        url = "ws" + result.gateway_url.removeprefix("http") + "/website/sockets/socket"
+        async with connect_websocket(url, open_timeout=_SOCKET_OPEN_TIMEOUT_S) as websocket:
+            opening = [await asyncio.wait_for(websocket.recv(), _SOCKET_MESSAGE_TIMEOUT_S) for _ in range(2)]
+            await websocket.send("ping")
+            answer = await asyncio.wait_for(websocket.recv(), _SOCKET_MESSAGE_TIMEOUT_S)
+    finally:
+        await env.close()
+    assert opening == ["hello", "unread:2"]
+    assert answer == "pong"
 
 
 async def _load_shell_named_artifact(env, environment_name: str, monkeypatch, tmp_path) -> None:
