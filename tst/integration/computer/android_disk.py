@@ -1,0 +1,143 @@
+"""An android guest's disk folder packed by hand, as the composer will pack it: base/ with the SDK's emulator,
+platform-tools and an API 33 system image, and the libraries the launcher image lacks for the emulator; composed/
+with a Pixel-6-sized AVD and a stand-in service beside it, which writes its environment to its home and sleeps. Downloads are pinned by sha256 and cached under the agentenv cache, the folder too, so it's packed once."""
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from agent_env.config.paths import cache_root
+
+SDK = "https://dl.google.com/android/repository/"
+DEBS = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/"
+
+#: (url, sha256, where it unpacks under base/sdk).
+ZIPS = [
+    (f"{SDK}emulator-linux_x64-16970787.zip",
+     "a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26", ""),
+    (f"{SDK}platform-tools_r37.0.3-linux.zip",
+     "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1", ""),
+    (f"{SDK}sys-img/google_apis/x86_64-33_r17.zip",
+     "0455f853dcaf23e89b44f810e4b6391e8ef356326ec0e6c25b7f3f9de9ff5659", "system-images/android-33/google_apis"),
+]
+
+#: libX11, libX11-xcb, which the emulator opens as it starts, and what they need beyond the launcher image.
+LIBRARIES = [
+    (f"{DEBS}libx/libx11/libx11-6_1.8.7-1ubuntu0.1_amd64.deb",
+     "9102f73477081a9a57994c80587ca9760341f644ed51bdfa46f2248083d418b3"),
+    (f"{DEBS}libx/libx11/libx11-xcb1_1.8.7-1ubuntu0.1_amd64.deb",
+     "5ce7093e58aaaf753ed0904351a4e07f209e0c282ee8ef4f5f7988d0b40dccc1"),
+    (f"{DEBS}libx/libxcb/libxcb1_1.15-1ubuntu2_amd64.deb",
+     "e1c6611d11ad7398326f1bf028afc34c3b14c51d917a3426b966ed4b9687fa58"),
+    (f"{DEBS}libx/libxau/libxau6_1.0.9-1build6_amd64.deb",
+     "e40d29f1d1a62393bacaedebe0da3d9006084152a9f7e5e029293f08ce1c5c80"),
+    (f"{DEBS}libx/libxdmcp/libxdmcp6_1.1.3-0ubuntu6_amd64.deb",
+     "bcd336fce11ce2a45f34d0f95e6980af22529f22147e8f98c156e5cee8ee42bb"),
+    (f"{DEBS}libb/libbsd/libbsd0_0.12.1-1build1.1_amd64.deb",
+     "f3857b0863ac5cfd4263e9bf6cfb1d4be88d5321e4070d5bc2b62b0949e6c86f"),
+]
+
+AVD_CONFIG = """\
+AvdId=agentenv
+avd.ini.displayname=agentenv
+abi.type=x86_64
+hw.cpu.arch=x86_64
+hw.device.name=pixel_6
+hw.lcd.width=1080
+hw.lcd.height=2400
+hw.lcd.density=420
+hw.keyboard=yes
+hw.ramSize=4096
+disk.dataPartition.size=6G
+image.sysdir.1=system-images/android-33/google_apis/x86_64/
+tag.id=google_apis
+PlayStore.enabled=false
+"""
+
+#: Where, in the launcher's state, the stand-in service writes its environment and its pid: its home, which it can
+#: write as nobody too. It ignores SIGTERM, as a stuck service would, so every reset has to kill it.
+STAND_IN_OUT, STAND_IN_PID = "android/home/stand-in.env", "android/home/stand-in.pid"
+
+STAND_IN = """\
+#!/bin/sh
+trap '' TERM
+env > "$HOME/stand-in.env.part"
+echo $$ > "$HOME/stand-in.pid"
+mv "$HOME/stand-in.env.part" "$HOME/stand-in.env"
+exec sleep infinity
+"""
+
+
+def android_disk(launcher: str) -> Path:
+    """The packed folder, its libraries unpacked with ``launcher``'s dpkg-deb."""
+    key = hashlib.sha256(json.dumps([ZIPS, LIBRARIES, AVD_CONFIG, STAND_IN]).encode()).hexdigest()[:16]
+    root = cache_root() / "android-disk"
+    disk = root / key
+    if disk.exists():
+        return disk
+    work = root / f"{key}.part"
+    shutil.rmtree(work, ignore_errors=True)
+    sdk, lib = work / "base" / "sdk", work / "base" / "lib"
+    for url, sha256, under in ZIPS:
+        _unzip(_download(url, sha256, root / "downloads"), sdk / under)
+    for url, sha256 in LIBRARIES:
+        _unpack_deb(_download(url, sha256, root / "downloads"), lib, launcher)
+    (work / "composed" / "avd").mkdir(parents=True)
+    (work / "composed" / "avd" / "config.ini").write_text(AVD_CONFIG)
+    beside = work / "composed" / "beside"
+    beside.mkdir()
+    (beside / "stand-in").write_text(STAND_IN)
+    (beside / "stand-in").chmod(0o755)
+    (beside / "services").write_text("./stand-in\n")
+    (work / "guest").write_text("android")
+    os.replace(work, disk)
+    return disk
+
+
+def _download(url: str, sha256: str, folder: Path) -> Path:
+    path = folder / f"{sha256[:16]}-{url.rsplit('/', 1)[1]}"
+    if path.exists():
+        return path
+    folder.mkdir(parents=True, exist_ok=True)
+    part, digest = path.with_name(f"{path.name}.part"), hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=60) as response, part.open("wb") as out:
+        while chunk := response.read(1 << 20):
+            digest.update(chunk)
+            out.write(chunk)
+    if digest.hexdigest() != sha256:
+        part.unlink()
+        raise RuntimeError(f"{url} has sha256 {digest.hexdigest()}, not the pinned {sha256}")
+    os.replace(part, path)
+    return path
+
+
+def _unzip(archive: Path, into: Path) -> None:
+    """``archive`` unzipped into ``into``, keeping its files' modes and symlinks, which zipfile alone drops."""
+    with zipfile.ZipFile(archive) as zipped:
+        for member in zipped.infolist():
+            target = into / member.filename
+            mode = member.external_attr >> 16
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif stat.S_ISLNK(mode):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(zipped.read(member).decode())
+            else:
+                zipped.extract(member, into)
+                if mode & 0o777:
+                    target.chmod(mode & 0o777)
+
+
+def _unpack_deb(deb: Path, lib: Path, launcher: str) -> None:
+    """``deb``'s shared libraries, in its usr/lib/x86_64-linux-gnu, copied into ``lib``."""
+    lib.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+                    "-v", f"{deb.parent}:/debs:ro", "-v", f"{lib}:/lib-out", "--entrypoint", "sh", launcher, "-c",
+                    f'd=$(mktemp -d) && dpkg-deb -x "/debs/{deb.name}" "$d" && cp -a "$d"/usr/lib/x86_64-linux-gnu/. /lib-out/'],
+                   check=True, capture_output=True, text=True)

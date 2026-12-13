@@ -168,7 +168,8 @@ _SMOKES = {
                                "qemu-system-x86_64 --version && qemu-system-aarch64 --version"
                                " && test -f /usr/share/OVMF/OVMF_CODE_4M.fd && test -f /usr/share/AAVMF/AAVMF_CODE.fd"
                                " && test -f /usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
-                               " && test -f /usr/share/OVMF/OVMF_VARS_4M.ms.fd && command -v socat zstd swtpm"],
+                               " && test -f /usr/share/OVMF/OVMF_VARS_4M.ms.fd && command -v socat zstd swtpm setpriv"
+                               " && test -x /usr/local/bin/launch-android"],
 }
 
 
