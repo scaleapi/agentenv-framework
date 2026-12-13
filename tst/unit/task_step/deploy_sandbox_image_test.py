@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import ChainedSandboxProvider
-from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
+from agent_env.providers.sandbox_providers.deployed import SandboxImage, recording
+from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, RanImage
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps import deploy_sandbox
@@ -54,11 +55,13 @@ async def test_custom_container_only_provider_still_deploys(chained):
     else:
         provider = custom
 
-    with patch("agent_env.providers.sandbox_providers.sandbox_provider.get_sandbox_provider", return_value=provider):
+    with patch("agent_env.providers.sandbox_providers.sandbox_provider.get_sandbox_provider", return_value=provider), \
+            recording() as noted:
         context = await step.execute(TaskStepContext())
 
     assert custom.calls[0]["env"] == {"MODE": "test"}
     assert context.deployed_sandboxes[0].sandbox_mode == "container"
+    assert noted.images == [SandboxImage("custom-1", "box", RanImage("example.com/box:v1"))]
 
 
 @pytest.mark.asyncio

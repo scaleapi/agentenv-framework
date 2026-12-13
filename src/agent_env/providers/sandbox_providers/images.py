@@ -66,7 +66,8 @@ async def note_image(sandbox: Sandbox, service: str, image: RanImage, *, contain
     """Note the image the container ``service`` runs on ``sandbox``, asked for as ``image``: on a VM sandbox, the one its
     container (``container``, the sandbox's own by default) runs, by ``docker inspect``, else ``image``, when the lookup
     fails or outlasts ``_LOOKUP_TIMEOUT_S``, with a warning; on another, the one its provider booted it from, else
-    ``image``. It keeps ``image``'s identity only when it ran the reference ``image`` names."""
+    ``image``, as for a provider whose handle isn't a ``Sandbox`` and so has no ``booted_image``. It keeps ``image``'s
+    identity only when it ran the reference ``image`` names."""
     if not recording_active():
         return
     ran = image
@@ -76,8 +77,8 @@ async def note_image(sandbox: Sandbox, service: str, image: RanImage, *, contain
                 ran = next(iter((await _inspect(sandbox, [container or sandbox.container_name])).values()), image)
         except Exception as e:
             logger.warning("The image %s runs on sandbox %s couldn't be read: %s", service, sandbox.sandbox_id, e)
-    elif sandbox.booted_image is not None:
-        ran = sandbox.booted_image
+    else:
+        ran = getattr(sandbox, "booted_image", None) or image
     identity = image.identity if _same_image(image.reference, ran.reference) else None
     ran_image(sandbox.sandbox_id, service, dataclasses.replace(ran, identity=identity))
 
