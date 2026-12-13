@@ -692,15 +692,15 @@ class PromptAgentTaskStep(TaskStep):
             # Its own tools and peer tools as deploy_agent set them, again, as for the agent above.
             user_config = {k: v for k, v in {"output_format": user_output_format, "model": user_model}.items()
                            if v is not None} | A2AAgent.tool_settings(user_card)
-            negotiated = A2AAgent.negotiate_agent_config(user_card, user_config)
-            if negotiated:
-                await protocol.post_agent_config(user_url + negotiated.endpoint, negotiated.fields,
+            user_negotiated = A2AAgent.negotiate_agent_config(user_card, user_config)
+            if user_negotiated:
+                await protocol.post_agent_config(user_url + user_negotiated.endpoint, user_negotiated.fields,
                                                  headers=user_sim.control_headers)
                 logger.info(f"Configured user-sim '{self.user_agent_name}' with structured output_format for done-signal")
-            user_model = negotiated.fields.get("model") if negotiated else None
+            user_model = user_negotiated.fields.get("model") if user_negotiated else None
             context.record_model(ModelRole.USER_SIMULATOR.record_key, self.id, user_model)
             conversation_models["user_sim"] = {"agent": self.user_agent_name, **checkpoints.run_settings(
-                negotiated.fields if negotiated else {})}
+                user_negotiated.fields if user_negotiated else {})}
             usage.start(ModelRole.USER_SIMULATOR, user_model, user_sim)
 
         triggers_registered = is_user_sim and any(

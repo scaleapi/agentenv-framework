@@ -9,7 +9,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from agent_env.config import get_config
-from agent_env.store.document_store import Exists, Filter, UpdateSpec
+from agent_env.store.document_store import Eq, Exists, Filter, UpdateSpec
+
+
+MAX_RUNTIME_LIMIT_SECONDS = 86400
 
 
 class RuntimeLimitExceeded(TimeoutError):
@@ -17,8 +20,8 @@ class RuntimeLimitExceeded(TimeoutError):
 
 
 def validate_runtime_limit(value: int | None) -> None:
-    if value is not None and (type(value) is not int or not 1 <= value <= 86400):
-        raise ValueError("runtime_limit_seconds must be an integer between 1 and 86400")
+    if value is not None and (type(value) is not int or not 1 <= value <= MAX_RUNTIME_LIMIT_SECONDS):
+        raise ValueError(f"runtime_limit_seconds must be an integer between 1 and {MAX_RUNTIME_LIMIT_SECONDS}")
 
 
 def _valid_deadline(value: float) -> float:
@@ -28,7 +31,7 @@ def _valid_deadline(value: float) -> float:
 
 
 def start_step_runtime(instance_id: str, step_id: str, limit_seconds: int, *, saved_deadline: float | None = None) -> float:
-    """Set a deadline once, outside the context journal, so rollback/re-register never buys more time."""
+    """Persist the earliest deadline outside the journal; even deliberate same-instance reruns retain it."""
     validate_runtime_limit(limit_seconds)
     proposed = time.time() + limit_seconds
     if saved_deadline is not None:
@@ -46,7 +49,18 @@ def start_step_runtime(instance_id: str, step_id: str, limit_seconds: int, *, sa
         found = store.find_one("task_instances", Filter.of(instance_id=instance_id))
     if found is None:
         raise ValueError(f"Runtime limit needs an existing task instance: {instance_id!r}")
-    return min(_valid_deadline(found["step_runtime_deadlines"][key]), proposed)
+    current = _valid_deadline(found["step_runtime_deadlines"][key])
+    while proposed < current:
+        found = store.update_one_and_get(
+            "task_instances", Filter.of(instance_id=instance_id).where(path, Eq(current)),
+            UpdateSpec(set={path: proposed}), return_after=True,
+        )
+        if found is None:
+            found = store.find_one("task_instances", Filter.of(instance_id=instance_id))
+        if found is None:
+            raise ValueError(f"Runtime limit needs an existing task instance: {instance_id!r}")
+        current = _valid_deadline(found["step_runtime_deadlines"][key])
+    return current
 
 
 @dataclass(frozen=True)

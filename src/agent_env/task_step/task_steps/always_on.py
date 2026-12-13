@@ -319,7 +319,7 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
     # Its own loop checks each user-sim answer before the agent gets it (_Run._gate, with user_sim_gate.run_gate).
     USER_SIM_GATE_SUPPORTED: ClassVar[Optional[bool]] = True
     entity_refs = ()
-    field_scopes = {k: v for k, v in PromptAgentTaskStep.field_scopes.items() if k != "user_model"}
+    field_scopes = {k: v for k, v in PromptAgentTaskStep.field_scopes.items() if k not in {"user_model", "runtime_limit_seconds"}}
 
     def __init__(self, id: str, version: Optional[int], *, user_sim: str, end_time: Optional[str] = None,
                  final: Optional[str] = None, max_wakes: int = 60, settle_timeout_seconds: float = 300,
