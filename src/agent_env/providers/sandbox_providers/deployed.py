@@ -1,7 +1,7 @@
 """What a run's deployments ran that its context doesn't keep, noted as they run, so the run's records list it beside the
 deployments its context keeps (``agent_env.task.run_lock``): each deployment it keeps out of its context, as a judge's
 own agent, noted where it succeeds (``A2AAgent.deploy``), and the images its sandboxes run, noted as each container
-starts (``images.note_images``). Only a ``recording`` block's context notes, so nothing outside a run is noted, and a
+starts (``images.note_image``). Only a ``recording`` block's context notes, so nothing outside a run is noted, and a
 deployment that fails is never noted itself; an image noted on a sandbox the run doesn't list is left out."""
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
+from agent_env.providers.sandbox_providers.sandbox import RanImage
+
 
 @dataclass(frozen=True)
 class Deployed:
@@ -21,18 +23,6 @@ class Deployed:
     name: str
     sandbox_id: str
     sandbox_type: Optional[str]
-
-
-@dataclass(frozen=True)
-class RanImage:
-    """An image a sandbox ran: the ``reference`` it ran as, its ``digest`` and where that came from (``source``):
-    ``docker``, the id the sandbox's Docker daemon gives the image its container runs; ``pinned``, the digest the
-    reference it was run by names; ``modal``, the id of the image Modal built from its context; None, as ``digest``,
-    when nothing names one, as a tag a provider runs by its name alone."""
-
-    reference: str
-    digest: Optional[str] = None
-    source: Optional[str] = None
 
 
 @dataclass(frozen=True)

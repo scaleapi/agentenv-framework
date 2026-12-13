@@ -57,10 +57,10 @@ def _records(instance_id="first", epoch=0) -> Records:
              ReadRecord("artifact", "solver-image", 1, "docker_image", image_identity="registry:sha256:h1"),
              ReadRecord("artifact", "macos-15", 1, "computer")]
     sandboxes = [SandboxRecord("env", "office", f"{instance_id}-1", "local",
-                               (ImageRecord("gateway", "gw:v1", "sha256:g", "docker"),
-                                ImageRecord("email", "mail:v1", "sha256:e", "docker"))),
+                               (ImageRecord("gateway", "gw:v1", "sha256:g", "docker", "source:sha256:gw"),
+                                ImageRecord("email", "mail:v1", "sha256:e", "docker", "source:sha256:x"))),
                  SandboxRecord("agent", "solver", f"{instance_id}-2", "local",
-                               (ImageRecord("agent", "solver:v1", "sha256:s", "docker"),))]
+                               (ImageRecord("agent", "solver:v1", "sha256:s", "docker", "registry:sha256:h1"),))]
     return Records(instance_id, runtime, RunLock(epoch, intent, verifiers, reads, steps_run=["deploy", "score"],
                                                  completed=True, sandboxes=sandboxes, stage=Stage.FINISHED))
 
@@ -171,7 +171,7 @@ CASES = (
     Case("sandboxes ran on", lambda r: r.lock.sandboxes.__setitem__(1, replace(r.lock.sandboxes[1], type="modal")),
          ("agent", "solver"), NEVER),
     Case("images ran", lambda r: r.lock.sandboxes.__setitem__(1, replace(
-        r.lock.sandboxes[1], images=(ImageRecord("agent", "solver:v1", "sha256:rebuilt", "docker"),))),
+        r.lock.sandboxes[1], images=(ImageRecord("agent", "solver:v1", "sha256:rebuilt", "docker", "registry:sha256:h1"),))),
          ("agent", "solver", "agent"), NEVER),
 )
 
@@ -555,7 +555,7 @@ def test_an_image_built_again_from_an_unchanged_context_ran_the_same_thing():
     """Its artifact's identity, the context's hash, holds, so the new digest is evidence only."""
     def change(records):
         records.lock.sandboxes[1] = replace(records.lock.sandboxes[1], images=(
-            ImageRecord("agent", "solver:v1", "sha256:rebuilt", "docker"),))
+            ImageRecord("agent", "solver:v1", "sha256:rebuilt", "docker", "registry:sha256:h1"),))
 
     comparison = compare(_records(), _changed(change))
 
@@ -564,11 +564,58 @@ def test_an_image_built_again_from_an_unchanged_context_ran_the_same_thing():
     assert comparison.like_for_like
 
 
-def test_an_attempt_recorded_before_images_were_isnt_compared_on_them():
+def test_an_attempt_recorded_before_images_were_isnt_compared_on_them_and_says_so():
     def change(records):
         records.lock.sandboxes[:] = [replace(s, images=None) for s in records.lock.sandboxes]
 
-    assert compare(_records(), _changed(change)).differences == []
+    comparison = compare(_records(), _changed(change))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == [
+        "attempt 0 of second was recorded before runs recorded the images their sandboxes ran"]
+
+
+def test_a_resume_isnt_compared_on_the_images_of_what_the_attempt_it_resumed_deployed():
+    """A resume lists the earlier attempt's sandboxes, but notes images only for what it deploys itself."""
+    def change(records):
+        records.lock.sandboxes[0] = replace(records.lock.sandboxes[0], images=())
+
+    comparison = compare(_records(), _changed(change))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == [
+        "images ran of env office email, env office gateway: attempt 0 of second noted no image on that deployment's "
+        "sandbox, as a resume doesn't on one the attempt it resumed deployed"]
+
+
+def _ran(reference: str, digest: str, source: str = "docker", identity: str | None = None):
+    def change(records):
+        records.lock.sandboxes.append(SandboxRecord("sandbox", "box", f"{records.instance_id}-3", "local",
+                                                    (ImageRecord("box", reference, digest, source, identity),)))
+    return change
+
+
+@pytest.mark.parametrize("first, second, drift", [
+    (("python:3.12", "sha256:a"), ("python:3.12", "sha256:b"), SOFT),
+    (("box@sha256:p", "sha256:a"), ("box@sha256:p", "sha256:b"), NEVER),
+    (("box:v1", "sha256:a", "docker", "source:sha256:c"), ("box:v1", "sha256:b", "docker", "source:sha256:c"), NEVER),
+    (("box:v1", "sha256:a", "docker", "source:sha256:c"), ("box:v1", "sha256:b", "docker", "source:sha256:d"), SOFT),
+], ids=["a tag that moved", "a pinned reference", "the same identity", "another identity"])
+def test_a_digest_change_is_never_drift_only_where_an_identity_or_pin_fixes_what_ran_in_both(first, second, drift):
+    comparison = compare(_changed(_ran(*first)), _changed(_ran(*second)))
+
+    [difference] = comparison.differences
+    assert (difference.row, difference.key, difference.drift) == ("images ran", ("sandbox", "box", "box"), drift)
+
+
+def test_digests_from_different_sources_arent_compared():
+    """A Docker daemon's id and Modal's name the same image differently, and a lookup that failed names none."""
+    comparison = compare(_changed(_ran("box:v1", "sha256:a")), _changed(_ran("box:v1", "im-1", "modal")))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == [
+        "images ran of sandbox box box: the attempts name its digest from different sources (a Docker daemon's id, a "
+        "pinned reference's digest, Modal's id, or none), which don't compare"]
 
 
 def test_sandboxes_are_compared_by_where_each_deployment_ran_not_by_their_ids_or_their_order():

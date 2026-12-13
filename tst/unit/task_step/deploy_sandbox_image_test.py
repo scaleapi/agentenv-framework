@@ -120,7 +120,7 @@ async def test_a_deploy_cancelled_while_its_image_is_looked_up_leaves_its_sandbo
     async def cancelled(*args, **kwargs):
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(deploy_sandbox, "note_images", cancelled)
+    monkeypatch.setattr(deploy_sandbox, "note_image", cancelled)
     step = DeploySandboxTaskStep(id="s", version=1, sandbox_name="box", sandbox_mode="container",
                                  image="example.com/box:v1", port=80)
     context = TaskStepContext()

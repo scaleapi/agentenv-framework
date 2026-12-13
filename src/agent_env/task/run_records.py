@@ -200,22 +200,23 @@ class ReadRecord:
 @dataclass(frozen=True)
 class ImageRecord:
     """An image a sandbox ran: the container ``service`` that ran it, the ``reference`` it ran as, its ``digest`` and
-    where that came from (``source``): ``docker``, the id the sandbox's Docker daemon gives it; ``pinned``, the digest
-    the reference it ran by names; ``modal``, the id of the image Modal built; None, as ``digest``, when nothing names
-    one."""
+    where that came from (``source``, an ``ImageSource``), None both when nothing names one; and its ``identity``, what
+    the image is whichever build of it ran, when the deploy took it from an artifact."""
 
     service: str
     reference: str
     digest: Optional[str] = None
     source: Optional[str] = None
+    identity: Optional[str] = None
 
     def to_dict(self) -> dict:
-        return {"service": self.service, "reference": self.reference, "digest": self.digest, "source": self.source}
+        return {"service": self.service, "reference": self.reference, "digest": self.digest, "source": self.source,
+                "identity": self.identity}
 
     @classmethod
     def from_dict(cls, data: dict) -> ImageRecord:
         return cls(service=data["service"], reference=data["reference"], digest=data.get("digest"),
-                   source=data.get("source"))
+                   source=data.get("source"), identity=data.get("identity"))
 
 
 @dataclass(frozen=True)
@@ -223,7 +224,9 @@ class SandboxRecord:
     """A sandbox an attempt ran on: the deployment that ran on it, its ``kind`` (``env``, ``agent`` or ``sandbox``) and
     ``name`` (the env's id, the agent's name in the run, or the agent's id for one the run keeps out of its context, as a
     judge's own; the sandbox's name; None for a deployment a retry rolled back, whose record keeps no name), its id, its
-    provider's type, and the ``images`` its containers ran, None when the run noted none on it."""
+    provider's type, and the ``images`` its containers ran, as the attempt noted them, none on a sandbox it noted none
+    on (one a resume lists that the attempt it resumed deployed, say), None for an attempt recorded before images
+    were."""
 
     kind: str
     name: Optional[str]

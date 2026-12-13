@@ -15,6 +15,7 @@ import pytest
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.providers.sandbox_providers import modal_image_build, modal_sandbox
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
+from agent_env.providers.sandbox_providers.sandbox import ImageSource, RanImage
 
 SERVER = {"Dockerfile": "FROM python:3.12\nCOPY . /app\n", "src/app.py": "print(1)\n", ".dockerignore": "*.log\n",
           "debug.log": "noise"}
@@ -277,6 +278,34 @@ async def test_a_built_image_modal_no_longer_holds_is_built_again_once_for_every
 
     assert len(builds.calls) == 2
     assert created.count(("from_id", "im-2")) == 2
+
+
+def _ready():
+    sandbox = MagicMock(object_id="sb-1")
+    sandbox.wait_until_ready.aio = AsyncMock()
+    sandbox.tunnels.aio = AsyncMock(return_value={8000: MagicMock(host="t.example", port=443)})
+    sandbox._get_task_id.aio = AsyncMock(return_value="ta-1")
+    return sandbox
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [False, True], ids=["as built", "built again"])
+async def test_a_container_keeps_the_id_of_the_image_it_booted_from_as_built_for_it(local_stores, context, builds, lost):
+    """Built again when Modal no longer holds the image built first, it booted from the one built again."""
+    image = _context_image("solver-image", context)
+    provider = _provider()
+    await provider.prepare_image(image)
+
+    async def create(*args, image, **kwargs):
+        if lost and image == ("from_id", "im-1"):
+            raise modal.exception.NotFoundError("No Image with ID 'im-1' found")
+        return _ready()
+
+    with _fake_create() as fake:
+        fake.aio.side_effect = create
+        sandbox = await provider.create_container(image_name=image.image_name, port=8000, env={})
+
+    assert sandbox.booted_image == RanImage(image.image_name, "im-2" if lost else "im-1", ImageSource.MODAL)
 
 
 @pytest.mark.asyncio

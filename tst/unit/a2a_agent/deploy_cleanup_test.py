@@ -11,12 +11,13 @@ from agent_env.a2a_agent.a2a_agent import DEFAULT_A2A_PORT, A2AAgent
 from agent_env.a2a_agent.store import A2AAgentInstanceStore, get_a2a_agent_instance_store
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.providers.sandbox_providers import sandbox_provider
-from agent_env.providers.sandbox_providers.deployed import Deployed, RanImage, SandboxImage, recording
+from agent_env.providers.sandbox_providers.deployed import Deployed, SandboxImage, recording
+from agent_env.providers.sandbox_providers.sandbox import RanImage
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER, SandboxProvider
 
 
 class _Sandbox:
-    sandbox_id, type, mode, network_policy = "sb-agent", "fake", SANDBOX_MODE_CONTAINER, None
+    sandbox_id, type, mode, network_policy, booted_image = "sb-agent", "fake", SANDBOX_MODE_CONTAINER, None, None
     tunnel_urls = {DEFAULT_A2A_PORT: "http://agent"}
     terminated = False
 
@@ -102,7 +103,7 @@ async def test_a_deploy_cancelled_while_its_image_is_looked_up_saves_no_instance
 
     monkeypatch.setattr(sandbox_provider, "build_sandbox_provider", lambda name: _Provider())
     monkeypatch.setattr(A2AAgent, "_wait_for_agent_card", card)
-    monkeypatch.setattr(a2a_agent, "note_images", cancelled)
+    monkeypatch.setattr(a2a_agent, "note_image", cancelled)
     saved = []
     monkeypatch.setattr(A2AAgentInstanceStore, "create_instance", lambda self, deployed, ttl: saved.append(deployed))
     agent = A2AAgent(id="solver", version=1, docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))

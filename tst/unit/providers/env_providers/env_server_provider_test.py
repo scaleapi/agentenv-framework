@@ -18,6 +18,8 @@ from agent_env.env.env import DeployedEnv, DeployedSandboxEnv
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.gateway.constants import WELL_KNOWN_PATH
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import ChainedSandboxProvider
+from agent_env.providers.sandbox_providers.deployed import SandboxImage, recording
+from agent_env.providers.sandbox_providers.sandbox import RanImage
 from agent_env.providers.env_providers import env_server_provider
 from agent_env.providers.env_providers.env_provider import build_env_provider, record_class_for
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
@@ -33,7 +35,7 @@ _ENV = SimpleNamespace(id="slack-bare", version=2, environment_name="slack", set
 
 
 class _Container:
-    type = "fake"
+    type, booted_image = "fake", None
 
     def __init__(self, sandbox_id: str, port: int, url: str):
         self.sandbox_id, self.tunnel_urls, self.terminated = sandbox_id, {port: url}, False
@@ -55,6 +57,17 @@ async def test_a_deploy_returns_a_sandbox_record_of_the_servers_own_card_and_its
     assert run.gp.environment_sandbox("slack") is server
     run.gp._wait_for_tunnel.assert_awaited_once_with(_SERVER_URL, timeout=180)
     run.tool_names.assert_awaited_once_with(f"{_SERVER_URL}/custom-mcp")  # the card's MCP path, not the /mcp convention
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_notes_the_image_its_server_ran_with_its_artifacts_identity():
+    image = _ENV.docker_image_artifact.model_copy(update={"source_digest": "sha256:slack"})
+
+    with recording() as noted:
+        run = await _run_server_deploy(env=SimpleNamespace(**{**vars(_ENV), "docker_image_artifact": image}))
+
+    [server] = run.created
+    assert noted.images == [SandboxImage(server.sandbox_id, "slack", RanImage("mcp-slack", identity="source:sha256:slack"))]
 
 
 @pytest.mark.asyncio

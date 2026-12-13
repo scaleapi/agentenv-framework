@@ -21,8 +21,11 @@ The providers of the sandboxes each deployment of an attempt ran on are evidence
 sandbox provider only one attempt used, when both record what their config asked for: a fallback chain's next link
 serving a deploy changes where it ran, not what ran. Against an attempt recorded before that, it's soft. What asked for
 another provider is soft: an override, by the override row, and the specs the config asks for (``sandbox default``).
-The digests of the images each deployment's containers ran are evidence too, never drift: an image whose identity holds
-while its digest changed, as an unchanged context built again, ran the same thing.
+The digests of the images each deployment's containers ran are evidence too. A digest's change is never drift where what
+ran is fixed by what another row compares, an artifact's identity the same in both attempts or a pinned reference, as an
+unchanged context built again ran the same thing; it's soft where nothing fixes it, as a tag that moved. Digests from
+different sources, a Docker daemon's id and Modal's, don't compare, nor does a deployment's image one attempt noted none
+for, as a resume doesn't for what the attempt it resumed deployed.
 
 What a row can't compare it says why in the comparison's ``not_compared``.
 
@@ -42,7 +45,8 @@ from typing import Any, Callable, Mapping, Optional
 
 from agent_env.config.model import RUN_ENDPOINT_OVERRIDES
 from agent_env.plugins import SANDBOX_PROVIDERS, TASK_STEPS
-from agent_env.task.run_records import RunLock, RunRuntime, Stage, registry_name
+from agent_env.providers.sandbox_providers.images import asked
+from agent_env.task.run_records import ImageRecord, RunLock, RunRuntime, Stage, registry_name
 from agent_env.task.store import TaskInstance
 from agent_env.task_step.context import SANDBOX_OVERRIDE_KEYS, redacted_key
 from agent_env.task_step.task_steps.verifiers.verifier import (
@@ -129,6 +133,26 @@ class Records:
         return {name: {key: values.pop() if len(values) == 1 else tuple(sorted(values, key=lambda v: (v is None, v)))
                        for key, values in by_key.items()}
                 for name, by_key in found.items()}
+
+    @cached_property
+    def images(self) -> Optional[dict[Key, tuple[ImageRecord, ...]]]:
+        """The images each deployment's containers ran, by its kind, name and container, a deployment a retry rolled
+        back by its kind alone, as one container may run on several sandboxes; None when the attempt doesn't record
+        them, as one recorded before images were."""
+        sandboxes = self.lock.sandboxes
+        if sandboxes is None or any(sandbox.images is None for sandbox in sandboxes):
+            return None
+        found: dict[Key, list[ImageRecord]] = {}
+        for sandbox in sandboxes:
+            for image in sandbox.images or ():
+                found.setdefault((sandbox.kind, sandbox.name or "rolled back", image.service), []).append(image)
+        return {key: tuple(images) for key, images in found.items()}
+
+    @cached_property
+    def unnoted(self) -> frozenset[Key]:
+        """The deployments, by kind and name, with a sandbox the attempt noted no image on."""
+        return frozenset((sandbox.kind, sandbox.name or "rolled back") for sandbox in self.lock.sandboxes or ()
+                         if sandbox.images == ())
 
     @cached_property
     def formats_read(self) -> dict[str, tuple[str, ...]]:
@@ -259,6 +283,8 @@ def compare(a: Records, b: Records) -> Comparison:
                     "its steps' aren't recorded" for r in (a, b) if r.lock.reads is None]
     not_compared += [f"{r.where} was recorded before runs recorded the sandbox providers their config asks for and the "
                      "sandboxes they ran on" for r in (a, b) if r.lock.intent.sandbox_defaults is None]
+    not_compared += [f"{r.where} was recorded before runs recorded the images their sandboxes ran" for r in (a, b)
+                     if r.lock.sandboxes is not None and r.images is None]
     not_compared += [f"{row}{_listed(keys)}: {why}" for (row, why), keys in unknown.items()]
     return Comparison(a, b, differences, not_compared)
 
@@ -360,21 +386,41 @@ def _sandboxes(records: Records) -> Optional[dict[Key, Any]]:
 
 
 def _images(records: Records) -> Optional[dict[Key, Any]]:
-    """The digests of the images each deployment's containers ran, by its kind, name and container, sorted, as one
-    container may run on several sandboxes; None when the attempt doesn't record its sandboxes."""
-    if records.lock.sandboxes is None:
+    """The digests of the images each deployment's containers ran (``Records.images``), sorted."""
+    if records.images is None:
         return None
-    found: dict[Key, list[str]] = {}
-    for sandbox in records.lock.sandboxes:
-        for image in sandbox.images or ():
-            found.setdefault((sandbox.kind, sandbox.name or "rolled back", image.service), []).append(image.digest or "-")
-    return {key: tuple(sorted(digests)) for key, digests in found.items()}
+    return {key: tuple(sorted(image.digest or "-" for image in images)) for key, images in records.images.items()}
 
 
-def _noted_images(key: Key, a: Records, b: Records) -> bool:
-    """Whether both attempts were recorded by a version that notes the images their sandboxes ran: one recorded
-    before isn't compared on them."""
-    return all(any(s.images is not None for s in r.lock.sandboxes or ()) for r in (a, b))
+def _images_unknown(key: Key, a: Records, b: Records) -> Optional[str]:
+    """Why a deployment's image isn't compared: only one attempt has it, and the other noted none on that deployment's
+    sandbox; or they name its digest from different sources."""
+    ran = [(records.images or {}).get(key) for records in (a, b)]
+    if (ran[0] is None) != (ran[1] is None):
+        other = a if ran[0] is None else b
+        if key[:2] in other.unnoted:
+            return (f"{other.where} noted no image on that deployment's sandbox, as a resume doesn't on one the attempt "
+                    "it resumed deployed")
+        return None
+    if ran[0] and ran[1] and _sources(ran[0]) != _sources(ran[1]):
+        return ("the attempts name its digest from different sources (a Docker daemon's id, a pinned reference's "
+                "digest, Modal's id, or none), which don't compare")
+    return None
+
+
+def _sources(images: tuple[ImageRecord, ...]) -> tuple[str, ...]:
+    return tuple(sorted({image.source or "none" for image in images}))
+
+
+def _image_drift(key: Key, a: Records, b: Records) -> Drift:
+    """A digest's change is never drift when what both attempts ran is fixed alike by what another row compares, each
+    image's identity, else the digest its reference is pinned to; soft when anything isn't, as a tag that moved. An
+    image only one attempt ran is the sandboxes row's to report."""
+    ran = [(records.images or {}).get(key) for records in (a, b)]
+    if ran[0] is None or ran[1] is None:
+        return Drift.NEVER
+    fixed = [sorted(image.identity or asked(image.reference).digest or "" for image in images) for images in ran]
+    return Drift.NEVER if "" not in fixed[0] and fixed[0] == fixed[1] else Drift.SOFT
 
 
 def _both_recorded(of: Callable[[RunLock], Any]) -> Callable[[Key, Records, Records], bool]:
@@ -550,7 +596,8 @@ ROWS: tuple[_Row, ...] = (
              (name,): spec for name, spec in r.lock.intent.sandbox_defaults.items()}),
     _Row("sandboxes ran on", ("SandboxRecord.kind", "SandboxRecord.name", "SandboxRecord.type"), Drift.NEVER,
          _sandboxes),
-    _Row("images ran", ("ImageRecord.service", "ImageRecord.digest"), Drift.NEVER, _images, compared=_noted_images),
+    _Row("images ran", ("ImageRecord.service", "ImageRecord.digest"), Drift.NEVER, _images, classify=_image_drift,
+         unknown=_images_unknown),
 )
 
 # The record fields no row compares, and why.
@@ -569,6 +616,8 @@ NOT_COMPARED: Mapping[str, str] = {
     "RunLock.sandboxes": "compared by each step's sandboxes",
     "SandboxRecord.sandbox_id": "it names the sandbox, which each attempt deploys anew",
     "SandboxRecord.images": "compared by each image's fields",
-    "ImageRecord.reference": "the name it ran by, whose image's identity is compared where its artifact was read",
-    "ImageRecord.source": "compared through the digest it names",
+    "ImageRecord.reference": "the name it ran by, compared where the step or entity that names it is; the digest it's "
+                             "pinned to, if any, classes a change of the digest that ran",
+    "ImageRecord.source": "decides whether two digests compare: from different sources they don't",
+    "ImageRecord.identity": "classes a change of the digest that ran; compared itself where its artifact was read",
 }

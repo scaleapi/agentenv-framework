@@ -14,6 +14,7 @@ from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
+from agent_env.providers.sandbox_providers.images import asked, note_image, of_artifact
 from agent_env.providers.sandbox_providers.sandbox import SANDBOX_LABEL, port_bindings
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.utils.paths import validate_relative_filename
@@ -195,9 +196,10 @@ class RunDockerContainerTaskStep(TaskStep):
         container = sandbox.scoped_name(self.container_name)
         label = shlex.quote(f"{SANDBOX_LABEL}={ds.sandbox_id}")
         if self.image_artifact_id is not None:
-            image_tag = await self._load_image(sandbox, ds.sandbox_id)
+            image = of_artifact(await self._load_image(sandbox, ds.sandbox_id))
         else:
-            image_tag = await self._build_image(sandbox, ds.sandbox_id, container, label)
+            image = asked(await self._build_image(sandbox, ds.sandbox_id, container, label))
+        image_tag = image.reference
 
         network_flag = ""
         if self.network:
@@ -277,15 +279,17 @@ class RunDockerContainerTaskStep(TaskStep):
             "ports": self.ports,
             "network": self.network,
         })
+        # Once recorded, so a cancel during the lookup leaves the container to teardown.
+        await note_image(sandbox, self.container_name, image, container=container)
         return context
 
-    async def _load_image(self, sandbox, sandbox_id: str) -> str:
+    async def _load_image(self, sandbox, sandbox_id: str) -> DockerImageArtifact:
         """Put the image artifact's image on the sandbox, as an agent's is: pulled, loaded or built from its context
-        only where the sandbox doesn't hold it; its name."""
+        only where the sandbox doesn't hold it; the artifact."""
         image = await asyncio.to_thread(DockerImageArtifact.get, self.image_artifact_id, self.image_artifact_version)
         logger.info(f"Loading docker image '{image.image_name}' onto sandbox {sandbox_id}")
         await sandbox.load_docker_images([image])
-        return image.image_name
+        return image
 
     async def _build_image(self, sandbox, sandbox_id: str, container: str, label: str) -> str:
         """Stage the build context on the sandbox and build it; the image's tag."""

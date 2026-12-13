@@ -23,7 +23,8 @@ from agent_env.eval.lock import RoleModel
 from agent_env.plugins import _provenance
 from agent_env.plugins._requirements import installed
 from agent_env.providers.sandbox_providers import sandbox_provider
-from agent_env.providers.sandbox_providers.deployed import RanImage, deployed_on, ran_image
+from agent_env.providers.sandbox_providers.deployed import deployed_on, ran_image
+from agent_env.providers.sandbox_providers.sandbox import ImageSource, RanImage
 from agent_env.store.document_store import UpdateSpec, compare_and_swap
 from agent_env.store.query import Filter
 from agent_env.store.routing import namespace_routing
@@ -177,12 +178,12 @@ class _JudgesWithAnAgentOfItsOwn(VerifierTaskStep):
 
     async def verify(self, context):
         deployed_on("agent", "judge-agent", "sb-judge", "local")
-        ran_image("sb-judge", "agent", RanImage("claude-code:v1", "sha256:judge", "docker"))
-        ran_image("gw", "gateway", RanImage("gw:v1", "sha256:old", "docker"))
-        ran_image("gw", "gateway", RanImage("gw:v1", "sha256:gw", "docker"))
-        ran_image("gw", "email", RanImage("mail:v1", "sha256:mail", "docker"))
-        ran_image("sb-desktop", "computer", RanImage("desk@sha256:d", "sha256:d", "pinned"))
-        ran_image("sb-failed", "agent", RanImage("solver:v1", "sha256:failed", "docker"))
+        ran_image("sb-judge", "agent", RanImage("claude-code:v1", "sha256:judge", ImageSource.DOCKER))
+        ran_image("gw", "gateway", RanImage("gw:v1", "sha256:old", ImageSource.DOCKER))
+        ran_image("gw", "gateway", RanImage("gw:v1", "sha256:gw", ImageSource.DOCKER, "source:sha256:g"))
+        ran_image("gw", "email", RanImage("mail:v1", "sha256:mail", ImageSource.DOCKER))
+        ran_image("sb-desktop", "computer", RanImage("desk@sha256:d", "sha256:d", ImageSource.PINNED, "composed:k"))
+        ran_image("sb-failed", "agent", RanImage("solver:v1", "sha256:failed", ImageSource.DOCKER))
         return Verification(score=1.0)
 
 
@@ -251,11 +252,12 @@ def test_an_attempt_records_each_sandbox_its_deployments_ran_on_once_a_judges_ow
         ("env", "office", "sb-desktop", "modal_vm"), ("agent", "solver", "sb-solver", "modal"),
         ("agent", "judge-agent", "sb-judge", "local")]
     assert set(runtime.types["sandbox_providers"]) == {"local", "modal", "modal_vm"}
-    images = {s.sandbox_id: [(i.service, i.digest, i.source) for i in s.images or ()] for s in lock.sandboxes}
-    assert images == {"sb-box": [], "gw": [("gateway", "sha256:gw", "docker"), ("email", "sha256:mail", "docker")],
-                      "sb-desktop": [("computer", "sha256:d", "pinned")], "sb-solver": [],
-                      "sb-judge": [("agent", "sha256:judge", "docker")]}
-    assert next(s for s in lock.sandboxes if s.sandbox_id == "sb-box").images is None
+    images = {s.sandbox_id: [(i.service, i.digest, i.source, i.identity) for i in s.images] for s in lock.sandboxes}
+    assert images == {"sb-box": [], "gw": [("gateway", "sha256:gw", "docker", "source:sha256:g"),
+                                           ("email", "sha256:mail", "docker", None)],
+                      "sb-desktop": [("computer", "sha256:d", "pinned", "composed:k")], "sb-solver": [],
+                      "sb-judge": [("agent", "sha256:judge", "docker", None)]}
+    assert type(lock.sandboxes[1].images[0].source) is str
 
 
 def test_a_deployment_a_retry_rolled_back_is_listed_with_the_one_it_redeployed():
@@ -592,7 +594,7 @@ def test_every_field_of_the_records_survives_a_round_trip():
                               graded_settings={"a": 2})
     read = ReadRecord(kind="env", id="office", version=2, type="multi", latest=True, alias=True,
                       image_identity="source:sha256:x")
-    image = ImageRecord(service="agent", reference="solver:v3", digest="im-1", source="modal")
+    image = ImageRecord(service="agent", reference="solver:v3", digest="im-1", source="modal", identity="source:sha256:s")
     sandbox = SandboxRecord(kind="agent", name="solver", sandbox_id="sb-1", type="modal", images=(image,))
     lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read],
                    steps_run=["reads", "score"], completed=True, sandboxes=[sandbox], stage=Stage.FINISHED,

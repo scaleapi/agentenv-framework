@@ -18,7 +18,7 @@ import uuid
 import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, AsyncIterator, Callable, ClassVar, Iterable, Optional
 
@@ -28,7 +28,6 @@ from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM
 from agent_env.utils.paths import validate_relative_filename
 
 if TYPE_CHECKING:
-    from agent_env.providers.sandbox_providers.deployed import RanImage
     from agent_env.store.object_store import ObjectStore
 
 logger = logging.getLogger(__name__)
@@ -155,6 +154,28 @@ class NetworkPolicy:
         )
 
 
+class ImageSource(StrEnum):
+    """Where an image's digest came from, each a different kind of id, so two compare only from the same source:
+    ``docker``, the id the Docker daemon a container runs on gives its image; ``pinned``, the registry digest the
+    reference it ran by names; ``modal``, the id of the image Modal built from its context."""
+
+    DOCKER = "docker"
+    PINNED = "pinned"
+    MODAL = "modal"
+
+
+@dataclass(frozen=True)
+class RanImage:
+    """An image a container ran: the ``reference`` it ran by, its ``digest`` and that digest's ``source``, None both
+    when nothing names one, as for a tag a provider runs by its name alone; and its ``identity``, what the image is
+    whichever build of it ran (``DockerImageArtifact.image_identity``), when the deploy took it from an artifact."""
+
+    reference: str
+    digest: Optional[str] = None
+    source: Optional[ImageSource] = None
+    identity: Optional[str] = None
+
+
 class Sandbox(ABC):
     """Universal sandbox contract — anything that can host a process and expose ports."""
 
@@ -178,7 +199,8 @@ class Sandbox(ABC):
     platform: str | None = DEFAULT_BUILD_PLATFORM
     # The host other containers on its provider's private network reach it at, ready for a URL; None when it's on none.
     private_host: str | None = None
-    # The image a container-only provider booted this sandbox from, as it ran it; None when it doesn't say.
+    # The image a container-only provider booted this sandbox from, as it ran it, set as it creates it; None when it
+    # doesn't say, and on a sandbox ``get_sandbox`` reattaches, which doesn't restore it.
     booted_image: RanImage | None = None
 
     @property

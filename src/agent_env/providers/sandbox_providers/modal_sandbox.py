@@ -19,9 +19,8 @@ import modal
 
 from agent_env.attribution import PIPELINE_STEP_KEY, RUN_ID_KEY, Attribution
 from agent_env.config import get_config
-from agent_env.providers.sandbox_providers.deployed import RanImage
 from agent_env.providers.sandbox_providers.images import asked
-from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy, Sandbox
+from agent_env.providers.sandbox_providers.sandbox import ImageSource, NetworkMode, NetworkPolicy, RanImage, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_CONTAINER,
     Accepts,
@@ -416,11 +415,11 @@ class ModalSandboxProvider(SandboxProvider):
         app_name = self._app_name
         app = await self._get_app(app_name, app_tags)
 
-        built_id = None
+        built_id, pulled = None, self._pinned.get(image_name, image_name)
         if (prepared := self._context_images.get(image_name)) is not None:
             image, built_id = await self._context_image(prepared)
         else:
-            image = await self._registry_image(self._pinned.get(image_name, image_name))
+            image = await self._registry_image(pulled)
         booted_id = built_id
 
         logger.info(
@@ -524,8 +523,7 @@ class ModalSandboxProvider(SandboxProvider):
                 i6pn_address=i6pn_address,
                 network_policy=effective,
             )
-            sandbox.booted_image = (RanImage(image_name, booted_id, "modal") if booted_id
-                                    else asked(self._pinned.get(image_name, image_name)))
+            sandbox.booted_image = RanImage(image_name, booted_id, ImageSource.MODAL) if booted_id else asked(pulled)
             if vnc_port in tunnel_urls:
                 sandbox.vnc_url = f"{tunnel_urls[vnc_port]}/vnc.html"
                 logger.info(f"Modal sandbox vnc_url: {sandbox.vnc_url}")

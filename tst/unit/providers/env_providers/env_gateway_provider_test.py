@@ -40,6 +40,7 @@ from agent_env.providers.env_providers.env_gateway_provider import (
     EnvironmentGatewayProvider,
     SidecarConfig,
     WebsiteConfig,
+    _asked_images,
     _compose_services,
     mcp_server_config,
 )
@@ -47,7 +48,9 @@ from agent_env.providers.env_providers.env_provider import DeployRefused
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import ChainedSandboxProvider
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
-from agent_env.providers.sandbox_providers.sandbox import Sandbox, VmSandbox
+from agent_env.providers.sandbox_providers.deployed import recording
+from agent_env.providers.sandbox_providers.images import asked
+from agent_env.providers.sandbox_providers.sandbox import RanImage, Sandbox, VmSandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import Accepts
 from agent_env.providers.env_state import LocalPostgresStateProvider
 from agent_env.config import get_config, set_document_store
@@ -651,6 +654,26 @@ async def _run_container_deploy(*, cpu=None, memory_mb=None) -> list[dict]:
 
 
 @pytest.mark.asyncio
+async def test_a_container_deploy_notes_the_image_each_of_its_containers_ran_with_its_artifacts_identity():
+    provider, gp = ModalSandboxProvider(), EnvironmentGatewayProvider()
+
+    async def create_container(**kwargs):
+        name = kwargs["image_name"].rsplit("/", 1)[-1]
+        return _FakeSandbox(name, kwargs["port"], f"https://{name}.modal.host")
+
+    with _slack_in_containers(gp, provider, create_container) as args, recording() as noted:
+        args["mcp_server_images"] = [_image("mcp-slack").model_copy(update={"source_digest": "sha256:slack"})]
+        await gp._deploy_via_containers(sandbox_provider=provider, **args)
+
+    assert sorted((i.sandbox_id, i.service, i.image) for i in noted.images) == [
+        ("agent-gateway", "gateway", RanImage("agent-gateway")),
+        ("db-mcp", "db-mcp", RanImage("123.dkr.ecr.us-west-2.amazonaws.com/db-mcp")),
+        ("mcp-slack", "slack", RanImage("mcp-slack", identity="source:sha256:slack")),
+        ("pgweb", "pgweb", RanImage("123.dkr.ecr.us-west-2.amazonaws.com/pgweb")),
+        ("postgres", "servicedb", RanImage("123.dkr.ecr.us-west-2.amazonaws.com/postgres"))]
+
+
+@pytest.mark.asyncio
 async def test_a_deploy_cancelled_while_its_containers_are_created_closes_those_already_made():
     """Each container is recorded as it's created, so the close a cancelled deploy gets terminates the ones made
     before the cancel, not only those a finished batch would have recorded."""
@@ -1081,6 +1104,26 @@ def test_compose_remote_renders_probe_and_points_at_remote():
     assert f"DATABASE_URL={provider.url_for_environment('slack', instance=instance)}" in compose
     # Gateway points at the remote base.
     assert f"SERVICE_DB_URL={db_url_base}" in compose
+
+
+def test_each_service_a_compose_renders_is_asked_for_by_the_image_it_names_with_its_artifacts_identity():
+    """What a VM gateway's stack notes for a service its lookup doesn't find, and the identity it notes each with."""
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    slack = _image("mcp-slack").model_copy(update={"source_digest": "sha256:slack"})
+    compose = EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")],
+        gateway_image="agent-gateway",
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+    )
+
+    images = _asked_images(compose, [slack, _image("agent-gateway")])
+
+    assert list(images) == _compose_services(compose)
+    assert images["slack"] == RanImage("mcp-slack", identity="source:sha256:slack")
+    assert images["gateway"] == RanImage("agent-gateway")
+    assert images["servicedb"] == asked(ServiceDBConfig().db_image)
 
 
 def test_compose_local_still_renders_servicedb():

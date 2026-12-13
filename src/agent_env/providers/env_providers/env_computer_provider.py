@@ -196,7 +196,7 @@ class EnvironmentComputerProvider(_SandboxEnvironmentProvider):
         self._environment_sandboxes[name] = booted.sandbox
         try:
             _require_name(env, booted.card)
-            ran_image(booted.sandbox.sandbox_id, "computer", asked(build["image"]))
+            ran_image(booted.sandbox.sandbox_id, "computer", asked(build["image"], f"composed:{build['key']}"))
             record = DeployedSandboxEnv(
                 env_id=env.id, env_version=env.version, env_provider_type=self.type,
                 environment_card_url=f"{booted.url}{WELL_KNOWN_PATH}", environment_card=booted.card,

@@ -12,7 +12,7 @@ import pytest
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.config import get_config
 from agent_env.providers.sandbox_providers import modal_sandbox
-from agent_env.providers.sandbox_providers.deployed import RanImage
+from agent_env.providers.sandbox_providers.sandbox import ImageSource, RanImage
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandbox, ModalSandboxProvider
 from agent_env.store import set_object_store
 from tst.unit.store.fakes import ConfiguredObjectStore
@@ -515,5 +515,24 @@ async def test_a_container_keeps_the_image_it_booted_from_pinned_when_its_artifa
         create.aio = AsyncMock(return_value=_ready_sandbox())
         tagged = await _patched_provider.create_container(image_name="registry.example/other:v1", port=18765, env={})
 
-    assert pinned.booted_image == RanImage(f"ghcr.io/team/gateway:src-1@{digest}", digest, "pinned")
+    assert pinned.booted_image == RanImage(f"ghcr.io/team/gateway:src-1@{digest}", digest, ImageSource.PINNED)
     assert tagged.booted_image == RanImage("registry.example/other:v1")
+
+
+@pytest.mark.asyncio
+async def test_a_container_keeps_the_reference_it_pulled_though_another_deploy_changes_its_pin_meanwhile(
+        _patched_provider, monkeypatch):
+    monkeypatch.setattr(modal_sandbox.modal.Image, "from_registry", lambda name, **kwargs: MagicMock())
+    digest, name = "sha256:" + "8" * 64, "ghcr.io/team/gateway:src-1"
+    await _patched_provider.prepare_image(DockerImageArtifact(id="gw", description="d", image_name=name,
+                                                              image_digest=digest))
+
+    async def create(*args, **kwargs):
+        _patched_provider._pinned.pop(name)
+        return _ready_sandbox()
+
+    with patch("agent_env.providers.sandbox_providers.modal_sandbox.modal.Sandbox.create") as fake:
+        fake.aio = AsyncMock(side_effect=create)
+        sandbox = await _patched_provider.create_container(image_name=name, port=18765, env={})
+
+    assert sandbox.booted_image == RanImage(f"{name}@{digest}", digest, ImageSource.PINNED)

@@ -187,8 +187,8 @@ def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], 
     its end, which it didn't when the block was ``stopped`` (an exception other than a verdict, or a cancel), both left
     None when no step was noted and the block wasn't stopped, as for a worker that doesn't note its steps; and, as its
     evidence, the sandboxes its deployments ran on (``ran_on``), with the ``deployments`` it noted and didn't keep in
-    its context and the images it noted they ran, None without them, as for a caller that doesn't record them. In its runtime, the types of the envs,
-    artifacts and providers it used, every sandbox's provider among them."""
+    its context and the images it noted they ran, None without them, as for a caller that doesn't record them. In its
+    runtime, the types of the envs, artifacts and providers it used, every sandbox's provider among them."""
     reads = list(reads)
     sandboxes = None if deployments is None else _evidence(context, deployments)
     types = {group: dict(found) for group, found in runtime.types.items()}
@@ -236,7 +236,8 @@ def ran_on(context: TaskStepContext, deployments: Optional[Deployments] = None) 
     among them, its agents', one installed into another deployment's sandbox being that deployment's, and those a retry
     rolled back), each named as the deployment its context keeps names it, None for one a retry rolled back; then the
     ``deployments`` it noted and kept out of its context; each with the images ``deployments`` noted its containers
-    ran, the last noted for each container, None when none was noted on it."""
+    ran, the last noted for each container by its service, so two stacks sharing a sandbox keep one image a service.
+    Without ``deployments``, as for a caller that doesn't note them, none has images."""
     names: dict[str, str] = {}
     for sandbox in context.deployed_sandboxes:
         names.setdefault(sandbox.sandbox_id, sandbox.sandbox_name)
@@ -250,13 +251,15 @@ def ran_on(context: TaskStepContext, deployments: Optional[Deployments] = None) 
                for r in recorded_sandboxes(context)}
     for d in deployments or ():
         records.setdefault(d.sandbox_id, SandboxRecord(d.kind, d.name, d.sandbox_id, d.sandbox_type))
+    if deployments is None:
+        return list(records.values())
     images: dict[str, dict[str, ImageRecord]] = {}
-    for noted in deployments.images if deployments is not None else ():
+    for noted in deployments.images:
         image = noted.image
-        images.setdefault(noted.sandbox_id, {})[noted.service] = ImageRecord(noted.service, image.reference,
-                                                                            image.digest, image.source)
-    return [dataclasses.replace(record, images=tuple(by_service.values()))
-            if (by_service := images.get(record.sandbox_id)) else record for record in records.values()]
+        images.setdefault(noted.sandbox_id, {})[noted.service] = ImageRecord(
+            noted.service, image.reference, image.digest, image.source and str(image.source), image.identity)
+    return [dataclasses.replace(record, images=tuple(images.get(record.sandbox_id, {}).values()))
+            for record in records.values()]
 
 
 def _evidence(context: TaskStepContext, deployments: Deployments) -> Optional[list[SandboxRecord]]:
