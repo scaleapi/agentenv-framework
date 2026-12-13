@@ -43,8 +43,13 @@ def of_artifact(artifact: DockerImageArtifact) -> RanImage:
 
 
 def identities(artifacts: Iterable[DockerImageArtifact]) -> dict[str, str]:
-    """The identity of each of ``artifacts`` that has one, by its image's name."""
-    return {artifact.image_name: artifact.image_identity for artifact in artifacts if artifact.image_identity}
+    """The identity of each of ``artifacts`` that has one, by its image's name ``unpinned``, as a lookup reads it."""
+    return {unpinned(artifact.image_name): artifact.image_identity for artifact in artifacts if artifact.image_identity}
+
+
+def unpinned(reference: str) -> str:
+    """``reference`` without the digest it's pinned to, if any: an image named either way is one name."""
+    return reference.partition("@")[0]
 
 
 async def note_image(sandbox: Sandbox, service: str, image: RanImage, *, container: Optional[str] = None) -> None:
@@ -63,7 +68,7 @@ async def note_image(sandbox: Sandbox, service: str, image: RanImage, *, contain
             logger.warning("The image %s runs on sandbox %s couldn't be read: %s", service, sandbox.sandbox_id, e)
     elif sandbox.booted_image is not None:
         ran = sandbox.booted_image
-    identity = image.identity if _unpinned(ran.reference) == _unpinned(image.reference) else None
+    identity = image.identity if unpinned(ran.reference) == unpinned(image.reference) else None
     ran_image(sandbox.sandbox_id, service, dataclasses.replace(ran, identity=identity))
 
 
@@ -72,7 +77,7 @@ async def note_compose_images(sandbox: VmSandbox, compose_argv: Sequence[str], s
     """Note the image each of ``services`` of the compose stack ``compose_argv`` runs on ``sandbox``, by its service
     name: as found, or as the reference it was asked to run, ``services``' value, for one the lookup doesn't find, or
     for every one when it fails or outlasts ``_LOOKUP_TIMEOUT_S``, with a warning. Each has the identity ``by_name``
-    gives the reference it ran by, if any."""
+    gives the reference it ran by, ``unpinned``, if any."""
     if not recording_active():
         return
     found: dict[str, RanImage] = {}
@@ -84,11 +89,7 @@ async def note_compose_images(sandbox: VmSandbox, compose_argv: Sequence[str], s
                        sandbox.sandbox_id, e)
     for service, reference in services.items():
         ran = found.get(service) or asked(reference)
-        ran_image(sandbox.sandbox_id, service, dataclasses.replace(ran, identity=by_name.get(_unpinned(ran.reference))))
-
-
-def _unpinned(reference: str) -> str:
-    return reference.partition("@")[0]
+        ran_image(sandbox.sandbox_id, service, dataclasses.replace(ran, identity=by_name.get(unpinned(ran.reference))))
 
 
 async def _compose_images(sandbox: VmSandbox, compose_argv: Sequence[str], services: list[str]) -> dict[str, RanImage]:

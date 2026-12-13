@@ -61,10 +61,12 @@ def test_an_artifacts_image_is_asked_for_by_its_name_with_its_identity():
     built = DockerImageArtifact(id="solver", description="d", image_name="solver:v3", source_digest="sha256:src")
     published = built.model_copy(update={"source_digest": None, "image_digest": "sha256:" + "b" * 64})
     tarball = DockerImageArtifact(id="data", description="d", image_name="data:v1")
+    by_ref = DockerImageArtifact(id="ref", description="d", image_name=PINNED)
 
     assert of_artifact(built) == RanImage("solver:v3", identity="source:sha256:src")
     assert of_artifact(published) == RanImage("solver:v3", identity="registry:sha256:" + "b" * 64)
-    assert identities([built, tarball]) == {"solver:v3": "source:sha256:src"}
+    assert identities([built, tarball, by_ref]) == {"solver:v3": "source:sha256:src",
+                                                    "registry.example/solver": "registry:sha256:" + "a" * 64}
 
 
 async def test_nothing_is_looked_up_outside_a_run():
@@ -164,6 +166,17 @@ async def test_a_compose_lookup_that_fails_notes_every_service_as_asked_for_with
     assert [(i.service, i.image) for i in noted.images] == [
         ("gateway", asked("gw:v1", "source:gw")), ("email", asked(PINNED))]
     assert "noted as asked for" in caplog.text
+
+
+async def test_a_service_asked_for_by_a_pinned_name_keeps_the_identity_of_the_artifact_that_names_it():
+    """An image a registry reference was written by keeps its name pinned; a service asked to run it is still it."""
+    pinned = DockerImageArtifact(id="ref", description="d", image_name=PINNED)
+
+    with recording() as noted:
+        await note_compose_images(_Vm((1, "", "no such project")), ["docker", "compose"], {"solver": PINNED},
+                                  identities([pinned]))
+
+    assert [i.image for i in noted.images] == [asked(PINNED, "registry:sha256:" + "a" * 64)]
 
 
 async def test_a_lookup_that_outlasts_its_time_notes_what_was_asked_for(monkeypatch):

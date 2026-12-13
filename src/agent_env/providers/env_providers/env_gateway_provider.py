@@ -76,7 +76,14 @@ from agent_env.providers.env_providers.env_provider import (
     _size_kwargs,
     _tool_names,
 )
-from agent_env.providers.sandbox_providers.images import asked, identities, note_compose_images, note_image, of_artifact
+from agent_env.providers.sandbox_providers.images import (
+    asked,
+    identities,
+    note_compose_images,
+    note_image,
+    of_artifact,
+    unpinned,
+)
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
 from agent_env.providers.sandbox_providers.sandbox import RanImage, Sandbox, VmSandbox, port_bindings
 from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -1415,7 +1422,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
     def _asked_store_image(self, reference: str) -> RanImage:
         """``reference``, an image the local state store starts, as asked for, with its artifact's identity if it's one
         of the store's own."""
-        return asked(reference, identities(self._state_provider.store_images_to_load()).get(reference))
+        return asked(reference, identities(self._state_provider.store_images_to_load()).get(unpinned(reference)))
 
     async def _provision_sidecar(self, deploy: _ContainerDeploy, spec) -> Sandbox:
         logger.info(f"Provisioning {spec.name} from {spec.image}...")
