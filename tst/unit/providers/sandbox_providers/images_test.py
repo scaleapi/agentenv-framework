@@ -10,7 +10,14 @@ import pytest
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.providers.sandbox_providers import images
 from agent_env.providers.sandbox_providers.deployed import SandboxImage, recording
-from agent_env.providers.sandbox_providers.images import asked, identities, note_compose_images, note_image, of_artifact
+from agent_env.providers.sandbox_providers.images import (
+    asked,
+    identities,
+    identity_of,
+    note_compose_images,
+    note_image,
+    of_artifact,
+)
 from agent_env.providers.sandbox_providers.sandbox import ImageSource, RanImage, Sandbox, VmSandbox
 
 pytestmark = pytest.mark.asyncio
@@ -65,8 +72,22 @@ def test_an_artifacts_image_is_asked_for_by_its_name_with_its_identity():
 
     assert of_artifact(built) == RanImage("solver:v3", identity="source:sha256:src")
     assert of_artifact(published) == RanImage("solver:v3", identity="registry:sha256:" + "b" * 64)
-    assert identities([built, tarball, by_ref]) == {"solver:v3": "source:sha256:src",
-                                                    "registry.example/solver": "registry:sha256:" + "a" * 64}
+    assert identities([built, tarball, by_ref]) == {"solver:v3": "source:sha256:src", PINNED: "registry:sha256:" + "a" * 64}
+
+
+@pytest.mark.parametrize("by_name, reference, identity", [
+    ({"srv:v1@sha256:a": "A"}, "srv:v1@sha256:a", "A"),
+    ({"srv:v1": "T"}, "srv:v1@sha256:a", "T"),
+    ({"srv:v1@sha256:a": "A"}, "srv:v1", "A"),
+    ({"srv:v1@sha256:a": "A"}, "srv:v1@sha256:b", None),
+    ({"srv:v1@sha256:a": "A", "srv:v1@sha256:b": "B"}, "srv:v1", None),
+    ({"srv:v1@sha256:a": "A", "srv:v1@sha256:b": "B"}, "srv:v1@sha256:b", "B"),
+    ({"srv:v1": "T", "srv:v1@sha256:a": "A"}, "srv:v1", "T"),
+    ({"srv:v1": "T"}, "srv:v2", None),
+], ids=["exact pin", "pinned run of a tag", "tag run of one pin", "another pin", "a tag of two pins", "one of two pins",
+        "a tag named exactly", "another tag"])
+def test_an_image_takes_the_identity_of_the_one_artifact_it_is(by_name, reference, identity):
+    assert identity_of(by_name, reference) == identity
 
 
 async def test_nothing_is_looked_up_outside_a_run():
@@ -168,15 +189,25 @@ async def test_a_compose_lookup_that_fails_notes_every_service_as_asked_for_with
     assert "noted as asked for" in caplog.text
 
 
-async def test_a_service_asked_for_by_a_pinned_name_keeps_the_identity_of_the_artifact_that_names_it():
-    """An image a registry reference was written by keeps its name pinned; a service asked to run it is still it."""
-    pinned = DockerImageArtifact(id="ref", description="d", image_name=PINNED)
+async def test_services_of_one_name_pinned_apart_each_keep_their_own_artifacts_identity():
+    """An image a registry reference was written by keeps its name pinned, so two such may share a name."""
+    a, b = f"srv:v1@sha256:{'a' * 64}", f"srv:v1@sha256:{'b' * 64}"
+    artifacts = [DockerImageArtifact(id=key, description="d", image_name=name) for key, name in (("a", a), ("b", b))]
 
     with recording() as noted:
-        await note_compose_images(_Vm((1, "", "no such project")), ["docker", "compose"], {"solver": PINNED},
-                                  identities([pinned]))
+        await note_compose_images(_Vm((1, "", "no such project")), ["docker", "compose"], {"one": a, "two": b},
+                                  identities(artifacts))
 
-    assert [i.image for i in noted.images] == [asked(PINNED, "registry:sha256:" + "a" * 64)]
+    assert [i.image.identity for i in noted.images] == [f"registry:sha256:{'a' * 64}", f"registry:sha256:{'b' * 64}"]
+
+
+async def test_a_container_that_ran_another_pin_of_the_name_asked_for_doesnt_take_its_identity():
+    sandbox = _Vm(CLASSIC, (0, f"/agent-api\t\tsolver:v3@sha256:{'b' * 64}\tsha256:other\n", ""))
+
+    with recording() as noted:
+        await note_image(sandbox, "agent", asked(f"solver:v3@sha256:{'a' * 64}", "registry:a"))
+
+    assert noted.images[0].image.identity is None
 
 
 async def test_a_lookup_that_outlasts_its_time_notes_what_was_asked_for(monkeypatch):
