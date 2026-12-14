@@ -46,7 +46,9 @@ disk:
   is the role its registration names, unless the task has a role of its own. The CLI reaches them through a relay of
   the task's own on loopback, which passes every request and answer on as it is but for a tool result's embedded file
   that has text, which goes as a text resource, whose text the CLI puts in the tool result: a text file's bytes (a
-  `.txt`, a `.csv`) and a PDF's text, by `pdftotext` (poppler's, which the image has). OpenCode drops an embedded
+  `.txt`, a `.csv`), a PDF's text, by `pdftotext` (poppler's, which the image has), a `.docx`'s paragraphs and tables
+  and an `.xlsx`'s sheets as CSV (cached formula values, dates as serial numbers), read from their XML parts with the
+  standard library, within caps on entries and unpacked bytes. OpenCode drops an embedded
   file of any type but an image or a PDF, and gives a PDF only to a model that declares PDF input, so the model never
   saw such a file. Images, and files with no text (binary, a scanned PDF), go on as they came. A legacy HTTP+SSE
   server's stream names its messages' endpoint at the relay, which sends them on to the server;

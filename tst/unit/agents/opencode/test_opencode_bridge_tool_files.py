@@ -6,10 +6,12 @@ import asyncio
 import base64
 import contextlib
 import gzip
+import io
 import json
 import shutil
 import subprocess
 import time
+import zipfile
 from urllib.parse import urljoin
 
 import pytest
@@ -101,6 +103,95 @@ def test_a_long_text_file_is_cut_with_a_note():
     opencode_bridge._text_files(message)
 
     assert _resource(message)["text"].endswith("\n[5 more characters not shown]")
+
+
+W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+S = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+R = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _zip(parts: dict[str, str | bytes], types: bool = True) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in ({"[Content_Types].xml": "<Types/>"} if types else {}).items() | parts.items():
+            archive.writestr(name, data)
+    return out.getvalue()
+
+
+def _docx(body: str) -> bytes:
+    return _zip({"word/document.xml": f"<w:document {W}><w:body>{body}</w:body></w:document>"})
+
+
+def _xlsx(sheets: dict[str, str], strings: list[str] = ()) -> bytes:
+    """A workbook whose sheets are named in workbook.xml and found through its rels, the second listed first."""
+    names = list(sheets)
+    listed = "".join(f'<sheet name="{n}" sheetId="{i + 1}" r:id="rId{i + 1}"/>' for i, n in enumerate(names))
+    rels = "".join(f'<Relationship Id="rId{i + 1}" Target="worksheets/s{i + 1}.xml"/>' for i in range(len(names)))
+    shared = "".join(f"<si><t>{t}</t></si>" for t in strings)
+    return _zip({
+        "xl/workbook.xml": f"<workbook {S} {R}><sheets>{listed}</sheets></workbook>",
+        "xl/_rels/workbook.xml.rels": f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>',
+        "xl/sharedStrings.xml": f"<sst {S}>{shared}</sst>",
+        **{f"xl/worksheets/s{i + 1}.xml": f"<worksheet {S}><sheetData>{sheets[n]}</sheetData></worksheet>"
+           for i, n in enumerate(names)},
+    })
+
+
+def test_a_word_document_goes_as_its_paragraphs_and_tables():
+    body = ('<w:p><w:r><w:t>Invoice </w:t></w:r><w:r><w:t>42</w:t><w:tab/><w:t>due</w:t></w:r></w:p>'
+            '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cost</w:t></w:r></w:p></w:tc></w:tr>'
+            '<w:tr><w:tc><w:p><w:r><w:t>Desk</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>100.00</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+            '<w:sdt><w:sdtContent><w:p><w:r><w:t>Signed</w:t><w:br/><w:t>Ann</w:t></w:r></w:p></w:sdtContent></w:sdt>')
+    message = _result(_blob(_docx(body), DOCX_MIME))
+
+    assert opencode_bridge._text_files(message) is True
+    assert _resource(message)["text"] == "Invoice 42\tdue\nItem | Cost\nDesk | 100.00\nSigned\nAnn"
+
+
+def test_a_workbook_goes_as_each_sheet_by_name_as_csv():
+    totals = ('<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="inlineStr"><is><t>Paid, net</t></is></c></row>'
+              '<row r="3"><c r="A3"><v>45291</v></c><c r="B3"><f>SUM(1,2)</f><v>3</v></c><c r="C3" t="b"><v>1</v></c></row>'
+              '<row r="4"><c r="A4" t="s"><v>1</v></c><c r="B4" t="e"><v>#DIV/0!</v></c></row>')
+    data = _xlsx({"Totals": totals, "Empty": ""}, strings=["Date", "Note"])
+
+    text = opencode_bridge._file_text(data)
+
+    # A date stays Excel's serial number, a formula its cached value.
+    assert text == '## Sheet: Totals\nDate,,"Paid, net"\n45291,3,TRUE\nNote,#DIV/0!\n## Sheet: Empty\n'
+
+
+def test_a_workbook_too_long_or_too_wide_is_cut_with_a_note(monkeypatch):
+    monkeypatch.setattr(opencode_bridge, "_TOOL_FILE_TEXT_LIMIT", 50)
+    monkeypatch.setattr(opencode_bridge, "_XLSX_MAX_COLUMNS", 2)
+    rows = "".join(f'<row r="{i}"><c r="A{i}"><v>{i}</v></c><c r="XFD{i}"><v>9</v></c></row>' for i in range(1, 100))
+
+    text = opencode_bridge._file_text(_xlsx({"Big": rows}))
+
+    assert text.startswith("## Sheet: Big\n1\n2\n") and text.endswith("\n[the rest of the workbook not shown]\n")
+    assert "99" not in text and "9," not in text
+    wide = '<row r="1"><c r="A1"><v>1</v></c><c r="XFD1"><v>9</v></c></row>'
+    assert opencode_bridge._file_text(_xlsx({"Wide": wide})) == "## Sheet: Wide\n1\n[columns past 2 not shown]\n"
+
+
+def test_a_zip_that_is_corrupt_too_big_or_not_a_document_is_left_as_it_came(monkeypatch):
+    docx = _docx("<w:p><w:r><w:t>hi</w:t></w:r></w:p>")
+    for data in (docx[:40], b"PK\x03\x04" + b"\x00" * 100,  # cut short, garbage
+                 _zip({"word/document.xml": "<w:document"}),  # bad XML
+                 _zip({"notes.txt": "hello"}),  # a plain zip
+                 _zip({"word/document.xml": "<x/>"}, types=False),  # no [Content_Types].xml
+                 _docx("")):  # no text
+        message = _result(_blob(data, DOCX_MIME))
+
+        assert opencode_bridge._text_files(message) is False
+        assert "blob" in _resource(message)
+
+    # A part that unpacks past the cap (a zip bomb), and a zip of too many entries.
+    monkeypatch.setattr(opencode_bridge, "_OFFICE_MAX_XML_BYTES", 1000)
+    assert opencode_bridge._file_text(_docx("<w:p><w:r><w:t>" + "a" * 2000 + "</w:t></w:r></w:p>")) is None
+    monkeypatch.setattr(opencode_bridge, "_OFFICE_MAX_ENTRIES", 3)
+    assert opencode_bridge._file_text(_zip({"word/document.xml": "<x/>", "a": "", "b": ""})) is None
 
 
 def test_a_json_answer_and_a_batch_are_rewritten_and_others_left_as_they_came():

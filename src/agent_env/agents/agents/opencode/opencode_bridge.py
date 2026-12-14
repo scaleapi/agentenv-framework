@@ -19,7 +19,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import csv
 import hashlib
+import io
 import json
 import logging
 import os
@@ -31,6 +33,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -1333,8 +1338,11 @@ def _text_files(message) -> bool:
 
 
 def _file_text(raw: bytes) -> str | None:
-    """A file's text: a PDF's, by poppler's pdftotext where it is installed (the image has it), else its bytes as
-    UTF-8; None for a file with neither, such as a scanned PDF or binary."""
+    """A file's text: a PDF's, by poppler's pdftotext where it is installed (the image has it), a Word document's or
+    an Excel workbook's (``_office_text``), else its bytes as UTF-8; None for a file with none, such as a scanned PDF
+    or binary."""
+    if raw.startswith(b"PK\x03\x04"):
+        return _office_text(raw)
     if not raw.startswith(b"%PDF"):
         try:
             return raw.decode("utf-8")
@@ -1347,3 +1355,162 @@ def _file_text(raw: bytes) -> str | None:
         return None
     text = done.stdout.decode("utf-8", "replace")
     return text if text.strip() else None
+
+
+# What of a .docx or .xlsx (a zip of XML parts) is read: its entries, and the bytes its parts unpack to, which bound a
+# zip bomb; a workbook's columns, past which a row's cells aren't shown.
+_OFFICE_MAX_ENTRIES = 10_000
+_OFFICE_MAX_XML_BYTES = 64 * 1024 * 1024
+_XLSX_MAX_COLUMNS = 512
+
+
+class _TooBig(Exception):
+    """A part past ``_OFFICE_MAX_XML_BYTES``."""
+
+
+def _office_text(raw: bytes) -> str | None:
+    """A Word document's text (``_docx_text``) or an Excel workbook's (``_xlsx_text``), by the parts its zip holds;
+    None for any other zip, one that's corrupt, encrypted or too big, or one with no text."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            names = archive.namelist()
+            if len(names) > _OFFICE_MAX_ENTRIES or "[Content_Types].xml" not in names:
+                return None
+            budget = [_OFFICE_MAX_XML_BYTES]
+
+            def part(name: str) -> bytes | None:
+                if name not in names:
+                    return None
+                with archive.open(name) as member:
+                    data = member.read(budget[0] + 1)
+                if len(data) > budget[0]:
+                    raise _TooBig(name)
+                budget[0] -= len(data)
+                return data
+
+            if "word/document.xml" in names:
+                text = _docx_text(part("word/document.xml"))
+            elif "xl/workbook.xml" in names:
+                text = _xlsx_text(part, names)
+            else:
+                return None
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, ET.ParseError, _TooBig, OSError, EOFError, RuntimeError,
+            NotImplementedError, ValueError, zlib.error):
+        return None
+    return text if text.strip() else None
+
+
+def _local(tag) -> str:
+    """An XML name without its namespace: OOXML has a transitional and a strict namespace for each part."""
+    return tag.rpartition("}")[2] if isinstance(tag, str) else ""
+
+
+def _docx_text(document: bytes) -> str:
+    """``word/document.xml``'s body: a line per paragraph, a table's rows as cells joined by `` | ``. Headers,
+    footers, notes and comments, in other parts, are left out."""
+    body = next((el for el in ET.fromstring(document) if _local(el.tag) == "body"), None)
+    lines: list[str] = []
+
+    def paragraph(p) -> str:
+        out = []
+        for el in p.iter():
+            name = _local(el.tag)
+            if name == "t" and el.text:
+                out.append(el.text)
+            elif name == "tab":
+                out.append("\t")
+            elif name in ("br", "cr"):
+                out.append("\n")
+        return "".join(out)
+
+    def block(el) -> None:
+        name = _local(el.tag)
+        if name == "p":
+            lines.append(paragraph(el))
+        elif name == "tbl":
+            for row in (r for r in el if _local(r.tag) == "tr"):
+                cells = [" ".join(paragraph(p) for p in cell.iter() if _local(p.tag) == "p").strip()
+                         for cell in row if _local(cell.tag) == "tc"]
+                lines.append(" | ".join(cells))
+        else:  # a content control (sdt) or its content: blocks within it
+            for child in el:
+                block(child)
+
+    for el in body if body is not None else []:
+        block(el)
+    return "\n".join(lines)
+
+
+def _xlsx_text(part: Callable[[str], bytes | None], names: list[str]) -> str:
+    """Each worksheet, by its name, as CSV: a formula's cell as its cached value, a date as Excel's serial number
+    (its format, in styles.xml, isn't read). Stops once the text is past ``_TOOL_FILE_TEXT_LIMIT``, saying so."""
+    shared: list[str] = []
+    if strings := part("xl/sharedStrings.xml"):
+        shared = [_string_text(si) for si in ET.fromstring(strings)]
+    targets = {}
+    if rels := part("xl/_rels/workbook.xml.rels"):
+        for rel in ET.fromstring(rels):
+            target = rel.get("Target", "")
+            targets[rel.get("Id")] = target.lstrip("/") if target.startswith("/") else "xl/" + target
+    sheets = []
+    for i, sheet in enumerate(el for el in ET.fromstring(part("xl/workbook.xml")).iter() if _local(el.tag) == "sheet"):
+        rid = next((v for k, v in sheet.attrib.items() if _local(k) == "id"), None)
+        sheets.append((sheet.get("name") or f"Sheet{i + 1}", targets.get(rid) or f"xl/worksheets/sheet{i + 1}.xml"))
+    out = io.StringIO()
+    for name, path in sheets:
+        if path not in names:
+            continue
+        out.write(f"## Sheet: {name}\n")
+        writer = csv.writer(out, lineterminator="\n")
+        cells: dict[int, str] = {}
+        wide = False
+        for _, el in ET.iterparse(io.BytesIO(part(path))):
+            tag = _local(el.tag)
+            if tag == "c":
+                column = _column(el.get("r")) if el.get("r") else len(cells)
+                if column >= _XLSX_MAX_COLUMNS:
+                    wide = True
+                else:
+                    cells[column] = _cell(el, shared)
+                el.clear()
+            elif tag == "row":
+                if any(cells.values()):
+                    writer.writerow([cells.get(c, "") for c in range(max(cells) + 1)])
+                cells = {}
+                el.clear()
+                if out.tell() > _TOOL_FILE_TEXT_LIMIT:
+                    out.write("[the rest of the workbook not shown]\n")
+                    return out.getvalue()
+        if wide:
+            out.write(f"[columns past {_XLSX_MAX_COLUMNS} not shown]\n")
+    return out.getvalue()
+
+
+def _string_text(si) -> str:
+    """A string's text (a shared one's ``si``, an inline one's ``is``): its ``t``, or its runs' (``r/t``), not its
+    phonetic guides' (``rPh/t``)."""
+    parts = [t for el in si for t in ([el] if _local(el.tag) == "t" else el if _local(el.tag) == "r" else [])]
+    return "".join(t.text or "" for t in parts if _local(t.tag) == "t")
+
+
+def _column(ref: str) -> int:
+    """A cell reference's column, from 0: ``C5`` is 2."""
+    n = 0
+    for ch in ref:
+        if not ch.isalpha():
+            break
+        n = n * 26 + ord(ch.upper()) - 64
+    return n - 1
+
+
+def _cell(c, shared: list[str]) -> str:
+    """A cell's shown value: a shared or inline string, TRUE/FALSE, or its cached value (``v``), a formula's too."""
+    kind = c.get("t")
+    if kind == "inlineStr":
+        return "".join(_string_text(el) for el in c if _local(el.tag) == "is")
+    value = next((el.text or "" for el in c if _local(el.tag) == "v"), "")
+    if kind == "s":
+        return shared[int(value)] if value.isdigit() and int(value) < len(shared) else ""
+    if kind == "b":
+        return "TRUE" if value == "1" else "FALSE"
+    return value
