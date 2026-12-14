@@ -76,7 +76,7 @@ class AgentTurnInfraError(RuntimeError):
 
 _REDACTED_KEYS = {
     "litellm_api_key", "judge_litellm_api_key", "usersim_api_key", "remote_tokens", "cf_access_client_secret",
-    HEARTBEAT_KEY,
+    "model_headers", HEARTBEAT_KEY,
 }
 
 
