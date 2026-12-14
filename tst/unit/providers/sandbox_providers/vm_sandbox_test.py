@@ -925,6 +925,7 @@ case "$1" in
     case "$1" in
       mkdir) mkdir -p "$ROOT$3" ;;
       tar) tar -xof - -C "$ROOT$5" ;;
+      test) [ -d "$ROOT$3" ] ;;
       *) exit 99 ;;
     esac ;;
 esac
@@ -966,6 +967,19 @@ async def test_a_file_copied_into_a_gvisor_container_lands_at_its_path(tmp_path,
     assert (sandbox.root / "data docs" / name).read_bytes() == b"one\x00two"
     assert source.exists() is not remove_source
     assert not sandbox.cp_log.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_file_copied_onto_a_gvisor_containers_folder_lands_in_it_under_its_own_name(tmp_path):
+    sandbox = _RunsDockerCp(tmp_path, "runsc")
+    (sandbox.root / "data").mkdir()
+    source = tmp_path / "seed.json"
+    source.write_text("{}")
+
+    await sandbox.docker_cp(str(source), "box:/data")
+
+    assert (sandbox.root / "data" / "seed.json").read_text() == "{}"
+    assert (sandbox.root / "data").is_dir()
 
 
 @pytest.mark.asyncio

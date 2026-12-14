@@ -121,9 +121,13 @@ elif [[ $src == */. ]]; then
 else
   stage=$(mktemp -d)
   trap 'rm -rf "$stage"' EXIT
-  name=$(basename -- "$path")
+  if docker exec -u 0 "$container" test -d "$path"; then
+    name=$(basename -- "$src") into=$path
+  else
+    name=$(basename -- "$path") into=$(dirname -- "$path")
+  fi
   ln "$src" "$stage/$name" 2>/dev/null || cp -a "$src" "$stage/$name"
-  tar -C "$stage" -cf - "./$name" | docker exec -i -u 0 "$container" tar -xof - -C "$(dirname -- "$path")"
+  tar -C "$stage" -cf - "./$name" | docker exec -i -u 0 "$container" tar -xof - -C "$into"
 fi
 if [[ $remove_source == 1 ]]; then rm -f "$src"; fi
 """
@@ -687,8 +691,9 @@ class VmSandbox(Sandbox):
 
         Into a container that runs under gVisor (``runsc``, as on a shared box), the files go as a tar stream through
         ``docker exec``, extracted by the container's own ``tar`` and owned by root as ``docker cp`` leaves them:
-        gVisor never sees a file ``docker cp`` writes into a running container. The destination is then a file's full
-        path, or a directory a ``dir/.`` source's contents go into."""
+        gVisor never sees a file ``docker cp`` writes into a running container. As ``docker cp`` does, a file whose
+        destination is a directory there goes into it under its own name, and a ``dir/.`` source's contents go into
+        its destination."""
         exit_code, stdout, stderr = await self.exec_with_output(
             "sudo", "bash", "-c", _DOCKER_CP, "docker-cp", source, destination, "1" if remove_source else "0"
         )
