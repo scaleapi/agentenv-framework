@@ -127,13 +127,13 @@ async def test_a_record_with_a_control_token_sends_it_on_each_extension_call_onl
     assert [request.headers.get("authorization") for request in sent] == ["Bearer t0ken"]
     assert [deployed.control_headers_for(url) for url in (env, f"{env}/svc/clock/agentenv", f"{env}0/x",
                                                           "https://override/trajectory")] == [
-        {"Authorization": "Bearer t0ken"}] * 2 + [{}] * 2
+        {"Authorization": "Bearer t0ken", "AgentEnv-Control-Token": "t0ken"}] * 2 + [{}] * 2
     assert [deployed.control_headers_or_grant(url) for url in (env, "https://override/trajectory")] == [
-        {"Authorization": "Bearer t0ken"}, None]
+        {"Authorization": "Bearer t0ken", "AgentEnv-Control-Token": "t0ken"}, None]
     prefixed = _record(composed, _BASES[2])
     prefixed.control_token = "t0ken"
     assert [prefixed.control_headers_for(f"{prefixed.environment_url}{path}") for path in (
-        "/svc/clock/../x", "/svc/clock/../../../sb-other/x")] == [{"Authorization": "Bearer t0ken"}, {}]
+        "/svc/clock/../x", "/svc/clock/../../../sb-other/x")] == [{"Authorization": "Bearer t0ken", "AgentEnv-Control-Token": "t0ken"}, {}]
     assert DeployedEnv.from_dict(dataclasses.asdict(deployed)).control_token == "t0ken"
     assert _record(composed).control_headers == {} and _record(composed).control_headers_for(env) == {}
     assert _record(composed).control_headers_or_grant(env) is None
@@ -461,7 +461,7 @@ def test_a_gateway_record_grants_each_childs_route_its_own_token_and_everything_
             "https://gw.example/svc/desktop-2/agentenv", "https://gw.example/svc/laptop/agentenv",
             "https://gw.example/svc/pgweb/", "https://elsewhere/svc/desktop/agentenv"]
     assert [gateway.control_headers_for(url) for url in urls] == [
-        {"Authorization": "Bearer desk-own"}] * 2 + [{"Authorization": "Bearer env-token"}] * 3 + [{}]
+        {"Authorization": "Bearer desk-own", "AgentEnv-Control-Token": "desk-own"}] * 2 + [{"Authorization": "Bearer env-token", "AgentEnv-Control-Token": "env-token"}] * 3 + [{}]
     with protocol_v1.authorized(gateway.control_grants):
-        assert protocol_v1.request_headers(urls[0]) == {"Authorization": "Bearer desk-own"}
-        assert protocol_v1.request_headers(urls[4]) == {"Authorization": "Bearer env-token"}
+        assert protocol_v1.request_headers(urls[0]) == {"Authorization": "Bearer desk-own", "AgentEnv-Control-Token": "desk-own"}
+        assert protocol_v1.request_headers(urls[4]) == {"Authorization": "Bearer env-token", "AgentEnv-Control-Token": "env-token"}

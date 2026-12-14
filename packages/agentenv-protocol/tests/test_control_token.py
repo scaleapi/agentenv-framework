@@ -127,7 +127,7 @@ def test_a_grant_for_a_route_under_an_address_wins_over_the_address():
     with client.authorized({gateway: client.control_headers("env"), f"{gateway}/svc/desk": client.control_headers("desk")}):
         sent = [client.request_headers(url) for url in (f"{gateway}/svc/desk/agentenv", f"{gateway}/svc/desk",
                                                         f"{gateway}/svc/desk-2/agentenv", f"{gateway}/state")]
-    assert sent == [{"Authorization": "Bearer desk"}] * 2 + [{"Authorization": "Bearer env"}] * 2
+    assert sent == [{"Authorization": "Bearer desk", "AgentEnv-Control-Token": "desk"}] * 2 + [{"Authorization": "Bearer env", "AgentEnv-Control-Token": "env"}] * 2
 
 
 @pytest.mark.asyncio
@@ -153,9 +153,9 @@ def test_a_call_sends_its_own_headers_or_else_the_ones_its_grant_gives_an_addres
         outer = client.request_headers(f"{env}/agentenv")
     after = client.request_headers(f"{env}/agentenv")
 
-    bearer = {"Authorization": "Bearer s3cret"}
+    bearer = {"Authorization": "Bearer s3cret", "AgentEnv-Control-Token": "s3cret"}
     assert granted == [bearer, bearer, {}, {}] and own == {"X-Mine": "1"}
-    assert inner == {"Authorization": "Bearer rotated"} and outer == bearer and after == {}
+    assert inner == {"Authorization": "Bearer rotated", "AgentEnv-Control-Token": "rotated"} and outer == bearer and after == {}
     assert client.control_headers(None) == {} and client.control_headers("") == {}
 
 
@@ -179,7 +179,7 @@ def test_a_grant_covers_only_urls_that_resolve_under_its_address(url, granted):
     """The server resolves dot segments before it routes, so a dotted path that climbs out of the env's address
     reaches another env behind the same proxy."""
     assert client.granted_headers(url, {"http://proxy/sandbox/A/": client.control_headers("s3cret")}) == (
-        {"Authorization": "Bearer s3cret"} if granted else {})
+        {"Authorization": "Bearer s3cret", "AgentEnv-Control-Token": "s3cret"} if granted else {})
 
 
 @pytest.mark.asyncio
@@ -204,3 +204,20 @@ async def test_invoke_extension_and_the_data_plane_send_the_token(monkeypatch):
 
     assert seen == [("/agentenv/ext/test-exec/run", "Bearer own"), ("/agentenv", "Bearer own"),
                     ("/agentenv", "Bearer granted"), ("/agentenv", None)]
+
+
+def test_an_envs_token_also_travels_in_its_own_header_which_passes_a_front_door_that_takes_authorization_off():
+    assert client.control_headers("s3cret") == {"Authorization": "Bearer s3cret", "AgentEnv-Control-Token": "s3cret"}
+
+
+@pytest.mark.asyncio
+async def test_every_framework_only_route_takes_the_token_in_its_own_header_alone(monkeypatch):
+    """ARP's sandbox tunnels take Authorization off every request, so the token's own header is all that arrives."""
+    monkeypatch.setenv(CONTROL_TOKEN_ENV, "s3cret")
+    with anyio.fail_after(30):
+        async with _served() as (rest, _):
+            alone = await _calls(rest, {"AgentEnv-Control-Token": "s3cret"})
+            wrong = await _calls(rest, {"AgentEnv-Control-Token": "guess"})
+            own_wins = await _calls(rest, {"Authorization": "Bearer guess", "AgentEnv-Control-Token": "s3cret"})
+    assert alone == [200, 200, 200]
+    assert wrong == own_wins == [401, 401, 401]

@@ -402,3 +402,46 @@ async def test_a_computers_route_that_climbs_out_of_it_reaches_only_that_compute
     await _proxied(TOKEN, "GET", path, {"Authorization": f"Bearer {TOKEN}"}, **_computers())
     assert set(backing.hosts) <= {"desk"}
     assert set(backing.authorization) <= {f"Bearer {DESK}"}
+
+
+# ARP's sandbox tunnels take Authorization off every request; the token also travels in AgentEnv-Control-Token.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", sorted(CONTROL))
+async def test_a_control_route_takes_the_token_in_its_own_header_when_a_front_door_took_authorization_off(path):
+    async with _client(TOKEN) as client:
+        answered = await client.request(CONTROL[path], path, json={}, headers={"AgentEnv-Control-Token": TOKEN})
+        wrong = await client.request(CONTROL[path], path, json={}, headers={"AgentEnv-Control-Token": "wrong"})
+        empty = await client.request(CONTROL[path], path, json={}, headers={"AgentEnv-Control-Token": ""})
+    assert answered.status_code != 401
+    assert (wrong.status_code, empty.status_code) == (401, 401)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers, seen", [
+    ({"AgentEnv-Control-Token": TOKEN}, None),
+    ({"AgentEnv-Control-Token": DESK}, None),
+    ({"AgentEnv-Control-Token": "a-childs-own"}, "Bearer a-childs-own"),
+    ({"Authorization": "Bearer its-own", "AgentEnv-Control-Token": TOKEN}, "Bearer its-own"),
+], ids=["the-gateways", "a-computers", "another", "beside-its-own-authorization"])
+async def test_the_token_header_never_reaches_a_route_and_never_displaces_a_requests_own_authorization(headers, seen):
+    gw = Gateway(host="127.0.0.1", port=0, server_name="unit", internal_mcp_servers=[], control_token=TOKEN,
+                 child_control_tokens={"desk": DESK})
+
+    @gw._mcp.custom_route("/echo", methods=["GET"])
+    async def echo(request):
+        return JSONResponse({"authorization": request.headers.get("authorization"),
+                             "token_header": request.headers.get("agentenv-control-token")})
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gw._asgi_app()), base_url="http://gateway") as client:
+        response = await client.get("/echo", headers=headers)
+    assert response.json() == {"authorization": seen, "token_header": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method, path", GUARDED)
+async def test_the_data_plane_behind_the_proxy_takes_the_token_in_its_own_header_and_passes_on_neither(
+        monkeypatch, method, path):
+    backing = _Backing(monkeypatch)
+    assert await _proxied(TOKEN, method, path, {"AgentEnv-Control-Token": TOKEN}) != 401
+    assert await _proxied(TOKEN, method, path, {"AgentEnv-Control-Token": "wrong"}) == 401
+    assert set(backing.authorization) <= {None}

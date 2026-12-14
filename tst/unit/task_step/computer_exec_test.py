@@ -76,7 +76,7 @@ async def test_a_command_runs_in_the_home_as_given_with_the_computers_token_and_
     record = ctx.metadata[RECORDS_KEY]["exec"]
     assert record["exit_code"] == 0 and not record["timed_out"]
     assert record["stdout"] == f"{computer.home}\nout\n" and record["stderr"] == "err\n"
-    assert computer.headers == [{"Authorization": f"Bearer {TOKEN}"}]
+    assert computer.headers == [{"Authorization": f"Bearer {TOKEN}", "AgentEnv-Control-Token": TOKEN}]
     _, params, _ = computer.calls[0]
     assert params["argv"] == ["sh", "-c", "pwd; echo out; echo err >&2"] and params["timeout_s"] == 120.0
 

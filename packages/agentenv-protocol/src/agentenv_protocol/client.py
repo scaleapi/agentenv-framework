@@ -46,8 +46,10 @@ def _error_fields(response: httpx.Response) -> dict:
 
 
 def control_headers(token: str | None) -> dict[str, str]:
-    """The headers that carry an env's control token to its framework-only routes; none without one."""
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    """The headers that carry an env's control token to its framework-only routes; none without one. It goes as the
+    bearer and again in ``CONTROL_TOKEN_HEADER``, which reaches the env through a front door that takes
+    ``Authorization`` off every request (ARP's sandbox tunnels do)."""
+    return {"Authorization": f"Bearer {token}", CONTROL_TOKEN_HEADER: token} if token else {}
 
 
 def control_token_headers(token: str | None) -> dict[str, str]:

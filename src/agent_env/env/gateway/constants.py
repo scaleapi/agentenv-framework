@@ -197,6 +197,10 @@ GATEWAY_TRAJECTORY_FILE = os.environ.get(
 )
 
 AGENT_ENV_ROLE_HEADER = "AgentEnv-Role"
+# The header a client also sends the env's control token in, as agentenv_protocol.CONTROL_TOKEN_HEADER names it: a
+# front door that takes Authorization off every request (ARP's sandbox tunnels do) passes it on, and the gateway takes
+# it as the request's bearer when the request carries no Authorization of its own.
+CONTROL_TOKEN_HEADER = "AgentEnv-Control-Token"
 # Sent by a computer's site proxy: the computer whose browser made the request, which takes the role driving it now.
 AGENT_ENV_COMPUTER_HEADER = "AgentEnv-Computer"
 # Sent by a computer's site proxy, which serves a website's route at the root of the site's own name.

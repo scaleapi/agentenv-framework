@@ -52,6 +52,7 @@ from .constants import (
     CHANGES_PAGE_MAX,
     CHILD_DISCOVERY_TIMEOUT_S,
     CONTROL_ROUTES,
+    CONTROL_TOKEN_HEADER,
     DATA_PLANE_LOAD_TIMEOUT_MAX_S,
     DEFAULT_ROLE,
     EXT_WEBSITE_URI,
@@ -652,6 +653,7 @@ class Gateway:
             inner.router.routes.append(WebSocketRoute(BROWSER_ROUTE, self._browsers.relay))
 
         async def app(scope, receive, send):
+            scope = control_header_as_bearer(scope)
             if (self._control_bearer or self._child_bearers) and scope["type"] in ("http", "websocket"):
                 headers = scope.get("headers", ())
                 pgweb = scope["type"] == "http" and self._console_session is not None and self._is_pgweb(scope)
@@ -2139,3 +2141,23 @@ def reserved_site_request(request: HTTPConnection, reserved: frozenset[str] = fr
         return True
     sent = site_request_path(request, base_url)
     return sent is not None and reserved_site_path(sent, reserved)
+
+
+_CONTROL_TOKEN_HEADER = CONTROL_TOKEN_HEADER.lower().encode()
+
+
+def control_header_as_bearer(scope: dict) -> dict:
+    """``scope`` with the token a request carries in ``CONTROL_TOKEN_HEADER`` moved into its ``Authorization``, as its
+    bearer, when it carries no ``Authorization`` of its own: a front door that takes ``Authorization`` off every request
+    (ARP's sandbox tunnels do) passes that header on. The header itself never goes on to a route or a backing server,
+    and a request that carries both keeps its own ``Authorization``."""
+    if scope["type"] not in ("http", "websocket"):
+        return scope
+    headers = scope.get("headers", ())
+    sent = next((value.strip() for name, value in headers if name == _CONTROL_TOKEN_HEADER), None)
+    if sent is None:
+        return scope
+    kept = [(name, value) for name, value in headers if name != _CONTROL_TOKEN_HEADER]
+    if sent and not any(name == b"authorization" for name, _ in kept):
+        kept.append((b"authorization", b"Bearer " + sent))
+    return {**scope, "headers": kept}

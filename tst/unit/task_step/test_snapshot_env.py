@@ -443,7 +443,7 @@ async def test_trajectory_capture_streams_from_the_stored_cards_address_and_endp
     await _step(include_env_trajectory=True).execute(_ctx(deployed))
 
     assert [(m, u) for m, u, _ in client.requests] == [("GET", "https://sandbox.example/sb-1/env/trajectory")]
-    assert client.headers == [{"Authorization": "Bearer t0ken"}]
+    assert client.headers == [{"Authorization": "Bearer t0ken", "AgentEnv-Control-Token": "t0ken"}]
 
 
 @pytest.mark.asyncio
