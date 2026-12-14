@@ -1362,6 +1362,7 @@ def _file_text(raw: bytes) -> str | None:
 _OFFICE_MAX_ENTRIES = 10_000
 _OFFICE_MAX_XML_BYTES = 64 * 1024 * 1024
 _XLSX_MAX_COLUMNS = 512
+_XLSX_CUT_NOTE = "[the rest of the workbook not shown]\n"
 
 
 class _TooBig(Exception):
@@ -1395,7 +1396,7 @@ def _office_text(raw: bytes) -> str | None:
             else:
                 return None
     except (zipfile.BadZipFile, zipfile.LargeZipFile, ET.ParseError, _TooBig, OSError, EOFError, RuntimeError,
-            NotImplementedError, ValueError, zlib.error):
+            NotImplementedError, ValueError, LookupError, zlib.error):  # LookupError: an unknown XML encoding
         return None
     return text if text.strip() else None
 
@@ -1478,9 +1479,10 @@ def _xlsx_text(part: Callable[[str], bytes | None], names: list[str]) -> str:
                     writer.writerow([cells.get(c, "") for c in range(max(cells) + 1)])
                 cells = {}
                 el.clear()
-                if out.tell() > _TOOL_FILE_TEXT_LIMIT:
-                    out.write("[the rest of the workbook not shown]\n")
-                    return out.getvalue()
+                if out.tell() > _TOOL_FILE_TEXT_LIMIT - len(_XLSX_CUT_NOTE):
+                    # Cut at a row's end within the limit, so _text_files' own cut never drops the note.
+                    text = out.getvalue()[:_TOOL_FILE_TEXT_LIMIT - len(_XLSX_CUT_NOTE)]
+                    return text[:text.rfind("\n") + 1] + _XLSX_CUT_NOTE
         if wide:
             out.write(f"[columns past {_XLSX_MAX_COLUMNS} not shown]\n")
     return out.getvalue()
@@ -1494,12 +1496,15 @@ def _string_text(si) -> str:
 
 
 def _column(ref: str) -> int:
-    """A cell reference's column, from 0: ``C5`` is 2."""
+    """A cell reference's column, from 0: ``C5`` is 2; ``_XLSX_MAX_COLUMNS`` for any past the cap, read no further,
+    so a reference of millions of letters costs no more than a short one."""
     n = 0
     for ch in ref:
         if not ch.isalpha():
             break
         n = n * 26 + ord(ch.upper()) - 64
+        if n > _XLSX_MAX_COLUMNS:
+            return _XLSX_MAX_COLUMNS
     return n - 1
 
 

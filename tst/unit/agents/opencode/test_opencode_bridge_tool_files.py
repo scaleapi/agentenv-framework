@@ -163,22 +163,30 @@ def test_a_workbook_goes_as_each_sheet_by_name_as_csv():
 
 
 def test_a_workbook_too_long_or_too_wide_is_cut_with_a_note(monkeypatch):
-    monkeypatch.setattr(opencode_bridge, "_TOOL_FILE_TEXT_LIMIT", 50)
+    monkeypatch.setattr(opencode_bridge, "_TOOL_FILE_TEXT_LIMIT", 60)
     monkeypatch.setattr(opencode_bridge, "_XLSX_MAX_COLUMNS", 2)
     rows = "".join(f'<row r="{i}"><c r="A{i}"><v>{i}</v></c><c r="XFD{i}"><v>9</v></c></row>' for i in range(1, 100))
 
-    text = opencode_bridge._file_text(_xlsx({"Big": rows}))
+    message = _result(_blob(_xlsx({"Big": rows}), XLSX_MIME))
 
+    assert opencode_bridge._text_files(message) is True
+    text = _resource(message)["text"]
+    # The workbook's own note fits within the limit, so the generic cut never hides it.
+    assert len(text) <= 60 and "more characters not shown" not in text
     assert text.startswith("## Sheet: Big\n1\n2\n") and text.endswith("\n[the rest of the workbook not shown]\n")
     assert "99" not in text and "9," not in text
     wide = '<row r="1"><c r="A1"><v>1</v></c><c r="XFD1"><v>9</v></c></row>'
     assert opencode_bridge._file_text(_xlsx({"Wide": wide})) == "## Sheet: Wide\n1\n[columns past 2 not shown]\n"
+    # A reference of a million letters is read only to the cap.
+    long_ref = f'<row r="1"><c r="A1"><v>1</v></c><c r="{"Z" * 1_000_000}1"><v>9</v></c></row>'
+    assert opencode_bridge._file_text(_xlsx({"Long": long_ref})) == "## Sheet: Long\n1\n[columns past 2 not shown]\n"
 
 
 def test_a_zip_that_is_corrupt_too_big_or_not_a_document_is_left_as_it_came(monkeypatch):
     docx = _docx("<w:p><w:r><w:t>hi</w:t></w:r></w:p>")
     for data in (docx[:40], b"PK\x03\x04" + b"\x00" * 100,  # cut short, garbage
                  _zip({"word/document.xml": "<w:document"}),  # bad XML
+                 _zip({"word/document.xml": '<?xml version="1.0" encoding="no-such-codec"?><x/>'}),  # unknown encoding
                  _zip({"notes.txt": "hello"}),  # a plain zip
                  _zip({"word/document.xml": "<x/>"}, types=False),  # no [Content_Types].xml
                  _docx("")):  # no text
