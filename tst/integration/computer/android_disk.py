@@ -2,6 +2,7 @@
 platform-tools and an API 33 system image, and the libraries the launcher image lacks for the emulator; composed/
 with a Pixel-6-sized AVD and a stand-in service beside it, which writes its environment to its home and sleeps. Downloads are pinned by sha256 and cached under the agentenv cache, the folder too, so it's packed once."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -79,25 +80,28 @@ def android_disk(launcher: str) -> Path:
     key = hashlib.sha256(json.dumps([ZIPS, LIBRARIES, AVD_CONFIG, STAND_IN]).encode()).hexdigest()[:16]
     root = cache_root() / "android-disk"
     disk = root / key
-    if disk.exists():
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if disk.exists():
+            return disk
+        work = root / f"{key}.part"
+        shutil.rmtree(work, ignore_errors=True)
+        sdk, lib = work / "base" / "sdk", work / "base" / "lib"
+        for url, sha256, under in ZIPS:
+            _unzip(_download(url, sha256, root / "downloads"), sdk / under)
+        for url, sha256 in LIBRARIES:
+            _unpack_deb(_download(url, sha256, root / "downloads"), lib, launcher)
+        (work / "composed" / "avd").mkdir(parents=True)
+        (work / "composed" / "avd" / "config.ini").write_text(AVD_CONFIG)
+        beside = work / "composed" / "beside"
+        beside.mkdir()
+        (beside / "stand-in").write_text(STAND_IN)
+        (beside / "stand-in").chmod(0o755)
+        (beside / "services").write_text("./stand-in\n")
+        (work / "guest").write_text("android")
+        os.replace(work, disk)
         return disk
-    work = root / f"{key}.part"
-    shutil.rmtree(work, ignore_errors=True)
-    sdk, lib = work / "base" / "sdk", work / "base" / "lib"
-    for url, sha256, under in ZIPS:
-        _unzip(_download(url, sha256, root / "downloads"), sdk / under)
-    for url, sha256 in LIBRARIES:
-        _unpack_deb(_download(url, sha256, root / "downloads"), lib, launcher)
-    (work / "composed" / "avd").mkdir(parents=True)
-    (work / "composed" / "avd" / "config.ini").write_text(AVD_CONFIG)
-    beside = work / "composed" / "beside"
-    beside.mkdir()
-    (beside / "stand-in").write_text(STAND_IN)
-    (beside / "stand-in").chmod(0o755)
-    (beside / "services").write_text("./stand-in\n")
-    (work / "guest").write_text("android")
-    os.replace(work, disk)
-    return disk
 
 
 def _download(url: str, sha256: str, folder: Path) -> Path:
