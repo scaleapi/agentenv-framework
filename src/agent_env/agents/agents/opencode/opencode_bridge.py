@@ -1122,8 +1122,7 @@ class _EventParser:
             logger.error(f"opencode failed (no terminal stop): {err}")
 
         return OpencodeResult(
-            response=("\n".join(text for _, text in self.text_chunks)
-                      or "\n".join(text for _, text in self._answer_before_compaction)).strip(),
+            response=(_answer(self.text_chunks) or _answer(self._answer_before_compaction)).strip(),
             tool_call_count=len(self.tool_calls),
             session_id=self.session_id,
             trajectory=self.trajectory,
@@ -1145,6 +1144,13 @@ class _EventParser:
                   if isinstance(reasoning, int) and isinstance(text, int) else "")
         return (f"model hit the output token cap{counts} before finishing; "
                 "raise max_output_tokens on the prompt_agent step")
+
+
+def _answer(chunks: list[tuple[str | None, str]]) -> str:
+    """A turn's answer: the text of the last message that wrote any, its parts joined, as Codex and Claude Code answer
+    with their last message; what the steps before it said along the way isn't the answer."""
+    last = chunks[-1][0] if chunks else None
+    return "\n".join(text for message, text in chunks if message == last)
 
 
 _TAGS_HEADER = "x-litellm-tags"

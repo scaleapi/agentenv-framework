@@ -22,8 +22,11 @@ class Text:
 
 @dataclass(frozen=True, slots=True)
 class ToolCall:
+    """A call of the tool ``name``, after ``text`` when given, as a model that says something before calling it."""
+
     name: str
     arguments: dict
+    text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +225,7 @@ def _completion(body: dict, reply: Text | ToolCall, usage: dict | None) -> dict:
     if isinstance(reply, Text):
         message, finish = {"role": "assistant", "content": reply.text}, "stop"
     else:
-        message = {"role": "assistant", "content": None, "tool_calls": [{
+        message = {"role": "assistant", "content": reply.text, "tool_calls": [{
             "id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
             "function": {"name": reply.name, "arguments": json.dumps(reply.arguments)}}]}
         finish = "tool_calls"

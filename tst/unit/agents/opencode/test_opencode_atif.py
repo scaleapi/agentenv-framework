@@ -199,6 +199,19 @@ def test_the_answer_is_the_tasks_last_step_so_the_sdk_adds_none():
     assert steps[-1]["llm_call_count"] == 1
 
 
+def test_the_bridges_answer_is_the_last_steps_text_so_what_came_before_it_shows_once():
+    """The bridge answered with every step's text joined, which the SDK then added as a step of its own."""
+    feed = Feed().turn().call().start("msg_1").text("msg_1", "Now let me run it:").tool("msg_1", "call_1")
+    feed.finish("msg_1", "tool-calls").call().start("msg_2").text("msg_2", "5050").finish("msg_2")
+    printed = "".join(json.dumps(fed.record) + "\n" for fed in feed.records if fed.aux is None).encode()
+    answer = opencode_bridge._parse_events(printed, b"", 0).response
+
+    kit = run(feed, finals=[answer])
+
+    assert answer == "5050"
+    assert [step["message"] for step in agent_steps(kit.document)] == ["Now let me run it:", "5050"]
+
+
 def test_a_tool_call_and_its_result_are_in_the_step_that_made_it_and_an_error_is_the_results():
     feed = Feed().turn().call().start("msg_1").tool("msg_1", "call_1")
     feed.tool("msg_1", "call_2", status="error", error="Error: no such file", arguments={"filePath": "/nope"},
