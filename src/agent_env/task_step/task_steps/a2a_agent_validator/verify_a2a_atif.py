@@ -107,6 +107,10 @@ class VerifyA2AAtifStep(TaskStep):
         trajectory = extensions.setdefault(A2AAgent.EXT_TRAJECTORY, {})
         trajectory.setdefault("formats", {})[ATIF] = {"supported": result["passed"], "rules": result["rules"]}
         stored.update_metadata({**stored.metadata, "validated_a2a_extensions": extensions})
+        for turn in result["turns"]:
+            logger.info(f"atif/1 gate, task {turn['task_id']}: {turn['state']}, copy {turn['copy']}, {turn['pages']} "
+                        f"pages, {turn['cursor_reads']} cursor reads (steps match: {turn['steps_match']}), "
+                        f"{turn['tool_calls']} tool calls")
         if not result["passed"]:
             logger.warning(f"atif/1 gate failed: {result['problems']}")
         return context
