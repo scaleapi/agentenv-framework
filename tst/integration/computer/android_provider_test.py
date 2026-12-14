@@ -10,6 +10,8 @@ import time
 from collections.abc import AsyncIterator, Callable
 
 import pytest
+from agentenv_protocol import CONTROL_TOKEN_ENV
+from agentenv_protocol.computer.conformance import run_probe
 
 from agent_env.env.envs.computer.utils import boot
 from agent_env.providers.sandbox_providers.host_images import host_platform
@@ -30,16 +32,24 @@ STATE = "/var/lib/agentenv-vm"
 AMD64 = pytest.mark.skipif(host_platform() != "linux/amd64", reason="the Android emulator runs on amd64 alone")
 
 
+PROVIDERS = pytest.mark.parametrize("provider", [
+    pytest.param(LocalSandboxProvider, marks=[skip_without_kvm(), AMD64], id="local"),
+    pytest.param(ModalVmSandboxProvider, marks=skip_without_remote_sandbox("modal_vm"), id="modal_vm"),
+])
+
+
 @pytest.fixture(scope="module")
 def image() -> str:
     return android_disk_image(launcher())
 
 
+@pytest.fixture(scope="module")
+def driver_image() -> str:
+    return android_disk_image(launcher(), driver=True)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", [
-    pytest.param(LocalSandboxProvider, marks=[skip_without_kvm(), AMD64], id="local"),
-    pytest.param(ModalVmSandboxProvider, marks=skip_without_remote_sandbox("modal_vm"), id="modal_vm"),
-])
+@PROVIDERS
 async def test_an_android_disk_boots_through_the_providers_disk_link_and_resets_in_place_with_new_variables(image,
                                                                                                             provider):
     sandbox_provider = provider()
@@ -56,6 +66,32 @@ async def test_an_android_disk_boots_through_the_providers_disk_link_and_resets_
     assert first["GREETING"] == "hello" and second["GREETING"] == "again"
     assert first["ANDROID_SERIAL"] == "emulator-5554" and first["AGENTENV_EMULATOR_GRPC_TOKEN"]
     assert first["MCP_PORT"] == str(PORT + 10000) and PORT in sandbox.tunnel_urls
+
+
+@pytest.mark.asyncio
+@PROVIDERS
+async def test_android_driver_passes_the_basic_probe_on_a_fresh_boot_and_after_a_reset(driver_image, provider):
+    sandbox_provider = provider()
+    cpu, memory = boot.entry_for(boot.DISK_SIZES, "android")
+    token = boot.control_token()
+    env = {CONTROL_TOKEN_ENV: token}
+    sandbox = await sandbox_provider.create_vm(image=driver_image, env=env, exposed_ports=[PORT], cpu=cpu,
+                                               memory=memory, timeout=SANDBOX_LIFETIME_S)
+    try:
+        first = await _probe(sandbox, token)
+        await sandbox_provider.reset_vm(sandbox, image=driver_image, env=env)
+        second = await _probe(sandbox, token)
+    finally:
+        await boot.discard(sandbox)
+
+    assert first.passed, first.model_dump_json(indent=1)
+    assert second.passed, second.model_dump_json(indent=1)
+
+
+async def _probe(sandbox: Sandbox, token: str):
+    url, ready_s = sandbox.tunnel_urls[PORT], boot.ready_timeout([], "android")
+    await boot.ready(url, ready_s, token, sandbox=sandbox)
+    return await run_probe(url, "basic", ready_timeout_s=ready_s, token=token)
 
 
 async def _stand_in(sandbox: Sandbox, written: Callable[[dict[str, str]], bool]) -> dict[str, str]:
