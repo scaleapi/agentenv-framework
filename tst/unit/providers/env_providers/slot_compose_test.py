@@ -24,6 +24,8 @@ from tst.unit.providers.env_providers.compose_fixture import render
 
 GOLDEN = Path(__file__).parent / "golden" / "default_stack_compose.yml"
 SLOT = StackLayout.for_slot(3)
+# How far the fixture's default stack shifts each published port (compose_fixture's ``host_port``).
+DEFAULT_SHIFT = 1000
 TOKEN = "door-token-value"
 # A URL's host, as a service's settings name the service they reach: http://gateway:18765, postgres://u:p@servicedb:5432.
 _URL_HOST = re.compile(r"[a-z]+://(?:[^@/\s,]*@)?([A-Za-z0-9.-]+):\d+")
@@ -36,7 +38,7 @@ def test_the_default_stack_renders_byte_for_byte_as_before():
 
 @pytest.fixture(scope="module")
 def slot() -> dict:
-    return yaml.safe_load(render(stack_layout=SLOT, door_token=TOKEN))
+    return yaml.safe_load(render(stack_layout=SLOT, door_token=TOKEN, host_port=SLOT.host_port))
 
 
 def _networks(service: dict) -> dict[str, str]:
@@ -107,7 +109,8 @@ def test_only_the_door_publishes_and_it_takes_every_port_the_default_stack_publi
     expected_ports, expected_routes = [], []
     for name, specs in published.items():
         for spec in specs:
-            ip, host_port, container_port = spec.split(":")
+            ip, default_host_port, container_port = spec.split(":")
+            host_port = SLOT.host_port(int(default_host_port) - DEFAULT_SHIFT)
             expected_ports.append(f"{ip}:{host_port}:{host_port}")
             expected_routes.append(f"{host_port}={name}:{container_port}")
     assert door["ports"] == expected_ports
@@ -228,6 +231,16 @@ def test_a_slot_compose_needs_a_slot_layout_and_a_token():
         slot_compose(render(), DEFAULT_STACK_LAYOUT, door_image="gw", door_token=TOKEN)
     with pytest.raises(ValueError, match="needs a token"):
         render(stack_layout=SLOT, door_token=None)
+
+
+@pytest.mark.parametrize("host_port, problem", [
+    (lambda port: port - 18000, "below the slot's ports"),
+    (lambda port: port + 50000, "outside 1-65535"),
+    (lambda port: port + 2000, "another slot's gateway port"),
+], ids=["under-its-window", "past-65535", "onto-slot-1s-gateway"])
+def test_a_slot_never_publishes_a_port_outside_its_own(host_port, problem):
+    with pytest.raises(ValueError, match=problem):
+        render(stack_layout=SLOT, door_token=TOKEN, host_port=host_port)
 
 
 def test_a_slot_mounts_the_boxs_ipv4_resolvers():

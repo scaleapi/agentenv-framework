@@ -37,14 +37,19 @@ _BAD_TARGET = b"400: the door takes only a request target that is a path from th
 _UPSTREAM_CONNECT_TIMEOUT_S = 10.0
 
 
+def _is_port(text: str) -> bool:
+    return text.isascii() and text.isdigit() and 1 <= int(text) <= 65535
+
+
 def parse_routes(spec: str) -> dict[int, str]:
     """``<listen port>=<host>:<port>,...`` as each listen port's upstream ``host:port``."""
     routes: dict[int, str] = {}
     for entry in filter(None, (part.strip() for part in spec.split(","))):
         port, _, upstream = entry.partition("=")
         host, _, upstream_port = upstream.rpartition(":")
-        if not (port.isdigit() and host and upstream_port.isdigit()) or int(port) in routes:
-            raise ValueError(f"bad or repeated door route {entry!r}; expected <listen port>=<host>:<port>")
+        if not (_is_port(port) and host and _is_port(upstream_port)) or int(port) in routes:
+            raise ValueError(f"bad or repeated door route {entry!r}; expected <listen port>=<host>:<port>, each port "
+                             "1-65535")
         routes[int(port)] = upstream
     if not routes:
         raise ValueError("the door has no routes")

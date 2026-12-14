@@ -15,9 +15,10 @@ from ipaddress import IPv4Network
 
 import yaml
 
+from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT
 from agent_env.env.gateway.constants import DOOR_ROUTES_ENV, DOOR_TOKEN_ENV
 from agent_env.providers.env_providers.constants import ENV_NETWORK, SITES_NETWORK
-from agent_env.providers.env_providers.stack_layout import StackLayout
+from agent_env.providers.env_providers.stack_layout import MAX_PORT, SLOT_HOST_PORT_STRIDE, StackLayout
 from agent_env.providers.sandbox_providers.shared_box_walls import slot_bridges, slot_networks, upstream_resolvers
 
 DOOR_SERVICE_NAME = "agentenv-door"
@@ -58,7 +59,7 @@ def slot_compose(compose: str, layout: StackLayout, *, door_image: str, door_tok
     for name, service in services.items():
         if unknown := [n for n in _service_networks(service) if n not in networks]:
             raise ValueError(f"service {name!r} is on {unknown}, which a slot has no subnet for")
-    services[DOOR_SERVICE_NAME] = _door(services, door_image, door_token)
+    services[DOOR_SERVICE_NAME] = _door(services, door_image, door_token, layout)
 
     addresses = _addresses(services, networks)
     resolv_conf_mount = f"{resolv_conf_path(layout)}:/etc/resolv.conf:ro"
@@ -152,13 +153,15 @@ def _service_networks(service: Mapping) -> list[str]:
     return list(networks) if isinstance(networks, (list, Mapping)) else []
 
 
-def _door(services: dict[str, dict], image: str, token: str) -> dict:
+def _door(services: dict[str, dict], image: str, token: str, layout: StackLayout) -> dict:
     """The door service: every port the stack's services publish, taken off them, on the same host port, forwarded
     to the service's container port. Its own container listens on the host port's number."""
     routes, ports = [], []
     for name, service in services.items():
         for spec in service.pop("ports", None) or []:
             *host_ip, host_port, container_port = str(spec).split(":")
+            if problem := _published_port_problem(host_port, container_port, layout):
+                raise ValueError(f"service {name!r} publishes {spec}, {problem}")
             if ENV_NETWORK not in _service_networks(service):
                 raise ValueError(f"service {name!r} publishes {spec} but isn't on {ENV_NETWORK}, where the door is")
             routes.append(f"{host_port}={name}:{container_port}")
@@ -171,6 +174,20 @@ def _door(services: dict[str, dict], image: str, token: str) -> dict:
         "restart": "unless-stopped",
         "networks": [ENV_NETWORK],
     }
+
+
+def _published_port_problem(host_port: str, container_port: str, layout: StackLayout) -> str | None:
+    """Why a slot may not publish ``container_port`` on ``host_port``: either isn't a port, the host port isn't one
+    ``layout.host_port`` shifts a port to, or it is another slot's gateway port. None when it may."""
+    if not all(p.isascii() and p.isdigit() and 1 <= int(p) <= MAX_PORT for p in (host_port, container_port)):
+        return f"a port outside 1-{MAX_PORT}"
+    offset = layout.host_port_offset
+    if int(host_port) <= offset:
+        return f"below the slot's ports, {offset + 1}-{MAX_PORT}"
+    gateway_offset = int(host_port) - AGENT_ENV_GATEWAY_MCP_PORT
+    if gateway_offset != offset and gateway_offset > 0 and gateway_offset % SLOT_HOST_PORT_STRIDE == 0:
+        return "another slot's gateway port"
+    return None
 
 
 def _addresses(services: Mapping[str, Mapping], networks: Mapping[str, tuple[IPv4Network, str]]) -> dict[str, dict[str, str]]:

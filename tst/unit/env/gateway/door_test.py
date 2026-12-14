@@ -235,6 +235,13 @@ def test_routes_parse_and_bad_ones_are_refused():
             door.parse_routes(bad)
 
 
+@pytest.mark.parametrize("bad", ["0=gateway:18765", "70000=gateway:18765", "19765=gateway:0", "19765=gateway:99999",
+                                 "\u0661\u0662=gateway:18765"])
+def test_a_route_with_a_port_outside_1_to_65535_is_refused(bad):
+    with pytest.raises(ValueError, match="1-65535"):
+        door.parse_routes(bad)
+
+
 def test_a_door_never_starts_without_a_token(monkeypatch):
     monkeypatch.setenv(DOOR_ROUTES_ENV, "19765=gateway:18765")
     monkeypatch.delenv(DOOR_TOKEN_ENV, raising=False)
