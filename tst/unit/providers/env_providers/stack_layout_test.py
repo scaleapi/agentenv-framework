@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -461,6 +462,29 @@ def test_a_slots_teardown_names_only_its_own_project_dir_and_scratch_files():
     script = StackLayout.for_slot(7).teardown_script
     assert script.count("label=com.docker.compose.project=s7") == 3
     assert script.splitlines()[-1] == "rm -rf /app/s7 /tmp/s7-*"
+
+
+_TEARDOWN_DOCKER = """#!/bin/sh
+case "$1 $2" in
+  "network ls") echo "gone-net live-net" ;;
+  "network rm") [ "$3" = live-net ] && [ "$KEEPS" != 1 ] ;;
+  "network inspect") [ "$3" = live-net ] ;;
+esac
+"""
+
+
+@pytest.mark.parametrize("keeps, ok", [(False, True), (True, False)], ids=["removed", "still-there"])
+def test_a_slot_teardown_counts_a_network_already_gone_as_removed_but_not_one_still_there(tmp_path, keeps, ok):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (("docker", _TEARDOWN_DOCKER), ("rm", "#!/bin/sh\n")):
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "KEEPS": "1" if keeps else "0"}
+
+    ran = subprocess.run(["bash", "-c", StackLayout.for_slot(7).teardown_script], env=env, capture_output=True)
+
+    assert (ran.returncode == 0) is ok
 
 
 @pytest.mark.asyncio

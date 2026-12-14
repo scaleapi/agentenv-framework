@@ -147,8 +147,9 @@ class StackLayout:
         """A root shell script that removes this slot's stack and nothing else on the VM: every container, volume and
         network its compose project labels, then its dir and scratch files. Images stay, since every stack on the VM
         shares them. Idempotent, and it needs no compose file, so it also clears a slot whose deploy failed before
-        writing one. Raises for the default stack, which has the VM to itself and goes with it, and for any layout
-        not made by ``for_slot``: a hand-built project such as ``s1-x`` would have its files caught by ``s1``'s glob."""
+        writing one; a network another teardown of the slot removed meanwhile counts as removed. Raises for the
+        default stack, which has the VM to itself and goes with it, and for any layout not made by ``for_slot``: a
+        hand-built project such as ``s1-x`` would have its files caught by ``s1``'s glob."""
         if not self.is_slot:
             raise ValueError("only a slot's stack is torn down on its own; the default stack ends with its VM")
         if self.slot_index is None:
@@ -162,7 +163,9 @@ class StackLayout:
             f"volumes=$(docker volume ls -q --filter {label})",
             '[ -z "$volumes" ] || docker volume rm -f $volumes >/dev/null',
             f"networks=$(docker network ls -q --filter {label})",
-            '[ -z "$networks" ] || docker network rm $networks >/dev/null',
+            'for network in $networks; do',
+            '  if ! docker network rm "$network" >/dev/null && docker network inspect "$network" >/dev/null 2>&1; then exit 1; fi',
+            'done',
             f"rm -rf {shlex.quote(self.app_dir)} {shlex.quote(self.scratch_prefix)}*",
         ])
 
