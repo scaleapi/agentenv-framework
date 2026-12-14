@@ -135,7 +135,8 @@ def test_the_installed_agent_sends_its_steps_model_headers_with_every_model_call
 
     calls = [s for s in endpoint.seen if s.path.endswith("/messages")]
     assert result.exit_code == 0 and "tasks/install.json v1: passed" in result.output, result.output
-    assert calls and {s.headers.get("x-litellm-tags") for s in calls} == {"agentEnvInstanceId:run-1"}
+    # The agent adds tags of its own after them, such as the turn's taskId.
+    assert calls and all("agentEnvInstanceId:run-1" in s.headers.get("x-litellm-tags", "").split(",") for s in calls)
 
 
 def test_two_agents_installed_into_one_container_each_keep_their_own_install(state, endpoint):
