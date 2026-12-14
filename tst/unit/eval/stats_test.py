@@ -39,8 +39,8 @@ def test_runs_that_give_no_value_are_counted_by_cause_never_averaged_as_zero():
     ]
     values = stats.per_task_values(runs, "check")
     assert stats.mean_over_tasks(values).value == pytest.approx(0.6)
-    assert values.counts.graded == 2
-    assert values.counts.ungraded == {"infra_environment": 2, "unknown": 1}
+    assert values.counts.values == 2
+    assert values.counts.ungraded == {"infra_environment": 2, "unclassified": 1}
     assert values.counts.not_run == {"not_run_budget": 1}
     assert values.counts.pending == 1
 
@@ -54,7 +54,7 @@ def test_a_skipped_grade_counts_as_zero_only_after_an_agent_failure():
     values = stats.per_task_values(runs, "check")
     (task,) = values.tasks
     assert task.scores == (0.0, 1.0) and task.passes == (False, True)
-    assert values.counts.zero_after_agent_failure == 1 and values.counts.skipped == 1 and values.counts.graded == 2
+    assert values.counts.zero_after_agent_failure == 1 and values.counts.skipped == 1 and values.counts.values == 2
 
 
 @pytest.mark.parametrize("score", [None, 1.7, -0.2, math.nan, math.inf])
@@ -91,7 +91,7 @@ def test_each_task_can_name_its_own_grade():
     runs = [graded("a", 1.0, grade="verify"), graded("b", 0.0, grade="judge"), graded("c", 0.5, grade="judge")]
     values = stats.per_task_values(runs, {("a", 1): "verify", ("b", 1): "judge"})
     assert [(t.task_id, t.scores) for t in values.tasks] == [("a", (1.0,)), ("b", (0.0,))]
-    assert values.no_such_grade == (("c", 1),)
+    assert values.tasks_without_grade == (("c", 1),)
 
 
 def test_coverage_says_which_tasks_gave_no_value_and_which_lack_the_grade():
@@ -103,9 +103,34 @@ def test_coverage_says_which_tasks_gave_no_value_and_which_lack_the_grade():
     ]
     values = stats.per_task_values(runs, "check")
     assert [t.task_id for t in values.tasks] == ["a"]
-    assert values.no_graded_run == (("b", 1), ("d", 1))
-    assert values.no_such_grade == (("c", 1),)
-    assert values.counts.no_such_grade == 1
+    assert values.no_value == (("b", 1), ("d", 1))
+    assert values.tasks_without_grade == (("c", 1),)
+    assert values.counts.runs_without_grade == 1
+
+
+def test_each_task_keeps_its_runs_mean_and_passes():
+    runs = [graded("a", s, threshold=0.8) for s in (0.9, 0.5, 0.85)]
+    (task,) = stats.per_task_values(runs, "check").tasks
+    assert (task.n, task.mean, task.passed_runs) == (3, pytest.approx(0.75), 2)
+
+
+grade_values = st.builds(GradeValue, st.sampled_from(list(GradeStatus)),
+                         st.one_of(st.none(), st.floats(allow_nan=True, allow_infinity=True), unit_floats := st.floats(0.0, 1.0)),
+                         st.booleans())
+run_values = st.builds(RunValue, st.sampled_from(["a", "b", "c", "d"]), st.integers(1, 2), st.sampled_from(list(RunState)),
+                       st.dictionaries(st.sampled_from(["check", "other"]), grade_values, max_size=2),
+                       st.sampled_from([None, "x", "y"]), agent_failed=st.booleans())
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.lists(run_values, max_size=40))
+def test_every_run_is_counted_once_and_every_task_lands_in_one_place(runs):
+    values = stats.per_task_values(runs, "check")
+    c = values.counts
+    left_out = c.skipped + c.failed + c.invalid_score + c.runs_without_grade + c.pending
+    assert c.values + left_out + sum(c.ungraded.values()) + sum(c.not_run.values()) == len(runs)
+    places = [(t.task_id, t.task_version) for t in values.tasks] + list(values.no_value) + list(values.tasks_without_grade)
+    assert sorted(places) == sorted({(r.task_id, r.task_version) for r in runs})
 
 
 def test_two_versions_of_a_task_are_two_tasks():
@@ -244,6 +269,12 @@ def test_t_quantile_is_symmetric_and_tends_to_the_normal():
 @pytest.mark.parametrize("df", [3, 10, 499, 500, 9_999, 10_000])
 def test_t_quantile_converges_at_extreme_probabilities(df):
     assert stats.t_quantile(1 - 1e-12, df) > stats.t_quantile(0.9999999, df) > stats.t_quantile(0.999, df) > 0
+
+
+@pytest.mark.parametrize("p,df", [(1e-250, 3), (1e-210, 1_000), (1e-152, 9_999), (1e-300, 50_000)])
+def test_t_quantile_gives_a_finite_value_where_the_density_underflows(p, df):
+    """Far past the range it's checked over, Newton's step would divide by a density of 0; it bisects instead."""
+    assert -math.inf < stats.t_quantile(p, df) < stats.t_quantile(1e-12, df) < 0
 
 
 @pytest.mark.parametrize("p,df", [(0.0, 5), (1.0, 5), (0.975, 0)])

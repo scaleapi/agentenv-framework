@@ -25,9 +25,16 @@ _TINY = 1e-300
 _HALF_LN_PI = 0.5 * log(math.pi)
 
 TaskKey = Tuple[str, int]
+# The cause a run left out is counted under when it names none, as a stored result does.
+UNCLASSIFIED = "unclassified"
 
 
 class RunState(StrEnum):
+    """Where a run stands. Only a graded run gives values; the others are counted, by cause where they carry one.
+    ``graded``: it reached grading, as a stored result of passed, below_threshold or graded does. ``ungraded``: it ran
+    and ended without grading, as a failed step or an interrupted run leaves it. ``not_run``: it never ran, or was
+    cancelled first; a stored ``cancelled`` result is not_run with cause "cancelled". ``pending``: not finished yet."""
+
     GRADED = "graded"
     UNGRADED = "ungraded"
     NOT_RUN = "not_run"
@@ -64,8 +71,8 @@ class GradeValue:
 @dataclass(frozen=True)
 class RunValue:
     """One run as Results reads it, built from an eval slot or a stored run. `cause` is opaque and only counted;
-    `agent_failed` makes a skipped grade count as 0; `passed` is the run's own result, which a pass rule over every
-    grade reads."""
+    `agent_failed` makes a skipped grade of a graded run count as 0; `passed` is the run's own result, which a pass
+    rule over every grade reads."""
 
     task_id: str
     task_version: int
@@ -104,11 +111,11 @@ class TaskValues:
 
 @dataclass(frozen=True)
 class Counts:
-    """Why each run did or didn't give a grade a value. `graded` counts the values, the zeros after an agent failure
-    (`zero_after_agent_failure`) included; `invalid_score` counts graded grades whose score isn't a finite number in
-    [0, 1]."""
+    """Why each run did or didn't give a grade a value, each run counted once. `values` counts the values, the zeros
+    after an agent failure (`zero_after_agent_failure`) included; `invalid_score` counts graded grades whose score
+    isn't a finite number in [0, 1]; `runs_without_grade` counts graded runs that don't have the grade."""
 
-    graded: int = 0
+    values: int = 0
     zero_after_agent_failure: int = 0
     ungraded: Mapping[str, int] = field(default_factory=dict)
     not_run: Mapping[str, int] = field(default_factory=dict)
@@ -116,17 +123,19 @@ class Counts:
     skipped: int = 0
     failed: int = 0
     invalid_score: int = 0
-    no_such_grade: int = 0
+    runs_without_grade: int = 0
 
 
 @dataclass(frozen=True)
 class PerTaskValues:
-    """A grade's values task by task (ordered by task id and version), with what was left out."""
+    """A grade's values task by task (ordered by task id and version), with what was left out: `no_value`, the tasks
+    whose runs gave the grade no value, and `tasks_without_grade`, those whose graded runs don't have it at all. Each
+    task is in exactly one of `tasks`, `no_value` and `tasks_without_grade`."""
 
     tasks: Tuple[TaskValues, ...]
     counts: Counts
-    no_graded_run: Tuple[TaskKey, ...]
-    no_such_grade: Tuple[TaskKey, ...]
+    no_value: Tuple[TaskKey, ...]
+    tasks_without_grade: Tuple[TaskKey, ...]
 
 
 @dataclass(frozen=True)
@@ -160,8 +169,8 @@ def per_task_values(
     ungraded: Counter[str] = Counter()
     not_run: Counter[str] = Counter()
     tasks: list[TaskValues] = []
-    no_graded_run: list[TaskKey] = []
-    no_such_grade: list[TaskKey] = []
+    no_value: list[TaskKey] = []
+    tasks_without_grade: list[TaskKey] = []
     for key in sorted(by_task):
         name = grade if isinstance(grade, str) else grade.get(key)
         pairs: list[Tuple[float, bool]] = []
@@ -169,10 +178,10 @@ def per_task_values(
         for run in by_task[key]:
             state = RunState(run.state)
             if state is RunState.UNGRADED:
-                ungraded[run.cause or "unknown"] += 1
+                ungraded[run.cause or UNCLASSIFIED] += 1
                 continue
             if state is RunState.NOT_RUN:
-                not_run[run.cause or "unknown"] += 1
+                not_run[run.cause or UNCLASSIFIED] += 1
                 continue
             if state is RunState.PENDING:
                 tally["pending"] += 1
@@ -180,7 +189,7 @@ def per_task_values(
             graded_runs += 1
             value = run.grades.get(name) if name is not None else None
             if value is None:
-                tally["no_such_grade"] += 1
+                tally["runs_without_grade"] += 1
                 continue
             runs_with_grade += 1
             reason, pair = _read(value, run.agent_failed, min_passing_score)
@@ -192,11 +201,11 @@ def per_task_values(
             pairs.sort()
             tasks.append(TaskValues(key[0], key[1], tuple(s for s, _ in pairs), tuple(p for _, p in pairs)))
         elif graded_runs and not runs_with_grade:
-            no_such_grade.append(key)
+            tasks_without_grade.append(key)
         else:
-            no_graded_run.append(key)
+            no_value.append(key)
     counts = Counts(
-        graded=sum(task.n for task in tasks),
+        values=sum(task.n for task in tasks),
         zero_after_agent_failure=tally["zero_after_agent_failure"],
         ungraded=dict(sorted(ungraded.items())),
         not_run=dict(sorted(not_run.items())),
@@ -204,9 +213,9 @@ def per_task_values(
         skipped=tally["skipped"],
         failed=tally["failed"],
         invalid_score=tally["invalid_score"],
-        no_such_grade=tally["no_such_grade"],
+        runs_without_grade=tally["runs_without_grade"],
     )
-    return PerTaskValues(tuple(tasks), counts, tuple(no_graded_run), tuple(no_such_grade))
+    return PerTaskValues(tuple(tasks), counts, tuple(no_value), tuple(tasks_without_grade))
 
 
 def _read(
@@ -281,8 +290,9 @@ def wilson(successes: float, n: int) -> Tuple[float, float]:
 
 def t_quantile(p: float, df: int) -> float:
     """Student's t quantile: exact at 1 and 2 degrees of freedom, the Cornish-Fisher expansion (Abramowitz and Stegun
-    26.7.5) from 10,000 up, and Newton's method on the t tail otherwise, each within about 1e-13 of scipy. It works
-    from the tail nearer `p`, which `p` or `1 - p` gives exactly, never from `1 - p` of a small `p`."""
+    26.7.5) from 10,000 up, and Newton's method on the t tail otherwise. It works from the tail nearer `p`, which `p`
+    or `1 - p` gives exactly. Checked against scipy for p in [1e-12, 1 - 1e-12]: within about 1e-13, relative, away
+    from the median, and absolute near it, where the quantile is near 0. Any p in (0, 1) gives a finite value."""
     if not 0.0 < p < 1.0:
         raise ValueError(f"p must be in (0, 1), got {p!r}")
     if df < 1:
@@ -303,7 +313,7 @@ def t_quantile(p: float, df: int) -> float:
 def _t_solve(start: float, tail: float, df: int) -> float:
     """The t whose upper tail is `tail`: Newton's method kept inside a bracket of the root, halving the bracket when a
     step would leave it, so a poor start or an extreme tail still converges."""
-    lo, hi = 0.0, max(start, 1.0)
+    lo, hi = 0.0, 2.0 * max(start, 1.0)
     while _t_tail(hi, df) > tail:
         lo, hi = hi, 2.0 * hi
     t = start if lo < start < hi else (lo + hi) / 2.0
@@ -315,7 +325,8 @@ def _t_solve(start: float, tail: float, df: int) -> float:
             lo = t
         else:
             hi = t
-        nxt = t + excess / _t_density(t, df)
+        density = _t_density(t, df)
+        nxt = t + excess / density if density > 0.0 else (lo + hi) / 2.0
         if not lo < nxt < hi:
             nxt = (lo + hi) / 2.0
         if abs(nxt - t) <= _NEWTON_TOLERANCE * nxt:

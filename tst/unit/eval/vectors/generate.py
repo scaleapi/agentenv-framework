@@ -10,7 +10,7 @@ import random
 from importlib.metadata import version
 from pathlib import Path
 
-from inspect_ai.scorer import SampleScore, Score, ci, ci_wilson, mean_score, stderr
+from inspect_ai.scorer import SampleScore, Score, ci, ci_wilson, mean_score
 from scipy import stats
 
 OUT = Path(__file__).with_name("stats_v1.json")
@@ -50,9 +50,9 @@ def task_intervals():
         for _ in range(4):
             values, interval = _unclipped(lambda: [round(rng.uniform(0.3, 0.7), 6) for _ in range(tasks)])
             samples = [_sample(v, i) for i, v in enumerate(values)]
-            inspect, se = ci()(samples), stderr()(samples)
+            inspect = ci()(samples)
             assert abs(inspect["lower"] - interval.low) < 1e-12 and abs(inspect["upper"] - interval.high) < 1e-12
-            rows.append({"values": values, "lo": float(interval.low), "hi": float(interval.high), "se": float(se)})
+            rows.append({"values": values, "lo": float(interval.low), "hi": float(interval.high)})
     return rows
 
 

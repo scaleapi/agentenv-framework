@@ -21,16 +21,18 @@ def test_t_quantile_matches_scipy():
     misses = [(p, df, t, stats.t_quantile(p, df)) for p, df, t in VECTORS["t_quantile"]
               if not close(stats.t_quantile(p, df), t, rel=1e-12)]
     assert not misses, misses[:5]
-    assert len(VECTORS["t_quantile"]) > 700
+    assert len(VECTORS["t_quantile"]) > 1200
 
 
 def test_wilson_matches_scipy_and_inspect():
     misses = [(k, n, lo, hi) for k, n, lo, hi in VECTORS["wilson"]
               if not all(close(a, b, abs_=1e-12) for a, b in zip(stats.wilson(k, n), (lo, hi)))]
     assert not misses, misses[:5]
+    assert len(VECTORS["wilson"]) > 800
 
 
 def test_task_interval_matches_scipy_and_inspect():
+    assert len(VECTORS["task_interval"]) > 20
     for case in VECTORS["task_interval"]:
         estimate = stats.estimate([[v] for v in case["values"]])
         assert estimate.method is stats.Method.T and estimate.basis is stats.Basis.TASKS
@@ -38,6 +40,7 @@ def test_task_interval_matches_scipy_and_inspect():
 
 
 def test_runs_reduce_per_task_first_as_inspects_epochs_do():
+    assert len(VECTORS["run_level_interval"]) > 5
     for case in VECTORS["run_level_interval"]:
         estimate = stats.estimate(case["runs"])
         assert estimate.n == len(case["runs"])
