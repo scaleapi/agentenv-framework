@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import urllib.request
 import zipfile
@@ -129,7 +130,7 @@ def android_disk_image(launcher: str, driver: bool = False) -> str:
     """The packed folder as a computer's disk form, an image holding it at /disk, built for amd64 unless held; with
     ``driver``, a layer over it puts AndroidDriver beside the emulator in place of the stand-in."""
     disk = android_disk(launcher)
-    tag = _image(f"agentenv-android-disk:{disk.name}", "FROM scratch\nCOPY . /disk/\n", disk)
+    tag = _imported(f"agentenv-android-disk:{disk.name}", disk)
     if not driver:
         return tag
     requirements = _requirements()
@@ -142,6 +143,33 @@ def android_disk_image(launcher: str, driver: bool = False) -> str:
         (Path(context) / "services").write_text(DRIVER_SERVICE)
         return _image(f"agentenv-android-disk:driver-{key.hexdigest()[:16]}", dockerfile, Path(context),
                       "--build-context", f"protocol={PROTOCOL}")
+
+
+def _imported(tag: str, disk: Path) -> str:
+    if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
+        importing = subprocess.Popen(["docker", "import", "--platform", "linux/amd64", "--change",
+                                      f"LABEL {SOURCES_LABEL}={tag}", "-", tag],
+                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert importing.stdin and importing.stderr
+        try:
+            with tarfile.open(fileobj=importing.stdin, mode="w|") as tar:
+                tar.add(disk, arcname="disk", filter=_as_root)
+            importing.stdin.close()
+        except BrokenPipeError:
+            pass
+        except BaseException:
+            importing.kill()
+            importing.wait()
+            raise
+        if importing.wait():
+            raise RuntimeError(f"importing {tag} failed:\n{importing.stderr.read().decode()}")
+    return tag
+
+
+def _as_root(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    member.uid = member.gid = 0
+    member.uname = member.gname = "root"
+    return member
 
 
 def _image(tag: str, dockerfile: str, context: Path, *args: str) -> str:
