@@ -1,6 +1,7 @@
 """agent_env.eval.stats: the task as the unit, what enters a grade's numbers, and the interval each case gets."""
 import math
 import random
+from fractions import Fraction
 
 import pytest
 from hypothesis import given, settings
@@ -293,9 +294,22 @@ def passes(task, *outcomes, **run):
     return [graded(task, 1.0 if passed else 0.0, **run) for passed in outcomes]
 
 
-@pytest.mark.parametrize("n,c,k,at,hat", [(3, 1, 2, 2 / 3, 0.0), (3, 2, 2, 1.0, 1 / 3), (4, 2, 2, 5 / 6, 1 / 6),
-                                          (5, 0, 3, 0.0, 0.0), (5, 5, 3, 1.0, 1.0), (200, 3, 100, 0.8768844221105527, 0.0)])
-def test_pass_at_k_and_pass_hat_k_are_exact(n, c, k, at, hat):
+@pytest.mark.parametrize("n,c,k", [(4, 2, 2), (6, 1, 2), (7, 1, 3), (193, 6, 1)])
+def test_pass_at_k_is_the_exact_fraction_rounded_once_where_chens_product_is_not(n, c, k):
+    exact = float(1 - Fraction(math.comb(n - c, k), math.comb(n, k)))
+    chen = 1.0 - math.prod(1.0 - k / i for i in range(n - c + 1, n + 1))
+    assert stats.pass_at_k(n, c, k) == exact != chen
+
+
+@pytest.mark.parametrize("n,c,k", [(5, 3, 3), (5, 4, 2), (6, 4, 3)])
+def test_pass_hat_k_is_the_exact_fraction_rounded_once_where_a_float_product_is_not(n, c, k):
+    exact = float(Fraction(math.comb(c, k), math.comb(n, k)))
+    assert stats.pass_hat_k(n, c, k) == exact != math.prod((c - i) / (n - i) for i in range(k))
+
+
+@pytest.mark.parametrize("n,c,k,at,hat", [(5, 0, 3, 0.0, 0.0), (5, 5, 3, 1.0, 1.0), (3, 1, 2, 2 / 3, 0.0),
+                                          (200, 3, 100, 0.8768844221105527, 0.0)])
+def test_pass_at_k_and_pass_hat_k_at_the_edges_and_at_large_n(n, c, k, at, hat):
     assert (stats.pass_at_k(n, c, k), stats.pass_hat_k(n, c, k)) == (at, hat)
 
 
@@ -328,7 +342,7 @@ def test_for_one_task_pass_at_k_rises_and_pass_hat_k_falls_with_k_around_its_pas
 def test_over_tasks_that_all_have_k_runs_pass_at_k_and_pass_hat_k_bracket_the_pass_rate(outcomes, k):
     values = stats.per_task_values([run for i, task in enumerate(outcomes) for run in passes(f"t{i}", *task)], "check")
     row, rate = stats.pass_row(values, k), stats.pass_rate(values)
-    assert row.tasks == len(outcomes) and row.left_out == ()
+    assert row.covered == len(outcomes) and row.left_out == 0
     assert row.pass_at.value >= rate.value >= row.pass_hat.value
     for estimate in (row.pass_at, row.pass_hat):
         assert estimate.lo is None or 0.0 <= estimate.lo <= estimate.value <= estimate.hi <= 1.0
@@ -342,18 +356,18 @@ def test_pass_at_one_is_the_pass_rate_even_for_one_task():
     assert stats.pass_row(stats.per_task_values(passes("a", True, False, False), "check"), 1).pass_at.basis is Basis.RUNS
 
 
-def test_a_task_with_fewer_runs_than_k_is_left_out_of_that_k_and_named():
+def test_a_task_with_fewer_runs_than_k_is_left_out_of_that_k_and_counted():
     values = stats.per_task_values(passes("a", True, False, False) + passes("b", False, False) + passes("c", True, True, True), "check")
     row = stats.pass_row(values, 3)
-    assert (row.k, row.tasks, row.left_out) == (3, 2, (("b", 1),))
+    assert (row.k, row.covered, row.left_out) == (3, 2, 1)
     assert row.pass_at.value == (1.0 + 1.0) / 2 and row.pass_hat.value == (0.0 + 1.0) / 2
-    assert stats.pass_row(values, 2).left_out == ()
+    assert stats.pass_row(values, 2).left_out == 0
 
 
 def test_a_k_no_task_reaches_gives_no_estimate():
     values = stats.per_task_values(passes("a", True, False), "check")
     row = stats.pass_row(values, 3)
-    assert (row.pass_at, row.pass_hat, row.tasks, row.left_out) == (None, None, 0, (("a", 1),))
+    assert (row.pass_at, row.pass_hat, row.covered, row.left_out) == (None, None, 0, 1)
     with pytest.raises(ValueError, match="k must be at least 1"):
         stats.pass_row(values, 0)
 
@@ -375,7 +389,7 @@ def test_the_pass_curve_has_a_row_for_every_k_up_to_the_most_runs_a_task_has():
     values = stats.per_task_values(passes("a", True, False, False, False) + passes("b", True, True), "check")
     curve = stats.pass_curve(values)
     assert [row.k for row in curve] == [1, 2, 3, 4]
-    assert [row.tasks for row in curve] == [2, 2, 1, 1]
+    assert [(row.covered, row.left_out) for row in curve] == [(2, 0), (2, 0), (1, 1), (1, 1)]
     assert [row.pass_at.value for row in curve] == [(0.25 + 1.0) / 2, (0.5 + 1.0) / 2, 0.75, 1.0]
     assert stats.pass_curve(stats.per_task_values([], "check")) == ()
 

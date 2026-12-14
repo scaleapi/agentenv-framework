@@ -79,7 +79,8 @@ def run_level_intervals():
 def pass_estimates():
     """pass@k and pass^k as exact fractions rounded once, for every count up to 12 runs and a spread of larger ones,
     each checked against Inspect's `pass_at` and `pass_k` reducers over the task's epochs, against Chen et al.'s
-    floating-point product, and up to 10 runs against every draw of k runs."""
+    floating-point product, and up to 10 runs against every draw of k runs. Inspect gives NaN for more draws than
+    epochs, where agentenv leaves the task out of that k's row; checked so the two stay counterparts."""
     cases = [(n, c, k) for n in range(1, 13) for c in range(n + 1) for k in range(1, n + 1)]
     for n in (20, 50, 100, 200, 1000):
         cases += sorted({(n, c, k) for c in (0, 1, n // 4, n // 2, n - 1, n) for k in (1, 2, 5, 10, n // 2, n)})
