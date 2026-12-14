@@ -120,6 +120,24 @@ def test_install_agent_naming_no_agent_installs_claude_code_into_a_task_containe
     assert endpoint.tool_results() == [f"{NOTES}\n/workspace/task_repo\n{SKILL_BODY}"], seen
 
 
+def test_the_installed_agent_sends_its_steps_model_headers_with_every_model_call(state, endpoint):
+    """The step's ``model_headers``, in place of the configured ones, on every call the CLI makes."""
+    endpoint.respond = tool_then_answer("Bash", {"command": f"cat notes.txt; pwd; {READ_SKILL}"})
+    bundle = _bundle(state / "bundle", "debian")
+    task = bundle / "tasks/install.json"
+    steps = json.loads(task.read_text())
+    for step in steps:
+        if step["type"] == "install_agent":
+            step["model_headers"] = {"x-litellm-tags": "agentEnvInstanceId:run-1"}
+    task.write_text(json.dumps(steps))
+
+    result = CliRunner().invoke(cli, ["run", str(bundle)])
+
+    calls = [s for s in endpoint.seen if s.path.endswith("/messages")]
+    assert result.exit_code == 0 and "tasks/install.json v1: passed" in result.output, result.output
+    assert calls and {s.headers.get("x-litellm-tags") for s in calls} == {"agentEnvInstanceId:run-1"}
+
+
 def test_two_agents_installed_into_one_container_each_keep_their_own_install(state, endpoint):
     """The second install leaves the first agent running: the first is asked after the second is installed."""
     endpoint.respond = tool_then_answer("Bash", {"command": f"cat notes.txt; pwd; {READ_SKILL}"})

@@ -94,6 +94,7 @@ def _build_param_resolvers(
     sandbox_type: Optional[str] = None,
     trust_lines: str = "",
     replaced: Optional[HostPlace] = None,
+    model_headers: Optional[dict[str, str]] = None,
 ) -> dict[str, Callable[[], str]]:
     """Per-install registry: required_params name -> zero-arg resolver returning the raw value.
 
@@ -145,12 +146,23 @@ def _build_param_resolvers(
         "litellm_api_key":   lambda: (config.resolve_reference(litellm_api_key_override) if litellm_api_key_override
                                       else config.get_litellm_api_key()),
         "litellm_base_url":  lambda: host_url_for(config.get_litellm_base_url(), sandbox_type),
-        # A JSON object, {} when [model.headers] is unset.
-        "litellm_extra_headers": lambda: json.dumps(config.get_model_headers(config.get_litellm_base_url())),
+        # A JSON object: the step's model headers, else [model.headers], {} when neither is set.
+        "litellm_extra_headers": lambda: json.dumps(
+            model_headers if model_headers is not None else config.get_model_headers(config.get_litellm_base_url())
+        ),
         # KEY='VALUE' lines pointing TLS clients at the local transfer CA, which grants on a sandbox on this machine
         # need; empty elsewhere. Asking for it puts the CA's files where the lines point.
         "trust_env":         lambda: trust_lines,
     }
+
+
+def _headers(value: Any, what: str) -> Optional[dict[str, str]]:
+    """``value`` as model headers, a mapping of header names to strings; None for none."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+        raise ValueError(f"{what} must map header names to strings")
+    return dict(value)
 
 
 def _installed_model_host(agent: A2AAgent) -> Optional[str]:
@@ -180,6 +192,7 @@ class InstallAgentTaskStep(TaskStep):
         agent_name: str = TaskStep.DEFAULT_AGENT_NAME,
         a2a_port: Optional[int] = None,
         workspace_dir: Optional[str] = None,
+        model_headers: Optional[dict[str, str]] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
     ):
@@ -191,6 +204,9 @@ class InstallAgentTaskStep(TaskStep):
         self.agent_name = agent_name
         self.a2a_port = a2a_port
         self.workspace_dir = workspace_dir
+        # The headers the installed agent's model calls carry, in place of [model.headers]: what a deploy_agent
+        # step's LITELLM_EXTRA_HEADERS env var is to its agent.
+        self.model_headers = _headers(model_headers, f"install_agent '{id}': `model_headers`")
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -201,6 +217,8 @@ class InstallAgentTaskStep(TaskStep):
         base["agent_name"] = self.agent_name
         base["a2a_port"] = self.a2a_port
         base["workspace_dir"] = self.workspace_dir
+        if self.model_headers is not None:
+            base["model_headers"] = self.model_headers
         return base
 
     @classmethod
@@ -214,6 +232,7 @@ class InstallAgentTaskStep(TaskStep):
             agent_name=data.get("agent_name", TaskStep.DEFAULT_AGENT_NAME),
             a2a_port=data.get("a2a_port"),
             workspace_dir=data.get("workspace_dir"),
+            model_headers=data.get("model_headers"),
         )
 
     def preflight(self) -> list[str]:
@@ -231,6 +250,14 @@ class InstallAgentTaskStep(TaskStep):
         fields = super().run_fields(context)
         fields["a2a_agent_id"], fields["a2a_agent_version"] = self._agent_ref(context)
         return fields
+
+    def _model_headers(self, context: TaskStepContext) -> Optional[dict[str, str]]:
+        """The model headers this run's agent carries: this step's ``step_params`` override, else the step's own; None
+        for [model.headers]."""
+        overrides = self.step_param_overrides(context)
+        if "model_headers" not in overrides:
+            return self.model_headers
+        return _headers(overrides["model_headers"], f"install_agent '{self.id}': the run's `model_headers`")
 
     def _agent_ref(self, context: TaskStepContext) -> tuple[str, Optional[int]]:
         """The agent id and version this run installs: this step's ``step_params`` override names both, else the
@@ -358,6 +385,7 @@ class InstallAgentTaskStep(TaskStep):
             sandbox_type=None if host_mode else sandbox.type,
             trust_lines=trust_lines,
             replaced=replaced,
+            model_headers=self._model_headers(context),
         )
         resolved: dict[str, str] = {}
         for name in required_params:

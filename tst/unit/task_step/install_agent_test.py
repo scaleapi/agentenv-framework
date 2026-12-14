@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shlex
 import uuid
 from types import SimpleNamespace
 
@@ -468,3 +469,75 @@ async def test_a_failed_read_of_an_images_install_extension_is_made_again():
         await _card_step()._extract_install_extension(sandbox, image)
 
     assert await _card_step()._extract_install_extension(sandbox, image) == INSTALL and len(sandbox.runs) == 2
+
+
+class _HeadersConfig(_FakeConfig):
+    def get_litellm_base_url(self):
+        return "http://localhost:4000/v1"
+
+    def get_model_headers(self, base_url):
+        return {"x-litellm-tags": "useCase:agent-env"}
+
+
+def test_the_agents_model_headers_are_the_steps_else_the_configured_ones():
+    def headers(**kwargs):
+        resolvers = _build_param_resolvers(
+            container_name="c", work_dir="/w", agent_ctx_tar="/w/ctx.tar.gz", a2a_port=8000, config=_HeadersConfig(),
+            agent_name="default-agent", **kwargs,
+        )
+        return json.loads(resolvers["litellm_extra_headers"]())
+
+    assert headers() == {"x-litellm-tags": "useCase:agent-env"}
+    assert headers(model_headers={"x-litellm-tags": "agentEnvInstanceId:run-1"}) == {
+        "x-litellm-tags": "agentEnvInstanceId:run-1"}
+    assert headers(model_headers={}) == {}
+
+
+def test_model_headers_round_trip_and_are_left_out_when_unset():
+    step = InstallAgentTaskStep(id="s", version=None, sandbox_name="vm", model_headers={"x-a": "1"})
+    assert InstallAgentTaskStep.from_dict(step.to_dict()).model_headers == {"x-a": "1"}
+    assert "model_headers" not in InstallAgentTaskStep(id="s", version=None, sandbox_name="vm").to_dict()
+
+
+@pytest.mark.parametrize("bad", [["x-a"], {"x-a": 1}, "x-a: 1"])
+def test_model_headers_that_arent_header_names_to_strings_are_refused(bad):
+    with pytest.raises(ValueError, match="must map header names to strings"):
+        InstallAgentTaskStep(id="s", version=None, sandbox_name="vm", model_headers=bad)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("step_headers", "run_headers", "sent"), [
+    (None, None, {"X-Bill-To": "configured"}),
+    ({"x-litellm-tags": "step"}, None, {"x-litellm-tags": "step"}),
+    ({"x-litellm-tags": "step"}, {"x-litellm-tags": "run"}, {"x-litellm-tags": "run"}),
+])
+async def test_the_install_gives_its_agent_the_run_s_then_the_step_s_then_the_configured_headers(
+    monkeypatch, local_stores, step_headers, run_headers, sent,
+):
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://localhost:4000/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "sk-key")
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(headers={"X-Bill-To": "configured"}))
+    sandbox = _InstallSandbox()
+    monkeypatch.setattr(sandbox_provider, "build_sandbox_provider",
+                        lambda name: SimpleNamespace(get_sandbox=_resolved(sandbox)))
+    image = SimpleNamespace(image_name="img", build_context_object_url="s3://bucket/ctx.tar.gz")
+    monkeypatch.setattr(A2AAgent, "get", staticmethod(lambda *args: SimpleNamespace(
+        id="agent-x", version=1, metadata={}, docker_image_artifact=image)))
+    step = InstallAgentTaskStep(id="i", version=None, sandbox_name="vm", a2a_agent_id="agent-x",
+                                agent_name="solver", model_headers=step_headers)
+    monkeypatch.setattr(step, "_extract_install_extension", _resolved({"params": {
+        "install_commands_host": ["start --headers {litellm_extra_headers}"],
+        "required_params_host": ["litellm_extra_headers"], "a2a_port": 8000}}))
+    monkeypatch.setattr(step, "_wait_for_agent_card", _resolved({}))
+    monkeypatch.setattr(step, "_register_instance", lambda agent, url, ds, card, token:
+                        SimpleNamespace(instance_id="solver-1", control_token=token))
+    overrides = {"step_params": {"i": {"model_headers": run_headers}}} if run_headers else {}
+    context = TaskStepContext(
+        deployed_sandboxes=[DeployedSandbox(sandbox_name="vm", sandbox_id="sb-1", sandbox_mode="vm",
+                                            sandbox_type="local", tunnel_urls={"8000": "http://127.0.0.1:8000"})],
+        metadata={"user_overrides": overrides})
+
+    await step.execute(context)
+
+    [script] = [s for s in sandbox.scripts if "start " in s]
+    assert script.endswith(f"start --headers {shlex.quote(json.dumps(sent))}")
