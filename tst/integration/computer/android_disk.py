@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -18,6 +19,9 @@ from agent_env.providers.sandbox_providers.host_images import SOURCES_LABEL
 
 SDK = "https://dl.google.com/android/repository/"
 DEBS = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/"
+UBUNTU = "public.ecr.aws/docker/library/ubuntu:24.04@sha256:24737cef17f4e22b1977df7d9a05e77c4e28b7da5b8911f8d8ccda136bf3573c"
+UV = "ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336"
+PROTOCOL = Path(__file__).resolve().parents[3] / "packages" / "agentenv-protocol"
 
 #: (url, sha256, where it unpacks under base/sdk).
 ZIPS = [
@@ -75,10 +79,30 @@ mv "$HOME/stand-in.env.part" "$HOME/stand-in.env"
 exec sleep infinity
 """
 
+DRIVER = "from agentenv_protocol.computer import AndroidDriver\n"
+DRIVER_SERVICE = "../../base/python/bin/python3 -m agentenv_protocol.computer.serve driver.py:AndroidDriver\n"
 
-def android_disk(launcher: str) -> Path:
-    """The packed folder, its libraries unpacked with ``launcher``'s dpkg-deb."""
-    key = hashlib.sha256(json.dumps([ZIPS, LIBRARIES, AVD_CONFIG, STAND_IN]).encode()).hexdigest()[:16]
+PYTHON_BUILD = f"""\
+FROM {UV} AS uv
+FROM {UBUNTU} AS build
+COPY --from=uv /uv /usr/local/bin/uv
+COPY requirements.txt /requirements.txt
+ENV UV_PYTHON_INSTALL_DIR=/opt/py
+RUN uv python install 3.12 && found=$(uv python find --managed-python 3.12) \\
+    && cp -a "$(dirname "$(dirname "$(readlink -f "$found")")")" /python \\
+    && uv pip install --python /python/bin/python3 --break-system-packages --no-deps -r /requirements.txt
+RUN --mount=from=protocol,target=/protocol,rw uv pip install --python /python/bin/python3 --break-system-packages \\
+    --no-deps /protocol
+FROM scratch
+COPY --from=build /python /
+"""
+
+
+def android_disk(launcher: str, driver: bool = False) -> Path:
+    """The packed folder, its libraries unpacked with ``launcher``'s dpkg-deb; with ``driver``, AndroidDriver beside
+    the emulator in place of the stand-in."""
+    parts = [ZIPS, LIBRARIES, AVD_CONFIG, STAND_IN] + ([DRIVER, DRIVER_SERVICE, PYTHON_BUILD, _requirements(), _protocol_digest()] if driver else [])
+    key = hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]
     root = cache_root() / "android-disk"
     disk = root / key
     root.mkdir(parents=True, exist_ok=True)
@@ -97,23 +121,53 @@ def android_disk(launcher: str) -> Path:
         (work / "composed" / "avd" / "config.ini").write_text(AVD_CONFIG)
         beside = work / "composed" / "beside"
         beside.mkdir()
-        (beside / "stand-in").write_text(STAND_IN)
-        (beside / "stand-in").chmod(0o755)
-        (beside / "services").write_text("./stand-in\n")
+        if driver:
+            _python(work / "base" / "python")
+            (beside / "driver.py").write_text(DRIVER)
+            (beside / "services").write_text(DRIVER_SERVICE)
+        else:
+            (beside / "stand-in").write_text(STAND_IN)
+            (beside / "stand-in").chmod(0o755)
+            (beside / "services").write_text("./stand-in\n")
         (work / "guest").write_text("android")
         os.replace(work, disk)
         return disk
 
 
-def android_disk_image(launcher: str) -> str:
+def android_disk_image(launcher: str, driver: bool = False) -> str:
     """The packed folder as a computer's disk form, an image holding it at /disk, built for amd64 unless held."""
-    disk = android_disk(launcher)
+    disk = android_disk(launcher, driver)
     tag = f"agentenv-android-disk:{disk.name}"
     if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
         subprocess.run(["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag,
                         "--label", f"{SOURCES_LABEL}={tag}", "-f", "-", str(disk)],
                        input="FROM scratch\nCOPY . /disk/\n", text=True, check=True, capture_output=True)
     return tag
+
+
+def _requirements() -> str:
+    return subprocess.run(["uv", "export", "--frozen", "--package", "agentenv-framework-protocol", "--extra", "computer",
+                           "--extra", "android", "--no-emit-project", "--no-hashes", "--no-header"],
+                          cwd=PROTOCOL.parents[1], check=True, capture_output=True, text=True).stdout
+
+
+def _protocol_digest() -> str:
+    digest = hashlib.sha256()
+    for path in sorted([PROTOCOL / "pyproject.toml", *(PROTOCOL / "src").rglob("*")]):
+        if path.is_file() and "__pycache__" not in path.parts:
+            digest.update(str(path.relative_to(PROTOCOL)).encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _python(into: Path) -> None:
+    """A standalone CPython 3.12 for amd64 Linux with the protocol's computer and android extras, locked by uv.lock."""
+    with tempfile.TemporaryDirectory() as context:
+        (Path(context) / "requirements.txt").write_text(_requirements())
+        subprocess.run(["docker", "build", "--platform", "linux/amd64", "--build-context", f"protocol={PROTOCOL}",
+                        "-o", f"type=local,dest={into}", "-f", "-", context],
+                       input=PYTHON_BUILD, text=True, check=True, capture_output=True)
+    into.chmod(0o755)
 
 
 def _download(url: str, sha256: str, folder: Path) -> Path:
