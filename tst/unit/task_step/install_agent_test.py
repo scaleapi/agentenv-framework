@@ -505,6 +505,23 @@ def test_model_headers_that_arent_header_names_to_strings_are_refused(bad):
         InstallAgentTaskStep(id="s", version=None, sandbox_name="vm", model_headers=bad)
 
 
+@pytest.mark.parametrize(("bad", "why"), [
+    ({"bad name": "v"}, "'bad name' is not an HTTP header name"),
+    ({"x-a": "a\r\nx-b: b"}, "'x-a' has a value HTTP can't carry"),
+    ({"x-a": "caf\u00e9"}, "'x-a' has a value HTTP can't carry"),
+])
+def test_model_headers_http_cant_carry_are_refused_naming_the_step(bad, why):
+    with pytest.raises(ValueError, match=f"install_agent 's': `model_headers` {why}"):
+        InstallAgentTaskStep(id="s", version=None, sandbox_name="vm", model_headers=bad)
+
+
+def test_a_runs_model_headers_http_cant_carry_are_refused_naming_the_run():
+    step = InstallAgentTaskStep(id="i", version=None, sandbox_name="vm", model_headers={"x-a": "step"})
+    context = TaskStepContext(metadata={"user_overrides": {"step_params": {"i": {"model_headers": {"x-a": "a\nb"}}}}})
+    with pytest.raises(ValueError, match="install_agent 'i': the run's `model_headers` 'x-a' has a value HTTP can't"):
+        step._model_headers(context)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("step_headers", "run_headers", "sent"), [
     (None, None, {"X-Bill-To": "configured"}),

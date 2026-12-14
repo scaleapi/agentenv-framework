@@ -30,7 +30,7 @@ from agent_env.a2a_agent import A2AAgent
 from agent_env.a2a_agent.a2a_agent import TAKES_CREDENTIALS
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.config import ConfigError, get_config
-from agent_env.config.model import ModelRole, endpoint_host
+from agent_env.config.model import ModelRole, check_header, endpoint_host
 from agent_env.entity.scopes import FieldScope
 from agent_env.env.envs.computer.utils.boot import control_token as new_control_token
 from agent_env.providers.sandbox_providers.local_docker.provider import (
@@ -157,11 +157,13 @@ def _build_param_resolvers(
 
 
 def _headers(value: Any, what: str) -> Optional[dict[str, str]]:
-    """``value`` as model headers, a mapping of header names to strings; None for none."""
+    """``value`` as model headers, header names to values HTTP can carry; None for none."""
     if value is None:
         return None
     if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
         raise ValueError(f"{what} must map header names to strings")
+    for name, header in value.items():
+        check_header(name, header, what)
     return dict(value)
 
 
@@ -179,7 +181,8 @@ def _installed_model_host(agent: A2AAgent) -> Optional[str]:
 class InstallAgentTaskStep(TaskStep):
     type: ClassVar[str] = "install_agent"
     entity_refs = (EntityRef.agent("a2a_agent_id", version_field="a2a_agent_version"),)
-    field_scopes = {**TaskStep.field_scopes, "a2a_agent_id": FieldScope.USER, "a2a_agent_version": FieldScope.USER}
+    field_scopes = {**TaskStep.field_scopes, "a2a_agent_id": FieldScope.USER, "a2a_agent_version": FieldScope.USER,
+                    "model_headers": FieldScope.USER}
 
     def __init__(
         self,
