@@ -299,7 +299,8 @@ def _draws(n: int, c: int, k: int) -> int:
 @dataclass(frozen=True)
 class PassRow:
     """pass@k and pass^k at one `k`, each over the `tasks` with at least k values, by the mean's rules; `left_out`
-    lists the tasks with fewer, which give no value at that k. Either estimate is None when no task has k values."""
+    lists the tasks with values but fewer than k, which give none at that k (a task with no value at all is in
+    `PerTaskValues.no_value`). Either estimate is None when no task has k values."""
 
     k: int
     pass_at: Optional[Estimate]
@@ -324,7 +325,8 @@ def pass_row(values: PerTaskValues, k: int) -> PassRow:
 
 
 def pass_curve(values: PerTaskValues) -> Tuple[PassRow, ...]:
-    """A row for every k from 1 to the most values any task has."""
+    """A row for every k from 1 to the most values any task has. Rows over different tasks don't compare: a row can
+    fall below the one before it when a task that passes leaves it."""
     most = max((task.n for task in values.tasks), default=0)
     return tuple(pass_row(values, k) for k in range(1, most + 1))
 
