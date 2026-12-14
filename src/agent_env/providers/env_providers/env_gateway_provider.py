@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 import httpx
+import yaml
 from agentenv_protocol.client import control_headers
 from agentenv_protocol.website import (
     SESSION_SECRET_ENV,
@@ -75,8 +76,16 @@ from agent_env.providers.env_providers.env_provider import (
     _size_kwargs,
     _tool_names,
 )
+from agent_env.providers.sandbox_providers.images import (
+    asked,
+    identities,
+    identity_of,
+    note_compose_images,
+    note_image,
+    of_artifact,
+)
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
-from agent_env.providers.sandbox_providers.sandbox import Sandbox, VmSandbox, port_bindings
+from agent_env.providers.sandbox_providers.sandbox import RanImage, Sandbox, VmSandbox, port_bindings
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_CONTAINER,
     SANDBOX_MODE_VM,
@@ -1037,6 +1046,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             logger.info(f"Website frontend ({svc_name}): {url}")
 
         logger.info(f"Gateway URL: {gateway_url}")
+        await note_compose_images(sandbox, layout.compose_argv, _service_images(compose_content),
+                                  identities(all_images))
         return DeployedGateway(
             gateway_url=gateway_url, mcp_url=mcp_url, db_web_gateway_url=consoles.get(PGWEB_SERVICE_NAME), db_mcp_gateway_url=consoles.get(DB_MCP_SERVICE_NAME),
             website_frontend_urls=website_frontend_urls, mcp_server_name=mcp_server_name,
@@ -1180,6 +1191,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             )
             self._container_sandboxes.append(gateway_sb)
             self._sandbox = gateway_sb
+            await note_image(gateway_sb, GATEWAY_SERVICE_NAME, of_artifact(gateway_env.docker_image_artifact))
             gateway_url = gateway_sb.tunnel_urls[gateway_port]
             logger.info(f"Gateway URL: {gateway_url}")
 
@@ -1407,6 +1419,11 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         )
         return bool(stdout.strip()), stdout
 
+    def _asked_store_image(self, reference: str) -> RanImage:
+        """``reference``, an image the local state store starts, as asked for, with its artifact's identity if it's one
+        of the store's own."""
+        return asked(reference, identity_of(identities(self._state_provider.store_images_to_load()), reference))
+
     async def _provision_sidecar(self, deploy: _ContainerDeploy, spec) -> Sandbox:
         logger.info(f"Provisioning {spec.name} from {spec.image}...")
         sb = await deploy.sandbox_provider.create_container(
@@ -1421,6 +1438,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             private_network=True,
         )
         self._container_sandboxes.append(sb)
+        await note_image(sb, spec.name, self._asked_store_image(spec.image))
         return sb
 
     @property
@@ -1492,6 +1510,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         )
         self._container_sandboxes.append(db_sb)
         self._db_sandbox = db_sb
+        await note_image(db_sb, DATABASE_SERVICE_NAME,
+                         self._asked_store_image(self._state_provider.container_store_image()))
         host = db_sb.private_host
         if not host:
             raise RuntimeError("service-db has no address on the private network; cannot route postgres traffic")
@@ -1521,6 +1541,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             private_network=True,
         )
         self._container_sandboxes.append(sb)
+        await note_image(sb, cfg.environment_name, of_artifact(image_artifact))
         return cfg.environment_name, sb
 
     async def _deploy_gateway(
@@ -1863,6 +1884,12 @@ def _compose_services(compose_content: str) -> list[str]:
         elif in_services and (service := _COMPOSE_SERVICE_RE.match(line)):
             services.append(service[1])
     return services
+
+
+def _service_images(compose_content: str) -> dict[str, str]:
+    """The image each service of a rendered compose names, by its service; BaseLoader keeps every name a string."""
+    services = yaml.load(compose_content, Loader=yaml.BaseLoader)["services"]
+    return {name: service["image"] for name, service in services.items() if service.get("image")}
 
 
 def clock_followers_environment(children: Iterable[ExternalChild]) -> dict[str, str]:

@@ -60,6 +60,8 @@ from agent_env.plugins._bundles import ALIASES_FILE, InstalledBundle, installed_
 from agent_env import providers
 from agent_env.providers.env_providers import env_computer_provider
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import ChainedSandboxProvider
+from agent_env.providers.sandbox_providers.deployed import SandboxImage, recording
+from agent_env.providers.sandbox_providers.images import asked
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 from agent_env.providers.env_providers.env_provider import DeployRefused
 from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
@@ -1087,6 +1089,18 @@ def boots(monkeypatch):
     monkeypatch.setattr(env_computer_provider, "boot", fake_boot)
     monkeypatch.setattr(env_module.protocol_v1, "invoke_extension", invoke)
     return made
+
+
+@pytest.mark.asyncio
+async def test_a_computer_env_notes_the_image_it_booted_by_its_name_with_its_composed_key_as_its_identity(
+        base, driver, docker, boots):
+    env = _put(base, driver, display={"width": 1600, "height": 900})
+
+    with recording() as noted:
+        await Env.get(env.id).deploy()
+
+    composed = Env.get(env.id).metadata["composed"]["container"]["arm64"]
+    assert noted.images == [SandboxImage("local-1", "desktop", asked(composed["image"], f"composed:{composed['key']}"))]
 
 
 @pytest.mark.asyncio

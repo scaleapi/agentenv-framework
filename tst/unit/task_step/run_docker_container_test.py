@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import zipfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.config import set_object_store
 from agent_env.providers.sandbox_providers import sandbox_provider
+from agent_env.providers.sandbox_providers.deployed import SandboxImage, recording
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
+from agent_env.providers.sandbox_providers.sandbox import ImageSource, RanImage, VmSandbox
 from agent_env.task_step.context import DeployedSandbox, TaskStepContext
 from agent_env.task_step.task_steps import run_docker_container
 from agent_env.task_step.task_steps.run_docker_container import (
@@ -238,7 +243,7 @@ async def test_what_it_starts_is_labeled_with_its_sandbox(monkeypatch):
     sandbox = _RunSandbox()
     monkeypatch.setattr(sandbox_provider, "build_sandbox_provider",
                         lambda _type: SimpleNamespace(get_sandbox=AsyncMock(return_value=sandbox)))
-    monkeypatch.setattr(Step, "_stage_from_universe", AsyncMock())
+    monkeypatch.setattr(Step, "_stage_from_universe", AsyncMock(return_value=SimpleNamespace(id="u", version=1)))
     context = TaskStepContext(deployed_sandboxes=[
         DeployedSandbox(sandbox_name="h", sandbox_id="local-1", sandbox_mode="vm", sandbox_type="local"),
     ])
@@ -257,7 +262,7 @@ async def test_what_it_starts_maps_the_sandboxs_extra_hosts(monkeypatch, extra_h
     sandbox = _RunSandbox(extra_hosts)
     monkeypatch.setattr(sandbox_provider, "build_sandbox_provider",
                         lambda _type: SimpleNamespace(get_sandbox=AsyncMock(return_value=sandbox)))
-    monkeypatch.setattr(Step, "_stage_from_universe", AsyncMock())
+    monkeypatch.setattr(Step, "_stage_from_universe", AsyncMock(return_value=SimpleNamespace(id="u", version=1)))
     context = TaskStepContext(deployed_sandboxes=[
         DeployedSandbox(sandbox_name="h", sandbox_id="local-1", sandbox_mode="vm", sandbox_type="local"),
     ])
@@ -266,6 +271,69 @@ async def test_what_it_starts_maps_the_sandboxs_extra_hosts(monkeypatch, extra_h
 
     (run,) = [s for s in sandbox.scripts if "docker run -d" in s]
     assert ("--add-host host.docker.internal:host-gateway" in run) is bool(extra_hosts)
+
+
+_BUILT = "build:sha256:" + hashlib.sha256(json.dumps(["u", 1, "Dockerfile", {}], sort_keys=True).encode()).hexdigest()
+
+
+class _RunVm(VmSandbox):
+    """A VM sandbox whose Docker daemon names the image of each container it's asked about ``image`` at ``sha256:ran``."""
+
+    type, sandbox_id, tunnel_urls, vnc_url, mode = "local", "local-1", {}, None, "vm"
+
+    def __init__(self, image: str):
+        self.image, self.scripts, self.inspected = image, [], []
+
+    async def exec_script(self, script):
+        self.scripts.append(script)
+        return ""
+
+    async def exec_with_output(self, *args):
+        self.inspected.append(args[-1] if args[2] == "inspect" else args[1])
+        if args[2] == "info":
+            return 0, '[["Backing Filesystem","extfs"]]\n', ""
+        return 0, f"/{args[-1]}\t\t{self.image}\tsha256:ran\n", ""
+
+    async def terminate(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_an_image_built_from_a_context_url_has_no_identity_as_nothing_fixes_what_it_holds(monkeypatch):
+    sandbox = _RunVm("c:latest")
+    monkeypatch.setattr(sandbox_provider, "build_sandbox_provider",
+                        lambda _type: SimpleNamespace(get_sandbox=AsyncMock(return_value=sandbox)))
+    monkeypatch.setattr(Step, "_stage_zip_from_url", AsyncMock())
+    context = TaskStepContext(deployed_sandboxes=[
+        DeployedSandbox(sandbox_name="h", sandbox_id="local-1", sandbox_mode="vm", sandbox_type="local"),
+    ])
+
+    with recording() as noted:
+        await _step(docker_context_artifact_id=None, docker_context_url="https://example.com/ctx.zip").execute(context)
+
+    assert noted.images == [SandboxImage("local-1", "c", RanImage("c:latest", "sha256:ran", ImageSource.DOCKER))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("artifact", [None, DockerImageArtifact(id="img", description="d", image_name="img:v1",
+                                                                source_digest="sha256:src")], ids=["built", "artifact"])
+async def test_the_image_its_container_runs_is_noted_by_its_container_with_its_artifacts_identity(monkeypatch, artifact):
+    sandbox = _RunVm(artifact.image_name if artifact else "c:latest")
+    monkeypatch.setattr(sandbox_provider, "build_sandbox_provider",
+                        lambda _type: SimpleNamespace(get_sandbox=AsyncMock(return_value=sandbox)))
+    monkeypatch.setattr(Step, "_stage_from_universe", AsyncMock(return_value=SimpleNamespace(id="u", version=1)))
+    monkeypatch.setattr(Step, "_load_image", AsyncMock(return_value=artifact))
+    step = _step(**({"docker_context_artifact_id": None, "image_artifact_id": "img"} if artifact else {}))
+    context = TaskStepContext(deployed_sandboxes=[
+        DeployedSandbox(sandbox_name="h", sandbox_id="local-1", sandbox_mode="vm", sandbox_type="local"),
+    ])
+
+    with recording() as noted:
+        await step.execute(context)
+
+    identity = artifact.image_identity if artifact else _BUILT
+    assert sandbox.inspected == ["docker", "c"]
+    assert noted.images == [SandboxImage("local-1", "c", RanImage(sandbox.image, "sha256:ran", ImageSource.DOCKER, identity))]
 
 
 def test_an_image_artifact_roundtrips_in_place_of_a_build_context():
@@ -310,7 +378,7 @@ class _ImageSandbox(_RunSandbox):
 
 @pytest.mark.asyncio
 async def test_an_image_artifact_is_put_on_the_sandbox_and_run_with_nothing_staged_or_built(monkeypatch):
-    sandbox, image, got = _ImageSandbox(), SimpleNamespace(image_name="ota/task-7:base"), []
+    sandbox, image, got = _ImageSandbox(), SimpleNamespace(image_name="ota/task-7:base", image_identity=None), []
     monkeypatch.setattr(run_docker_container, "DockerImageArtifact",
                         SimpleNamespace(get=lambda id, version: got.append((id, version)) or image))
     monkeypatch.setattr(sandbox_provider, "build_sandbox_provider",

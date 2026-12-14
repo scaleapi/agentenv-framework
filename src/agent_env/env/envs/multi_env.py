@@ -57,6 +57,7 @@ from agent_env.providers.env_state.local_postgres import INIT_SCRIPT_MOUNT_PATH
 from agent_env.store.base import NotFoundError
 from agent_env.store.ids import derive_id
 from agent_env.store.image_store.oci_registry_credentials import image_reference_problem
+from agent_env.providers.sandbox_providers.images import identities, note_compose_images
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
 from agent_env.env.registry import get_env_registry
 from agent_env.attribution import Attribution
@@ -928,6 +929,8 @@ class MultiEnv(Env):
                 await asyncio.sleep(1)
         else:
             raise RuntimeError("servicedb not healthy after 60s")
+        await note_compose_images(self._sandbox, layout.compose_argv, {DATABASE_SERVICE_NAME: db_image.image_name},
+                                  identities([db_image]))
 
         # Recreate every other service the compose file runs so it reconnects to the new servicedb.
         # Uses `up -d --force-recreate` which respects depends_on ordering

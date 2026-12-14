@@ -41,13 +41,15 @@ from agent_env.providers.env_providers.env_gateway_provider import (
     SidecarConfig,
     WebsiteConfig,
     _compose_services,
+    _service_images,
     mcp_server_config,
 )
 from agent_env.providers.env_providers.env_provider import DeployRefused
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import ChainedSandboxProvider
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
-from agent_env.providers.sandbox_providers.sandbox import Sandbox, VmSandbox
+from agent_env.providers.sandbox_providers.deployed import recording
+from agent_env.providers.sandbox_providers.sandbox import RanImage, Sandbox, VmSandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import Accepts
 from agent_env.providers.env_state import LocalPostgresStateProvider
 from agent_env.config import get_config, set_document_store
@@ -651,6 +653,27 @@ async def _run_container_deploy(*, cpu=None, memory_mb=None) -> list[dict]:
 
 
 @pytest.mark.asyncio
+async def test_a_container_deploy_notes_the_image_each_of_its_containers_ran_with_its_artifacts_identity():
+    provider, gp = ModalSandboxProvider(), EnvironmentGatewayProvider()
+
+    async def create_container(**kwargs):
+        name = kwargs["image_name"].rsplit("/", 1)[-1]
+        return _FakeSandbox(name, kwargs["port"], f"https://{name}.modal.host")
+
+    with _slack_in_containers(gp, provider, create_container) as args, recording() as noted:
+        args["mcp_server_images"] = [_image("mcp-slack").model_copy(update={"source_digest": "sha256:slack"})]
+        await gp._deploy_via_containers(sandbox_provider=provider, **args)
+
+    noted_by = {(i.sandbox_id, i.service): i.image for i in noted.images}
+    assert sorted(noted_by) == [("agent-gateway", "gateway"), ("db-mcp", "db-mcp"), ("mcp-slack", "slack"),
+                                ("pgweb", "pgweb"), ("postgres", "servicedb")]
+    assert noted_by["agent-gateway", "gateway"] == RanImage("agent-gateway")
+    assert noted_by["mcp-slack", "slack"] == RanImage("mcp-slack", identity="source:sha256:slack")
+    assert all(noted_by[name, service].reference.endswith(f"/{name}")
+               for name, service in (("db-mcp", "db-mcp"), ("pgweb", "pgweb"), ("postgres", "servicedb")))
+
+
+@pytest.mark.asyncio
 async def test_a_deploy_cancelled_while_its_containers_are_created_closes_those_already_made():
     """Each container is recorded as it's created, so the close a cancelled deploy gets terminates the ones made
     before the cancel, not only those a finished batch would have recorded."""
@@ -1081,6 +1104,34 @@ def test_compose_remote_renders_probe_and_points_at_remote():
     assert f"DATABASE_URL={provider.url_for_environment('slack', instance=instance)}" in compose
     # Gateway points at the remote base.
     assert f"SERVICE_DB_URL={db_url_base}" in compose
+
+
+def test_each_service_a_compose_renders_is_asked_for_by_the_image_it_names():
+    """What a VM gateway's stack notes for a service its lookup doesn't find."""
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    compose = EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")],
+        gateway_image="agent-gateway",
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+    )
+
+    images = _service_images(compose)
+
+    assert list(images) == _compose_services(compose)
+    assert (images["slack"], images["gateway"], images["servicedb"]) == ("mcp-slack", "agent-gateway",
+                                                                         ServiceDBConfig().db_image)
+
+
+def test_an_image_the_local_store_starts_is_asked_for_with_its_artifacts_identity_and_any_other_without():
+    """Container mode's servicedb, pgweb and db-mcp get the identities a VM's compose stack gives them."""
+    gp = EnvironmentGatewayProvider()
+    store = _image("pg:16").model_copy(update={"image_digest": "sha256:" + "d" * 64})
+    gp._state_provider = MagicMock(store_images_to_load=lambda: [store, _image("pgweb:v1")])
+
+    assert gp._asked_store_image("pg:16") == RanImage("pg:16", identity="registry:sha256:" + "d" * 64)
+    assert gp._asked_store_image("postgres:16-alpine") == RanImage("postgres:16-alpine")
 
 
 def test_compose_local_still_renders_servicedb():
