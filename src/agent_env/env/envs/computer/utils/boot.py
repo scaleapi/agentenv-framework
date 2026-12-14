@@ -73,9 +73,14 @@ class ComputerStopped(ComputerFailed):
 #: How many random bytes a computer's control token carries: 256 bits, past guessing.
 CONTROL_TOKEN_BYTES = 32
 #: The size of a disk's VM when a deploy sets none: what the desktop was measured booting and passing the probe in; for
-#: Windows, what Windows 11 asks of a PC; and for Omarchy, what Hyprland's own CI warns it may crash with less than.
+#: Windows, what Windows 11 asks of a PC; for Omarchy, what Hyprland's own CI warns it may crash with less than; and for
+#: Android, the emulator's, with the 4096 MiB its device has.
 DISK_CPU, DISK_MEMORY_MB = 2.0, 4096
-DISK_SIZES = {"linux": (DISK_CPU, DISK_MEMORY_MB), "linux/omarchy": (4.0, 8192), "windows": (4.0, 8192)}
+DISK_SIZES = {"linux": (DISK_CPU, DISK_MEMORY_MB), "linux/omarchy": (4.0, 8192), "windows": (4.0, 8192),
+              "android": (4.0, 4096)}
+#: The least time a platform's computer is given to be ready: Android's emulator boots the device before its driver
+#: starts, which takes longer than a desktop's boot.
+READY_FLOORS_S = {"android": 300.0}
 #: The variable a Linux disk's init sizes its ``/dev/shm`` by, in MiB (``computers/disk/linux/boot/init``).
 SHM_MB_ENV = "AGENTENV_SHM_MB"
 
@@ -252,8 +257,9 @@ async def discard(sandbox: Sandbox) -> None:
 
 def ready_timeout(apps: list[ComputerAppEnv], platform: str) -> float:
     """How long a computer of ``platform`` (``install.platform_of``) and ``apps`` may take to be ready:
-    ``READY_TIMEOUT_S``, or longer when an app that starts with it there gives itself longer."""
-    return max([READY_TIMEOUT_S, *(launch.ready.timeout_s + APP_READY_MARGIN_S for app in apps
+    ``READY_TIMEOUT_S`` or its platform's floor (``READY_FLOORS_S``), or longer when an app that starts with it there
+    gives itself longer."""
+    return max([entry_for(READY_FLOORS_S, platform) or READY_TIMEOUT_S, *(launch.ready.timeout_s + APP_READY_MARGIN_S for app in apps
                                    if (launch := app.launch(platform)) and launch.at == "boot" and launch.ready)])
 
 

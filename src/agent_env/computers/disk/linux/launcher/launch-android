@@ -5,7 +5,7 @@
 #   composed/  avd/ (config.ini and any data and snapshots, a clean snapshot booted when it has one) and beside/,
 #              whose services file names the programs run beside the emulator, one command per line, run without a
 #              shell in beside/
-# each as a folder or a .tar.zst of one, expanded into VM_STATE. The emulator boots headless on KVM, cold or from
+# each as a folder or a .tar.zst holding it by its name, as docker cp writes one, expanded into VM_STATE. The emulator boots headless on KVM, cold or from
 # clean, saving no snapshot; once Android has booted each service starts with AGENTENV_ADB, ANDROID_SERIAL,
 # ADB_SERVER_SOCKET, AGENTENV_EMULATOR_GRPC and AGENTENV_EMULATOR_GRPC_TOKEN set, the computer's VM_ENV_<NAME>
 # variables decoded, and MCP_PORT the first of VM_PORTS plus 10000, where launch's front forwards it. Run as root, the
@@ -26,8 +26,7 @@ for layer in base composed; do
     elif [ -e "$folder/$layer.tar.zst" ]; then
         if [ ! -e "$ro/$layer/.expanded" ]; then
             rm -rf "${ro:?}/$layer"
-            mkdir -p "$ro/$layer"
-            zstd -q -dc "$folder/$layer.tar.zst" | tar -x -C "$ro/$layer"
+            zstd -q -dc "$folder/$layer.tar.zst" | tar -x -C "$ro" "$layer"
             touch "$ro/$layer/.expanded"
         fi
     else

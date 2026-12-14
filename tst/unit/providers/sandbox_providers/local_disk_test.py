@@ -7,7 +7,7 @@ from agent_env.providers.sandbox_providers.local_docker.provider import LocalSan
 
 
 @pytest.mark.parametrize("platform,expected", [
-    ("linux/amd64", frozenset({"linux/amd64", "windows/amd64"})),
+    ("linux/amd64", frozenset({"linux/amd64", "windows/amd64", "android/amd64"})),
     ("linux/arm64", frozenset({"linux/arm64"})),
 ])
 def test_docker_disk_platforms_do_not_require_client_device_permissions(monkeypatch, platform, expected):
