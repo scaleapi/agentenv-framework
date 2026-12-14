@@ -72,7 +72,12 @@ from agent_env.providers.env_providers.constants import (
     GATEWAY_SERVICE_NAMES,
     SITES_NETWORK as _SITES_NETWORK,
 )
-from agent_env.providers.env_providers.slot_compose import resolv_conf_path, slot_compose, slot_resolv_conf
+from agent_env.providers.env_providers.slot_compose import (
+    pin_slot_images,
+    resolv_conf_path,
+    slot_compose,
+    slot_resolv_conf,
+)
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.providers.env_providers.env_provider import (
     DeployRefused,
@@ -933,7 +938,10 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                     "a shared VM must be created exposing every slot's ports"
                 )
             return url
-        await sandbox.load_docker_images(all_images)
+        if layout.is_slot:
+            slot_image_tags = await sandbox.load_slot_images(all_images)
+        else:
+            await sandbox.load_docker_images(all_images)
 
         # Compose declares the local_state service by name, so "standing up" is just naming the host;
         # the container is rendered into the compose and started on deploy.
@@ -975,6 +983,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             door_token=door_token,
         )
         compose_content = compose()
+        if layout.is_slot:
+            compose_content = pin_slot_images(compose_content, slot_image_tags)
         services = _compose_services(compose_content)
         logger.info(f"Generated docker-compose.yml with {len(services)} services: {', '.join(services)}")
 

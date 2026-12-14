@@ -79,6 +79,18 @@ def slot_compose(compose: str, layout: StackLayout, *, door_image: str, door_tok
     return yaml.dump(doc, Dumper=_OneLineDumper, sort_keys=False, width=float("inf"))
 
 
+def pin_slot_images(compose: str, tags: Mapping[str, str]) -> str:
+    """``compose``, a slot's compose file, with each service's image the tag ``tags`` gives it, the one its slot's
+    load gave it alone (``VmSandbox.load_slot_images``). Raises for an image ``tags`` has no tag for, so no service
+    of a slot runs from a tag other slots' loads can name."""
+    doc = yaml.safe_load(compose)
+    for name, service in doc["services"].items():
+        if (tag := tags.get(service.get("image"))) is None:
+            raise ValueError(f"service {name!r} runs {service.get('image')!r}, which this slot didn't load")
+        service["image"] = tag
+    return yaml.dump(doc, Dumper=_OneLineDumper, sort_keys=False, width=float("inf"))
+
+
 class _OneLineDumper(yaml.SafeDumper):
     """Writes a string with a line break double-quoted on one line, as the default generator does, so each env entry
     stays one line and the line-based read of a compose's services (``_compose_services``) sees only real services."""

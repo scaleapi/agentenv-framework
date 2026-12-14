@@ -51,6 +51,10 @@ class _RecordingVm:
     async def load_docker_images(self, images) -> None:
         self.calls.append(("load", tuple(i.image_name for i in images)))
 
+    async def load_slot_images(self, images) -> dict[str, str]:
+        self.calls.append(("load slot", tuple(i.image_name for i in images)))
+        return {image.image_name: f"agentenv-slot-image/{n}:latest" for n, image in enumerate(images)}
+
     async def exec_script(self, script: str, *, max_retries: int = 0) -> str:
         self.calls.append(("script", script))
         return "cid-servicedb" if " ps -a -q " in script else ""
@@ -94,10 +98,11 @@ async def _deploy(running: set[str | None] = frozenset({None}), **layout) -> tup
     gateway_env = MagicMock()
     gateway_env.docker_image_artifact = _image("agent-gateway")
     db_env = MagicMock()
-    db_env.to_config.return_value = ServiceDBConfig(db_web_image="pgweb", db_mcp_image="db-mcp")
+    db_env.to_config.return_value = ServiceDBConfig(db_image="postgres", db_web_image="pgweb", db_mcp_image="db-mcp")
     db_env.db_docker_image_artifact = _image("postgres")
     db_env.db_web_docker_image_artifact = _image("pgweb")
     db_env.db_mcp_docker_image_artifact = _image("db-mcp")
+    db_env.images = [db_env.db_docker_image_artifact, db_env.db_web_docker_image_artifact, db_env.db_mcp_docker_image_artifact]
     config = MagicMock(default_gateway_env_id="gw-id", default_service_db_env_id="db-id")
 
     gp = EnvironmentGatewayProvider()
@@ -152,6 +157,7 @@ async def test_default_deploy_runs_todays_commands_on_todays_paths_and_ports():
     assert result.door_token is None
     assert not any("-H" in c[1] for c in vm.calls if c[0] == "exec" and c[1][0] == "curl")
     assert ("cat", "/etc/resolv.conf") not in execs
+    assert [c[0] for c in vm.calls if c[0].startswith("load")] == ["load"]
 
 
 @pytest.mark.asyncio
@@ -199,6 +205,19 @@ async def test_slot_deploy_uses_its_own_dir_project_and_host_ports():
     assert ("sudo", "docker", "ps") not in _execs(vm)
     assert result.gateway_url == f"https://tunnel-{AGENT_ENV_GATEWAY_MCP_PORT + 2000}"
     assert gp.stack_layout == slot
+
+
+@pytest.mark.asyncio
+async def test_a_slot_runs_every_service_from_the_tags_its_own_load_gave_its_images():
+    vm = _walled_vm({None, "s1"})
+    await _deploy(stack_layout=StackLayout.for_slot(1), existing_sandbox=vm)
+
+    (_, loaded), = [c for c in vm.calls if c[0].startswith("load")]
+    assert [c[0] for c in vm.calls if c[0].startswith("load")] == ["load slot"]
+    tags = {name: f"agentenv-slot-image/{n}:latest" for n, name in enumerate(loaded)}
+    services = yaml.safe_load(_written(vm)[-1][1])["services"]
+    assert {service["image"] for service in services.values()} <= set(tags.values())
+    assert services[DOOR_SERVICE_NAME]["image"] == services["gateway"]["image"] == tags["agent-gateway"]
 
 
 @pytest.mark.asyncio

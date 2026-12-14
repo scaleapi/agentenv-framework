@@ -892,12 +892,16 @@ class MultiEnv(Env):
         if not isinstance(db_image, DockerImageArtifact):
             raise RuntimeError(f"Snapshot artifact {snapshot.db_image_artifact_id} is not a DockerImageArtifact")
         logger.info(f"Loading snapshot image {db_image.image_name} into sandbox...")
-        await self._sandbox.load_docker_images([db_image])
+        if layout.is_slot:
+            db_image_ref = (await self._sandbox.load_slot_images([db_image]))[db_image.image_name]
+        else:
+            await self._sandbox.load_docker_images([db_image])
+            db_image_ref = db_image.image_name
 
         logger.info("Pointing docker-compose.yml's servicedb at the snapshot image...")
         # The write adds back the newline cat returns, so the file doesn't grow a blank line each reload.
         deployed = (await self._sandbox.exec_script(f"cat {layout.compose_file}")).removesuffix("\n")
-        compose = snapshot_compose(deployed, db_image.image_name, compose_file=layout.compose_file)
+        compose = snapshot_compose(deployed, db_image_ref, compose_file=layout.compose_file)
         gw = EnvironmentGatewayProvider()
         gw._sandbox = self._sandbox
         gw._stack_layout = layout
