@@ -167,6 +167,13 @@ async def _read_shared_box(sb: modal.Sandbox) -> Optional[str]:
         raise
 
 
+async def _is_shared_box(handle: ModalSandbox | ModalVmSandbox) -> bool:
+    """Whether a handle's sandbox is a shared box, its tags read once if the handle hasn't; a read that fails raises."""
+    if handle.shared_box_id is UNREAD:
+        handle.shared_box_id = (await _read_tags(handle._sb)).get(SHARED_BOX_TAG)
+    return handle.shared_box_id is not None
+
+
 async def _terminate(sb: modal.Sandbox, box: SharedBox, *, ending_box: Optional[str] = None) -> None:
     """Terminate ``sb`` when it is the shared box ``ending_box``, or, with none, when it is no shared box; else raise
     SharedBoxTerminateRefused. Every Modal terminate goes through here but the cleanup of a create that failed, whose
@@ -315,6 +322,9 @@ class ModalSandbox(Sandbox):
 
     async def terminate(self) -> None:
         await _terminate_handle(self)
+
+    async def is_shared_box(self) -> bool:
+        return await _is_shared_box(self)
 
     async def exit_status(self) -> Optional[int]:
         return await self._sb.poll.aio()

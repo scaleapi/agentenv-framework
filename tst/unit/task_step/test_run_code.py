@@ -120,6 +120,7 @@ def _vm_sandbox_mock():
     sandbox.host_port = MagicMock(side_effect=lambda port: port)
     sandbox.scoped_name = MagicMock(side_effect=lambda name: name)
     sandbox.url_on_host = MagicMock(side_effect=lambda url: Sandbox.url_on_host(sandbox, url))
+    sandbox.is_shared_box = AsyncMock(return_value=False)
     return sandbox
 
 
@@ -182,6 +183,9 @@ class _RealSandbox:
 
     def __init__(self, root):
         self.root = Path(root)
+
+    async def is_shared_box(self):
+        return False
 
     async def write_file_from_text(self, content, path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -425,6 +429,30 @@ async def test_a_script_for_an_env_in_a_slot_runs_in_the_slots_gateway_container
     assert env["headers"]["Authorization"] == "Bearer s3cret"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target, on_host", [
+    ({"env_id": "env-x"}, False),
+    ({"sandbox_name": "bundler"}, False),
+    ({}, True),
+    ({}, False),
+], ids=["env-on-the-host", "sandbox", "agent-on-the-host", "agent-container"])
+async def test_nothing_runs_on_a_shared_box_outside_an_envs_slot(target, on_host):
+    ctx = _make_context()
+    ctx.deployed_sandboxes = _sandbox_context().deployed_sandboxes
+    ctx.deployed_agents[0].on_host = on_host
+    with _sandbox([], agent_mode=False) as sandbox, patch(
+        "agent_env.providers.sandbox_providers.sandbox_provider.get_sandbox_provider",
+        return_value=MagicMock(get_sandbox=AsyncMock(return_value=sandbox)),
+    ):
+        sandbox.sandbox_id, sandbox.is_shared_box = "box-1", AsyncMock(return_value=True)
+        with pytest.raises(StepContextError, match="on shared box"):
+            await _step(**target).execute(ctx)
+
+    sandbox.exec_with_output.assert_not_awaited()
+    sandbox.exec_script.assert_not_awaited()
+    sandbox.write_host_file.assert_not_awaited()
+
+
 def _written_in_container(commands) -> dict[str, str]:
     """Each file the commands wrote in the container, by path, by running what they ran."""
     files: dict[str, bytes] = {}
@@ -619,6 +647,7 @@ async def test_sandbox_target_names_a_sandbox_the_run_never_deployed():
 def _container_sandbox(*, vm_backed):
     sandbox = AsyncMock(spec=VmSandbox) if vm_backed else AsyncMock()
     sandbox.mode = "container"
+    sandbox.is_shared_box = AsyncMock(return_value=False)
     sandbox.container_name = "agent-local-1"
     # reset_dir's `rm -rf` + `mkdir -p`, then the script run, `wc -c`, then `cat`.
     sandbox.exec_with_output = AsyncMock(

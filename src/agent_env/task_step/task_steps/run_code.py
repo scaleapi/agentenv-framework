@@ -348,12 +348,19 @@ class RunCodeTaskStep(TaskStep):
         return "agent"
 
     async def _resolve_target(self, context: TaskStepContext) -> _ExecTarget:
-        """Pick where the script runs: the env's host, a deployed sandbox's host, or the agent container."""
+        """Pick where the script runs: the env's host, a deployed sandbox's host, or the agent container. On a shared
+        box only an env's slot is a target: the box's host, and any container on it outside a slot, are every slot's."""
         if self.env_id is not None:
-            return await self._host_target(context)
-        if self.sandbox_name is not None:
-            return await self._sandbox_target(context)
-        return await self._agent_target(context)
+            target = await self._host_target(context)
+        elif self.sandbox_name is not None:
+            target = await self._sandbox_target(context)
+        else:
+            target = await self._agent_target(context)
+        if not isinstance(target, (_SlotTarget, _DriverTarget)) and await target.sandbox.is_shared_box():
+            raise StepContextError(f"run_code '{self.id}': the {self._target_kind()} it targets is on shared box "
+                                   f"{target.sandbox.sandbox_id}, whose host other runs' slots share, so it runs "
+                                   "only in an env's slot there")
+        return target
 
     async def _stage(
         self, target: _ExecTarget, run_dir: str, files: dict[str, bytes], script_input: dict

@@ -245,6 +245,11 @@ class Sandbox(ABC):
         different runs may share it. False here; only a Modal VM shared box whose walls passed their self-test says so."""
         return False
 
+    async def is_shared_box(self) -> bool:
+        """Whether this sandbox is a shared box, a VM whose host the slots of several runs share. False here; a Modal
+        sandbox reads its tags, and raises when it can't."""
+        return False
+
     def url_from_sandbox(self, url: str) -> str:
         """``url``, of a service this process reaches, as this sandbox reaches it."""
         return url

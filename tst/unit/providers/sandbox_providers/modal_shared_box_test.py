@@ -661,3 +661,25 @@ def test_the_walls_guard_lets_the_writer_readers_and_handle_do_their_part():
         ),
     }
     assert [stray for module, text in clean.items() for stray in _walls_tag_strays(module, text)] == []
+
+
+@PROVIDERS
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tags, shared", [(BOX, True), ({PIPELINE_STEP_KEY: "t_s"}, False)], ids=["box", "no-box"])
+async def test_a_handle_reattached_by_id_reads_once_whether_it_is_a_shared_box(modal_api, cls, tags, shared):
+    modal_api.sb = modal_sb(tags)
+    handle = await provider(cls).get_sandbox("sb-1")
+
+    assert await handle.is_shared_box() is shared
+    assert await handle.is_shared_box() is shared
+    modal_api.sb.get_tags.aio.assert_awaited_once()
+
+
+@PROVIDERS
+@pytest.mark.asyncio
+async def test_a_handle_whose_tags_cant_be_read_is_never_taken_for_no_shared_box(modal_api, cls):
+    modal_api.sb = modal_sb(tag_reads=RuntimeError("modal down"))
+    handle = await provider(cls).get_sandbox("sb-1")
+
+    with pytest.raises(RuntimeError, match="modal down"):
+        await handle.is_shared_box()

@@ -47,6 +47,7 @@ from agent_env.providers.sandbox_providers.modal_sandbox import (
     _ModalProcessAdapter,
     _attribution_tags,
     _ended_output,
+    _is_shared_box,
     _last_lines,
     _log_sandbox_started,
     _read_tags,
@@ -233,6 +234,9 @@ class ModalVmSandbox(VmSandbox):
 
     async def terminate(self) -> None:
         await _terminate_handle(self)
+
+    async def is_shared_box(self) -> bool:
+        return await _is_shared_box(self)
 
     async def exit_status(self) -> Optional[int]:
         return await self._sb.poll.aio()
