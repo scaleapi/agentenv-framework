@@ -490,13 +490,15 @@ def test_the_agents_model_headers_are_the_steps_else_the_configured_ones():
     assert headers() == {"x-litellm-tags": "useCase:agent-env"}
     assert headers(model_headers={"x-litellm-tags": "agentEnvInstanceId:run-1"}) == {
         "x-litellm-tags": "agentEnvInstanceId:run-1"}
-    assert headers(model_headers={}) == {}
+    assert headers(model_headers={}) == {"x-litellm-tags": "useCase:agent-env"}
 
 
 def test_model_headers_round_trip_and_are_left_out_when_unset():
     step = InstallAgentTaskStep(id="s", version=None, sandbox_name="vm", model_headers={"x-a": "1"})
     assert InstallAgentTaskStep.from_dict(step.to_dict()).model_headers == {"x-a": "1"}
     assert "model_headers" not in InstallAgentTaskStep(id="s", version=None, sandbox_name="vm").to_dict()
+    empty = InstallAgentTaskStep(id="s", version=None, sandbox_name="vm", model_headers={})
+    assert empty.model_headers is None and "model_headers" not in empty.to_dict()
 
 
 @pytest.mark.parametrize("bad", [["x-a"], {"x-a": 1}, "x-a: 1"])
@@ -527,6 +529,8 @@ def test_a_runs_model_headers_http_cant_carry_are_refused_naming_the_run():
     (None, None, {"X-Bill-To": "configured"}),
     ({"x-litellm-tags": "step"}, None, {"x-litellm-tags": "step"}),
     ({"x-litellm-tags": "step"}, {"x-litellm-tags": "run"}, {"x-litellm-tags": "run"}),
+    ({}, None, {"X-Bill-To": "configured"}),
+    ({"x-litellm-tags": "step"}, {}, {"x-litellm-tags": "step"}),
 ])
 async def test_the_install_gives_its_agent_the_run_s_then_the_step_s_then_the_configured_headers(
     monkeypatch, local_stores, step_headers, run_headers, sent,
@@ -548,7 +552,7 @@ async def test_the_install_gives_its_agent_the_run_s_then_the_step_s_then_the_co
     monkeypatch.setattr(step, "_wait_for_agent_card", _resolved({}))
     monkeypatch.setattr(step, "_register_instance", lambda agent, url, ds, card, token:
                         SimpleNamespace(instance_id="solver-1", control_token=token))
-    overrides = {"step_params": {"i": {"model_headers": run_headers}}} if run_headers else {}
+    overrides = {"step_params": {"i": {"model_headers": run_headers}}} if run_headers is not None else {}
     context = TaskStepContext(
         deployed_sandboxes=[DeployedSandbox(sandbox_name="vm", sandbox_id="sb-1", sandbox_mode="vm",
                                             sandbox_type="local", tunnel_urls={"8000": "http://127.0.0.1:8000"})],

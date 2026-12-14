@@ -148,7 +148,7 @@ def _build_param_resolvers(
         "litellm_base_url":  lambda: host_url_for(config.get_litellm_base_url(), sandbox_type),
         # A JSON object: the step's model headers, else [model.headers], {} when neither is set.
         "litellm_extra_headers": lambda: json.dumps(
-            model_headers if model_headers is not None else config.get_model_headers(config.get_litellm_base_url())
+            model_headers or config.get_model_headers(config.get_litellm_base_url())
         ),
         # KEY='VALUE' lines pointing TLS clients at the local transfer CA, which grants on a sandbox on this machine
         # need; empty elsewhere. Asking for it puts the CA's files where the lines point.
@@ -157,14 +157,16 @@ def _build_param_resolvers(
 
 
 def _headers(value: Any, what: str) -> Optional[dict[str, str]]:
-    """``value`` as model headers, header names to values HTTP can carry; None for none."""
+    """``value`` as model headers, header names to values HTTP can carry; None for none, as for an empty mapping, which
+    leaves [model.headers] in place as an unset field does, so a bundle export that leaves the field out changes
+    nothing."""
     if value is None:
         return None
     if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
         raise ValueError(f"{what} must map header names to strings")
     for name, header in value.items():
         check_header(name, header, what)
-    return dict(value)
+    return dict(value) or None
 
 
 def _installed_model_host(agent: A2AAgent) -> Optional[str]:
@@ -257,10 +259,9 @@ class InstallAgentTaskStep(TaskStep):
     def _model_headers(self, context: TaskStepContext) -> Optional[dict[str, str]]:
         """The model headers this run's agent carries: this step's ``step_params`` override, else the step's own; None
         for [model.headers]."""
-        overrides = self.step_param_overrides(context)
-        if "model_headers" not in overrides:
-            return self.model_headers
-        return _headers(overrides["model_headers"], f"install_agent '{self.id}': the run's `model_headers`")
+        run = _headers(self.step_param_overrides(context).get("model_headers"),
+                       f"install_agent '{self.id}': the run's `model_headers`")
+        return run if run is not None else self.model_headers
 
     def _agent_ref(self, context: TaskStepContext) -> tuple[str, Optional[int]]:
         """The agent id and version this run installs: this step's ``step_params`` override names both, else the
