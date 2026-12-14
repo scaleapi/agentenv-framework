@@ -281,24 +281,23 @@ def wilson(successes: float, n: int) -> Tuple[float, float]:
 
 def t_quantile(p: float, df: int) -> float:
     """Student's t quantile: exact at 1 and 2 degrees of freedom, the Cornish-Fisher expansion (Abramowitz and Stegun
-    26.7.5) from 10,000 up, and Newton's method on the t tail otherwise, each within about 1e-13 of scipy."""
+    26.7.5) from 10,000 up, and Newton's method on the t tail otherwise, each within about 1e-13 of scipy. It works
+    from the tail nearer `p`, which `p` or `1 - p` gives exactly, never from `1 - p` of a small `p`."""
     if not 0.0 < p < 1.0:
         raise ValueError(f"p must be in (0, 1), got {p!r}")
     if df < 1:
         raise ValueError(f"df must be at least 1, got {df!r}")
-    if p < 0.5:
-        return -t_quantile(1.0 - p, df)
     if p == 0.5:
         return 0.0
-    tail = 1.0 - p
+    sign, tail = (1.0, 1.0 - p) if p > 0.5 else (-1.0, p)
     if df == 1:
-        return 1.0 / math.tan(math.pi * tail)
+        return sign / math.tan(math.pi * tail)
     if df == 2:
-        return (2.0 * p - 1.0) / sqrt(2.0 * p * tail)
-    start = _cornish_fisher(p, df)
+        return sign * (1.0 - 2.0 * tail) / sqrt(2.0 * tail * (1.0 - tail))
+    start = _cornish_fisher(tail, df)
     if df >= _CORNISH_FISHER_DF:
-        return start
-    return _t_solve(start, tail, df)
+        return sign * start
+    return sign * _t_solve(start, tail, df)
 
 
 def _t_solve(start: float, tail: float, df: int) -> float:
@@ -325,8 +324,9 @@ def _t_solve(start: float, tail: float, df: int) -> float:
     raise ArithmeticError(f"t quantile did not converge at tail={tail!r}, df={df!r}")
 
 
-def _cornish_fisher(p: float, df: int) -> float:
-    z = NormalDist().inv_cdf(p)
+def _cornish_fisher(tail: float, df: int) -> float:
+    """The t whose upper tail is `tail`, from the normal quantile of that tail."""
+    z = -NormalDist().inv_cdf(tail)
     z2 = z * z
     g1 = (z2 + 1.0) * z / 4.0
     g2 = ((5.0 * z2 + 16.0) * z2 + 3.0) * z / 96.0
