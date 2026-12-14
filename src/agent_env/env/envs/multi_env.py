@@ -59,6 +59,7 @@ from agent_env.store.ids import derive_id
 from agent_env.store.image_store.oci_registry_credentials import image_reference_problem
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
 from agent_env.env.registry import get_env_registry
+from agent_env.utils.paths import validate_file_name
 from agent_env.attribution import Attribution
 
 
@@ -660,6 +661,8 @@ class MultiEnv(Env):
         if metadata_artifacts:
             if self._sandbox is None:
                 raise RuntimeError("Environment not deployed - call deploy() first")
+            for file_artifact in metadata_artifacts.values():
+                validate_file_name(file_artifact.filename)
             dest_dir = f"/tmp/metadata-{uuid.uuid4().hex[:8]}"
             if self._sandbox.mode != SANDBOX_MODE_CONTAINER:
                 await self._sandbox.exec_script(f"mkdir -p {dest_dir}")
