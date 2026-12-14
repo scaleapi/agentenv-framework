@@ -287,3 +287,102 @@ def test_t_quantile_refuses_arguments_outside_its_domain(p, df):
 def test_wilson_refuses_impossible_counts(successes, n):
     with pytest.raises(ValueError):
         stats.wilson(successes, n)
+
+
+def passes(task, *outcomes, **run):
+    return [graded(task, 1.0 if passed else 0.0, **run) for passed in outcomes]
+
+
+@pytest.mark.parametrize("n,c,k,at,hat", [(3, 1, 2, 2 / 3, 0.0), (3, 2, 2, 1.0, 1 / 3), (4, 2, 2, 5 / 6, 1 / 6),
+                                          (5, 0, 3, 0.0, 0.0), (5, 5, 3, 1.0, 1.0), (200, 3, 100, 0.8768844221105527, 0.0)])
+def test_pass_at_k_and_pass_hat_k_are_exact(n, c, k, at, hat):
+    assert (stats.pass_at_k(n, c, k), stats.pass_hat_k(n, c, k)) == (at, hat)
+
+
+def test_pass_at_one_and_pass_hat_one_are_exactly_the_pass_rate():
+    for n in range(1, 60):
+        for c in range(n + 1):
+            assert stats.pass_at_k(n, c, 1) == stats.pass_hat_k(n, c, 1) == c / n
+
+
+@pytest.mark.parametrize("n,c,k", [(2, 1, 3), (2, 3, 1), (2, -1, 1), (2, 1, 0), (0, 0, 1)])
+def test_pass_at_k_refuses_counts_no_task_has(n, c, k):
+    with pytest.raises(ValueError):
+        stats.pass_at_k(n, c, k)
+    with pytest.raises(ValueError):
+        stats.pass_hat_k(n, c, k)
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.integers(1, 60).flatmap(lambda n: st.tuples(st.just(n), st.integers(0, n))))
+def test_for_one_task_pass_at_k_rises_and_pass_hat_k_falls_with_k_around_its_pass_rate(counts):
+    n, c = counts
+    at = [stats.pass_at_k(n, c, k) for k in range(1, n + 1)]
+    hat = [stats.pass_hat_k(n, c, k) for k in range(1, n + 1)]
+    assert at == sorted(at) and hat == sorted(hat, reverse=True)
+    assert all(a >= c / n >= h for a, h in zip(at, hat))
+
+
+@settings(max_examples=200, deadline=None)
+@given(st.lists(st.lists(st.booleans(), min_size=4, max_size=8), min_size=1, max_size=12), st.integers(1, 4))
+def test_over_tasks_that_all_have_k_runs_pass_at_k_and_pass_hat_k_bracket_the_pass_rate(outcomes, k):
+    values = stats.per_task_values([run for i, task in enumerate(outcomes) for run in passes(f"t{i}", *task)], "check")
+    row, rate = stats.pass_row(values, k), stats.pass_rate(values)
+    assert row.tasks == len(outcomes) and row.left_out == ()
+    assert row.pass_at.value >= rate.value >= row.pass_hat.value
+    for estimate in (row.pass_at, row.pass_hat):
+        assert estimate.lo is None or 0.0 <= estimate.lo <= estimate.value <= estimate.hi <= 1.0
+
+
+def test_pass_at_one_is_the_pass_rate_even_for_one_task():
+    for runs in (passes("a", True, False, False), passes("a", True, False) + passes("b", True, True, False)):
+        values = stats.per_task_values(runs, "check")
+        row = stats.pass_row(values, 1)
+        assert row.pass_at == row.pass_hat == stats.pass_rate(values)
+    assert stats.pass_row(stats.per_task_values(passes("a", True, False, False), "check"), 1).pass_at.basis is Basis.RUNS
+
+
+def test_a_task_with_fewer_runs_than_k_is_left_out_of_that_k_and_named():
+    values = stats.per_task_values(passes("a", True, False, False) + passes("b", False, False) + passes("c", True, True, True), "check")
+    row = stats.pass_row(values, 3)
+    assert (row.k, row.tasks, row.left_out) == (3, 2, (("b", 1),))
+    assert row.pass_at.value == (1.0 + 1.0) / 2 and row.pass_hat.value == (0.0 + 1.0) / 2
+    assert stats.pass_row(values, 2).left_out == ()
+
+
+def test_a_k_no_task_reaches_gives_no_estimate():
+    values = stats.per_task_values(passes("a", True, False), "check")
+    row = stats.pass_row(values, 3)
+    assert (row.pass_at, row.pass_hat, row.tasks, row.left_out) == (None, None, 0, (("a", 1),))
+    with pytest.raises(ValueError, match="k must be at least 1"):
+        stats.pass_row(values, 0)
+
+
+def test_one_task_gives_one_value_above_k_of_one():
+    row = stats.pass_row(stats.per_task_values(passes("a", True, False, False, True), "check"), 2)
+    assert row.pass_at.value == 5 / 6 and row.pass_at.method is Method.NONE and row.pass_at.lo is None
+
+
+def test_pass_at_k_of_one_on_every_task_gets_wilson_over_the_task_count():
+    values = stats.per_task_values([run for i in range(20) for run in passes(f"t{i}", True, False, False)], "check")
+    row = stats.pass_row(values, 3)
+    assert row.pass_at.value == 1.0 and row.pass_at.method is Method.WILSON and row.pass_at.basis is Basis.TASKS
+    assert (row.pass_at.lo, row.pass_at.hi) == pytest.approx((0.8389, 1.0), abs=5e-5)
+    assert row.pass_hat.value == 0.0 and (row.pass_hat.lo, row.pass_hat.hi) == pytest.approx((0.0, 0.1611), abs=5e-5)
+
+
+def test_the_pass_curve_has_a_row_for_every_k_up_to_the_most_runs_a_task_has():
+    values = stats.per_task_values(passes("a", True, False, False, False) + passes("b", True, True), "check")
+    curve = stats.pass_curve(values)
+    assert [row.k for row in curve] == [1, 2, 3, 4]
+    assert [row.tasks for row in curve] == [2, 2, 1, 1]
+    assert [row.pass_at.value for row in curve] == [(0.25 + 1.0) / 2, (0.5 + 1.0) / 2, 0.75, 1.0]
+    assert stats.pass_curve(stats.per_task_values([], "check")) == ()
+
+
+def test_pass_at_k_follows_a_min_passing_score_override():
+    runs = [graded("a", s, threshold=1.0) for s in (0.85, 0.85, 0.5)]
+    stored = stats.pass_row(stats.per_task_values(runs, "check"), 2)
+    overridden = stats.pass_row(stats.per_task_values(runs, "check", min_passing_score=0.8), 2)
+    assert (stored.pass_at.value, stored.pass_hat.value) == (0.0, 0.0)
+    assert (overridden.pass_at.value, overridden.pass_hat.value) == (1.0, 1 / 3)

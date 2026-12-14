@@ -45,3 +45,9 @@ def test_runs_reduce_per_task_first_as_inspects_epochs_do():
         estimate = stats.estimate(case["runs"])
         assert estimate.n == len(case["runs"])
         assert close(estimate.lo, case["lo"], abs_=1e-12) and close(estimate.hi, case["hi"], abs_=1e-12), case
+
+
+def test_pass_at_k_and_pass_hat_k_match_inspect_chen_and_every_draw():
+    misses = [row for row in VECTORS["pass"] if [stats.pass_at_k(*row[:3]), stats.pass_hat_k(*row[:3])] != row[3:]]
+    assert not misses, misses[:5]
+    assert len(VECTORS["pass"]) > 900
