@@ -656,3 +656,10 @@ def test_a_computer_artifact_takes_a_disk_form_and_reads_its_image(base, docker)
         "computer '@local/~/kit/bad': forms.disk (amd64): disk/disk.img is owned by uid 0, not 107; its virtual size is "
         "8.0 GiB, under min_disk_gb (16); forms.disk (arm64): its first file is disk/other.img, not disk/disk.img")
     assert ComputerArtifact.get(checked.id).forms.disk.image.id == "good"
+
+
+def test_an_android_computer_is_sized_for_its_emulator_and_given_longer_to_be_ready():
+    """Its device boots before its driver starts; any other platform keeps the default wait."""
+    assert boot.entry_for(boot.DISK_SIZES, "android") == (4.0, 4096)
+    assert boot.ready_timeout([], "android") == 300.0
+    assert boot.ready_timeout([], "linux/omarchy") == boot.READY_TIMEOUT_S

@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path
 
 from agent_env.config.paths import cache_root
+from agent_env.providers.sandbox_providers.host_images import SOURCES_LABEL
 
 SDK = "https://dl.google.com/android/repository/"
 DEBS = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/"
@@ -102,6 +103,17 @@ def android_disk(launcher: str) -> Path:
         (work / "guest").write_text("android")
         os.replace(work, disk)
         return disk
+
+
+def android_disk_image(launcher: str) -> str:
+    """The packed folder as a computer's disk form, an image holding it at /disk, built for amd64 unless held."""
+    disk = android_disk(launcher)
+    tag = f"agentenv-android-disk:{disk.name}"
+    if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
+        subprocess.run(["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag,
+                        "--label", f"{SOURCES_LABEL}={tag}", "-f", "-", str(disk)],
+                       input="FROM scratch\nCOPY . /disk/\n", text=True, check=True, capture_output=True)
+    return tag
 
 
 def _download(url: str, sha256: str, folder: Path) -> Path:

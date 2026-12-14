@@ -708,8 +708,9 @@ def _vm_provider(**config) -> ModalVmSandboxProvider:
     return provider
 
 
-def test_modal_vm_boots_amd64_disks_linux_and_windows():
-    assert ModalVmSandboxProvider.disk_image_platforms() == frozenset({"linux/amd64", "windows/amd64"})
+def test_modal_vm_boots_amd64_disks_linux_windows_and_android():
+    assert ModalVmSandboxProvider.disk_image_platforms() == frozenset({"linux/amd64", "windows/amd64",
+                                                                       "android/amd64"})
 
 
 @pytest.mark.asyncio
@@ -753,6 +754,28 @@ async def test_a_thin_disk_boots_with_its_base_and_guest_file_mounted_beside_it_
     assert kwargs["image"] is guest.return_value
     assert modal_fake.secrets == [{**launcher_variables([18765], {}, 2, 4096), "VM_DISK": "/disk/disk.img.zst",
                                    "VM_BASE": "/disk/base.img.zst"}]
+
+
+@pytest.mark.asyncio
+async def test_an_android_disk_boots_with_its_guest_file_and_layers_mounted_where_launch_android_expands_them(
+        modal_fake):
+    """No disk image to name: the launcher finds the guest file and the layers beside it in its default disk folder."""
+    modal_fake.export = Exported(None, guest=Path("/cache/a.img.zst.guest"),
+                                 layers={"base": Path("/cache/a.img.zst.base.tar.zst"),
+                                         "composed": Path("/cache/a.img.zst.composed.tar.zst")})
+
+    await _vm_provider().create_vm(image=DISK_IMAGE, env={}, exposed_ports=[18765], cpu=4, memory=4096)
+
+    ((_, kwargs),) = modal_fake.creates
+    base = modal_fake.launcher.add_local_file
+    composed = base.return_value.add_local_file
+    guest = composed.return_value.add_local_file
+    assert [mount.call_args for mount in (base, composed, guest)] == [
+        ((Path("/cache/a.img.zst.base.tar.zst"), "/disk/base.tar.zst"), {"copy": False}),
+        ((Path("/cache/a.img.zst.composed.tar.zst"), "/disk/composed.tar.zst"), {"copy": False}),
+        ((Path("/cache/a.img.zst.guest"), "/disk/guest"), {"copy": False})]
+    assert kwargs["image"] is guest.return_value
+    assert modal_fake.secrets == [launcher_variables([18765], {}, 4, 4096)]
 
 
 @pytest.mark.asyncio
