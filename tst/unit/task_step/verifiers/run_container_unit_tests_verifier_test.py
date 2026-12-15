@@ -648,7 +648,9 @@ _UNUSABLE = {
     "json-empty-map": ({REWARD_JSON: "{}"}, "reward file '/logs/verifier/reward.json' holds no rewards: '{}'"),
     "not-json": ({REWARD_JSON: "1, 0"}, "reward file '/logs/verifier/reward.json' isn't JSON: '1, 0'"),
     "json-nested-too-deep": ({REWARD_JSON: "[" * 100_000 + "]" * 100_000},
-                             "reward file '/logs/verifier/reward.json' isn't JSON: '[[[["),
+                             "holds JSON nested too deep or a number too long to read: '[[[["),
+    "json-int-too-long": ({REWARD_JSON: '{"a": ' + "1" * 5000 + "}"},
+                          "holds JSON nested too deep or a number too long to read"),
 }
 
 
@@ -740,6 +742,38 @@ def test_in_a_computer_every_reward_file_is_cleared_and_the_first_there_is_read(
         "rm", "-f", "--", "logs/reward.json", "logs/reward.txt"]
 
 
+@pytest.mark.parametrize("plant", [
+    lambda first: first.symlink_to("nowhere"),
+    lambda first: first.mkdir(),
+    lambda first: (first.parent / "elsewhere.json").write_text('{"a": 1}') and first.symlink_to("elsewhere.json"),
+], ids=["dangling-link", "directory", "link-to-a-file"])
+def test_in_a_computer_a_reward_path_that_isnt_a_regular_file_stops_the_search_as_in_a_container(
+        local_stores, monkeypatch, tmp_path, plant):
+    computer = Computer(tmp_path).install(monkeypatch)
+    (tmp_path / "logs").mkdir()
+    monkeypatch.setattr(Step, "_upload_text_artifact", staticmethod(
+        lambda text, artifact_id, description, object_url: SimpleNamespace(id=artifact_id, version=1,
+                                                                           object_url=object_url)))
+    def tests_plant(params):
+        if params["argv"][-1] == "true":
+            plant(tmp_path / "logs" / "reward.json")
+            (tmp_path / "logs" / "reward.txt").write_text("1")
+        return Computer._run(computer, params)
+
+    monkeypatch.setattr(computer, "_run", tests_plant)
+    step = Step(id="scrape", version=None, env_id="desk", reward_paths=["logs/reward.json", "logs/reward.txt"],
+                on_invalid_reward="fail", command="true")
+    ctx = TaskStepContext(deployed_envs=[computer.deployed()])
+
+    asyncio.run(step.execute(ctx))
+
+    grade = ctx.metadata["grades"]["scrape"]
+    assert grade["verifier_status"] == "failed"
+    assert ("reward file 'logs/reward.json' couldn't be read: couldn't read 'logs/reward.json' (exit 3): not a regular "
+            "file") in grade["verifier_error_reasoning"]
+    assert ("data/get", ["logs/reward.json"]) not in computer.calls
+
+
 def test_a_computer_that_cant_clear_the_reward_files_names_them(local_stores, monkeypatch, tmp_path):
     computer = Computer(tmp_path).install(monkeypatch)
     denied = {"exit_code": 1, "stdout": "", "stderr": "Permission denied", "truncated": False, "timed_out": False}
@@ -754,11 +788,12 @@ def test_a_computer_that_cant_clear_the_reward_files_names_them(local_stores, mo
 @pytest.mark.parametrize("fields, problem", [
     ({"reward_path": "/r.txt", "reward_paths": ["/r.txt"]}, "set reward_path or reward_paths, not both"),
     ({"reward_paths": []}, "reward_paths must name at least one file"),
+    ({"reward_paths": "/logs/verifier/reward.json"}, "reward_paths must name at least one file, each a path, not '/"),
     ({"reward_paths": ["/r.txt", ""]}, "reward_paths must name at least one file, each a path"),
     ({"on_invalid_reward": "fail"}, "on_invalid_reward applies to reward_paths"),
     ({"reward_path": "/r.txt", "on_invalid_reward": "fail"}, "on_invalid_reward applies to reward_paths"),
     ({"reward_paths": ["/r.txt"], "on_invalid_reward": "skip"}, "on_invalid_reward is one of zero, fail, not 'skip'"),
-], ids=["both", "none", "an-empty-path", "without-reward-paths", "with-reward-path", "unknown"])
+], ids=["both", "none", "a-string", "an-empty-path", "without-reward-paths", "with-reward-path", "unknown"])
 def test_reward_settings_a_run_cant_use_are_refused(fields, problem):
     with pytest.raises(ValueError, match=problem):
         _step(**fields)

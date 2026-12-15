@@ -93,12 +93,17 @@ _RESERVED_ENV_KEYS = frozenset({
     "PATH", "HOME",
 })
 _MODEL_URL_KEYS = frozenset({"LITELLM_BASE_URL", "ANTHROPIC_BASE_URL"})
+# Exits 3 unless its argument names a regular file, not a link.
+_REGULAR_FILE = 'if [ -L "$1" ] || [ ! -f "$1" ]; then echo "not a regular file" >&2; exit 3; fi'
 # Prints the file its argument names, which must be a regular file and not a link; `-w /` resolves a relative path.
-READ_REGULAR_FILE = 'if [ -L "$1" ] || [ ! -f "$1" ]; then echo "not a regular file" >&2; exit 3; fi; exec cat -- "$1"'
-# READ_REGULAR_FILE, exiting NOTHING_THERE when nothing, not even a dangling link, is at the path, so a reward file that
-# isn't there is told from one that is but is refused.
+READ_REGULAR_FILE = f'{_REGULAR_FILE}; exec cat -- "$1"'
+# Exits NOTHING_THERE when nothing, not even a dangling link, is at the path, so a reward file that isn't there is told
+# from one that is but is refused: READ_FILE_IF_THERE reads it in a container, REGULAR_FILE_IF_THERE checks it in a
+# computer, whose data/get leaves out what isn't a file.
 NOTHING_THERE = 4
-READ_FILE_IF_THERE = f'if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit {NOTHING_THERE}; fi; {READ_REGULAR_FILE}'
+_THERE = f'if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit {NOTHING_THERE}; fi'
+READ_FILE_IF_THERE = f'{_THERE}; {READ_REGULAR_FILE}'
+REGULAR_FILE_IF_THERE = f'{_THERE}; {_REGULAR_FILE}'
 ON_INVALID_REWARD = ("zero", "fail")
 # How much of an unusable reward a reason quotes.
 _QUOTED_CHARS = 100
@@ -153,7 +158,8 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         if reward_paths is not None:
             if reward_path is not None:
                 raise ValueError(f"run_container_unit_tests_verifier '{id}': set reward_path or reward_paths, not both")
-            if not reward_paths or not all(isinstance(path, str) and path for path in reward_paths):
+            if not isinstance(reward_paths, list) or not reward_paths or not all(
+                    isinstance(path, str) and path for path in reward_paths):
                 raise ValueError(f"run_container_unit_tests_verifier '{id}': reward_paths must name at least one "
                                  f"file, each a path, not {reward_paths!r}")
         if on_invalid_reward is not None:
@@ -640,10 +646,12 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         exit_code, stdout, stderr = await target.run("bash", "-c", command)
 
         async def read_if_there(path: str) -> Optional[str]:
-            try:
-                return await target.read_file(path)
-            except FileNotFoundError:
+            exit_code, _, stderr = await target.run("sh", "-c", REGULAR_FILE_IF_THERE, "check", path)
+            if exit_code == NOTHING_THERE:
                 return None
+            if exit_code != 0:
+                raise RuntimeError(f"couldn't read {path!r} (exit {exit_code}): {stderr.strip()[-_ERROR_TAIL_CHARS:]}")
+            return await target.read_file(path)
 
         return (exit_code, stdout, stderr, await self._extracted(target.read_file),
                 await self._reward_file(read_if_there))
@@ -730,12 +738,12 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
 
 def _parsed(text: str) -> Any:
     """A result file's content as ``extracted_files`` holds it: parsed when it's JSON, else its text; None for JSON
-    nested too deep to parse."""
+    nested too deep, or with an integer too long, to parse."""
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         return text
-    except RecursionError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -748,8 +756,10 @@ def _harbor_rewards(path: str, text: str) -> tuple[dict[str, float], Optional[st
     if path.endswith(".json"):
         try:
             parsed = json.loads(text)
-        except (json.JSONDecodeError, RecursionError):
+        except json.JSONDecodeError:
             return {}, f"reward file {path!r} isn't JSON: {quoted}"
+        except (ValueError, RecursionError):
+            return {}, f"reward file {path!r} holds JSON nested too deep or a number too long to read: {quoted}"
         rewards = parsed if isinstance(parsed, dict) else {"reward": parsed}
         if not rewards:
             return {}, f"reward file {path!r} holds no rewards: {quoted}"
