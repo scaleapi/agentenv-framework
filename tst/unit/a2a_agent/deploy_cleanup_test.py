@@ -116,6 +116,14 @@ async def test_a_deploy_cancelled_while_its_image_is_looked_up_saves_no_instance
     assert sandbox.terminated and saved == []
 
 
+async def _eventually(holds, seconds: float = 5.0) -> None:
+    """Wait until ``holds()``: the late teardowns run on the loop, and remove the folder in a worker thread."""
+    deadline = asyncio.get_running_loop().time() + seconds
+    while not holds():
+        assert asyncio.get_running_loop().time() < deadline, "the late teardown didn't finish"
+        await asyncio.sleep(0.01)
+
+
 class _Local(_Sandbox):
     ON_THIS_MACHINE = True
 
@@ -231,8 +239,8 @@ async def test_a_cancelled_close_whose_teardown_hangs_gives_up_after_a_while_and
     assert "Sandbox sb-agent (fake) was still being torn down 0.05s after its close was cancelled" in caplog.text
     assert gone == []
     release.set()
-    await asyncio.sleep(0.05)
-    assert sandbox.terminated and gone == ["sb-agent"] and not a2a_agent._LATE
+    await _eventually(lambda: gone == ["sb-agent"] and not a2a_agent._LATE)
+    assert sandbox.terminated
 
 
 @pytest.mark.asyncio
@@ -262,5 +270,5 @@ async def test_a_cancelled_deploy_whose_creation_hangs_gives_up_after_a_while_an
     assert "Agent 'solver''s sandbox was still being created 0.05s after the deploy was cancelled" in caplog.text
     assert not getattr(sandbox, "terminated", False)
     made.set()
-    await asyncio.sleep(0.05)
-    assert sandbox.terminated and gone == ["sb-agent"] and not a2a_agent._LATE
+    await _eventually(lambda: gone == ["sb-agent"] and not a2a_agent._LATE)
+    assert sandbox.terminated
