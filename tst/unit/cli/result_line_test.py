@@ -1,7 +1,7 @@
 """The line agent-env run, task run and eval run print for how a run ended, from its result."""
 import types
 
-from agent_env.cli.result_line import describe, stored
+from agent_env.cli.result_line import describe, stood, stored
 from agent_env.eval.headline import TaskHeadline
 from agent_env.task import Task
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
@@ -85,3 +85,18 @@ def test_a_stored_result_gives_the_line_and_its_colour():
     assert stored(task, types.SimpleNamespace(result=[], context=None)) is None
     unscored = types.SimpleNamespace(result=[{"result": "ungraded", "cause": "none"}], context={})
     assert stored(Task(id="t", version=1, steps=[]), unscored) == ("unscored: no step grades this task", "yellow")
+
+
+def test_a_run_stands_by_its_result_and_without_one_by_whether_it_completed():
+    def instance(result, cause="none"):
+        return types.SimpleNamespace(result=[{"result": result, "cause": cause}])
+    assert stood(instance("passed"), completed=False) and stood(instance("below_threshold"), completed=False)
+    assert stood(instance("graded"), False) and stood(instance("ungraded", "none"), False)
+    assert not stood(instance("ungraded", "task_error"), True) and not stood(instance("cancelled", "cancelled"), True)
+    assert stood(types.SimpleNamespace(result=[]), True) and not stood(None, False)
+
+
+def test_a_missed_criterion_is_named_by_its_text_where_its_row_has_it():
+    grades = {"check": {"verifier_criteria": [{"id": "0", "criterion": "says goodbye", "passed": False}]}}
+    assert describe("below_threshold", "none", [], {"check": 0.0}, grades, TaskHeadline("check"), []) == (
+        "below threshold (check: 0); failed: says goodbye")

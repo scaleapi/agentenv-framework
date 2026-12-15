@@ -119,7 +119,7 @@ def run(eval_id: str, eval_version: int | None, output_dir: str | None, k: int, 
         summary = summarize(ledger)
         entries += ledger
         line = result_line.stored(run.task, run.instance)
-        if run.completed:
+        if result_line.stood(run.instance, run.completed):
             successes.append((run.tag, line or ("completed", "green"), summary))
         else:
             failures.append((run.tag, line or (run.outcome if run.done else "CANCELLED", "red"), summary))

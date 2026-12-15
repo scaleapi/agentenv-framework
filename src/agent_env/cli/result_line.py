@@ -49,7 +49,7 @@ def _scores(scores: Mapping[str, float], headline: Optional[str]) -> str:
 def _missed(grade: Any) -> str:
     """The criteria a grade's rows failed, a few named and the rest counted."""
     rows = grade.get("verifier_criteria") if isinstance(grade, Mapping) else None
-    missed = [str(row.get("id")) for row in rows or [] if isinstance(row, Mapping)
+    missed = [str(row.get("criterion") or row.get("id")) for row in rows or [] if isinstance(row, Mapping)
               and row.get("passed") is False and not row.get("skipped")]
     if len(missed) > _MISSED_SHOWN:
         return f"{', '.join(missed[:_MISSED_SHOWN])} (+{len(missed) - _MISSED_SHOWN} more)"
@@ -76,3 +76,14 @@ def stored(task: Any, instance: Any) -> Optional[tuple[str, str]]:
     text = describe(result, cause, entry.get("flags") or [], entry.get("scores") or {}, metadata.get("grades") or {},
                     task_headline(TaskGrades.of(task)), metadata.get("failed_steps") or [])
     return text, "yellow" if result == "ungraded" and cause == "none" else _COLORS.get(result, "red")
+
+
+def stood(instance: Any, completed: bool) -> bool:
+    """Whether a run's result stands, as agent-env run's exit code reads it: passed, below its threshold, graded or
+    unscored, not ungraded or cancelled; a run that kept no result by whether it completed."""
+    entries = getattr(instance, "result", None) or []
+    if not entries or not isinstance(entries[-1], Mapping):
+        return completed
+    entry = entries[-1]
+    return entry.get("result") not in ("ungraded", "cancelled") or (
+        entry.get("result") == "ungraded" and entry.get("cause") == "none")
