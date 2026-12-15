@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import json
 import logging
@@ -612,12 +613,20 @@ class A2AAgent:
             if provider is not None:
                 logger.info(f"Provisioning sandbox for A2A agent '{self.id}' via {type(provider).__name__}...")
                 await provider.prepare_image(self.docker_image_artifact, attribution=attribution)
-                self._sandbox = await provider.create_sandbox(
+                creating = asyncio.ensure_future(provider.create_sandbox(
                     image_name=image_name, port=a2a_port, env=merged_env,
                     cpu=cpu, memory=memory, disk_size_gb=disk_size_gb, timeout=ttl_seconds,
                     attribution=attribution,
                     network_policy=network_policy,
-                )
+                ))
+                try:
+                    self._sandbox = await asyncio.shield(creating)
+                except asyncio.CancelledError:
+                    # A container whose start is in flight outlives a cancel that doesn't wait for it, and its
+                    # sandbox's teardown can't find it yet: wait for it, so the close below ends what it made.
+                    with contextlib.suppress(BaseException):
+                        self._sandbox = await creating
+                    raise
                 self._owns_sandbox = True
                 logger.info(f"Sandbox created: {self._sandbox.sandbox_id} (mode={self._sandbox.mode})")
                 if problem := provider.sandbox_problem(self._sandbox, image):

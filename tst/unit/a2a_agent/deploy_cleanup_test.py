@@ -172,3 +172,32 @@ async def test_a_close_cancelled_while_its_sandbox_terminates_leaves_it_for_the_
     assert agent._sandbox is not None and gone == []
     await agent.close()
     assert calls == [0, 1] and gone == ["sb-agent"] and agent._sandbox is None
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_cancelled_while_its_sandbox_is_created_closes_the_sandbox_once_it_exists(
+        monkeypatch, local_stores):
+    gone: list[str] = []
+    monkeypatch.setattr(a2a_agent, "remove_local_work_dir", gone.append)
+    creating, made = asyncio.Event(), asyncio.Event()
+    sandbox = _Local()
+
+    class _Provider(SandboxProvider):
+        async def create_sandbox(self, **_):
+            creating.set()
+            await made.wait()
+            return sandbox
+
+    monkeypatch.setattr(sandbox_provider, "build_sandbox_provider", lambda name: _Provider())
+    agent = A2AAgent(id="solver", version=1,
+                     docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
+    deploying = asyncio.ensure_future(agent.deploy(
+        sandbox_type="fake", env_vars={"LITELLM_API_KEY": "k", "LITELLM_BASE_URL": "http://llm"}))
+    await creating.wait()
+    deploying.cancel()
+    await asyncio.sleep(0.01)
+    assert not deploying.done() and not getattr(sandbox, "terminated", False)
+    made.set()
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+    assert sandbox.terminated and gone == ["sb-agent"]
