@@ -107,6 +107,8 @@ class _Wire(httpx.AsyncBaseTransport):
         self.rewrites: dict[str, Rewrite] = {}
         #: The kinds of read answered 404, as an agent that serves none of them.
         self.refused: set[str] = set()
+        #: How many reads of each kind to answer 503 first, as a sandbox's network can.
+        self.unavailable: dict[str, int] = {}
         self.reads: dict[str, int] = {"task": 0, "page": 0, "cursor": 0, "prescribe": 0}
         #: Each agent-config the agent was sent, and each message, in order.
         self.sent: list[tuple[str, dict]] = []
@@ -124,6 +126,10 @@ class _Wire(httpx.AsyncBaseTransport):
         if kind in self.refused:
             self.reads[kind] += 1
             return httpx.Response(404, json={"error": "not found"}, request=request)
+        if self.unavailable.get(kind, 0) > 0:
+            self.unavailable[kind] -= 1
+            self.reads[kind] += 1
+            return httpx.Response(503, json={"error": "unavailable"}, request=request)
         response = await self._agent.handle_async_request(request)
         if kind is None:
             return response
@@ -324,4 +330,25 @@ async def test_a_gate_that_cant_run_is_recorded_failed_for_an_agent_that_lists_a
                      "problems": ["the gate couldn't run: RuntimeError(\"the sandbox didn't start\")"], "turns": []}
     assert gate.metadata["validated_a2a_extensions"][A2AAgent.EXT_TRAJECTORY]["formats"][ATIF] == {
         "supported": False, "rules": ["error"]}
+
+
+@pytest.mark.asyncio
+async def test_a_page_read_the_network_fails_once_is_read_again_and_the_agent_passes(monkeypatch, tmp_path):
+    gate = _Gate(monkeypatch, tmp_path)
+    gate.wire.unavailable["page"] = 1
+
+    gated = _gated(await gate.run())
+
+    assert gated["passed"], gated
+
+
+@pytest.mark.asyncio
+async def test_page_reads_that_are_never_answered_fail_the_gate(monkeypatch, tmp_path):
+    gate = _Gate(monkeypatch, tmp_path)
+    gate.wire.unavailable["page"] = 10_000
+
+    gated = _gated(await gate.run())
+
+    assert not gated["passed"] and "live-read" in gated["rules"], gated
+    assert all("none of the turn's" in problem for problem in gated["problems"]), gated["problems"]
 

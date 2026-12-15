@@ -235,24 +235,37 @@ class VerifyA2AAtifStep(TaskStep):
     async def _read_pages(self, a2a_url: str, card: dict, agent: DeployedAgent, conversation: str,
                           stop: asyncio.Event, pages: list[Optional[dict]]) -> None:
         """The conversation's live page, read whole every poll until the turn ends: none before its first closed step;
-        after one, a read that finds none is kept as None, which the live rule refuses."""
+        after one, a read that finds none is kept as None, which the live rule refuses. A read that fails as a
+        sandbox's network can (a 5xx, the connection) is read again at the next poll, as a cursor follow retries it;
+        a turn none of whose reads were answered fails, as does any other refusal."""
         from agent_env.a2a_agent import A2AAgent
 
         _, path = A2AAgent.operation(A2AAgent.find_extension(card, A2AAgent.EXT_TRAJECTORY), "get")
+        answered, failed = 0, []
         async with httpx.AsyncClient() as client:
             while not stop.is_set():
-                response = await client.post(a2a_url + path, json={"context_id": conversation, "format": ATIF},
-                                             headers=agent.control_headers, timeout=_READ_TIMEOUT_SECONDS)
-                if response.status_code == 404:
-                    if pages:
-                        pages.append(None)
+                try:
+                    response = await client.post(a2a_url + path, json={"context_id": conversation, "format": ATIF},
+                                                 headers=agent.control_headers, timeout=_READ_TIMEOUT_SECONDS)
+                except httpx.TransportError as exc:
+                    failed.append(repr(exc))
                 else:
-                    raise_for_extension_status(response, operation="atif/1 page read")
-                    page = response.json().get("trajectory")
-                    if isinstance(page, Mapping) and (not pages or page != pages[-1]):
-                        pages.append(dict(page))
+                    if response.status_code >= 500:
+                        failed.append(f"HTTP {response.status_code}")
+                    elif response.status_code == 404:
+                        answered += 1
+                        if pages:
+                            pages.append(None)
+                    else:
+                        raise_for_extension_status(response, operation="atif/1 page read")
+                        answered += 1
+                        page = response.json().get("trajectory")
+                        if isinstance(page, Mapping) and (not pages or page != pages[-1]):
+                            pages.append(dict(page))
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), self.poll_interval_seconds)
+        if failed and not answered:
+            raise RuntimeError(f"none of the turn's {len(failed)} live page reads was answered, the last: {failed[-1]}")
 
 
 async def _no_native() -> tuple[None, None]:
