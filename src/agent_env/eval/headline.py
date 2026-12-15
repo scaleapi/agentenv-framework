@@ -25,10 +25,14 @@ class TaskGrades:
     def of(cls, task: Any) -> TaskGrades:
         """`task`'s grades: a step records a score when it has a `verifier_id`, and its class's `can_be_reward` says
         whether that score can be a reward."""
+        return cls.of_steps(task.steps, task.headline_verifiers, task.id, task.version)
+
+    @classmethod
+    def of_steps(cls, steps: Sequence[Any], headline_verifiers: Optional[Sequence[str]], task_id: str = "",
+                 task_version: Optional[int] = None) -> TaskGrades:
         grades = {step.id: bool(getattr(step, "can_be_reward", True))
-                  for step in task.steps if getattr(step, "verifier_id", None)}
-        headlines = tuple(task.headline_verifiers) if task.headline_verifiers else None
-        return cls(task.id, task.version, grades, headlines)
+                  for step in steps if getattr(step, "verifier_id", None)}
+        return cls(task_id, task_version, grades, tuple(headline_verifiers) if headline_verifiers else None)
 
     @property
     def key(self) -> Tuple[str, Optional[int]]:

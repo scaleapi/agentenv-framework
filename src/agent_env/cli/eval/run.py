@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import click
 
-from agent_env.cli import submitted_runs
+from agent_env.cli import result_line, submitted_runs
 from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
 from agent_env.task_step.task_steps.verifiers.judge_utils import judge_samples as judge_samples_rule
 from agent_env.cli.banner import print_banner
@@ -118,22 +118,22 @@ def run(eval_id: str, eval_version: int | None, output_dir: str | None, k: int, 
         ledger = run.instance.usage if run.instance else []
         summary = summarize(ledger)
         entries += ledger
+        line = result_line.stored(run.task, run.instance)
         if run.completed:
-            successes.append((run.tag, (context or {}).get("metadata", {}).get("score"), summary))
+            successes.append((run.tag, line or ("completed", "green"), summary))
         else:
-            failures.append((run.tag, run.outcome if run.done else "CANCELLED", summary))
+            failures.append((run.tag, line or (run.outcome if run.done else "CANCELLED", "red"), summary))
 
     if successes:
         click.echo(click.style("Results:", fg="blue"))
-        for tag, score, summary in successes:
-            score_str = f" score={score}" if score is not None else ""
-            click.echo(click.style(f"  {tag} PASSED{score_str}", fg="green"))
+        for tag, (text, color), summary in successes:
+            click.echo(click.style(f"  {tag} {text}", fg=color))
             if cost := cost_line(summary):
                 click.echo(f"    {cost}")
 
     if len(successes) < total_runs:
-        for tag, outcome, summary in failures:
-            click.echo(click.style(f"  {tag} {outcome}", fg="red"))
+        for tag, (text, color), summary in failures:
+            click.echo(click.style(f"  {tag} {text}", fg=color))
             if cost := cost_line(summary):
                 click.echo(f"    {cost}")
         click.echo(click.style(

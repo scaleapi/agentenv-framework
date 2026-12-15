@@ -119,7 +119,7 @@ def test_an_eval_submits_every_task_k_times(monkeypatch, tmp_path, torn_down):
     result = _invoke(monkeypatch, task, "eval", "run", "--id", "e", "--k", "2")
 
     assert result.exit_code == 0, result.output
-    assert result.output.count("PASSED") == 2 and "All 2 runs completed!" in result.output
+    assert result.output.count("] completed") == 2 and "All 2 runs completed!" in result.output
     assert len(run_store.list_runs(task_id="t")) == 2
     assert {c.metadata["agent_env_hub"]["caller"] for c in task.contexts} == {"agent-env-cli/alex-dev"}
 

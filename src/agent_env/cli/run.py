@@ -15,6 +15,8 @@ from agent_env.bundle.hub import SOURCE_KEY, HubSource
 from agent_env.bundle.installed import InstalledBundle, checked, installed_bundles, locate_bundle, run_name
 from agent_env.bundle.plan import NotInStore
 from agent_env.bundle.requires import UnmetRequirements
+from agent_env.eval.headline import TaskGrades, task_headline
+from agent_env.cli.result_line import describe
 from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
 from agent_env.cli._install_prompt import offer_to_install
 from agent_env.cli.teardown_output import echo_finish_teardown, gone
@@ -27,8 +29,8 @@ from agent_env.task.teardown import TORN_DOWN_KEY, RecordedSandbox, TeardownRepo
 from agent_env.task.usage.summary import summarize
 from agent_env.task_step.context import TaskStepContext
 
-_COLORS = {Outcome.PASSED: "green", Outcome.BELOW_ONE: "yellow", Outcome.UNSCORED: "yellow", Outcome.FAILED: "red",
-           Outcome.CANCELLED: "yellow"}
+_COLORS = {Outcome.PASSED: "green", Outcome.BELOW_THRESHOLD: "yellow", Outcome.GRADED: "yellow",
+           Outcome.UNSCORED: "yellow", Outcome.FAILED: "red", Outcome.CANCELLED: "yellow"}
 _ENV_ENDPOINTS = (("mcp", "mcp_url"), ("gateway", "gateway_url"), ("pgweb", "db_web_gateway_url"), ("db-mcp", "db_mcp_gateway_url"),
                   ("vnc", "vnc_url"), ("expires", "expires_at_utc"))
 _DRY_RUN = "Dry run: nothing is written or run."
@@ -301,13 +303,10 @@ def _models(run: TaskRun) -> str:
 
 
 def _outcome(run: TaskRun) -> str:
-    if run.outcome is Outcome.FAILED:
-        if not run.failed_steps:
-            return f"failed: {type(run.error).__name__}: {run.error}"
-        return "failed at " + "; ".join(f"step {failure['step_id']!r}: {failure['error_type']}: {failure['error']}"
-                                        for failure in run.failed_steps)
-    scores = ", ".join(f"{step_id}: {score:g}" for step_id, score in run.scores.items())
-    return f"{run.outcome.value} ({scores})" if scores else run.outcome.value
+    decision = run.decision
+    return describe(str(decision.result), decision.cause, decision.flags, run.scores,
+                    run.context.metadata.get("grades") or {}, task_headline(TaskGrades.of(run.task)), run.failed_steps,
+                    run.error)
 
 
 def _hold(result: BundleRun, interrupts: Interrupts) -> BundleRun:

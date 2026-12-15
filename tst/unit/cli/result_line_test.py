@@ -1,0 +1,87 @@
+"""The line agent-env run, task run and eval run print for how a run ended, from its result."""
+import types
+
+from agent_env.cli.result_line import describe, stored
+from agent_env.eval.headline import TaskHeadline
+from agent_env.task import Task
+from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
+
+TESTS = TaskHeadline("tests")
+NONE = TaskHeadline(None, "records a score at each of rubric, tests", "name its headline in headline_verifiers")
+
+
+def rows(*outcomes):
+    return {"verifier_criteria": [{"id": name, "passed": passed, "skipped": False} for name, passed in outcomes]}
+
+
+def failure(step, error="boom", error_type="RuntimeError"):
+    return {"step_id": step, "error": error, "error_type": error_type}
+
+
+def test_a_single_score_reads_as_it_always_has():
+    assert describe("passed", "none", [], {"check": 1.0}, {}, TaskHeadline("check"), []) == "passed (check: 1)"
+
+
+def test_several_scores_lead_with_the_headline_and_name_it():
+    line = describe("passed", "none", [], {"rubric": 0.5, "tests": 1.0}, {}, TESTS, [])
+    assert line == "passed (tests: 1 headline, rubric: 0.5)"
+
+
+def test_a_headline_below_its_threshold_names_the_criteria_it_missed():
+    grades = {"tests": rows(("coin lands heads", False), ("greets", True), ("a", False), ("b", False), ("c", False))}
+    line = describe("below_threshold", "none", [], {"tests": 0.2}, grades, TESTS, [])
+    assert line == "below threshold (tests: 0.2); failed: coin lands heads, a, b (+1 more)"
+
+
+def test_a_task_with_no_single_headline_says_how_to_give_it_one():
+    line = describe("graded", "none", [], {"rubric": 0.5, "tests": 1.0}, {}, NONE, [])
+    assert line == "graded, no single headline (rubric: 0.5, tests: 1); name its headline in headline_verifiers"
+
+
+def test_an_ungraded_run_names_its_cause_and_the_failure_that_gave_it():
+    line = describe("ungraded", "task_error", [], {}, {}, TESTS, [failure("seed")])
+    assert line == "ungraded: task_error at step 'seed': RuntimeError: boom"
+    flagged = describe("ungraded", "verifier_failed", [{"step": "seed", "cause": "task_error"}], {}, {}, TESTS,
+                       [failure("seed"), failure("tests", "the judge ran out of retries")])
+    assert flagged == ("ungraded: verifier_failed at step 'tests': RuntimeError: the judge ran out of retries; "
+                       "flagged: seed (task_error)")
+    assert describe("ungraded", "unclassified", [], {}, {}, TESTS, [], RuntimeError("lost")) == (
+        "ungraded: unclassified: RuntimeError: lost")
+
+
+def test_a_run_of_a_task_no_step_grades_is_unscored():
+    assert describe("ungraded", "none", [], {}, {}, TaskHeadline(None), []) == "unscored: no step grades this task"
+
+
+def test_a_graded_run_an_agent_failure_shaped_says_so_and_lists_its_flags():
+    line = describe("below_threshold", "agent_timeout", [{"step": "snapshot", "cause": "infra_task_step"}],
+                    {"check": 0.0}, {}, TaskHeadline("check"),
+                    [failure("solve", "", "TimeoutError"), failure("snapshot")])
+    assert line == ("below threshold (check: 0); agent_timeout at step 'solve': TimeoutError: ; "
+                    "flagged: snapshot (infra_task_step)")
+
+
+def test_a_cancelled_run_is_cancelled():
+    assert describe("cancelled", "cancelled", [], {"check": 1.0}, {}, TESTS, []) == "cancelled"
+
+
+class _Grader(VerifierTaskStep):
+    type = "result_line_grader"
+    entity_refs = ()
+
+    def __init__(self, id):
+        super().__init__(id, None, verifier_id=id)
+
+    async def verify(self, context):
+        return Verification(score=1.0)
+
+
+def test_a_stored_result_gives_the_line_and_its_colour():
+    task = Task(id="t", version=1, steps=[_Grader("check")])
+    instance = types.SimpleNamespace(
+        result=[{"result": "below_threshold", "cause": "none", "flags": [], "scores": {"check": 0.5}}],
+        context={"metadata": {"grades": {"check": rows(("greets", False))}, "failed_steps": []}})
+    assert stored(task, instance) == ("below threshold (check: 0.5); failed: greets", "yellow")
+    assert stored(task, types.SimpleNamespace(result=[], context=None)) is None
+    unscored = types.SimpleNamespace(result=[{"result": "ungraded", "cause": "none"}], context={})
+    assert stored(Task(id="t", version=1, steps=[]), unscored) == ("unscored: no step grades this task", "yellow")

@@ -471,12 +471,18 @@ orchestrators call it the same way. What callers rely on:
   entries apart (`step_try`), where without it a later try's replace an earlier one's.
 - When a call ends the run (its last step, a failure or a cancel; not a call `end_step` stops short), `Task.run()`
   records the run's result on the instance (`task/result.py`): `result`, a top-level field outside the context, a
-  grade version per grading, each with its `result` and `cause` under `result_rules_version` (`RESULT_RULES`; v0 is
-  the bundle classifier, so `agent-env run`'s outcomes come from it), the scores it was decided on, each named grade
-  without its rows, output or judge calls, and when. A run that ends again replaces it, and an attempt a later one
-  replaced can't. The write runs on a thread, and a run cancelled during it is recorded `cancelled`, as its caller
-  takes it. A runner that calls `step.execute()` itself awaits `record_run_end` when its run ends, and calls
-  `record_cancelled_run` when it marks a run cancelled, so the run gets the same result. A submitter that fills an eval slot names it in `context.metadata["eval_slot"]`
+  grade version per grading, each with its `result`, `cause` and `flags` under `result_rules_version`
+  (`RESULT_RULES`), the scores it was decided on, each named grade without its rows, output or judge calls, and when.
+  Rules 1 decide by the task's headline (`eval/headline.py`, from the `headline_verifiers` each caller passes as
+  `headlines`): `passed` or `below_threshold` by the headline grade's own pass (a legacy-entry headline passing at 1),
+  `graded` with no single headline, `ungraded` when no grade speaks for the run, with the Grades design's causes
+  (`Cause`); a failed grade the result reads, or a failure of the environment, the agent's setup or its model
+  provider, leaves it ungraded, and any other failure stands in `flags`. Rules 0, the bundle classifier, stay for the
+  results stored under them. `agent-env run`, `task run` and `eval run` print it as one line (`cli/result_line.py`).
+  A run that ends again replaces it, and an attempt a later one replaced can't. The write runs on a thread, and a run
+  cancelled during it is recorded `cancelled`, as its caller takes it. A runner that calls `step.execute()` itself
+  awaits `record_run_end` when its run ends, and calls `record_cancelled_run` when it marks a run cancelled, each with
+  the task's `headline_verifiers`, so the run gets the same result. A submitter that fills an eval slot names it in `context.metadata["eval_slot"]`
   (`{eval_instance_id, slot, attempt}`), which registering the run keeps as the instance's own fields.
 - A runner records every run it accepts in the run index (`agent_env.runner.store`): `insert_run` at
   submit, `set_running` when it starts, `mark_terminal` when it ends. The explorer lists, counts and

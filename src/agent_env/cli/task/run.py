@@ -14,6 +14,7 @@ import click
 from agent_env.bundle.requires import UnmetRequirements
 from agent_env.cli._install_prompt import offer_to_install
 from agent_env.cli.banner import print_banner
+from agent_env.cli import result_line
 from agent_env.cli.task._checks import runnable_task
 from agent_env.config.model import ModelRole, role_model_overrides, run_model
 from agent_env.entity.pins import PINS_KEY
@@ -541,6 +542,9 @@ def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, 
             except OSError as e:
                 unexported = True
                 click.echo(click.style(f"{prefix}Couldn't write the run's context: {e}", fg="red"))
+        for run in runs:
+            if line := result_line.stored(task, run.instance):
+                click.echo(click.style(f"{run.tag} {line[0]}" if run.tag else line[0], fg=line[1]))
         completed = sum(run.completed for run in runs)
         if interrupted is not None:
             click.echo(click.style("Task cancelled." if k == 1 else f"{completed}/{k} runs completed.", fg="red"))
