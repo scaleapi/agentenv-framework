@@ -7,10 +7,13 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional, Sequence
 
 from agent_env.eval.headline import TaskGrades, TaskHeadline, task_headline
+from agent_env.task.result import Cause, RunResult
 
-_VERDICTS = {"passed": "passed", "below_threshold": "below threshold", "graded": "graded, no single headline"}
+_VERDICTS = {RunResult.PASSED: "passed", RunResult.BELOW_THRESHOLD: "below threshold",
+             RunResult.GRADED: "graded, no single headline"}
 _MISSED_SHOWN = 3
-_COLORS = {"passed": "green", "below_threshold": "yellow", "graded": "yellow", "ungraded": "red", "cancelled": "yellow"}
+_COLORS = {RunResult.PASSED: "green", RunResult.BELOW_THRESHOLD: "yellow", RunResult.GRADED: "yellow",
+           RunResult.UNGRADED: "red", RunResult.CANCELLED: "yellow"}
 
 
 def describe(result: str, cause: Optional[str], flags: Sequence[Mapping[str, Any]], scores: Mapping[str, float],
@@ -19,20 +22,20 @@ def describe(result: str, cause: Optional[str], flags: Sequence[Mapping[str, Any
     """The run's line. ``scores`` are its recorded scores by step id, ``grades`` its named grades with their criteria
     rows, ``headline`` its task's (``task_headline``), ``failed_steps`` its ``failed_steps`` entries and ``error`` what
     it raised."""
-    if result == "cancelled":
+    if result == RunResult.CANCELLED:
         return "cancelled"
     flagged = {flag.get("step") for flag in flags}
-    if result == "ungraded":
-        text = ("unscored: no step grades this task" if cause == "none"
+    if result == RunResult.UNGRADED:
+        text = ("unscored: no step grades this task" if cause == Cause.NONE
                 else f"ungraded: {cause}{_where(failed_steps, flagged, error)}")
     else:
         verdict = _VERDICTS.get(result, result)
         text = f"{verdict} ({_scores(scores, headline.grade)})" if scores else verdict
-        if result == "below_threshold" and (missed := _missed(grades.get(headline.grade or ""))):
+        if result == RunResult.BELOW_THRESHOLD and (missed := _missed(grades.get(headline.grade or ""))):
             text += f"; failed: {missed}"
-        if result == "graded" and headline.fix:
+        if result == RunResult.GRADED and headline.fix:
             text += f"; {headline.fix}"
-        if cause not in (None, "none"):
+        if cause not in (None, Cause.NONE):
             text += f"; {cause}{_where(failed_steps, flagged, None)}"
     if flags:
         text += "; flagged: " + ", ".join(f"{flag.get('step') or 'the run'} ({flag.get('cause')})" for flag in flags)
@@ -75,7 +78,7 @@ def stored(task: Any, instance: Any) -> Optional[tuple[str, str]]:
     result, cause = str(entry.get("result")), entry.get("cause")
     text = describe(result, cause, entry.get("flags") or [], entry.get("scores") or {}, metadata.get("grades") or {},
                     task_headline(TaskGrades.of(task)), metadata.get("failed_steps") or [])
-    return text, "yellow" if result == "ungraded" and cause == "none" else _COLORS.get(result, "red")
+    return text, "yellow" if _unscored(result, cause) else _COLORS.get(result, "red")
 
 
 def stood(instance: Any, completed: bool) -> bool:
@@ -85,5 +88,10 @@ def stood(instance: Any, completed: bool) -> bool:
     if not entries or not isinstance(entries[-1], Mapping):
         return completed
     entry = entries[-1]
-    return entry.get("result") not in ("ungraded", "cancelled") or (
-        entry.get("result") == "ungraded" and entry.get("cause") == "none")
+    return (entry.get("result") not in (RunResult.UNGRADED, RunResult.CANCELLED)
+            or _unscored(entry.get("result"), entry.get("cause")))
+
+
+def _unscored(result: Any, cause: Any) -> bool:
+    """A run of a task no step grades: ungraded for no failure."""
+    return result == RunResult.UNGRADED and cause == Cause.NONE

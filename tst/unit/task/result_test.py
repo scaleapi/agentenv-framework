@@ -22,7 +22,6 @@ from agent_env.task.result import (
     RESULT_RULES_VERSION,
     UNCLASSIFIED,
     RunResult,
-    decide,
     grade_version,
     record_cancelled_run,
     record_run_end,

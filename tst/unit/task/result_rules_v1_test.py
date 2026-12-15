@@ -225,3 +225,17 @@ def test_every_run_gets_one_result_a_cause_and_flags_that_never_repeat_the_cause
         assert decision == Decision(UNGRADED, Cause.VERIFIER_FAILED, decision.flags)
     if decision.result is GRADED:
         assert headline is None
+
+
+def test_a_grader_that_raises_on_its_own_failing_verdict_leaves_that_verdict_as_the_result():
+    verdict = failure("check", role="grader", cause="verdict", error_type="VerifierNotPassingError")
+    decision = decide([_Grader("check")], {"check": graded(0.4)}, [verdict], error=RuntimeError("not passing"))
+    assert decision == Decision(BELOW, Cause.NONE)
+
+
+def test_a_failed_source_of_one_of_several_named_headlines_is_verifier_failed():
+    blend = AggregateVerifiersTaskStep("blend", None, verifier_id="blend", sources=["source"], combine="weighted_mean")
+    steps = [_Grader("other"), _Grader("source"), blend]
+    decision = decide(steps, {"other": graded(1.0), "source": FAILED}, [failure("source", role="grader")],
+                      headlines=["other", "blend"])
+    assert decision.cause is Cause.VERIFIER_FAILED

@@ -123,8 +123,9 @@ def rules_v1(steps: Sequence[TaskStep], context: TaskStepContext, error: Optiona
     provider. Any other failure leaves the result standing and is listed in ``flags``."""
     if cancelled:
         return Decision(RunResult.CANCELLED, Cause.CANCELLED)
-    failures = [(entry, _failure_cause(entry, context)) for entry in _unrecovered(context)]
-    if error is not None and not any(isinstance(entry, dict) and entry.get("is_fatal") for entry, _ in failures):
+    unrecovered = _unrecovered(context)
+    failures = [(entry, _failure_cause(entry, context)) for entry in unrecovered if not _verdict(entry)]
+    if error is not None and not any(isinstance(entry, dict) and entry.get("is_fatal") for entry in unrecovered):
         failures.append(({"step_id": None}, Cause.UNCLASSIFIED))
     grades = {name: grade for name, grade in (context.metadata.get(GRADES_KEY) or {}).items()
               if isinstance(grade, dict)}
@@ -154,6 +155,12 @@ def rules_v1(steps: Sequence[TaskStep], context: TaskStepContext, error: Optiona
 
 RESULT_RULES: dict[int, ResultRules] = {0: rules_v0, 1: rules_v1}
 RESULT_RULES_VERSION = 1
+
+
+def _verdict(entry: Any) -> bool:
+    """A grader that raised on purpose after recording a verdict that isn't passing (``VerifierNotPassingError``): its
+    grade stands, so its raise is no failure."""
+    return isinstance(entry, dict) and entry.get("cause") == FailureCause.VERDICT
 
 
 def _unrecovered(context: TaskStepContext) -> list[Any]:
@@ -203,12 +210,10 @@ def _always_on_agent_end(context: TaskStepContext) -> Optional[Cause]:
 
 def _read_by_result(headline: Optional[str], task: TaskGrades, by_id: dict[str, TaskStep],
                     steps: Sequence[TaskStep]) -> list[str]:
-    """The grades the result reads: the headline and every grade it aggregates or gates on, through aggregates of
-    aggregates; with no single headline, the named headlines, or every grade."""
-    if headline is None:
-        return list(task.headline_verifiers or task.grades)
+    """The grades the result reads: the headline, or with no single headline the named headlines or every grade, and
+    every grade those aggregate or gate on, through aggregates of aggregates."""
     read: list[str] = []
-    pending = [headline]
+    pending = [headline] if headline is not None else list(task.headline_verifiers or task.grades)
     while pending:
         name = pending.pop()
         if name in read:
