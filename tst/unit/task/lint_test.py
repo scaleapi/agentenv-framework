@@ -21,6 +21,7 @@ from agent_env.store.routing import namespace_routing
 from agent_env.task import Task
 from agent_env.task.lint import UNPINNED, Finding, Severity, lint, said, unpinned_summary
 from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.task_steps.verifiers.verify_sandbox import VerifySandboxTaskStep
 from agent_env.training import trl
 from agent_env.training.nemo_gym import __main__ as nemo_cli, prepare
 from agent_env.task_step.task_steps.verifiers.agent_prompt_response_verifier import (
@@ -219,6 +220,32 @@ def test_a_headline_that_grades_nothing_is_an_error_and_one_that_writes_no_named
                 f"headline_verifiers names {name!r}, a {kind} step that writes no named grade, so a run's result will "
                 "read it as ungraded") in _found(task)
     assert _found(_task(BOX, TESTS, headline_verifiers=["tests"])) == []
+
+
+class _RunCheck(VerifySandboxTaskStep):
+    """A grader whose score checks the run, as a user simulator's judge's does."""
+
+    can_be_reward: ClassVar[bool] = False
+
+
+def _with_run_check(**fields) -> Task:
+    check = _RunCheck("check", 1, criteria=TESTS["criteria"], sandbox_name="box", verifier_id="check")
+    return Task(id="t", version=1, steps=[*_task(BOX, TESTS).steps, check], **fields)
+
+
+def test_a_sole_headline_whose_score_checks_the_run_is_an_error_naming_the_grade_that_can_be_one():
+    assert _found(_with_run_check(headline_verifiers=["check"])) == [(
+        "error", "headline-cannot-be-reward",
+        "headline_verifiers names 'check', a verify_sandbox step whose score checks the run and can't be the task's "
+        "reward, so the task has no headline and no reward; name 'tests' in headline_verifiers instead")]
+    assert _found(_with_run_check(headline_verifiers=["tests", "check"])) == []
+    assert _found(_with_run_check(headline_verifiers=["tests"])) == []
+
+
+def test_a_run_check_beside_one_grader_needs_no_headline_named():
+    assert _found(_with_run_check()) == []
+    assert [f[1] for f in _found(Task(id="t", version=1, steps=[*_with_run_check().steps,
+                                                                 *_task(BOX, MORE).steps[1:]]))] == ["no-headlines"]
 
 
 def test_an_aggregate_source_no_verifier_writes_is_an_error_unless_a_step_lint_cant_see_into_may_write_it():

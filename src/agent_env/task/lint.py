@@ -11,6 +11,7 @@ from enum import Enum
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from agent_env.entity.refs import RefRole, ref_sites
+from agent_env.eval.headline import TaskGrades, task_headline
 from agent_env.store.ids import is_local_id
 from agent_env.task.task import Task, _ancestor_ids, _dependency_ids
 from agent_env.task_step.registry import get_task_step_registry
@@ -218,6 +219,13 @@ def _step_warnings(steps: Sequence[TaskStep]) -> Iterator[Finding]:
 
 def _headlines(task: Task) -> Iterator[Finding]:
     by_id = {step.id: step for step in task.steps}
+    grades = TaskGrades.of(task)
+    if len(task.headline_verifiers or ()) == 1 and grades.grades.get(task.headline_verifiers[0]) is False:
+        (headline,) = task.headline_verifiers
+        yield Finding(Severity.ERROR, "headline-cannot-be-reward",
+                      f"headline_verifiers names {headline!r}, a {by_id[headline].type} step whose score checks the "
+                      "run and can't be the task's reward, so the task has no headline and no reward; "
+                      f"{task_headline(grades).fix}")
     for headline in task.headline_verifiers or ():
         step = by_id.get(headline)
         if step is None:
@@ -348,7 +356,7 @@ def _coverage(task: Task) -> Iterator[Finding]:
     verifiers = [step for step in task.steps if is_verifier(step)]
     if not verifiers and all(_own(step) for step in task.steps):
         yield Finding(Severity.WARNING, "no-verifier", "no step grades this task, so a run has no score")
-    elif len(verifiers) > 1 and not task.headline_verifiers:
+    elif len(verifiers) > 1 and not task.headline_verifiers and task_headline(TaskGrades.of(task)).grade is None:
         yield Finding(Severity.WARNING, "no-headlines", _no_headlines(verifiers, task.steps))
 
 

@@ -155,13 +155,15 @@ def per_task_values(
     runs: Sequence[RunValue],
     grade: Union[str, Mapping[TaskKey, str]],
     *,
-    min_passing_score: Optional[float] = None,
+    min_passing_score: Union[None, float, Mapping[TaskKey, float]] = None,
 ) -> PerTaskValues:
     """Each task's values of `grade`, a name or each task's own grade by (task id, version). Only graded runs give
-    values; a skipped grade gives 0 after an agent failure, and `min_passing_score` re-derives `passed` from the
-    score."""
-    if min_passing_score is not None and not 0.0 < min_passing_score <= 1.0:
-        raise ValueError(f"min_passing_score must be above 0 and at most 1, got {min_passing_score!r}")
+    values; a skipped grade gives 0 after an agent failure, and `min_passing_score`, for every task or by task,
+    re-derives `passed` from the score."""
+    overrides = min_passing_score.values() if isinstance(min_passing_score, Mapping) else [min_passing_score]
+    for threshold in overrides:
+        if threshold is not None and not 0.0 < threshold <= 1.0:
+            raise ValueError(f"min_passing_score must be above 0 and at most 1, got {threshold!r}")
     by_task: dict[TaskKey, list[RunValue]] = {}
     for run in runs:
         by_task.setdefault((run.task_id, run.task_version), []).append(run)
@@ -173,6 +175,7 @@ def per_task_values(
     tasks_without_grade: list[TaskKey] = []
     for key in sorted(by_task):
         name = grade if isinstance(grade, str) else grade.get(key)
+        threshold = min_passing_score.get(key) if isinstance(min_passing_score, Mapping) else min_passing_score
         pairs: list[Tuple[float, bool]] = []
         graded_runs = runs_with_grade = 0
         for run in by_task[key]:
@@ -192,7 +195,7 @@ def per_task_values(
                 tally["runs_without_grade"] += 1
                 continue
             runs_with_grade += 1
-            reason, pair = _read(value, run.agent_failed, min_passing_score)
+            reason, pair = _read(value, run.agent_failed, threshold)
             if reason:
                 tally[reason] += 1
             if pair:
