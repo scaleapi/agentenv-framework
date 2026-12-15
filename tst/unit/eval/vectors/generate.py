@@ -6,11 +6,14 @@ the checks without either; run this only to change the vectors, from the reposit
 """
 
 import json
+import math
 import random
+from fractions import Fraction
 from importlib.metadata import version
+from itertools import combinations
 from pathlib import Path
 
-from inspect_ai.scorer import SampleScore, Score, ci, ci_wilson, mean_score
+from inspect_ai.scorer import SampleScore, Score, ci, ci_wilson, mean_score, pass_at, pass_k
 from scipy import stats
 
 OUT = Path(__file__).with_name("stats_v1.json")
@@ -73,6 +76,37 @@ def run_level_intervals():
     return rows
 
 
+def pass_estimates():
+    """pass@k and pass^k as exact fractions rounded once, for every count up to 12 runs and a spread of larger ones,
+    each checked against Inspect's `pass_at` and `pass_k` reducers over the task's epochs, against Chen et al.'s
+    floating-point product, and up to 10 runs against every draw of k runs. Inspect gives NaN for more draws than
+    epochs, where agentenv leaves the task out of that k's row; checked so the two stay counterparts."""
+    cases = [(n, c, k) for n in range(1, 13) for c in range(n + 1) for k in range(1, n + 1)]
+    for n in (20, 50, 100, 200, 1000):
+        cases += sorted({(n, c, k) for c in (0, 1, n // 4, n // 2, n - 1, n) for k in (1, 2, 5, 10, n // 2, n)})
+    cases.append((200, 3, 100))
+    rows = []
+    for n, c, k in cases:
+        at = 1 - Fraction(math.comb(n - c, k), math.comb(n, k))
+        hat = Fraction(math.comb(c, k), math.comb(n, k))
+        epochs = [Score(value=1.0)] * c + [Score(value=0.0)] * (n - c)
+        assert abs(pass_at(k)(epochs).value - float(at)) < 1e-12, (n, c, k)
+        assert pass_k(k)(epochs).value == float(hat), (n, c, k)
+        assert abs(_chen(n, c, k) - float(at)) < 1e-12, (n, c, k)
+        if n <= 10:
+            draws = list(combinations([True] * c + [False] * (n - c), k))
+            assert at == Fraction(sum(any(d) for d in draws), len(draws)), (n, c, k)
+            assert hat == Fraction(sum(all(d) for d in draws), len(draws)), (n, c, k)
+        assert math.isnan(pass_at(n + 1)(epochs).value) and math.isnan(pass_k(n + 1)(epochs).value)
+        rows.append([n, c, k, float(at), float(hat)])
+    return rows
+
+
+def _chen(n, c, k):
+    """Chen et al.'s numerically stable pass@k, as their paper and Inspect compute it."""
+    return 1.0 if n - c < k else 1.0 - math.prod(1.0 - k / i for i in range(n - c + 1, n + 1))
+
+
 def _unclipped(draw, means=lambda values: values):
     """Draws until scipy's t interval over the means lies inside (0, 1), where agentenv clips nothing."""
     while True:
@@ -97,6 +131,7 @@ def main():
         "wilson": wilson_intervals(),
         "task_interval": task_intervals(),
         "run_level_interval": run_level_intervals(),
+        "pass": pass_estimates(),
     }
     _write(vectors)
 

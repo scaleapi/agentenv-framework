@@ -1,6 +1,6 @@
 """The statistics behind an eval's results: the task is the unit, Student's t over per-task means, Wilson for values
-that are all 0 or 1. Standard library only, so it runs in core and in any service that reads stored runs; a change to
-what any of these functions returns is a new STATS_VERSION."""
+that are all 0 or 1, and pass@k and pass^k from each task's runs. Standard library only, so it runs in core and in any
+service that reads stored runs; a change to what any of these functions returns is a new STATS_VERSION."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field
 from enum import StrEnum
-from math import fsum, isfinite, lgamma, log, log1p, sqrt
+from math import comb, fsum, isfinite, lgamma, log, log1p, sqrt
 from statistics import NormalDist
 from typing import Mapping, Optional, Sequence, Tuple, Union
 
@@ -140,8 +140,8 @@ class PerTaskValues:
 
 @dataclass(frozen=True)
 class Estimate:
-    """A mean with its 95% interval. `basis` is tasks, or runs for an instance of one task (run to run); `n` counts
-    the values the interval is over. A single value has no interval."""
+    """A mean with its 95% interval. `basis` is tasks, or runs for one task's mean over its runs (run to run); `n`
+    counts the values the interval is over. A single value has no interval."""
 
     value: float
     lo: Optional[float]
@@ -273,6 +273,68 @@ def _interval(values: list[float], basis: Basis) -> Estimate:
     sd = sqrt(fsum((x - mean) ** 2 for x in values) / (n - 1))
     half = t_quantile(0.975, n - 1) * sd / sqrt(n)
     return Estimate(mean, max(mean - half, 0.0), min(mean + half, 1.0), Method.T, basis, n)
+
+
+def pass_at_k(n: int, c: int, k: int) -> float:
+    """Chen et al.'s unbiased pass@k for a task with `n` graded runs, `c` of them passing: the chance that at least one
+    of `k` runs drawn from them without replacement passes, (C(n, k) - C(n - c, k)) / C(n, k). Computed in integers,
+    so the division is the only rounding: pass@1 is exactly c / n, which Chen's floating-point product misses in most
+    cases, often by many ulps."""
+    draws = _draws(n, c, k)
+    return (draws - comb(n - c, k)) / draws
+
+
+def pass_hat_k(n: int, c: int, k: int) -> float:
+    """pass^k for a task with `n` graded runs, `c` of them passing: the chance that all of `k` runs drawn from them
+    without replacement pass, C(c, k) / C(n, k)."""
+    draws = _draws(n, c, k)
+    return comb(c, k) / draws
+
+
+def _draws(n: int, c: int, k: int) -> int:
+    if not 0 <= c <= n or not 1 <= k <= n:
+        raise ValueError(f"need 0 <= c <= n and 1 <= k <= n, got n={n!r}, c={c!r}, k={k!r}")
+    return comb(n, k)
+
+
+@dataclass(frozen=True)
+class PassRow:
+    """pass@k and pass^k at one `k`, each over the tasks with at least k values (`covered`), by the mean's rules;
+    `left_out` counts the tasks with values but fewer than k. A task in `no_value` or `tasks_without_grade` is in
+    neither. Read the task count from `covered`: an estimate's `n` counts runs in the one row where it is over runs,
+    k = 1 with a single task. Either estimate is None when no task has k values."""
+
+    k: int
+    pass_at: Optional[Estimate]
+    pass_hat: Optional[Estimate]
+    covered: int
+    left_out: int
+
+
+def pass_row(values: PerTaskValues, k: int) -> PassRow:
+    """pass@k and pass^k at `k`, each task's own value first. At k = 1 both are the pass rate itself, with a single
+    task's run-to-run interval; above it, a task gives one value, so one task gives a value with no interval."""
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k!r}")
+    covered = [task for task in values.tasks if task.n >= k]
+    left_out = len(values.tasks) - len(covered)
+    if k == 1:
+        rate = pass_rate(values)
+        return PassRow(1, rate, rate, len(covered), left_out)
+    at = [pass_at_k(task.n, task.passed_runs, k) for task in covered]
+    hat = [pass_hat_k(task.n, task.passed_runs, k) for task in covered]
+    return PassRow(k, _over_tasks(at), _over_tasks(hat), len(covered), left_out)
+
+
+def pass_curve(values: PerTaskValues) -> Tuple[PassRow, ...]:
+    """A row for every k from 1 to the most values any task has. Rows over different tasks don't compare: as a task
+    leaves the rows, they can move either way."""
+    most = max((task.n for task in values.tasks), default=0)
+    return tuple(pass_row(values, k) for k in range(1, most + 1))
+
+
+def _over_tasks(values: list[float]) -> Optional[Estimate]:
+    return _interval(values, Basis.TASKS) if values else None
 
 
 def wilson(successes: float, n: int) -> Tuple[float, float]:
