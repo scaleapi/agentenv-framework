@@ -18,6 +18,7 @@ import httpx
 import pytest
 from agentenv_protocol.a2a_agent import (
     TRAJECTORY_V1,
+    AgentConfig,
     AgentEnvAgent,
     AgentIdentity,
     TaskRequest,
@@ -64,11 +65,16 @@ class _Events(Adapter):
         turn.tool_result(source_call_id=record["id"], content=[record["text"]], status="ok")
 
 
+class _Config(AgentConfig):
+    model: str | None = None
+
+
 def _app(*, atif: bool = True):
     turns = itertools.count(1)
 
     @a2a_agent(
         identity=AgentIdentity(name="gated", description="test", version="1"),
+        config=_Config,
         extensions=(enable(TRAJECTORY_V1, live=True, native=NATIVE, **({"atif": _Events} if atif else {})),),
     )
     class Agent(AgentEnvAgent):
@@ -100,6 +106,8 @@ class _Wire(httpx.AsyncBaseTransport):
         self._agent = httpx.ASGITransport(app=self.app)
         self.rewrites: dict[str, Rewrite] = {}
         self.reads: dict[str, int] = {"task": 0, "page": 0, "cursor": 0, "prescribe": 0}
+        #: Each agent-config the agent was sent, and each message, in order.
+        self.sent: list[tuple[str, dict]] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         body = await request.aread()
@@ -108,6 +116,8 @@ class _Wire(httpx.AsyncBaseTransport):
                            allow_overwrite=True)
             return httpx.Response(200, request=request)
         sent = json.loads(body) if body and request.method == "POST" else {}
+        if request.url.path == "/ext/agent-config" or sent.get("method") == "message/send":
+            self.sent.append((request.url.path, sent))
         kind = self._kind(request.url.path, sent)
         response = await self._agent.handle_async_request(request)
         if kind is None:
@@ -155,7 +165,7 @@ class _Gate:
         monkeypatch.setattr(VerifyA2AAtifStep, "_deploy", deploy)
 
     async def run(self) -> TaskStepContext:
-        context = TaskStepContext(instance_id="ti-1")
+        context = TaskStepContext(instance_id="ti-1", default_agent_model="solver-model-1")
         context.deployed_agents.append(deployed(card_of(self.wire.app), name="agent-under-test"))
         await VerifyA2AAtifStep(id="gate", version=None, a2a_agent_id="agent", a2a_agent_version=1,
                                 poll_interval_seconds=0).execute(context)
@@ -175,9 +185,12 @@ async def test_an_agent_serving_valid_copies_passes_with_each_turns_pages_and_cu
 
     assert gated["passed"] and gated["problems"] == [] and gated["rules"] == [], gated
     assert [(turn["state"], turn["copy"], turn["steps_match"], turn["tool_calls"]) for turn in gated["turns"]] == [
-        ("completed", "valid", True, 1), ("completed", "valid", True, 2)]
+        ("completed", "valid", True, 1), ("completed", "valid", True, 1)]
     assert all(turn["pages"] >= 2 for turn in gated["turns"]), gated["turns"]
     assert gate.wire.reads["prescribe"] == 1 and gate.deployments == 1
+    # Configured as a prompt step configures it, so an agent with no model of its own has one.
+    (path, config), *messages = gate.wire.sent
+    assert path == "/ext/agent-config" and config["model"] == "solver-model-1" and len(messages) == 2
     assert gate.metadata["validated_a2a_extensions"][A2AAgent.EXT_TRAJECTORY] == {
         "supported": True, "formats": {ATIF: {"supported": True, "rules": []}}}
 

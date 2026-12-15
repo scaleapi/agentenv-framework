@@ -19,6 +19,7 @@ import httpx
 from a2a.types import TaskState
 from agentenv_protocol.atif import FORMAT as ATIF, errors_in, tasks, validate_live
 
+from agent_env.a2a_agent import protocol
 from agent_env.a2a_agent.object_transfer import TrajectoryFormats, send_and_wait
 from agent_env.a2a_agent.protocol import raise_for_extension_status
 from agent_env.a2a_agent.trajectory_follower import (
@@ -28,6 +29,7 @@ from agent_env.a2a_agent.trajectory_follower import (
     live_trajectory_endpoint,
 )
 from agent_env.config import get_config
+from agent_env.config.model import ModelRole, resolve_model
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.context import DeployedAgent, TaskStepContext, TurnTrajectory
 from agent_env.task_step.snapshot_utils.atif_copies import INVALID, NEWER, UNAVAILABLE, AtifCopies
@@ -129,6 +131,7 @@ class VerifyA2AAtifStep(TaskStep):
         a2a_url = agent.a2a_url or agent.api_url
         extension = A2AAgent.find_extension(card, A2AAgent.EXT_TRAJECTORY)
         problems: list[str] = []
+        await self._configure(context, agent, a2a_url, card)
         await prescribe_formats(context, self.id, agent, a2a_url, formats=(ATIF,))
         built = context.metadata[TRAJECTORY_FORMATS_KEY][self.id]["built"]
         if built is not None and ATIF not in built:
@@ -142,6 +145,19 @@ class VerifyA2AAtifStep(TaskStep):
         rules = sorted({rule for turn in turns for rule in turn["rules"]})
         problems += [problem for turn in turns for problem in turn["problems"]]
         return {"passed": not problems, "rules": rules, "problems": problems, "turns": turns}
+
+    async def _configure(self, context: TaskStepContext, agent: DeployedAgent, a2a_url: str, card: dict) -> None:
+        """The agent's config as a prompt step sends it before its turns: the run's solver model, which an agent with no
+        model of its own needs, the turn's timeout and the tools the card names."""
+        from agent_env.a2a_agent import A2AAgent
+
+        model = resolve_model(ModelRole.SOLVER, run=context.agent_model, agent=context.default_agent_model).model
+        desired = {"model": model, "timeout_seconds": self.timeout_seconds, **A2AAgent.tool_settings(card)}
+        negotiated = A2AAgent.negotiate_agent_config(card, {key: value for key, value in desired.items()
+                                                            if value is not None})
+        if negotiated:
+            await protocol.post_agent_config(a2a_url + negotiated.endpoint, negotiated.fields,
+                                             headers=agent.control_headers)
 
     async def _turn(self, context: TaskStepContext, agent: DeployedAgent, a2a_url: str, card: dict,
                     copies: AtifCopies, conversation: str, index: int, text: str) -> dict[str, Any]:
@@ -203,7 +219,7 @@ class VerifyA2AAtifStep(TaskStep):
                     rules.append("live-cursor")
         return {"task_id": turn.task_id, "state": state, "copy": atif["status"], "adapter_version":
                 atif["adapter_version"], "pages": len(pages), "cursor_reads": len(batches), "steps_match": steps_match,
-                "tool_calls": _tool_calls(final), "rules": sorted(set(rules)), "problems": problems}
+                "tool_calls": _tool_calls(final, turn.task_id), "rules": sorted(set(rules)), "problems": problems}
 
     async def _read_pages(self, a2a_url: str, card: dict, agent: DeployedAgent, conversation: str,
                           stop: asyncio.Event, pages: list[Optional[dict]]) -> None:
@@ -253,5 +269,7 @@ def _held_in(followed: dict[str, list[Any]], final: Mapping[str, Any], task_id: 
     return followed[""] == own and all(subs.get(sub_id) == steps for sub_id, steps in followed.items() if sub_id)
 
 
-def _tool_calls(document: Optional[Mapping[str, Any]]) -> int:
-    return sum(len(step.get("tool_calls") or ()) for step in (document or {}).get("steps") or ())
+def _tool_calls(document: Optional[Mapping[str, Any]], task_id: str) -> int:
+    """The tool calls of the task's own steps in the copy."""
+    own = next((task.steps for task in tasks(document) if task.task_id == task_id), []) if document else []
+    return sum(len(step.get("tool_calls") or ()) for step in own)
