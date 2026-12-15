@@ -907,7 +907,6 @@ class Task:
                 await asyncio.to_thread(
                     record_cancelled_run, instance_id, str(exc) or "cancelled", Task._utc_now_str(), steps, context,
                     attempt_epoch=state.epoch, usage=entries_of(context.metadata.get(STEP_USAGE_KEY)),
-                    headlines=self.headline_verifiers,
                 )
             elif instance_id:
                 # Record with the fatal step's attribution: a cancellation landing
@@ -975,7 +974,7 @@ class Task:
         context: TaskStepContext,
         instance_id: str | None,
         attempt_epoch: int,
-        headlines: Sequence[str] | None = None,
+        headlines: Sequence[str] | None,
     ) -> None:
         """Record the terminal failure and the run's result on the instance, and re-raise it."""
         from .store import record_task_failure

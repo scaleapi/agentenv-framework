@@ -11,7 +11,7 @@ from agent_env.providers.sandbox_providers.images import asked, note_image
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
 from agent_env.task_step.context import DeployedSandbox, StepContextError, TaskStepContext
 from agent_env.entity.scopes import FieldScope
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 from agent_env.attribution import deploy_attribution
 
 if TYPE_CHECKING:
@@ -24,6 +24,7 @@ _SUPPORTED_MODES = {"vm", "container"}
 
 class DeploySandboxTaskStep(TaskStep):
     type: ClassVar[str] = "deploy_sandbox"
+    step_role = StepRole.ENVIRONMENT
     entity_refs = ()
     field_scopes = {**TaskStep.field_scopes, "sandbox_type": FieldScope.USER}
     # What an unsized step reserves. Unset stays None on the step and in its stored dict, so a size the

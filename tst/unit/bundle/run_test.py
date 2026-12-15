@@ -451,6 +451,17 @@ def test_an_outcome_is_its_headlines_unless_a_failure_leaves_it_ungraded(bundle_
     assert TaskRun(entry, task, TaskStepContext(metadata=metadata), None, 0.0).outcome is outcome
 
 
+def test_a_runs_outcome_reads_its_tasks_named_headline(bundle_dir):
+    steps = [_Scored(id="check", version=None, verifier_id="v"), _Scored(id="other", version=None, verifier_id="w")]
+    entry = plan_of(bundle_dir).bundle.entries[0].entry
+    context = TaskStepContext(metadata={"verifications": {"v": {"score": 1}, "w": {"score": 0.2}}})
+
+    named = Task(id="t", version=1, steps=steps, headline_verifiers=["check"])
+    assert TaskRun(entry, named, context, None, 0.0).outcome is Outcome.PASSED
+    assert TaskRun(entry, Task(id="t", version=1, steps=steps), context, None, 0.0).outcome is Outcome.GRADED
+    assert Outcome.BELOW_ONE is Outcome.BELOW_THRESHOLD
+
+
 @pytest.fixture
 def quiet_logs():
     """pytest's live logging swaps its own stdout back in to print a record, so CliRunner loses whatever is

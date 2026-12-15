@@ -38,7 +38,7 @@ from agent_env.task.store import find_task_instance
 from agent_env.task.interrupts import Interrupts
 from agent_env.task.lint import said
 from agent_env.utils.progress import run_progress
-from agent_env.task.result import Cause, Decision, RunResult, decide, record_cancelled_run, recorded_scores
+from agent_env.task.result import Decision, RunResult, decide, record_cancelled_run, recorded_scores, unscored
 from agent_env.task.task import Task
 from agent_env.task.teardown import TeardownReport, attempt_epoch, record_teardown, teardown_run
 from agent_env.task.usage.summary import UsageSummary, summarize
@@ -63,6 +63,7 @@ MAX_CONCURRENT_RUNS = 4
 class Outcome(Enum):
     PASSED = "passed"  # its headline grade passed
     BELOW_THRESHOLD = "below threshold"
+    BELOW_ONE = "below threshold"  # BELOW_THRESHOLD's name before result rules 1
     GRADED = "graded, no single headline"
     UNSCORED = "unscored"  # no step grades its task
     FAILED = "failed"  # ungraded: the cause says why
@@ -126,14 +127,15 @@ class TaskRun:
     @property
     def decision(self) -> Decision:
         """The run's result, its cause and the failures it stands despite, decided as its instance's ``result`` is."""
-        return decide(self.task.steps, self.context, self.error, self.cancelled, self.task.headline_verifiers)
+        return decide(self.task.steps, self.context, self.error, self.cancelled,
+                      headlines=self.task.headline_verifiers)
 
     @property
     def outcome(self) -> Outcome:
         """The run's result, decided as its instance's ``result`` is: a run of a task no step grades is unscored, not
         failed."""
         decision = self.decision
-        if decision.result is RunResult.UNGRADED and decision.cause == Cause.NONE:
+        if unscored(decision.result, decision.cause):
             return Outcome.UNSCORED
         return _OUTCOMES[decision.result]
 
@@ -423,7 +425,7 @@ def _mark_cancelled(runs: tuple[TaskRun, ...], reason: str) -> None:
         if run.cancelled and run.instance_id:
             with run_scope(run.task.id):
                 record_cancelled_run(run.instance_id, reason, Task._utc_now_str(), run.task.steps, run.context,
-                                     attempt_epoch=run.attempt_epoch, headlines=run.task.headline_verifiers)
+                                     attempt_epoch=run.attempt_epoch)
 
 
 def _with_usage(runs: tuple[TaskRun, ...]) -> tuple[TaskRun, ...]:

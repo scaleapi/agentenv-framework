@@ -282,7 +282,7 @@ class Episode:
                         logger.warning("episode %s: %s may still be up", self.id,
                                        [s.sandbox_id for s in report.still_up])
                     if self._abandoned is not None:
-                        await asyncio.to_thread(_record_cancelled, self._task, self.id, self._abandoned,
+                        await asyncio.to_thread(_record_cancelled, self._task.id, self.id, self._abandoned,
                                                 self._seeded_steps(), self._context, epoch)
                 finally:
                     if seeing is not None:
@@ -446,10 +446,9 @@ def _run_id(instance_id: str) -> str:
     return f"episode-{instance_id}"
 
 
-def _record_cancelled(task: Task, instance_id: str, reason: str, steps: list, context: TaskStepContext,
+def _record_cancelled(task_id: str, instance_id: str, reason: str, steps: list, context: TaskStepContext,
                       epoch: int | None) -> None:
     """Marked, with its result, where the run recorded its instance, as ``Task.run`` scopes it: an ``@local`` task's in
     the local stores. Both are the run's own, at ``epoch``: a later attempt's stand."""
-    with run_scope(task.id):
-        record_cancelled_run(instance_id, reason, Task._utc_now_str(), steps, context, attempt_epoch=epoch,
-                             headlines=task.headline_verifiers)
+    with run_scope(task_id):
+        record_cancelled_run(instance_id, reason, Task._utc_now_str(), steps, context, attempt_epoch=epoch)

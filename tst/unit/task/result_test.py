@@ -129,7 +129,7 @@ def test_rules_v0_give_every_finished_bundle_run_the_outcome_the_bundle_gave_it(
 
     assert _V0_OUTCOMES[rules_v0(steps, context, error, cancelled).result] is _bundle_outcome_before(
         cancelled, error, failed_steps, scores)
-    assert grade_version(steps, context, error=error, cancelled=cancelled)["scores"] == scores
+    assert grade_version(steps, context, headlines=None, error=error, cancelled=cancelled)["scores"] == scores
 
 
 def test_v0_names_each_outcome_by_its_result_and_says_why_a_run_is_ungraded():
@@ -156,7 +156,7 @@ async def test_a_run_records_one_grade_version_on_its_instance_and_none_in_its_c
     stored = find_task_instance(context.instance_id)
     [entry] = stored.result
     assert {k: v for k, v in entry.items() if k not in ("at", "grades")} == {
-        "result_rules_version": 1, "result": "graded", "cause": "none", "flags": [],
+        "result_rules_version": 1, "result": "graded", "cause": "none", "cause_step": None, "flags": [],
         "scores": {"good": 1.0, "low": 0.5}}
     assert set(entry["grades"]) == {"good", "low"}
     assert entry["grades"]["low"] == {
@@ -172,12 +172,13 @@ async def test_a_task_step_that_stops_the_run_leaves_it_ungraded_and_a_tolerated
     with pytest.raises(RuntimeError):
         await failing.run(context=(failed := TaskStepContext()))
     [entry] = find_task_instance(failed.instance_id).result
-    assert (entry["result"], entry["cause"], entry["flags"]) == ("ungraded", "task_error", [])
+    assert (entry["result"], entry["cause"], entry["cause_step"], entry["flags"]) == ("ungraded", "task_error", "a", [])
 
     tolerated = Task(id="t", version=1, steps=[_Step("a", fails=True, fail_task_on_error=False), _Score("v")])
     context = await tolerated.run(context=TaskStepContext())
     [entry] = find_task_instance(context.instance_id).result
-    assert (entry["result"], entry["cause"], entry["flags"]) == ("passed", "none", [{"step": "a", "cause": "task_error"}])
+    assert (entry["result"], entry["cause"], entry["flags"]) == ("passed", "none",
+                                                                 [{"step_id": "a", "cause": "task_error"}])
 
     retried = Task(id="t", version=1, steps=[
         _Step("b", flaky=True, retry_config=RetryConfig(retry_from_step_id="b", max_retries=1)), _Score("v")])
@@ -222,15 +223,16 @@ def test_a_result_from_an_attempt_a_later_one_replaced_is_refused(local_stores):
     instance = register_task_instance("t", 1, 1)
     register_task_instance("t", 1, 1, instance_id=instance.instance_id)  # a retry: attempt epoch 1
 
-    assert record_run_result(instance.instance_id, [], TaskStepContext(), attempt_epoch=0) is None
+    assert record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None, attempt_epoch=0) is None
     assert find_task_instance(instance.instance_id).result == []
-    assert record_run_result(instance.instance_id, [], TaskStepContext(), attempt_epoch=1)["result"] == "ungraded"
-    assert record_run_result(instance.instance_id, [], TaskStepContext())["cause"] == "none"
+    assert record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None,
+                             attempt_epoch=1)["result"] == "ungraded"
+    assert record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None)["cause"] == "none"
 
 
 def test_a_rerun_clears_the_result_until_it_ends_again(local_stores):
     instance = register_task_instance("t", 1, 1)
-    record_run_result(instance.instance_id, [], TaskStepContext())
+    record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None)
 
     register_task_instance("t", 1, 1, instance_id=instance.instance_id)
 
@@ -272,10 +274,12 @@ def test_a_malformed_eval_slot_is_refused_before_anything_is_written(local_store
 @pytest.mark.asyncio
 async def test_every_worker_records_the_same_result_for_the_same_run(local_stores, monkeypatch):
     """Task.run (task run, run BUNDLE), LocalRunner (eval run and task run through the configured runner) and a worker
-    that dispatches the steps itself, as AgentEnvHub's does, then records the result through the shared function."""
+    that dispatches the steps itself, as AgentEnvHub's does, then records the result through the shared function, each
+    deciding by the task's headline."""
     def build():
         return Task(id="t", version=1, steps=[
-            _Step("a"), _Step("b", fails=True, fail_task_on_error=False), _Score("good", 1.0), _Score("low", 0.25)])
+            _Step("a"), _Step("b", fails=True, fail_task_on_error=False), _Score("good", 1.0), _Score("low", 0.25)],
+            headline_verifiers=["good"])
 
     direct = await build().run(context=TaskStepContext())
 
@@ -303,12 +307,13 @@ async def test_every_worker_records_the_same_result_for_the_same_run(local_store
         await record_step_complete(instance.instance_id, step.id, build_context_update_ops(before, context),
                                    len(task.steps), datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
                                    TaskStepStatus.SUCCESS)
-    await record_run_end(instance.instance_id, task.steps, context, instance.attempt_epoch)
+    await record_run_end(instance.instance_id, task.steps, context, instance.attempt_epoch,
+                         headlines=task.headline_verifiers)
 
     results = [_without_time(find_task_instance(i).result)
                for i in (direct.instance_id, handle.instance_id, instance.instance_id)]
     assert results[0] == results[1] == results[2]
-    assert (results[0][0]["result"], results[0][0]["flags"]) == ("graded", [{"step": "b", "cause": "task_error"}])
+    assert (results[0][0]["result"], results[0][0]["flags"]) == ("passed", [{"step_id": "b", "cause": "task_error"}])
 
 
 def _blocking_first_write(monkeypatch):
@@ -417,7 +422,7 @@ def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_status_and_resul
     run = TaskRun(entry=None, task=Task(id="t", version=1, steps=[_Score("v")]), context=context, error=None,
                   duration=0.0, cancelled=True, attempt_epoch=0)
     retry = register_task_instance("t", 1, 1, instance_id=instance.instance_id)
-    record_run_result(instance.instance_id, [], TaskStepContext(), attempt_epoch=retry.attempt_epoch)
+    record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None, attempt_epoch=retry.attempt_epoch)
 
     _mark_cancelled((run,), "Ctrl-C")
 
@@ -463,7 +468,7 @@ async def test_the_cancel_follows_a_result_write_answered_as_failed(monkeypatch)
             release.wait(10)
 
     monkeypatch.setattr(result_module, "record_run_result", answered_failed)
-    end = asyncio.ensure_future(record_run_end("i", [], TaskStepContext(), 0))
+    end = asyncio.ensure_future(record_run_end("i", [], TaskStepContext(), 0, headlines=None))
     await _until(lambda: calls, "result write")
     end.cancel()
     await asyncio.sleep(0.05)

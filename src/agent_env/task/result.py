@@ -66,11 +66,18 @@ class Cause(StrEnum):
 
 @dataclass(frozen=True)
 class Decision:
-    """A run's result and its cause; `flags` are the failures the result stands despite, each a step and its cause."""
+    """A run's result and its cause, with the step whose failure gave the cause (`cause_step`, None for a run-level
+    one); `flags` are the failures the result stands despite, each a step (`step_id`) and its cause."""
 
     result: RunResult
     cause: Optional[str] = None
     flags: tuple[dict[str, Optional[str]], ...] = ()
+    cause_step: Optional[str] = None
+
+
+def unscored(result: Any, cause: Any) -> bool:
+    """A run of a task no step grades: ungraded for no failure, which the commands show as unscored."""
+    return result == RunResult.UNGRADED and cause == Cause.NONE
 
 
 ResultRules = Callable[[Sequence[TaskStep], TaskStepContext, Optional[BaseException], bool, Optional[Sequence[str]]],
@@ -104,53 +111,83 @@ def rules_v0(steps: Sequence[TaskStep], context: TaskStepContext, error: Optiona
     return Decision(RunResult.PASSED if all(score >= 1 for score in scores.values()) else RunResult.BELOW_THRESHOLD)
 
 
-# The steps whose failure is the environment's or the agent's setup, not the task's or the agent's own.
-ENVIRONMENT_STEPS = frozenset({"deploy_env", "deploy_sandbox"})
-AGENT_SETUP_STEPS = frozenset({"deploy_agent", "install_agent", "deploy_human_agent", "deploy_user_sim_agent",
-                               "episode_agent"})
+# The roles of entries recorded before deploy steps declared theirs, by step type.
+_ROLES_BY_TYPE = {"deploy_env": StepRole.ENVIRONMENT, "deploy_sandbox": StepRole.ENVIRONMENT,
+                  **dict.fromkeys(("deploy_agent", "install_agent", "deploy_human_agent", "deploy_user_sim_agent",
+                                   "episode_agent"), StepRole.AGENT_SETUP)}
 _AGENT_CAUSES = (Cause.AGENT_TIMEOUT, Cause.AGENT_ERROR, Cause.AGENT_STOPPED)
 # A failure the run's grade can't speak past: the agent never had its environment, its setup or its model.
 _UNGRADING_CAUSES = (Cause.INFRA_ENVIRONMENT, Cause.INFRA_AGENT_SETUP, Cause.INFRA_MODEL_PROVIDER)
 _ALWAYS_ON_ENDS = {"agent_turn_timeout": Cause.AGENT_TIMEOUT, "agent_turn_failed": Cause.AGENT_ERROR}
+USER_SIM_ERROR = "user_sim_error"
+# What a turn's error type says of a run no step failed: a failed user sim spoils it, an infrastructure error means the
+# agent never had its turn.
+_TURN_CAUSES = {USER_SIM_ERROR: Cause.INFRA_TASK_STEP, INFRA_ERROR: Cause.INFRA_MODEL_PROVIDER,
+                "agent_turn_infra_error": Cause.INFRA_MODEL_PROVIDER}
+
+
+@dataclass(frozen=True)
+class _Failure:
+    """A failed step no retry recovered, as the rules read it."""
+
+    step: Optional[str]
+    cause: Cause
+    fatal: bool
 
 
 def rules_v1(steps: Sequence[TaskStep], context: TaskStepContext, error: Optional[BaseException], cancelled: bool,
              headlines: Optional[Sequence[str]] = None) -> Decision:
     """The task's headline decides: ``passed`` or ``below_threshold`` by the headline grade's own pass, ``graded``
-    when the task has no single headline, ``ungraded`` when no grade could speak for the run, with the Grades design's
-    causes. A failed grade the result reads (the headline's, or one it aggregates or gates on; with no single
-    headline, any) is ``verifier_failed``; so is a failure of the environment, the agent's setup or its model
-    provider. Any other failure leaves the result standing and is listed in ``flags``."""
+    when the task has no single headline, ``ungraded`` when no grade can speak for the run, with the Grades design's
+    causes. Ungraded, in this order: a failed grade the result reads (the headline's, or one it aggregates or gates on;
+    with no single headline, any) as ``verifier_failed``; a failure of the environment, the agent's setup or its model
+    provider; a run check's failing verdict (a grade that can't be a reward, as user_sim_judge's gate), as
+    ``infra_task_step``, since the run doesn't count; any other failure that stopped the run, but the agent's own.
+    Otherwise the result stands, the agent's failure its cause, and every other failure and failed grade is a flag. A
+    run check never makes a run graded."""
     if cancelled:
         return Decision(RunResult.CANCELLED, Cause.CANCELLED)
-    unrecovered = _unrecovered(context)
-    failures = [(entry, _failure_cause(entry, context)) for entry in unrecovered if not _verdict(entry)]
-    if error is not None and not any(isinstance(entry, dict) and entry.get("is_fatal") for entry in unrecovered):
-        failures.append(({"step_id": None}, Cause.UNCLASSIFIED))
-    grades = {name: grade for name, grade in (context.metadata.get(GRADES_KEY) or {}).items()
-              if isinstance(grade, dict)}
-    scores = recorded_scores(steps, context)
     task = TaskGrades.of_steps(steps, headlines)
     decided = task_headline(task)
-    by_id = {step.id: step for step in steps}
-    read = _read_by_result(decided.grade, task, by_id, steps)
-    stopped = {_step_of(entry) for entry, _ in failures}
-    failed = [name for name in read
-              if name in stopped or (grades.get(name) or {}).get("verifier_status") == VerifierStatus.FAILED]
-    if failed:
-        return _ungraded(Cause.VERIFIER_FAILED, failures, failed)
-    if blocking := next((cause for _, cause in failures if cause in _UNGRADING_CAUSES), None):
-        return _ungraded(blocking, failures)
-    agent = next((cause for _, cause in failures if cause in _AGENT_CAUSES), None) or _always_on_agent_end(context)
+    read = _read_by_result(decided.grade, task, {step.id: step for step in steps}, steps)
+    grades = {name: grade for name, grade in (context.metadata.get(GRADES_KEY) or {}).items()
+              if isinstance(grade, dict)}
+    graded = [name for name, grade in grades.items() if grade.get("verifier_status") == VerifierStatus.GRADED]
+    failed_grades = [name for name, grade in grades.items() if grade.get("verifier_status") == VerifierStatus.FAILED]
+    unrecovered = _unrecovered(context)
+    verdicts = [entry for entry in unrecovered if _verdict(entry)]
+    failures = [_Failure(_step_of(entry), _failure_cause(entry, context), _fatal(entry))
+                for entry in unrecovered if not _verdict(entry)]
+    if error is not None and not any(_fatal(entry) for entry in unrecovered):
+        failures.append(_Failure(None, Cause.UNCLASSIFIED, True))
+
+    def decided_as(result: RunResult, cause: Cause, by: Optional[_Failure] = None, step: Optional[str] = None,
+                   covered: Sequence[str] = ()) -> Decision:
+        return _decision(result, cause, failures, failed_grades, by, step, covered)
+
+    stopped = {failure.step for failure in failures}
+    if failed := [name for name in read if name in stopped or name in failed_grades]:
+        return decided_as(RunResult.UNGRADED, Cause.VERIFIER_FAILED, step=failed[0], covered=failed)
+    if blocking := next((failure for failure in failures if failure.cause in _UNGRADING_CAUSES), None):
+        return decided_as(RunResult.UNGRADED, blocking.cause, blocking)
+    if void := next((entry for entry in verdicts if task.grades.get(_step_of(entry)) is False), None):
+        return decided_as(RunResult.UNGRADED, Cause.INFRA_TASK_STEP, step=_step_of(void))
+    if fatal := next((failure for failure in failures if failure.fatal and failure.cause not in _AGENT_CAUSES), None):
+        return decided_as(RunResult.UNGRADED, fatal.cause, fatal)
+    agent = next((failure for failure in failures if failure.cause in _AGENT_CAUSES), None)
+    agent_cause, agent_step = (agent.cause, agent.step) if agent else _always_on_agent_end(context)
+    scores = recorded_scores(steps, context)
     if decided.grade is not None:
         passed = _headline_pass(grades.get(decided.grade), scores.get(decided.grade))
-        if passed is None:
-            return _ungraded(_no_grade_cause(failures, task), failures)
-        return Decision(RunResult.PASSED if passed else RunResult.BELOW_THRESHOLD, agent or Cause.NONE,
-                        _flags(failures, agent))
-    if any(grade.get("verifier_status") == VerifierStatus.GRADED for grade in grades.values()) or scores:
-        return Decision(RunResult.GRADED, agent or Cause.NONE, _flags(failures, agent))
-    return _ungraded(_no_grade_cause(failures, task), failures)
+        if passed is not None:
+            return decided_as(RunResult.PASSED if passed else RunResult.BELOW_THRESHOLD, agent_cause, agent, agent_step)
+    elif any(task.grades.get(name, True) for name in (*scores, *graded)):
+        return decided_as(RunResult.GRADED, agent_cause, agent, agent_step)
+    by = next((failure for failure in failures if failure.fatal), None) or next(iter(failures), None)
+    if by is not None:
+        return decided_as(RunResult.UNGRADED, by.cause, by)
+    cause, step = _no_failure_cause(verdicts, context, task)
+    return decided_as(RunResult.UNGRADED, cause, step=step)
 
 
 RESULT_RULES: dict[int, ResultRules] = {0: rules_v0, 1: rules_v1}
@@ -163,6 +200,10 @@ def _verdict(entry: Any) -> bool:
     return isinstance(entry, dict) and entry.get("cause") == FailureCause.VERDICT
 
 
+def _fatal(entry: Any) -> bool:
+    return isinstance(entry, dict) and bool(entry.get("is_fatal"))
+
+
 def _unrecovered(context: TaskStepContext) -> list[Any]:
     """The run's failed steps that no retry recovered, a malformed entry included, as ``run_outcome`` counts them."""
     return [entry for entry in context.metadata.get("failed_steps") or []
@@ -170,28 +211,35 @@ def _unrecovered(context: TaskStepContext) -> list[Any]:
 
 
 def _failure_cause(entry: Any, context: TaskStepContext) -> Cause:
-    """A failed step's cause, from its type, its role and why it failed (#692's ``step_role`` and ``cause``)."""
+    """A failed step's cause, from its role and why it failed (#692's ``step_role`` and ``cause``). A rejected or spent
+    model key is the agent's setup or provider only on an agent's own step; a judge's is its grader's failure."""
     if not isinstance(entry, dict):
         return Cause.UNCLASSIFIED
-    why, role, step_type = entry.get("cause"), entry.get("step_role"), entry.get("step_type")
-    if why == FailureCause.KEY_BUDGET:
+    why, role = entry.get("cause"), _role(entry)
+    if role in (StepRole.AGENT, StepRole.AGENT_SETUP) and why == FailureCause.KEY_BUDGET:
         return Cause.INFRA_MODEL_PROVIDER
-    if why == FailureCause.KEY_AUTH:
+    if role in (StepRole.AGENT, StepRole.AGENT_SETUP) and why == FailureCause.KEY_AUTH:
         return Cause.INFRA_AGENT_SETUP
-    if step_type in ENVIRONMENT_STEPS:
+    if role == StepRole.ENVIRONMENT:
         return Cause.INFRA_ENVIRONMENT
-    if step_type in AGENT_SETUP_STEPS:
+    if role == StepRole.AGENT_SETUP:
         return Cause.INFRA_AGENT_SETUP
     if role == StepRole.AGENT:
-        infra = _turn_error_type(context, entry.get("step_id")) == INFRA_ERROR
-        if infra or entry.get("error_type") == "AgentTurnInfraError":
+        turn = _turn_error_type(context, entry.get("step_id"))
+        if turn in _TURN_CAUSES:
+            return _TURN_CAUSES[turn]
+        if entry.get("error_type") == "AgentTurnInfraError":
             return Cause.INFRA_MODEL_PROVIDER
-        if str(entry.get("error") or "").startswith("user_sim_gate:"):
-            return Cause.TASK_ERROR
         return Cause.AGENT_TIMEOUT if entry.get("error_type") == "TimeoutError" else Cause.AGENT_ERROR
     if role == StepRole.GRADER:
         return Cause.VERIFIER_FAILED
     return Cause.INFRA_TASK_STEP if why == FailureCause.TRANSIENT else Cause.TASK_ERROR
+
+
+def _role(entry: dict) -> Any:
+    """The failed step's role; an entry recorded before deploy steps declared theirs reads it from its type."""
+    role = entry.get("step_role")
+    return _ROLES_BY_TYPE.get(entry.get("step_type"), role) if role in (None, StepRole.OTHER) else role
 
 
 def _turn_error_type(context: TaskStepContext, step_id: Optional[str]) -> Optional[str]:
@@ -200,12 +248,13 @@ def _turn_error_type(context: TaskStepContext, step_id: Optional[str]) -> Option
     return responses[-1].error_type if responses else None
 
 
-def _always_on_agent_end(context: TaskStepContext) -> Optional[Cause]:
-    """An always_on run the agent's own failure ended, which its step records without failing."""
-    for record in (context.metadata.get(ALWAYS_ON_KEY) or {}).values():
+def _always_on_agent_end(context: TaskStepContext) -> tuple[Cause, Optional[str]]:
+    """An always_on run the agent's own failure ended, which its step records without failing: its cause and step;
+    else ``none``."""
+    for step, record in (context.metadata.get(ALWAYS_ON_KEY) or {}).items():
         if isinstance(record, dict) and record.get("end_reason") in AGENT_FAILURE_ENDS:
-            return _ALWAYS_ON_ENDS[record["end_reason"]]
-    return None
+            return _ALWAYS_ON_ENDS[record["end_reason"]], step
+    return Cause.NONE, None
 
 
 def _read_by_result(headline: Optional[str], task: TaskGrades, by_id: dict[str, TaskStep],
@@ -233,60 +282,59 @@ def _headline_pass(grade: Optional[dict], legacy_score: Optional[float]) -> Opti
     return legacy_score >= 1 if legacy_score is not None else None
 
 
-def _no_grade_cause(failures: list[tuple[Any, Cause]], task: TaskGrades) -> Cause:
-    """Why a run gave no grade: the failure that stopped it, else its first failure; with none, ``none`` for a task no
-    step grades, ``unclassified`` for one whose grader recorded nothing."""
-    fatal = next((cause for entry, cause in failures if isinstance(entry, dict) and entry.get("is_fatal")), None)
-    if fatal or failures:
-        return fatal or failures[0][1]
-    return Cause.UNCLASSIFIED if task.grades else Cause.NONE
+def _no_failure_cause(verdicts: list[Any], context: TaskStepContext, task: TaskGrades) -> tuple[Cause, Optional[str]]:
+    """Why a run no step failed gave no grade: a grader's verdict that stopped it before its headline graded, as the
+    task let it (``task_error``); a turn its user sim or infrastructure failed, which the graders skip; else ``none``
+    for a task no step grades for a reward, ``unclassified`` for one whose grader recorded nothing."""
+    if stop := next((entry for entry in verdicts if _fatal(entry)), None):
+        return Cause.TASK_ERROR, _step_of(stop)
+    for response in reversed(context.prompt_responses):
+        if (cause := _TURN_CAUSES.get(getattr(response, "error_type", None))) is not None:
+            return cause, getattr(response, "step_id", None)
+    return (Cause.UNCLASSIFIED if any(task.grades.values()) else Cause.NONE), None
 
 
-def _ungraded(cause: Cause, failures: list[tuple[Any, Cause]], grades: Sequence[str] = ()) -> Decision:
-    """Ungraded for ``cause``: the failed ``grades`` that gave it are no flags, else the first failure that did."""
-    if grades:
-        flags = tuple(_flag(entry, why) for entry, why in failures if _step_of(entry) not in grades)
-        return Decision(RunResult.UNGRADED, cause, flags)
-    return Decision(RunResult.UNGRADED, cause, _flags(failures, cause))
-
-
-def _flags(failures: list[tuple[Any, Cause]], cause: Optional[Cause]) -> tuple[dict[str, Optional[str]], ...]:
-    """Every failure but the first that gave the run its cause."""
-    flags, explained = [], False
-    for entry, why in failures:
-        if why == cause and not explained:
-            explained = True
-            continue
-        flags.append(_flag(entry, why))
-    return tuple(flags)
+def _decision(result: RunResult, cause: Cause, failures: list[_Failure], failed_grades: list[str],
+              by: Optional[_Failure], step: Optional[str], covered: Sequence[str]) -> Decision:
+    """``result`` for ``cause``, given by the failure ``by`` or at ``step``, flagged for every other failure, then for
+    each failed grade no failure records, but those at its step or of the grades it ``covered``."""
+    step = by.step if by is not None else step
+    explained = {*covered, step} - {None}
+    flags = [_flag(failure.step, failure.cause) for failure in failures
+             if failure is not by and failure.step not in explained]
+    recorded = {failure.step for failure in failures}
+    flags += [_flag(name, Cause.VERIFIER_FAILED) for name in failed_grades if name not in explained | recorded]
+    return Decision(result, cause, tuple(flags), step)
 
 
 def _step_of(entry: Any) -> Optional[str]:
     return entry.get("step_id") if isinstance(entry, dict) else None
 
 
-def _flag(entry: Any, why: Cause) -> dict[str, Optional[str]]:
-    return {"step": _step_of(entry), "cause": str(why)}
+def _flag(step: Optional[str], why: Cause) -> dict[str, Optional[str]]:
+    return {"step_id": step, "cause": str(why)}
 
 
 def decide(steps: Sequence[TaskStep], context: TaskStepContext, error: Optional[BaseException] = None,
-           cancelled: bool = False, headlines: Optional[Sequence[str]] = None) -> Decision:
-    """The run's result and cause under ``RESULT_RULES_VERSION``; ``headlines`` are its task's
-    ``headline_verifiers``."""
+           cancelled: bool = False, *, headlines: Optional[Sequence[str]]) -> Decision:
+    """The run's result and cause under ``RESULT_RULES_VERSION``. ``headlines`` are its task's ``headline_verifiers``,
+    required since the result reads the grade they name."""
     return RESULT_RULES[RESULT_RULES_VERSION](steps, context, error, cancelled, headlines)
 
 
-def grade_version(steps: Sequence[TaskStep], context: TaskStepContext, *, error: Optional[BaseException] = None,
-                  cancelled: bool = False, headlines: Optional[Sequence[str]] = None,
+def grade_version(steps: Sequence[TaskStep], context: TaskStepContext, *, headlines: Optional[Sequence[str]],
+                  error: Optional[BaseException] = None, cancelled: bool = False,
                   now: Optional[datetime] = None) -> dict[str, Any]:
-    """The run's grading as one entry of ``result``: the result, its cause and the failures it stands despite under
-    ``RESULT_RULES_VERSION``, the scores they were decided on, each named grade's ``GRADE_FIELDS``, and when."""
-    decision = decide(steps, context, error, cancelled, headlines)
+    """The run's grading as one entry of ``result``: the result, its cause, the step that gave it and the failures it
+    stands despite under ``RESULT_RULES_VERSION``, the scores they were decided on, each named grade's
+    ``GRADE_FIELDS``, and when."""
+    decision = decide(steps, context, error, cancelled, headlines=headlines)
     grades = context.metadata.get(GRADES_KEY) or {}
     return {
         "result_rules_version": RESULT_RULES_VERSION,
         "result": str(decision.result),
         "cause": None if decision.cause is None else str(decision.cause),
+        "cause_step": decision.cause_step,
         "flags": [dict(flag) for flag in decision.flags],
         "scores": recorded_scores(steps, context),
         "grades": {name: {field: grade.get(field) for field in GRADE_FIELDS}
@@ -296,13 +344,12 @@ def grade_version(steps: Sequence[TaskStep], context: TaskStepContext, *, error:
 
 
 def record_run_result(instance_id: str, steps: Sequence[TaskStep], context: TaskStepContext, *,
-                      error: Optional[BaseException] = None, cancelled: bool = False,
-                      attempt_epoch: Optional[int] = None,
-                      headlines: Optional[Sequence[str]] = None) -> Optional[dict[str, Any]]:
+                      headlines: Optional[Sequence[str]], error: Optional[BaseException] = None,
+                      cancelled: bool = False, attempt_epoch: Optional[int] = None) -> Optional[dict[str, Any]]:
     """Decide how the run ended, ``error`` being what it raised, and keep that as its instance's ``result``, unless an
     attempt later than ``attempt_epoch`` owns the instance. A run that ends again, as a resumed one does, replaces the
     result it recorded before. Returns the entry it recorded, or None, logged, when it recorded none."""
-    entry = grade_version(steps, context, error=error, cancelled=cancelled, headlines=headlines)
+    entry = grade_version(steps, context, headlines=headlines, error=error, cancelled=cancelled)
     if _store.record_result(instance_id, [entry], attempt_epoch):
         return entry
     logger.warning("The %s result of %s wasn't recorded: the instance wasn't found, or an attempt later than %s owns it",
@@ -311,7 +358,7 @@ def record_run_result(instance_id: str, steps: Sequence[TaskStep], context: Task
 
 
 async def record_run_end(instance_id: str, steps: Sequence[TaskStep], context: TaskStepContext, attempt_epoch: int,
-                         error: Optional[BaseException] = None, headlines: Optional[Sequence[str]] = None) -> None:
+                         error: Optional[BaseException] = None, *, headlines: Optional[Sequence[str]]) -> None:
     """Record how the run ended, on a thread, so a slow store holds up no other run. A cancel can't stop that write:
     the run is then recorded cancelled after it, as every caller of a run that raises ``CancelledError`` takes it, and
     the cancel is raised. Whichever side sees the other second records the cancel, whatever the first write was
@@ -348,10 +395,10 @@ async def record_run_end(instance_id: str, steps: Sequence[TaskStep], context: T
 
 def record_cancelled_run(instance_id: str, reason: str, completed_at_utc: str, steps: Sequence[TaskStep],
                          context: TaskStepContext, *, attempt_epoch: Optional[int] = None,
-                         usage: Optional[list[dict]] = None, headlines: Optional[Sequence[str]] = None) -> None:
+                         usage: Optional[list[dict]] = None) -> None:
     """Mark the run cancelled with ``reason``, its ``usage`` joining the ledger, and its ``cancelled`` result, in one
     write, so the two never disagree and a store that is down costs one write's retries, unless an attempt later than
     ``attempt_epoch`` owns the instance. A completed run's status stays, its result is set: a run cancelled as it ended
     is taken as cancelled. Synchronous: a bundle calls it once its event loop has closed."""
-    entry = grade_version(steps, context, cancelled=True, headlines=headlines)
+    entry = grade_version(steps, context, headlines=None, cancelled=True)
     _store.record_task_cancelled(instance_id, reason, completed_at_utc, attempt_epoch, usage, [entry])
