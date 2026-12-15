@@ -21,7 +21,9 @@ from agent_env.config import get_runner
 from agent_env.explorer.entity_ids import EntityId
 from agent_env.explorer.routers.common import PaginatedResponse, docs
 from agent_env.runner.runner import RunStatus
-from agent_env.store import Filter
+from agent_env.store import Filter, NotFoundError
+from agent_env.task import Task
+from agent_env.task.result_line import shown
 from agent_env.task.store import (
     RUN_LOCKS_KEY,
     RUNTIMES_KEY,
@@ -140,8 +142,6 @@ def _run_metadata(body: "RunRequest") -> dict:
 
 def _resolve_task_version(task_id: str, version: Optional[int]) -> int:
     """The concrete version to run; 404 if the task (at ``version``, else latest) is absent."""
-    from agent_env.task import Task
-
     task = Task.get(task_id, version)
     if task is None:
         label = f"v{version}" if version is not None else "latest"
@@ -269,8 +269,9 @@ def list_instances(
 ) -> PaginatedResponse:
     items = task_instances(task_id, task_version=task_version, limit=limit, offset=offset)
     total = count_task_instances(task_id, task_version=task_version)
-    return PaginatedResponse(items=[_instance_view(i, records=False) for i in items], total=total, limit=limit,
-                             offset=offset, has_more=offset + len(items) < total)
+    tasks: dict[tuple[str, Optional[int]], Optional[Task]] = {}
+    return PaginatedResponse(items=[_instance_view(i, records=False, tasks=tasks) for i in items], total=total,
+                             limit=limit, offset=offset, has_more=offset + len(items) < total)
 
 
 @router.get("/{task_id}/instances/{instance_id}")
@@ -278,18 +279,32 @@ def get_instance(task_id: EntityId, instance_id: EntityId) -> dict:
     instance = find_task_instance(instance_id)
     if instance is None:
         raise HTTPException(status_code=404, detail=f"instance {instance_id} not found")
-    return _instance_view(instance, records=True)
+    return _instance_view(instance, records=True, tasks={})
 
 
-def _instance_view(instance: TaskInstance, *, records: bool) -> dict:
+def _instance_view(instance: TaskInstance, *, records: bool, tasks: dict) -> dict:
     """An instance as the API gives it, its run records as they're stored (``to_dict``); a listing leaves them out,
-    since each attempt's reads would come with every row."""
+    since each attempt's reads would come with every row. ``result_line`` is its stored result as the CLI prints it
+    (``result_line.shown``), None for a run that kept none or whose task version is gone; ``tasks`` reads each
+    task version once per request."""
     view = dataclasses.asdict(dataclasses.replace(instance, runtimes=[], run_locks=[]))
     del view[RUNTIMES_KEY], view[RUN_LOCKS_KEY]
     if records:
         view[RUNTIMES_KEY] = [runtime.to_dict() for runtime in instance.runtimes]
         view[RUN_LOCKS_KEY] = [lock.to_dict() for lock in instance.run_locks]
+    key = (instance.task_id, instance.task_version)
+    if key not in tasks:
+        tasks[key] = _task_of(*key)
+    view["result_line"] = shown(tasks[key], instance) if tasks[key] is not None else None
     return view
+
+
+def _task_of(task_id: str, version: Optional[int]) -> Optional[Task]:
+    """The task version a run ran, or None when the store no longer holds it."""
+    try:
+        return Task.get(task_id, version)
+    except NotFoundError:
+        return None
 
 
 # --- run groups -------------------------------------------------------------

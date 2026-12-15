@@ -1,6 +1,6 @@
-"""One line for how a run ended, as ``agent-env run``, ``task run`` and ``eval run`` print it: its result led by the
-task's headline grade, the criteria a headline below its threshold missed, why a run is ungraded, and what it was
-flagged for."""
+"""One line for how a run ended, as ``agent-env run``, ``task run``, ``eval run`` and the explorer show it: its result
+led by the task's headline grade, the criteria a headline below its threshold missed, why a run is ungraded, and what
+it was flagged for."""
 
 from __future__ import annotations
 
@@ -136,6 +136,18 @@ def stored(task: Any, instance: Any) -> Optional[tuple[str, str]]:
     text = describe(result, cause, entry.get("cause_step"), entry.get("flags") or [], entry.get("scores") or {},
                     metadata.get("grades") or {}, headline_of(task), metadata.get("failed_steps") or [])
     return text, "yellow" if unscored(result, cause) else _COLORS.get(result, "red")
+
+
+def shown(task: Any, instance: Any) -> Optional[dict[str, Any]]:
+    """``instance``'s last stored result as the explorer shows it: its line and colour, and its headline's score when
+    the headline decided it; None when it kept none."""
+    line = stored(task, instance)
+    if line is None:
+        return None
+    entry, headline = instance.result[-1], headline_of(task).grade
+    decided = entry.get("result") in (RunResult.PASSED, RunResult.BELOW_THRESHOLD)
+    return {"text": line[0], "color": line[1], "result": entry.get("result"),
+            "score": (entry.get("scores") or {}).get(headline) if decided and headline else None}
 
 
 def stood(instance: Any, completed: bool) -> bool:

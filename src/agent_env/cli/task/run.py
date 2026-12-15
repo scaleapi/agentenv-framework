@@ -14,7 +14,7 @@ import click
 from agent_env.bundle.requires import UnmetRequirements
 from agent_env.cli._install_prompt import offer_to_install
 from agent_env.cli.banner import print_banner
-from agent_env.cli import result_line
+from agent_env.task import result_line
 from agent_env.cli.task._checks import runnable_task
 from agent_env.config.model import ModelRole, role_model_overrides, run_model
 from agent_env.entity.pins import PINS_KEY

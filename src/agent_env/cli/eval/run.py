@@ -7,7 +7,8 @@ from uuid import uuid4
 
 import click
 
-from agent_env.cli import result_line, submitted_runs
+from agent_env.cli import submitted_runs
+from agent_env.task import result_line
 from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
 from agent_env.task_step.task_steps.verifiers.judge_utils import judge_samples as judge_samples_rule
 from agent_env.cli.banner import print_banner

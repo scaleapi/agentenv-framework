@@ -1,7 +1,7 @@
 """The line agent-env run, task run and eval run print for how a run ended, from its result."""
 import types
 
-from agent_env.cli.result_line import describe, full_error, headline_of, stood, stored
+from agent_env.task.result_line import describe, full_error, headline_of, stood, stored
 from agent_env.eval.headline import TaskHeadline
 from agent_env.task import Task
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep

@@ -26,6 +26,7 @@ from agent_env.store.document_store.sqlite_document_store import LocalSqliteDocu
 from agent_env.store.routing import LocalNamespaceDocumentStore, RoutingDocumentStore
 from agent_env.task import Task
 from agent_env.task.run_records import ReadRecord, RunIntent, RunLock, RunRuntime, Stage
+from agent_env.task_step.task_steps.verifiers.verify_sandbox import VerifySandboxTaskStep
 from agent_env.explorer.routers import objects as objects_router
 from agent_env.explorer.routers import triggers as triggers_router
 from tst.unit.store.fakes import FakeObjectStore
@@ -373,6 +374,26 @@ def test_an_instance_gives_its_run_records_as_stored_and_a_listing_leaves_them_o
 
     assert (single["runtimes"], single["run_locks"]) == ([runtime.to_dict()], [lock.to_dict()])
     assert listed["instance_id"] == instance_id and not {"runtimes", "run_locks"} & listed.keys()
+
+
+def test_an_instance_gives_its_stored_result_as_the_cli_prints_it(client):
+    task_id = "resulted"
+    task = Task.put(id=task_id, steps=[VerifySandboxTaskStep(id="check", version=None, criteria=[], sandbox_name="box")])
+    below = {"result_rules_version": 1, "result": "below_threshold", "cause": "none", "cause_step": None, "flags": [],
+             "scores": {"check": 0.0}, "grades": {}}
+    store = get_config().get_document_store()
+    for name, result in (("graded", [below]), ("bare", [])):
+        store.insert("task_instances", {
+            "instance_id": f"{task_id}-{name}", "task_id": task_id, "task_version": task.version, "status": "completed",
+            "total_steps": 1, "current_step": 1, "completed_steps": [], "result": result,
+            "context": {"metadata": {"grades": {"check": {"min_passing_score": 1.0}}}}})
+    base = f"/api/v1/tasks/{quote(task_id, safe='')}/instances"
+
+    listed = {i["instance_id"]: i["result_line"] for i in client.get(base).json()["items"]}
+    single = client.get(f"{base}/{quote(f'{task_id}-graded', safe='')}").json()["result_line"]
+
+    line = {"text": "below threshold (check: 0, needs 1)", "color": "yellow", "result": "below_threshold", "score": 0.0}
+    assert listed == {f"{task_id}-graded": line, f"{task_id}-bare": None} and single == line
 
 
 def test_the_instance_routes_page_newest_first_and_answer_404_for_an_unknown_run(client):
