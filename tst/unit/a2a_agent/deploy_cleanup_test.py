@@ -203,3 +203,48 @@ async def test_a_deploy_cancelled_while_its_sandbox_is_created_closes_the_sandbo
     with pytest.raises(asyncio.CancelledError):
         await deploying
     assert sandbox.terminated and gone == ["sb-agent"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_close_whose_teardown_hangs_gives_up_after_a_while(monkeypatch, caplog):
+    monkeypatch.setattr(a2a_agent, "CANCELLED_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(a2a_agent, "remove_local_work_dir", lambda sandbox_id: None)
+    terminating = asyncio.Event()
+
+    class _Hung(_Local):
+        async def terminate(self):
+            terminating.set()
+            await asyncio.Event().wait()
+
+    agent = A2AAgent(id="solver", version=1,
+                     docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
+    agent._sandbox, agent._owns_sandbox = _Hung(), True
+    closing = asyncio.ensure_future(agent.close())
+    await terminating.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(closing, 5)
+    assert "Sandbox sb-agent (fake) was still being torn down 0.05s after its close was cancelled" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_deploy_whose_sandbox_creation_hangs_gives_up_after_a_while(
+        monkeypatch, local_stores, caplog):
+    monkeypatch.setattr(a2a_agent, "CANCELLED_WAIT_SECONDS", 0.05)
+    creating = asyncio.Event()
+
+    class _Provider(SandboxProvider):
+        async def create_sandbox(self, **_):
+            creating.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(sandbox_provider, "build_sandbox_provider", lambda name: _Provider())
+    agent = A2AAgent(id="solver", version=1,
+                     docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
+    deploying = asyncio.ensure_future(agent.deploy(
+        sandbox_type="fake", env_vars={"LITELLM_API_KEY": "k", "LITELLM_BASE_URL": "http://llm"}))
+    await creating.wait()
+    deploying.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(deploying, 5)
+    assert "Agent 'solver''s sandbox was still being created 0.05s after the deploy was cancelled" in caplog.text

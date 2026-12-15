@@ -4,6 +4,7 @@ imports none of the agent's code, so an agent known only by its image converts l
 from __future__ import annotations
 
 import base64
+import copy
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -65,7 +66,9 @@ class NativeConversion:
 
 
 class OfflineAdapter:
-    """A deployed agent's adapter, reached through its ``convert``; refuses an agent whose card offers neither."""
+    """A deployed agent's adapter, reached through its ``convert``; refuses an agent whose card offers neither. An
+    answer the agent refused raises ConversionFailed; a call that never got one raises httpx's error, which a caller
+    may retry."""
 
     def __init__(self, deployed: DeployedA2AAgent, *, timeout: float = CONVERT_TIMEOUT_SECONDS) -> None:
         extension = A2AAgent.find_extension(deployed.agent_card or {}, A2AAgent.EXT_TRAJECTORY)
@@ -78,7 +81,6 @@ class OfflineAdapter:
                                      "its card offers no trajectory/v1 convert: its image's "
                                      "agentenv-framework-protocol predates it")
         self.deployed = deployed
-        self.seeds_session = (extension.get("params") or {}).get("atif_session") is True
         self._url = deployed.a2a_url.rstrip("/") + path
         self._timeout = timeout
 
@@ -126,8 +128,10 @@ def _known(model: type[_Answer], answer: Any) -> _Answer:
 async def offline_adapter(agent: A2AAgent, *, sandbox_type: str | None = None,
                           timeout: float = CONVERT_TIMEOUT_SECONDS) -> AsyncIterator[OfflineAdapter]:
     """``agent``'s adapter: its image, the version ``agent`` is, deployed on a sandbox of its own with no env and no
-    credentials, torn down when the block ends, however it ends. ``agent`` holds the sandbox meanwhile, so give each
-    block its own ``A2AAgent.get``; a caller with the agent already deployed builds ``OfflineAdapter`` on it."""
+    credentials, torn down when the block ends, however it ends. A caller with the agent already deployed builds
+    ``OfflineAdapter`` on it instead."""
+    # A deploy keeps its sandbox on the agent, so each block deploys a copy: blocks on one agent can't cross.
+    agent = copy.copy(agent)
     try:
         deployed = await agent.deploy(sandbox_type=sandbox_type, credentials=False)
         yield OfflineAdapter(deployed, timeout=timeout)

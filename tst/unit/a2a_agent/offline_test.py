@@ -145,7 +145,7 @@ async def test_a_context_converts_offline_to_the_document_it_served_with_its_med
     path = f"media/{hashlib.sha256(SHOT).hexdigest()}.png"
     assert conversion.document == live and errors_in(validate(live)) == []
     assert conversion.media == {path: SHOT}
-    assert conversion.adapter_version == "2.1.0" and reach.seeds_session is False
+    assert conversion.adapter_version == "2.1.0"
     back = await reach.from_atif(strip_profile(live))
     texts = ("t1: looking", "t1: done", "t2: looking", "t2: done")
     assert back.log == [{"type": "say", "text": text} for text in texts]
@@ -193,7 +193,7 @@ class _Agent:
     """Stands in for an A2AAgent: records how it was deployed and whether it was closed."""
 
     def __init__(self, card: dict, *, deploy_error: Exception | None = None) -> None:
-        self.card, self.deploy_error, self.deploys, self.closed = card, deploy_error, [], 0
+        self.card, self.deploy_error, self.deploys, self.closes = card, deploy_error, [], []
 
     async def deploy(self, **kwargs: Any) -> DeployedA2AAgent:
         self.deploys.append(kwargs)
@@ -202,7 +202,7 @@ class _Agent:
         return _deployed(self.card)
 
     async def close(self) -> None:
-        self.closed += 1
+        self.closes.append(1)
 
 
 @pytest.mark.asyncio
@@ -215,7 +215,7 @@ async def test_offline_adapter_deploys_with_no_credentials_and_tears_down_howeve
             raise RuntimeError("inside")
     assert agent.deploys == [{"sandbox_type": "local", "credentials": False},
                              {"sandbox_type": None, "credentials": False}]
-    assert agent.closed == 2
+    assert len(agent.closes) == 2
     no_adapter = _Agent(card_of(_app(atif=False)))
     with pytest.raises(AdapterUnavailable):
         async with offline_adapter(no_adapter):
@@ -224,7 +224,7 @@ async def test_offline_adapter_deploys_with_no_credentials_and_tears_down_howeve
     with pytest.raises(RuntimeError, match="no card"):
         async with offline_adapter(failing):
             pass
-    assert (no_adapter.closed, failing.closed) == (1, 1)
+    assert (len(no_adapter.closes), len(failing.closes)) == (1, 1)
 
 
 class _Sandbox:
@@ -280,3 +280,36 @@ async def test_an_answer_with_fields_a_newer_protocol_adds_still_converts(monkey
     reach = OfflineAdapter(_deployed(card_of(_app())))
     assert (await reach.to_atif([{"turn": {}}])).document == {"steps": []}
     assert (await reach.from_atif({"steps": []})).log == [{"type": "say"}]
+
+
+@pytest.mark.asyncio
+async def test_blocks_on_one_agent_each_deploy_and_close_their_own_sandbox(monkeypatch, local_stores) -> None:
+    made: list[_Sandbox] = []
+
+    class _Own(_Sandbox):
+        ON_THIS_MACHINE = False
+
+        def __init__(self, index: int) -> None:
+            self.sandbox_id, self.terminated = f"sb-{index}", False
+
+        async def terminate(self) -> None:
+            self.terminated = True
+
+    class _Provider(SandboxProvider):
+        async def create_sandbox(self, **_):
+            made.append(_Own(len(made)))
+            return made[-1]
+
+    async def card(self, url):
+        return card_of(_app())
+
+    monkeypatch.setattr(sandbox_provider, "build_sandbox_provider", lambda name: _Provider())
+    monkeypatch.setattr(A2AAgent, "_wait_for_agent_card", card)
+    agent = A2AAgent(id="solver", version=1,
+                     docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
+    with recording():
+        async with offline_adapter(agent, sandbox_type="fake") as outer:
+            async with offline_adapter(agent, sandbox_type="fake") as inner:
+                assert (outer.deployed.sandbox_id, inner.deployed.sandbox_id) == ("sb-0", "sb-1")
+            assert [sandbox.terminated for sandbox in made] == [False, True]
+    assert [sandbox.terminated for sandbox in made] == [True, True]

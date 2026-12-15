@@ -104,15 +104,25 @@ def _holds(store: A2AAgentStore, agent_id: str) -> bool:
     return True
 
 
-async def _through_cancels(task: asyncio.Future) -> bool:
-    """Wait for ``task`` to finish even as the caller is cancelled, as often as it is; whether it was."""
-    cancelled = False
+# How long a cancelled deploy or close still waits for its sandbox's creation or teardown before giving up on it.
+CANCELLED_WAIT_SECONDS = 120.0
+
+
+async def _through_cancels(task: asyncio.Future, *, cancelled: bool = False) -> bool:
+    """Wait for ``task`` to finish even as the caller is cancelled, as often as it is, but no longer than
+    ``CANCELLED_WAIT_SECONDS`` after the first cancel, so a hung creation or teardown can't make the caller uncancellable;
+    whether it was cancelled. ``cancelled``: it already was, so the wait is bounded from now. ``task`` goes on either
+    way."""
+    loop = asyncio.get_running_loop()
+    deadline: float | None = loop.time() + CANCELLED_WAIT_SECONDS if cancelled else None
     while not task.done():
+        if deadline is not None and loop.time() >= deadline:
+            break
         try:
-            await asyncio.wait([task])
+            await asyncio.wait([task], timeout=None if deadline is None else deadline - loop.time())
         except asyncio.CancelledError:
-            cancelled = True
-    return cancelled
+            deadline = deadline if deadline is not None else loop.time() + CANCELLED_WAIT_SECONDS
+    return deadline is not None
 
 
 @dataclass
@@ -634,8 +644,12 @@ class A2AAgent:
                 except asyncio.CancelledError:
                     # A container whose start is in flight outlives a cancel that doesn't wait for it, and its
                     # sandbox's teardown can't find it yet: wait for it, so the close below ends what it made.
-                    await _through_cancels(creating)
-                    if not creating.cancelled() and creating.exception() is None:
+                    await _through_cancels(creating, cancelled=True)
+                    if not creating.done():
+                        logger.warning(f"Agent {self.id!r}'s sandbox was still being created "
+                                       f"{CANCELLED_WAIT_SECONDS:g}s after the deploy was cancelled; whatever it "
+                                       "creates is left running")
+                    elif not creating.cancelled() and creating.exception() is None:
                         self._sandbox = creating.result()
                     raise
                 self._owns_sandbox = True
@@ -755,14 +769,18 @@ class A2AAgent:
     async def close(self) -> None:
         """Terminate the sandbox this agent deployed itself on, and remove its work folder when it ran on this machine:
         no run's teardown records it. A sandbox that won't terminate keeps its folder, so its teardown can be retried.
-        A close that is cancelled finishes tearing down first, however often it's cancelled, and is cancelled after:
-        a teardown stopped halfway would leave the sandbox running with nothing left to end it."""
+        A close that is cancelled finishes tearing down first, however often it's cancelled, for up to
+        ``CANCELLED_WAIT_SECONDS``, and is cancelled after: a teardown stopped halfway would leave the sandbox running
+        with nothing left to end it."""
         sandbox = self._sandbox
         self._sandbox = None
         if sandbox is None or not self._owns_sandbox:
             return
         ending = asyncio.ensure_future(self._end(sandbox))
         if await _through_cancels(ending):
+            if not ending.done():
+                logger.warning(f"Sandbox {sandbox.sandbox_id} ({sandbox.type}) was still being torn down "
+                               f"{CANCELLED_WAIT_SECONDS:g}s after its close was cancelled; it may be left running")
             raise asyncio.CancelledError
         ending.result()
 

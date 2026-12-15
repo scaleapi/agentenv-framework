@@ -37,6 +37,11 @@ class Recordings:
         return ([RecordedTask.from_served(turn["turn"], turn["native"], [self._aux(entry) for entry in turn["aux"]])
                  for turn in turns], [turn["usage"] for turn in turns])
 
+    def served_tasks(self, scenario: str) -> list[dict[str, Any]]:
+        """The scenario's turns as ``convert`` takes them: each ``{turn, native, aux}``, its aux as the agent fed it."""
+        return [{"turn": turn["turn"], "native": turn["native"], "aux": [self._aux(entry) for entry in turn["aux"]]}
+                for turn in self.data(scenario)["turns"]]
+
     def expected(self, scenario: str) -> dict:
         return self._expected(json.loads((self.folder / f"{scenario}.expected.json").read_text()))
 
@@ -116,10 +121,7 @@ class Served:
 _SERVED = """
 import json, sys
 recordings = __import__(sys.argv[1], fromlist=["RECORDINGS"]).RECORDINGS
-json.dump([{"scenario": scenario, "document": recordings.expected(scenario),
-            "tasks": [{"turn": turn["turn"], "native": turn["native"],
-                       "aux": [recordings._aux(entry) for entry in turn["aux"]]}
-                      for turn in recordings.data(scenario)["turns"]]}
+json.dump([{"scenario": scenario, "document": recordings.expected(scenario), "tasks": recordings.served_tasks(scenario)}
            for scenario in recordings.scenarios], sys.stdout)
 """
 
