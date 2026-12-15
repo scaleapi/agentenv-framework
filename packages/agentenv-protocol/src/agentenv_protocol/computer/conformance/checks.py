@@ -1125,14 +1125,19 @@ class Probe:
             started = await self.driver.invoke(COMPUTER_RECORDING, "start", {
                 "request_id": f"{PROBE_ROLE}-annotated-{uuid.uuid4().hex[:8]}", "fps": fps, "annotate": {}})
             made.append(started["recording_id"])
-            await asyncio.sleep(ANNOTATE_LEAD_S)
-            frame, scale, img = await self._base()
-            size = self.layout["cell"]
-            x, y = self._at("grid", scale, size + size / 2, 6 * size + size / 2)
-            inside = (x - math.floor(size * CELL_INSIDE * scale), y - math.floor(size * CELL_INSIDE * scale))
-            was = img.getpixel(inside)
-            await self.act("computer_click", {"x": x, "y": y, "frame_id": frame})
-            await asyncio.sleep(ANNOTATE_TAIL_S)
+            try:
+                await asyncio.sleep(ANNOTATE_LEAD_S)
+                frame, scale, img = await self._base()
+                size = self.layout["cell"]
+                x, y = self._at("grid", scale, size + size / 2, 6 * size + size / 2)
+                inside = (x - math.floor(size * CELL_INSIDE * scale), y - math.floor(size * CELL_INSIDE * scale))
+                was = img.getpixel(inside)
+                await self.act("computer_click", {"x": x, "y": y, "frame_id": frame})
+                await asyncio.sleep(ANNOTATE_TAIL_S)
+            except BaseException:  # a try that raises ends its recording, so the next try can start one
+                with contextlib.suppress(Exception):
+                    await self.driver.invoke(COMPUTER_RECORDING, "end", {"recording_id": started["recording_id"]})
+                raise
             wire = await self.driver.invoke(COMPUTER_RECORDING, "end", {"recording_id": started["recording_id"]})
             return await self._annotated_click(wire, img.size, (x, y), inside, was)
 
