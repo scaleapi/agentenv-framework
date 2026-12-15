@@ -102,7 +102,8 @@ def test_differing_thresholds_are_listed_so_the_row_can_say_per_task_thresholds(
 def test_rows_and_groups_follow_the_mean_s_interval_rules():
     tasks = [task(f"t{i}", "check") for i in range(20)]
     binary = leading_row([run(f"t{i}", check=1.0) for i in range(20)], resolve_headline(tasks))
-    assert binary.mean.method is Method.WILSON and (binary.mean.lo, binary.mean.hi) == pytest.approx((0.8389, 1.0), abs=5e-5)
+    assert binary.mean.method is Method.WILSON
+    assert (binary.mean.lo, binary.mean.hi) == pytest.approx((0.8389, 1.0), abs=5e-5)
     one = leading_row([run("a", check=s) for s in (1.0, 1.0, 1.0, 0.0, 0.0)], resolve_headline([task("a", "check")]))
     assert one.mean.basis is Basis.RUNS and (one.mean.lo, one.mean.hi) == pytest.approx((0.2307, 0.8824), abs=5e-5)
 
@@ -110,14 +111,17 @@ def test_rows_and_groups_follow_the_mean_s_interval_rules():
 def test_a_mixed_agent_eval_breaks_down_by_agent_and_by_model_per_role():
     tasks = [task(f"t{i}", "check") for i in range(4)]
     runs = []
-    for agent, solver, scores in (("claude-code", "opus", (1.0, 1.0, 0.5, 1.0)), ("codex", "gpt", (0.0, 0.5, 1.0, 0.0))):
+    for agent, solver, scores in (("claude-code", "opus", (1.0, 1.0, 0.5, 1.0)),
+                                  ("codex", "gpt", (0.0, 0.5, 1.0, 0.0))):
         for i, score in enumerate(scores):
+            grades = {"check": GradeValue(GradeStatus.GRADED, score, score >= 1.0)}
             for _ in range(2):
-                runs.append(RunValue(f"t{i}", 1, RunState.GRADED, {"check": GradeValue(GradeStatus.GRADED, score, score >= 1.0)},
-                                     agent=agent, models={SOLVER: solver, JUDGE: "sonnet"}))
+                runs.append(RunValue(f"t{i}", 1, RunState.GRADED, grades, agent=agent,
+                                     models={SOLVER: solver, JUDGE: "sonnet"}))
     headline = resolve_headline(tasks)
     agents = breakdown(runs, headline, by_agent)
-    assert [(g.value, g.row.mean.value, g.row.mean.n) for g in agents] == [("claude-code", 0.875, 4), ("codex", 0.375, 4)]
+    assert [(g.value, g.row.mean.value, g.row.mean.n) for g in agents] == [("claude-code", 0.875, 4),
+                                                                            ("codex", 0.375, 4)]
     assert all(g.row.mean.lo is not None and g.row.mean.method is Method.T for g in agents)
     assert [g.value for g in breakdown(runs, headline, by_model(SOLVER))] == ["gpt", "opus"]
     judges = breakdown(runs, headline, by_model(JUDGE))

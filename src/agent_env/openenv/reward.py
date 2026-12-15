@@ -24,7 +24,8 @@ def reward_of(task: Task, reward: str | Callable[[dict[str, float]], float] | No
             return _score_at(headline.grade), None
         if not scoring and not task.headline_verifiers:
             return _unscored, None
-        return None, f"task {task.id!r} {headline.why}; name the one that is its reward with reward=<step id>"
+        other = ", or pass reward=<step id>" if scoring else ""
+        return None, f"task {task.id!r} {headline.why}; {headline.fix}{other}"
     if reward not in scoring:
         if checking := next((step for step in recording if step.id == reward), None):
             return None, (f"task {task.id!r}'s step {reward!r} ({checking.type}) records a score that checks the run "

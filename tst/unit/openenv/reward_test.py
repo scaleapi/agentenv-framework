@@ -48,8 +48,8 @@ def test_a_run_check_named_as_the_reward_is_refused():
 def test_two_rubrics_still_need_one_named():
     task = _task(_rubric(id="grade"), _rubric(id="again"), _rubric(_RunCheck, id="user-sim"))
 
-    assert reward_of(task, None) == (None, "task 't' records a score at each of grade, again; name the one that is "
-                                           "its reward with reward=<step id>")
+    assert reward_of(task, None) == (None, "task 't' records a score at each of grade, again; name its headline in "
+                                           "headline_verifiers, or pass reward=<step id>")
     of, why = reward_of(task, "again")
     assert why is None and of({"grade": 0.0, "again": 1.0, "user-sim": 0.0}) == 1.0
 
@@ -68,15 +68,18 @@ def test_a_task_that_names_its_headline_has_that_score_as_its_reward():
 def test_a_task_that_names_several_headlines_still_needs_one_named():
     task = Task(id="t", version=None, steps=[_rubric(id="grade"), _rubric(id="again")],
                 headline_verifiers=["grade", "again"])
-    assert reward_of(task, None) == (None, "task 't' names 2 headlines in headline_verifiers (grade, again); name "
-                                           "the one that is its reward with reward=<step id>")
+    assert reward_of(task, None) == (None, "task 't' names 2 headlines in headline_verifiers (grade, again); keep "
+                                           "only one of them in headline_verifiers, or pass reward=<step id>")
 
 
 def test_a_headline_that_checks_the_run_is_refused_as_a_reward():
     task = Task(id="t", version=None, steps=[_rubric(id="grade"), _rubric(_RunCheck, id="user-sim")],
                 headline_verifiers=["user-sim"])
-    of, why = reward_of(task, None)
-    assert of is None and "names 'user-sim' in headline_verifiers, a score that checks the run" in why
+    assert reward_of(task, None) == (None, "task 't' names 'user-sim' in headline_verifiers, a score that checks the "
+                                           "run and can't be its reward; name 'grade' in headline_verifiers instead, "
+                                           "or pass reward=<step id>")
+    only = Task(id="t", version=None, steps=[_rubric(_RunCheck, id="user-sim")], headline_verifiers=["user-sim"])
+    assert reward_of(only, None)[1].endswith("can't be its reward; add a verifier that grades the agent")
 
 
 @pytest.mark.parametrize("steps,headlines", [
