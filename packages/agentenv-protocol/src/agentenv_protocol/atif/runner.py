@@ -59,16 +59,17 @@ class RecordedTask:
 class AdapterRun:
     """One A2A context's conversion. ``page`` is the live view, the closed steps a reader may be served, built when
     it's read; ``document`` is everything so far. Every read is a fresh copy. ``media`` receives each media file once,
-    as ``(path, bytes)``; without it, the files are kept in ``media_files``."""
+    as ``(path, bytes)``; without it, the files are kept in ``media_files``. ``scrub`` is the reader's, as
+    ``Document`` takes it."""
 
     def __init__(self, adapter: type[Adapter], *, media: Callable[[str, bytes], None] | None = None,
-                 trajectory_id: str | None = None) -> None:
+                 trajectory_id: str | None = None, scrub: Callable[[Any], Any] | None = None) -> None:
         spec = vars(adapter).get("spec")
         if not isinstance(spec, AdapterSpec):
             raise AtifError(f"{adapter.__name__} isn't declared with @atif_adapter")
         self._cls = adapter
         self._spec = spec
-        self._doc = Document(spec, media, trajectory_id=trajectory_id)
+        self._doc = Document(spec, media, trajectory_id=trajectory_id, scrub=scrub)
         self._adapter: Adapter | None = None
         self._turn: AtifTurn | None = None
 
@@ -144,9 +145,11 @@ class AdapterRun:
 
 
 def replay(adapter: type[Adapter], tasks: Iterable[RecordedTask], *,
-           media: Callable[[str, bytes], None] | None = None, trajectory_id: str | None = None) -> dict[str, Any] | None:
-    """A context's stored tasks run through ``adapter`` again, as the agent ran them live: the whole document."""
-    run = AdapterRun(adapter, media=media, trajectory_id=trajectory_id)
+           media: Callable[[str, bytes], None] | None = None, trajectory_id: str | None = None,
+           scrub: Callable[[Any], Any] | None = None) -> dict[str, Any] | None:
+    """A context's stored tasks run through ``adapter`` again, as the agent ran them live: the whole document, unscrubbed.
+    ``scrub`` is the one the live copy served through, for tasks whose turn contexts it scrubbed."""
+    run = AdapterRun(adapter, media=media, trajectory_id=trajectory_id, scrub=scrub)
     for task in tasks:
         run.start_task(task.context)
         for fed in task.records:

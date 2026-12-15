@@ -98,7 +98,10 @@ def _from_atif(adapter: type[Adapter], document: Mapping[str, Any], index: int, 
     try:
         native = adapter.from_atif(document)
     except NotImplementedError as exc:
-        result.findings.append(Finding("kit-from-atif", WARNING, where, str(exc)))
+        if adapter.spec.session:
+            result.findings.append(Finding("kit-session", ERROR, where, f"the adapter declares session, but {exc}"))
+        else:
+            result.findings.append(Finding("kit-from-atif", WARNING, where, str(exc)))
         return
     except Exception as exc:
         result.findings.append(Finding("kit-from-atif", ERROR, where, f"raised {type(exc).__name__}: {exc}"))

@@ -243,11 +243,14 @@ class _Trajectory:
 
 class Document:
     """One A2A context's ATIF document, built a task at a time. Not thread-safe: records are fed one at a time.
-    ``trajectory_id`` names this document among the ones a context's record may span."""
+    ``trajectory_id`` names this document among the ones a context's record may span. ``scrub`` is what a reader's
+    copy passes what it serves through; a task's final response is compared with its last message through it, so a
+    turn context served scrubbed, replayed with the raw records, adds the closing step the live run did."""
 
     def __init__(self, spec: AdapterSpec, sink: Callable[[str, bytes], None] | None = None, *,
-                 trajectory_id: str | None = None) -> None:
+                 trajectory_id: str | None = None, scrub: Callable[[Any], Any] | None = None) -> None:
         self.spec = spec
+        self._scrub = scrub or (lambda value: value)
         self.media: dict[str, bytes] = {}
         self._sink = sink
         self._trajectory_id = _str(trajectory_id, "trajectory_id")
@@ -309,7 +312,7 @@ class Document:
         task_data, task_error = _task_data(data), _task_error(error)
         if parts:
             last = next((s for s in reversed(root.steps) if s.task == self._task and s.source == "agent"), None)
-            if last is None or _message(last.parts) != _message(parts):
+            if last is None or self._scrub(_message(last.parts)) != self._scrub(_message(parts)):
                 step = self._start(root, "agent", None)
                 step.parts, step.media, step.llm_call_count = parts, media, 0
                 step.time = ended

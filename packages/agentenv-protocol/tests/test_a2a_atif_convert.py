@@ -12,7 +12,15 @@ from starlette.testclient import TestClient
 from test_a2a_atif_media import SHOT, _file, _path, _shooting
 from test_a2a_atif_serving import NATIVE, Hooks, _atif, _ended, _read, _send, _serving, _toy
 
-from agentenv_protocol.a2a_agent import TRAJECTORY_V1
+from agentenv_protocol.a2a_agent import (
+    TRAJECTORY_V1,
+    AgentEnvAgent,
+    AgentIdentity,
+    TaskRequest,
+    TaskResult,
+    a2a_agent,
+    enable,
+)
 from agentenv_protocol.atif import (
     PROFILE_VERSION,
     SCHEMA_VERSION,
@@ -41,6 +49,11 @@ class Resumes(Hooks):
         log = [{"type": "say", "step": str(step["step_id"]), "text": step["message"]}
                for step in document["steps"] if step["source"] == "agent" and step.get("message")]
         return Native(log=log, session={"session.jsonl": _session(log)})
+
+
+@atif_adapter(native_format=NATIVE, version="0.6.0", input_includes_cache=False, session=True)
+class Promises(Hooks):
+    """Declares ``session`` with no ``from_atif`` at all."""
 
 
 @atif_adapter(native_format=NATIVE, version="0.4.0", input_includes_cache=False, session=True)
@@ -148,6 +161,27 @@ def test_a_document_converts_back_to_a_native_log_and_a_sessions_files() -> None
                              "session": {"session.jsonl": base64.b64encode(_session(log)).decode()}}
 
 
+def test_a_final_answer_holding_a_secret_converts_to_the_live_document() -> None:
+    """The served turn context has the final answer scrubbed and the native log has it raw; compared as the reader is
+    served both, the answer that repeats the last message adds no step offline, as it added none live."""
+    secret = "sk-registered-0123456789"
+
+    @a2a_agent(identity=AgentIdentity(name="repeats", description="test", version="1"),
+               extensions=(enable(TRAJECTORY_V1, live=True, native=NATIVE, atif=Hooks),))
+    class Repeats(AgentEnvAgent):
+        async def run(self, request: TaskRequest) -> TaskResult:
+            self.register_secret(secret)
+            request.trajectory.append({"type": "say", "step": "s1", "text": f"the key is {secret}"})
+            return TaskResult.text(f"the key is {secret}")
+
+    with _serving(Repeats()) as client:
+        tasks = _play(client, "say it")
+        live = _atif(client, task_id=tasks[0])["trajectory"]
+        body = _convert(client, tasks=_recorded(client, tasks), trajectory_id=live["trajectory_id"]).json()
+    assert [step["source"] for step in live["steps"]] == ["user", "agent"]
+    assert body["trajectory"] == live
+
+
 def test_a_conversion_error_quoting_a_secret_leaves_it_out(monkeypatch: pytest.MonkeyPatch) -> None:
     key = "sk-model-key-0123456789"
     monkeypatch.setenv("LITELLM_API_KEY", key)
@@ -208,11 +242,12 @@ def test_the_kit_checks_a_session_against_the_adapters_declaration() -> None:
     with _serving(_toy()) as client:
         served = json.dumps(_recorded(client, _play(client, "work t1", "hooks t2")))
     findings = {}
-    for adapter in (Resumes, Forgets, Hooks):
+    for adapter in (Resumes, Forgets, Promises, Hooks):
         # Hooks takes the text out of the aux record it's handed, so each run gets its own records.
         recorded = [RecordedTask.from_served(task["turn"], task["native"], task["aux"]) for task in json.loads(served)]
         findings[adapter.__name__] = [(f.rule, f.severity) for f in check_adapter(adapter, recorded).findings]
-    assert findings == {"Resumes": [], "Forgets": [("kit-session", "error")], "Hooks": [("kit-from-atif", "warning")]}
+    assert findings == {"Resumes": [], "Forgets": [("kit-session", "error")], "Promises": [("kit-session", "error")],
+                        "Hooks": [("kit-from-atif", "warning")]}
 
 
 def test_atif_adapter_takes_session_as_true_or_false() -> None:

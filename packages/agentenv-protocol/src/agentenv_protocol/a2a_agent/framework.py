@@ -1030,7 +1030,7 @@ class _SdkServices:
             with _conversion(adapter, "tasks", scrub):
                 tasks = [RecordedTask.from_served(task.turn, task.native, task.aux) for task in request.tasks]
                 document = await asyncio.to_thread(replay, adapter, tasks, media=media.setdefault,
-                                                   trajectory_id=request.trajectory_id)
+                                                   trajectory_id=request.trajectory_id, scrub=scrub)
             return TrajectoryToAtifResponse(
                 trajectory=scrub(document), media={path: base64.b64encode(data).decode() for path, data in media.items()},
                 schema_version=ATIF_SCHEMA_VERSION, profile_version=ATIF_PROFILE_VERSION,
