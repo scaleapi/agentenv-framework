@@ -144,3 +144,12 @@ def test_override_by_task_reaches_only_those_tasks():
     assert [t.passes for t in values.tasks] == [(True,), (False,)]
     with pytest.raises(ValueError, match="min_passing_score"):
         stats.per_task_values(runs, "check", min_passing_score={("a", 1): 1.5})
+
+
+def test_thresholds_come_only_from_the_grades_the_row_counts():
+    tasks = [task("a", "check")]
+    left_out = [RunValue("a", 1, RunState.UNGRADED, {"check": GradeValue(GradeStatus.GRADED, 1.0, True, 0.7)}),
+                RunValue("a", 1, RunState.GRADED, {"check": GradeValue(GradeStatus.GRADED, 1.5, True, 0.6)}),
+                RunValue("a", 1, RunState.GRADED, {"check": GradeValue(GradeStatus.FAILED, None, False, 0.5)})]
+    row = leading_row([run("a", check=(0.9, 0.8))] + left_out, resolve_headline(tasks))
+    assert row.thresholds == (0.8,) and row.values.counts.values == 1

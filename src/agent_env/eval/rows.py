@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
+from math import isfinite
 from typing import Callable, Mapping, Optional, Sequence, Tuple
 
 from agent_env.eval.headline import EvalHeadline, TaskGrades
 from agent_env.eval.stats import (
     Estimate,
     GradeStatus,
+    GradeValue,
     PassRow,
     PerTaskValues,
+    RunState,
     RunValue,
     TaskKey,
     mean_over_tasks,
@@ -106,10 +109,16 @@ def _row(name: str, runs: Sequence[RunValue], grade: str | Mapping[TaskKey, str]
     for run in runs:
         key = (run.task_id, run.task_version)
         value = run.grades.get(grade if isinstance(grade, str) else grade.get(key, ""))
-        if value is not None and GradeStatus(value.status) is GradeStatus.GRADED:
+        if RunState(run.state) is RunState.GRADED and value is not None and _counted(value):
             thresholds.add(override[key] if override and key in override else value.min_passing_score)
     return GradeRow(name, values, mean_over_tasks(values), pass_rate(values),
                     pass_row(values, k) if k is not None else None, tuple(sorted(thresholds)))
+
+
+def _counted(value: GradeValue) -> bool:
+    """A grade whose pass enters the row: graded, with a score in [0, 1]."""
+    return (GradeStatus(value.status) is GradeStatus.GRADED and value.score is not None and isfinite(value.score)
+            and 0.0 <= value.score <= 1.0)
 
 
 def _run_passes(run: RunValue, grade: str) -> RunValue:
