@@ -379,6 +379,7 @@ _BUILTIN_SANDBOX_PROVIDERS: dict[str, str] = {
     "vercel": "agent_env.providers.sandbox_providers.vercel.provider:VercelSandboxProvider",
     "tenki": "agent_env.providers.sandbox_providers.tenki.provider:TenkiSandboxProvider",
     "boxd": "agent_env.providers.sandbox_providers.boxd.provider:BoxdSandboxProvider",
+    "floo": "agent_env.providers.sandbox_providers.floo.provider:FlooSandboxProvider",
     "daytona": "agent_env.providers.sandbox_providers.daytona.provider:DaytonaSandboxProvider",
     "boat": "agent_env.providers.sandbox_providers.boat.provider:BoatSandboxProvider",
     "coreweave": "agent_env.providers.sandbox_providers.coreweave.provider:CoreWeaveSandboxProvider",

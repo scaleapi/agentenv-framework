@@ -20,6 +20,7 @@ from agent_env.providers.sandbox_providers.coreweave.provider import CoreWeaveSa
 from agent_env.providers.sandbox_providers.daytona.config import Settings as DaytonaSettings
 from agent_env.providers.sandbox_providers.daytona.provider import DaytonaSandboxProvider
 from agent_env.providers.sandbox_providers.e2b.provider import E2BSandboxProvider
+from agent_env.providers.sandbox_providers.floo.provider import FlooSandboxProvider
 from agent_env.providers.sandbox_providers.kosa8.provider import Kosa8SandboxProvider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandboxProvider
 from agent_env.providers.sandbox_providers.lume.provider import LumeSandboxProvider
@@ -141,6 +142,12 @@ async def _boxd() -> Sandbox:
     return await provider.create_vm(exposed_ports=[], setup_for_gateway=False)
 
 
+async def _floo() -> Sandbox:
+    from tst.unit.providers.sandbox_providers.floo_sandbox_provider_test import _FakeSdk
+    provider = FlooSandboxProvider(api_key="test-key", command=["run"], sdk=_FakeSdk())
+    return await provider.create_sandbox(image_name="img:1", port=8000, env={})
+
+
 async def _coreweave() -> Sandbox:
     provider = CoreWeaveSandboxProvider(api_key="test-key", sandbox_cls=fake_sandbox_cls())
     return await provider.create_vm(exposed_ports=[], setup_for_gateway=False)
@@ -205,6 +212,7 @@ FACTORIES = {
     "vercel": _vercel,
     "tenki": _tenki,
     "boxd": _boxd,
+    "floo": _floo,
     "coreweave": _coreweave,
     "daytona": _daytona,
     "boat": _boat,

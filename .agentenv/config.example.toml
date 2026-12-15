@@ -29,6 +29,12 @@ agent_default = "local"   # agents too
 # api_key = "secret:boxd_api_key"     # or "env:BOXD_API_KEY"
 # snapshot = "agentenv-warm"          # boot every machine from this snapshot, see the provider README
 
+# Optional Floo sandboxes (install the 'floo' extra; container-mode, agents only):
+# [sandbox.providers.floo.config]
+# api_key = "secret:floo_api_key"     # or "env:FLOO_API_KEY"
+# org_id = "your-org-id"              # only for a person's key; an org key needs none
+# command = ["python", "-m", "my_agent"]  # starts the image's server; Floo runs no entrypoint itself
+
 # Optional Daytona sandboxes (install the 'daytona' extra):
 # [sandbox.providers.daytona.config]
 # api_key = "secret:daytona_api_key"  # or "env:DAYTONA_API_KEY"
