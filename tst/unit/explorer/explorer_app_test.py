@@ -405,6 +405,26 @@ def test_an_instance_gives_its_stored_result_as_the_cli_prints_it(client):
         == [line]
 
 
+def test_a_page_of_run_groups_reads_each_task_version_once(client, monkeypatch):
+    task = Task.put(id="grouped", steps=[VerifySandboxTaskStep(id="check", version=None, criteria=[], sandbox_name="box")])
+    store = get_config().get_document_store()
+    for i in range(3):
+        store.insert("task_instances", {
+            "instance_id": f"grouped-{i}", "task_id": "grouped", "task_version": task.version, "completed_steps": [],
+            "result": [{"result_rules_version": 1, "result": "passed", "cause": "none", "flags": [],
+                        "scores": {"check": 1.0}}]})
+        run_store.insert_run(RunRecord(run_id=f"grouped-run-{i}", runner="local", task_id="grouped",
+                                       task_version=task.version, instance_id=f"grouped-{i}", status=RunStatus.COMPLETED,
+                                       created_at_utc=f"2026-01-01T00:00:0{i}Z"))
+    reads, real = [], Task.get
+    monkeypatch.setattr(Task, "get", classmethod(lambda cls, *key: reads.append(key) or real(*key)))
+
+    groups = client.get("/api/v1/tasks/grouped/run-groups").json()["items"]
+
+    assert len(groups) == 3 and reads == [("grouped", task.version)]
+    assert {g["instances"][0]["result_line"]["text"] for g in groups} == {"passed (check: 1)"}
+
+
 def test_a_run_whose_task_version_cant_be_read_lists_without_its_result_line(client):
     task_id = "plugin-gone"
     task = Task.put(id=task_id, steps=[VerifySandboxTaskStep(id="check", version=None, criteria=[], sandbox_name="box")])

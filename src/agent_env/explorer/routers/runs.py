@@ -349,11 +349,10 @@ def _instances_for_runs(records: list) -> dict[str, dict]:
     return instances
 
 
-def _group_instances(records: list, instances: dict[str, dict]) -> tuple[list[dict], dict]:
-    """Join selected runs to one instance snapshot, with each run's stored result as the CLI prints it, and tally each
-    run's final step outcomes."""
+def _group_instances(records: list, instances: dict[str, dict], tasks: dict) -> tuple[list[dict], dict]:
+    """Join selected runs to one instance snapshot, with each run's stored result as the CLI prints it (``tasks``
+    reading each task version once across the request's groups), and tally each run's final step outcomes."""
     out: list[dict] = []
-    tasks: dict = {}
     step_counts: dict[str, dict[str, int]] = {}
     for record in records:
         instance = instances.get(record.instance_id) or {}
@@ -400,7 +399,7 @@ def _instances_for_group(run_group_id: str, task_id: str) -> tuple[list[dict], d
     """Every run in the group, joined to its task instance for live status, plus the
     per-step ``{"done", "failed"}`` tally the Batch progress strip draws."""
     records = [record for record in _all_task_runs(task_id) if _group_id_of(record) == run_group_id]
-    return _group_instances(records, _instances_for_runs(records))
+    return _group_instances(records, _instances_for_runs(records), {})
 
 
 # Run-group funnel buckets keyed by RunStatus, so the tally tracks the enum — adding a
@@ -469,10 +468,10 @@ def list_run_groups(
     page = ordered[offset: offset + limit]
     selected_records = [record for group in page for record in group_records[group["run_group_id"]]]
     instance_snapshot = _instances_for_runs(selected_records)
-    items = []
+    items, tasks = [], {}
     for group in page:
         selected = group_records[group["run_group_id"]]
-        instances, step_counts = _group_instances(selected, instance_snapshot)
+        instances, step_counts = _group_instances(selected, instance_snapshot, tasks)
         tally = _funnel_counts(instances)
         # The list row nests the tally under `counts` and names its timestamp
         # `earliest_created_at_utc` — unlike the flat shape /run-groups/{id} returns.
