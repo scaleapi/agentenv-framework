@@ -54,6 +54,9 @@ TURNS = (
 _READ_TIMEOUT_SECONDS = 30
 #: How long the gate waits for a turn's copy, and for its cursor reads to drain, once the turn has ended.
 _SETTLE_SECONDS = 120
+#: How much of the error that stopped the gate, and of a failed turn's reply, a problem keeps.
+_ERROR_CHARS = 600
+_REPLY_CHARS = 300
 
 
 class VerifyA2AAtifStep(TaskStep):
@@ -105,7 +108,7 @@ class VerifyA2AAtifStep(TaskStep):
             result = await self._gate(context, await self._deploy(context))
         except Exception as exc:  # the agent lists atif/1, so a gate that can't run is a gate it fails
             logger.exception("atif/1 gate couldn't run")
-            result = {"passed": False, "rules": ["error"], "problems": [f"the gate couldn't run: {exc!r}"[:600]],
+            result = {"passed": False, "rules": ["error"], "problems": [f"the gate couldn't run: {exc!r}"[:_ERROR_CHARS]],
                       "turns": []}
         context.metadata.setdefault("verifications", {})[VERIFICATION] = result
         stored = A2AAgent.get(self.a2a_agent_id, self.a2a_agent_version)
@@ -204,7 +207,7 @@ class VerifyA2AAtifStep(TaskStep):
         copies.turn(index, turn.task_id, f"atif-gate-{index}", record, native=_no_native)
         await copies.join(timeout=_SETTLE_SECONDS)
         atif = record["atif"]
-        problems = ([f"turn {index} ended {state}: {turn.reply.response_text[:300]}"]
+        problems = ([f"turn {index} ended {state}: {turn.reply.response_text[:_REPLY_CHARS]}"]
                     if state != TaskState.completed.value else []) + failed_reads
         rules = (list(atif["rules"]) if atif["status"] == INVALID else []) + (["live-read"] if failed_reads else [])
         if atif["status"] == UNAVAILABLE:
