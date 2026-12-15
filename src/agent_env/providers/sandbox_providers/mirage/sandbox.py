@@ -1,0 +1,182 @@
+"""A Mirage workspace presented through the :class:`VmSandbox` contract.
+
+Every call goes to the Mirage daemon's HTTP API. Each command runs in a session of its own, as with ``docker exec``,
+and the shell has no users, so agent-env's ``sudo`` prefix is dropped.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import io
+import logging
+import shlex
+import weakref
+from typing import IO, Any
+
+import httpx
+
+from agent_env.config import get_config
+from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, VmSandbox
+from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_VM, SandboxNotFoundError
+
+logger = logging.getLogger(__name__)
+
+# A file call's bytes go base64 in a JSON body, which the daemon caps at 4 MiB.
+FILE_PIECE_BYTES = 2 * 1024 * 1024
+
+
+class MirageError(RuntimeError):
+    """A failed daemon call, with the code and, for a file call, the errno of Mirage's ``{"error": {...}}`` body."""
+
+    def __init__(self, response: httpx.Response):
+        try:
+            error = dict(response.json()["error"])
+        except (ValueError, KeyError, TypeError):
+            error = {}
+        self.status_code = response.status_code
+        self.code = error.get("code", "unknown")
+        self.errno = error.get("errno")
+        super().__init__(f"Mirage {response.request.method} {response.request.url.path} answered "
+                         f"{response.status_code} {self.code}: {error.get('message', response.text[:500])}")
+
+
+class MirageApi:
+    """The daemon calls, the same on the Python and the TypeScript daemon; the token is sent only to ``url``."""
+
+    def __init__(self, url: str, *, token: str | None = None, transport: httpx.AsyncBaseTransport | None = None):
+        self.url = url.rstrip("/")
+        self._token = token
+        self._transport = transport
+        # One client per event loop: a client's connections belong to the loop that opened them, and the CLI runs
+        # several loops in one process.
+        self._clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+            weakref.WeakKeyDictionary())
+
+    def _client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        client = self._clients.get(loop)
+        if client is None:
+            headers = {"User-Agent": "agentenv-framework"}
+            if self._token:
+                headers["Authorization"] = f"Bearer {self._token}"
+            client = self._clients[loop] = httpx.AsyncClient(base_url=self.url, transport=self._transport,
+                                                             timeout=60.0, headers=headers)
+        return client
+
+    async def close(self) -> None:
+        client = self._clients.pop(asyncio.get_running_loop(), None)
+        if client is not None:
+            await client.aclose()
+
+    async def _call(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        response = await self._client().request(method, path, **kwargs)
+        if response.status_code >= 400:
+            raise MirageError(response)
+        return response
+
+    async def _workspace_call(self, workspace_id: str, method: str, route: str = "", **kwargs: Any) -> httpx.Response:
+        try:
+            return await self._call(method, f"/v1/workspaces/{workspace_id}{route}", **kwargs)
+        except MirageError as exc:
+            # A missing workspace is not_found with no errno; a file call's not_found carries ENOENT.
+            if exc.code == "not_found" and exc.errno is None:
+                raise SandboxNotFoundError(f"Mirage workspace {workspace_id!r} was not found") from exc
+            raise
+
+    async def create_workspace(self, workspace_id: str, config: dict[str, Any]) -> None:
+        await self._call("POST", "/v1/workspaces", json={"id": workspace_id, "config": config})
+
+    async def get_workspace(self, workspace_id: str) -> None:
+        await self._workspace_call(workspace_id, "GET")
+
+    async def delete_workspace(self, workspace_id: str) -> None:
+        """Delete a workspace; one that is already gone is not an error."""
+        try:
+            await self._workspace_call(workspace_id, "DELETE")
+        except SandboxNotFoundError:
+            logger.info("Mirage workspace %s was already gone at terminate", workspace_id)
+
+    async def shell(self, workspace_id: str, line: str) -> tuple[int, bytes, bytes]:
+        """Run ``line`` from ``/`` in a session of its own. One whose answer is lost is exit -1: the daemon cancels a
+        line whose caller is gone, so nothing of it runs on."""
+        try:
+            # A line's answer comes when the line ends, so only this call has no read timeout.
+            response = await self._workspace_call(workspace_id, "POST", "/shell", json={"command": line, "cwd": "/"},
+                                                  timeout=httpx.Timeout(60.0, read=None))
+        except httpx.TransportError as exc:
+            return -1, b"", f"{type(exc).__name__}: {exc}".encode()
+        result = response.json()
+        return result["exit_code"], result["stdout"].encode(), result["stderr"].encode()
+
+    async def write(self, workspace_id: str, path: str, data: bytes, *, append: bool = False) -> None:
+        await self._workspace_call(workspace_id, "POST", "/vfs/append" if append else "/vfs/write",
+                                   json={"path": path, "data": base64.b64encode(data).decode()})
+
+
+class _BytesReader:
+    """The small ``StreamReader`` subset consumed by ``Sandbox.exec_with_output``."""
+
+    def __init__(self, value: bytes):
+        self._value = value
+
+    async def read(self) -> bytes:
+        return self._value
+
+
+class _CompletedProcess:
+    """A finished line in the common process protocol."""
+
+    def __init__(self, stdout: bytes, stderr: bytes, exit_code: int):
+        self.stdout = _BytesReader(stdout)
+        self.stderr = _BytesReader(stderr)
+        self._exit_code = exit_code
+
+    async def wait(self) -> int:
+        return self._exit_code
+
+
+class MirageSandbox(VmSandbox):
+    """A workspace on a Mirage daemon."""
+
+    type = "mirage"
+
+    def __init__(self, api: MirageApi, workspace_id: str, *, network_policy: NetworkPolicy | None):
+        self._api = api
+        self.sandbox_id = workspace_id
+        self.mode = SANDBOX_MODE_VM
+        self.vnc_url = None
+        self.tunnel_urls = {}
+        self.network_policy = network_policy
+
+    async def terminate(self) -> None:
+        await self._api.delete_workspace(self.sandbox_id)
+
+    async def exec(self, *command: str) -> _CompletedProcess:
+        """Run argv as a line of the workspace's shell. A ``bash -c`` runs its script as the line itself."""
+        argv = list(command[1:] if command[:1] == ("sudo",) else command)
+        line = argv[2] if len(argv) == 3 and argv[:2] == ["bash", "-c"] else shlex.join(argv)
+        exit_code, stdout, stderr = await self._api.shell(self.sandbox_id, line)
+        return _CompletedProcess(stdout, stderr, exit_code)
+
+    async def wait_for_vm(self) -> None:
+        """A workspace answers once the daemon has made it."""
+        await self._api.get_workspace(self.sandbox_id)
+
+    async def _download_object_to_vm(self, object_url: str, vm_path: str) -> None:
+        """Read the object here and write it through the daemon's file calls, which need no egress from the
+        workspace."""
+        object_store = get_config().get_object_store_at(object_url)
+        with contextlib.closing(await asyncio.to_thread(object_store.open, object_url)) as source:
+            await self._upload(source, vm_path)
+
+    async def _write_bytes_to_vm_path(self, data: bytes, vm_path: str) -> None:
+        await self._upload(io.BytesIO(data), vm_path)
+
+    async def _upload(self, source: IO[bytes], vm_path: str) -> None:
+        """Write ``source`` to ``vm_path`` a piece per call: the first replaces the file, the rest append to it."""
+        piece = await asyncio.to_thread(source.read, FILE_PIECE_BYTES)
+        await self._api.write(self.sandbox_id, vm_path, piece)
+        while piece := await asyncio.to_thread(source.read, FILE_PIECE_BYTES):
+            await self._api.write(self.sandbox_id, vm_path, piece, append=True)
