@@ -80,17 +80,17 @@ class Group:
 
 def breakdown(runs: Sequence[RunValue], headline: EvalHeadline, key: Callable[[RunValue], Optional[str]], *,
               k: Optional[int] = None, min_passing_score: Optional[float] = None) -> Tuple[Group, ...]:
-    """The leading row for each value of `key` (`by_agent`, `by_model(role)`), by R1's rules within each group, so a
-    group of one task gets its interval over that task's runs. Empty when the eval has no headline."""
+    """The leading row for each value of `key` (`by_agent`, `by_model(role)`) among the runs of the tasks it covers, by
+    R1's rules within each group, so a group of one task gets its interval over that task's runs. Empty when the eval
+    has no headline."""
+    if headline.label is None:
+        return ()
     groups: dict[Optional[str], list[RunValue]] = {}
     for run in runs:
-        groups.setdefault(key(run), []).append(run)
-    out = []
-    for value in sorted(groups, key=lambda v: (v is None, v or "")):
-        row = leading_row(groups[value], headline, k=k, min_passing_score=min_passing_score)
-        if row is not None:
-            out.append(Group(value, row))
-    return tuple(out)
+        if (run.task_id, run.task_version) in headline.grades:
+            groups.setdefault(key(run), []).append(run)
+    return tuple(Group(value, leading_row(groups[value], headline, k=k, min_passing_score=min_passing_score))
+                 for value in sorted(groups, key=lambda v: (v is None, v or "")))
 
 
 def by_agent(run: RunValue) -> Optional[str]:

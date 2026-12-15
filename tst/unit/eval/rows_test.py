@@ -1,4 +1,6 @@
 """agent_env.eval.rows: the leading row, a row per named grade, and the leading row per agent or per model."""
+import dataclasses
+
 import pytest
 
 from agent_env.eval import stats
@@ -153,3 +155,11 @@ def test_thresholds_come_only_from_the_grades_the_row_counts():
                 RunValue("a", 1, RunState.GRADED, {"check": GradeValue(GradeStatus.FAILED, None, False, 0.5)})]
     row = leading_row([run("a", check=(0.9, 0.8))] + left_out, resolve_headline(tasks))
     assert row.thresholds == (0.8,) and row.values.counts.values == 1
+
+
+def test_a_breakdown_groups_only_the_runs_of_the_tasks_the_headline_covers():
+    runs = [dataclasses.replace(run("a", check=1.0), agent="A"), run("b", check=0.0), run("c", rubric=1.0, tests=0.0)]
+    tasks = [task("a", "check"), task("b", "check")]
+    groups = breakdown(runs, resolve_headline(tasks), by_agent)
+    assert [(g.value, len(g.row.values.tasks)) for g in groups] == [("A", 1), (None, 1)]
+    assert breakdown(runs, resolve_headline(tasks + [task("c", "rubric", "tests")]), by_agent) == ()
