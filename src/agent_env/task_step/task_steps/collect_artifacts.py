@@ -123,6 +123,7 @@ _PART_ATTEMPTS = 3
 _PART_MAX_SECONDS = 1800
 _PART_CONNECT_SECONDS = 30
 _ETAG_LINE = re.compile(r"^etag:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
+_STATUS_LINE = re.compile(r"^(HTTP/\S+ \d{3}[^\r\n]*)", re.MULTILINE)
 
 # artifact_paths entries with a URL scheme are not VM files — they're gold/source
 # URLs that downstream consumers (evaluator, artifact previewer) fetch directly.
@@ -245,7 +246,7 @@ def _part_command(read_cmd: tuple, length: int, url: str) -> tuple:
         f"{shlex.join(read)} | curl -fsS --connect-timeout {_PART_CONNECT_SECONDS} --max-time {_PART_MAX_SECONDS} "
         f"-X PUT -T - -H {shlex.quote(f'Content-Length: {length}')} -H 'Transfer-Encoding:' "
         f"-D - -o /dev/null {shlex.quote(url)}; "
-        's=("${PIPESTATUS[@]}"); exit $(( s[0] ? s[0] : s[1] ))'
+        's=("${PIPESTATUS[@]}"); exit $(( s[1] ? s[1] : s[0] ))'
     )
     return (*prefix, "bash", "-c", script)
 
@@ -682,7 +683,9 @@ class CollectArtifactsTaskStep(TaskStep):
             etags = _ETAG_LINE.findall(stdout)
             if exit_code == 0 and etags:
                 return etags[-1]
-            error = f"exit {exit_code}: {stderr.strip()[-300:] or 'no ETag in the response'}"
+            status = _STATUS_LINE.findall(stdout)
+            detail = stderr.strip()[-300:] or f"no ETag in the response ({status[-1] if status else 'no response'})"
+            error = f"exit {exit_code}: {detail}"
             logger.warning(f"collect: part {number} of {source_path} failed (attempt {attempt}/{_PART_ATTEMPTS}, {error})")
             if attempt < _PART_ATTEMPTS:
                 await asyncio.sleep(2 ** attempt)
