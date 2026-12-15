@@ -52,6 +52,7 @@ from .constants import (
     CHANGES_PAGE_MAX,
     CHILD_DISCOVERY_TIMEOUT_S,
     CONTROL_ROUTES,
+    CONTROL_TOKEN_HEADER,
     DATA_PLANE_LOAD_TIMEOUT_MAX_S,
     DEFAULT_ROLE,
     EXT_WEBSITE_URI,
@@ -643,6 +644,19 @@ class Gateway:
             return value
         return value if path == CLOCK_WATCH_PATH or child == owner else None
 
+    def _with_token_header(self, path: str, headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+        """``headers`` going on to ``path``, with the token they carry to a child's /svc route in ``CONTROL_TOKEN_HEADER``
+        too when it is one the gateway passes on (``_passed_authorization``): a child on a sandbox of its own is
+        reached through that sandbox's tunnel, and a front door that takes Authorization off every request (ARP's
+        tunnels do) passes the header on. Any other Authorization goes on alone."""
+        if svc_route(path) is None:
+            return headers
+        sent = next((value for name, value in headers if name == b"authorization"), None)
+        ours = [*self._child_bearers.values(), *([self._control_bearer] if self._control_bearer else [])]
+        if sent is None or not any(hmac.compare_digest(sent, bearer) for bearer in ours):
+            return headers
+        return [*headers, (_CONTROL_TOKEN_HEADER, sent.removeprefix(b"Bearer "))]
+
     def _asgi_app(self):
         """The served app: FastMCP's Starlette app with the request's caller bound around it, the control routes behind
         the deploy's token when it has one, and the process lifespan wrapped around the MCP session manager's."""
@@ -652,6 +666,7 @@ class Gateway:
             inner.router.routes.append(WebSocketRoute(BROWSER_ROUTE, self._browsers.relay))
 
         async def app(scope, receive, send):
+            scope = control_header_as_bearer(scope)
             if (self._control_bearer or self._child_bearers) and scope["type"] in ("http", "websocket"):
                 headers = scope.get("headers", ())
                 pgweb = scope["type"] == "http" and self._console_session is not None and self._is_pgweb(scope)
@@ -674,8 +689,8 @@ class Gateway:
                     return
                 passed = [(name, self._passed_authorization(scope["path"], value) if name == b"authorization" else value)
                           for name, value in headers]
-                scope = {**scope, "headers": without_session_cookie(
-                    [(name, value) for name, value in passed if value is not None])}
+                scope = {**scope, "headers": without_session_cookie(self._with_token_header(
+                    scope["path"], [(name, value) for name, value in passed if value is not None]))}
             if scope["type"] != "http":
                 await inner(scope, receive, send)
                 return
@@ -2139,3 +2154,23 @@ def reserved_site_request(request: HTTPConnection, reserved: frozenset[str] = fr
         return True
     sent = site_request_path(request, base_url)
     return sent is not None and reserved_site_path(sent, reserved)
+
+
+_CONTROL_TOKEN_HEADER = CONTROL_TOKEN_HEADER.lower().encode()
+
+
+def control_header_as_bearer(scope: dict) -> dict:
+    """``scope`` with the token a request carries in ``CONTROL_TOKEN_HEADER`` moved into its ``Authorization``, as its
+    bearer, when it carries no ``Authorization`` of its own: a front door that takes ``Authorization`` off every request
+    (ARP's sandbox tunnels do) passes that header on. The header itself never goes on to a route or a backing server,
+    and a request that carries both keeps its own ``Authorization``."""
+    if scope["type"] not in ("http", "websocket"):
+        return scope
+    headers = scope.get("headers", ())
+    sent = next((value.strip() for name, value in headers if name == _CONTROL_TOKEN_HEADER), None)
+    if sent is None:
+        return scope
+    kept = [(name, value) for name, value in headers if name != _CONTROL_TOKEN_HEADER]
+    if sent and not any(name == b"authorization" for name, _ in kept):
+        kept.append((b"authorization", b"Bearer " + sent))
+    return {**scope, "headers": kept}

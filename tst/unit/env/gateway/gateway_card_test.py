@@ -251,7 +251,7 @@ def test_every_advertised_endpoint_is_a_served_route():
 
 
 @pytest.mark.parametrize("name", ["WELL_KNOWN_PATH", "RPC_PATH", "PROTOCOL_VERSION", "METHOD_RESET", "METHOD_ADD", "METHOD_GET", "MCP_TRANSPORT",
-                                  "CONTROL_TOKEN_ENV"])
+                                  "CONTROL_TOKEN_ENV", "CONTROL_TOKEN_HEADER"])
 def test_gateway_constants_mirror_the_protocol(name):
     """constants.py copies these by hand because the gateway image has no agentenv_protocol dependency."""
     assert getattr(gateway_constants, name) == getattr(agentenv_protocol, name)

@@ -81,7 +81,7 @@ def test_a_record_with_no_token_for_an_address_leaves_a_call_there_to_a_grant():
     with protocol_v1.authorized({_GW: {"Authorization": "Bearer granted"}}):
         sent = protocol_v1.request_headers(at_gateway, _deployment.data_plane_headers(env, at_gateway))
     assert sent == {"Authorization": "Bearer granted"}
-    assert _deployment.data_plane_headers(env, at_card) == {"Authorization": "Bearer s3cret"}
+    assert _deployment.data_plane_headers(env, at_card) == protocol_v1.control_headers("s3cret")
     assert _deployment.data_plane_headers(_mcp(None), at_card) is None
 
 
