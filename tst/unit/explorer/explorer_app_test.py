@@ -29,6 +29,7 @@ from agent_env.task import Task
 from agent_env.task.run_records import ReadRecord, RunIntent, RunLock, RunRuntime, Stage
 from agent_env.task_step.task_steps.verifiers.verify_sandbox import VerifySandboxTaskStep
 from agent_env.explorer.routers import objects as objects_router
+from agent_env.explorer.routers import runs as runs_router
 from agent_env.explorer.routers import triggers as triggers_router
 from tst.unit.store.fakes import FakeObjectStore
 
@@ -425,7 +426,8 @@ def test_a_page_of_run_groups_reads_each_task_version_once(client, monkeypatch):
     assert {g["instances"][0]["result_line"]["text"] for g in groups} == {"passed (check: 1)"}
 
 
-def test_a_run_whose_task_version_cant_be_read_lists_without_its_result_line(client):
+def test_a_run_whose_task_version_cant_be_read_lists_without_its_result_line(client, caplog, monkeypatch):
+    monkeypatch.setattr(runs_router, "_UNREADABLE_TASKS", set())
     task_id = "plugin-gone"
     task = Task.put(id=task_id, steps=[VerifySandboxTaskStep(id="check", version=None, criteria=[], sandbox_name="box")])
     store = get_config().get_document_store()
@@ -438,8 +440,11 @@ def test_a_run_whose_task_version_cant_be_read_lists_without_its_result_line(cli
         "result": [{"result_rules_version": 1, "result": "passed", "cause": "none", "flags": [], "scores": {}}]})
 
     [listed] = client.get(f"/api/v1/tasks/{task_id}/instances").json()["items"]
+    [again] = client.get(f"/api/v1/tasks/{task_id}/instances").json()["items"]
 
-    assert listed["instance_id"] == f"{task_id}-1" and listed["result_line"] is None
+    assert listed["instance_id"] == f"{task_id}-1" and listed["result_line"] is None and again["result_line"] is None
+    said = [r for r in caplog.records if f"can't read task {task_id}" in r.getMessage()]
+    assert len(said) == 1 and said[0].exc_info is None and "UnknownStepTypeError" in said[0].getMessage()
 
 
 def test_the_instance_routes_page_newest_first_and_answer_404_for_an_unknown_run(client):

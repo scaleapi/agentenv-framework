@@ -1,7 +1,7 @@
 """The line agent-env run, task run and eval run print for how a run ended, from its result."""
 import types
 
-from agent_env.task.result_line import describe, full_error, headline_of, stood, stored
+from agent_env.task.result_line import describe, full_error, headline_of, shown, stood, stored
 from agent_env.eval.headline import TaskHeadline
 from agent_env.task import Task
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
@@ -153,4 +153,22 @@ def test_the_whole_error_is_kept_for_a_line_that_cut_it():
     long = "The env's services didn't start:\nitems exited (1):\n    ModuleNotFoundError: No module named 'psycopg'"
     assert full_error("env", [failure("env", "earlier", "RuntimeError"), failure("env", long)]) == long
     assert full_error("env", [failure("env", "one line")]) is None and full_error(None, [failure("env", long)]) is None
+
+
+def test_a_result_stored_under_rules_0_reads_in_rules_0s_words():
+    task = Task(id="t", version=1, steps=[_Grader("check")])
+    failed = {"metadata": {"failed_steps": [{**failure("box", "no image", "ValueError"), "retried": True},
+                                            failure("box", "no image\nat line 2", "ValueError")]}}
+
+    def line(result, scores=None, context=None):
+        entry = {"result_rules_version": 0, "result": result, "cause": None, "scores": scores or {}}
+        return stored(task, types.SimpleNamespace(result=[entry], context=context or {}))
+
+    assert line("passed", {"check": 1.0}) == ("passed (check: 1)", "green")
+    assert line("below_threshold", {"check": 0.5, "other": 1.0}) == ("scored below 1 (check: 0.5, other: 1)", "yellow")
+    assert line("graded") == ("unscored", "yellow")
+    assert line("ungraded", context=failed) == ("failed at step 'box': ValueError: no image … at line 2", "red")
+    assert line("ungraded") == ("failed", "red") and line("cancelled") == ("cancelled", "yellow")
+    v0 = [{"result_rules_version": 0, "result": "passed", "cause": None, "scores": {"check": 1.0}}]
+    assert shown(task, v0, {}) == {"text": "passed (check: 1)", "color": "green", "result": "passed", "score": 1.0}
 

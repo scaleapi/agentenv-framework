@@ -35,6 +35,8 @@ from agent_env.task.store import (
 )
 
 logger = logging.getLogger(__name__)
+# The task versions _task_of couldn't read, each said once.
+_UNREADABLE_TASKS: set[tuple[str, Optional[int]]] = set()
 
 INSTANCE_READ_BATCH_SIZE = 500
 TASK_RUN_PAGE_SIZE = 500
@@ -308,11 +310,15 @@ def _result_line(task_id: str, version: Optional[int], result: Any, context: Any
 
 def _task_of(task_id: str, version: Optional[int]) -> Optional[Task]:
     """The task version a run ran, or None when it can't be read, as when the store no longer holds it or a step type
-    it uses isn't installed here: a run's history still lists, without its result's line."""
+    it uses isn't installed here: a run's history still lists, without its result's line. Said once per task version
+    per process, since the pages poll."""
     try:
         return Task.get(task_id, version)
-    except Exception:
-        logger.warning("can't read task %s v%s for its runs' result lines", task_id, version, exc_info=True)
+    except Exception as e:
+        if (task_id, version) not in _UNREADABLE_TASKS:
+            _UNREADABLE_TASKS.add((task_id, version))
+            logger.warning("can't read task %s v%s, so its runs show no result line: %s: %s", task_id, version,
+                           type(e).__name__, e)
         return None
 
 
