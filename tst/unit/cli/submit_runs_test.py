@@ -25,6 +25,8 @@ from agent_env.task import Task
 from agent_env.task.store import get_task_instance_store, register_task_instance
 from agent_env.task.teardown import TeardownReport
 from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
 
 eval_run = importlib.import_module("agent_env.cli.eval.run")  # the package's ``run`` is the click command
 
@@ -53,6 +55,28 @@ class _Task:
 
     def to_dict(self):
         return {"id": self.id, "version": self.version, "steps": []}
+
+
+class _Breaks(TaskStep):
+    type = "submit_runs_breaks"
+    entity_refs = ()
+
+    def __init__(self, id, **kwargs):
+        super().__init__(id, None, **kwargs)
+
+    async def execute(self, context):
+        raise RuntimeError("the seed broke")
+
+
+class _Grades(VerifierTaskStep):
+    type = "submit_runs_grades"
+    entity_refs = ()
+
+    def __init__(self, id):
+        super().__init__(id, None, verifier_id=id)
+
+    async def verify(self, context):
+        return Verification(score=1.0)
 
 
 @pytest.fixture
@@ -253,3 +277,14 @@ def test_a_task_run_prints_its_cost_from_the_ledger(monkeypatch, tmp_path, torn_
     assert result.exit_code == 0, result.output
     assert f"cost: {SPENT}" in result.output.splitlines()
     assert result.output.splitlines()[-1] == "Costs priced from LiteLLM's price map, litellm@test."
+
+
+
+def test_a_run_that_ends_prints_its_result_once_in_place_of_the_runners_status(monkeypatch, tmp_path, torn_down):
+    task = Task(id="t", version=1, steps=[_Breaks("seed", fail_task_on_error=False), _Grades("check")])
+
+    result = _invoke(monkeypatch, task, "task", "run", "--id", "t", "--output-dir", str(tmp_path))
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("passed (check: 1); flagged: seed (task_error)") == 1, result.output
+    assert "Run FAILED" not in result.output and "Task completed!" in result.output

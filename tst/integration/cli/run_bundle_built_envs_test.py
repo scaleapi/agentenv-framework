@@ -550,7 +550,8 @@ def test_a_multi_whose_servers_share_a_tool_name_is_refused_at_deploy_naming_the
     result = _run(root)
 
     assert result.exit_code == 1, result.output
-    assert "tasks/suite.json v1: ungraded: infra_environment at step 'env'" in result.output, result.output
+    assert ("tasks/suite.json v1: ungraded: infra_environment (the environment didn't deploy) at step 'env'"
+            in result.output), result.output
     assert "serve duplicate tool names" in result.output, result.output
     assert "'list_items' from 'items' and 'stock'" in result.output, result.output
 

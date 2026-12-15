@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 import click
 
+from agent_env.cli import result_line
 from agent_env.config import get_runner
 from agent_env.runner.runner import RunHandle, RunRecord, RunStatus
 from agent_env.task import Task
@@ -115,8 +116,9 @@ async def _poll_run(runner, run: SubmittedRun, step_lines) -> None:
             _echo_step(run, step.step_id, step.status == TaskStepStatus.SUCCESS, step_lines)
     if record is not None and (run.record is None or record.status != run.record.status):
         run.record = record
-        _echo(run.tag, f"Run {run.outcome}",
-              "green" if record.status is RunStatus.COMPLETED else "red" if record.status.is_terminal else "yellow")
+        line = result_line.stored(run.task, run.instance) if record.status.is_terminal else None
+        _echo(run.tag, *(line or (f"Run {run.outcome}", "green" if record.status is RunStatus.COMPLETED
+                                  else "red" if record.status.is_terminal else "yellow")))
 
 
 def _echo_step(run: SubmittedRun, step_id: str, passed: bool, step_lines) -> None:

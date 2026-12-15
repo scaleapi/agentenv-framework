@@ -24,13 +24,18 @@ def test_a_single_score_reads_as_it_always_has():
 
 def test_several_scores_lead_with_the_headline_and_name_it():
     line = describe("passed", "none", None, [], {"rubric": 0.5, "tests": 1.0}, {}, TESTS, [])
-    assert line == "passed (tests: 1 headline, rubric: 0.5)"
+    assert line == "passed (tests: 1 (headline), rubric: 0.5)"
 
 
 def test_a_headline_below_its_threshold_names_the_criteria_it_missed():
     grades = {"tests": rows(("coin lands heads", False), ("greets", True), ("a", False), ("b", False), ("c", False))}
     line = describe("below_threshold", "none", None, [], {"tests": 0.2}, grades, TESTS, [])
     assert line == "below threshold (tests: 0.2); failed: coin lands heads, a, b (+1 more)"
+    needed = {"tests": {"min_passing_score": 0.9}}
+    assert describe("below_threshold", "none", None, [], {"tests": 0.85}, needed, TaskHeadline("tests"), []) == (
+        "below threshold (tests: 0.85, needs 0.9)")
+    assert describe("below_threshold", "none", None, [], {"tests": 0.85, "rubric": 1.0}, needed, TESTS, []) == (
+        "below threshold (tests: 0.85 (headline, needs 0.9), rubric: 1)")
 
 
 def test_a_task_with_no_single_headline_says_how_to_give_it_one():
@@ -40,21 +45,22 @@ def test_a_task_with_no_single_headline_says_how_to_give_it_one():
 
 def test_an_ungraded_run_names_its_cause_and_the_failure_at_the_step_that_gave_it():
     line = describe("ungraded", "task_error", "seed", [], {}, {}, TESTS, [failure("seed")])
-    assert line == "ungraded: task_error at step 'seed': RuntimeError: boom"
+    assert line == "ungraded: task_error (the task's own step failed; fix the task) at step 'seed': RuntimeError: boom"
     flagged = describe("ungraded", "verifier_failed", "tests", [{"step_id": "seed", "cause": "task_error"}], {}, {},
                        TESTS, [failure("seed"), failure("tests", "the judge ran out of retries")])
-    assert flagged == ("ungraded: verifier_failed at step 'tests': RuntimeError: the judge ran out of retries; "
-                       "flagged: seed (task_error)")
+    assert flagged == ("ungraded: verifier_failed (the grader failed, so the agent wasn't scored) at step 'tests': "
+                       "RuntimeError: the judge ran out of retries; flagged: seed (task_error)")
     assert describe("ungraded", "unclassified", None, [], {}, {}, TESTS, [failure("seed")], RuntimeError("lost")) == (
-        "ungraded: unclassified: RuntimeError: lost")
+        "ungraded: unclassified (no step recorded why): RuntimeError: lost")
 
 
 def test_a_failed_grade_that_raised_nothing_is_named_with_its_reason():
     grades = {"tests": {"verifier_status": "failed", "verifier_error_reasoning": "the test command timed out"}}
     assert describe("ungraded", "verifier_failed", "tests", [], {}, grades, TESTS, []) == (
-        "ungraded: verifier_failed at step 'tests': the test command timed out")
+        "ungraded: verifier_failed (the grader failed, so the agent wasn't scored) at step 'tests': the test command "
+        "timed out")
     assert describe("ungraded", "infra_task_step", "judge", [], {}, {}, TESTS, []) == (
-        "ungraded: infra_task_step at step 'judge'")
+        "ungraded: infra_task_step (transient, or the run doesn't count; rerun it) at step 'judge'")
 
 
 def test_a_run_of_a_task_no_step_grades_is_unscored():
@@ -114,7 +120,7 @@ def test_the_line_names_the_cause_step_not_the_first_failure():
     verdict = {**failure("check", "not passing", "VerifierNotPassingError"), "cause": "verdict"}
     line = describe("ungraded", "infra_environment", "box", [], {}, {}, TaskHeadline("check"),
                     [verdict, failure("box", "no image", "ValueError")])
-    assert line == "ungraded: infra_environment at step 'box': ValueError: no image"
+    assert line == "ungraded: infra_environment (the environment didn't deploy) at step 'box': ValueError: no image"
 
 
 def test_a_task_that_names_several_headlines_is_asked_for_no_fix():
@@ -123,3 +129,22 @@ def test_a_task_that_names_several_headlines_is_asked_for_no_fix():
     assert headline_of(several).fix is None and headline_of(unnamed).fix == "name its headline in headline_verifiers"
     assert describe("graded", "none", None, [], {"rubric": 0.5, "tests": 1.0}, {}, headline_of(several), []) == (
         "graded, no single headline (rubric: 0.5, tests: 1)")
+
+
+def test_an_error_over_several_lines_reads_as_its_first_and_last():
+    traceback = ("run_code 'seed': exited 1: Traceback (most recent call last):\n  File \"runner.py\", line 216, in <module>\n"
+                 "    _result = run(_input)\nValueError: the setup script found no fixtures\n")
+    line = describe("ungraded", "task_error", "seed", [], {}, {}, TESTS, [failure("seed", traceback, "RunCodeExecutionError")])
+    assert line == ("ungraded: task_error (the task's own step failed; fix the task) at step 'seed': RunCodeExecutionError: "
+                    "run_code 'seed': exited 1: … ValueError: the setup script found no fixtures")
+    long = describe("ungraded", "task_error", "seed", [], {}, {}, TESTS, [failure("seed", "x" * 1000)])
+    assert "\n" not in line and long.endswith("x…") and len(long) < 450
+
+
+def test_each_ungraded_cause_says_what_it_asks_of_the_reader():
+    for cause in ("infra_environment", "infra_agent_setup", "infra_model_provider", "infra_task_step", "task_error",
+                  "verifier_failed", "unclassified"):
+        assert describe("ungraded", cause, None, [], {}, {}, TESTS, []).startswith(f"ungraded: {cause} (")
+    assert describe("below_threshold", "agent_error", "solve", [], {"check": 0.0}, {}, TaskHeadline("check"),
+                    [failure("solve")]) == "below threshold (check: 0); agent_error at step 'solve': RuntimeError: boom"
+

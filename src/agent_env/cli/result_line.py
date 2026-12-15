@@ -12,7 +12,17 @@ from agent_env.task.result import Cause, RunResult, unscored
 
 _VERDICTS = {RunResult.PASSED: "passed", RunResult.BELOW_THRESHOLD: "below threshold",
              RunResult.GRADED: "graded, no single headline"}
+# What an ungraded run's cause asks of whoever reads it.
+_NOTES = {Cause.INFRA_ENVIRONMENT: "the environment didn't deploy",
+          Cause.INFRA_AGENT_SETUP: "the agent didn't set up",
+          Cause.INFRA_MODEL_PROVIDER: "the model provider failed; rerun it",
+          Cause.INFRA_TASK_STEP: "transient, or the run doesn't count; rerun it",
+          Cause.TASK_ERROR: "the task's own step failed; fix the task",
+          Cause.VERIFIER_FAILED: "the grader failed, so the agent wasn't scored",
+          Cause.UNCLASSIFIED: "no step recorded why"}
 _MISSED_SHOWN = 3
+_ERROR_CHARS = 300
+_TRACEBACK = "Traceback (most recent call last):"
 _COLORS = {RunResult.PASSED: "green", RunResult.BELOW_THRESHOLD: "yellow", RunResult.GRADED: "yellow",
            RunResult.UNGRADED: "red", RunResult.CANCELLED: "yellow"}
 
@@ -26,11 +36,13 @@ def describe(result: str, cause: Optional[str], cause_step: Optional[str], flags
     if result == RunResult.CANCELLED:
         return "cancelled"
     if result == RunResult.UNGRADED:
+        note = f" ({_NOTES[cause]})" if cause in _NOTES else ""
         text = ("unscored: no step grades this task" if cause == Cause.NONE
-                else f"ungraded: {cause}{_where(cause_step, failed_steps, grades, error)}")
+                else f"ungraded: {cause}{note}{_where(cause_step, failed_steps, grades, error)}")
     else:
         verdict = _VERDICTS.get(result, result)
-        text = f"{verdict} ({_scores(scores, headline.grade)})" if scores else verdict
+        needs = _needs(grades.get(headline.grade or "")) if result == RunResult.BELOW_THRESHOLD else None
+        text = f"{verdict} ({_scores(scores, headline.grade, needs)})" if scores else verdict
         if result == RunResult.BELOW_THRESHOLD and (missed := _missed(grades.get(headline.grade or ""))):
             text += f"; failed: {missed}"
         if result == RunResult.GRADED and headline.fix:
@@ -51,11 +63,24 @@ def headline_of(task: Any) -> TaskHeadline:
     return headline
 
 
-def _scores(scores: Mapping[str, float], headline: Optional[str]) -> str:
-    """Each score as ``step: value``, the headline first and named so when there are several."""
-    names = sorted(scores, key=lambda name: name != headline)
-    mark = len(scores) > 1
-    return ", ".join(f"{name}: {scores[name]:g}{' headline' if mark and name == headline else ''}" for name in names)
+def _scores(scores: Mapping[str, float], headline: Optional[str], needs: Optional[float]) -> str:
+    """Each score as ``step: value``, the headline first, named so when there are several, and with the score it
+    ``needs`` when it fell below that."""
+    several = len(scores) > 1
+
+    def one(name: str) -> str:
+        notes = [*(["headline"] if several and name == headline else []),
+                 *([f"needs {needs:g}"] if needs is not None and name == headline else [])]
+        if not notes:
+            return f"{name}: {scores[name]:g}"
+        return f"{name}: {scores[name]:g} ({', '.join(notes)})" if several else f"{name}: {scores[name]:g}, {notes[0]}"
+    return ", ".join(one(name) for name in sorted(scores, key=lambda name: name != headline))
+
+
+def _needs(grade: Any) -> Optional[float]:
+    """The score a grade needed to pass, when it recorded one."""
+    needed = grade.get("min_passing_score") if isinstance(grade, Mapping) else None
+    return float(needed) if isinstance(needed, (int, float)) else None
 
 
 def _missed(grade: Any) -> str:
@@ -73,14 +98,23 @@ def _where(step: Optional[str], failed_steps: Sequence[Any], grades: Mapping[str
     """Where the cause came from: its step with that step's error (its failure's, else its failed grade's reason), or
     with no step what the run raised."""
     if step is None:
-        return f": {type(error).__name__}: {error}" if error is not None else ""
+        return f": {type(error).__name__}: {_one_line(error)}" if error is not None else ""
     failure = next((entry for entry in reversed(failed_steps) if isinstance(entry, Mapping)
                     and entry.get("step_id") == step and not entry.get("retried")), None)
     if failure is not None:
-        return f" at step {step!r}: {failure.get('error_type')}: {failure.get('error')}"
+        return f" at step {step!r}: {failure.get('error_type')}: {_one_line(failure.get('error'))}"
     grade = grades.get(step)
     reason = grade.get("verifier_error_reasoning") if isinstance(grade, Mapping) else None
-    return f" at step {step!r}: {reason}" if reason else f" at step {step!r}"
+    return f" at step {step!r}: {_one_line(reason)}" if reason else f" at step {step!r}"
+
+
+def _one_line(error: Any) -> str:
+    """An error as one line: its first line and, when it has more, its last, which is where a traceback names what
+    was raised; at most ``_ERROR_CHARS``."""
+    lines = [line.strip() for line in str(error).splitlines() if line.strip() and line.strip() != _TRACEBACK]
+    first = lines[0].removesuffix(_TRACEBACK).rstrip() if lines else ""
+    text = f"{first} … {lines[-1]}" if len(lines) > 1 else first
+    return text if len(text) <= _ERROR_CHARS else text[:_ERROR_CHARS - 1] + "…"
 
 
 def stored(task: Any, instance: Any) -> Optional[tuple[str, str]]:

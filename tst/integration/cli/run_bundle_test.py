@@ -163,7 +163,7 @@ def test_a_bundle_runs_from_its_folder_and_a_rerun_writes_only_what_changed(bund
     (bundle / "artifacts/greeting/hello.txt").write_text("goodbye\n")
     third = _run(bundle)
     assert "artifacts/greeting: v2 (files changed: hello.txt)" in third
-    assert "tasks/hello.json v1: below threshold (hello: 0)" in third
+    assert "tasks/hello.json v1: below threshold (hello: 0, needs 1)" in third
     (instance_id,) = re.findall(r"instance (\S+)", third)
     with namespace_routing():
         results = Task.get_instance(instance_id).context["metadata"]["verifications"]["hello"]["results"]

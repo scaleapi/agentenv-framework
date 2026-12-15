@@ -542,9 +542,6 @@ def run(task_id: str, task_version: int | None, output_dir: str | None, k: int, 
             except OSError as e:
                 unexported = True
                 click.echo(click.style(f"{prefix}Couldn't write the run's context: {e}", fg="red"))
-        for run in runs:
-            if line := result_line.stored(task, run.instance):
-                click.echo(click.style(f"{run.tag} {line[0]}" if run.tag else line[0], fg=line[1]))
         completed = sum(result_line.stood(run.instance, run.completed) for run in runs)
         if interrupted is not None:
             click.echo(click.style("Task cancelled." if k == 1 else f"{completed}/{k} runs completed.", fg="red"))
@@ -769,9 +766,7 @@ def run_batch(task_id: str, task_version: int | None, seeds: str, concurrency: i
                 click.echo(click.style(f"{run.tag} Couldn't write the run's context: {e}", fg="red"))
         completed = sum(result_line.stood(run.instance, run.completed) for run in runs)
         for run in runs:
-            if line := result_line.stored(task, run.instance):
-                click.echo(click.style(f"{run.tag} {line[0]}", fg=line[1]))
-            elif not run.completed:
+            if not run.completed and not result_line.stored(task, run.instance):
                 click.echo(click.style(f"{run.tag} {run.outcome if run.done else 'CANCELLED'}", fg="red"))
         if completed < len(seed_rows):
             click.echo(click.style(f"{completed}/{len(seed_rows)} succeeded, "
