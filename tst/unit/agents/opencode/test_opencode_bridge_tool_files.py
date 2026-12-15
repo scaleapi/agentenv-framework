@@ -207,6 +207,14 @@ def test_a_long_document_is_cut_at_a_line_with_its_note(monkeypatch):
     assert text.startswith("line 0\nline 1\n") and text.endswith("\n[the rest of the document not shown]\n")
 
 
+def test_a_first_paragraph_past_the_limit_is_cut_within_it(monkeypatch):
+    monkeypatch.setattr(opencode_bridge, "_TOOL_FILE_TEXT_LIMIT", 60)
+
+    text = opencode_bridge._file_text(_docx("<w:p><w:r><w:t>" + "a" * 500 + "</w:t></w:r></w:p>"))
+
+    assert len(text) <= 60 and text == "a" * (60 - 37 - 1) + "\n[the rest of the document not shown]\n"
+
+
 def test_a_zip_that_is_corrupt_too_big_or_not_a_document_is_left_as_it_came(monkeypatch):
     docx = _docx("<w:p><w:r><w:t>hi</w:t></w:r></w:p>")
     for data in (docx[:40], b"PK\x03\x04" + b"\x00" * 100,  # cut short, garbage

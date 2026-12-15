@@ -1432,12 +1432,14 @@ def _drop(el: ET.Element, parent: ET.Element | None) -> None:
 
 
 def _cut(out: io.StringIO, note: str) -> str | None:
-    """``out``'s text cut at a line's end and ``note`` added, once it's past the room ``_TOOL_FILE_TEXT_LIMIT`` leaves
-    the note, so _text_files' own cut never drops it; None while there's room."""
+    """``out``'s text cut at a line's end, or within its first line if that alone is past the room, and ``note``
+    added, once it's past the room ``_TOOL_FILE_TEXT_LIMIT`` leaves the note, so _text_files' own cut never drops it;
+    None while there's room."""
     if out.tell() <= _TOOL_FILE_TEXT_LIMIT - len(note):
         return None
-    text = out.getvalue()[:_TOOL_FILE_TEXT_LIMIT - len(note)]
-    return text[:text.rfind("\n") + 1] + note
+    text = out.getvalue()[:_TOOL_FILE_TEXT_LIMIT - len(note) - 1]
+    end = text.rfind("\n")
+    return (text[:end + 1] if end >= 0 else text + "\n") + note  # a first line past the room is cut within it
 
 
 def _paragraph(p: ET.Element) -> str:
