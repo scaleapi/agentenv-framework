@@ -252,8 +252,6 @@ class A2AAgentValidator:
 
         # ── Build modality probe steps + matching grading list ───────────────
         deploy_agent_id = f"{task_id}-deploy-agent"
-        modality_steps, grading_probes = A2AAgentValidator._build_modality_steps(task_id, fixtures, deploy_agent_id)
-        modality_step_ids = [s.id for s in modality_steps]
 
         # ── Identifiers for non-modality steps ───────────────────────────────
         protocol_prompt_id = f"{task_id}-protocol-prompt"
@@ -280,6 +278,10 @@ class A2AAgentValidator:
         peer_token = f"PEERTOKEN-{uuid.uuid4().hex[:12]}"
 
         deploy_agent_dep = [TaskStepDependency(task_step_id=deploy_agent_id)]
+        # The probes share the main agent's turn slots, so they start once its gated prompts end and can't time them out.
+        modality_steps, grading_probes = A2AAgentValidator._build_modality_steps(
+            task_id, fixtures, [deploy_agent_id, protocol_prompt_id, skill_prompt_id, peer_prompt_id])
+        modality_step_ids = [s.id for s in modality_steps]
         mcp_step_id = f"{task_id}-mcp"
         skill_chain_id = f"{task_id}-add-skill"
         snapshot_capture_id = f"{task_id}-snapshot-capture"
@@ -314,9 +316,6 @@ class A2AAgentValidator:
             VerifyA2ASystemPromptStep(id=f"{task_id}-system-prompt", version=None, a2a_agent_id=agent.id, a2a_agent_version=agent.version, depends_on=deploy_agent_dep, fail_task_on_error=False),
             PromptAgentTaskStep(id=protocol_prompt_id, version=None, prompt="Hello, respond with OK.", prompt_id=protocol_prompt_id, timeout_seconds=120, depends_on=deploy_agent_dep, fail_task_on_error=False),
             VerifyCoreA2AProtocolStep(id=f"{task_id}-protocol", version=None, a2a_agent_id=agent.id, prompt_id=protocol_prompt_id, depends_on=[TaskStepDependency(task_step_id=protocol_prompt_id)], fail_task_on_error=False),
-            *modality_steps,
-            VerifyA2AModalitiesStep(id=f"{task_id}-modalities", version=None, a2a_agent_id=agent.id, probes=grading_probes,
-                depends_on=[TaskStepDependency(task_step_id=sid) for sid in modality_step_ids], fail_task_on_error=False),
             VerifyA2AAgentMCPStep(id=mcp_step_id, version=None, a2a_agent_id=agent.id, depends_on=deploy_agent_dep, fail_task_on_error=False),
             VerifyA2ATrajectoryStep(id=f"{task_id}-trajectory", version=None, a2a_agent_id=agent.id, depends_on=[TaskStepDependency(task_step_id=mcp_step_id)], fail_task_on_error=False),
             AddSkillsTaskStep(id=skill_chain_id, version=None, depends_on=deploy_agent_dep, fail_task_on_error=False, skills=[
@@ -428,6 +427,9 @@ class A2AAgentValidator:
                 depends_on=[TaskStepDependency(task_step_id=peer_prompt_id)],
                 fail_task_on_error=False,
             ),
+            *modality_steps,
+            VerifyA2AModalitiesStep(id=f"{task_id}-modalities", version=None, a2a_agent_id=agent.id, probes=grading_probes,
+                depends_on=[TaskStepDependency(task_step_id=sid) for sid in modality_step_ids], fail_task_on_error=False),
             # ── agent-changelog validation (capture in DAG; apply driven
             #    by the validator post-run) ─────────────────────────────────────
             DeployAgentTaskStep(
@@ -931,12 +933,12 @@ class A2AAgentValidator:
         )
 
     @staticmethod
-    def _build_modality_steps(task_id: str, fixtures: _UploadedFixtures, deploy_agent_id: str):
+    def _build_modality_steps(task_id: str, fixtures: _UploadedFixtures, after: list[str]):
         """Build modality probe `PromptAgentTaskStep`s and the matching grading list.
 
-        Every probe depends only on deploy-agent so they fan out in parallel
-        once the agent is deployed. Adding a new probe is one new entry in
-        MODALITY_PROBES, nothing else.
+        Every probe depends on the steps in ``after`` and fans out in parallel
+        once they end. Adding a new probe is one new entry in MODALITY_PROBES,
+        nothing else.
         """
         from agent_env.task_step import PromptAgentTaskStep
         from agent_env.task_step.task_step import TaskStepDependency
@@ -948,7 +950,7 @@ class A2AAgentValidator:
             prompt_steps.append(PromptAgentTaskStep(
                 id=f"{task_id}-{probe.prompt_id_suffix}-prompt-step",
                 version=None, parts=parts, prompt_id=prompt_id, timeout_seconds=probe.timeout_s,
-                depends_on=[TaskStepDependency(task_step_id=deploy_agent_id)],
+                depends_on=[TaskStepDependency(task_step_id=sid) for sid in after],
                 fail_task_on_error=False,
             ))
             grading_probes.append({

@@ -21,7 +21,7 @@ def store(tmp_path):
 
 def test_the_uri_probes_name_the_uploaded_fixtures(store):
     fixtures = A2AAgentValidator._upload_probe_fixtures(_AGENT, "file:///skill")
-    steps, probes = A2AAgentValidator._build_modality_steps("t", fixtures, "t-deploy-agent")
+    steps, probes = A2AAgentValidator._build_modality_steps("t", fixtures, ["t-deploy-agent"])
 
     uris = {
         probe["modality"]: part["file"]["uri"]
