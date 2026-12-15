@@ -105,6 +105,8 @@ class _Wire(httpx.AsyncBaseTransport):
         self.app = _app(atif=atif)
         self._agent = httpx.ASGITransport(app=self.app)
         self.rewrites: dict[str, Rewrite] = {}
+        #: The kinds of read answered 404, as an agent that serves none of them.
+        self.refused: set[str] = set()
         self.reads: dict[str, int] = {"task": 0, "page": 0, "cursor": 0, "prescribe": 0}
         #: Each agent-config the agent was sent, and each message, in order.
         self.sent: list[tuple[str, dict]] = []
@@ -119,6 +121,9 @@ class _Wire(httpx.AsyncBaseTransport):
         if request.url.path == "/ext/agent-config" or sent.get("method") == "message/send":
             self.sent.append((request.url.path, sent))
         kind = self._kind(request.url.path, sent)
+        if kind in self.refused:
+            self.reads[kind] += 1
+            return httpx.Response(404, json={"error": "not found"}, request=request)
         response = await self._agent.handle_async_request(request)
         if kind is None:
             return response
@@ -289,3 +294,34 @@ async def test_the_gate_runs_after_the_trajectory_check_with_the_validation_env(
     assert (gate.a2a_agent_id, gate.a2a_agent_version, gate.env_ids, gate.fail_task_on_error) == (
         "agent-x", 7, ["a2a-validation-env"], False)
     assert VerifyA2AAtifStep.from_dict(gate.to_dict()).to_dict() == gate.to_dict()
+
+
+@pytest.mark.asyncio
+async def test_cursor_reads_that_serve_nothing_fail_the_gate(monkeypatch, tmp_path):
+    """A card that offers cursor reads is held to them: reads that never found the task hold none of its steps."""
+    gate = _Gate(monkeypatch, tmp_path)
+    gate.wire.refused.add("cursor")
+
+    gated = _gated(await gate.run())
+
+    assert not gated["passed"] and "live-cursor" in gated["rules"], gated
+    assert [(turn["cursor_reads"], turn["steps_match"]) for turn in gated["turns"]] == [(0, False), (0, False)]
+    assert gate.wire.reads["cursor"] > 0
+
+
+@pytest.mark.asyncio
+async def test_a_gate_that_cant_run_is_recorded_failed_for_an_agent_that_lists_atif(monkeypatch, tmp_path):
+    gate = _Gate(monkeypatch, tmp_path)
+
+    async def deploy(step, context):
+        raise RuntimeError("the sandbox didn't start")
+
+    monkeypatch.setattr(VerifyA2AAtifStep, "_deploy", deploy)
+
+    gated = _gated(await gate.run())
+
+    assert gated == {"passed": False, "rules": ["error"],
+                     "problems": ["the gate couldn't run: RuntimeError(\"the sandbox didn't start\")"], "turns": []}
+    assert gate.metadata["validated_a2a_extensions"][A2AAgent.EXT_TRAJECTORY]["formats"][ATIF] == {
+        "supported": False, "rules": ["error"]}
+

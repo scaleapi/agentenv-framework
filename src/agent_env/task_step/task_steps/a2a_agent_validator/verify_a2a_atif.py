@@ -101,8 +101,12 @@ class VerifyA2AAtifStep(TaskStep):
         offered = TrajectoryFormats.of(A2AAgent.find_extension(main.a2a_card or {}, A2AAgent.EXT_TRAJECTORY))
         if ATIF not in offered.formats:
             return context
-        agent = await self._deploy(context)
-        result = await self._gate(context, agent)
+        try:
+            result = await self._gate(context, await self._deploy(context))
+        except Exception as exc:  # the agent lists atif/1, so a gate that can't run is a gate it fails
+            logger.exception("atif/1 gate couldn't run")
+            result = {"passed": False, "rules": ["error"], "problems": [f"the gate couldn't run: {exc!r}"[:600]],
+                      "turns": []}
         context.metadata.setdefault("verifications", {})[VERIFICATION] = result
         stored = A2AAgent.get(self.a2a_agent_id, self.a2a_agent_version)
         extensions = stored.metadata.get("validated_a2a_extensions", {})
@@ -170,9 +174,10 @@ class VerifyA2AAtifStep(TaskStep):
         async def keep(batch: TrajectoryBatch) -> None:
             batches.append(batch)
 
+        endpoint = live_trajectory_endpoint(card, a2a_url)
+
         def sent(task_id: str) -> None:
             readers.append(asyncio.create_task(self._read_pages(a2a_url, card, agent, conversation, stop, pages)))
-            endpoint = live_trajectory_endpoint(card, a2a_url)
             if endpoint is not None:
                 readers.append(asyncio.create_task(follow_trajectory(
                     endpoint, task_id, keep, poll_interval_seconds=self.poll_interval_seconds, stop=stop,
@@ -185,12 +190,15 @@ class VerifyA2AAtifStep(TaskStep):
                                        poll_interval_seconds=self.poll_interval_seconds, on_sent=sent)
         finally:
             stop.set()
+            late: set[asyncio.Task] = set()
             if readers:
                 _, late = await asyncio.wait(readers, timeout=_SETTLE_SECONDS)
                 for reader in late:
                     reader.cancel()
         failed_reads = [f"turn {index}'s live reads failed: {reader.exception()!r}" for reader in readers
-                        if reader.done() and not reader.cancelled() and reader.exception() is not None]
+                        if reader not in late and reader.exception() is not None]
+        if late:
+            failed_reads.append(f"turn {index}'s live reads didn't finish within {_SETTLE_SECONDS}s of its end")
         state = (turn.task.get("status") or {}).get("state")
         record = TurnTrajectory(format=None)
         copies.turn(index, turn.task_id, f"atif-gate-{index}", record, native=_no_native)
@@ -212,7 +220,7 @@ class VerifyA2AAtifStep(TaskStep):
             live = sorted({finding.rule for finding in found})
             problems += [f"turn {index}'s live pages: {finding}" for finding in found]
             rules += live
-            if batches:
+            if endpoint is not None:  # cursor reads that served nothing hold none of the task's steps
                 steps_match = _held_in(_followed(batches), final, turn.task_id)
                 if not steps_match:
                     problems.append(f"turn {index}'s cursor reads don't hold its copy's steps")
