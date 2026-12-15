@@ -1020,9 +1020,9 @@ class _SdkServices:
 
     async def trajectory_convert(self, request: TrajectoryToAtifRequest | TrajectoryFromAtifRequest) -> dict[str, Any]:
         """Convert through the agent's adapter with no model, env or live conversation: a context's recorded tasks into
-        the atif/1 document a live read serves, scrubbed alike, with the media files the conversion stored; or a
-        document into a native log and the session files ``from_atif`` gives back, which the card's ``atif_session``
-        says to expect."""
+        the atif/1 document a live read serves, scrubbed with this agent's secrets, so it is the served one when this
+        agent holds the serving one's; or a document into a native log and the session files ``from_atif`` gives back,
+        which the card's ``atif_session`` says to expect."""
         adapter = self.atif_adapter
         scrub = self.secrets.scrub
         if isinstance(request, TrajectoryToAtifRequest):

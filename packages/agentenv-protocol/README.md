@@ -1904,7 +1904,11 @@ adapter instance per call and keeps nothing. It takes one of two bodies:
   schema_version, profile_version, adapter_version}`: the document `replay`
   builds, scrubbed as a live read is, so the tasks a live read served give back
   the document it served when `trajectory_id` names that document's id (with none,
-  the document has none). `media` is each file the adapter stored, base64 by
+  the document has none) and the converting agent holds the secrets the serving
+  one did, as the same agent does. The native events are raw, so a secret the
+  serving agent redacted and the converting one doesn't hold, a fresh agent's say,
+  stays in what they carry, and a final answer holding it may add the closing step
+  the live run left out. `media` is each file the adapter stored, base64 by
   path; a file the turn context names was stored live and isn't sent again.
 - `{document}` converts an ATIF document back through the adapter's `from_atif`.
   It answers `{log, session, adapter_version}`: the native log and, base64 by
