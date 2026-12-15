@@ -108,6 +108,14 @@ def _where(step: Optional[str], failed_steps: Sequence[Any], grades: Mapping[str
     return f" at step {step!r}: {_one_line(reason)}" if reason else f" at step {step!r}"
 
 
+def full_error(step: Optional[str], failed_steps: Sequence[Any]) -> Optional[str]:
+    """The whole error of the failure at ``step`` when the run's line cut it to one line, else None."""
+    failure = next((entry for entry in reversed(failed_steps) if isinstance(entry, Mapping)
+                    and entry.get("step_id") == step and not entry.get("retried")), None) if step else None
+    error = str(failure.get("error")) if failure is not None else ""
+    return error.rstrip() if error and _one_line(error) != error.strip() else None
+
+
 def _one_line(error: Any) -> str:
     """An error as one line: its first line and, when it has more, its last, which is where a traceback names what
     was raised; at most ``_ERROR_CHARS``."""

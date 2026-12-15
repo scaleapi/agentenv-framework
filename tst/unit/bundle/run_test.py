@@ -79,6 +79,13 @@ class _Failing(_Scored):
         raise RuntimeError("boom")
 
 
+class _FailsAtLength(_Scored):
+    type = "fails_at_length_run_test"
+
+    async def execute(self, context):
+        raise RuntimeError("The env's services didn't start:\nitems exited (1):\n    ModuleNotFoundError: No module named 'x'")
+
+
 class _Cancelled(_Scored):
     type = "cancelled_run_test"
 
@@ -187,8 +194,8 @@ LAYOUT = {
 @pytest.fixture(autouse=True)
 def registries(monkeypatch):
     steps = {**Config().task_step_registry(),
-             **{cls.type: cls for cls in (_Scored, _Failing, _Cancelled, _NamesAgent, _RecordsModels, _Spends,
-                                                         _ReadsCache, _SplitGrade)}}
+             **{cls.type: cls for cls in (_Scored, _Failing, _FailsAtLength, _Cancelled, _NamesAgent, _RecordsModels,
+                                                         _Spends, _ReadsCache, _SplitGrade)}}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
     fake_plugins(monkeypatch)  # no installed package ships these classes
     monkeypatch.setattr(_Scored, "seen", [])
@@ -616,6 +623,18 @@ def test_the_cli_exits_0_when_no_run_failed_even_if_one_scored_below_1(bundle_di
 
     assert result.exit_code == 0, result.output
     assert "tasks/b.json v1: below threshold" in result.output
+
+
+def test_the_cli_keeps_each_run_to_one_line_and_prints_an_error_it_cut_after_the_summary(bundle_dir, quiet_logs):
+    (bundle_dir / "tasks/loud.json").write_text(json.dumps([{"id": "env", "type": "fails_at_length_run_test"}]))
+
+    result = CliRunner().invoke(cli, ["run", str(bundle_dir), "--task", "loud"])
+
+    line = next(line for line in result.output.splitlines() if line.startswith("  tasks/loud.json v1: "))
+    assert ("ungraded: task_error (the task's own step failed; fix the task) at step 'env': RuntimeError: The env's "
+            "services didn't start: … ModuleNotFoundError: No module named 'x'") in line
+    assert result.output.endswith("tasks/loud.json at step 'env':\nThe env's services didn't start:\nitems exited (1):\n"
+                                  "    ModuleNotFoundError: No module named 'x'\n"), result.output
 
 
 def test_the_cli_prints_an_unknown_sandbox_as_one_line(bundle_dir, quiet_logs):

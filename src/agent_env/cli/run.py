@@ -15,7 +15,7 @@ from agent_env.bundle.hub import SOURCE_KEY, HubSource
 from agent_env.bundle.installed import InstalledBundle, checked, installed_bundles, locate_bundle, run_name
 from agent_env.bundle.plan import NotInStore
 from agent_env.bundle.requires import UnmetRequirements
-from agent_env.cli.result_line import describe, headline_of
+from agent_env.cli.result_line import describe, full_error, headline_of
 from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
 from agent_env.cli._install_prompt import offer_to_install
 from agent_env.cli.teardown_output import echo_finish_teardown, gone
@@ -233,6 +233,7 @@ def _summarize(result: BundleRun, verbose: bool) -> None:
                    f"--task {shlex.quote(entry.name)}")
     if sources := sources_line(summarize(entry for run in result.runs for entry in run.usage)):
         click.echo(sources)
+    _print_cut_errors(result)
     if verbose:
         _print_tracebacks(result)
 
@@ -276,6 +277,15 @@ def _report_dry_run(dry: DryRun) -> None:
     for write, step in materialization.not_preflighted:
         click.echo(f"  {dry.path(write.source.entry)}: step {step.id!r} ({step.type})")
     click.echo(_DRY_RUN)
+
+
+def _print_cut_errors(result: BundleRun) -> None:
+    """The whole error behind each run whose line cut it to one line, such as a deploy's services' own output."""
+    for run in result.runs:
+        decision = run.decision if run.started else None
+        if decision is not None and (error := full_error(decision.cause_step, run.failed_steps)):
+            click.echo(f"\n{result.path(run.entry)} at step {decision.cause_step!r}:")
+            click.echo(error)
 
 
 def _print_tracebacks(result: BundleRun) -> None:

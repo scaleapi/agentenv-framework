@@ -1,7 +1,7 @@
 """The line agent-env run, task run and eval run print for how a run ended, from its result."""
 import types
 
-from agent_env.cli.result_line import describe, headline_of, stood, stored
+from agent_env.cli.result_line import describe, full_error, headline_of, stood, stored
 from agent_env.eval.headline import TaskHeadline
 from agent_env.task import Task
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
@@ -147,4 +147,10 @@ def test_each_ungraded_cause_says_what_it_asks_of_the_reader():
         assert describe("ungraded", cause, None, [], {}, {}, TESTS, []).startswith(f"ungraded: {cause} (")
     assert describe("below_threshold", "agent_error", "solve", [], {"check": 0.0}, {}, TaskHeadline("check"),
                     [failure("solve")]) == "below threshold (check: 0); agent_error at step 'solve': RuntimeError: boom"
+
+
+def test_the_whole_error_is_kept_for_a_line_that_cut_it():
+    long = "The env's services didn't start:\nitems exited (1):\n    ModuleNotFoundError: No module named 'psycopg'"
+    assert full_error("env", [failure("env", "earlier", "RuntimeError"), failure("env", long)]) == long
+    assert full_error("env", [failure("env", "one line")]) is None and full_error(None, [failure("env", long)]) is None
 
