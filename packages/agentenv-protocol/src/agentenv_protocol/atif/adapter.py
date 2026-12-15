@@ -121,8 +121,8 @@ def atif_adapter(*, native_format: str, version: str, input_includes_cache: bool
     ``input_includes_cache`` says whether the native input token count already includes cache reads and writes
     (None when the native reports no usage); the builder uses it to write ATIF's ``prompt_tokens``, which include them.
     ``tested_with`` names the native producer versions its recorded fixtures come from. ``session`` says whether its
-    ``from_atif`` gives back a session's files, so a document can seed the agent's session; the card says so, and a
-    conversion whose result disagrees fails."""
+    ``from_atif`` gives back a session's files, so a document can seed the agent's session; the card says so, and the
+    adapter kit checks it does (``kit-session``)."""
     if not isinstance(native_format, str) or not NATIVE_FORMAT.match(native_format):
         raise AtifError(f"native_format {native_format!r} isn't <name>/<version>")
     if native_format.startswith("atif/"):

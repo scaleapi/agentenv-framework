@@ -74,6 +74,15 @@ class Quotes(Hooks):
         raise ValueError(f"can't take {record['text']!r}")
 
 
+@atif_adapter(native_format=NATIVE, version="0.7.0", input_includes_cache=False)
+class Unfinished(Hooks):
+    """Has a record its handler doesn't take yet, and no ``from_atif``."""
+
+    @native(type="todo")
+    def todo(self, record: dict[str, Any], turn: Any) -> None:
+        raise NotImplementedError("todo records aren't converted yet")
+
+
 def _params(client: TestClient) -> dict[str, Any]:
     card = client.get("/.well-known/agent-card.json").json()
     [trajectory] = [ext for ext in card["capabilities"]["extensions"] if ext["uri"] == TRAJECTORY_V1.uri]
@@ -200,6 +209,18 @@ def test_an_adapter_without_from_atif_says_so() -> None:
     assert answer.status_code == 400
     assert answer.json()["error"]["code"] == "from_atif_unsupported"
     assert answer.json()["error"]["message"] == "Hooks doesn't convert ATIF back to its native format"
+
+
+def test_a_handler_not_implemented_fails_the_conversion_and_only_from_atif_is_unsupported() -> None:
+    with _serving(_toy(atif=Unfinished)) as client:
+        recorded = _recorded(client, _play(client, "work t1"))
+        recorded[0]["native"].append({"type": "todo"})
+        tasks = _convert(client, tasks=recorded)
+        document = _convert(client, document={"steps": []})
+    assert tasks.status_code == 422 and tasks.json()["error"] == {
+        "code": "conversion_failed", "retryable": False, "applied": "no",
+        "message": "Unfinished couldn't convert the tasks: NotImplementedError: todo records aren't converted yet"}
+    assert document.status_code == 400 and document.json()["error"]["code"] == "from_atif_unsupported"
 
 
 def test_records_the_adapter_cant_take_fail_the_conversion_not_the_agent() -> None:

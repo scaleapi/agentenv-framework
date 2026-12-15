@@ -1900,7 +1900,8 @@ adapter instance per call and keeps nothing. It takes one of two bodies:
 
 - `{tasks, trajectory_id}` converts a context's recorded tasks, in order, each
   `{turn, native, aux}`: its `turn_context`, its native events and its `aux` log,
-  as the task's final reads serve them. It answers `{trajectory, media,
+  as the task's final reads serve them. A task that logged no native event has
+  no native read (404), so its `native` is `[]`. It answers `{trajectory, media,
   schema_version, profile_version, adapter_version}`: the document `replay`
   builds, scrubbed as a live read is, so the tasks a live read served give back
   the document it served when `trajectory_id` names that document's id (with none,

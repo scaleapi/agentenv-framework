@@ -58,9 +58,9 @@ to native exactly.
   after it until the result or the sub-agent's step comes, or the task ends. Everything a reader is served is a prefix
   of every later read, and every reference it is served resolves.
 - The final response is written once. When the task's last agent step already holds the same text, as the reader is
-  served both (secrets redacted alike), nothing is added; otherwise one step is appended, `source: agent` and `llm_call_count` 0. The task's terminal state goes on the task's
-  last step, which closes only when the task ends, so it is never served before the state is known, and so does the
-  task's error, unless the adapter wrote one there.
+  served both (secrets redacted alike), nothing is added; otherwise one step is appended, `source: agent` and
+  `llm_call_count` 0. The task's terminal state goes on the task's last step, which closes only when the task ends, so
+  it is never served before the state is known, and so does the task's error, unless the adapter wrote one there.
 - A2A DataParts: what the conversation says is text, and what describes the run is profile. An inbound DataPart is a
   text part holding its compact JSON, and so is a final response's `structured_output`, the task's answer. The final
   response's other DataParts, a harness's diagnostics, go in its last step's `data`. The SDK's own usage and error

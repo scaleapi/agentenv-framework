@@ -246,7 +246,7 @@ class TrajectoryPrescribeResponse(ExtensionResponse):
     formats: list[str]
 
 
-class ConvertTask(ExtensionRequest):
+class TrajectoryConvertTask(ExtensionRequest):
     """One task of a context to convert, as the agent recorded it: its turn context and how it ended, in an atif/1 task
     read's ``turn_context`` form; its native records in order; and its aux log, each record placed by the native records
     fed before it."""
@@ -260,7 +260,7 @@ class TrajectoryToAtifRequest(ExtensionRequest):
     """A context's tasks, from its first, run through the agent's adapter with a fresh instance into one atif/1
     document; ``trajectory_id`` names it, as the agent named the copy it served."""
 
-    tasks: list[ConvertTask] = Field(min_length=1)
+    tasks: list[TrajectoryConvertTask] = Field(min_length=1)
     trajectory_id: str | None = Field(default=None, min_length=1)
 
 

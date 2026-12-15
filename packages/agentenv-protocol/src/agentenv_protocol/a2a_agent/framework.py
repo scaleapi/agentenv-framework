@@ -1030,14 +1030,14 @@ class _SdkServices:
             with _conversion(adapter, "tasks", scrub):
                 tasks = [RecordedTask.from_served(task.turn, task.native, task.aux) for task in request.tasks]
                 document = await asyncio.to_thread(replay, adapter, tasks, media=media.setdefault,
-                                                   trajectory_id=request.trajectory_id, scrub=scrub)
+                                                   trajectory_id=request.trajectory_id, compare_as=scrub)
             return TrajectoryToAtifResponse(
                 trajectory=scrub(document),
                 media={path: base64.b64encode(data).decode() for path, data in media.items()},
                 schema_version=ATIF_SCHEMA_VERSION, profile_version=ATIF_PROFILE_VERSION,
                 adapter_version=adapter.spec.version,
             ).model_dump(mode="json")
-        with _conversion(adapter, "document", scrub):
+        with _conversion(adapter, "document", scrub, unsupported="from_atif_unsupported"):
             native = await asyncio.to_thread(adapter.from_atif, request.document)
         return TrajectoryFromAtifResponse(
             log=list(native.log), adapter_version=adapter.spec.version,
@@ -1816,13 +1816,18 @@ def _to_a2a_parts_collection(parts: Iterable[Any]) -> list[Any]:
 
 
 @contextmanager
-def _conversion(adapter: type, what: str, scrub: Callable[[str], str]) -> Iterator[None]:
+def _conversion(adapter: type, what: str, scrub: Callable[[str], str], *,
+                unsupported: str | None = None) -> Iterator[None]:
     """An adapter's error converting a caller's records is the caller's to see, as the live copy records it, with the
-    secrets it may quote from them left out."""
+    secrets it may quote from them left out. ``unsupported`` is the code a ``NotImplementedError`` answers with, for
+    a conversion the adapter may not implement; elsewhere it failed like any other error."""
     try:
         yield
     except NotImplementedError as exc:
-        raise AgentEnvError("from_atif_unsupported", scrub(str(exc))) from exc
+        if unsupported is None:
+            raise AgentEnvError("conversion_failed", scrub(f"{adapter.__name__} couldn't convert the {what}: "
+                                                          f"{type(exc).__name__}: {exc}"), status=422) from exc
+        raise AgentEnvError(unsupported, scrub(str(exc))) from exc
     except Exception as exc:
         raise AgentEnvError("conversion_failed", scrub(f"{adapter.__name__} couldn't convert the {what}: "
                                                       f"{type(exc).__name__}: {exc}"), status=422) from exc
