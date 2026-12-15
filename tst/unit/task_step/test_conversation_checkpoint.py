@@ -5,6 +5,7 @@ can't put back as it was, it refuses."""
 
 from __future__ import annotations
 
+import copy
 import importlib
 import io
 import json
@@ -961,3 +962,245 @@ def test_a_checkpoint_pins_the_env_and_agent_versions_the_run_read_at_their_late
         reads.add(Read(EntityKind.AGENT, "bundled", None, 1, alias=True))
         assert cp.run_pins() == {"agent": {"claude-code-cli": 61}, "env": {"default-db": 4}}
     assert cp.run_pins() == {}
+
+
+# ---- a resume onto another version of the task ---------------------------------------------------------------------
+# A hook that gives the user sim a scripted line after each agent turn, as the milestone gates do: the line of the
+# next milestone, in a note only the sim reads, and records what it gave.
+_LINES_HOOK = """
+async def post_turn(turn, params):
+    given = len(turn.records())
+    lines = params["milestones"]
+    if given >= len(lines):
+        return None
+    note = "Send this line word for word: " + lines[given]["line"]
+    answer = await turn.ask_user(note=note)
+    turn.record({"gave": given, "note": note})
+    return answer
+"""
+_V1_LINES = [{"id": "m1", "line": "Now book the hotel near the station"},
+             {"id": "m2", "line": "Cancel every booking my mother made under her old card"},
+             {"id": "m3", "line": "Send me the itinerary"}]
+_V2_LINES = [_V1_LINES[0], {**_V1_LINES[1], "line": "Please move my mother's bookings onto her new card"},
+             _V1_LINES[2]]
+# What a solver's provider answers when its safety filter refuses a message.
+_REFUSED = ("failed", [{"kind": "data", "data": {"error_type": "api_error", "error_message": "refused by policy"}}])
+
+
+def _lines_step(lines: list[dict], turns: int = 6) -> PromptAgentTaskStep:
+    FileArtifact.put_bytes("lines-hook", description="scripted lines", filename="hook.py",
+                           content=textwrap.dedent(_LINES_HOOK).encode())
+    return PromptAgentTaskStep(id="talk", version=None, prompt=PROMPT, prompt_id="talk-prompt", agent_name="solver",
+                               user_agent_name="hannah", model="model-a", poll_interval_seconds=0,
+                               max_conversation_turns=turns,
+                               post_turn_hooks=[{"file_artifact_id": "lines-hook",
+                                                 "params": {"milestones": copy.deepcopy(lines)}}])
+
+
+async def _refused_run(monkeypatch) -> TaskStepContext:
+    """Version 1's run: the agent answers twice; the hook gives the sim the first line, then the second, which the
+    agent's provider refuses on turn 3. A checkpoint is written after turns 1 and 2."""
+    global _PEERS
+    _PEERS = Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two"), _REFUSED],
+                                 USER: [said("reply", _V1_LINES[0]["line"]), said("reply", _V1_LINES[1]["line"])]})
+    Sessions(monkeypatch)
+    ctx = await _configurable_context(monkeypatch)
+    ctx.metadata["task_version"] = 1
+    ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0}
+    with pytest.raises(RuntimeError, match="A2A task failed"):
+        await _lines_step(_V1_LINES).execute(ctx)
+    return ctx
+
+
+def _line_changes() -> list[dict]:
+    lines, grading, refused = cp.task_changes(_task_dict(_V1_LINES, 1), _task_dict(_V2_LINES, 2), "talk", {"rubric"})
+    assert (grading, refused) == ([], [])
+    return lines
+
+
+def _task_dict(lines: list[dict], version: int, **talk) -> dict:
+    return {"id": "t", "type": "task", "version": version, "steps": [
+        {"id": "env", "type": "deploy_env", "version": None, "env_id": "py9"},
+        {"id": "talk", "type": "prompt_agent", "version": None, "prompt": PROMPT, "agent_name": "solver",
+         "post_turn_hooks": [{"file_artifact_id": "lines-hook", "file_artifact_version": 1,
+                              "params": {"role": "admin", "milestones": copy.deepcopy(lines)}}], **talk},
+        {"id": "rubric", "type": "rubrics_verifier", "version": None, "rubric": [{"criterion": "booked", "weight": 1}]}]}
+
+
+def test_a_new_version_that_rewords_only_hook_lines_and_the_grading_after_the_conversation_is_resumable():
+    lines, grading, refused = cp.task_changes(_task_dict(_V1_LINES, 1), _task_dict(_V2_LINES, 2), "talk", {"rubric"})
+    assert refused == [] and grading == []
+    assert lines == [{"step_id": "talk", "path": "post_turn_hooks[0].params.milestones[1].line",
+                      "old": _V1_LINES[1]["line"], "new": _V2_LINES[1]["line"]}]
+    new = _task_dict(_V2_LINES, 2)
+    new["steps"][2]["rubric"][0]["weight"] = 3
+    assert cp.task_changes(_task_dict(_V1_LINES, 1), new, "talk", {"rubric"})[1:] == (
+        [{"step_id": "rubric", "paths": ["rubric[0].weight"]}], [])
+
+
+@pytest.mark.parametrize("change, refused", [
+    (lambda t: t["steps"][1].update(prompt="another opening"), "step 'talk' prompt"),
+    (lambda t: t["steps"][1].update(system_prompt="be terse"), "step 'talk' system_prompt"),
+    (lambda t: t["steps"][1]["post_turn_hooks"][0]["params"].update(role="viewer"),
+     "step 'talk' post_turn_hooks[0].params.role"),
+    (lambda t: t["steps"][1]["post_turn_hooks"][0].update(file_artifact_version=2),
+     "step 'talk' post_turn_hooks[0].file_artifact_version"),
+    (lambda t: t["steps"][1]["post_turn_hooks"][0]["params"]["milestones"].append({"id": "m4", "line": "and"}),
+     "step 'talk' post_turn_hooks[0].params.milestones"),
+    (lambda t: t["steps"][0].update(env_id="py10"), "step 'env' env_id"),
+    (lambda t: t["steps"].insert(1, {"id": "seed", "type": "load_artifact"}), "its steps"),
+    (lambda t: t.update(headline_verifiers=["rubric"]), "the task's headline_verifiers"),
+])
+def test_a_new_version_that_changes_anything_else_is_refused(change, refused):
+    new = _task_dict(_V1_LINES, 2)
+    change(new)
+    assert any(refused in r for r in cp.task_changes(_task_dict(_V1_LINES, 1), new, "talk", {"rubric"})[2])
+
+
+def test_a_verifier_before_the_conversation_or_a_step_after_it_that_isnt_one_is_refused():
+    old, new = _task_dict(_V1_LINES, 1), _task_dict(_V1_LINES, 2)
+    new["steps"][2]["rubric"][0]["weight"] = 3
+    assert cp.task_changes(old, new, "talk", set())[2] == ["step 'rubric' rubric[0].weight"]
+
+
+@pytest.mark.asyncio
+async def test_a_line_already_given_or_said_is_found_in_the_checkpoint_and_one_not_given_yet_is_not(monkeypatch):
+    dead = await _refused_run(monkeypatch)
+    after_two = _checkpoint(dead)
+    after_one = cp.read_json(cp.earlier_in_run(after_two)[0])
+    assert (after_two["turn"], after_one["turn"]) == (2, 1)
+    lines = _line_changes()
+    # After turn 2 the hook gave the second line and the sim answered with it: it waits as the next message.
+    assert cp.said_lines(after_two, lines) == lines
+    assert after_two["state"]["next_parts"] == text(_V1_LINES[1]["line"])
+    # After turn 1 nothing held it yet: the first line went out, the second wasn't given.
+    assert cp.said_lines(after_one, lines) == []
+    # The match is the milestone gates': case, punctuation and spacing aside.
+    assert cp.said_lines(after_two, [{**lines[0], "old": "CANCEL every booking, my mother made"}])
+
+
+@pytest.mark.asyncio
+async def test_a_resume_under_a_version_rewording_a_line_not_given_yet_gives_the_sim_the_new_line_with_its_context(
+        monkeypatch):
+    dead = await _refused_run(monkeypatch)
+    earlier = cp.earlier_in_run(_checkpoint(dead))[0]
+    record = cp.read_json(earlier)
+    conversation = dead.metadata["a2a_conversations"]["talk"]
+    _PEERS.replies = {AGENT: [text("draft two again"), text("moved them"), text("here it is")],
+                      USER: [said("reply", _V2_LINES[1]["line"]), said("done", "thanks")]}
+    _PEERS.raw.clear()
+    sessions = Sessions(monkeypatch)
+    ctx = await _configurable_context(monkeypatch)
+    ctx.instance_id = "ti-2"
+    ctx.metadata["task_version"] = 2
+    ctx.metadata["user_overrides"] = {cp.INTERVAL_OVERRIDE: 0}
+    ctx.metadata[cp.RESUME_KEY] = {"checkpoint_url": earlier, "step_id": "talk", "turn": 1, "segment": 1,
+                                   "env_changes": {}, "task_changes": {"from_version": 1, "to_version": 2,
+                                                                       "lines": _line_changes(), "grading": []}}
+
+    result = await _lines_step(_V2_LINES).execute(ctx)
+
+    # The user sim's session comes back as it stood after turn 1, and its next read is asked in that session.
+    resumed_conversation = ctx.metadata["a2a_conversations"]["talk"]
+    assert ("hannah", resumed_conversation) in sessions.loaded
+    to_sim = [body["params"]["message"] for _, url, body, _ in _PEERS.raw
+              if body and body.get("method") == "message/send" and url == f"{USER}/a2a"]
+    assert to_sim[0]["contextId"] == resumed_conversation
+    # It is shown the agent's new answer with the note giving version 2's line, and never version 1's.
+    shown = to_sim[0]["parts"][0]["text"]
+    assert "draft two again" in shown and _V2_LINES[1]["line"] in shown and _V1_LINES[1]["line"] not in shown
+    # Its reads go on from the checkpoint's: the first (answered with the first line), then this one.
+    reads = ctx.metadata["user_sim_reads"]["talk"]
+    assert [r["turn"] for r in reads][:2] == [1, 2] and reads[0]["message"] == _V1_LINES[0]["line"]
+    assert record["state"]["built_in_user_sim"]["history"][0]["answer"]["message"] == _V1_LINES[0]["line"]
+    # The agent gets the message the checkpoint was about to send, then the new line; the old one never reaches it.
+    to_agent = [body["params"]["message"]["parts"] for _, url, body, _ in _PEERS.raw
+                if body and body.get("method") == "message/send" and url == f"{AGENT}/a2a"]
+    assert to_agent[:2] == [text(_V1_LINES[0]["line"]), text(_V2_LINES[1]["line"])]
+    response = result.prompt_responses[-1]
+    assert response.source_agent_per_turn_prompt_parts[:3] == [
+        None, text(_V1_LINES[0]["line"]), text(_V2_LINES[1]["line"])]
+    stored = conversation_store.get_conversation(resumed_conversation)
+    assert not any(_V1_LINES[1]["line"] in json.dumps(m["parts"]) for m in stored["messages"])
+    assert conversation_store.get_conversation(conversation) is not None
+    # The hook goes on from its records: it gave line 0 before the checkpoint, then line 1 in version 2's words.
+    assert [(r["gave"], r["turn"]) for r in ctx.metadata["post_turn_hooks"]["talk"]][:2] == [(0, 1), (1, 2)]
+    assert _V2_LINES[1]["line"] in ctx.metadata["post_turn_hooks"]["talk"][1]["note"]
+    assert ctx.metadata[cp.RESUMED_KEY]["talk"][-1]["task_changes"]["lines"] == _line_changes()
+
+
+@pytest.mark.asyncio
+async def test_the_step_refuses_another_version_unchecked_or_one_rewording_a_line_the_checkpoint_gave(monkeypatch):
+    dead = await _refused_run(monkeypatch)
+    latest = dead.metadata[cp.CHECKPOINTS_KEY]["talk"]["object_url"]
+    changes = {"from_version": 1, "to_version": 2, "lines": _line_changes(), "grading": []}
+    for url, task_changes, why in (
+            (latest, None, "which no resume checked the changes of"),
+            (latest, {**changes, "from_version": 7}, "which no resume checked the changes of"),
+            (latest, changes, r"already gave the user sim the line\(s\) version 2 rewords "
+                              r"\(post_turn_hooks\[0\].params.milestones\[1\].line\)"),
+            (cp.earlier_in_run(_checkpoint(dead))[0], {**changes, "lines": [{**changes["lines"][0], "new": "x"}]},
+             "isn't the text version 2 was checked with")):
+        Sessions(monkeypatch)
+        ctx = await _configurable_context(monkeypatch)
+        ctx.metadata["task_version"] = 2
+        ctx.metadata[cp.RESUME_KEY] = {"checkpoint_url": url, "step_id": "talk", "turn": 1, "segment": 1,
+                                       "env_changes": {}, **({"task_changes": task_changes} if task_changes else {})}
+        _PEERS.raw.clear()
+        with pytest.raises(StepContextError, match=why):
+            await _lines_step(_V2_LINES).execute(ctx)
+        assert not [b for _, _, b, _ in _PEERS.raw if b and b.get("method") == "message/send"]
+
+
+@pytest.mark.asyncio
+async def test_task_run_resumes_under_a_version_rewording_an_ungiven_line_from_the_latest_checkpoint_before_it(
+        monkeypatch):
+    from agent_env.task.task import Task
+
+    dead = await _refused_run(monkeypatch)
+    latest = dead.metadata[cp.CHECKPOINTS_KEY]["talk"]["object_url"]
+    stored = {(task.get("version")): task for task in (_task_dict(_V1_LINES, 1), _task_dict(_V2_LINES, 2))}
+    rubric_changed = _task_dict(_V2_LINES, 3)
+    rubric_changed["steps"][2]["rubric"][0]["weight"] = 5
+    stored[3] = rubric_changed
+    prompt_changed = _task_dict(_V2_LINES, 4, prompt="another opening")
+    stored[4] = prompt_changed
+    first_line_changed = _task_dict([{**_V1_LINES[0], "line": "Book a hotel by the station"}, *_V1_LINES[1:]], 5)
+    stored[5] = first_line_changed
+
+    class _Step(SimpleNamespace):
+        pass
+
+    def get(task_id, version=None):
+        data = stored[version]
+        steps = [_Step(id=s["id"], type=s["type"]) for s in data["steps"]]
+        return SimpleNamespace(id=task_id, version=version, steps=steps, to_dict=lambda: copy.deepcopy(data))
+
+    monkeypatch.setattr(Task, "get", staticmethod(get))
+    monkeypatch.setattr("agent_env.task.lint.is_verifier", lambda step: step.type == "rubrics_verifier")
+    # The record names the task as the run had it.
+    for url in (latest, *cp.earlier_in_run(_checkpoint(dead))):
+        record = cp.read_json(url)
+        record["task_id"] = "t"
+        get_config().get_object_store_at(url).put(get_config().get_object_store_at(url).get_object_key(url),
+                                                  json.dumps(record).encode(), allow_overwrite=True)
+    reference = dead.instance_id   # the run's instance id: its latest checkpoint, after turn 2, gave the line
+
+    got = run_cli._checkpoint_to_resume(reference, "t", 2, None)
+    assert got["task_version"] == 2 and got["resume"]["turn"] == 1
+    assert got["resume"]["checkpoint_url"] == cp.earlier_in_run(cp.read_json(latest))[0]
+    assert got["resume"]["task_changes"] == {"from_version": 1, "to_version": 2, "lines": _line_changes(),
+                                             "grading": []}
+    # A rubric change rides along: it grades the whole conversation once it ends.
+    assert run_cli._checkpoint_to_resume(reference, "t", 3, None)["resume"]["task_changes"]["grading"] == [
+        {"step_id": "rubric", "paths": ["rubric[0].weight"]}]
+    # Named by its own url, the checkpoint that gave the line is refused, not swapped for another.
+    with pytest.raises(click.ClickException, match=r"after turn 2 already gave the user sim the line\(s\)"):
+        run_cli._checkpoint_to_resume(latest, "t", 2, None)
+    with pytest.raises(click.ClickException, match="also changes: step 'talk' prompt"):
+        run_cli._checkpoint_to_resume(reference, "t", 4, None)
+    # A line every checkpoint already gave (the first, given after turn 1) can't be reworded from any of them.
+    with pytest.raises(click.ClickException, match="the run wrote none that didn't give them"):
+        run_cli._checkpoint_to_resume(reference, "t", 5, None)
+    # Without --task-version a resume still runs the checkpoint's version, unchanged.
+    assert "task_changes" not in run_cli._checkpoint_to_resume(reference, "t", None, None)["resume"]
