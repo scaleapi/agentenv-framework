@@ -566,7 +566,11 @@ class A2AAgent:
         network_policy: NetworkPolicy | None = None,
         *,
         attribution: Optional[Attribution] = None,
+        credentials: bool = True,
     ) -> DeployedA2AAgent:
+        """Deploy the agent on a sandbox of its own, or on ``sandbox``. ``credentials`` False gives it no model
+        endpoint, key or headers and no shared store credentials, whatever its metadata or env say, as a conversion
+        through its adapter needs (``offline``)."""
         from agent_env.providers.sandbox_providers.sandbox_provider import (
             build_sandbox_provider,
             get_agent_sandbox_provider,
@@ -580,11 +584,11 @@ class A2AAgent:
         provider = None if sandbox is not None else (
             build_sandbox_provider(sandbox_type) if sandbox_type else get_agent_sandbox_provider()
         )
-        resolved_env = self._with_model_credentials(env_vars or {}, config)
+        resolved_env = self._with_model_credentials(env_vars or {}, config, credentials=credentials)
         if "LITELLM_BASE_URL" in resolved_env:
             resolved_env["LITELLM_BASE_URL"] = (provider or sandbox).url_from_sandbox(resolved_env["LITELLM_BASE_URL"])
 
-        merged_env = await asyncio.to_thread(self._build_merged_env, resolved_env, a2a_port)
+        merged_env = await asyncio.to_thread(self._build_merged_env, resolved_env, a2a_port, credentials=credentials)
         # Last, so no caller's env var stands in for it: the agent's extension routes take it from here on.
         control_token = new_control_token()
         merged_env[CONTROL_TOKEN_ENV] = control_token
@@ -683,12 +687,12 @@ class A2AAgent:
         except ConfigError:
             return None
 
-    def _with_model_credentials(self, env_vars: dict[str, str], config) -> dict[str, str]:
+    def _with_model_credentials(self, env_vars: dict[str, str], config, *, credentials: bool = True) -> dict[str, str]:
         """``env_vars`` with the model endpoint, key and headers each taken from config when neither they nor
         ``default_env_vars`` set it; for an agent that takes no credentials, with none of them, whatever set them. The
         configured key goes only with the configured endpoint: an agent sent elsewhere with no key of its own is
         refused before anything starts."""
-        if not self.metadata.get(TAKES_CREDENTIALS, True):
+        if not credentials or not self.metadata.get(TAKES_CREDENTIALS, True):
             return {name: value for name, value in env_vars.items() if name not in MODEL_CREDENTIALS_ENV}
         resolved_env = dict(env_vars)
         if "LITELLM_API_KEY" not in resolved_env and "LITELLM_API_KEY" not in self.default_env_vars:
@@ -705,12 +709,16 @@ class A2AAgent:
                 resolved_env[MODEL_HEADERS_ENV] = json.dumps(headers)
         return resolved_env
 
-    def _build_merged_env(self, resolved_env: dict[str, str], a2a_port: int) -> dict[str, str]:
+    def _build_merged_env(self, resolved_env: dict[str, str], a2a_port: int, *,
+                          credentials: bool = True) -> dict[str, str]:
         merged_env = dict(self.default_env_vars)
         merged_env.update(resolved_env)
         merged_env["A2A_PORT"] = str(a2a_port)
+        if not credentials:
+            # The agent's own defaults may name a model endpoint too.
+            merged_env = {name: value for name, value in merged_env.items() if name not in MODEL_CREDENTIALS_ENV}
         shared = get_config().get_object_store().shared_credentials_env()
-        if self.metadata.get(TAKES_CREDENTIALS, True) and shared.keys().isdisjoint(merged_env):
+        if credentials and self.metadata.get(TAKES_CREDENTIALS, True) and shared.keys().isdisjoint(merged_env):
             merged_env.update(shared)
 
         merged_env.update(all_sandbox_container_env())

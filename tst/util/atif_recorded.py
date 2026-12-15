@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -98,3 +101,33 @@ def images(document: dict) -> list[dict[str, Any]]:
             for result in (step.get("observation") or {}).get("results") or ()
             for part in (result.get("content") if isinstance(result.get("content"), list) else ())
             if isinstance(part, dict) and part.get("type") == "image"]
+
+
+@dataclass(frozen=True)
+class Served:
+    """One recorded scenario as ``convert`` takes it: its tasks, each ``{turn, native, aux}`` with the aux as the agent
+    fed it, and the document the agent served live."""
+
+    scenario: str
+    tasks: list[dict[str, Any]]
+    document: dict[str, Any]
+
+
+_SERVED = """
+import json, sys
+recordings = __import__(sys.argv[1], fromlist=["RECORDINGS"]).RECORDINGS
+json.dump([{"scenario": scenario, "document": recordings.expected(scenario),
+            "tasks": [{"turn": turn["turn"], "native": turn["native"],
+                       "aux": [recordings._aux(entry) for entry in turn["aux"]]}
+                      for turn in recordings.data(scenario)["turns"]]}
+           for scenario in recordings.scenarios], sys.stdout)
+"""
+
+
+def served(agent: str) -> list[Served]:
+    """The agent's recorded scenarios (``tst/data/<agent>_atif``), read in a process of their own: its recorded tests
+    import the agent's modules by the bare names its image uses, which collide with another agent's in one process."""
+    package = agent.replace("-", "_")
+    done = subprocess.run([sys.executable, "-c", _SERVED, f"tst.unit.agents.{package}.test_{package}_atif_recorded"],
+                          cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=True)
+    return [Served(**item) for item in json.loads(done.stdout)]

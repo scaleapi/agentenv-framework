@@ -41,4 +41,4 @@ def test_the_protocol_floor_is_the_one_the_adapter_needs():
     requirements = [line for line in (AGENT_DIR / "requirements.txt").read_text().splitlines()
                     if line and not line.startswith("#")]
 
-    assert "agentenv-framework-protocol[agent]>=0.1.670" in requirements
+    assert "agentenv-framework-protocol[agent]>=0.1.709" in requirements

@@ -166,7 +166,9 @@ other with `self.register_secret(value)`, in `run` or later, and the SDK writes 
 The SDK also serves the trajectory extension's `convert` for you, running the adapter offline: recorded tasks to the
 document a live read serves, and a document back through `from_atif`. If your `from_atif` gives back the files your CLI
 resumes a session from (`Native(log, session)`), declare `@atif_adapter(..., session=True)` so the card says a document
-can seed one; that needs a protocol floor that has `session`.
+can seed one; that needs a protocol floor that has `session`. agent-env reaches `convert` through your image alone
+(`agent_env.a2a_agent.offline`), and `tst/integration/agent/atif_offline_test.py` converts each of your recorded runs
+(`tst/data/<agent>_atif`) through it, expecting the document you served live; it needs a protocol floor with `convert`.
 
 Reference: `enable(TRAJECTORY_V1, live=True, ...)`, `ClaudeCodeAgent.run` passing
 `event_callback=request.trajectory.append`, and `get_context_trajectory` / `upload_context_trajectory`. Its adapter,
