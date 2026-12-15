@@ -25,6 +25,9 @@ type Phase =
   | 'failed'
   | 'error';
 
+// How often the page reads the task's runs while one is live, and how long after they all end it reads once more.
+const POLL_MS = 5000;
+
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
@@ -133,14 +136,14 @@ export function TaskRunnerPage({
     if (!shouldPoll(resolvedTaskId, phase, allInstancesTerminal, pendingRun))
       return;
     pollInstances();
-    const interval = setInterval(pollInstances, 5000);
+    const interval = setInterval(pollInstances, POLL_MS);
     return () => clearInterval(interval);
   }, [resolvedTaskId, phase, pollInstances, allInstancesTerminal, pendingRun]);
 
   // One more poll once every run is terminal: a run's stored result lands a moment after its status does.
   useEffect(() => {
     if (!allInstancesTerminal || pendingRun) return;
-    const last = setTimeout(pollInstances, 5000);
+    const last = setTimeout(pollInstances, POLL_MS);
     return () => clearTimeout(last);
   }, [allInstancesTerminal, pendingRun, pollInstances]);
 
