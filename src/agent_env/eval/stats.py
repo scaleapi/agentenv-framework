@@ -1,6 +1,6 @@
 """The statistics behind an eval's results: the task is the unit, Student's t over per-task means, Wilson for values
-that are all 0 or 1, and pass@k and pass^k from each task's runs. Standard library only, so it runs in core and in any service that reads stored runs; a change to
-what any of these functions returns is a new STATS_VERSION."""
+that are all 0 or 1, and pass@k and pass^k from each task's runs. Standard library only, so it runs in core and in any
+service that reads stored runs; a change to what any of these functions returns is a new STATS_VERSION."""
 
 from __future__ import annotations
 
@@ -279,7 +279,7 @@ def pass_at_k(n: int, c: int, k: int) -> float:
     """Chen et al.'s unbiased pass@k for a task with `n` graded runs, `c` of them passing: the chance that at least one
     of `k` runs drawn from them without replacement passes, (C(n, k) - C(n - c, k)) / C(n, k). Computed in integers,
     so the division is the only rounding: pass@1 is exactly c / n, which Chen's floating-point product misses in most
-    cases, by as much as 64 ulps (6 of 193)."""
+    cases, often by many ulps."""
     draws = _draws(n, c, k)
     return (draws - comb(n - c, k)) / draws
 

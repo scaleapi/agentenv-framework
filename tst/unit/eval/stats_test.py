@@ -353,11 +353,15 @@ def test_pass_at_one_is_the_pass_rate_even_for_one_task():
         values = stats.per_task_values(runs, "check")
         row = stats.pass_row(values, 1)
         assert row.pass_at == row.pass_hat == stats.pass_rate(values)
-    assert stats.pass_row(stats.per_task_values(passes("a", True, False, False), "check"), 1).pass_at.basis is Basis.RUNS
+    one = stats.pass_row(stats.per_task_values(passes("a", True, False, False), "check"), 1)
+    assert one.pass_at.basis is Basis.RUNS and one.pass_at.n == 3 and one.covered == 1
 
 
 def test_a_task_with_fewer_runs_than_k_is_left_out_of_that_k_and_counted():
-    values = stats.per_task_values(passes("a", True, False, False) + passes("b", False, False) + passes("c", True, True, True), "check")
+    runs = passes("a", True, False, False) + passes("b", False, False) + passes("c", True, True, True)
+    runs += [RunValue("d", 1, RunState.UNGRADED, cause="infra_environment")] + passes("e", True, grade="other")
+    values = stats.per_task_values(runs, "check")
+    assert values.no_value == (("d", 1),) and values.tasks_without_grade == (("e", 1),)
     row = stats.pass_row(values, 3)
     assert (row.k, row.covered, row.left_out) == (3, 2, 1)
     assert row.pass_at.value == (1.0 + 1.0) / 2 and row.pass_hat.value == (0.0 + 1.0) / 2
@@ -375,9 +379,10 @@ def test_a_k_no_task_reaches_gives_no_estimate():
 def test_one_task_gives_one_value_above_k_of_one():
     row = stats.pass_row(stats.per_task_values(passes("a", True, False, False, True), "check"), 2)
     assert row.pass_at.value == 5 / 6 and row.pass_at.method is Method.NONE and row.pass_at.lo is None
+    assert row.pass_at.basis is Basis.TASKS and row.pass_at.n == 1 and row.covered == 1
 
 
-def test_pass_at_k_of_one_on_every_task_gets_wilson_over_the_task_count():
+def test_every_task_at_a_pass_at_k_of_one_gets_wilson_over_the_task_count():
     values = stats.per_task_values([run for i in range(20) for run in passes(f"t{i}", True, False, False)], "check")
     row = stats.pass_row(values, 3)
     assert row.pass_at.value == 1.0 and row.pass_at.method is Method.WILSON and row.pass_at.basis is Basis.TASKS
