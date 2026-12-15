@@ -148,30 +148,31 @@ async def test_close_removes_the_work_folder_of_a_sandbox_it_terminated_on_this_
 
 
 @pytest.mark.asyncio
-async def test_a_close_cancelled_while_its_sandbox_terminates_leaves_it_for_the_next_close(monkeypatch):
+async def test_a_close_cancelled_while_its_sandbox_terminates_finishes_tearing_down_first(monkeypatch):
     gone: list[str] = []
     monkeypatch.setattr(a2a_agent, "remove_local_work_dir", gone.append)
-    terminating, calls = asyncio.Event(), []
+    terminating, release = asyncio.Event(), asyncio.Event()
 
     class _Slow(_Local):
         async def terminate(self):
-            calls.append(len(calls))
-            if len(calls) == 1:
-                terminating.set()
-                await asyncio.Event().wait()
+            terminating.set()
+            await release.wait()
             self.terminated = True
 
+    sandbox = _Slow()
     agent = A2AAgent(id="solver", version=1,
                      docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
-    agent._sandbox, agent._owns_sandbox = _Slow(), True
+    agent._sandbox, agent._owns_sandbox = sandbox, True
     closing = asyncio.ensure_future(agent.close())
     await terminating.wait()
-    closing.cancel()
+    for _ in range(2):
+        closing.cancel()
+        await asyncio.sleep(0.01)
+    assert not closing.done() and gone == []
+    release.set()
     with pytest.raises(asyncio.CancelledError):
         await closing
-    assert agent._sandbox is not None and gone == []
-    await agent.close()
-    assert calls == [0, 1] and gone == ["sb-agent"] and agent._sandbox is None
+    assert sandbox.terminated and gone == ["sb-agent"] and agent._sandbox is None
 
 
 @pytest.mark.asyncio
@@ -194,8 +195,9 @@ async def test_a_deploy_cancelled_while_its_sandbox_is_created_closes_the_sandbo
     deploying = asyncio.ensure_future(agent.deploy(
         sandbox_type="fake", env_vars={"LITELLM_API_KEY": "k", "LITELLM_BASE_URL": "http://llm"}))
     await creating.wait()
-    deploying.cancel()
-    await asyncio.sleep(0.01)
+    for _ in range(2):
+        deploying.cancel()
+        await asyncio.sleep(0.01)
     assert not deploying.done() and not getattr(sandbox, "terminated", False)
     made.set()
     with pytest.raises(asyncio.CancelledError):

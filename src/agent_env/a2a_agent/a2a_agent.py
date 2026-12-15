@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import functools
 import json
 import logging
@@ -103,6 +102,17 @@ def _holds(store: A2AAgentStore, agent_id: str) -> bool:
     except NotFoundError:
         return False
     return True
+
+
+async def _through_cancels(task: asyncio.Future) -> bool:
+    """Wait for ``task`` to finish even as the caller is cancelled, as often as it is; whether it was."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
 
 
 @dataclass
@@ -624,8 +634,9 @@ class A2AAgent:
                 except asyncio.CancelledError:
                     # A container whose start is in flight outlives a cancel that doesn't wait for it, and its
                     # sandbox's teardown can't find it yet: wait for it, so the close below ends what it made.
-                    with contextlib.suppress(BaseException):
-                        self._sandbox = await creating
+                    await _through_cancels(creating)
+                    if not creating.cancelled() and creating.exception() is None:
+                        self._sandbox = creating.result()
                     raise
                 self._owns_sandbox = True
                 logger.info(f"Sandbox created: {self._sandbox.sandbox_id} (mode={self._sandbox.mode})")
@@ -743,19 +754,25 @@ class A2AAgent:
 
     async def close(self) -> None:
         """Terminate the sandbox this agent deployed itself on, and remove its work folder when it ran on this machine:
-        no run's teardown records it. A sandbox that won't terminate keeps its folder, so its teardown can be retried."""
+        no run's teardown records it. A sandbox that won't terminate keeps its folder, so its teardown can be retried.
+        A close that is cancelled finishes tearing down first, however often it's cancelled, and is cancelled after:
+        a teardown stopped halfway would leave the sandbox running with nothing left to end it."""
         sandbox = self._sandbox
+        self._sandbox = None
         if sandbox is None or not self._owns_sandbox:
-            self._sandbox = None
             return
+        ending = asyncio.ensure_future(self._end(sandbox))
+        if await _through_cancels(ending):
+            raise asyncio.CancelledError
+        ending.result()
+
+    @staticmethod
+    async def _end(sandbox: "Sandbox") -> None:
         try:
             await sandbox.terminate()
         except Exception as e:
             logger.warning(f"Error terminating sandbox: {e}")
-            self._sandbox = None
             return
-        # Only now, so a close cancelled while the sandbox terminates leaves it for the next close.
-        self._sandbox = None
         if sandbox.ON_THIS_MACHINE:
             try:
                 await asyncio.to_thread(remove_local_work_dir, sandbox.sandbox_id)
