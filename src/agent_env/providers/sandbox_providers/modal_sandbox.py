@@ -40,6 +40,11 @@ DEFAULT_APP_NAME = "agent-env"
 # from the env at deploy time, not import time.
 MODAL_APP_NAME_ENV_VAR = "AGENT_ENV_MODAL_APP_NAME"
 
+# An env whose container env sets this to "1" gets a Modal OIDC identity token (MODAL_IDENTITY_TOKEN, refreshed in the
+# file at MODAL_IDENTITY_TOKEN_FILE), which it exchanges for short-lived cloud credentials (an AWS role trusting
+# oidc.modal.com, for instance) instead of holding long-lived keys. Sandboxes get no token unless they ask for one.
+OIDC_IDENTITY_TOKEN_ENV_VAR = "AGENT_ENV_OIDC_IDENTITY_TOKEN"
+
 # Public: out-of-tree Modal providers (a GPU one, for instance) import it too.
 ECR_READER_SECRET_KEYS = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]
 
@@ -447,6 +452,8 @@ class ModalSandboxProvider(SandboxProvider):
         )
         if region is not None:
             create_kwargs["region"] = region
+        if (env or {}).get(OIDC_IDENTITY_TOKEN_ENV_VAR) == "1":
+            create_kwargs["include_oidc_identity_token"] = True
 
         async def create(image: modal.Image) -> modal.Sandbox:
             if self._gpu:
