@@ -25,6 +25,7 @@ import io
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import signal
@@ -36,7 +37,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1357,16 +1358,24 @@ def _file_text(raw: bytes) -> str | None:
     return text if text.strip() else None
 
 
-# What of a .docx or .xlsx (a zip of XML parts) is read: its entries, and the bytes its parts unpack to, which bound a
-# zip bomb; a workbook's columns, past which a row's cells aren't shown.
+# What of a .docx or .xlsx (a zip of XML parts) is read: its entries, the bytes its parts unpack to, which bound a zip
+# bomb, and the XML elements they parse to, which bound memory, as an element costs far more than its bytes; a
+# workbook's columns, past which a row's cells aren't shown.
 _OFFICE_MAX_ENTRIES = 10_000
 _OFFICE_MAX_XML_BYTES = 64 * 1024 * 1024
+_OFFICE_MAX_ELEMENTS = 1_000_000
 _XLSX_MAX_COLUMNS = 512
+_DOCX_CUT_NOTE = "[the rest of the document not shown]\n"
 _XLSX_CUT_NOTE = "[the rest of the workbook not shown]\n"
 
 
 class _TooBig(Exception):
-    """A part past ``_OFFICE_MAX_XML_BYTES``."""
+    """A part past ``_OFFICE_MAX_XML_BYTES``, or parts past ``_OFFICE_MAX_ELEMENTS``."""
+
+
+# A part's XML as it parses: ("start" | "end", element, the element's parent or None). Once a consumer has read an
+# element it removes it from its parent, so the tree never holds more than the element being read.
+_Events = Iterator[tuple[str, ET.Element, "ET.Element | None"]]
 
 
 def _office_text(raw: bytes) -> str | None:
@@ -1377,22 +1386,32 @@ def _office_text(raw: bytes) -> str | None:
             names = archive.namelist()
             if len(names) > _OFFICE_MAX_ENTRIES or "[Content_Types].xml" not in names:
                 return None
-            budget = [_OFFICE_MAX_XML_BYTES]
+            budget = {"bytes": _OFFICE_MAX_XML_BYTES, "elements": _OFFICE_MAX_ELEMENTS}
 
-            def part(name: str) -> bytes | None:
+            def events(name: str) -> _Events:
                 if name not in names:
-                    return None
+                    return
                 with archive.open(name) as member:
-                    data = member.read(budget[0] + 1)
-                if len(data) > budget[0]:
+                    data = member.read(budget["bytes"] + 1)
+                if len(data) > budget["bytes"]:
                     raise _TooBig(name)
-                budget[0] -= len(data)
-                return data
+                budget["bytes"] -= len(data)
+                stack: list[ET.Element] = []
+                for event, el in ET.iterparse(io.BytesIO(data), events=("start", "end")):
+                    if event == "start":
+                        budget["elements"] -= 1
+                        if budget["elements"] < 0:
+                            raise _TooBig(name)
+                        stack.append(el)
+                        yield event, el, stack[-2] if len(stack) > 1 else None
+                    else:
+                        stack.pop()
+                        yield event, el, stack[-1] if stack else None
 
             if "word/document.xml" in names:
-                text = _docx_text(part("word/document.xml"))
+                text = _docx_text(events("word/document.xml"))
             elif "xl/workbook.xml" in names:
-                text = _xlsx_text(part, names)
+                text = _xlsx_text(events, names)
             else:
                 return None
     except (zipfile.BadZipFile, zipfile.LargeZipFile, ET.ParseError, _TooBig, OSError, EOFError, RuntimeError,
@@ -1406,57 +1425,84 @@ def _local(tag) -> str:
     return tag.rpartition("}")[2] if isinstance(tag, str) else ""
 
 
-def _docx_text(document: bytes) -> str:
-    """``word/document.xml``'s body: a line per paragraph, a table's rows as cells joined by `` | ``. Headers,
-    footers, notes and comments, in other parts, are left out."""
-    body = next((el for el in ET.fromstring(document) if _local(el.tag) == "body"), None)
-    lines: list[str] = []
+def _drop(el: ET.Element, parent: ET.Element | None) -> None:
+    """``el``, read, out of the tree."""
+    if parent is not None:
+        parent.remove(el)
 
-    def paragraph(p) -> str:
-        out = []
-        for el in p.iter():
-            name = _local(el.tag)
-            if name == "t" and el.text:
-                out.append(el.text)
-            elif name == "tab":
-                out.append("\t")
-            elif name in ("br", "cr"):
-                out.append("\n")
-        return "".join(out)
 
-    def block(el) -> None:
+def _cut(out: io.StringIO, note: str) -> str | None:
+    """``out``'s text cut at a line's end and ``note`` added, once it's past the room ``_TOOL_FILE_TEXT_LIMIT`` leaves
+    the note, so _text_files' own cut never drops it; None while there's room."""
+    if out.tell() <= _TOOL_FILE_TEXT_LIMIT - len(note):
+        return None
+    text = out.getvalue()[:_TOOL_FILE_TEXT_LIMIT - len(note)]
+    return text[:text.rfind("\n") + 1] + note
+
+
+def _paragraph(p: ET.Element) -> str:
+    out = []
+    for el in p.iter():
         name = _local(el.tag)
-        if name == "p":
-            lines.append(paragraph(el))
+        if name == "t" and el.text:
+            out.append(el.text)
+        elif name == "tab":
+            out.append("\t")
+        elif name in ("br", "cr"):
+            out.append("\n")
+    return "".join(out)
+
+
+def _docx_text(events: _Events) -> str:
+    """``word/document.xml``'s body, read as it parses: a line per paragraph, a table's rows as cells joined by
+    `` | `` (a table within a cell as its text). Headers, footers, notes and comments, in other parts, are left out.
+    Stops once the text is past ``_TOOL_FILE_TEXT_LIMIT``, saying so."""
+    out = io.StringIO()
+    tables = 0
+    for event, el, parent in events:
+        name = _local(el.tag)
+        if event == "start":
+            tables += name == "tbl"
+            continue
+        if name == "p" and not tables:
+            out.write(_paragraph(el) + "\n")
+            _drop(el, parent)
+        elif name == "tr" and tables == 1:
+            cells = [" ".join(_paragraph(p) for p in cell.iter() if _local(p.tag) == "p").strip()
+                     for cell in el if _local(cell.tag) == "tc"]
+            out.write(" | ".join(cells) + "\n")
+            _drop(el, parent)
         elif name == "tbl":
-            for row in (r for r in el if _local(r.tag) == "tr"):
-                cells = [" ".join(paragraph(p) for p in cell.iter() if _local(p.tag) == "p").strip()
-                         for cell in row if _local(cell.tag) == "tc"]
-                lines.append(" | ".join(cells))
-        else:  # a content control (sdt) or its content: blocks within it
-            for child in el:
-                block(child)
-
-    for el in body if body is not None else []:
-        block(el)
-    return "\n".join(lines)
+            tables -= 1
+            if not tables:
+                _drop(el, parent)
+        else:
+            continue
+        if (cut := _cut(out, _DOCX_CUT_NOTE)) is not None:
+            return cut
+    return out.getvalue().removesuffix("\n")
 
 
-def _xlsx_text(part: Callable[[str], bytes | None], names: list[str]) -> str:
+def _xlsx_text(events: Callable[[str], _Events], names: list[str]) -> str:
     """Each worksheet, by its name, as CSV: a formula's cell as its cached value, a date as Excel's serial number
     (its format, in styles.xml, isn't read). Stops once the text is past ``_TOOL_FILE_TEXT_LIMIT``, saying so."""
     shared: list[str] = []
-    if strings := part("xl/sharedStrings.xml"):
-        shared = [_string_text(si) for si in ET.fromstring(strings)]
+    for event, el, parent in events("xl/sharedStrings.xml"):
+        if event == "end" and _local(el.tag) == "si":
+            shared.append(_string_text(el))
+            _drop(el, parent)
     targets = {}
-    if rels := part("xl/_rels/workbook.xml.rels"):
-        for rel in ET.fromstring(rels):
-            target = rel.get("Target", "")
-            targets[rel.get("Id")] = target.lstrip("/") if target.startswith("/") else "xl/" + target
+    for event, el, _ in events("xl/_rels/workbook.xml.rels"):
+        if event == "end" and _local(el.tag) == "Relationship":
+            target = el.get("Target", "")
+            # A target is relative to xl/, where workbook.xml is, unless it starts at the package's root.
+            targets[el.get("Id")] = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "xl/" + target)
     sheets = []
-    for i, sheet in enumerate(el for el in ET.fromstring(part("xl/workbook.xml")).iter() if _local(el.tag) == "sheet"):
-        rid = next((v for k, v in sheet.attrib.items() if _local(k) == "id"), None)
-        sheets.append((sheet.get("name") or f"Sheet{i + 1}", targets.get(rid) or f"xl/worksheets/sheet{i + 1}.xml"))
+    for event, el, _ in events("xl/workbook.xml"):
+        if event == "end" and _local(el.tag) == "sheet":
+            i = len(sheets)
+            rid = next((v for k, v in el.attrib.items() if _local(k) == "id"), None)
+            sheets.append((el.get("name") or f"Sheet{i + 1}", targets.get(rid) or f"xl/worksheets/sheet{i + 1}.xml"))
     out = io.StringIO()
     for name, path in sheets:
         if path not in names:
@@ -1465,24 +1511,26 @@ def _xlsx_text(part: Callable[[str], bytes | None], names: list[str]) -> str:
         writer = csv.writer(out, lineterminator="\n")
         cells: dict[int, str] = {}
         wide = False
-        for _, el in ET.iterparse(io.BytesIO(part(path))):
+        for event, el, parent in events(path):
+            if event == "start":
+                continue
             tag = _local(el.tag)
             if tag == "c":
-                column = _column(el.get("r")) if el.get("r") else len(cells)
+                column = _column(el.get("r") or "")
+                if column < 0:  # no reference, or one without letters: the next cell over
+                    column = len(cells)
                 if column >= _XLSX_MAX_COLUMNS:
                     wide = True
                 else:
                     cells[column] = _cell(el, shared)
-                el.clear()
+                _drop(el, parent)
             elif tag == "row":
                 if any(cells.values()):
                     writer.writerow([cells.get(c, "") for c in range(max(cells) + 1)])
                 cells = {}
-                el.clear()
-                if out.tell() > _TOOL_FILE_TEXT_LIMIT - len(_XLSX_CUT_NOTE):
-                    # Cut at a row's end within the limit, so _text_files' own cut never drops the note.
-                    text = out.getvalue()[:_TOOL_FILE_TEXT_LIMIT - len(_XLSX_CUT_NOTE)]
-                    return text[:text.rfind("\n") + 1] + _XLSX_CUT_NOTE
+                _drop(el, parent)
+                if (cut := _cut(out, _XLSX_CUT_NOTE)) is not None:
+                    return cut
         if wide:
             out.write(f"[columns past {_XLSX_MAX_COLUMNS} not shown]\n")
     return out.getvalue()
@@ -1496,11 +1544,11 @@ def _string_text(si) -> str:
 
 
 def _column(ref: str) -> int:
-    """A cell reference's column, from 0: ``C5`` is 2; ``_XLSX_MAX_COLUMNS`` for any past the cap, read no further,
-    so a reference of millions of letters costs no more than a short one."""
+    """A cell reference's column, from 0: ``C5`` is 2, -1 with no letters; ``_XLSX_MAX_COLUMNS`` for any past the cap,
+    read no further, so a reference of millions of letters costs no more than a short one."""
     n = 0
     for ch in ref:
-        if not ch.isalpha():
+        if not ("A" <= ch <= "Z" or "a" <= ch <= "z"):  # ASCII only: some letters' upper() is two, like ß's
             break
         n = n * 26 + ord(ch.upper()) - 64
         if n > _XLSX_MAX_COLUMNS:

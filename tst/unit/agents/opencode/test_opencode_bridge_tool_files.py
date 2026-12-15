@@ -124,11 +124,11 @@ def _docx(body: str) -> bytes:
     return _zip({"word/document.xml": f"<w:document {W}><w:body>{body}</w:body></w:document>"})
 
 
-def _xlsx(sheets: dict[str, str], strings: list[str] = ()) -> bytes:
+def _xlsx(sheets: dict[str, str], strings: list[str] = (), target: str = "worksheets/") -> bytes:
     """A workbook whose sheets are named in workbook.xml and found through its rels, the second listed first."""
     names = list(sheets)
     listed = "".join(f'<sheet name="{n}" sheetId="{i + 1}" r:id="rId{i + 1}"/>' for i, n in enumerate(names))
-    rels = "".join(f'<Relationship Id="rId{i + 1}" Target="worksheets/s{i + 1}.xml"/>' for i in range(len(names)))
+    rels = "".join(f'<Relationship Id="rId{i + 1}" Target="{target}s{i + 1}.xml"/>' for i in range(len(names)))
     shared = "".join(f"<si><t>{t}</t></si>" for t in strings)
     return _zip({
         "xl/workbook.xml": f"<workbook {S} {R}><sheets>{listed}</sheets></workbook>",
@@ -182,6 +182,31 @@ def test_a_workbook_too_long_or_too_wide_is_cut_with_a_note(monkeypatch):
     assert opencode_bridge._file_text(_xlsx({"Long": long_ref})) == "## Sheet: Long\n1\n[columns past 2 not shown]\n"
 
 
+def test_a_sheet_found_through_a_relative_or_rooted_target_is_read():
+    for target in ("./worksheets/", "../xl/worksheets/", "/xl/worksheets/"):
+        data = _xlsx({"One": '<row r="1"><c r="A1"><v>7</v></c></row>'}, target=target)
+
+        assert opencode_bridge._file_text(data) == "## Sheet: One\n7\n"
+
+
+def test_a_non_ascii_letter_ends_a_cell_reference():
+    # "ß".upper() is "SS", two letters, so a reference takes ASCII letters alone; one without is the next cell over.
+    row = '<row r="1"><c r="A1"><v>1</v></c><c r="ß1"><v>2</v></c></row>'
+
+    assert opencode_bridge._file_text(_xlsx({"Odd": row})) == "## Sheet: Odd\n1,2\n"
+
+
+def test_a_long_document_is_cut_at_a_line_with_its_note(monkeypatch):
+    monkeypatch.setattr(opencode_bridge, "_TOOL_FILE_TEXT_LIMIT", 60)
+    body = "".join(f"<w:p><w:r><w:t>line {i}</w:t></w:r></w:p>" for i in range(100))
+    message = _result(_blob(_docx(body), DOCX_MIME))
+
+    assert opencode_bridge._text_files(message) is True
+    text = _resource(message)["text"]
+    assert len(text) <= 60 and "more characters not shown" not in text
+    assert text.startswith("line 0\nline 1\n") and text.endswith("\n[the rest of the document not shown]\n")
+
+
 def test_a_zip_that_is_corrupt_too_big_or_not_a_document_is_left_as_it_came(monkeypatch):
     docx = _docx("<w:p><w:r><w:t>hi</w:t></w:r></w:p>")
     for data in (docx[:40], b"PK\x03\x04" + b"\x00" * 100,  # cut short, garbage
@@ -198,6 +223,10 @@ def test_a_zip_that_is_corrupt_too_big_or_not_a_document_is_left_as_it_came(monk
     # A part that unpacks past the cap (a zip bomb), and a zip of too many entries.
     monkeypatch.setattr(opencode_bridge, "_OFFICE_MAX_XML_BYTES", 1000)
     assert opencode_bridge._file_text(_docx("<w:p><w:r><w:t>" + "a" * 2000 + "</w:t></w:r></w:p>")) is None
+    monkeypatch.setattr(opencode_bridge, "_OFFICE_MAX_XML_BYTES", 64 * 1024 * 1024)
+    # Parts of more XML elements than the cap, which would cost far more memory than their bytes.
+    monkeypatch.setattr(opencode_bridge, "_OFFICE_MAX_ELEMENTS", 50)
+    assert opencode_bridge._file_text(_docx("<w:p/>" * 100)) is None
     monkeypatch.setattr(opencode_bridge, "_OFFICE_MAX_ENTRIES", 3)
     assert opencode_bridge._file_text(_zip({"word/document.xml": "<x/>", "a": "", "b": ""})) is None
 
