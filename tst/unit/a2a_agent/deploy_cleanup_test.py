@@ -206,37 +206,49 @@ async def test_a_deploy_cancelled_while_its_sandbox_is_created_closes_the_sandbo
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_close_whose_teardown_hangs_gives_up_after_a_while(monkeypatch, caplog):
+async def test_a_cancelled_close_whose_teardown_hangs_gives_up_after_a_while_and_the_teardown_goes_on(
+        monkeypatch, caplog):
     monkeypatch.setattr(a2a_agent, "CANCELLED_WAIT_SECONDS", 0.05)
-    monkeypatch.setattr(a2a_agent, "remove_local_work_dir", lambda sandbox_id: None)
-    terminating = asyncio.Event()
+    gone: list[str] = []
+    monkeypatch.setattr(a2a_agent, "remove_local_work_dir", gone.append)
+    terminating, release = asyncio.Event(), asyncio.Event()
 
     class _Hung(_Local):
         async def terminate(self):
             terminating.set()
-            await asyncio.Event().wait()
+            await release.wait()
+            self.terminated = True
 
+    sandbox = _Hung()
     agent = A2AAgent(id="solver", version=1,
                      docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
-    agent._sandbox, agent._owns_sandbox = _Hung(), True
+    agent._sandbox, agent._owns_sandbox = sandbox, True
     closing = asyncio.ensure_future(agent.close())
     await terminating.wait()
     closing.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(closing, 5)
     assert "Sandbox sb-agent (fake) was still being torn down 0.05s after its close was cancelled" in caplog.text
+    assert gone == []
+    release.set()
+    await asyncio.sleep(0.05)
+    assert sandbox.terminated and gone == ["sb-agent"] and not a2a_agent._LATE
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_deploy_whose_sandbox_creation_hangs_gives_up_after_a_while(
+async def test_a_cancelled_deploy_whose_creation_hangs_gives_up_after_a_while_and_ends_what_it_makes(
         monkeypatch, local_stores, caplog):
     monkeypatch.setattr(a2a_agent, "CANCELLED_WAIT_SECONDS", 0.05)
-    creating = asyncio.Event()
+    gone: list[str] = []
+    monkeypatch.setattr(a2a_agent, "remove_local_work_dir", gone.append)
+    creating, made = asyncio.Event(), asyncio.Event()
+    sandbox = _Local()
 
     class _Provider(SandboxProvider):
         async def create_sandbox(self, **_):
             creating.set()
-            await asyncio.Event().wait()
+            await made.wait()
+            return sandbox
 
     monkeypatch.setattr(sandbox_provider, "build_sandbox_provider", lambda name: _Provider())
     agent = A2AAgent(id="solver", version=1,
@@ -248,3 +260,7 @@ async def test_a_cancelled_deploy_whose_sandbox_creation_hangs_gives_up_after_a_
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(deploying, 5)
     assert "Agent 'solver''s sandbox was still being created 0.05s after the deploy was cancelled" in caplog.text
+    assert not getattr(sandbox, "terminated", False)
+    made.set()
+    await asyncio.sleep(0.05)
+    assert sandbox.terminated and gone == ["sb-agent"] and not a2a_agent._LATE

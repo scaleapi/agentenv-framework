@@ -106,6 +106,21 @@ def _holds(store: A2AAgentStore, agent_id: str) -> bool:
 
 # How long a cancelled deploy or close still waits for its sandbox's creation or teardown before giving up on it.
 CANCELLED_WAIT_SECONDS = 120.0
+# The creations and teardowns a cancelled deploy or close gave up waiting for, held until they finish: the event loop
+# keeps only weak references to tasks.
+_LATE: set[asyncio.Future] = set()
+
+
+def _keep(task: asyncio.Future) -> asyncio.Future:
+    _LATE.add(task)
+    task.add_done_callback(_LATE.discard)
+    return task
+
+
+def _end_late(creating: asyncio.Future) -> None:
+    """Tear down the sandbox a creation a cancelled deploy gave up waiting for made, once it made one."""
+    if not creating.cancelled() and creating.exception() is None:
+        _keep(asyncio.ensure_future(A2AAgent._end(creating.result())))
 
 
 async def _through_cancels(task: asyncio.Future, *, cancelled: bool = False) -> bool:
@@ -647,8 +662,9 @@ class A2AAgent:
                     await _through_cancels(creating, cancelled=True)
                     if not creating.done():
                         logger.warning(f"Agent {self.id!r}'s sandbox was still being created "
-                                       f"{CANCELLED_WAIT_SECONDS:g}s after the deploy was cancelled; whatever it "
-                                       "creates is left running")
+                                       f"{CANCELLED_WAIT_SECONDS:g}s after the deploy was cancelled; it's torn down "
+                                       "once it's made, unless this process ends first")
+                        _keep(creating).add_done_callback(_end_late)
                     elif not creating.cancelled() and creating.exception() is None:
                         self._sandbox = creating.result()
                     raise
@@ -780,7 +796,9 @@ class A2AAgent:
         if await _through_cancels(ending):
             if not ending.done():
                 logger.warning(f"Sandbox {sandbox.sandbox_id} ({sandbox.type}) was still being torn down "
-                               f"{CANCELLED_WAIT_SECONDS:g}s after its close was cancelled; it may be left running")
+                               f"{CANCELLED_WAIT_SECONDS:g}s after its close was cancelled; the teardown goes on, "
+                               "unless this process ends first")
+                _keep(ending)
             raise asyncio.CancelledError
         ending.result()
 
