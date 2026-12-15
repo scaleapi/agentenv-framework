@@ -245,7 +245,7 @@ class AtifCopy:
             raise AgentEnvError(
                 "atif_unavailable",
                 f"the {FORMAT} copy of context {self._context_id!r} stopped at an error in its adapter "
-                f"{self._adapter}: {self._failed}; its native trajectory is unaffected",
+                f"{self._adapter}: {self._scrub(self._failed)}; its native trajectory is unaffected",
                 status=UNAVAILABLE_STATUS,
             )
 

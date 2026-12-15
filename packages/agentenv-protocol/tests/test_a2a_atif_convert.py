@@ -22,6 +22,7 @@ from agentenv_protocol.atif import (
     atif_adapter,
     check_adapter,
     errors_in,
+    native,
     strip_profile,
     validate,
 )
@@ -49,6 +50,15 @@ class Forgets(Resumes):
     @classmethod
     def from_atif(cls, document: dict[str, Any]) -> Native:
         return Native(log=[])
+
+
+@atif_adapter(native_format=NATIVE, version="0.5.0", input_includes_cache=False)
+class Quotes(Hooks):
+    """Refuses a ``bad`` record, quoting it."""
+
+    @native(type="bad")
+    def bad(self, record: dict[str, Any], turn: Any) -> None:
+        raise ValueError(f"can't take {record['text']!r}")
 
 
 def _params(client: TestClient) -> dict[str, Any]:
@@ -136,6 +146,18 @@ def test_a_document_converts_back_to_a_native_log_and_a_sessions_files() -> None
     log = [{"type": "say", "step": "2", "text": "t1: listing"}, {"type": "say", "step": "3", "text": "t1: two files"}]
     assert answer.json() == {"log": log, "adapter_version": "0.2.0",
                              "session": {"session.jsonl": base64.b64encode(_session(log)).decode()}}
+
+
+def test_a_conversion_error_quoting_a_secret_leaves_it_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = "sk-model-key-0123456789"
+    monkeypatch.setenv("LITELLM_API_KEY", key)
+    with _serving(_toy(atif=Quotes)) as client:
+        recorded = _recorded(client, _play(client, "work t1"))
+        recorded[0]["native"].append({"type": "bad", "text": f"the key is {key}"})
+        answer = _convert(client, tasks=recorded)
+    assert answer.status_code == 422
+    assert answer.json()["error"]["message"] == (
+        f"Quotes couldn't convert the tasks: ValueError: can't take 'the key is [redacted:{len(key)}]'")
 
 
 def test_an_adapter_without_from_atif_says_so() -> None:

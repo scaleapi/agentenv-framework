@@ -1024,20 +1024,19 @@ class _SdkServices:
         document into a native log and the session files ``from_atif`` gives back, which the card's ``atif_session``
         says to expect."""
         adapter = self.atif_adapter
+        scrub = self.secrets.scrub
         if isinstance(request, TrajectoryToAtifRequest):
             media: dict[str, bytes] = {}
-            with _conversion(adapter, "tasks"):
+            with _conversion(adapter, "tasks", scrub):
                 tasks = [RecordedTask.from_served(task.turn, task.native, task.aux) for task in request.tasks]
                 document = await asyncio.to_thread(replay, adapter, tasks, media=media.setdefault,
                                                    trajectory_id=request.trajectory_id)
-            if document is not None and self.secrets is not None:
-                document = self.secrets.scrub(document)
             return TrajectoryToAtifResponse(
-                trajectory=document, media={path: base64.b64encode(data).decode() for path, data in media.items()},
+                trajectory=scrub(document), media={path: base64.b64encode(data).decode() for path, data in media.items()},
                 schema_version=ATIF_SCHEMA_VERSION, profile_version=ATIF_PROFILE_VERSION,
                 adapter_version=adapter.spec.version,
             ).model_dump(mode="json")
-        with _conversion(adapter, "document"):
+        with _conversion(adapter, "document", scrub):
             native = await asyncio.to_thread(adapter.from_atif, request.document)
         return TrajectoryFromAtifResponse(
             log=list(native.log), adapter_version=adapter.spec.version,
@@ -1816,12 +1815,13 @@ def _to_a2a_parts_collection(parts: Iterable[Any]) -> list[Any]:
 
 
 @contextmanager
-def _conversion(adapter: type, what: str) -> Iterator[None]:
-    """An adapter's error converting a caller's records is the caller's to see, as the live copy records it."""
+def _conversion(adapter: type, what: str, scrub: Callable[[str], str]) -> Iterator[None]:
+    """An adapter's error converting a caller's records is the caller's to see, as the live copy records it, with the
+    secrets it may quote from them left out."""
     try:
         yield
     except NotImplementedError as exc:
-        raise AgentEnvError("from_atif_unsupported", str(exc)) from exc
+        raise AgentEnvError("from_atif_unsupported", scrub(str(exc))) from exc
     except Exception as exc:
-        raise AgentEnvError("conversion_failed", f"{adapter.__name__} couldn't convert the {what}: "
-                            f"{type(exc).__name__}: {exc}", status=422) from exc
+        raise AgentEnvError("conversion_failed", scrub(f"{adapter.__name__} couldn't convert the {what}: "
+                                                      f"{type(exc).__name__}: {exc}"), status=422) from exc

@@ -1827,8 +1827,9 @@ included:
 
 Every `atif/1` answer names `schema_version` and `profile_version` beside
 `format`. An adapter that raises stops its context's copy, never the turn: the
-copy's reads then answer HTTP 409 with code `atif_unavailable`, and native reads
-are unaffected.
+copy's reads then answer HTTP 409 with code `atif_unavailable`, quoting the
+adapter's error with the SDK's secrets left out (below), and native reads are
+unaffected.
 
 Each task's user step carries its turn index, the number of tasks its context
 started before it. The SDK keeps each context's count on disk, under
@@ -1907,13 +1908,15 @@ adapter instance per call and keeps nothing. It takes one of two bodies:
   path; a file the turn context names was stored live and isn't sent again.
 - `{document}` converts an ATIF document back through the adapter's `from_atif`.
   It answers `{log, session, adapter_version}`: the native log and, base64 by
-  name, the files a session resumes from, or `null`. An adapter declared with
+  name, the files a session resumes from, or `null`. Being native, like a native
+  read it keeps what it was given, unscrubbed. An adapter declared with
   `@atif_adapter(..., session=True)` gives those back, and its card's params say
   `atif_session: true`; the adapter kit checks it does (`kit-session`).
 
 An adapter with no `from_atif` answers HTTP 400 `from_atif_unsupported`, and one
-that raises on what it's given answers 422 `conversion_failed`, naming the
-error; neither touches the agent's own conversations. Both bodies and answers are
+that raises on what it's given answers 422 `conversion_failed`, quoting the
+error with the SDK's secrets left out; neither touches the agent's own
+conversations. Both bodies and answers are
 inline JSON.
 
 `enable(..., description="...")` is reserved for declarations carrying
