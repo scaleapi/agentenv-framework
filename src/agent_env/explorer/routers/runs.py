@@ -12,7 +12,7 @@ import dataclasses
 import json
 import logging
 import uuid
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
@@ -21,7 +21,7 @@ from agent_env.config import get_runner
 from agent_env.explorer.entity_ids import EntityId
 from agent_env.explorer.routers.common import PaginatedResponse, docs
 from agent_env.runner.runner import RunStatus
-from agent_env.store import Filter, NotFoundError
+from agent_env.store import Filter
 from agent_env.task import Task
 from agent_env.task.result_line import shown
 from agent_env.task.store import (
@@ -285,25 +285,34 @@ def get_instance(task_id: EntityId, instance_id: EntityId) -> dict:
 def _instance_view(instance: TaskInstance, *, records: bool, tasks: dict) -> dict:
     """An instance as the API gives it, its run records as they're stored (``to_dict``); a listing leaves them out,
     since each attempt's reads would come with every row. ``result_line`` is its stored result as the CLI prints it
-    (``result_line.shown``), None for a run that kept none or whose task version is gone; ``tasks`` reads each
-    task version once per request."""
+    (``_result_line``)."""
     view = dataclasses.asdict(dataclasses.replace(instance, runtimes=[], run_locks=[]))
     del view[RUNTIMES_KEY], view[RUN_LOCKS_KEY]
     if records:
         view[RUNTIMES_KEY] = [runtime.to_dict() for runtime in instance.runtimes]
         view[RUN_LOCKS_KEY] = [lock.to_dict() for lock in instance.run_locks]
-    key = (instance.task_id, instance.task_version)
-    if key not in tasks:
-        tasks[key] = _task_of(*key)
-    view["result_line"] = shown(tasks[key], instance) if tasks[key] is not None else None
+    view["result_line"] = _result_line(instance.task_id, instance.task_version, instance.result, instance.context, tasks)
     return view
 
 
+def _result_line(task_id: str, version: Optional[int], result: Any, context: Any, tasks: dict) -> Optional[dict]:
+    """A run's stored result as the CLI prints it (``result_line.shown``); None for a run that kept none or whose task
+    version can't be read. ``tasks`` reads each task version once per request."""
+    if not result:
+        return None
+    key = (task_id, version)
+    if key not in tasks:
+        tasks[key] = _task_of(*key)
+    return shown(tasks[key], result, context) if tasks[key] is not None else None
+
+
 def _task_of(task_id: str, version: Optional[int]) -> Optional[Task]:
-    """The task version a run ran, or None when the store no longer holds it."""
+    """The task version a run ran, or None when it can't be read, as when the store no longer holds it or a step type
+    it uses isn't installed here: a run's history still lists, without its result's line."""
     try:
         return Task.get(task_id, version)
-    except NotFoundError:
+    except Exception:
+        logger.warning("can't read task %s v%s for its runs' result lines", task_id, version, exc_info=True)
         return None
 
 
@@ -341,8 +350,10 @@ def _instances_for_runs(records: list) -> dict[str, dict]:
 
 
 def _group_instances(records: list, instances: dict[str, dict]) -> tuple[list[dict], dict]:
-    """Join selected runs to one instance snapshot and tally each run's final step outcomes."""
+    """Join selected runs to one instance snapshot, with each run's stored result as the CLI prints it, and tally each
+    run's final step outcomes."""
     out: list[dict] = []
+    tasks: dict = {}
     step_counts: dict[str, dict[str, int]] = {}
     for record in records:
         instance = instances.get(record.instance_id) or {}
@@ -366,6 +377,8 @@ def _group_instances(records: list, instances: dict[str, dict]) -> tuple[list[di
             "completed_at_utc": record.finished_at_utc,
             "current_step": instance.get("current_step"),
             "total_steps": instance.get("total_steps"),
+            "result_line": _result_line(instance.get("task_id"), instance.get("task_version"), instance.get("result"),
+                                        instance.get("context"), tasks),
         })
     return out, step_counts
 

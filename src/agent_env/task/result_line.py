@@ -5,6 +5,7 @@ it was flagged for."""
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Sequence
 
 from agent_env.eval.headline import TaskGrades, TaskHeadline, task_headline
@@ -138,13 +139,13 @@ def stored(task: Any, instance: Any) -> Optional[tuple[str, str]]:
     return text, "yellow" if unscored(result, cause) else _COLORS.get(result, "red")
 
 
-def shown(task: Any, instance: Any) -> Optional[dict[str, Any]]:
-    """``instance``'s last stored result as the explorer shows it: its line and colour, and its headline's score when
-    the headline decided it; None when it kept none."""
-    line = stored(task, instance)
+def shown(task: Any, result: Any, context: Any) -> Optional[dict[str, Any]]:
+    """A run's last stored result, from its instance's ``result`` and ``context``, as the explorer shows it: its line
+    and colour, and its headline's score when the headline decided it; None when it kept none."""
+    line = stored(task, SimpleNamespace(result=result, context=context))
     if line is None:
         return None
-    entry, headline = instance.result[-1], headline_of(task).grade
+    entry, headline = result[-1], headline_of(task).grade
     decided = entry.get("result") in (RunResult.PASSED, RunResult.BELOW_THRESHOLD)
     return {"text": line[0], "color": line[1], "result": entry.get("result"),
             "score": (entry.get("scores") or {}).get(headline) if decided and headline else None}

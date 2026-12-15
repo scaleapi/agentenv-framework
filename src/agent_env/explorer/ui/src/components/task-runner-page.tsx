@@ -137,6 +137,13 @@ export function TaskRunnerPage({
     return () => clearInterval(interval);
   }, [resolvedTaskId, phase, pollInstances, allInstancesTerminal, pendingRun]);
 
+  // One more poll once every run is terminal: a run's stored result lands a moment after its status does.
+  useEffect(() => {
+    if (!allInstancesTerminal || pendingRun) return;
+    const last = setTimeout(pollInstances, 5000);
+    return () => clearTimeout(last);
+  }, [allInstancesTerminal, pendingRun, pollInstances]);
+
   /* --- run task --- */
   const buildRunBody = useCallback(
     (opts?: RunOptions) => runBodyFor(opts, taskVersion),
