@@ -1,0 +1,2992 @@
+{
+ "passing_tests": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "ok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok\nok",
+   "stderr_head": "warn",
+   "extracted_files": {}
+  },
+  "verifier_criteria": [
+   {
+    "id": "exit_code",
+    "score": 1.0,
+    "message": "exit_code=0 timed_out=False",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "failing_tests_raise_after_recording": {
+  "name": "tests",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 1,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "1 failed",
+   "stderr_head": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+   "extracted_files": {}
+  },
+  "verifier_criteria": [
+   {
+    "id": "exit_code",
+    "score": 0.0,
+    "message": "exit_code=1 timed_out=False",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "timeout_at_124": {
+  "name": "tests",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "Verifier 'tests' timed out after 5s",
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 124,
+   "timed_out": true,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "",
+   "stderr_head": "killed",
+   "extracted_files": {}
+  },
+  "verifier_criteria": [
+   {
+    "id": "exit_code",
+    "score": 0.0,
+    "message": "exit_code=124 timed_out=True",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 5,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "timeout_at_137": {
+  "name": "tests",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "Verifier 'tests' timed out after 300s",
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 137,
+   "timed_out": true,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "",
+   "stderr_head": "",
+   "extracted_files": {}
+  },
+  "verifier_criteria": [
+   {
+    "id": "exit_code",
+    "score": 0.0,
+    "message": "exit_code=137 timed_out=True",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_one": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": 1
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 1.0,
+    "message": "reward=1.0 (exit_code=0 timed_out=False)",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.txt"
+   ],
+   "reward_path": "/logs/verifier/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_half": {
+  "name": "tests",
+  "score": 0.5,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": 0.5
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 0.5,
+    "message": "reward=0.5 (exit_code=0 timed_out=False)",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.txt"
+   ],
+   "reward_path": "/logs/verifier/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_clamped": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": 2
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 1.0,
+    "message": "reward=1.0 (exit_code=0 timed_out=False)",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.txt"
+   ],
+   "reward_path": "/logs/verifier/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_missing_after_a_failing_exit": {
+  "name": "tests",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 1,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": null
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 0.0,
+    "message": "reward file '/logs/verifier/reward.txt' missing or non-numeric (exit_code=1 timed_out=False)",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.txt"
+   ],
+   "reward_path": "/logs/verifier/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_not_a_number": {
+  "name": "tests",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": "FAIL"
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 0.0,
+    "message": "reward file '/logs/verifier/reward.txt' missing or non-numeric (exit_code=0 timed_out=False)",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.txt"
+   ],
+   "reward_path": "/logs/verifier/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_then_time_out": {
+  "name": "tests",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "Verifier 'tests' timed out after 300s",
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 124,
+   "timed_out": true,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": 1
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 1.0,
+    "message": "reward=1.0 (exit_code=124 timed_out=True)",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.txt"
+   ],
+   "reward_path": "/logs/verifier/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_empty": {
+  "name": "tests",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": ""
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 0.0,
+    "message": "reward file '/logs/verifier/reward.txt' missing or non-numeric (exit_code=0 timed_out=False)",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.txt"
+   ],
+   "reward_path": "/logs/verifier/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_nan_reads_as_a_pass": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": "nan"
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 1.0,
+    "message": "reward=1.0 (exit_code=0 timed_out=False)",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.txt"
+   ],
+   "reward_path": "/logs/verifier/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_infinity_reads_as_a_pass": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": "inf"
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 1.0,
+    "message": "reward=1.0 (exit_code=0 timed_out=False)",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.txt"
+   ],
+   "reward_path": "/logs/verifier/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_json_with_one_key_scores_0": {
+  "name": "tests",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.json": {
+     "reward": 1
+    }
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 0.0,
+    "message": "reward file '/logs/verifier/reward.json' missing or non-numeric (exit_code=0 timed_out=False)",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.json"
+   ],
+   "reward_path": "/logs/verifier/reward.json",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_json_with_two_keys_scores_0": {
+  "name": "tests",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.json": {
+     "a": 1,
+     "b": 0
+    }
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 0.0,
+    "message": "reward file '/logs/verifier/reward.json' missing or non-numeric (exit_code=0 timed_out=False)",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.json"
+   ],
+   "reward_path": "/logs/verifier/reward.json",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "reward_json_number": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.json": 1
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 1.0,
+    "message": "reward=1.0 (exit_code=0 timed_out=False)",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/logs/verifier/reward.json"
+   ],
+   "reward_path": "/logs/verifier/reward.json",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "result_files": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "",
+   "stderr_head": "",
+   "extracted_files": {
+    "/out/report.json": {
+     "tests": 3,
+     "passed": 3
+    },
+    "/out/log.txt": "plain",
+    "/out/missing.json": null
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "exit_code",
+    "score": 1.0,
+    "message": "exit_code=0 timed_out=False",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/out/report.json",
+    "/out/log.txt",
+    "/out/missing.json"
+   ],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "result_file_over_the_inline_limit": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "exit_code",
+    "score": 1.0,
+    "message": "exit_code=0 timed_out=False",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [
+    "/out/ctrf.json"
+   ],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null,
+  "verifier_output_ref": {
+   "object_url": "<objects>/verifier-outputs/instance_id=inst-1/tests-00000000000000000000000000000001.json",
+   "bytes": "<size>",
+   "sha256": "<digest>"
+  }
+ },
+ "step_params_and_seed": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "pytest -k 'a b'",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "",
+   "stderr_head": "",
+   "extracted_files": {}
+  },
+  "verifier_criteria": [
+   {
+    "id": "exit_code",
+    "score": 1.0,
+    "message": "exit_code=0 timed_out=False",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "pytest -k <case>",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [
+    "STORED",
+    "TOKEN"
+   ],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": [
+    "command",
+    "env_vars"
+   ]
+  },
+  "attempt_epoch": null
+ },
+ "no_instance_id": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "adhoc-000000000000__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "adhoc-000000000000__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "",
+   "stderr_head": "",
+   "extracted_files": {}
+  },
+  "verifier_criteria": [
+   {
+    "id": "exit_code",
+    "score": 1.0,
+    "message": "exit_code=0 timed_out=False",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "container_not_deployed": {
+  "name": "tests",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "RuntimeError: Container 'other' not found on sandbox 'h' in context.metadata['deployed_docker_containers']",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "tests",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "other",
+   "env_id": null,
+   "command": "true",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "sandbox_not_deployed": {
+  "name": "tests",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "StepContextError: Sandbox 'h' not found in context.deployed_sandboxes",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "tests",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "env_var_override_not_a_posix_name": {
+  "name": "tests",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "ValueError: step_params env_vars key 'A B' is not a POSIX name ([A-Za-z_][A-Za-z0-9_]*)",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "tests",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": "h",
+   "container_name": "c",
+   "env_id": null,
+   "command": "bash /tests/test.sh",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [
+    "A B"
+   ],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": [
+    "env_vars"
+   ]
+  },
+  "attempt_epoch": null
+ },
+ "computer_reward": {
+  "name": "tests",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "echo '{\"n\": 1}' > out.json; [ \"$ANSWER\" = 42 ] && echo 1 > logs/reward.txt; true",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "adhoc-000000000000__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "adhoc-000000000000__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "",
+   "stderr_head": "",
+   "extracted_files": {
+    "out.json": {
+     "n": 1
+    },
+    "logs/reward.txt": 1
+   }
+  },
+  "verifier_criteria": [
+   {
+    "id": "reward",
+    "score": 1.0,
+    "message": "reward=1.0 (exit_code=0 timed_out=False)",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": null,
+   "container_name": null,
+   "env_id": "desk",
+   "command": "echo '{\"n\": 1}' > out.json; [ \"$ANSWER\" = 42 ] && echo 1 > logs/reward.txt; true",
+   "setup_commands": [
+    "touch setup-ran"
+   ],
+   "timeout_sec": 300,
+   "env_vars": [
+    "ANSWER"
+   ],
+   "result_paths": [
+    "out.json",
+    "logs/reward.txt"
+   ],
+   "reward_path": "logs/reward.txt",
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "computer_tests_fail": {
+  "name": "tests",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "command": "echo boom >&2; exit 2",
+   "exit_code": 2,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "adhoc-000000000000__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "adhoc-000000000000__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "",
+   "stderr_head": "boom\n",
+   "extracted_files": {}
+  },
+  "verifier_criteria": [
+   {
+    "id": "exit_code",
+    "score": 0.0,
+    "message": "exit_code=2 timed_out=False",
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": null,
+   "container_name": null,
+   "env_id": "desk",
+   "command": "echo boom >&2; exit 2",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "computer_setup_fails": {
+  "name": "tests",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "RuntimeError: Verifier 'tests' setup command 1 exited 3: ",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "tests",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": null,
+   "container_name": null,
+   "env_id": "desk",
+   "command": "true",
+   "setup_commands": [
+    "exit 3"
+   ],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "computer_env_not_deployed": {
+  "name": "tests",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "StepContextError: Env 'nope' not found in context.deployed_envs",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "tests",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "run_container_unit_tests_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "sandbox_name": null,
+   "container_name": null,
+   "env_id": "nope",
+   "command": "true",
+   "setup_commands": [],
+   "timeout_sec": 300,
+   "env_vars": [],
+   "result_paths": [],
+   "reward_path": null,
+   "score_aggregator": "all_pass",
+   "overridden": []
+  },
+  "attempt_epoch": null
+ },
+ "probes_pass_beside_a_row_they_skip": {
+  "name": "fs",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "type": "probe_file_exists",
+    "criterion": "files",
+    "paths": [
+     "hello.txt",
+     "/etc/hosts"
+    ],
+    "criterion_index": 0,
+    "score": 1.0,
+    "justification": "All paths exist",
+    "skipped": false,
+    "id": "0",
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "probe_file_contains",
+    "criterion": "greets",
+    "paths": [
+     "hello.txt"
+    ],
+    "expected": "hel+o",
+    "weight": 2,
+    "criterion_index": 1,
+    "score": 1.0,
+    "justification": "contains 'hel+o'",
+    "skipped": false,
+    "id": "1",
+    "passed": true
+   },
+   {
+    "type": "bash_cmd_succeeds",
+    "criterion": "check",
+    "bash_cmd": "python3 check.py",
+    "id": "chk",
+    "criterion_index": 2,
+    "score": 1.0,
+    "justification": "exit=0; stderr=",
+    "skipped": false,
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "response_contains",
+    "criterion": "not ours",
+    "weight": 5,
+    "criterion_index": 3,
+    "skipped": true,
+    "justification": "type 'response_contains' not handled by verify_sandbox",
+    "id": "3",
+    "score": 0.0,
+    "passed": false
+   },
+   {
+    "type": "probe_dir_exists",
+    "criterion": "dir",
+    "paths": [
+     "out"
+    ],
+    "criterion_index": 4,
+    "score": 1.0,
+    "justification": "All paths exist",
+    "skipped": false,
+    "id": "4",
+    "passed": true,
+    "weight": 1.0
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [
+    {
+     "type": "probe_file_exists",
+     "criterion": "files",
+     "paths": [
+      "hello.txt",
+      "/etc/hosts"
+     ]
+    },
+    {
+     "type": "probe_file_contains",
+     "criterion": "greets",
+     "paths": [
+      "hello.txt"
+     ],
+     "expected": "hel+o",
+     "weight": 2
+    },
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "check",
+     "bash_cmd": "python3 check.py",
+     "id": "chk"
+    },
+    {
+     "type": "response_contains",
+     "criterion": "not ours",
+     "weight": 5
+    },
+    {
+     "type": "probe_dir_exists",
+     "criterion": "dir",
+     "paths": [
+      "out"
+     ]
+    }
+   ],
+   "agent_name": null,
+   "sandbox_name": "box",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "a_probe_fails": {
+  "name": "fs",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "type": "probe_file_exists",
+    "criterion": "files",
+    "paths": [
+     "hello.txt",
+     "/etc/hosts"
+    ],
+    "criterion_index": 0,
+    "score": 1.0,
+    "justification": "All paths exist",
+    "skipped": false,
+    "id": "0",
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "probe_file_contains",
+    "criterion": "greets",
+    "paths": [
+     "hello.txt"
+    ],
+    "expected": "hel+o",
+    "weight": 2,
+    "criterion_index": 1,
+    "score": 1.0,
+    "justification": "contains 'hel+o'",
+    "skipped": false,
+    "id": "1",
+    "passed": true
+   },
+   {
+    "type": "bash_cmd_succeeds",
+    "criterion": "check",
+    "bash_cmd": "python3 check.py",
+    "id": "chk",
+    "criterion_index": 2,
+    "score": 1.0,
+    "justification": "exit=0; stderr=",
+    "skipped": false,
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "response_contains",
+    "criterion": "not ours",
+    "weight": 5,
+    "criterion_index": 3,
+    "skipped": true,
+    "justification": "type 'response_contains' not handled by verify_sandbox",
+    "id": "3",
+    "score": 0.0,
+    "passed": false
+   },
+   {
+    "type": "probe_dir_exists",
+    "criterion": "dir",
+    "paths": [
+     "out"
+    ],
+    "criterion_index": 4,
+    "score": 0.0,
+    "justification": "Missing: ['out']",
+    "skipped": false,
+    "id": "4",
+    "passed": false,
+    "weight": 1.0
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [
+    {
+     "type": "probe_file_exists",
+     "criterion": "files",
+     "paths": [
+      "hello.txt",
+      "/etc/hosts"
+     ]
+    },
+    {
+     "type": "probe_file_contains",
+     "criterion": "greets",
+     "paths": [
+      "hello.txt"
+     ],
+     "expected": "hel+o",
+     "weight": 2
+    },
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "check",
+     "bash_cmd": "python3 check.py",
+     "id": "chk"
+    },
+    {
+     "type": "response_contains",
+     "criterion": "not ours",
+     "weight": 5
+    },
+    {
+     "type": "probe_dir_exists",
+     "criterion": "dir",
+     "paths": [
+      "out"
+     ]
+    }
+   ],
+   "agent_name": null,
+   "sandbox_name": "box",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "probes_weighted": {
+  "name": "fs",
+  "score": 0.8,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "type": "probe_file_exists",
+    "criterion": "files",
+    "paths": [
+     "hello.txt",
+     "/etc/hosts"
+    ],
+    "criterion_index": 0,
+    "score": 1.0,
+    "justification": "All paths exist",
+    "skipped": false,
+    "id": "0",
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "probe_file_contains",
+    "criterion": "greets",
+    "paths": [
+     "hello.txt"
+    ],
+    "expected": "hel+o",
+    "weight": 2,
+    "criterion_index": 1,
+    "score": 1.0,
+    "justification": "contains 'hel+o'",
+    "skipped": false,
+    "id": "1",
+    "passed": true
+   },
+   {
+    "type": "bash_cmd_succeeds",
+    "criterion": "check",
+    "bash_cmd": "python3 check.py",
+    "id": "chk",
+    "criterion_index": 2,
+    "score": 1.0,
+    "justification": "exit=0; stderr=",
+    "skipped": false,
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "response_contains",
+    "criterion": "not ours",
+    "weight": 5,
+    "criterion_index": 3,
+    "skipped": true,
+    "justification": "type 'response_contains' not handled by verify_sandbox",
+    "id": "3",
+    "score": 0.0,
+    "passed": false
+   },
+   {
+    "type": "probe_dir_exists",
+    "criterion": "dir",
+    "paths": [
+     "out"
+    ],
+    "criterion_index": 4,
+    "score": 0.0,
+    "justification": "Missing: ['out']",
+    "skipped": false,
+    "id": "4",
+    "passed": false,
+    "weight": 1.0
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "score_aggregator": "weighted_average",
+   "criteria": [
+    {
+     "type": "probe_file_exists",
+     "criterion": "files",
+     "paths": [
+      "hello.txt",
+      "/etc/hosts"
+     ]
+    },
+    {
+     "type": "probe_file_contains",
+     "criterion": "greets",
+     "paths": [
+      "hello.txt"
+     ],
+     "expected": "hel+o",
+     "weight": 2
+    },
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "check",
+     "bash_cmd": "python3 check.py",
+     "id": "chk"
+    },
+    {
+     "type": "response_contains",
+     "criterion": "not ours",
+     "weight": 5
+    },
+    {
+     "type": "probe_dir_exists",
+     "criterion": "dir",
+     "paths": [
+      "out"
+     ]
+    }
+   ],
+   "agent_name": null,
+   "sandbox_name": "box",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120
+  },
+  "attempt_epoch": null
+ },
+ "probes_any_pass": {
+  "name": "fs",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "type": "probe_file_exists",
+    "criterion": "files",
+    "paths": [
+     "hello.txt",
+     "/etc/hosts"
+    ],
+    "criterion_index": 0,
+    "score": 1.0,
+    "justification": "All paths exist",
+    "skipped": false,
+    "id": "0",
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "probe_file_contains",
+    "criterion": "greets",
+    "paths": [
+     "hello.txt"
+    ],
+    "expected": "hel+o",
+    "weight": 2,
+    "criterion_index": 1,
+    "score": 1.0,
+    "justification": "contains 'hel+o'",
+    "skipped": false,
+    "id": "1",
+    "passed": true
+   },
+   {
+    "type": "bash_cmd_succeeds",
+    "criterion": "check",
+    "bash_cmd": "python3 check.py",
+    "id": "chk",
+    "criterion_index": 2,
+    "score": 1.0,
+    "justification": "exit=0; stderr=",
+    "skipped": false,
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "response_contains",
+    "criterion": "not ours",
+    "weight": 5,
+    "criterion_index": 3,
+    "skipped": true,
+    "justification": "type 'response_contains' not handled by verify_sandbox",
+    "id": "3",
+    "score": 0.0,
+    "passed": false
+   },
+   {
+    "type": "probe_dir_exists",
+    "criterion": "dir",
+    "paths": [
+     "out"
+    ],
+    "criterion_index": 4,
+    "score": 0.0,
+    "justification": "Missing: ['out']",
+    "skipped": false,
+    "id": "4",
+    "passed": false,
+    "weight": 1.0
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "score_aggregator": "any_pass",
+   "criteria": [
+    {
+     "type": "probe_file_exists",
+     "criterion": "files",
+     "paths": [
+      "hello.txt",
+      "/etc/hosts"
+     ]
+    },
+    {
+     "type": "probe_file_contains",
+     "criterion": "greets",
+     "paths": [
+      "hello.txt"
+     ],
+     "expected": "hel+o",
+     "weight": 2
+    },
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "check",
+     "bash_cmd": "python3 check.py",
+     "id": "chk"
+    },
+    {
+     "type": "response_contains",
+     "criterion": "not ours",
+     "weight": 5
+    },
+    {
+     "type": "probe_dir_exists",
+     "criterion": "dir",
+     "paths": [
+      "out"
+     ]
+    }
+   ],
+   "agent_name": null,
+   "sandbox_name": "box",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120
+  },
+  "attempt_epoch": null
+ },
+ "probes_in_the_agents_container": {
+  "name": "fs",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "type": "probe_file_exists",
+    "criterion": "files",
+    "paths": [
+     "hello.txt",
+     "/etc/hosts"
+    ],
+    "criterion_index": 0,
+    "score": 1.0,
+    "justification": "All paths exist",
+    "skipped": false,
+    "id": "0",
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "probe_file_contains",
+    "criterion": "greets",
+    "paths": [
+     "hello.txt"
+    ],
+    "expected": "hel+o",
+    "weight": 2,
+    "criterion_index": 1,
+    "score": 1.0,
+    "justification": "contains 'hel+o'",
+    "skipped": false,
+    "id": "1",
+    "passed": true
+   },
+   {
+    "type": "bash_cmd_succeeds",
+    "criterion": "check",
+    "bash_cmd": "python3 check.py",
+    "id": "chk",
+    "criterion_index": 2,
+    "score": 1.0,
+    "justification": "exit=0; stderr=",
+    "skipped": false,
+    "passed": true,
+    "weight": 1.0
+   },
+   {
+    "type": "response_contains",
+    "criterion": "not ours",
+    "weight": 5,
+    "criterion_index": 3,
+    "skipped": true,
+    "justification": "type 'response_contains' not handled by verify_sandbox",
+    "id": "3",
+    "score": 0.0,
+    "passed": false
+   },
+   {
+    "type": "probe_dir_exists",
+    "criterion": "dir",
+    "paths": [
+     "out"
+    ],
+    "criterion_index": 4,
+    "score": 1.0,
+    "justification": "All paths exist",
+    "skipped": false,
+    "id": "4",
+    "passed": true,
+    "weight": 1.0
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [
+    {
+     "type": "probe_file_exists",
+     "criterion": "files",
+     "paths": [
+      "hello.txt",
+      "/etc/hosts"
+     ]
+    },
+    {
+     "type": "probe_file_contains",
+     "criterion": "greets",
+     "paths": [
+      "hello.txt"
+     ],
+     "expected": "hel+o",
+     "weight": 2
+    },
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "check",
+     "bash_cmd": "python3 check.py",
+     "id": "chk"
+    },
+    {
+     "type": "response_contains",
+     "criterion": "not ours",
+     "weight": 5
+    },
+    {
+     "type": "probe_dir_exists",
+     "criterion": "dir",
+     "paths": [
+      "out"
+     ]
+    }
+   ],
+   "agent_name": "solver",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "every_row_skipped": {
+  "name": "fs",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "type": "response_contains",
+    "criterion": "x",
+    "criterion_index": 0,
+    "skipped": true,
+    "justification": "type 'response_contains' not handled by verify_sandbox",
+    "id": "0",
+    "score": 0.0,
+    "passed": false,
+    "weight": 1.0
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [
+    {
+     "type": "response_contains",
+     "criterion": "x"
+    }
+   ],
+   "agent_name": null,
+   "sandbox_name": "box",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "no_probes": {
+  "name": "fs",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "fs",
+    "score": 0.0,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [],
+   "agent_name": null,
+   "sandbox_name": "box",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "a_probe_that_raises": {
+  "name": "fs",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "type": "bash_cmd_succeeds",
+    "criterion": "c",
+    "bash_cmd": "true",
+    "criterion_index": 0,
+    "score": 0.0,
+    "justification": "evaluator error: channel closed",
+    "skipped": false,
+    "id": "0",
+    "passed": false,
+    "weight": 1.0
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "c",
+     "bash_cmd": "true"
+    }
+   ],
+   "agent_name": null,
+   "sandbox_name": "box",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "a_probe_that_times_out": {
+  "name": "fs",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "type": "bash_cmd_succeeds",
+    "criterion": "c",
+    "bash_cmd": "true",
+    "criterion_index": 0,
+    "score": 0.0,
+    "justification": "timed out after 0.01s",
+    "skipped": false,
+    "id": "0",
+    "passed": false,
+    "weight": 1.0
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "c",
+     "bash_cmd": "true"
+    }
+   ],
+   "agent_name": null,
+   "sandbox_name": "box",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 0.01,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "probed_sandbox_not_deployed": {
+  "name": "fs",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "StepContextError: Sandbox 'nope' not found in context.deployed_sandboxes (deployed: ['box'])",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "fs",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [
+    {
+     "type": "probe_file_exists",
+     "criterion": "files",
+     "paths": [
+      "hello.txt",
+      "/etc/hosts"
+     ]
+    },
+    {
+     "type": "probe_file_contains",
+     "criterion": "greets",
+     "paths": [
+      "hello.txt"
+     ],
+     "expected": "hel+o",
+     "weight": 2
+    },
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "check",
+     "bash_cmd": "python3 check.py",
+     "id": "chk"
+    },
+    {
+     "type": "response_contains",
+     "criterion": "not ours",
+     "weight": 5
+    },
+    {
+     "type": "probe_dir_exists",
+     "criterion": "dir",
+     "paths": [
+      "out"
+     ]
+    }
+   ],
+   "agent_name": null,
+   "sandbox_name": "nope",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "probed_agent_not_deployed": {
+  "name": "fs",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "StepContextError: Agent 'solver' not found in context.deployed_agents",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "fs",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [
+    {
+     "type": "probe_file_exists",
+     "criterion": "files",
+     "paths": [
+      "hello.txt",
+      "/etc/hosts"
+     ]
+    },
+    {
+     "type": "probe_file_contains",
+     "criterion": "greets",
+     "paths": [
+      "hello.txt"
+     ],
+     "expected": "hel+o",
+     "weight": 2
+    },
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "check",
+     "bash_cmd": "python3 check.py",
+     "id": "chk"
+    },
+    {
+     "type": "response_contains",
+     "criterion": "not ours",
+     "weight": 5
+    },
+    {
+     "type": "probe_dir_exists",
+     "criterion": "dir",
+     "paths": [
+      "out"
+     ]
+    }
+   ],
+   "agent_name": "solver",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "probed_agent_without_a_sandbox": {
+  "name": "fs",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "RuntimeError: Agent 'solver' has no sandbox_id",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "fs",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "verify_sandbox",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "criteria": [
+    {
+     "type": "probe_file_exists",
+     "criterion": "files",
+     "paths": [
+      "hello.txt",
+      "/etc/hosts"
+     ]
+    },
+    {
+     "type": "probe_file_contains",
+     "criterion": "greets",
+     "paths": [
+      "hello.txt"
+     ],
+     "expected": "hel+o",
+     "weight": 2
+    },
+    {
+     "type": "bash_cmd_succeeds",
+     "criterion": "check",
+     "bash_cmd": "python3 check.py",
+     "id": "chk"
+    },
+    {
+     "type": "response_contains",
+     "criterion": "not ours",
+     "weight": 5
+    },
+    {
+     "type": "probe_dir_exists",
+     "criterion": "dir",
+     "paths": [
+      "out"
+     ]
+    }
+   ],
+   "agent_name": "solver",
+   "base_dir": "/app",
+   "shell_timeout_seconds": 120,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "outcome_rows": {
+  "name": "outcome",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "a",
+    "score": 1.0,
+    "why": "ok",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   },
+   {
+    "id": "b",
+    "score": 0.5,
+    "weight": 2,
+    "passed": false,
+    "skipped": false
+   },
+   {
+    "id": "c",
+    "weight": -1,
+    "skipped": true,
+    "score": 0.0,
+    "passed": false
+   },
+   {
+    "extra": {
+     "n": [
+      1,
+      2
+     ]
+    },
+    "id": "3",
+    "score": 1.0,
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "env_outcome_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "env_id": "e",
+   "file_artifact_id": "s",
+   "file_artifact_version": null,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "outcome_rows_weighted": {
+  "name": "outcome",
+  "score": 0.5,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "a",
+    "score": 1.0,
+    "why": "ok",
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   },
+   {
+    "id": "b",
+    "score": 0.5,
+    "weight": 2,
+    "passed": false,
+    "skipped": false
+   },
+   {
+    "id": "c",
+    "weight": -1,
+    "skipped": true,
+    "score": 0.0,
+    "passed": false
+   },
+   {
+    "extra": {
+     "n": [
+      1,
+      2
+     ]
+    },
+    "id": "3",
+    "score": 1.0,
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "env_outcome_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "score_aggregator": "weighted_average",
+   "env_id": "e",
+   "file_artifact_id": "s",
+   "file_artifact_version": null
+  },
+  "attempt_epoch": null
+ },
+ "outcome_no_rows": {
+  "name": "outcome",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "outcome",
+    "score": 0.0,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "env_outcome_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "env_id": "e",
+   "file_artifact_id": "s",
+   "file_artifact_version": null,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "outcome_returns_none": {
+  "name": "outcome",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "outcome",
+    "score": 0.0,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "env_outcome_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "env_id": "e",
+   "file_artifact_id": "s",
+   "file_artifact_version": null,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "outcome_returns_a_tuple": {
+  "name": "outcome",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "a",
+    "score": 1.0,
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "env_outcome_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "env_id": "e",
+   "file_artifact_id": "s",
+   "file_artifact_version": null,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "outcome_rows_that_arent_dicts": {
+  "name": "outcome",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "AttributeError: 'str' object has no attribute 'get'",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "outcome",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "env_outcome_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "env_id": "e",
+   "file_artifact_id": "s",
+   "file_artifact_version": null,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "outcome_row_score_a_string": {
+  "name": "outcome",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "TypeError: can't multiply sequence by non-int of type 'float'",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "outcome",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "env_outcome_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "score_aggregator": "weighted_average",
+   "env_id": "e",
+   "file_artifact_id": "s",
+   "file_artifact_version": null
+  },
+  "attempt_epoch": null
+ },
+ "outcome_script_raises": {
+  "name": "outcome",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "ValueError: db unreachable",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "outcome",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "env_outcome_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "env_id": "e",
+   "file_artifact_id": "s",
+   "file_artifact_version": null,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "outcome_env_not_deployed": {
+  "name": "outcome",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "StepContextError: Env 'e' not found in context.deployed_envs",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "outcome",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "env_outcome_verifier",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "env_id": "e",
+   "file_artifact_id": "s",
+   "file_artifact_version": null,
+   "score_aggregator": "all_pass"
+  },
+  "attempt_epoch": null
+ },
+ "aggregate_two_sources": {
+  "name": "final",
+  "score": 0.25,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "source_verifier_ids": [
+    "fs",
+    "judge"
+   ]
+  },
+  "verifier_criteria": [
+   {
+    "id": "final",
+    "score": 0.25,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "aggregate_verifiers",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "verifier_ids": [
+    "fs",
+    "judge"
+   ],
+   "score_aggregator": "weighted_average"
+  },
+  "attempt_epoch": null
+ },
+ "aggregate_all_pass": {
+  "name": "final",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "source_verifier_ids": [
+    "fs",
+    "judge"
+   ]
+  },
+  "verifier_criteria": [
+   {
+    "id": "final",
+    "score": 0.0,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "aggregate_verifiers",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "score_aggregator": "all_pass",
+   "verifier_ids": [
+    "fs",
+    "judge"
+   ]
+  },
+  "attempt_epoch": null
+ },
+ "aggregate_of_an_aggregate": {
+  "name": "final",
+  "score": 1.0,
+  "min_passing_score": 1.0,
+  "passed": true,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "source_verifier_ids": [
+    "inner",
+    "fs"
+   ]
+  },
+  "verifier_criteria": [
+   {
+    "id": "final",
+    "score": 1.0,
+    "passed": true,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "aggregate_verifiers",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "verifier_ids": [
+    "inner",
+    "fs"
+   ],
+   "score_aggregator": "weighted_average"
+  },
+  "attempt_epoch": null
+ },
+ "aggregate_of_a_source_without_rows": {
+  "name": "final",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "source_verifier_ids": [
+    "no-rows"
+   ]
+  },
+  "verifier_criteria": [
+   {
+    "id": "final",
+    "score": 0.0,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "aggregate_verifiers",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "verifier_ids": [
+    "no-rows"
+   ],
+   "score_aggregator": "weighted_average"
+  },
+  "attempt_epoch": null
+ },
+ "aggregate_of_nothing": {
+  "name": "final",
+  "score": 0.0,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "graded",
+  "verifier_error_reasoning": null,
+  "verifier_skip_reasoning": null,
+  "verifier_output": {
+   "source_verifier_ids": []
+  },
+  "verifier_criteria": [
+   {
+    "id": "final",
+    "score": 0.0,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "aggregate_verifiers",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "verifier_ids": [],
+   "score_aggregator": "weighted_average"
+  },
+  "attempt_epoch": null
+ },
+ "aggregate_missing_a_source": {
+  "name": "final",
+  "score": null,
+  "min_passing_score": 1.0,
+  "passed": false,
+  "verifier_status": "failed",
+  "verifier_error_reasoning": "RuntimeError: AggregateVerifiers: verifier_id(s) not found in context.metadata.verifications: ['gone']. Available: ['fs', 'judge', 'inner', 'no-rows']",
+  "verifier_skip_reasoning": null,
+  "verifier_output": null,
+  "verifier_criteria": [
+   {
+    "id": "final",
+    "score": null,
+    "passed": false,
+    "weight": 1.0,
+    "skipped": false
+   }
+  ],
+  "verifier_type": "aggregate_verifiers",
+  "verifier_version": "<the release>",
+  "verifier_settings": {
+   "scoring_rules": 1,
+   "verifier_ids": [
+    "fs",
+    "gone"
+   ],
+   "score_aggregator": "weighted_average"
+  },
+  "attempt_epoch": null
+ }
+}

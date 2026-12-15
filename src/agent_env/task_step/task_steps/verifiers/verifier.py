@@ -98,7 +98,8 @@ class Verification:
     the step's legacy ``verifications`` entry, after its ``results`` and ``score``. ``skipped``: why the verifier judged
     nothing. ``raise_after``: an exception the step raises once both are written, for a verdict that also fails its
     step. ``error``: why the verdict it recorded can't be trusted, such as a test command that timed out: the grade is
-    failed with it, and the legacy entry is still written."""
+    failed with it, and the legacy entry is still written, with no score when the verdict has neither rows nor a score,
+    so no reader takes it for a 0."""
 
     criteria: list[dict[str, Any]] = field(default_factory=list)
     score: Optional[float] = None
@@ -243,6 +244,8 @@ class VerifierTaskStep(TaskStep):
             return None
         if verification.score is not None:
             return verification.score
+        if verification.error is not None and not verification.criteria:
+            return None
         return aggregate_score(verification.criteria or [], self.score_aggregator)
 
     def recorded_settings(self, context: TaskStepContext) -> dict[str, Any]:
