@@ -146,7 +146,7 @@ def test_two_agents_installed_into_one_container_each_keep_their_own_install(sta
     result = CliRunner().invoke(cli, ["run", str(_bundle(state / "bundle", "debian", agents=("coder", "helper")))])
 
     seen = (result.output, endpoint.tool_results())
-    assert result.exit_code == 0 and "tasks/install.json v1: passed" in result.output, seen
+    assert result.exit_code == 0 and "tasks/install.json v1: graded, no single headline" in result.output, seen
     assert endpoint.tool_results() == [f"{NOTES}\n/workspace/task_repo\n{SKILL_BODY}"] * 2, seen
 
 
