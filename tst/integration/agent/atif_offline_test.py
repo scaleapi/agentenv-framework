@@ -67,7 +67,7 @@ def test_an_agents_recorded_runs_convert_offline_through_its_image_to_what_it_se
     async def convert(stored: A2AAgent) -> None:
         async with offline_adapter(stored) as reach:
             for item in scenarios:
-                conversion = await reach.to_atif(item.tasks, trajectory_id=item.document["trajectory_id"])
+                conversion = await reach.to_atif(item.tasks, trajectory_id=item.document.get("trajectory_id"))
                 assert conversion.document == item.document, item.scenario
                 for path, data in conversion.media.items():
                     check_media(path, data)

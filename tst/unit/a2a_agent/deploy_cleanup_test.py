@@ -1,6 +1,7 @@
 """``A2AAgent.deploy`` closes the sandbox it created when the deploy fails or is cancelled, so an agent that never
 made it into a run's context doesn't outlive it, and the run notes no deployment. One that succeeds is recorded with a
-control token of its own, and noted as a deployment on its sandbox."""
+control token of its own, and noted as a deployment on its sandbox. ``close`` removes the work folder of a sandbox it
+terminated on this machine, which no run's teardown records, and keeps one that wouldn't terminate."""
 
 import asyncio
 
@@ -19,6 +20,7 @@ from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_
 class _Sandbox:
     sandbox_id, type, mode, network_policy, booted_image = "sb-agent", "fake", SANDBOX_MODE_CONTAINER, None, None
     tunnel_urls = {DEFAULT_A2A_PORT: "http://agent"}
+    ON_THIS_MACHINE = False
     terminated = False
 
     async def terminate(self):
@@ -112,3 +114,34 @@ async def test_a_deploy_cancelled_while_its_image_is_looked_up_saves_no_instance
         await agent.deploy(sandbox_type="fake", env_vars={"LITELLM_API_KEY": "k", "LITELLM_BASE_URL": "http://llm"})
 
     assert sandbox.terminated and saved == []
+
+
+class _Local(_Sandbox):
+    ON_THIS_MACHINE = True
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+
+    async def terminate(self):
+        if self.error is not None:
+            raise self.error
+        self.terminated = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox, owned, removed", [
+    (_Local(), True, ["sb-agent"]),
+    (_Local(RuntimeError("docker is gone")), True, []),
+    (_Sandbox(), True, []),
+    (_Local(), False, []),
+])
+async def test_close_removes_the_work_folder_of_a_sandbox_it_terminated_on_this_machine(
+        monkeypatch, sandbox, owned, removed):
+    gone: list[str] = []
+    monkeypatch.setattr(a2a_agent, "remove_local_work_dir", gone.append)
+    agent = A2AAgent(id="solver", version=1,
+                     docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
+    agent._sandbox, agent._owns_sandbox = sandbox, owned
+    await agent.close()
+    await agent.close()
+    assert gone == removed and agent._sandbox is None

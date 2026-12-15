@@ -38,7 +38,12 @@ from agent_env.a2a_agent.staging import transfer_store
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
 from agent_env.providers.sandbox_providers.deployed import deployed_on
 from agent_env.providers.sandbox_providers.images import note_image, of_artifact
-from agent_env.providers.sandbox_providers.local_docker.provider import LOCAL_TRUST_ENV, local_grant_trust, start_trusting
+from agent_env.providers.sandbox_providers.local_docker.provider import (
+    LOCAL_TRUST_ENV,
+    local_grant_trust,
+    remove_local_work_dir,
+    start_trusting,
+)
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
     Accepts,
@@ -728,12 +733,21 @@ class A2AAgent:
         return merged_env
 
     async def close(self) -> None:
-        if self._sandbox is not None and self._owns_sandbox:
+        """Terminate the sandbox this agent deployed itself on, and remove its work folder when it ran on this machine:
+        no run's teardown records it. A sandbox that won't terminate keeps its folder, so its teardown can be retried."""
+        sandbox, self._sandbox = self._sandbox, None
+        if sandbox is None or not self._owns_sandbox:
+            return
+        try:
+            await sandbox.terminate()
+        except Exception as e:
+            logger.warning(f"Error terminating sandbox: {e}")
+            return
+        if sandbox.ON_THIS_MACHINE:
             try:
-                await self._sandbox.terminate()
-            except Exception as e:
-                logger.warning(f"Error terminating sandbox: {e}")
-        self._sandbox = None
+                await asyncio.to_thread(remove_local_work_dir, sandbox.sandbox_id)
+            except OSError as e:
+                logger.warning(f"Sandbox {sandbox.sandbox_id}'s work folder was not removed: {e}")
 
     async def _run_container(self, image_name: str, a2a_port: int, merged_env: dict[str, str], enable_docker: bool = False) -> None:
         # On a local VM sandbox the container runs on this host, so it is given the local CA as the provider's are.
