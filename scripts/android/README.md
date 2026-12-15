@@ -9,7 +9,7 @@ Both use only Android's own APIs (no AndroidX) and run on API 33 and later.
 
 ## Build
 
-`android/build.sh` builds both in Docker, copies the APKs beside their sources and checks them against
+`scripts/android/build.sh` builds both in Docker, copies the APKs beside their sources and checks them against
 `apks.sha256`. `--write` records new hashes and Gradle's dependency checksums
 (`gradle/verification-metadata.xml`). Docker is the only requirement: the image pins the JDK by digest, Gradle and
 Google's SDK tools by sha256, and runs as `linux/amd64` because the SDK's build tools are x86 only.
