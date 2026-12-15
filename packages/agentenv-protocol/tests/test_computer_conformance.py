@@ -122,6 +122,29 @@ async def test_a_drag_tried_again_is_judged_by_its_own_stroke_not_the_one_before
     assert "in 3 points" in check.detail
 
 
+class StarvedTyping(FixtureDriver):
+    """A desk starved through its first typing of text over several lines, which loses that text's last two
+    characters."""
+
+    starved = False
+
+    @type_text
+    async def type_in(self, text):
+        if "\n" in text and not self.starved:
+            self.starved, text = True, text[:-2]
+        await super().type_in(text)
+
+
+@pytest.mark.asyncio
+async def test_typing_a_starved_desk_cut_short_is_tried_again(home, monkeypatch):
+    monkeypatch.setattr(checks, "SETTLE_S", 0.5)
+    report = await _probe(StarvedTyping())
+
+    [check] = [c for c in report.checks if c.name == "tabs and newlines arrive as typed"]
+    assert check.status == "passed", check
+    assert check.detail.startswith("passed on try 2 of 2; before: the fixture shows 'one\\ttwo\\nthr'"), check
+
+
 class StaleFrame(FixtureDriver):
     """Its first ``stale`` captures after a click are from before the click, as when an app records a click before it
     repaints."""
