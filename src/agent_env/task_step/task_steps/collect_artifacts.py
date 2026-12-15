@@ -75,6 +75,7 @@ base directory is assumed):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import os
@@ -120,6 +121,7 @@ _MAX_PART_SIZE_BYTES = 5 * 1024**3
 _PART_CONCURRENCY = 4
 _PART_ATTEMPTS = 3
 _PART_MAX_SECONDS = 1800
+_PART_CONNECT_SECONDS = 30
 _ETAG_LINE = re.compile(r"^etag:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
 
 # artifact_paths entries with a URL scheme are not VM files — they're gold/source
@@ -231,15 +233,21 @@ def _part_plan(size: int) -> tuple[int, int]:
     return part_size, max(1, -(-size // part_size))
 
 
-def _part_script(read_cmd: tuple, length: int, url: str) -> str:
-    """Stream one part into curl with an exact Content-Length (a presigned part PUT refuses
-    chunked encoding) and print the response headers, which carry the part's ETag."""
-    return (
-        "set -o pipefail; "
-        f"{shlex.join(read_cmd)} | curl -fsS --connect-timeout 30 --max-time {_PART_MAX_SECONDS} "
+def _part_command(read_cmd: tuple, length: int, url: str) -> tuple:
+    """The command that streams one part into curl with an exact Content-Length (a presigned part
+    PUT refuses chunked encoding) and prints the response headers, which carry the part's ETag.
+
+    A ``sudo`` the read needs leads the command as its own argument, where the providers that run
+    as root drop it, and the script starts with the read, so the local provider still sees a
+    ``docker exec`` and leaves the container's paths alone."""
+    prefix, read = (("sudo",), read_cmd[1:]) if read_cmd[:1] == ("sudo",) else ((), read_cmd)
+    script = (
+        f"{shlex.join(read)} | curl -fsS --connect-timeout {_PART_CONNECT_SECONDS} --max-time {_PART_MAX_SECONDS} "
         f"-X PUT -T - -H {shlex.quote(f'Content-Length: {length}')} -H 'Transfer-Encoding:' "
-        f"-D - -o /dev/null {shlex.quote(url)}"
+        f"-D - -o /dev/null {shlex.quote(url)}; "
+        's=("${PIPESTATUS[@]}"); exit $(( s[0] ? s[0] : s[1] ))'
     )
+    return (*prefix, "bash", "-c", script)
 
 
 def _remove(path: str) -> None:
@@ -602,13 +610,21 @@ class CollectArtifactsTaskStep(TaskStep):
         if exit_code != 0:
             logger.info(f"collect: no curl/bash in sandbox {sandbox.sandbox_id}; reading {source_path} over exec")
             return None
+        part_size, part_count = _part_plan(size)
         object_store, object_url = store.object_destination("collected_artifacts", artifact_id, version, object_name)
-        upload_id = await asyncio.to_thread(object_store.start_multipart_upload, object_url, content_type)
+        starting = asyncio.ensure_future(asyncio.to_thread(object_store.start_multipart_upload, object_url, content_type))
+        try:
+            upload_id = await asyncio.shield(starting)
+        except asyncio.CancelledError:
+            # The thread goes on creating the upload: wait for its id so the upload doesn't outlive the cancel.
+            with contextlib.suppress(Exception):
+                if (late_id := await starting) is not None:
+                    await asyncio.to_thread(object_store.abort_multipart_upload, object_url, late_id)
+            raise
         if upload_id is None:
             logger.info(f"collect: {type(object_store).__name__} can't presign parts; reading {source_path} over exec")
             return None
 
-        part_size, part_count = _part_plan(size)
         logger.info(
             f"collect: uploading {source_path} ({size / 1024**3:.2f} GiB) to {object_url} directly from the "
             f"sandbox in {part_count} part(s) of {part_size // _MIB} MiB"
@@ -628,6 +644,9 @@ class CollectArtifactsTaskStep(TaskStep):
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(send(n)) for n in range(1, part_count + 1)]
             etags = [t.result() for t in tasks]
+            now = await self._get_file_size(sandbox, container, source_path)
+            if now != size:
+                raise RuntimeError(f"collect: {source_path} changed from {size} to {now} bytes while it was uploaded")
             await asyncio.to_thread(object_store.complete_multipart_upload, object_url, upload_id, etags)
         except BaseException as e:
             try:
@@ -659,7 +678,7 @@ class CollectArtifactsTaskStep(TaskStep):
         error = ""
         for attempt in range(1, _PART_ATTEMPTS + 1):
             url = await asyncio.to_thread(object_store.signed_upload_part_url, object_url, upload_id, number)
-            exit_code, stdout, stderr = await sandbox.exec_with_output("bash", "-c", _part_script(read_cmd, length, url))
+            exit_code, stdout, stderr = await sandbox.exec_with_output(*_part_command(read_cmd, length, url))
             etags = _ETAG_LINE.findall(stdout)
             if exit_code == 0 and etags:
                 return etags[-1]

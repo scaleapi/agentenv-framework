@@ -1,10 +1,13 @@
 """Large collected files go from the sandbox to the object store as a presigned multipart upload."""
 
+import asyncio
 import re
+import threading
 
 import pytest
 
 import agent_env.task_step.task_steps.collect_artifacts as ca
+from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_VM
 from agent_env.store.object_store import ObjectMetadata
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps.collect_artifacts import (
@@ -53,11 +56,12 @@ class _ArtifactStore:
 class _Sandbox:
     """Container-mode sandbox answering the curl probe, `stat`, and part uploads."""
 
-    mode = "container"
     sandbox_id = "sb-1"
 
-    def __init__(self, *, size=0, has_curl=True, failing_parts=(), fail_times=99):
+    def __init__(self, *, size=0, has_curl=True, failing_parts=(), fail_times=99, mode="container"):
+        self.mode = mode
         self.size = size
+        self.commands: list[tuple] = []
         self.has_curl = has_curl
         self.failing_parts = set(failing_parts)
         self.fail_times = fail_times
@@ -67,12 +71,14 @@ class _Sandbox:
     async def exec_with_output(self, *args):
         if args[:2] == ("sh", "-c"):
             return (0, "/usr/bin/curl\n/bin/bash\n", "") if self.has_curl else (1, "", "")
-        if args[0] == "stat":
+        if "stat" in args[:7]:
             return 0, f"81a4:{self.size}\n", ""
         if args[0] == "find":
             return 0, "", ""
-        assert args[:2] == ("bash", "-c")
-        script = args[2]
+        self.commands.append(args)
+        bash = args[1:] if args[:1] == ("sudo",) else args
+        assert bash[:2] == ("bash", "-c")
+        script = bash[2]
         self.scripts.append(script)
         part = int(re.search(r"partNumber=(\d+)", script).group(1))
         self.attempts[part] = self.attempts.get(part, 0) + 1
@@ -86,6 +92,7 @@ def _step():
 
 
 async def _upload(sandbox, object_store, size):
+    sandbox.size = sandbox.size or size
     return await _step()._upload_direct(
         sandbox, None, "/tmp/harbor/out/task.zip", size, "task.zip", _ArtifactStore(object_store), "uid", 1,
         "application/zip",
@@ -193,7 +200,60 @@ async def test_parts_stream_their_exact_byte_ranges_and_complete_in_order(monkey
     by_part = {int(re.search(r"partNumber=(\d+)", s).group(1)): s for s in sandbox.scripts}
     assert "skip=0 count=1 " in by_part[1] and "'Content-Length: 1048576'" in by_part[1]
     assert "skip=2 count=1 " in by_part[3] and "'Content-Length: 100'" in by_part[3]
-    assert all(s.startswith("set -o pipefail; dd if=/tmp/harbor/out/task.zip bs=1048576 ") for s in sandbox.scripts)
+    assert all(s.startswith("dd if=/tmp/harbor/out/task.zip bs=1048576 ") for s in sandbox.scripts)
+    assert all(c[:2] == ("bash", "-c") for c in sandbox.commands)
+
+
+@pytest.mark.asyncio
+async def test_in_a_vm_sudo_leads_the_command_and_the_script_starts_with_the_docker_exec(monkeypatch):
+    """Providers that run as root drop only a standalone sudo, and the local one leaves a script's container
+    paths alone only when it starts with ``docker exec``."""
+    monkeypatch.setattr(ca, "_PART_SIZE_BYTES", MIB)
+    object_store = _ObjectStore(stored_size=MIB)
+    sandbox = _Sandbox(size=MIB, mode=SANDBOX_MODE_VM)
+
+    await _step()._upload_direct(
+        sandbox, "agent-1", "/app/artifact/task.zip", MIB, "task.zip", _ArtifactStore(object_store), "uid", 1,
+        "application/zip",
+    )
+    [command] = sandbox.commands
+    assert command[:3] == ("sudo", "bash", "-c")
+    assert command[3].startswith("docker exec -u 0 agent-1 dd if=/app/artifact/task.zip ")
+    assert "sudo" not in command[3]
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_grows_while_it_uploads_aborts_the_upload(monkeypatch):
+    monkeypatch.setattr(ca, "_PART_SIZE_BYTES", MIB)
+    object_store = _ObjectStore(stored_size=2 * MIB)
+    sandbox = _Sandbox(size=2 * MIB + 7)  # it was 2 MiB when the collect sized it
+
+    with pytest.raises(RuntimeError, match="changed from"):
+        await _upload(sandbox, object_store, 2 * MIB)
+    assert object_store.completed == []
+    assert object_store.aborted == ["upload-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_the_upload_starts_aborts_it_once_it_exists():
+    started = threading.Event()
+    release = threading.Event()
+
+    class _SlowStart(_ObjectStore):
+        def start_multipart_upload(self, object_url, content_type):
+            started.set()
+            release.wait(5)
+            return super().start_multipart_upload(object_url, content_type)
+
+    object_store = _SlowStart(stored_size=MIB)
+    task = asyncio.ensure_future(_upload(_Sandbox(size=MIB), object_store, MIB))
+    await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert object_store.aborted == ["upload-1"]
 
 
 @pytest.mark.asyncio
