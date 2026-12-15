@@ -56,6 +56,17 @@ CLOCK_DESKTOP = Path(__file__).parent / "clock-desktop"
 #: Playwright and Puppeteer, which connect to a cdp address from Node.
 CDP_CLIENTS = Path(__file__).parent / "cdp_clients"
 CHROMIUM_ALONE = "@local/agentenv-framework/browsers/chromium"
+COMPOSE_TIMEOUT_S = 2400
+
+
+def pytest_collection_modifyitems(items):
+    """Each test here without a timeout of its own gets ``COMPOSE_TIMEOUT_S``, twice the slow tier's: its setup may
+    compose its computer from source, when a change to a base's sources (utils/faketime_clock's included) leaves no
+    published or shared image under its key."""
+    here = Path(__file__).parent
+    for item in items:
+        if item.path.is_relative_to(here) and item.get_closest_marker("timeout") is None:
+            item.add_marker(pytest.mark.timeout(COMPOSE_TIMEOUT_S))
 
 
 @pytest.fixture(scope="session", autouse=True)
