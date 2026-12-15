@@ -1032,7 +1032,8 @@ class _SdkServices:
                 document = await asyncio.to_thread(replay, adapter, tasks, media=media.setdefault,
                                                    trajectory_id=request.trajectory_id, scrub=scrub)
             return TrajectoryToAtifResponse(
-                trajectory=scrub(document), media={path: base64.b64encode(data).decode() for path, data in media.items()},
+                trajectory=scrub(document),
+                media={path: base64.b64encode(data).decode() for path, data in media.items()},
                 schema_version=ATIF_SCHEMA_VERSION, profile_version=ATIF_PROFILE_VERSION,
                 adapter_version=adapter.spec.version,
             ).model_dump(mode="json")

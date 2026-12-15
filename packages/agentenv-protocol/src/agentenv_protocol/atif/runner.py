@@ -147,8 +147,8 @@ class AdapterRun:
 def replay(adapter: type[Adapter], tasks: Iterable[RecordedTask], *,
            media: Callable[[str, bytes], None] | None = None, trajectory_id: str | None = None,
            scrub: Callable[[Any], Any] | None = None) -> dict[str, Any] | None:
-    """A context's stored tasks run through ``adapter`` again, as the agent ran them live: the whole document, unscrubbed.
-    ``scrub`` is the one the live copy served through, for tasks whose turn contexts it scrubbed."""
+    """A context's stored tasks run through ``adapter`` again, as the agent ran them live: the whole document,
+    unscrubbed. ``scrub`` is the one the live copy served through, for tasks whose turn contexts it scrubbed."""
     run = AdapterRun(adapter, media=media, trajectory_id=trajectory_id, scrub=scrub)
     for task in tasks:
         run.start_task(task.context)
