@@ -644,6 +644,19 @@ class Gateway:
             return value
         return value if path == CLOCK_WATCH_PATH or child == owner else None
 
+    def _with_token_header(self, path: str, headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+        """``headers`` going on to ``path``, with the token they carry to a child's /svc route in ``CONTROL_TOKEN_HEADER``
+        too when it is one the gateway passes on (``_passed_authorization``): a child on a sandbox of its own is
+        reached through that sandbox's tunnel, and a front door that takes Authorization off every request (ARP's
+        tunnels do) passes the header on. Any other Authorization goes on alone."""
+        if svc_route(path) is None:
+            return headers
+        sent = next((value for name, value in headers if name == b"authorization"), None)
+        ours = [*self._child_bearers.values(), *([self._control_bearer] if self._control_bearer else [])]
+        if sent is None or not any(hmac.compare_digest(sent, bearer) for bearer in ours):
+            return headers
+        return [*headers, (_CONTROL_TOKEN_HEADER, sent.removeprefix(b"Bearer "))]
+
     def _asgi_app(self):
         """The served app: FastMCP's Starlette app with the request's caller bound around it, the control routes behind
         the deploy's token when it has one, and the process lifespan wrapped around the MCP session manager's."""
@@ -676,8 +689,8 @@ class Gateway:
                     return
                 passed = [(name, self._passed_authorization(scope["path"], value) if name == b"authorization" else value)
                           for name, value in headers]
-                scope = {**scope, "headers": without_session_cookie(
-                    [(name, value) for name, value in passed if value is not None])}
+                scope = {**scope, "headers": without_session_cookie(self._with_token_header(
+                    scope["path"], [(name, value) for name, value in passed if value is not None]))}
             if scope["type"] != "http":
                 await inner(scope, receive, send)
                 return
