@@ -426,7 +426,10 @@ def _stored(task, context: TaskStepContext) -> str:
                    "fresh sandboxes, at the checkpoint's task version and the env and agent versions the run read; its "
                    "prompt_agent step restores the envs (checking each against the checkpoint), the agents' sessions "
                    "and its records, refuses to go on with anything it can't restore or another model, and goes on at "
-                   "the next turn; grading reads the whole conversation")
+                   "the next turn; grading reads the whole conversation. With --task-version, it goes on under that "
+                   "version instead when all it changes is user sim lines (a post-turn hook's line or nudge) of the "
+                   "resumed step not given by the checkpoint, and the verifiers after it; when the latest checkpoint "
+                   "already gave such a line, the latest one before it that didn't")
 @click.option("--keep", is_flag=True,
               help="Keep what a run deployed up when it ends, print it, and tear it down on Ctrl-C; while it holds, "
                    "another terminal can resume the run with --start-step and --context-json. Without it, each run "
@@ -572,9 +575,9 @@ def _checkpoint_to_resume(reference: str, task_id: str, task_version: int | None
     if record.get("task_id") and record["task_id"] != task_id:
         raise click.ClickException(f"the checkpoint is of task {record['task_id']!r}, not {task_id!r}")
     version = record.get("task_version")
+    task_changes = None
     if task_version is not None and version is not None and task_version != version:
-        raise click.ClickException(f"the checkpoint was written by version {version} of the task; a resume runs that "
-                                   f"version, not {task_version}")
+        url, record, task_changes = _onto_version(reference, url, record, task_id, version, task_version)
     solver = ((record.get("models") or {}).get("solver") or {}).get("model")
     if agent_model and agent_model != (solver or record.get("agent_model")):
         raise click.ClickException(f"the conversation's solver ran {solver or record.get('agent_model')!r}; a resume "
@@ -595,8 +598,61 @@ def _checkpoint_to_resume(reference: str, task_id: str, task_version: int | None
         "seed": metadata.get("seed"),
         "resume": {"checkpoint_url": url, "step_id": record["step_id"], "turn": record["turn"],
                    "from_instance_id": record.get("instance_id"), "segment": int(record.get("segment") or 0) + 1,
-                   "env_changes": record.get("env_changes_segments") or {}},
+                   "env_changes": record.get("env_changes_segments") or {},
+                   **({"task_changes": task_changes} if task_changes is not None else {})},
     }
+
+
+def _onto_version(reference: str, url: str, record: dict, task_id: str, version: int,
+                  task_version: int) -> tuple[str, dict, dict]:
+    """The checkpoint a resume under ``task_version`` of the task goes on from, its record, and what that version
+    changes (``conversation_resume.task_changes``, which the step checks again): refused unless the new version changes
+    nothing but the resumed step's user sim lines (``checkpoints.task_changes``) and the verifiers after it, and the
+    checkpoint gave none of those lines yet. When it gave one and ``reference`` didn't name the checkpoint itself, the
+    run's latest earlier checkpoint that gave none of them is taken instead."""
+    from agent_env.store.base import NotFoundError
+    from agent_env.task.lint import is_verifier
+    from agent_env.task.task import Task
+
+    try:
+        old, new = Task.get(task_id, version), Task.get(task_id, task_version)
+    except NotFoundError as e:
+        raise click.ClickException(f"the checkpoint was written by version {version} of the task; a resume under "
+                                   f"version {task_version} compares the two, and {e}") from None
+    step_id = record["step_id"]
+    lines, grading, refused = checkpoints.task_changes(old.to_dict(), new.to_dict(), step_id,
+                                                       {step.id for step in new.steps if is_verifier(step)})
+    if refused:
+        raise click.ClickException(
+            f"the checkpoint was written by version {version} of the task; a resume goes on under version "
+            f"{task_version} only when it changes nothing but the user sim's lines in step {step_id!r}'s post-turn "
+            f"hooks ({', '.join(sorted(checkpoints.USER_SIM_LINE_KEYS))}) and the verifiers after that step, and it "
+            f"also changes: {'; '.join(refused)}")
+    said = checkpoints.said_lines(record, lines)
+    if said and not reference.rstrip("/").endswith(checkpoints.CHECKPOINT_FILE):
+        for other in checkpoints.earlier_in_run(record):
+            earlier = checkpoints.read_json(other)
+            if (earlier.get("format") == checkpoints.FORMAT and earlier.get("task_version") == version
+                    and earlier.get("step_id") == step_id and int(earlier.get("turn") or 0) >= 1
+                    and not checkpoints.said_lines(earlier, lines)):
+                click.echo(f"The checkpoint after turn {record['turn']} already gave the user sim the line(s) at "
+                           f"{', '.join(line['path'] for line in said)}; resuming from the one after turn "
+                           f"{earlier['turn']} instead")
+                url, record, said = other, earlier, []
+                break
+    if said:
+        raise click.ClickException(
+            f"the checkpoint after turn {record['turn']} already gave the user sim the line(s) version {task_version} "
+            f"rewords ({', '.join(line['path'] for line in said)}), and the conversation went on from them; pass the "
+            "checkpoint.json url of an earlier checkpoint of the run, from before they were given"
+            + ("" if reference.rstrip("/").endswith(checkpoints.CHECKPOINT_FILE) else
+               " (the run wrote none that didn't give them)"))
+    for line in lines:
+        click.echo(f"Version {task_version} rewords {step_id}.{line['path']}, which the checkpoint hasn't given yet")
+    for change in grading:
+        click.echo(f"Version {task_version} changes verifier {change['step_id']!r} ({', '.join(change['paths'])}), "
+                   "which grades the whole conversation once it ends")
+    return url, record, {"from_version": version, "to_version": task_version, "lines": lines, "grading": grading}
 
 
 def _check_resumed_models(resumed: dict, overrides: dict) -> None:

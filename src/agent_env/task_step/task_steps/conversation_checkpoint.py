@@ -178,6 +178,20 @@ def latest_in(instance_id: str, step_id: Optional[str] = None) -> str:
     return store.object_url(key)
 
 
+def earlier_in_run(record: dict) -> list[str]:
+    """The object urls of the other whole checkpoints the run that wrote ``record`` wrote of its step, latest first
+    (by attempt, then turn), those after ``record``'s turn left out."""
+    instance, step_id = record.get("instance_id"), record.get("step_id")
+    if not instance or not step_id:
+        return []
+    store = get_config().get_object_store()
+    found = [(m.group(1), int(m.group(2)), key) for key in store.list(run_prefix_key(instance, step_id))
+             if (m := _CHECKPOINT_KEY.search("/" + key.lstrip("/")))]
+    turn = int(record.get("turn") or 0)
+    return [store.object_url(key) for attempt, t, key in sorted(found, reverse=True)
+            if t < turn or (t == turn and attempt != record.get("attempt"))]
+
+
 def resolve(reference: str) -> str:
     """The object url of the checkpoint ``reference`` names: a checkpoint.json url, or a prefix holding checkpoints
     (the latest); a run's context JSON, or the output folder ``task run`` wrote it to, whose
@@ -911,6 +925,106 @@ def record_differences(saved: dict, metadata: dict, step_id: str) -> list[str]:
             and state_differences(value[step_id], (metadata.get(key) or {}).get(step_id))]
 
 
+# ---- a resume onto another version of the task ---------------------------------------------------------------------
+#: The keys of a post-turn hook's params that hold a line the user sim is given to send (the milestone gates' ``line``
+#: and ``nudge``): text the conversation only reaches when the hook gives it, so one not given yet may be reworded.
+USER_SIM_LINE_KEYS = frozenset({"line", "nudge"})
+# How much of a line, normalized, is looked for in what a checkpoint holds, as the milestone gates match a line.
+_LINE_MATCH_CHARS = 120
+_MISSING = object()
+
+
+def _leaf_differences(old: Any, new: Any, path: tuple = ()) -> list[tuple[tuple, Any, Any]]:
+    """Each place two JSON values differ, as (path, old, new); a dict key or list item only one side has is a
+    difference at its own path, a list of another length one at the list's."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        return [d for key in sorted(set(old) | set(new), key=str)
+                for d in _leaf_differences(old.get(key, _MISSING), new.get(key, _MISSING), (*path, key))]
+    if isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+        return [d for i, (a, b) in enumerate(zip(old, new)) for d in _leaf_differences(a, b, (*path, i))]
+    return [] if old == new else [(path, old, new)]
+
+
+def _path_text(path: tuple) -> str:
+    return "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in path).lstrip(".")
+
+
+def task_changes(old: dict, new: dict, step_id: str, verifier_ids: set[str]) -> tuple[list[dict], list[dict], list[str]]:
+    """What a resume of step ``step_id``'s conversation onto task ``new`` (a ``Task.to_dict()``) changes from ``old``,
+    the version its checkpoint was written under: ``(lines, grading, refused)``.
+
+    ``lines`` are the user sim's lines the new version rewords, each ``{"step_id", "path", "old", "new"}``: a text at a
+    ``USER_SIM_LINE_KEYS`` key in the params of one of the resumed step's post-turn hooks. Whether each was already
+    given is the checkpoint's to say (``said_lines``). ``grading`` names the verifier steps after the resumed step the
+    new version changes (``verifier_ids``): they run once the conversation is over, on the whole of it, so nothing
+    before the checkpoint read them. ``refused`` says what else differs, which a resume can't go on with: anything an
+    earlier step did, what the conversation's agents run as, its prompt, persona, hooks or their other params."""
+    lines: list[dict] = []
+    grading: list[dict] = []
+    refused: list[str] = []
+    for key in sorted(set(old) | set(new)):
+        if key not in ("version", "steps") and old.get(key) != new.get(key):
+            refused.append(f"the task's {key}")
+    old_steps, new_steps = old.get("steps") or [], new.get("steps") or []
+    old_ids, new_ids = [s.get("id") for s in old_steps], [s.get("id") for s in new_steps]
+    if old_ids != new_ids:
+        return lines, grading, [*refused, f"its steps ({old_ids} in the checkpoint's version, {new_ids} now)"]
+    after = False
+    for before, now in zip(old_steps, new_steps):
+        sid = before.get("id")
+        # A step's own version is its record's, not what it does.
+        differing = _leaf_differences({k: v for k, v in before.items() if k != "version"},
+                                      {k: v for k, v in now.items() if k != "version"})
+        if sid == step_id:
+            for path, was, is_now in differing:
+                if (len(path) >= 4 and path[0] == "post_turn_hooks" and isinstance(path[1], int)
+                        and path[2] == "params" and path[-1] in USER_SIM_LINE_KEYS
+                        and isinstance(was, str) and isinstance(is_now, str)):
+                    lines.append({"step_id": sid, "path": _path_text(path), "old": was, "new": is_now})
+                else:
+                    refused.append(f"step {sid!r} {_path_text(path) or '(the whole step)'}")
+            after = True
+            continue
+        if not differing:
+            continue
+        if after and sid in verifier_ids and before.get("type") == now.get("type"):
+            grading.append({"step_id": sid, "paths": [_path_text(p) for p, _, _ in differing]})
+        else:
+            refused.append(f"step {sid!r} " + ", ".join(_path_text(p) or "(the whole step)" for p, _, _ in differing))
+    return lines, grading, refused
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _texts(value: Any):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _texts(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _texts(item)
+
+
+def said_lines(record: dict, lines: list[dict]) -> list[dict]:
+    """The ``lines`` (``task_changes``') whose old text the checkpoint ``record`` already holds anywhere: sent to the
+    agent, waiting to be sent (the next message), answered by the user sim, or given to it in a hook's note, its
+    records or the user sim's history. Each text is matched as the milestone gates match a line: its first
+    ``_LINE_MATCH_CHARS`` characters, lowercased with everything but letters and digits as one space, inside the
+    held text normalized the same way. A line already given can't be reworded: the conversation went on from it."""
+    held = " ".join(_norm(t) for t in _texts({"state": record.get("state"), "context": record.get("context")}))
+    held = f" {held} "
+    found = []
+    for line in lines:
+        needle = _norm(line["old"])[:_LINE_MATCH_CHARS]
+        if needle and needle in held:
+            found.append(line)
+    return found
+
+
 # ---- the step's records --------------------------------------------------------------------------------------------
 def carry_metadata(saved: dict, metadata: dict, step_id: str) -> list[str]:
     """Put back into the fresh run's ``metadata`` what the step recorded under its own id before the checkpoint (hook
@@ -1042,11 +1156,13 @@ class Checkpointer:
     def carry_forward(self, record: dict, source_url: str) -> Optional[str]:
         """Store the checkpoint a run resumed from under the resumed run's own instance too, so a resume of this run
         finds it even when this run dies before writing a checkpoint of its own. Its objects stay where they are; the
-        record names them. Never raises."""
+        record names them. Its ``task_version`` becomes this run's: a resume onto another version (``task_changes``)
+        was checked against this record, and a resume of this run goes on under the version it runs. Never raises."""
         try:
             key = checkpoint_key(self._instance, self._step_id, self.attempt, int(record["turn"])) + CHECKPOINT_FILE
-            url = get_config().get_object_store().put(key, json.dumps({**record, "carried_from": source_url},
-                                                                      default=str).encode(),
+            carried = {**record, "carried_from": source_url,
+                       "task_version": self._context.metadata.get("task_version", record.get("task_version"))}
+            url = get_config().get_object_store().put(key, json.dumps(carried, default=str).encode(),
                                                       content_type="application/json")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"resume: couldn't store the checkpoint under this run's instance (continuing): {e}")

@@ -6,6 +6,7 @@ import copy
 import functools
 import json
 import logging
+import re
 import time
 import uuid
 from contextlib import nullcontext
@@ -1127,7 +1128,31 @@ class PromptAgentTaskStep(TaskStep):
         if not 1 <= int(record["turn"]) < self.max_conversation_turns:
             raise StepContextError(f"prompt_agent '{self.id}': the checkpoint is after turn {record['turn']}, and the "
                                    f"step has {self.max_conversation_turns} turns")
+        self._check_task_changes(context, resume, record)
         return record
+
+    def _check_task_changes(self, context: TaskStepContext, resume: dict, record: dict) -> None:
+        """Refuse a resume under another task version than the checkpoint's unless ``task run`` checked what that
+        version changes (``conversation_resume.task_changes``: only user sim lines of this step's hooks, and the
+        verifiers after it) and the checkpoint has given none of those lines yet; checked again here against the
+        record this step reads, and against this step's hooks, which must give the new text."""
+        saved, now = record.get("task_version"), context.metadata.get("task_version")
+        if saved is None or now is None or saved == now:
+            return
+        changes = resume.get("task_changes") or {}
+        if changes.get("from_version") != saved or changes.get("to_version") != now:
+            raise StepContextError(f"prompt_agent '{self.id}': the checkpoint was written by version {saved} of the "
+                                   f"task, and this run is of version {now}, which no resume checked the changes of "
+                                   "(`agent-env task run --resume-from ... --task-version` does)")
+        lines = changes.get("lines") or []
+        if said := checkpoints.said_lines(record, lines):
+            raise StepContextError(f"prompt_agent '{self.id}': the checkpoint already gave the user sim the line(s) "
+                                   f"version {now} rewords ({', '.join(line['path'] for line in said)})")
+        for line in lines:
+            if line.get("step_id") != self.id or _at_path({"post_turn_hooks": self.post_turn_hooks or []},
+                                                          line["path"]) != line["new"]:
+                raise StepContextError(f"prompt_agent '{self.id}': {line.get('step_id')}.{line['path']} isn't the "
+                                       f"text version {now} was checked with")
 
     async def _restore_from_checkpoint(self, context: TaskStepContext, record: dict,
                                        session_agents: list[tuple[DeployedAgent, str, str]], models: dict,
@@ -1162,6 +1187,8 @@ class PromptAgentTaskStep(TaskStep):
                  "turn": record["turn"], "segment": checkpoints.segment_of(context.metadata),
                  "checkpoint_created_at_utc": record.get("created_at_utc"), "resumed_at_utc": checkpoints.now_utc(),
                  "envs": [], "agents": sorted(names)}
+        if resume.get("task_changes"):  # went on under another task version: what it changed, as task run checked it
+            entry["task_changes"] = copy.deepcopy(resume["task_changes"])
         context.metadata.setdefault(checkpoints.RESUMED_KEY, {})[self.id] = [*(record.get("resumes") or []), entry]
         for saved in saved_envs.values():
             restored = await checkpoints.restore_env(context, self.id, saved)
@@ -2052,6 +2079,19 @@ def _trigger_answer(resp: dict) -> Optional[dict]:
     if resp.get("fired"):
         return {"message": resp.get("parts") or []}
     return None
+
+
+def _at_path(value: Any, path: str) -> Any:
+    """The value at ``path`` (``conversation_checkpoint.task_changes``' form, ``a.b[2].c``) in ``value``; None when it
+    isn't there."""
+    for name, index in re.findall(r"([^.\[\]]+)|\[(\d+)\]", path):
+        if name and isinstance(value, dict):
+            value = value.get(name)
+        elif index and isinstance(value, list) and int(index) < len(value):
+            value = value[int(index)]
+        else:
+            return None
+    return value
 
 
 def is_prompt_step(step: Any) -> bool:
