@@ -69,6 +69,10 @@ METHOD_ADD = "data/add"
 METHOD_GET = "data/get"
 MCP_TRANSPORT = "mcp"
 CONTROL_TOKEN_ENV = "AGENTENV_CONTROL_TOKEN"
+# The header a client also sends the env's control token in: a front door that takes Authorization off every request
+# (ARP's sandbox tunnels do) passes it on, and the gateway takes it as the request's bearer when the request carries no
+# Authorization of its own. At an A2A agent the same header carries the agent's own control token.
+CONTROL_TOKEN_HEADER = "AgentEnv-Control-Token"
 # The computers that follow the gateway's clock, each as `name=read token`, comma-separated.
 CLOCK_FOLLOWERS_ENV = "CLOCK_FOLLOWER_TOKENS"
 # The children the gateway passes its control token on to, comma-separated: a multi env's computers that an older
@@ -197,10 +201,6 @@ GATEWAY_TRAJECTORY_FILE = os.environ.get(
 )
 
 AGENT_ENV_ROLE_HEADER = "AgentEnv-Role"
-# The header a client also sends the env's control token in, as agentenv_protocol.CONTROL_TOKEN_HEADER names it: a
-# front door that takes Authorization off every request (ARP's sandbox tunnels do) passes it on, and the gateway takes
-# it as the request's bearer when the request carries no Authorization of its own.
-CONTROL_TOKEN_HEADER = "AgentEnv-Control-Token"
 # Sent by a computer's site proxy: the computer whose browser made the request, which takes the role driving it now.
 AGENT_ENV_COMPUTER_HEADER = "AgentEnv-Computer"
 # Sent by a computer's site proxy, which serves a website's route at the root of the site's own name.

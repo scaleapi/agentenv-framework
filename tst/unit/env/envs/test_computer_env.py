@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from agentenv_protocol import CONTROL_TOKEN_ENV, CONTROL_TOKEN_SHA256_ENV
+from agentenv_protocol.client import control_headers
 from agentenv_protocol.computer import COMPUTER_DISPLAY, COMPUTER_READY, COMPUTER_RECORDING, TOOL_PREFIX_ENV
 from agentenv_protocol.computer.app import COMPUTER_APP
 from agentenv_protocol.computer.app_runtime import HOLD_BOOT_LAUNCH_ENV
@@ -1121,7 +1122,7 @@ async def test_a_computer_env_deploys_its_first_native_ready_build_with_its_sett
     assert environment["ENVIRONMENT_NAME"] == "desktop" and "AGENTENV_SETTING_THEME" not in environment
     assert len(deployed.control_token) >= 32 and booted["token"] == deployed.control_token
     assert boots.calls == [(COMPUTER_DISPLAY, "get", None)]
-    assert boots.headers == [{"Authorization": f"Bearer {deployed.control_token}", "AgentEnv-Control-Token": deployed.control_token}]
+    assert boots.headers == [control_headers(deployed.control_token)]
     assert DeployedEnv.from_dict(dataclasses.asdict(deployed)).control_token == deployed.control_token
     second = await Env.get(env.id).deploy()
     assert second.control_token != deployed.control_token
@@ -1901,7 +1902,7 @@ async def test_a_boot_is_ready_with_the_card_read_once_its_status_asked_with_its
     monkeypatch.setattr(boot, "_POLL_S", 0)
 
     assert await boot.ready("http://desk", 5, "t0ken") == {"name": "desk", "children_environments": [{"name": "mail"}]}
-    assert sent == [{"Authorization": "Bearer t0ken", "AgentEnv-Control-Token": "t0ken"}] * 2
+    assert sent == [control_headers("t0ken")] * 2
 
 
 @pytest.mark.asyncio

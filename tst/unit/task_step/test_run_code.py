@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from agentenv_protocol.client import control_headers
 from agent_env.artifact import FileArtifact
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
 from agent_env.env.env import DeployedEnv, DeployedGatewayEnv, DeployedSandboxEnv, EnvNeedsSandbox
@@ -340,7 +341,7 @@ async def test_a_script_on_an_envs_host_gets_the_envs_address_and_mcp_endpoint_a
 
     assert _written_input(sandbox)["env"] == {
         "id": "env-x", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp",
-        "headers": {"Authorization": "Bearer s3cret", "AgentEnv-Control-Token": "s3cret"},
+        "headers": control_headers("s3cret"),
     }
 
 
@@ -1342,8 +1343,8 @@ async def test_a_script_for_a_computer_runs_inside_it_and_reaches_its_driver_on_
 
     result = ctx.metadata["script_results"]["run-code-1"]
     assert result["env"] == {"id": "desk", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp",
-                             "headers": {"Authorization": f"Bearer {TOKEN}", "AgentEnv-Control-Token": TOKEN}}
-    assert computer.headers and all(sent == {"Authorization": f"Bearer {TOKEN}", "AgentEnv-Control-Token": TOKEN} for sent in computer.headers)
+                             "headers": control_headers(TOKEN)}
+    assert computer.headers and all(sent == control_headers(TOKEN) for sent in computer.headers)
     assert Path(result["cwd"]).resolve() == computer.home.resolve()
     run_dir = ".agentenv/run_code/run-code-1"
     assert [call[1] for call in computer.calls if call[0] == "data/add"] == [

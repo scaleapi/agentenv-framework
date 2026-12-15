@@ -19,6 +19,7 @@ from mcp.server.fastmcp import FastMCP  # noqa: E402
 
 from agentenv_protocol import (  # noqa: E402
     CONTROL_TOKEN_ENV,
+    CONTROL_TOKEN_HEADER,
     CONTROL_TOKEN_SHA256_ENV,
     RPC_PATH,
     WELL_KNOWN_PATH,
@@ -221,3 +222,9 @@ async def test_every_framework_only_route_takes_the_token_in_its_own_header_alon
             own_wins = await _calls(rest, {"Authorization": "Bearer guess", "AgentEnv-Control-Token": "s3cret"})
     assert alone == [200, 200, 200]
     assert wrong == own_wins == [401, 401, 401]
+
+
+def test_control_headers_send_the_token_as_the_bearer_and_in_the_control_token_header():
+    """The one place the wire format is pinned; every other test compares against control_headers() itself."""
+    assert client.control_headers("s3cret") == {"Authorization": "Bearer s3cret", CONTROL_TOKEN_HEADER: "s3cret"}
+    assert client.control_headers(None) == {} and client.control_headers("") == {}
