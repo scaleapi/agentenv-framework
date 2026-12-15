@@ -426,7 +426,7 @@ def _stored(task, context: TaskStepContext) -> str:
                    "fresh sandboxes, at the checkpoint's task version and the env and agent versions the run read; its "
                    "prompt_agent step restores the envs (checking each against the checkpoint), the agents' sessions "
                    "and its records, refuses to go on with anything it can't restore or another model, and goes on at "
-                   "the next turn; grading reads the whole conversation. With --task-version, it goes on under that "
+                   "the next turn; grading reads the whole conversation. With --version, it goes on under that "
                    "version instead when all it changes is user sim lines (a post-turn hook's line or nudge) of the "
                    "resumed step not given by the checkpoint, and the verifiers after it; when the latest checkpoint "
                    "already gave such a line, the latest one before it that didn't")

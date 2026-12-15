@@ -1143,7 +1143,7 @@ class PromptAgentTaskStep(TaskStep):
         if changes.get("from_version") != saved or changes.get("to_version") != now:
             raise StepContextError(f"prompt_agent '{self.id}': the checkpoint was written by version {saved} of the "
                                    f"task, and this run is of version {now}, which no resume checked the changes of "
-                                   "(`agent-env task run --resume-from ... --task-version` does)")
+                                   "(`agent-env task run --resume-from ... --version` does)")
         lines = changes.get("lines") or []
         if said := checkpoints.said_lines(record, lines):
             raise StepContextError(f"prompt_agent '{self.id}': the checkpoint already gave the user sim the line(s) "
