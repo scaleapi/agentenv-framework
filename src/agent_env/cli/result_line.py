@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional, Sequence
 
 from agent_env.eval.headline import TaskGrades, TaskHeadline, task_headline
+from agent_env.task.outcome import FailureCause
 from agent_env.task.result import Cause, RunResult
 
 _VERDICTS = {RunResult.PASSED: "passed", RunResult.BELOW_THRESHOLD: "below threshold",
@@ -60,9 +61,11 @@ def _missed(grade: Any) -> str:
 
 
 def _where(failed_steps: Sequence[Any], flagged: set, error: Optional[BaseException]) -> str:
-    """Where the failure that gave the cause happened: its step and error, else what the run raised."""
+    """Where the failure that gave the cause happened: its step and error, else what the run raised. A grader's own
+    failing verdict is no failure, as the result rules read it."""
     for entry in failed_steps:
-        if isinstance(entry, Mapping) and not entry.get("retried") and entry.get("step_id") not in flagged:
+        if (isinstance(entry, Mapping) and not entry.get("retried") and entry.get("step_id") not in flagged
+                and entry.get("cause") != FailureCause.VERDICT):
             return f" at step {entry.get('step_id')!r}: {entry.get('error_type')}: {entry.get('error')}"
     return f": {type(error).__name__}: {error}" if error is not None else ""
 

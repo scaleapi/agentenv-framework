@@ -100,3 +100,10 @@ def test_a_missed_criterion_is_named_by_its_text_where_its_row_has_it():
     grades = {"check": {"verifier_criteria": [{"id": "0", "criterion": "says goodbye", "passed": False}]}}
     assert describe("below_threshold", "none", [], {"check": 0.0}, grades, TaskHeadline("check"), []) == (
         "below threshold (check: 0); failed: says goodbye")
+
+
+def test_a_graders_own_verdict_is_never_named_as_the_failure():
+    verdict = {**failure("check", "not passing", "VerifierNotPassingError"), "cause": "verdict"}
+    line = describe("ungraded", "infra_environment", [], {}, {}, TaskHeadline("check"),
+                    [verdict, failure("box", "no image", "ValueError")])
+    assert line == "ungraded: infra_environment at step 'box': ValueError: no image"
