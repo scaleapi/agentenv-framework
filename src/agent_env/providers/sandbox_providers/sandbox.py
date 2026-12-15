@@ -72,8 +72,9 @@ _RATE_LIMIT_WAITS_SECONDS = (10, 30)
 # nothing a slot supplies can name, so no slot's image can take the tag another slot's or the platform's compose runs.
 _SLOT_IMAGE_REPOSITORY = "agentenv-slot-image"
 _PULLED_DIGEST = re.compile(r"^Digest: (sha256:[0-9a-f]{64})$", re.MULTILINE)
-# A docker-save tarball on stdin, written to stdout with its one image's RepoTags replaced by argv[1] and its legacy
-# repositories file dropped, so docker load tags it with that tag alone. A tarball listing other than one image, or
+# A docker-save tarball on stdin, written to stdout with its one image's RepoTags replaced by argv[1] and the other files
+# that can name images, the legacy repositories file and the OCI index.json, dropped, so docker load tags it with that
+# tag alone. A tarball listing other than one image, or
 # writing a member through a link, which could put another manifest.json where docker load reads it, is refused.
 _RETAG_IMAGE_TARBALL = r"""
 import io, json, posixpath, sys, tarfile
@@ -88,7 +89,7 @@ for member in source:
         sys.exit(f"{member.name} is written through a link")
     if member.issym() or member.islnk():
         links.add(name)
-    if name == "repositories":
+    if name in ("repositories", "index.json"):
         continue
     if name == "manifest.json":
         if not member.isreg():
