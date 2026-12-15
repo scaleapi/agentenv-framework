@@ -1,6 +1,7 @@
 """The adapter kit, for an agent's CI: run an adapter over recorded tasks, as the SDK runs it live, and check what it
 writes. The live rule holds after every record, the final document passes the validator as a producer's, it equals
-the checked-in document when one is given, and ``from_atif`` turns ATIF without the profile back into a native log."""
+the checked-in document when one is given, and ``from_atif`` turns ATIF without the profile back into a native log,
+with a session's files when the adapter declares ``session``."""
 from __future__ import annotations
 
 import json
@@ -19,6 +20,7 @@ KIT_RULES: dict[str, Rule] = {rule.id: rule for rule in (
     Rule("kit-expected", ERROR, None, "The document equals the checked-in expected document"),
     Rule("kit-unmatched", WARNING, None, "Every native record has a handler; one that none takes is only counted"),
     Rule("kit-from-atif", ERROR, None, "`from_atif` turns a document without the profile into a native log"),
+    Rule("kit-session", ERROR, None, "An adapter declaring `session` gives back a session's files, bytes by name"),
 )}
 
 
@@ -104,3 +106,11 @@ def _from_atif(adapter: type[Adapter], document: Mapping[str, Any], index: int, 
     if not isinstance(native, Native) or not isinstance(native.log, list):
         result.findings.append(Finding("kit-from-atif", ERROR, where,
                                        f"returned {type(native).__name__}, not a Native holding a list log"))
+        return
+    if not adapter.spec.session:
+        return
+    if native.session is None:
+        result.findings.append(Finding("kit-session", ERROR, where,
+                                       "the adapter declares session, but from_atif gave back no session files"))
+    elif not all(isinstance(name, str) and isinstance(data, bytes) for name, data in native.session.items()):
+        result.findings.append(Finding("kit-session", ERROR, where, "session files are bytes by their name"))

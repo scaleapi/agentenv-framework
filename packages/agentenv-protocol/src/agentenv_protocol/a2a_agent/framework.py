@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import inspect
 import json
@@ -11,10 +12,10 @@ import os
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, TypeVar, get_args, get_origin, get_type_hints
+from typing import Any, AsyncIterator, Iterator, TypeVar, get_args, get_origin, get_type_hints
 from urllib.parse import urlparse
 
 from a2a.types import AgentCapabilities
@@ -33,6 +34,7 @@ from ..atif import FORMAT as ATIF_FORMAT
 from ..atif import PROFILE_KEY as ATIF_PROFILE_KEY
 from ..atif import PROFILE_VERSION as ATIF_PROFILE_VERSION
 from ..atif import SCHEMA_VERSION as ATIF_SCHEMA_VERSION
+from ..atif import RecordedTask, replay
 from ._atif_copy import TurnStart
 from ._secrets import Secrets
 from ._snapshot_state import SnapshotStates
@@ -68,9 +70,13 @@ from .extensions import (
     AtifObjectsResponse,
     AtifUploadedObjects,
     TrajectoryEventsResponse,
+    TrajectoryFromAtifRequest,
+    TrajectoryFromAtifResponse,
     TrajectoryMediaRequest,
     TrajectoryPrescribeRequest,
     TrajectoryPrescribeResponse,
+    TrajectoryToAtifRequest,
+    TrajectoryToAtifResponse,
     TrajectoryObjectsResponse,
     TrajectoryState,
     TrajectoryUploadedObjects,
@@ -612,6 +618,8 @@ class _SdkServices:
         )
         #: Whether the card offers atif/1, served from the copy an adapter builds.
         self.serves_atif = atif is not None
+        #: The adapter the agent registered, which ``convert`` runs with a fresh instance per call.
+        self.atif_adapter = atif
         #: The SDK's state in the agent's snapshots, which only an agent that serves atif/1 keeps.
         self.snapshot_states = SnapshotStates(self.task_trajectories) if atif is not None else None
         self._context_sessions = _BoundedContextSessions()
@@ -697,6 +705,7 @@ class _SdkServices:
             (TRAJECTORY_V1.uri, "get"): self.trajectory_get,
             (TRAJECTORY_V1.uri, "media"): self.trajectory_media,
             (TRAJECTORY_V1.uri, "prescribe"): self.trajectory_prescribe,
+            (TRAJECTORY_V1.uri, "convert"): self.trajectory_convert,
             (TRIGGERS_V1.uri, "register"): self.triggers_register,
             (TRIGGERS_V1.uri, "decide"): self.triggers_decide,
             (TRIGGERS_V1.uri, "state"): self.triggers_state,
@@ -1008,6 +1017,33 @@ class _SdkServices:
         """Upload the media files of a context's atif/1 copy the worker asks for, from the spool (``MediaSpool.push``)."""
         pushed = await self.task_trajectories.media.push(request.context_id, request.objects)
         return pushed.model_dump(mode="json", exclude_none=True)
+
+    async def trajectory_convert(self, request: TrajectoryToAtifRequest | TrajectoryFromAtifRequest) -> dict[str, Any]:
+        """Convert through the agent's adapter with no model, env or live conversation: a context's recorded tasks into
+        the atif/1 document a live read serves, scrubbed alike, with the media files the conversion stored; or a
+        document into a native log and the session files ``from_atif`` gives back, which the card's ``atif_session``
+        says to expect."""
+        adapter = self.atif_adapter
+        if isinstance(request, TrajectoryToAtifRequest):
+            media: dict[str, bytes] = {}
+            with _conversion(adapter, "tasks"):
+                tasks = [RecordedTask.from_served(task.turn, task.native, task.aux) for task in request.tasks]
+                document = await asyncio.to_thread(replay, adapter, tasks, media=media.setdefault,
+                                                   trajectory_id=request.trajectory_id)
+            if document is not None and self.secrets is not None:
+                document = self.secrets.scrub(document)
+            return TrajectoryToAtifResponse(
+                trajectory=document, media={path: base64.b64encode(data).decode() for path, data in media.items()},
+                schema_version=ATIF_SCHEMA_VERSION, profile_version=ATIF_PROFILE_VERSION,
+                adapter_version=adapter.spec.version,
+            ).model_dump(mode="json")
+        with _conversion(adapter, "document"):
+            native = await asyncio.to_thread(adapter.from_atif, request.document)
+        return TrajectoryFromAtifResponse(
+            log=list(native.log), adapter_version=adapter.spec.version,
+            session=None if native.session is None else {
+                name: base64.b64encode(data).decode() for name, data in native.session.items()},
+        ).model_dump(mode="json")
 
     def check_trajectory_format(self, format: str | None) -> None:
         """Refuse a trajectory read naming a format the card doesn't offer, before any handler
@@ -1777,3 +1813,15 @@ def _to_a2a_parts_collection(parts: Iterable[Any]) -> list[Any]:
         converted.append(Part(root=root))
 
     return converted
+
+
+@contextmanager
+def _conversion(adapter: type, what: str) -> Iterator[None]:
+    """An adapter's error converting a caller's records is the caller's to see, as the live copy records it."""
+    try:
+        yield
+    except NotImplementedError as exc:
+        raise AgentEnvError("from_atif_unsupported", str(exc)) from exc
+    except Exception as exc:
+        raise AgentEnvError("conversion_failed", f"{adapter.__name__} couldn't convert the {what}: "
+                            f"{type(exc).__name__}: {exc}", status=422) from exc

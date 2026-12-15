@@ -232,6 +232,7 @@ the final document, and adds its own rules. `kit-from-atif` only warns when the 
 | `kit-expected` | The document equals the checked-in expected document | error |
 | `kit-unmatched` | Every native record has a handler; one that none takes is only counted | warning |
 | `kit-from-atif` | `from_atif` turns a document without the profile into a native log | error |
+| `kit-session` | An adapter declaring `session` gives back a session's files, bytes by name | error |
 
 ## Fixtures
 

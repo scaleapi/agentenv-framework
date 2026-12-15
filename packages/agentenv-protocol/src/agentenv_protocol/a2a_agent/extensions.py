@@ -25,7 +25,7 @@ from pydantic import (
 )
 
 from ..atif import FORMAT as ATIF_FORMAT
-from ..atif import Adapter, AdapterSpec, media_file
+from ..atif import Adapter, AdapterSpec, AuxEntry, ServedTurn, media_file
 from ._triggers import MAX_SOLVER_MESSAGE_LENGTH
 from .tasks.v1 import AgentConfig
 from ..transfers import (
@@ -244,6 +244,50 @@ class TrajectoryPrescribeResponse(ExtensionResponse):
     """Every format the agent builds for a conversation it starts from now on: native first."""
 
     formats: list[str]
+
+
+class ConvertTask(ExtensionRequest):
+    """One task of a context to convert, as the agent recorded it: its turn context and how it ended, in an atif/1 task
+    read's ``turn_context`` form; its native records in order; and its aux log, each record placed by the native records
+    fed before it."""
+
+    turn: ServedTurn
+    native: list[Any] = Field(default_factory=list)
+    aux: list[AuxEntry] = Field(default_factory=list)
+
+
+class TrajectoryToAtifRequest(ExtensionRequest):
+    """A context's tasks, from its first, run through the agent's adapter with a fresh instance into one atif/1
+    document; ``trajectory_id`` names it, as the agent named the copy it served."""
+
+    tasks: list[ConvertTask] = Field(min_length=1)
+    trajectory_id: str | None = Field(default=None, min_length=1)
+
+
+class TrajectoryFromAtifRequest(ExtensionRequest):
+    """An ATIF document, with or without agentenv's profile, back to the agent's native format."""
+
+    document: dict[str, Any]
+
+
+class TrajectoryToAtifResponse(ExtensionResponse):
+    """The context's document, None when its tasks wrote no step, and each media file the adapter stored, base64 by
+    its path."""
+
+    trajectory: dict[str, Any] | None
+    media: dict[str, str] = Field(default_factory=dict)
+    schema_version: str
+    profile_version: str
+    adapter_version: str
+
+
+class TrajectoryFromAtifResponse(ExtensionResponse):
+    """The native log's records, and the files a session resumes from, base64 by name, or None when the adapter gives
+    none back."""
+
+    log: list[Any]
+    session: dict[str, str] | None = None
+    adapter_version: str
 
 
 class AtifUploadedObjects(ExtensionResponse):
@@ -1259,11 +1303,13 @@ def _configure_trajectory(
         if spec.native_format != native:
             raise ValueError(f"{atif.__name__} reads {spec.native_format!r}, not {native!r}, the native format")
     formats = [native, ATIF_FORMAT] if atif is not None else [native]
+    session = {"atif_session": True} if atif is not None and atif.spec.session else {}
     return ExtensionConfiguration(
-        wire_params={"formats": formats, "native": native, "default": native} if native else {},
+        wire_params={"formats": formats, "native": native, "default": native, **session} if native else {},
         options={"native": native, **({"atif": atif} if atif is not None else {})} if native else {},
-        # An agent that can build atif/1 builds it only when prescribed, and hands over its copies' media files.
-        features={"media", "prescribe"} if atif is not None else frozenset(),
+        # An agent that can build atif/1 builds it only when prescribed, hands over its copies' media files, and
+        # converts recorded tasks and documents through its adapter with no task running.
+        features={"media", "prescribe", "convert"} if atif is not None else frozenset(),
         variants=(
             {"get": {"task_events", "context_events", "context", "context_objects"}} if live else {}
         ),
@@ -1434,6 +1480,21 @@ TRAJECTORY_V1 = ExtensionDefinition(
                     SDK,
                     request_model=TrajectoryPrescribeRequest,
                     response_model=TrajectoryPrescribeResponse,
+                    sdk_only=True,
+                ),
+            }
+        ),
+        "convert": OperationGroup(
+            operations={
+                "convert": _op(
+                    "convert",
+                    "POST",
+                    "/ext/trajectory/convert",
+                    SDK,
+                    variants=(
+                        RequestVariant("to_atif", TrajectoryToAtifRequest),
+                        RequestVariant("from_atif", TrajectoryFromAtifRequest),
+                    ),
                     sdk_only=True,
                 ),
             }

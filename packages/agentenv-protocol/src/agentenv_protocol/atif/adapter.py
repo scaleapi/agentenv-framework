@@ -97,6 +97,8 @@ class AdapterSpec:
     aux: Mapping[str, str]
     handlers: tuple[tuple[Selector, str], ...]
     finish: str | None
+    #: Whether ``from_atif`` gives back the files a session resumes from, so a document can seed one.
+    session: bool = False
 
     def handler(self, aux_name: str | None, record: Any) -> str | None:
         """The method that takes ``record``: the most specific matching handler, None when none matches."""
@@ -112,12 +114,15 @@ class AdapterSpec:
 
 
 def atif_adapter(*, native_format: str, version: str, input_includes_cache: bool | None,
-                 tested_with: Sequence[str] = (), name: str | None = None) -> Callable[[type[A]], type[A]]:
+                 tested_with: Sequence[str] = (), name: str | None = None,
+                 session: bool = False) -> Callable[[type[A]], type[A]]:
     """Declare an Adapter subclass for ``native_format``.
 
     ``input_includes_cache`` says whether the native input token count already includes cache reads and writes
     (None when the native reports no usage); the builder uses it to write ATIF's ``prompt_tokens``, which include them.
-    ``tested_with`` names the native producer versions its recorded fixtures come from."""
+    ``tested_with`` names the native producer versions its recorded fixtures come from. ``session`` says whether its
+    ``from_atif`` gives back a session's files, so a document can seed the agent's session; the card says so, and a
+    conversion whose result disagrees fails."""
     if not isinstance(native_format, str) or not NATIVE_FORMAT.match(native_format):
         raise AtifError(f"native_format {native_format!r} isn't <name>/<version>")
     if native_format.startswith("atif/"):
@@ -126,6 +131,8 @@ def atif_adapter(*, native_format: str, version: str, input_includes_cache: bool
         raise AtifError("version is the adapter's own version string")
     if input_includes_cache not in (True, False, None):
         raise AtifError("input_includes_cache is true, false or None")
+    if session not in (True, False):
+        raise AtifError("session is true or false")
 
     def declare(cls: type[A]) -> type[A]:
         if not (isinstance(cls, type) and issubclass(cls, Adapter)):
@@ -154,7 +161,7 @@ def atif_adapter(*, native_format: str, version: str, input_includes_cache: bool
             name=name or f"{native_format.split('/', 1)[0]}-atif", native_format=native_format, version=version,
             input_includes_cache=input_includes_cache, tested_with=tuple(tested_with),
             aux=dict(aux_types), handlers=tuple((selector, attr) for selector, attr in owners.items()),
-            finish=finishes[0] if finishes else None)
+            finish=finishes[0] if finishes else None, session=session)
         return cls
     return declare
 
