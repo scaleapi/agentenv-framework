@@ -7,7 +7,7 @@ import base64
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from agentenv_protocol.a2a_agent import TrajectoryFromAtifResponse, TrajectoryToAtifResponse
@@ -17,8 +17,12 @@ from .a2a_agent import A2AAgent, DeployedA2AAgent
 from .object_transfer import TrajectoryFormats
 from .protocol import extension_error_code
 
+_Answer = TypeVar("_Answer", TrajectoryToAtifResponse, TrajectoryFromAtifResponse)
+
 # Long enough for a long context's records and media, which travel inline both ways.
 CONVERT_TIMEOUT_SECONDS = 600.0
+# How much of an error answer that isn't the SDK's own form is quoted.
+_ERROR_TEXT_CHARS = 500
 
 
 class AdapterUnavailable(Exception):
@@ -86,7 +90,7 @@ class OfflineAdapter:
         body: dict[str, Any] = {"tasks": list(tasks)}
         if trajectory_id is not None:
             body["trajectory_id"] = trajectory_id
-        answer = TrajectoryToAtifResponse.model_validate(await self._convert(body))
+        answer = _known(TrajectoryToAtifResponse, await self._convert(body))
         return AtifConversion(document=answer.trajectory,
                               media={path: base64.b64decode(data) for path, data in answer.media.items()},
                               schema_version=answer.schema_version, profile_version=answer.profile_version,
@@ -94,7 +98,7 @@ class OfflineAdapter:
 
     async def from_atif(self, document: Mapping[str, Any]) -> NativeConversion:
         """An ATIF document, with or without agentenv's profile, back to the agent's native format."""
-        answer = TrajectoryFromAtifResponse.model_validate(await self._convert({"document": dict(document)}))
+        answer = _known(TrajectoryFromAtifResponse, await self._convert({"document": dict(document)}))
         return NativeConversion(log=answer.log, adapter_version=answer.adapter_version,
                                 session=None if answer.session is None else {
                                     name: base64.b64decode(data) for name, data in answer.session.items()})
@@ -107,8 +111,15 @@ class OfflineAdapter:
         try:
             message = response.json()["error"]["message"]
         except (ValueError, KeyError, TypeError):
-            message = response.text[:500]
+            message = response.text[:_ERROR_TEXT_CHARS]
         raise ConversionFailed(self.deployed.agent_id, response.status_code, extension_error_code(response), message)
+
+
+def _known(model: type[_Answer], answer: Any) -> _Answer:
+    """``answer`` as ``model``, its fields this protocol doesn't know left out: an agent's image installs the newest
+    protocol at or above its floor, which may answer with more."""
+    fields = answer.items() if isinstance(answer, Mapping) else ()
+    return model.model_validate({name: value for name, value in fields if name in model.model_fields})
 
 
 @asynccontextmanager

@@ -266,3 +266,17 @@ async def test_a_deploy_with_no_credentials_hands_the_agent_no_model_endpoint_ke
             with_credentials["AWS_ACCESS_KEY_ID"]) == ("given", "http://agent-default", "shared")
     assert not {"LITELLM_API_KEY", "LITELLM_BASE_URL", "LITELLM_EXTRA_HEADERS", "AWS_ACCESS_KEY_ID"} & without.keys()
     assert (without["KEEP"], without["OTHER"]) == ("1", "2") and without["AGENTENV_CONTROL_TOKEN"]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_with_fields_a_newer_protocol_adds_still_converts(monkeypatch) -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        if "document" in json.loads(request.content):
+            return httpx.Response(200, json={"log": [{"type": "say"}], "adapter_version": "2.1.0", "later": 1})
+        return httpx.Response(200, json={"trajectory": {"steps": []}, "media": {}, "schema_version": "ATIF-v1.8",
+                                         "profile_version": "1.2", "adapter_version": "2.1.0", "later": {"x": 1}})
+
+    route_clients(monkeypatch, httpx.MockTransport(answer))
+    reach = OfflineAdapter(_deployed(card_of(_app())))
+    assert (await reach.to_atif([{"turn": {}}])).document == {"steps": []}
+    assert (await reach.from_atif({"steps": []})).log == [{"type": "say"}]

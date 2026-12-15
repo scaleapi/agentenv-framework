@@ -735,14 +735,18 @@ class A2AAgent:
     async def close(self) -> None:
         """Terminate the sandbox this agent deployed itself on, and remove its work folder when it ran on this machine:
         no run's teardown records it. A sandbox that won't terminate keeps its folder, so its teardown can be retried."""
-        sandbox, self._sandbox = self._sandbox, None
+        sandbox = self._sandbox
         if sandbox is None or not self._owns_sandbox:
+            self._sandbox = None
             return
         try:
             await sandbox.terminate()
         except Exception as e:
             logger.warning(f"Error terminating sandbox: {e}")
+            self._sandbox = None
             return
+        # Only now, so a close cancelled while the sandbox terminates leaves it for the next close.
+        self._sandbox = None
         if sandbox.ON_THIS_MACHINE:
             try:
                 await asyncio.to_thread(remove_local_work_dir, sandbox.sandbox_id)

@@ -145,3 +145,30 @@ async def test_close_removes_the_work_folder_of_a_sandbox_it_terminated_on_this_
     await agent.close()
     await agent.close()
     assert gone == removed and agent._sandbox is None
+
+
+@pytest.mark.asyncio
+async def test_a_close_cancelled_while_its_sandbox_terminates_leaves_it_for_the_next_close(monkeypatch):
+    gone: list[str] = []
+    monkeypatch.setattr(a2a_agent, "remove_local_work_dir", gone.append)
+    terminating, calls = asyncio.Event(), []
+
+    class _Slow(_Local):
+        async def terminate(self):
+            calls.append(len(calls))
+            if len(calls) == 1:
+                terminating.set()
+                await asyncio.Event().wait()
+            self.terminated = True
+
+    agent = A2AAgent(id="solver", version=1,
+                     docker_image_artifact=DockerImageArtifact(id="img", description="d", image_name="img"))
+    agent._sandbox, agent._owns_sandbox = _Slow(), True
+    closing = asyncio.ensure_future(agent.close())
+    await terminating.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert agent._sandbox is not None and gone == []
+    await agent.close()
+    assert calls == [0, 1] and gone == ["sb-agent"] and agent._sandbox is None
