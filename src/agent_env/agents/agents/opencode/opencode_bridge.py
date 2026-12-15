@@ -39,7 +39,8 @@ import zipfile
 import zlib
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from datetime import time as time_of_day
 from pathlib import Path
 from typing import IO, Literal
 
@@ -1358,6 +1359,11 @@ def _file_text(raw: bytes) -> str | None:
     return text if text.strip() else None
 
 
+# A fallback for a .docx or .xlsx that reaches the relay as raw bytes: gdrive_download_file, which serves bytes by
+# contract, or a Drive image built before the server read these files as text itself. The text is the shape the Drive
+# server's gdrive_read_file gives the same file (synthetic_servers/gdrive/content_export.py: docx_to_markdown,
+# xlsx_sheets_csv), so an agent sees the same text whichever way it read the file.
+#
 # What of a .docx or .xlsx (a zip of XML parts) is read: its entries, the bytes its parts unpack to, which bound a zip
 # bomb, and the XML elements they parse to, which bound memory, as an element costs far more than its bytes; a
 # workbook's columns, past which a row's cells aren't shown.
@@ -1409,7 +1415,7 @@ def _office_text(raw: bytes) -> str | None:
                         yield event, el, stack[-1] if stack else None
 
             if "word/document.xml" in names:
-                text = _docx_text(events("word/document.xml"))
+                text = _docx_text(events, _docx_styles(events("word/styles.xml")))
             elif "xl/workbook.xml" in names:
                 text = _xlsx_text(events, names)
             else:
@@ -1442,100 +1448,285 @@ def _cut(out: io.StringIO, note: str) -> str | None:
     return (text[:end + 1] if end >= 0 else text + "\n") + note  # a first line past the room is cut within it
 
 
-def _paragraph(p: ET.Element) -> str:
+def _run_text(r: ET.Element) -> str:
+    """A run's text as python-docx reads it: its ``t``, a tab, a line break (not a page or column break), a carriage
+    return or a non-breaking hyphen; text in a drawing, a field or a text box is left out."""
     out = []
-    for el in p.iter():
+    for el in r:
         name = _local(el.tag)
-        if name == "t" and el.text:
-            out.append(el.text)
-        elif name == "tab":
+        if name == "t":
+            out.append(el.text or "")
+        elif name in ("tab", "ptab"):
             out.append("\t")
-        elif name in ("br", "cr"):
+        elif name == "cr" or name == "br" and _attr(el, "type") in (None, "textWrapping"):
             out.append("\n")
+        elif name == "noBreakHyphen":
+            out.append("-")
     return "".join(out)
 
 
-def _docx_text(events: _Events) -> str:
-    """``word/document.xml``'s body, read as it parses: a line per paragraph, a table's rows as cells joined by
-    `` | `` (a table within a cell as its text). Headers, footers, notes and comments, in other parts, are left out.
-    Stops once the text is past ``_TOOL_FILE_TEXT_LIMIT``, saying so."""
-    out = io.StringIO()
-    tables = 0
+def _paragraph(p: ET.Element) -> str:
+    """A paragraph's text as python-docx reads it: its runs', a hyperlink's runs' too, stripped."""
+    runs = [r for el in p for r in ([el] if _local(el.tag) == "r" else el if _local(el.tag) == "hyperlink" else [])]
+    return "".join(_run_text(r) for r in runs if _local(r.tag) == "r").strip()
+
+
+def _attr(el: ET.Element, name: str) -> str | None:
+    """An attribute by its local name: WordprocessingML's are namespaced."""
+    return next((v for k, v in el.attrib.items() if _local(k) == name), None)
+
+
+def _child(el: ET.Element, *path: str) -> ET.Element | None:
+    for name in path:
+        el = next((c for c in el if _local(c.tag) == name), None)
+        if el is None:
+            return None
+    return el
+
+
+def _docx_styles(events: _Events) -> tuple[dict[str, str], str]:
+    """Paragraph styles' names by id, lower-cased, and the default paragraph style's name."""
+    names, default = {}, ""
     for event, el, parent in events:
+        if event == "end" and _local(el.tag) == "style":
+            if _attr(el, "type") == "paragraph":
+                name = _child(el, "name")
+                names[_attr(el, "styleId") or ""] = (_attr(name, "val") or "").lower() if name is not None else ""
+                if _attr(el, "default") in ("1", "true", "on"):
+                    default = names[_attr(el, "styleId") or ""]
+            _drop(el, parent)
+    return names, default
+
+
+def _cell_text(tc: ET.Element) -> str:
+    """A table cell as one Markdown table line: its paragraphs joined by ``<br>``, pipes escaped."""
+    return "<br>".join(t for p in tc if _local(p.tag) == "p" and (t := _paragraph(p))).replace("|", "\\|")
+
+
+def _table(tbl: ET.Element) -> list[str]:
+    """A table as a Markdown pipe table, first row as the header: a cell spanning columns once, a cell continuing a
+    vertical merge as the merge's first cell; an empty table as nothing."""
+    rows, above = [], {}
+    for tr in (el for el in tbl if _local(el.tag) == "tr"):
+        before = _child(tr, "trPr", "gridBefore")
+        offset = int(_attr(before, "val") or 0) if before is not None else 0
+        cells, here = [], {}
+        for tc in (el for el in tr if _local(el.tag) == "tc"):
+            span_el = _child(tc, "tcPr", "gridSpan")
+            span = max(int(_attr(span_el, "val") or 1), 1) if span_el is not None else 1
+            merge = _child(tc, "tcPr", "vMerge")
+            text = above.get(offset, "") if merge is not None and _attr(merge, "val") in (None, "continue") \
+                else _cell_text(tc)
+            cells.append(text)
+            here[offset] = text
+            offset += span
+        above = here
+        if any(cells):
+            rows.append(cells)
+    if not rows:
+        return []
+    width = max(len(r) for r in rows)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+    return ["| " + " | ".join(r) + " |" for r in rows[:1]] + ["|" + "---|" * width] + [
+        "| " + " | ".join(r) + " |" for r in rows[1:]]
+
+
+def _docx_text(events: Callable[[str], _Events], styles: tuple[dict[str, str], str]) -> str:
+    """``word/document.xml``'s body as the Drive server's Markdown, read as it parses: a heading style's paragraph as
+    ``#``, a List Paragraph's as ``- ``, a table as a pipe table set off by blank lines. Headers, footers, notes and
+    comments, in other parts, are left out. Stops once the text is past ``_TOOL_FILE_TEXT_LIMIT``, saying so."""
+    names, default = styles
+    out = io.StringIO()
+    last = None
+    for event, el, parent in events("word/document.xml"):
+        if event == "start" or parent is None or _local(parent.tag) != "body":
+            continue
         name = _local(el.tag)
-        if event == "start":
-            tables += name == "tbl"
-            continue
-        if name == "p" and not tables:
-            out.write(_paragraph(el) + "\n")
-            _drop(el, parent)
-        elif name == "tr" and tables == 1:
-            cells = [" ".join(_paragraph(p) for p in cell.iter() if _local(p.tag) == "p").strip()
-                     for cell in el if _local(cell.tag) == "tc"]
-            out.write(" | ".join(cells) + "\n")
-            _drop(el, parent)
+        if name == "p":
+            text = _paragraph(el)
+            style_el = _child(el, "pPr", "pStyle")
+            style = names.get(_attr(style_el, "val") or "", default) if style_el is not None else default
+            if text and style.startswith("heading"):
+                level = re.search(r"\d+", style)
+                text = "#" * min(int(level.group()) if level else 1, 6) + " " + text
+            elif text and style == "list paragraph":
+                text = "- " + text
+            lines = [text]
         elif name == "tbl":
-            tables -= 1
-            if not tables:
-                _drop(el, parent)
+            lines = _table(el)
+            if lines:
+                lines = ([""] if last not in (None, "") else []) + lines + [""]
         else:
-            continue
+            lines = []
+        _drop(el, parent)
+        for line in lines:
+            out.write(line + "\n")
+            last = line
         if (cut := _cut(out, _DOCX_CUT_NOTE)) is not None:
             return cut
-    return out.getvalue().removesuffix("\n")
+    return out.getvalue().strip() + "\n"
+
+
+# Number formats that make a cell a date (``_date_format``), by their built-in id, as openpyxl reads them.
+_XLSX_DATE_FORMATS = {14: "mm-dd-yy", 15: "d-mmm-yy", 16: "d-mmm", 17: "mmm-yy", 18: "h:mm AM/PM", 19: "h:mm:ss AM/PM",
+                      20: "h:mm", 21: "h:mm:ss", 22: "m/d/yy h:mm", 45: "mm:ss", 46: "[h]:mm:ss", 47: "mmss.0"}
+_EXCEL_EPOCH, _EXCEL_EPOCH_1904 = datetime(1899, 12, 30), datetime(1904, 1, 1)
+
+
+def _date_format(code: str | None) -> tuple[bool, bool]:
+    """Whether a number format shows a date, and whether a duration (``[h]:mm``), by openpyxl's rules."""
+    if code is None:
+        return False, False
+    first = code.split(";")[0]
+    shown = re.sub(r'".*?"|\[(?!hh?\]|mm?\]|ss?\])[^\]]*\]', "", first)
+    duration = re.search(r"\[hh?\](:mm(:ss(\.0*)?)?)?|\[mm?\](:ss(\.0*)?)?|\[ss?\](\.0*)?", first, re.I)
+    return re.search(r"(?<![_\\])[dmhysDMHYS]", shown) is not None, duration is not None
+
+
+def _xlsx_styles(events: _Events) -> tuple[set[int], set[int]]:
+    """The cell styles (``s``, a ``cellXfs`` index) whose numbers are dates, and those that are durations."""
+    custom, xfs = {}, []
+    in_xfs = False
+    for event, el, parent in events:
+        name = _local(el.tag)
+        if name == "cellXfs":
+            in_xfs = event == "start"
+        if event != "end":
+            continue
+        if name == "numFmt":
+            custom[_attr(el, "numFmtId")] = _attr(el, "formatCode")
+        elif name == "xf" and in_xfs:
+            xfs.append(_attr(el, "numFmtId") or "0")
+        else:
+            continue
+        _drop(el, parent)
+    dates, durations = set(), set()
+    for i, fmt_id in enumerate(xfs):
+        code = custom[fmt_id] if fmt_id in custom else _XLSX_DATE_FORMATS.get(int(fmt_id) if fmt_id.isdigit() else -1)
+        is_date, is_duration = _date_format(code)
+        if is_date:
+            dates.add(i)
+        if is_duration:
+            durations.add(i)
+    return dates, durations
+
+
+def _from_excel(value: float, epoch: datetime, duration: bool):
+    """An Excel serial number as openpyxl reads it under a date format: a duration, a time of day or a datetime."""
+    if duration:
+        td = timedelta(days=value)
+        return timedelta(seconds=td.total_seconds() // 1, microseconds=round(td.microseconds, -3)) \
+            if td.microseconds else td
+    day, fraction = divmod(value, 1)
+    diff = timedelta(milliseconds=round(fraction * 86400 * 1000))
+    if 0 <= value < 1 and diff.days == 0:
+        minutes, seconds = divmod(diff.seconds, 60)
+        return time_of_day(minutes // 60, minutes % 60, seconds, diff.microseconds)
+    if 0 < value < 60 and epoch == _EXCEL_EPOCH:
+        day += 1  # Excel's 1900 calendar has a 29 February 1900
+    return epoch + timedelta(days=day) + diff
 
 
 def _xlsx_text(events: Callable[[str], _Events], names: list[str]) -> str:
-    """Each worksheet, by its name, as CSV: a formula's cell as its cached value, a date as Excel's serial number
-    (its format, in styles.xml, isn't read). Stops once the text is past ``_TOOL_FILE_TEXT_LIMIT``, saying so."""
+    """Each worksheet, in workbook order, as ``## Sheet: <name>`` then its CSV, cell for cell as the Drive server's
+    openpyxl read gives it: rows from the first to the sheet's last, each as wide as the sheet's dimension, a formula
+    as its cached value, a date-formatted number as a date. Stops once the text is past ``_TOOL_FILE_TEXT_LIMIT``,
+    saying so."""
     shared: list[str] = []
     for event, el, parent in events("xl/sharedStrings.xml"):
         if event == "end" and _local(el.tag) == "si":
             shared.append(_string_text(el))
             _drop(el, parent)
+    dates, durations = _xlsx_styles(events("xl/styles.xml"))
     targets = {}
     for event, el, _ in events("xl/_rels/workbook.xml.rels"):
         if event == "end" and _local(el.tag) == "Relationship":
             target = el.get("Target", "")
             # A target is relative to xl/, where workbook.xml is, unless it starts at the package's root.
-            targets[el.get("Id")] = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "xl/" + target)
-    sheets = []
+            path = posixpath.normpath(target.lstrip("/") if target.startswith("/") else "xl/" + target)
+            targets[el.get("Id")] = (path, "chartsheet" not in el.get("Type", ""))
+    sheets, epoch = [], _EXCEL_EPOCH
     for event, el, _ in events("xl/workbook.xml"):
+        if event == "end" and _local(el.tag) == "workbookPr" and el.get("date1904") in ("1", "true"):
+            epoch = _EXCEL_EPOCH_1904
         if event == "end" and _local(el.tag) == "sheet":
             i = len(sheets)
-            rid = next((v for k, v in el.attrib.items() if _local(k) == "id"), None)
-            sheets.append((el.get("name") or f"Sheet{i + 1}", targets.get(rid) or f"xl/worksheets/sheet{i + 1}.xml"))
+            path, worksheet = targets.get(_attr(el, "id"), (f"xl/worksheets/sheet{i + 1}.xml", True))
+            if worksheet:  # a chart sheet holds no cells
+                sheets.append((el.get("name") or f"Sheet{i + 1}", path))
     out = io.StringIO()
     for name, path in sheets:
         if path not in names:
             continue
         out.write(f"## Sheet: {name}\n")
-        writer = csv.writer(out, lineterminator="\n")
-        cells: dict[int, str] = {}
+        writer = csv.writer(out)
+        width = height = None
+        # openpyxl's read-only rows: the next row to write, the last row read (1 before any), the row it was
+        # numbered from (a row without ``r`` is the one after), and that row's cells by column.
+        expected, index, numbered, column, last, row = 1, 1, 0, 0, 0, {}
         wide = False
+
+        def write(cells: dict[int, object], last: int) -> None:
+            nonlocal wide
+            if not cells and not width:
+                writer.writerow(())
+                return
+            n = width or last
+            wide = wide or n > _XLSX_MAX_COLUMNS
+            writer.writerow([cells.get(c) for c in range(1, min(n, _XLSX_MAX_COLUMNS) + 1)])
+
         for event, el, parent in events(path):
-            if event == "start":
-                continue
             tag = _local(el.tag)
-            if tag == "c":
-                column = _column(el.get("r") or "")
-                if column < 0:  # no reference, or one without letters: the next cell over
-                    column = len(cells)
-                if column >= _XLSX_MAX_COLUMNS:
+            if event == "start":
+                if tag == "row":
+                    index = numbered = _row_index(el.get("r"), numbered)
+                    column, last, row = 0, 0, {}
+                continue
+            if tag == "dimension":
+                width, height = _dimension(el.get("ref") or "")
+            elif tag == "c":
+                column = _column(el.get("r") or "") or column + 1  # no reference, or one without letters: the next
+                value = _cell(el, shared, epoch, dates, durations)
+                last = column
+                if column <= _XLSX_MAX_COLUMNS:
+                    row[column] = value
+                elif value is not None:
                     wide = True
-                else:
-                    cells[column] = _cell(el, shared)
                 _drop(el, parent)
             elif tag == "row":
-                if any(cells.values()):
-                    writer.writerow([cells.get(c, "") for c in range(max(cells) + 1)])
-                cells = {}
                 _drop(el, parent)
+                if height is not None and index > height:
+                    break
+                for _ in range(expected, index):
+                    write({}, 0)
+                expected = max(expected, index)
+                if expected <= index:
+                    write(row, last)
+                    expected += 1
                 if (cut := _cut(out, _XLSX_CUT_NOTE)) is not None:
                     return cut
+        if height is not None and height < index:
+            for _ in range(expected, height + 1):
+                write({}, 0)
         if wide:
             out.write(f"[columns past {_XLSX_MAX_COLUMNS} not shown]\n")
     return out.getvalue()
+
+
+def _row_index(r: str | None, previous: int) -> int:
+    """A row's number: its ``r``, else the one after the previous row's."""
+    try:
+        return int(float(r)) if r else previous + 1
+    except ValueError:
+        return previous + 1
+
+
+def _dimension(ref: str) -> tuple[int | None, int | None]:
+    """A worksheet's last column and row from its ``dimension`` (``A1:C3`` or ``A1``); None for either it can't give."""
+    last = ref.rpartition(":")[2]
+    column = _column(last)
+    digits = last.lstrip("$ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+    return (column if column > 0 else None), (int(digits) if digits.isdigit() else None)
 
 
 def _string_text(si) -> str:
@@ -1546,26 +1737,47 @@ def _string_text(si) -> str:
 
 
 def _column(ref: str) -> int:
-    """A cell reference's column, from 0: ``C5`` is 2, -1 with no letters; ``_XLSX_MAX_COLUMNS`` for any past the cap,
-    read no further, so a reference of millions of letters costs no more than a short one."""
+    """A cell reference's column, from 1: ``C5`` is 3, 0 with no letters; ``_XLSX_MAX_COLUMNS`` + 1 for any past the
+    cap, read no further, so a reference of millions of letters costs no more than a short one."""
     n = 0
-    for ch in ref:
+    for ch in ref.lstrip("$"):
         if not ("A" <= ch <= "Z" or "a" <= ch <= "z"):  # ASCII only: some letters' upper() is two, like ß's
             break
         n = n * 26 + ord(ch.upper()) - 64
         if n > _XLSX_MAX_COLUMNS:
-            return _XLSX_MAX_COLUMNS
-    return n - 1
+            return _XLSX_MAX_COLUMNS + 1
+    return n
 
 
-def _cell(c, shared: list[str]) -> str:
-    """A cell's shown value: a shared or inline string, TRUE/FALSE, or its cached value (``v``), a formula's too."""
-    kind = c.get("t")
+def _cell(c, shared: list[str], epoch: datetime, dates: set[int], durations: set[int]):
+    """A cell's value as openpyxl reads it with cached values: a string, a bool, an int or float, a date under a date
+    format, an error as its text, or None; csv writes each as the server's CSV does."""
+    kind = c.get("t", "n")
     if kind == "inlineStr":
-        return "".join(_string_text(el) for el in c if _local(el.tag) == "is")
-    value = next((el.text or "" for el in c if _local(el.tag) == "v"), "")
+        inline = _child(c, "is")
+        return _string_text(inline) if inline is not None else None
+    value = next((el.text for el in c if _local(el.tag) == "v"), None) or None
+    if value is None:
+        return None
     if kind == "s":
-        return shared[int(value)] if value.isdigit() and int(value) < len(shared) else ""
+        return shared[int(value)] if value.isdigit() and int(value) < len(shared) else None
     if kind == "b":
-        return "TRUE" if value == "1" else "FALSE"
-    return value
+        return value not in ("0", "false")
+    if kind == "d":
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    if kind != "n":  # str (a formula's string) and e (an error such as #DIV/0!)
+        return value
+    try:
+        number = float(value) if any(ch in value for ch in ".Ee") else int(value)
+    except ValueError:
+        return value
+    style = int(c.get("s") or 0) if (c.get("s") or "0").isdigit() else 0
+    if style not in dates:
+        return number
+    try:
+        return _from_excel(number, epoch, style in durations)
+    except (OverflowError, ValueError):
+        return "#VALUE!"

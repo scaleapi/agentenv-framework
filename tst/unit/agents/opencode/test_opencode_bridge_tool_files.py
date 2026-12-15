@@ -120,11 +120,13 @@ def _zip(parts: dict[str, str | bytes], types: bool = True) -> bytes:
     return out.getvalue()
 
 
-def _docx(body: str) -> bytes:
-    return _zip({"word/document.xml": f"<w:document {W}><w:body>{body}</w:body></w:document>"})
+def _docx(body: str, styles: str = "") -> bytes:
+    return _zip({"word/document.xml": f"<w:document {W}><w:body>{body}</w:body></w:document>",
+                 **({"word/styles.xml": f"<w:styles {W}>{styles}</w:styles>"} if styles else {})})
 
 
-def _xlsx(sheets: dict[str, str], strings: list[str] = (), target: str = "worksheets/") -> bytes:
+def _xlsx(sheets: dict[str, str], strings: list[str] = (), target: str = "worksheets/", dimension: str = "",
+          styles: str = "") -> bytes:
     """A workbook whose sheets are named in workbook.xml and found through its rels, the second listed first."""
     names = list(sheets)
     listed = "".join(f'<sheet name="{n}" sheetId="{i + 1}" r:id="rId{i + 1}"/>' for i, n in enumerate(names))
@@ -134,12 +136,13 @@ def _xlsx(sheets: dict[str, str], strings: list[str] = (), target: str = "worksh
         "xl/workbook.xml": f"<workbook {S} {R}><sheets>{listed}</sheets></workbook>",
         "xl/_rels/workbook.xml.rels": f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>',
         "xl/sharedStrings.xml": f"<sst {S}>{shared}</sst>",
-        **{f"xl/worksheets/s{i + 1}.xml": f"<worksheet {S}><sheetData>{sheets[n]}</sheetData></worksheet>"
+        **({"xl/styles.xml": f"<styleSheet {S}>{styles}</styleSheet>"} if styles else {}),
+        **{f"xl/worksheets/s{i + 1}.xml": f"<worksheet {S}>{dimension}<sheetData>{sheets[n]}</sheetData></worksheet>"
            for i, n in enumerate(names)},
     })
 
 
-def test_a_word_document_goes_as_its_paragraphs_and_tables():
+def test_a_word_document_goes_as_the_drive_servers_markdown():
     body = ('<w:p><w:r><w:t>Invoice </w:t></w:r><w:r><w:t>42</w:t><w:tab/><w:t>due</w:t></w:r></w:p>'
             '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cost</w:t></w:r></w:p></w:tc></w:tr>'
             '<w:tr><w:tc><w:p><w:r><w:t>Desk</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>100.00</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
@@ -147,7 +150,24 @@ def test_a_word_document_goes_as_its_paragraphs_and_tables():
     message = _result(_blob(_docx(body), DOCX_MIME))
 
     assert opencode_bridge._text_files(message) is True
-    assert _resource(message)["text"] == "Invoice 42\tdue\nItem | Cost\nDesk | 100.00\nSigned\nAnn"
+    # As the server's python-docx read: a table as a pipe table set off by blank lines; a content control at the
+    # body's level (w:sdt) left out.
+    assert _resource(message)["text"] == "Invoice 42\tdue\n\n| Item | Cost |\n|---|---|\n| Desk | 100.00 |\n"
+
+
+def test_a_word_documents_headings_lists_and_merged_cells_are_the_servers():
+    styles = ('<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>'
+              '<w:style w:type="paragraph" w:styleId="H2"><w:name w:val="heading 2"/></w:style>'
+              '<w:style w:type="paragraph" w:styleId="LP"><w:name w:val="List Paragraph"/></w:style>')
+    cell = lambda text, pr="": f"<w:tc>{pr}<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"  # noqa: E731
+    body = ('<w:p><w:pPr><w:pStyle w:val="H2"/></w:pPr><w:hyperlink><w:r><w:t>Fees</w:t></w:r></w:hyperlink></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="LP"/></w:pPr><w:r><w:t> late fee </w:t></w:r></w:p><w:p/>'
+            '<w:tbl><w:tr>' + cell("a|b", '<w:tcPr><w:vMerge w:val="restart"/></w:tcPr>') + cell("x") + '</w:tr>'
+            '<w:tr>' + cell("", "<w:tcPr><w:vMerge/></w:tcPr>") + cell("y") + '</w:tr>'
+            '<w:tr>' + cell("both", '<w:tcPr><w:gridSpan w:val="2"/></w:tcPr>') + '</w:tr></w:tbl>')
+
+    assert opencode_bridge._file_text(_docx(body, styles)) == (
+        "## Fees\n- late fee\n\n| a\\|b | x |\n|---|---|\n| a\\|b | y |\n| both |  |\n")
 
 
 def test_a_workbook_goes_as_each_sheet_by_name_as_csv():
@@ -158,8 +178,19 @@ def test_a_workbook_goes_as_each_sheet_by_name_as_csv():
 
     text = opencode_bridge._file_text(data)
 
-    # A date stays Excel's serial number, a formula its cached value.
-    assert text == '## Sheet: Totals\nDate,,"Paid, net"\n45291,3,TRUE\nNote,#DIV/0!\n## Sheet: Empty\n'
+    # As the server's openpyxl read: a formula as its cached value, a missing row as an empty line, CSV's CRLF.
+    assert text == '## Sheet: Totals\nDate,,"Paid, net"\r\n\r\n45291,3,True\r\nNote,#DIV/0!\r\n## Sheet: Empty\n'
+
+
+def test_a_workbooks_dates_and_dimension_are_read_as_the_server_reads_them():
+    styles = ('<numFmts><numFmt numFmtId="164" formatCode="dd/mm/yyyy;@"/></numFmts>'
+              '<cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="46"/></cellXfs>')
+    row = ('<row r="2"><c r="A2" s="1"><v>45291</v></c><c r="B2" s="2"><v>45291.5</v></c>'
+           '<c r="C2" s="3"><v>1.25</v></c><c r="D2" s="1"><v>0.75</v></c><c r="E2"><v>1E3</v></c></row>')
+    data = _xlsx({"Dates": row}, dimension='<dimension ref="A1:F3"/>', styles=styles)
+
+    assert opencode_bridge._file_text(data) == (
+        '## Sheet: Dates\n,,,,,\r\n2023-12-31 00:00:00,2023-12-31 12:00:00,"1 day, 6:00:00",18:00:00,1000.0,\r\n')
 
 
 def test_a_workbook_too_long_or_too_wide_is_cut_with_a_note(monkeypatch):
@@ -173,27 +204,27 @@ def test_a_workbook_too_long_or_too_wide_is_cut_with_a_note(monkeypatch):
     text = _resource(message)["text"]
     # The workbook's own note fits within the limit, so the generic cut never hides it.
     assert len(text) <= 60 and "more characters not shown" not in text
-    assert text.startswith("## Sheet: Big\n1\n2\n") and text.endswith("\n[the rest of the workbook not shown]\n")
+    assert text.startswith("## Sheet: Big\n1,\r\n2,\r\n") and text.endswith("\n[the rest of the workbook not shown]\n")
     assert "99" not in text and "9," not in text
     wide = '<row r="1"><c r="A1"><v>1</v></c><c r="XFD1"><v>9</v></c></row>'
-    assert opencode_bridge._file_text(_xlsx({"Wide": wide})) == "## Sheet: Wide\n1\n[columns past 2 not shown]\n"
+    assert opencode_bridge._file_text(_xlsx({"Wide": wide})) == "## Sheet: Wide\n1,\r\n[columns past 2 not shown]\n"
     # A reference of a million letters is read only to the cap.
     long_ref = f'<row r="1"><c r="A1"><v>1</v></c><c r="{"Z" * 1_000_000}1"><v>9</v></c></row>'
-    assert opencode_bridge._file_text(_xlsx({"Long": long_ref})) == "## Sheet: Long\n1\n[columns past 2 not shown]\n"
+    assert opencode_bridge._file_text(_xlsx({"Long": long_ref})) == "## Sheet: Long\n1,\r\n[columns past 2 not shown]\n"
 
 
 def test_a_sheet_found_through_a_relative_or_rooted_target_is_read():
     for target in ("./worksheets/", "../xl/worksheets/", "/xl/worksheets/"):
         data = _xlsx({"One": '<row r="1"><c r="A1"><v>7</v></c></row>'}, target=target)
 
-        assert opencode_bridge._file_text(data) == "## Sheet: One\n7\n"
+        assert opencode_bridge._file_text(data) == "## Sheet: One\n7\r\n"
 
 
 def test_a_non_ascii_letter_ends_a_cell_reference():
     # "ß".upper() is "SS", two letters, so a reference takes ASCII letters alone; one without is the next cell over.
     row = '<row r="1"><c r="A1"><v>1</v></c><c r="ß1"><v>2</v></c></row>'
 
-    assert opencode_bridge._file_text(_xlsx({"Odd": row})) == "## Sheet: Odd\n1,2\n"
+    assert opencode_bridge._file_text(_xlsx({"Odd": row})) == "## Sheet: Odd\n1,2\r\n"
 
 
 def test_a_long_document_is_cut_at_a_line_with_its_note(monkeypatch):
