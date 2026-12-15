@@ -679,9 +679,10 @@ class Task:
                 on_step_start, on_step_complete, log_prefix,
             )
             if first_error is not None:
-                await self._handle_failure(first_error_step_id, first_error, steps, context, instance_id, state.epoch)
+                await self._handle_failure(first_error_step_id, first_error, steps, context, instance_id, state.epoch,
+                                           self.headline_verifiers)
             elif instance_id and (end_step is None or end_step == total):
-                await record_run_end(instance_id, steps, context, state.epoch)
+                await record_run_end(instance_id, steps, context, state.epoch, headlines=self.headline_verifiers)
         return context
 
     async def _drive_dag(
@@ -915,7 +916,8 @@ class Task:
                 await _store.record_task_failure(
                     instance_id, first_error_step_id, context, error, Task._utc_now_str(), state.epoch,
                 )
-                await record_run_end(instance_id, steps, context, state.epoch, error=error)
+                await record_run_end(instance_id, steps, context, state.epoch, error=error,
+                                     headlines=self.headline_verifiers)
             raise
 
         return first_error, first_error_step_id
@@ -972,6 +974,7 @@ class Task:
         context: TaskStepContext,
         instance_id: str | None,
         attempt_epoch: int,
+        headlines: Sequence[str] | None,
     ) -> None:
         """Record the terminal failure and the run's result on the instance, and re-raise it."""
         from .store import record_task_failure
@@ -980,7 +983,8 @@ class Task:
             await record_task_failure(
                 instance_id, failing_step_id, context, error, Task._utc_now_str(), attempt_epoch,
             )
-            await record_run_end(instance_id, steps, context, attempt_epoch, error=error)
+            await record_run_end(instance_id, steps, context, attempt_epoch, error=error,
+                                 headlines=headlines)
         raise error
 
     @staticmethod

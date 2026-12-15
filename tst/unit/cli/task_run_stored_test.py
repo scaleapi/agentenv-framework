@@ -117,7 +117,8 @@ def test_a_context_that_cant_be_exported_fails_the_command(tmp_path, fail):
 
     assert result.exit_code == 1, result.output
     assert "Couldn't write the run's context" in result.output and "Task completed!" not in result.output
-    assert ("Run FAILED: RuntimeError: boom" in result.output) == fail
+    assert ("ungraded: task_error (the task's own step failed; fix the task) at step 'only': RuntimeError: boom"
+            in result.output) == fail
 
 
 def test_a_context_json_that_cant_be_stored_fails_before_anything_is_submitted(tmp_path, monkeypatch):

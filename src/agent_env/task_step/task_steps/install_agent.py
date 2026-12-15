@@ -43,7 +43,7 @@ from agent_env.providers.sandbox_providers.local_docker.provider import (
 from agent_env.store.base import NotFoundError
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.deploy_agent import picks_another_agent
 from agentenv_protocol.types import CONTROL_TOKEN_ENV
 
@@ -182,6 +182,7 @@ def _installed_model_host(agent: A2AAgent) -> Optional[str]:
 
 class InstallAgentTaskStep(TaskStep):
     type: ClassVar[str] = "install_agent"
+    step_role = StepRole.AGENT_SETUP
     entity_refs = (EntityRef.agent("a2a_agent_id", version_field="a2a_agent_version"),)
     field_scopes = {**TaskStep.field_scopes, "a2a_agent_id": FieldScope.USER, "a2a_agent_version": FieldScope.USER,
                     "model_headers": FieldScope.USER}

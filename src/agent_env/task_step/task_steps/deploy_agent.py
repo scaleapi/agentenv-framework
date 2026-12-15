@@ -45,7 +45,7 @@ from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps import egress_proxy as proxying
 from agent_env.task_step.task_steps.mcp_cli_builder.codegen import ROLE_ENV_VAR
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import find_agent_container
@@ -193,6 +193,7 @@ def _check_peer_tools(agent_config: dict | None, agent_name: str) -> None:
 
 class DeployAgentTaskStep(TaskStep):
     type: ClassVar[str] = "deploy_agent"
+    step_role = StepRole.AGENT_SETUP
     entity_refs = (
         EntityRef.env("env_ids[]"),
         EntityRef.agent("a2a_agent_id", version_field="a2a_agent_version"),

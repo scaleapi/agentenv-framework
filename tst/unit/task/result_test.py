@@ -9,7 +9,7 @@ from typing import ClassVar
 
 import pytest
 
-from agent_env.bundle.run import Outcome, TaskRun, _mark_cancelled
+from agent_env.bundle.run import _OUTCOMES, Outcome, TaskRun, _mark_cancelled
 from agent_env.config.runtime import Config
 from agent_env.runner.local_runner import LocalRunner
 from agent_env.runner.runner import RunStatus
@@ -22,11 +22,11 @@ from agent_env.task.result import (
     RESULT_RULES_VERSION,
     UNCLASSIFIED,
     RunResult,
-    decide,
     grade_version,
     record_cancelled_run,
     record_run_end,
     record_run_result,
+    rules_v0,
 )
 from agent_env.task.store import (
     EVAL_SLOT_KEY,
@@ -101,7 +101,11 @@ def _bundle_outcome_before(cancelled, error, failed_steps, scores) -> Outcome:
         return Outcome.FAILED
     if not scores:
         return Outcome.UNSCORED
-    return Outcome.PASSED if all(score >= 1 for score in scores.values()) else Outcome.BELOW_ONE
+    return Outcome.PASSED if all(score >= 1 for score in scores.values()) else Outcome.BELOW_THRESHOLD
+
+
+# The bundle's outcome for each v0 result, as it stood: a run with no score was unscored.
+_V0_OUTCOMES = {**_OUTCOMES, RunResult.GRADED: Outcome.UNSCORED}
 
 
 _FAILED_STEPS = ([], [{"step_id": "a", "retried": True}], [{"step_id": "a"}],
@@ -116,28 +120,27 @@ _VERIFICATIONS = ({}, {"v-vid": {"score": 1.0}}, {"v-vid": {"score": 1}}, {"v-vi
     (False, True), (None, RuntimeError("boom")), _FAILED_STEPS, _VERIFICATIONS)))
 def test_rules_v0_give_every_finished_bundle_run_the_outcome_the_bundle_gave_it(cancelled, error, failed_steps,
                                                                                 verifications):
+    """A stored v0 result keeps meaning what it meant: rules 0 still give the bundle's outcome as it stood."""
     steps = [_Score("v"), _Score("w")]
     context = TaskStepContext()
     context.metadata.update(failed_steps=failed_steps, verifications=verifications)
     scores = {key: float(v["score"]) for key, v in verifications.items() if isinstance(v.get("score"), (int, float))}
     scores = {{"v-vid": "v", "w-vid": "w"}.get(key, key): score for key, score in scores.items()}
 
-    run = TaskRun(entry=None, task=Task(id="t", version=1, steps=steps), context=context, error=error, duration=0.0,
-                  cancelled=cancelled)
-
-    assert run.outcome is _bundle_outcome_before(cancelled, error, failed_steps, scores)
-    assert grade_version(steps, context, error=error, cancelled=cancelled)["scores"] == scores
+    assert _V0_OUTCOMES[rules_v0(steps, context, error, cancelled).result] is _bundle_outcome_before(
+        cancelled, error, failed_steps, scores)
+    assert grade_version(steps, context, headlines=None, error=error, cancelled=cancelled)["scores"] == scores
 
 
 def test_v0_names_each_outcome_by_its_result_and_says_why_a_run_is_ungraded():
     context = TaskStepContext()
-    assert decide([], context).result is RunResult.GRADED
-    assert decide([], context, RuntimeError("boom")) == decide([], context, RuntimeError("other"))
-    assert decide([], context, RuntimeError("boom")).result is RunResult.UNGRADED
-    assert decide([], context, RuntimeError("boom")).cause == UNCLASSIFIED
-    assert decide([], context, cancelled=True).result is RunResult.CANCELLED
-    assert decide([], context, cancelled=True).cause is None
-    assert RESULT_RULES_VERSION == 0 and set(RESULT_RULES) == {0}
+    assert rules_v0([], context, None, False).result is RunResult.GRADED
+    assert rules_v0([], context, RuntimeError("boom"), False) == rules_v0([], context, RuntimeError("other"), False)
+    assert rules_v0([], context, RuntimeError("boom"), False).result is RunResult.UNGRADED
+    assert rules_v0([], context, RuntimeError("boom"), False).cause == UNCLASSIFIED
+    assert rules_v0([], context, None, True).result is RunResult.CANCELLED
+    assert rules_v0([], context, None, True).cause is None
+    assert RESULT_RULES_VERSION == 1 and set(RESULT_RULES) == {0, 1}
 
 
 def test_a_grade_version_copies_fields_a_named_grade_has():
@@ -153,7 +156,8 @@ async def test_a_run_records_one_grade_version_on_its_instance_and_none_in_its_c
     stored = find_task_instance(context.instance_id)
     [entry] = stored.result
     assert {k: v for k, v in entry.items() if k not in ("at", "grades")} == {
-        "result_rules_version": 0, "result": "below_threshold", "cause": None, "scores": {"good": 1.0, "low": 0.5}}
+        "result_rules_version": 1, "result": "graded", "cause": "none", "cause_step": None, "flags": [],
+        "scores": {"good": 1.0, "low": 0.5}}
     assert set(entry["grades"]) == {"good", "low"}
     assert entry["grades"]["low"] == {
         **{field: context.metadata["grades"]["low"][field] for field in GRADE_FIELDS}, "passed": True}
@@ -163,16 +167,18 @@ async def test_a_run_records_one_grade_version_on_its_instance_and_none_in_its_c
 
 
 @pytest.mark.asyncio
-async def test_a_failed_step_makes_the_run_ungraded_and_a_retried_one_doesnt(local_stores):
+async def test_a_task_step_that_stops_the_run_leaves_it_ungraded_and_a_tolerated_one_is_flagged(local_stores):
     failing = Task(id="t", version=1, steps=[_Step("a", fails=True), _Score("v")])
     with pytest.raises(RuntimeError):
         await failing.run(context=(failed := TaskStepContext()))
     [entry] = find_task_instance(failed.instance_id).result
-    assert (entry["result"], entry["cause"]) == ("ungraded", UNCLASSIFIED)
+    assert (entry["result"], entry["cause"], entry["cause_step"], entry["flags"]) == ("ungraded", "task_error", "a", [])
 
     tolerated = Task(id="t", version=1, steps=[_Step("a", fails=True, fail_task_on_error=False), _Score("v")])
     context = await tolerated.run(context=TaskStepContext())
-    assert find_task_instance(context.instance_id).result[0]["result"] == "ungraded"
+    [entry] = find_task_instance(context.instance_id).result
+    assert (entry["result"], entry["cause"], entry["flags"]) == ("passed", "none",
+                                                                 [{"step_id": "a", "cause": "task_error"}])
 
     retried = Task(id="t", version=1, steps=[
         _Step("b", flaky=True, retry_config=RetryConfig(retry_from_step_id="b", max_retries=1)), _Score("v")])
@@ -217,15 +223,16 @@ def test_a_result_from_an_attempt_a_later_one_replaced_is_refused(local_stores):
     instance = register_task_instance("t", 1, 1)
     register_task_instance("t", 1, 1, instance_id=instance.instance_id)  # a retry: attempt epoch 1
 
-    assert record_run_result(instance.instance_id, [], TaskStepContext(), attempt_epoch=0) is None
+    assert record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None, attempt_epoch=0) is None
     assert find_task_instance(instance.instance_id).result == []
-    assert record_run_result(instance.instance_id, [], TaskStepContext(), attempt_epoch=1)["result"] == "graded"
-    assert record_run_result(instance.instance_id, [], TaskStepContext())["result"] == "graded"
+    assert record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None,
+                             attempt_epoch=1)["result"] == "ungraded"
+    assert record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None)["cause"] == "none"
 
 
 def test_a_rerun_clears_the_result_until_it_ends_again(local_stores):
     instance = register_task_instance("t", 1, 1)
-    record_run_result(instance.instance_id, [], TaskStepContext())
+    record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None)
 
     register_task_instance("t", 1, 1, instance_id=instance.instance_id)
 
@@ -267,10 +274,12 @@ def test_a_malformed_eval_slot_is_refused_before_anything_is_written(local_store
 @pytest.mark.asyncio
 async def test_every_worker_records_the_same_result_for_the_same_run(local_stores, monkeypatch):
     """Task.run (task run, run BUNDLE), LocalRunner (eval run and task run through the configured runner) and a worker
-    that dispatches the steps itself, as AgentEnvHub's does, then records the result through the shared function."""
+    that dispatches the steps itself, as AgentEnvHub's does, then records the result through the shared function, each
+    deciding by the task's headline."""
     def build():
         return Task(id="t", version=1, steps=[
-            _Step("a"), _Step("b", fails=True, fail_task_on_error=False), _Score("good", 1.0), _Score("low", 0.25)])
+            _Step("a"), _Step("b", fails=True, fail_task_on_error=False), _Score("good", 1.0), _Score("low", 0.25)],
+            headline_verifiers=["good"])
 
     direct = await build().run(context=TaskStepContext())
 
@@ -298,12 +307,13 @@ async def test_every_worker_records_the_same_result_for_the_same_run(local_store
         await record_step_complete(instance.instance_id, step.id, build_context_update_ops(before, context),
                                    len(task.steps), datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
                                    TaskStepStatus.SUCCESS)
-    await record_run_end(instance.instance_id, task.steps, context, instance.attempt_epoch)
+    await record_run_end(instance.instance_id, task.steps, context, instance.attempt_epoch,
+                         headlines=task.headline_verifiers)
 
     results = [_without_time(find_task_instance(i).result)
                for i in (direct.instance_id, handle.instance_id, instance.instance_id)]
     assert results[0] == results[1] == results[2]
-    assert results[0][0]["result"] == "ungraded"
+    assert (results[0][0]["result"], results[0][0]["flags"]) == ("passed", [{"step_id": "b", "cause": "task_error"}])
 
 
 def _blocking_first_write(monkeypatch):
@@ -412,12 +422,12 @@ def test_a_bundle_runs_late_cancel_mark_leaves_a_newer_attempts_status_and_resul
     run = TaskRun(entry=None, task=Task(id="t", version=1, steps=[_Score("v")]), context=context, error=None,
                   duration=0.0, cancelled=True, attempt_epoch=0)
     retry = register_task_instance("t", 1, 1, instance_id=instance.instance_id)
-    record_run_result(instance.instance_id, [], TaskStepContext(), attempt_epoch=retry.attempt_epoch)
+    record_run_result(instance.instance_id, [], TaskStepContext(), headlines=None, attempt_epoch=retry.attempt_epoch)
 
     _mark_cancelled((run,), "Ctrl-C")
 
     stored = find_task_instance(instance.instance_id)
-    assert (stored.status, [entry["result"] for entry in stored.result]) == ("running", ["graded"])
+    assert (stored.status, [entry["result"] for entry in stored.result]) == ("running", ["ungraded"])
 
 
 def test_a_cancelled_run_is_marked_with_its_result_in_one_write(local_stores, monkeypatch):
@@ -458,7 +468,7 @@ async def test_the_cancel_follows_a_result_write_answered_as_failed(monkeypatch)
             release.wait(10)
 
     monkeypatch.setattr(result_module, "record_run_result", answered_failed)
-    end = asyncio.ensure_future(record_run_end("i", [], TaskStepContext(), 0))
+    end = asyncio.ensure_future(record_run_end("i", [], TaskStepContext(), 0, headlines=None))
     await _until(lambda: calls, "result write")
     end.cancel()
     await asyncio.sleep(0.05)
