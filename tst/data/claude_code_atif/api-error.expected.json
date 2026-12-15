@@ -36,7 +36,14 @@
       "kind": "infra_error",
       "message": "API Error: 400 refused by the recording proxy"
      },
-     "state": "failed"
+     "state": "failed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 0
+       }
+      }
+     ]
     }
    }
   }

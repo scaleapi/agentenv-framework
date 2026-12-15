@@ -199,7 +199,20 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "failed"
+     "state": "failed",
+     "data": [
+      {
+       "data": {
+        "error_type": "cli_error",
+        "error_message": "API error 400: {\"error\": {\"message\": \"refused by the recording proxy\", \"code\": 400}} (after 10 provider attempts)"
+       }
+      }
+     ],
+     "error": {
+      "kind": "agent_error",
+      "message": "API error 400: {\"error\": {\"message\": \"refused by the recording proxy\", \"code\": 400}} (after 10 provider attempts)",
+      "code": "muse_cli_error"
+     }
     }
    }
   }

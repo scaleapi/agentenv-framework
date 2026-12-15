@@ -78,7 +78,21 @@
    "llm_call_count": 1,
    "extra": {
     "agentenv": {
-     "state": "completed"
+     "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 1,
+        "token_usage": {
+         "input_tokens": 23925,
+         "cached_input_tokens": 11929,
+         "cache_write_input_tokens": 11990,
+         "output_tokens": 41,
+         "reasoning_output_tokens": 0
+        }
+       }
+      }
+     ]
     }
    }
   },
@@ -190,7 +204,21 @@
    "llm_call_count": 1,
    "extra": {
     "agentenv": {
-     "state": "completed"
+     "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 0,
+        "token_usage": {
+         "input_tokens": 62065,
+         "cached_input_tokens": 60316,
+         "cache_write_input_tokens": 1005,
+         "output_tokens": 125,
+         "reasoning_output_tokens": 0
+        }
+       }
+      }
+     ]
     }
    }
   }

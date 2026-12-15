@@ -42,6 +42,20 @@
    "extra": {
     "agentenv": {
      "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 0,
+        "token_usage": {
+         "input_tokens": 13592,
+         "cached_input_tokens": 3456,
+         "cache_write_input_tokens": 0,
+         "output_tokens": 133,
+         "reasoning_output_tokens": 126
+        }
+       }
+      }
+     ],
      "reasoning": [
       {
        "chars": 0,

@@ -80,7 +80,20 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "failed"
+     "state": "failed",
+     "data": [
+      {
+       "data": {
+        "error_type": "cli_error",
+        "error_message": "Internal error: {\n  \"message\": \"API error (status 400 Bad Request): refused by the recording proxy\",\n  \"http_status\": 400\n}"
+       }
+      }
+     ],
+     "error": {
+      "kind": "agent_error",
+      "message": "Internal error: {\n  \"message\": \"API error (status 400 Bad Request): refused by the recording proxy\",\n  \"http_status\": 400\n}",
+      "code": "grok_cli_error"
+     }
     }
    }
   }

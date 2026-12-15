@@ -45,7 +45,12 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "failed"
+     "state": "failed",
+     "error": {
+      "kind": "agent_error",
+      "message": "ModelRequestRejectedError: status_code: 400, model_name: anthropic/claude-haiku-4-5, body: {'error': {'message': 'refused by the recording proxy', 'code': 400}}",
+      "code": "browser_use.error"
+     }
     }
    }
   }

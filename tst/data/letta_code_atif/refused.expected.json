@@ -45,7 +45,20 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "failed"
+     "state": "failed",
+     "data": [
+      {
+       "data": {
+        "error_type": "cli_error",
+        "error_message": "Letta Code exited 1 without completing\n"
+       }
+      }
+     ],
+     "error": {
+      "kind": "agent_error",
+      "message": "Letta Code exited 1 without completing\n",
+      "code": "letta_code_cli_error"
+     }
     }
    }
   }

@@ -45,7 +45,21 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "failed"
+     "state": "failed",
+     "data": [
+      {
+       "data": {
+        "error_type": "antigravity_error",
+        "error_code": "antigravity_error",
+        "error_message": "Agent execution terminated due to error. (\"request failed (code 400): refused by the recording proxy\")"
+       }
+      }
+     ],
+     "error": {
+      "kind": "infra_error",
+      "message": "Agent execution terminated due to error. (\"request failed (code 400): refused by the recording proxy\")",
+      "code": "antigravity_error"
+     }
     }
    }
   }
