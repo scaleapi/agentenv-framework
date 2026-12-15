@@ -17,7 +17,7 @@ from agent_env.config.model import ModelRole
 from agent_env.config.model_pricing import (
     Cost, CostStatus, PriceSource, ReportedBy, Tokens, configured_prices, price,
 )
-from agent_env.task_step.context import ATTEMPT_EPOCH, DeployedAgent, TaskStepContext
+from agent_env.task_step.context import ATTEMPT_EPOCH, STEP_TRY, DeployedAgent, TaskStepContext
 
 if TYPE_CHECKING:
     from agent_env.a2a_agent.protocol import TerminalResponse
@@ -72,7 +72,8 @@ class UsageEntry(CostFields):
     holds each model's counts and cost at its own rate, ``cost_usd`` is their sum, and the entry has no
     ``unit_prices`` or ``uncached_input_tokens`` of its own. ``service_tier`` and ``speed`` are the ones the turns
     agree on (``agreed_service_level``), left out when none reported one; a cost priced off the standard ones is
-    marked ``standard_service_tier``."""
+    marked ``standard_service_tier``. ``step_try`` is which try of the step under its attempt the turns ran in, given
+    only when the step's runner set ``STEP_TRY``."""
 
     role: str
     model: Optional[str]
@@ -96,18 +97,21 @@ class UsageEntry(CostFields):
     env_id: NotRequired[str]
     gateway_boot: NotRequired[str]
     gateway_version: NotRequired[int]
+    step_try: NotRequired[int]
 
 
 @dataclass
 class RoleUsage:
     """One role's turns in one step: the model it ran, the host of the endpoint it called, the attempt epoch the step
-    ran under, and each turn's usage, None for a turn that reported none. ``call_costs`` are the costs of calls core
+    ran under and, when its runner says, which try of the step under that epoch it was (``STEP_TRY``), and each turn's
+    usage, None for a turn that reported none. ``call_costs`` are the costs of calls core
     made itself (``StepUsage.reply``), each costed when it was made; a role with them is costed from them alone."""
 
     role: str
     model: Optional[str] = None
     endpoint_host: Optional[str] = None
     attempt: Optional[int] = field(default_factory=ATTEMPT_EPOCH.get)
+    step_try: Optional[int] = field(default_factory=STEP_TRY.get)
     turns: list[Optional[Usage]] = field(default_factory=list)
     unparsed: list[dict] = field(default_factory=list)
     call_costs: list[Cost] = field(default_factory=list)
@@ -150,6 +154,8 @@ class RoleUsage:
         entry = UsageEntry(role=self.role, model=self.model, endpoint_host=self.endpoint_host, attempt=self.attempt,
                            turns=len(self.turns), **{name: _total(reported, name) for name in _COUNTERS},
                            input_includes_cache=_agreed(counted), **cost.fields(), partial=partial)
+        if self.step_try is not None:
+            entry["step_try"] = self.step_try
         if models is not None:
             entry["models"] = [row for row, _ in models]
         for name in SERVICE_LEVEL_FIELDS:
@@ -292,9 +298,9 @@ def executor_entry(calls: Iterable[Mapping], *, gateway_boot: str, gateway_versi
     """One env gateway's executor calls as one ``executor`` entry: each call's usage read as its executor reported it
     (``read_usage``), one still running or that reported none counted as a call of unknown usage, which makes the entry
     a lower bound, never $0; priced as any role's turns are, by model where the executors gave their counts by model.
-    It has no attempt, since it holds the gateway's calls whichever attempt made them, and it keeps the version of the
-    list it was read from (``older``). None when there were no calls."""
-    role = RoleUsage(EXECUTOR_ROLE, endpoint_host=endpoint_host, attempt=None)
+    It has no attempt or try, since it holds the gateway's calls whichever attempt made them, and it keeps the version
+    of the list it was read from (``older``). None when there were no calls."""
+    role = RoleUsage(EXECUTOR_ROLE, endpoint_host=endpoint_host, attempt=None, step_try=None)
     for call in calls:
         usage, unparsed = read_usage(call.get("usage"))
         role.add(usage if usage is not None else unreported(), unparsed)

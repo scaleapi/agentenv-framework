@@ -7,7 +7,7 @@ from agent_env.a2a_agent.protocol import TerminalResponse
 from agent_env.config.model import ModelRole
 from agent_env.config.model_call import ModelReply
 from agent_env.config.model_pricing import Assumed, Cost, CostStatus, ModelPrice, PriceTable, ReportedBy, Unpriced
-from agent_env.task_step.context import ATTEMPT_EPOCH, DeployedAgent, TaskStepContext
+from agent_env.task_step.context import ATTEMPT_EPOCH, STEP_TRY, DeployedAgent, TaskStepContext
 from agent_env.task_step import usage as usage_module
 from agent_env.task_step.usage import RoleUsage, StepUsage
 
@@ -42,6 +42,23 @@ def test_the_entry_carries_the_attempt_its_step_ran_under():
     entry = role.entry(PriceTable())
 
     assert (entry["attempt"], entry["model"], entry["turns"], entry["tool_call_count"]) == (3, "claude-haiku-4-5", 1, None)
+
+
+def test_the_entry_carries_the_try_its_runner_numbered_and_none_otherwise():
+    token = STEP_TRY.set(2)
+    try:
+        numbered = RoleUsage("solver", "claude-haiku-4-5")
+        executor = usage_module.executor_entry([{"usage": None}], gateway_boot="boot", gateway_version=1, env_id="e",
+                                               endpoint_host=None, prices=PriceTable())
+    finally:
+        STEP_TRY.reset(token)
+    plain = RoleUsage("solver", "claude-haiku-4-5")
+    for role in (numbered, plain):
+        role.add(None)
+
+    assert numbered.entry(PriceTable())["step_try"] == 2
+    assert "step_try" not in plain.entry(PriceTable())
+    assert "step_try" not in executor
 
 
 def test_a_step_whose_roles_ran_no_turns_records_nothing():

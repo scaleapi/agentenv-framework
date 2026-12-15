@@ -425,9 +425,9 @@ orchestrators call it the same way. What callers rely on:
   the fields that step changed (a path-level diff) and derives `current_step` / `status`; failures go
   through `record_task_failure()`, retries through `undo_steps()`.
 - The instance keeps the run's usage ledger beside the context (`task/usage/ledger.py`): `usage`, every step's
-  `metadata.step_usage` entries keyed by attempt epoch, step and role, and `usage_total`, their sum. Each of those
-  writes merges into it: a completion its step's entries, even one a later attempt refused; `undo_steps()` the
-  rolled-back steps' (`usage=`); `record_task_failure()` and `record_teardown()` the context's; and
+  `metadata.step_usage` entries keyed by attempt epoch, step, the step's try and role, and `usage_total`, their sum.
+  Each of those writes merges into it: a completion its step's entries, even one a later attempt refused;
+  `undo_steps()` the rolled-back steps' (`usage=`); `record_task_failure()` and `record_teardown()` the context's; and
   `record_task_cancelled()` the `usage=` it is given. While a step runs, `Task.run` writes its entries so far every 15
   seconds in which they changed (`task/usage/running.py`, `record_running_usage()`), so a budget sees a long step's
   spend and a worker that dies mid-step keeps it. Those entries are marked `running`, which makes
@@ -465,7 +465,10 @@ orchestrators call it the same way. What callers rely on:
 - Each step runs with `task_step.context.ATTEMPT_EPOCH` set to the attempt epoch it was dispatched
   under, in its own asyncio task, so the usage a prompt step records (`metadata["step_usage"]`,
   `PromptResponse.usage`) says which attempt spent it. A runner that calls `step.execute()` itself, not
-  through `Task.run()`, sets it the same way, or its entries carry no attempt.
+  through `Task.run()`, sets it the same way, or its entries carry no attempt. A runner that runs a step again under
+  the same epoch, as a durable-execution retry of the step does, also sets `task_step.context.STEP_TRY` to the try's
+  number and writes a failed try's entries (`record_usage()`) before the next try starts: the ledger keeps each try's
+  entries apart (`step_try`), where without it a later try's replace an earlier one's.
 - When a call ends the run (its last step, a failure or a cancel; not a call `end_step` stops short), `Task.run()`
   records the run's result on the instance (`task/result.py`): `result`, a top-level field outside the context, a
   grade version per grading, each with its `result` and `cause` under `result_rules_version` (`RESULT_RULES`; v0 is
