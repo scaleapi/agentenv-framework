@@ -181,6 +181,22 @@ def test_a_credential_by_its_shape_is_dropped_from_an_env_var_and_masked_anywher
     assert not any(token in path.read_text() for path in imported.root.rglob("*") if path.is_file())
 
 
+def test_model_headers_that_name_or_hold_a_secret_are_left_out_and_the_rest_kept(store):
+    _task("headers", [{"id": "box", "type": "deploy_sandbox", "sandbox_name": "box", "sandbox_mode": "vm"},
+                      {"id": "install", "type": "install_agent", "sandbox_name": "box", "a2a_agent_id": "solver",
+                       "agent_name": "installed", "model_headers": {
+                           "Authorization": "Bearer abc", "X-Key": TOKENS["an API key"],
+                           "x-litellm-tags": "useCase:triage"}}])
+
+    imported = import_task("headers", store / "headers", include_scopes=[FieldScope.USER])
+
+    assert _steps(imported.root, "headers")[1]["model_headers"] == {"x-litellm-tags": "useCase:triage"}
+    assert [(drop.where, drop.why) for drop in imported.dropped] == [
+        ("tasks/headers.json: step 'install': model_headers.Authorization", "dropped: its name looks like a secret"),
+        ("tasks/headers.json: step 'install': model_headers.X-Key", "dropped: its value holds an API key"),
+    ]
+
+
 def test_text_that_only_resembles_a_credential_is_kept(store):
     kept = ["sk-learn-is-a-python-library", "max_tokens=4096", "eyJ is how a JWT starts", "ssh://git@github.com/o/r",
             "commit 5a3c2bf0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6"]
@@ -601,7 +617,8 @@ SCOPED = [
     {"id": "judge", "type": "rubrics_verifier", "verifier_id": "judge", "prompt_id": "prompt",
      "judge_sandbox_type": "modal", "criteria": [{"id": "c1", "description": "closed every duplicate"}]},
     {"id": "box", "type": "deploy_sandbox", "sandbox_name": "box", "sandbox_mode": "vm"},
-    {"id": "install", "type": "install_agent", "sandbox_name": "box", "a2a_agent_id": "solver", "agent_name": "installed"},
+    {"id": "install", "type": "install_agent", "sandbox_name": "box", "a2a_agent_id": "solver", "agent_name": "installed",
+     "model_headers": {"x-litellm-tags": "useCase:triage"}},
     {"id": "fetch", "type": "load_artifact", "sandbox_name": "box", "urls": ["s3://their-bucket/rows.csv"],
      "destination_path": "/data"},
     {"id": "build", "type": "run_docker_container", "sandbox_name": "box", "docker_context_url": "s3://their-bucket/ctx.zip"},
@@ -613,7 +630,7 @@ SCOPED_FIELDS = {"env": ["sandbox_type", "metadata.attribution"],
                  "prompt": ["trajectory_output_prefix", "max_thinking_tokens"],  # a set zero is set
                  # The judge's author named no model, so none was stored and none is dropped.
                  "judge": ["judge_sandbox_type"],
-                 "install": ["a2a_agent_id"],
+                 "install": ["a2a_agent_id", "model_headers"],
                  "fetch": ["urls"],
                  "build": ["docker_context_url"],
                  # A skill is stored under both spellings of its object_url.

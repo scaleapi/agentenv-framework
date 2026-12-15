@@ -62,7 +62,7 @@ _DRY_RUN = "Dry run: nothing is written or run."
               help="Skip, rather than emulate, a computer env's arch the provider it composes on doesn't run "
                    "natively; a later run or env build builds it.")
 @click.option("--skip-lint", is_flag=True,
-              help="Run tasks agent-env task lint refuses for its own rules (a field no step reads, a headline or aggregate source that grades nothing), saying them; a step's own config problems still refuse it.")
+              help="Run tasks agent-env task lint refuses for its own rules (a field no step reads, a headline or aggregate source that grades nothing, a headline that can't be the reward), saying them; a step's own config problems still refuse it.")
 @click.pass_context
 def run(ctx: click.Context, bundle: str | None, tasks: tuple[str, ...], evals: tuple[str, ...], model: str | None,
         user_model: str | None, judge_model: str | None, judge_samples: int | None, min_judge_agreement: float | None, agent: str | None,

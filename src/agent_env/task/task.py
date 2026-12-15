@@ -366,7 +366,8 @@ class Task:
     ``entity_ids`` maps each id a bundle rewrote in the task's steps, as the task names it, to the id the bundle gave
     it; ``run`` puts it in ``context.metadata`` for ``run_entity_id``. None for a task stored as written.
     ``headline_verifiers`` names, by step id, the grades that are the task's reward: one is the reward and the run's
-    pass or fail, several a multi-reward over them; None, or empty, a multi-reward over every grade.
+    pass or fail, several a multi-reward over them; None, or empty, its only grade that can be a reward, else a
+    multi-reward over every grade (``agent_env.eval.headline``).
     """
 
     type: ClassVar[str] = "task"

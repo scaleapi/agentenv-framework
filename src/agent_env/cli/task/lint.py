@@ -15,8 +15,8 @@ def lint(path: Path | None, task_id: str | None, task_version: int | None):
 
     \b
     Errors are configs that can't run or grade correctly: an unknown field, a step's
-    own config problems, a headline that isn't a verifier, an aggregate source no
-    verifier writes. They also refuse agent-env run, bundle register, task create and
+    own config problems, a headline that isn't a verifier or can't be the task's
+    reward, an aggregate source no verifier writes. They also refuse agent-env run, bundle register, task create and
     eval run. Warnings block nothing. Exits non-zero when there are errors. A bundle
     folder is planned as a run plans it and --id reads the stored task, so both read
     the configured stores; a task file on its own reads them only where a step's own

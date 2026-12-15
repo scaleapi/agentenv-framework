@@ -3,7 +3,7 @@
 ``multi_turn.format``'s parser and adds their answers to the context, with the row's tools in place of verl's own: each
 call is a call to the tool on the row's episode, the model's last reply ends the turn it left open, and the episode's
 reward is the rollout's ``reward_score``, so verl's reward function isn't called. CI checks it on verl 0.9.1 and
-main."""
+main, which keeps the tools under ``verl.experimental.agent_loop.tools`` where 0.9 had them in ``verl.tools``."""
 
 from __future__ import annotations
 
@@ -15,8 +15,14 @@ from typing import Any
 try:
     from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
     from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
-    from verl.tools.function_tool import FunctionTool
-    from verl.tools.schemas import OpenAIFunctionToolSchema
+    try:
+        from verl.experimental.agent_loop.tools.function_tool import FunctionTool
+        from verl.experimental.agent_loop.tools.schemas import OpenAIFunctionToolSchema
+    except ModuleNotFoundError as moved:
+        if moved.name is None or not moved.name.startswith("verl.experimental.agent_loop.tools"):
+            raise
+        from verl.tools.function_tool import FunctionTool
+        from verl.tools.schemas import OpenAIFunctionToolSchema
 except ModuleNotFoundError as exc:
     if exc.name is None or exc.name.split(".")[0] != "verl":
         raise

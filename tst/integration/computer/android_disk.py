@@ -9,14 +9,20 @@ import os
 import shutil
 import stat
 import subprocess
+import tarfile
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
 
 from agent_env.config.paths import cache_root
+from agent_env.providers.sandbox_providers.host_images import SOURCES_LABEL
 
 SDK = "https://dl.google.com/android/repository/"
 DEBS = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/"
+UBUNTU = "public.ecr.aws/docker/library/ubuntu:24.04@sha256:24737cef17f4e22b1977df7d9a05e77c4e28b7da5b8911f8d8ccda136bf3573c"
+UV = "ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336"
+PROTOCOL = Path(__file__).resolve().parents[3] / "packages" / "agentenv-protocol"
 
 #: (url, sha256, where it unpacks under base/sdk).
 ZIPS = [
@@ -74,6 +80,22 @@ mv "$HOME/stand-in.env.part" "$HOME/stand-in.env"
 exec sleep infinity
 """
 
+DRIVER = "from agentenv_protocol.computer import AndroidDriver\n"
+DRIVER_SERVICE = "../../base/python/bin/python3 -m agentenv_protocol.computer.serve driver.py:AndroidDriver\n"
+
+PYTHON_BUILD = f"""\
+FROM {UV} AS uv
+FROM {UBUNTU} AS build
+COPY --from=uv /uv /usr/local/bin/uv
+COPY requirements.txt /requirements.txt
+ENV UV_PYTHON_INSTALL_DIR=/opt/py
+RUN uv python install 3.12 && found=$(uv python find --managed-python 3.12) \\
+    && cp -a "$(dirname "$(dirname "$(readlink -f "$found")")")" /python \\
+    && uv pip install --python /python/bin/python3 --break-system-packages --no-deps -r /requirements.txt
+RUN --mount=from=protocol,target=/protocol,rw uv pip install --python /python/bin/python3 --break-system-packages \\
+    --no-deps /protocol
+"""
+
 
 def android_disk(launcher: str) -> Path:
     """The packed folder, its libraries unpacked with ``launcher``'s dpkg-deb."""
@@ -102,6 +124,77 @@ def android_disk(launcher: str) -> Path:
         (work / "guest").write_text("android")
         os.replace(work, disk)
         return disk
+
+
+def android_disk_image(launcher: str, driver: bool = False) -> str:
+    """The packed folder as a computer's disk form, an image holding it at /disk, built for amd64 unless held; with
+    ``driver``, a layer over it puts AndroidDriver beside the emulator in place of the stand-in."""
+    disk = android_disk(launcher)
+    tag = _imported(f"agentenv-android-disk:{disk.name}", disk)
+    if not driver:
+        return tag
+    requirements = _requirements()
+    dockerfile = (f"{PYTHON_BUILD}FROM {tag}\nCOPY --from=build /python /disk/base/python\n"
+                  "COPY driver.py services /disk/composed/beside/\n")
+    key = hashlib.sha256(json.dumps([dockerfile, DRIVER, DRIVER_SERVICE, requirements, _protocol_digest()]).encode())
+    with tempfile.TemporaryDirectory() as context:
+        (Path(context) / "requirements.txt").write_text(requirements)
+        (Path(context) / "driver.py").write_text(DRIVER)
+        (Path(context) / "services").write_text(DRIVER_SERVICE)
+        return _image(f"agentenv-android-disk:driver-{key.hexdigest()[:16]}", dockerfile, Path(context),
+                      "--build-context", f"protocol={PROTOCOL}")
+
+
+def _imported(tag: str, disk: Path) -> str:
+    if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
+        importing = subprocess.Popen(["docker", "import", "--platform", "linux/amd64", "--change",
+                                      f"LABEL {SOURCES_LABEL}={tag}", "-", tag],
+                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert importing.stdin and importing.stderr
+        try:
+            with tarfile.open(fileobj=importing.stdin, mode="w|") as tar:
+                tar.add(disk, arcname="disk", filter=_as_root)
+            importing.stdin.close()
+        except BrokenPipeError:
+            pass
+        except BaseException:
+            importing.kill()
+            importing.wait()
+            raise
+        if importing.wait():
+            raise RuntimeError(f"importing {tag} failed:\n{importing.stderr.read().decode()}")
+    return tag
+
+
+def _as_root(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    member.uid = member.gid = 0
+    member.uname = member.gname = "root"
+    return member
+
+
+def _image(tag: str, dockerfile: str, context: Path, *args: str) -> str:
+    if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
+        built = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag, "--label",
+                                f"{SOURCES_LABEL}={tag}", *args, "-f", "-", str(context)],
+                               input=dockerfile, text=True, capture_output=True)
+        if built.returncode:
+            raise RuntimeError(f"building {tag} failed:\n{built.stderr}")
+    return tag
+
+
+def _requirements() -> str:
+    return subprocess.run(["uv", "export", "--frozen", "--package", "agentenv-framework-protocol", "--extra", "computer",
+                           "--extra", "android", "--no-emit-project", "--no-hashes", "--no-header"],
+                          cwd=PROTOCOL.parents[1], check=True, capture_output=True, text=True).stdout
+
+
+def _protocol_digest() -> str:
+    digest = hashlib.sha256()
+    for path in sorted([PROTOCOL / "pyproject.toml", *(PROTOCOL / "src").rglob("*")]):
+        if path.is_file() and "__pycache__" not in path.parts:
+            digest.update(str(path.relative_to(PROTOCOL)).encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
 
 
 def _download(url: str, sha256: str, folder: Path) -> Path:

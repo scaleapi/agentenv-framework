@@ -21,6 +21,9 @@ HEARTBEAT_KEY = "_heartbeat_fn"
 # The attempt epoch the step running in this task was dispatched under, which ``Task.run`` sets for it; None for a
 # step run outside it.
 ATTEMPT_EPOCH: ContextVar[int | None] = ContextVar("agentenv_attempt_epoch", default=None)
+# Which try of the step running in this task this is, for a runner that runs a step again under the same attempt epoch,
+# as a durable-execution retry of the step does; None under ``Task.run``, whose retries each take an epoch of their own.
+STEP_TRY: ContextVar[int | None] = ContextVar("agentenv_step_try", default=None)
 # context.metadata[ENTITY_IDS_KEY]: the run's task's Task.entity_ids, set by Task.run.
 ENTITY_IDS_KEY = "entity_ids"
 # The context.metadata keys whose entries name a deployed env by its id, each with the index of the path segment that
@@ -76,7 +79,7 @@ class AgentTurnInfraError(RuntimeError):
 
 _REDACTED_KEYS = {
     "litellm_api_key", "judge_litellm_api_key", "usersim_api_key", "remote_tokens", "cf_access_client_secret",
-    HEARTBEAT_KEY,
+    "model_headers", HEARTBEAT_KEY,
 }
 
 
