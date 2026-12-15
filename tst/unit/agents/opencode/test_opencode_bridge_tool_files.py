@@ -517,3 +517,33 @@ def test_every_turn_gives_the_cli_its_mcp_servers_through_the_relay(monkeypatch)
     asyncio.run(opencode_bridge.run_opencode("go", "ctx", web_tools=True, mcp_servers={"env": {"url": "http://gw:1/mcp"}}))
 
     assert seen["mcp_servers"]["env"]["url"].startswith("http://127.0.0.1:")
+
+
+def test_a_row_numbered_far_past_the_last_or_beyond_a_float_is_bounded(monkeypatch):
+    monkeypatch.setattr(opencode_bridge, "_TOOL_FILE_TEXT_LIMIT", 60)
+    far = '<row r="1"><c r="A1"><v>1</v></c></row><row r="1000000000000"><c r="A1000000000000"><v>2</v></c></row>'
+
+    text = opencode_bridge._file_text(_xlsx({"Sparse": far}))
+
+    assert len(text) <= 60 and text.endswith("\n[the rest of the workbook not shown]\n")
+    # r="1e400" is infinity as a float: the row after the previous one, as a row without r.
+    assert opencode_bridge._file_text(_xlsx({"Odd": '<row r="1e400"><c><v>3</v></c></row>'})) == "## Sheet: Odd\n3\r\n"
+
+
+def test_a_row_of_long_repeated_strings_stops_at_the_limit(monkeypatch):
+    monkeypatch.setattr(opencode_bridge, "_TOOL_FILE_TEXT_LIMIT", 60)
+    row = '<row r="1">' + "".join(f'<c r="{c}1" t="s"><v>0</v></c>' for c in "ABCDEFGH") + "</row>"
+
+    text = opencode_bridge._file_text(_xlsx({"Long": row}, strings=["x" * 1000]))
+
+    assert len(text) <= 60 and text.endswith("\n[the rest of the workbook not shown]\n")
+
+
+def test_a_merged_cell_repeated_down_a_long_table_stops_at_the_limit(monkeypatch):
+    monkeypatch.setattr(opencode_bridge, "_TOOL_FILE_TEXT_LIMIT", 60)
+    first = '<w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>' + "m" * 1000 + "</w:t></w:r></w:p></w:tc></w:tr>"
+    rest = '<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>' * 10_000
+
+    text = opencode_bridge._file_text(_docx(f"<w:tbl>{first}{rest}</w:tbl>"))
+
+    assert len(text) <= 60 and text.endswith("\n[the rest of the document not shown]\n")

@@ -22,6 +22,7 @@ import contextlib
 import csv
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
@@ -1421,7 +1422,7 @@ def _office_text(raw: bytes) -> str | None:
             else:
                 return None
     except (zipfile.BadZipFile, zipfile.LargeZipFile, ET.ParseError, _TooBig, OSError, EOFError, RuntimeError,
-            NotImplementedError, ValueError, LookupError, zlib.error):  # LookupError: an unknown XML encoding
+            NotImplementedError, ValueError, OverflowError, LookupError, zlib.error):  # LookupError: an unknown XML encoding
         return None
     return text if text.strip() else None
 
@@ -1503,9 +1504,10 @@ def _cell_text(tc: ET.Element) -> str:
     return "<br>".join(t for p in tc if _local(p.tag) == "p" and (t := _paragraph(p))).replace("|", "\\|")
 
 
-def _table(tbl: ET.Element) -> list[str]:
-    """A table as a Markdown pipe table, first row as the header: a cell spanning columns once, a cell continuing a
-    vertical merge as the merge's first cell; an empty table as nothing."""
+def _table(tbl: ET.Element) -> Iterator[str]:
+    """A table's lines as a Markdown pipe table, first row as the header: a cell spanning columns once, a cell
+    continuing a vertical merge as the merge's first cell; an empty table as nothing. Each line is joined only when
+    it's taken, so a merged cell repeated down many rows costs no more than the lines the text limit lets through."""
     rows, above = [], {}
     for tr in (el for el in tbl if _local(el.tag) == "tr"):
         before = _child(tr, "trPr", "gridBefore")
@@ -1524,11 +1526,12 @@ def _table(tbl: ET.Element) -> list[str]:
         if any(cells):
             rows.append(cells)
     if not rows:
-        return []
+        return
     width = max(len(r) for r in rows)
-    rows = [r + [""] * (width - len(r)) for r in rows]
-    return ["| " + " | ".join(r) + " |" for r in rows[:1]] + ["|" + "---|" * width] + [
-        "| " + " | ".join(r) + " |" for r in rows[1:]]
+    for i, r in enumerate(rows):
+        yield "| " + " | ".join(r + [""] * (width - len(r))) + " |"
+        if i == 0:
+            yield "|" + "---|" * width
 
 
 def _docx_text(events: Callable[[str], _Events], styles: tuple[dict[str, str], str]) -> str:
@@ -1553,17 +1556,18 @@ def _docx_text(events: Callable[[str], _Events], styles: tuple[dict[str, str], s
                 text = "- " + text
             lines = [text]
         elif name == "tbl":
-            lines = _table(el)
-            if lines:
-                lines = ([""] if last not in (None, "") else []) + lines + [""]
+            table = _table(el)
+            first = next(table, None)
+            lines = [] if first is None else itertools.chain([""] if last not in (None, "") else [], [first], table,
+                                                             [""])
         else:
             lines = []
         _drop(el, parent)
         for line in lines:
             out.write(line + "\n")
             last = line
-        if (cut := _cut(out, _DOCX_CUT_NOTE)) is not None:
-            return cut
+            if (cut := _cut(out, _DOCX_CUT_NOTE)) is not None:
+                return cut
     return out.getvalue().strip() + "\n"
 
 
@@ -1673,7 +1677,14 @@ def _xlsx_text(events: Callable[[str], _Events], names: list[str]) -> str:
                 return
             n = width or last
             wide = wide or n > _XLSX_MAX_COLUMNS
-            writer.writerow([cells.get(c) for c in range(1, min(n, _XLSX_MAX_COLUMNS) + 1)])
+            # A row's cells stop once past the room left, which a cell repeating a long shared string reaches fast.
+            room, values = _TOOL_FILE_TEXT_LIMIT - out.tell(), []
+            for c in range(1, min(n, _XLSX_MAX_COLUMNS) + 1):
+                values.append(cells.get(c))
+                room -= len(str(values[-1])) + 1 if values[-1] is not None else 1
+                if room < 0:
+                    break
+            writer.writerow(values)
 
         for event, el, parent in events(path):
             tag = _local(el.tag)
@@ -1699,6 +1710,8 @@ def _xlsx_text(events: Callable[[str], _Events], names: list[str]) -> str:
                     break
                 for _ in range(expected, index):
                     write({}, 0)
+                    if (cut := _cut(out, _XLSX_CUT_NOTE)) is not None:  # a row numbered far past the last
+                        return cut
                 expected = max(expected, index)
                 if expected <= index:
                     write(row, last)
@@ -1708,6 +1721,8 @@ def _xlsx_text(events: Callable[[str], _Events], names: list[str]) -> str:
         if height is not None and height < index:
             for _ in range(expected, height + 1):
                 write({}, 0)
+                if (cut := _cut(out, _XLSX_CUT_NOTE)) is not None:
+                    return cut
         if wide:
             out.write(f"[columns past {_XLSX_MAX_COLUMNS} not shown]\n")
     return out.getvalue()
@@ -1717,7 +1732,7 @@ def _row_index(r: str | None, previous: int) -> int:
     """A row's number: its ``r``, else the one after the previous row's."""
     try:
         return int(float(r)) if r else previous + 1
-    except ValueError:
+    except (ValueError, OverflowError):  # r="1e400" is inf
         return previous + 1
 
 
