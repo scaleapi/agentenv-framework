@@ -3,6 +3,9 @@ checks the run, as a user sim judge does) is never picked and is refused as ``re
 
 from typing import ClassVar
 
+import pytest
+
+from agent_env.eval.headline import TaskGrades, task_headline
 from agent_env.openenv.reward import reward_of
 from agent_env.task import Task
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep
@@ -54,3 +57,43 @@ def test_two_rubrics_still_need_one_named():
 def test_a_step_that_records_no_score_is_refused_as_before():
     assert reward_of(_task(_rubric(id="grade")), "nowhere") == (
         None, "task 't' records no score at step 'nowhere'; it records them at ['grade']")
+
+
+def test_a_task_that_names_its_headline_has_that_score_as_its_reward():
+    task = Task(id="t", version=None, steps=[_rubric(id="grade"), _rubric(id="again")], headline_verifiers=["again"])
+    of, why = reward_of(task, None)
+    assert why is None and of({"grade": 0.0, "again": 0.5}) == 0.5
+
+
+def test_a_task_that_names_several_headlines_still_needs_one_named():
+    task = Task(id="t", version=None, steps=[_rubric(id="grade"), _rubric(id="again")],
+                headline_verifiers=["grade", "again"])
+    assert reward_of(task, None) == (None, "task 't' names 2 headlines in headline_verifiers (grade, again); name "
+                                           "the one that is its reward with reward=<step id>")
+
+
+def test_a_headline_that_checks_the_run_is_refused_as_a_reward():
+    task = Task(id="t", version=None, steps=[_rubric(id="grade"), _rubric(_RunCheck, id="user-sim")],
+                headline_verifiers=["user-sim"])
+    of, why = reward_of(task, None)
+    assert of is None and "names 'user-sim' in headline_verifiers, a score that checks the run" in why
+
+
+@pytest.mark.parametrize("steps,headlines", [
+    ([("grade", True)], None),
+    ([("grade", True), ("user-sim", False)], None),
+    ([("user-sim", False)], None),
+    ([("grade", True), ("again", True)], None),
+    ([("grade", True), ("again", True)], ["again"]),
+    ([("grade", True), ("again", True)], ["grade", "again"]),
+    ([("grade", True), ("user-sim", False)], ["user-sim"]),
+])
+def test_the_reward_is_the_eval_headline_of_the_same_task(steps, headlines):
+    task = Task(id="t", version=None, steps=[_rubric(RubricsVerifierTaskStep if ok else _RunCheck, id=name)
+                                             for name, ok in steps], headline_verifiers=headlines)
+    headline = task_headline(TaskGrades.of(task)).grade
+    of, why = reward_of(task, None)
+    scores = {name: float(i) / 10 for i, (name, _) in enumerate(steps)}
+    picked = of(scores) if of is not None else None
+    assert picked == (scores[headline] if headline else None)
+    assert (why is None) == (headline is not None or not any(ok for _, ok in steps) and not headlines)
