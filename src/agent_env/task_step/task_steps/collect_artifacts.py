@@ -31,6 +31,12 @@ Only regular files are read, and a link is not one.
 
 This allows the same step definition to collect different artifacts per seed.
 
+Files of DIRECT_UPLOAD_THRESHOLD_BYTES or more go straight from the sandbox to the object store as
+a presigned multipart upload, each part read with `dd` and PUT with `curl`, so the bytes never
+cross the exec channel. Smaller files, stores that can't presign (local, dev) and sandboxes
+without curl or bash use the base64-over-exec read. The object key and the returned URL are the
+same either way.
+
 Usage in task JSON:
     {
         "id": "collect",
@@ -103,6 +109,18 @@ _CUA_ENV_METADATA_MARKER = "cua_vm_sandbox_id"
 # cua_bash so no single call has to move the whole file.
 _CUA_SINGLE_SHOT_MAX = 16 * 1024 * 1024  # 16 MB
 _CUA_CHUNK_BYTES = 8 * 1024 * 1024       # 8 MB per ranged read
+
+# At this size and up a file goes sandbox -> object store directly; an exec-channel stream of
+# tens of GB stalls and fails after tens of minutes.
+DIRECT_UPLOAD_THRESHOLD_BYTES = 1024**3
+_MIB = 1024**2
+_PART_SIZE_BYTES = 512 * _MIB
+_MAX_PARTS = 10_000
+_MAX_PART_SIZE_BYTES = 5 * 1024**3
+_PART_CONCURRENCY = 4
+_PART_ATTEMPTS = 3
+_PART_MAX_SECONDS = 1800
+_ETAG_LINE = re.compile(r"^etag:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
 
 # artifact_paths entries with a URL scheme are not VM files — they're gold/source
 # URLs that downstream consumers (evaluator, artifact previewer) fetch directly.
@@ -201,6 +219,27 @@ def _looks_absent(stderr: str) -> bool:
     missing-file text specifically — a permission or I/O error also says 'cannot stat',
     and treating that as absent would skip an existing deliverable."""
     return "No such file" in stderr
+
+def _part_plan(size: int) -> tuple[int, int]:
+    """``(part_size, part_count)`` for a multipart upload of ``size`` bytes: parts of
+    _PART_SIZE_BYTES, grown in whole MiB when that would need more than _MAX_PARTS. Whole MiB so
+    ``dd bs=1MiB`` can address every part."""
+    part_size = max(_PART_SIZE_BYTES, -(-size // _MAX_PARTS))
+    part_size = -(-part_size // _MIB) * _MIB
+    if part_size > _MAX_PART_SIZE_BYTES:
+        raise ValueError(f"{size} bytes is more than one multipart upload can hold")
+    return part_size, max(1, -(-size // part_size))
+
+
+def _part_script(read_cmd: tuple, length: int, url: str) -> str:
+    """Stream one part into curl with an exact Content-Length (a presigned part PUT refuses
+    chunked encoding) and print the response headers, which carry the part's ETag."""
+    return (
+        "set -o pipefail; "
+        f"{shlex.join(read_cmd)} | curl -fsS --connect-timeout 30 --max-time {_PART_MAX_SECONDS} "
+        f"-X PUT -T - -H {shlex.quote(f'Content-Length: {length}')} -H 'Transfer-Encoding:' "
+        f"-D - -o /dev/null {shlex.quote(url)}"
+    )
 
 
 def _remove(path: str) -> None:
@@ -547,6 +586,88 @@ class CollectArtifactsTaskStep(TaskStep):
         finally:
             if local_path and not handed_off:
                 _remove(local_path)
+
+    async def _upload_direct(
+        self, sandbox, container: Optional[str], source_path: str, size: int, object_name: str, store,
+        artifact_id: str, version: int, content_type: str,
+    ) -> Optional[str]:
+        """Upload ``source_path`` from the sandbox to the object store as a presigned multipart
+        upload and return the object_url ``put_object_file`` would have. None when this sandbox or
+        store can't, so the caller reads it over exec instead.
+
+        curl runs where commands land (the VM host, or a container-mode sandbox itself) and the
+        file is read through ``_exec_args``, so in a VM it leaves the agent container over a local
+        ``docker exec`` pipe. Any failure aborts the upload and raises."""
+        exit_code, _, _ = await sandbox.exec_with_output("sh", "-c", "command -v curl && command -v bash")
+        if exit_code != 0:
+            logger.info(f"collect: no curl/bash in sandbox {sandbox.sandbox_id}; reading {source_path} over exec")
+            return None
+        object_store, object_url = store.object_destination("collected_artifacts", artifact_id, version, object_name)
+        upload_id = await asyncio.to_thread(object_store.start_multipart_upload, object_url, content_type)
+        if upload_id is None:
+            logger.info(f"collect: {type(object_store).__name__} can't presign parts; reading {source_path} over exec")
+            return None
+
+        part_size, part_count = _part_plan(size)
+        logger.info(
+            f"collect: uploading {source_path} ({size / 1024**3:.2f} GiB) to {object_url} directly from the "
+            f"sandbox in {part_count} part(s) of {part_size // _MIB} MiB"
+        )
+        started = time.monotonic()
+        slots = asyncio.Semaphore(_PART_CONCURRENCY)
+
+        async def send(number: int) -> str:
+            async with slots:
+                offset = (number - 1) * part_size
+                return await self._upload_part(
+                    sandbox, container, source_path, object_store, object_url, upload_id, number,
+                    offset, min(part_size, size - offset), part_size,
+                )
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(send(n)) for n in range(1, part_count + 1)]
+            etags = [t.result() for t in tasks]
+            await asyncio.to_thread(object_store.complete_multipart_upload, object_url, upload_id, etags)
+        except BaseException as e:
+            try:
+                await asyncio.to_thread(object_store.abort_multipart_upload, object_url, upload_id)
+            except Exception as abort_err:
+                logger.warning(f"collect: aborting the upload of {source_path} failed: {abort_err}")
+            if isinstance(e, BaseExceptionGroup):
+                raise e.exceptions[0] from None
+            raise
+
+        metadata = await asyncio.to_thread(object_store.get_object_metadata_at, object_url)
+        stored = metadata.size if metadata else None
+        if stored != size:
+            raise RuntimeError(
+                f"collect: {object_url} holds {stored} bytes after the upload but {source_path} is {size}"
+            )
+        logger.info(f"collect: uploaded {source_path} directly in {time.monotonic() - started:.0f}s")
+        return object_url
+
+    async def _upload_part(
+        self, sandbox, container: Optional[str], source_path: str, object_store, object_url: str, upload_id: str,
+        number: int, offset: int, length: int, part_size: int,
+    ) -> str:
+        """PUT one part from the sandbox and return its ETag, retrying with a fresh URL."""
+        read_cmd = _exec_args(
+            sandbox, container,
+            ("dd", f"if={source_path}", f"bs={_MIB}", f"skip={offset // _MIB}", f"count={part_size // _MIB}"),
+        )
+        error = ""
+        for attempt in range(1, _PART_ATTEMPTS + 1):
+            url = await asyncio.to_thread(object_store.signed_upload_part_url, object_url, upload_id, number)
+            exit_code, stdout, stderr = await sandbox.exec_with_output("bash", "-c", _part_script(read_cmd, length, url))
+            etags = _ETAG_LINE.findall(stdout)
+            if exit_code == 0 and etags:
+                return etags[-1]
+            error = f"exit {exit_code}: {stderr.strip()[-300:] or 'no ETag in the response'}"
+            logger.warning(f"collect: part {number} of {source_path} failed (attempt {attempt}/{_PART_ATTEMPTS}, {error})")
+            if attempt < _PART_ATTEMPTS:
+                await asyncio.sleep(2 ** attempt)
+        raise RuntimeError(f"collect: part {number} of {source_path} failed after {_PART_ATTEMPTS} attempts ({error})")
 
     async def _controller_call(self, deployed_env, tool_name: str, arguments: dict) -> str:
         """Call a CUA MCP tool through the gateway's step/v1, as the env card declares it. Returns the text content."""
@@ -945,9 +1066,16 @@ class CollectArtifactsTaskStep(TaskStep):
                 ext = os.path.splitext(object_name)[1]
                 content_type = _CONTENT_TYPES.get(ext, "application/octet-stream")
 
-                object_url = await self._collect_file(
-                    sandbox, container, source_path, object_name, store, artifact_id, version, content_type,
-                )
+                object_url = None
+                if file_size >= DIRECT_UPLOAD_THRESHOLD_BYTES:
+                    object_url = await self._upload_direct(
+                        sandbox, container, source_path, file_size, object_name, store, artifact_id, version,
+                        content_type,
+                    )
+                if object_url is None:
+                    object_url = await self._collect_file(
+                        sandbox, container, source_path, object_name, store, artifact_id, version, content_type,
+                    )
 
                 collected[key] = object_url
                 self._register_file_artifact(
