@@ -65,8 +65,13 @@ class RunDockerContainerTaskStep(TaskStep):
         shm_size: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
+        build_timeout_sec: Optional[float] = None,
     ):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
+        if build_timeout_sec is not None and (isinstance(build_timeout_sec, bool)
+                                              or not isinstance(build_timeout_sec, (int, float))
+                                              or not 0 < build_timeout_sec < float("inf")):
+            raise ValueError(f"build_timeout_sec must be a positive number of seconds, not {build_timeout_sec!r}")
         if sum(source is not None for source in (docker_context_artifact_id, docker_context_url, image_artifact_id)) > 1:
             raise ValueError("Pass one of `image_artifact_id`, `docker_context_artifact_id` and `docker_context_url`")
         if command_override and keep_alive_with_base_command:
@@ -99,6 +104,7 @@ class RunDockerContainerTaskStep(TaskStep):
         self.privileged = privileged
         self.volumes = list(volumes or [])
         self.shm_size = shm_size
+        self.build_timeout_sec = build_timeout_sec
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -124,6 +130,8 @@ class RunDockerContainerTaskStep(TaskStep):
         base["privileged"] = self.privileged
         base["volumes"] = self.volumes
         base["shm_size"] = self.shm_size
+        if self.build_timeout_sec is not None:
+            base["build_timeout_sec"] = self.build_timeout_sec
         return base
 
     @classmethod
@@ -152,12 +160,13 @@ class RunDockerContainerTaskStep(TaskStep):
             privileged=data.get("privileged", False),
             volumes=data.get("volumes"),
             shm_size=data.get("shm_size"),
+            build_timeout_sec=data.get("build_timeout_sec"),
         )
 
     def config_problems(self) -> list[str]:
         """A step naming no image or build context to run, or build options beside an image it runs as it is."""
         if self.image_artifact_id is not None:
-            build_only = [name for name in ("image_tag", "build_args") if getattr(self, name)]
+            build_only = [name for name in ("image_tag", "build_args", "build_timeout_sec") if getattr(self, name)]
             return [f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a build, and "
                     f"image_artifact_id names an image it runs as it is"] if build_only else []
         if self.docker_context_artifact_id is None and self.docker_context_url is None:
@@ -335,7 +344,11 @@ class RunDockerContainerTaskStep(TaskStep):
             f"Building docker image '{image_tag}' on sandbox {sandbox_id} "
             f"(dockerfile={self.dockerfile_path})"
         )
-        await _build(sandbox, build_cmd)
+        try:
+            await asyncio.wait_for(_build(sandbox, build_cmd), self.build_timeout_sec)
+        except TimeoutError:
+            raise TimeoutError(f"run_docker_container '{self.id}': building '{image_tag}' from {self.dockerfile_path} "
+                               f"ran past build_timeout_sec, {self.build_timeout_sec:g}s") from None
         await sandbox.exec_script(f"rm -rf {shlex.quote(work_dir)}")
         return image_tag, identity
 
