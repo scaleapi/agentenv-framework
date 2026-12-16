@@ -4,6 +4,7 @@ RunContainerUnitTestsVerifierTaskStep."""
 from __future__ import annotations
 
 import asyncio
+import re
 import shlex
 from types import SimpleNamespace
 
@@ -893,7 +894,8 @@ def test_hidden_tests_load_into_the_container_as_it_grades_before_its_setup_comm
     [stage] = {path.removesuffix("/test.sh") for path in sandbox.staged if path.endswith("/test.sh")}
     assert [call.split(" bash -c ")[0] if "pip install" in call else call for call in sandbox.calls] == [
         f"mkdir -p {stage}", f"mkdir -p {stage}/lib", "docker exec -u 0 -w / c mkdir -p -- /tests",
-        f"docker cp {stage}/. c:/tests", f"rm -rf -- {stage}", f"docker exec -u root {_env_flags(ctx, step)} c",
+        f"docker cp {stage}/. c:/tests", "docker exec -u 0 -w / c chmod +x -- /tests/test.sh", f"rm -rf -- {stage}",
+        f"docker exec -u root {_env_flags(ctx, step)} c",
         f"docker exec -u 0 -w / c rm -f -- {REWARD_TXT}", "the tests"]
 
 
@@ -905,13 +907,24 @@ def _env_flags(ctx, step):
 def test_hidden_tests_that_cant_load_fail_the_grade_run_no_tests_and_leave_nothing_staged(local_stores, monkeypatch,
                                                                                           tmp_path):
     sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there, copy_fails=True)
-    step = _step(command="bash /tests/test.sh", reward_paths=[REWARD_TXT], hidden_tests=_hidden_tests(tmp_path))
+    hidden = _hidden_tests(tmp_path)
+    step = _step(command="bash /tests/test.sh", reward_paths=[REWARD_TXT], hidden_tests=hidden)
 
-    ctx = _executed(monkeypatch, sandbox, step, raises=(RuntimeError, "docker cp failed"))
+    ctx = _executed(monkeypatch, sandbox, step, raises=(RuntimeError, re.escape(
+        f"hidden_tests '{hidden['id']}' v1 couldn't load into container 'c' at /tests: docker cp failed")))
 
     grade = ctx.metadata["grades"]["scrape"]
     assert (grade["verifier_status"], grade["score"]) == ("failed", None)
     assert "the tests" not in sandbox.calls and sandbox.calls[-1].startswith("rm -rf -- /tmp/_hidden_tests_")
+
+
+def test_hidden_tests_that_cant_be_read_fail_the_grade_naming_them(local_stores, monkeypatch):
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there)
+    step = _step(command="bash /tests/test.sh", hidden_tests={"id": "no-such-tests", "path": "/tests"})
+
+    ctx = _executed(monkeypatch, sandbox, step, raises=(RuntimeError, "^hidden_tests 'no-such-tests' couldn't be read: "))
+
+    assert ctx.metadata["grades"]["scrape"]["verifier_status"] == "failed" and sandbox.calls == []
 
 
 def test_hidden_tests_whose_stage_cant_be_removed_still_grade_and_say_where_it_was_left(local_stores, monkeypatch,

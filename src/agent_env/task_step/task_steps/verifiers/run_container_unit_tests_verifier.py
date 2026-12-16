@@ -31,7 +31,7 @@ does, without raising, since the failed grade decides the run.
 
 ``hidden_tests`` names a file or folder artifact, ``{"id": ..., "version": ..., "path": ...}``, loaded into the container
 at ``path`` only when the verifier runs, after the agent's turns, before the setup commands: as root, over whatever is
-there, as Harbor's upload of a task's tests does. The output records what it loaded. A process the agent left running,
+there, its ``.sh`` files made executable, as Harbor's upload of a task's tests does. The output records what it loaded. A process the agent left running,
 or a file it left at ``path``, can still meet the tests; a grading container of the task's own, which the verifier names
 instead of the agent's, keeps both out.
 """
@@ -601,20 +601,30 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         return await provider.get_sandbox(ds.sandbox_id)
 
     async def _load_hidden_tests(self, sandbox) -> dict[str, Any]:
-        """``hidden_tests``' files loaded into the container at its path as root, over what is there; the artifact, the
-        path and the files, as the output records them."""
-        artifact = await asyncio.to_thread(Artifact.get, self.hidden_tests["id"], self.hidden_tests.get("version"))
+        """``hidden_tests``' files loaded into the container at its path as root, over what is there, each ``.sh`` one
+        made executable, as Harbor makes its test script; the artifact, the path and the files, as the output records
+        them. A load that fails says so, naming the tests, the container and the path."""
+        try:
+            artifact = await asyncio.to_thread(Artifact.get, self.hidden_tests["id"], self.hidden_tests.get("version"))
+        except Exception as e:
+            raise RuntimeError(f"hidden_tests '{self.hidden_tests['id']}' couldn't be read: {e}") from e
         if not isinstance(artifact, (FileArtifact, FileArtifactUniverse)):
             raise RuntimeError(f"hidden_tests names {artifact.type} artifact '{artifact.id}'; it takes a file or a "
                                "file_artifact_universe, a folder of files")
         path, container = self.hidden_tests["path"], sandbox.scoped_name(self.container_name)
+        in_container = f"docker exec -u 0 -w / {shlex.quote(container)}"
         stage = f"/tmp/_hidden_tests_{uuid.uuid4().hex[:12]}"
         logger.info(f"[{self.verifier_id}] loading hidden tests '{artifact.id}' v{artifact.version} into container "
                     f"'{self.container_name}' at {path}")
         try:
             files = await _load_universe_onto_vm(sandbox, artifact, stage)
-            await sandbox.exec_script(f"docker exec -u 0 -w / {shlex.quote(container)} mkdir -p -- {shlex.quote(path)}")
+            await sandbox.exec_script(f"{in_container} mkdir -p -- {shlex.quote(path)}")
             await sandbox.docker_cp(f"{stage}/.", f"{container}:{path}")
+            if scripts := [posixpath.join(path, name) for name in files if name.lower().endswith(".sh")]:
+                await sandbox.exec_script(f"{in_container} chmod +x -- {shlex.join(scripts)}")
+        except Exception as e:
+            raise RuntimeError(f"hidden_tests '{artifact.id}' v{artifact.version} couldn't load into container "
+                               f"'{self.container_name}' at {path}: {e}") from e
         finally:
             try:
                 await sandbox.exec_script(f"rm -rf -- {shlex.quote(stage)}")

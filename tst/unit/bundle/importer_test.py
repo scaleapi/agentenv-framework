@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from agent_env.a2a_agent import A2AAgent
-from agent_env.artifact import FileArtifact
+from agent_env.artifact import Artifact, FileArtifact, FileArtifactUniverse
 from agent_env.artifact.artifacts.skill import SkillArtifact
 from agent_env.bundle import BundleError, BundleKind, parse_bundle
 from agent_env.bundle import importer as importer_module
@@ -309,6 +309,34 @@ def test_an_env_a_reference_names_with_no_version_is_written_at_its_latest(store
     assert _steps(imported.root, "live")[0]["env_ids"] == ["crm-env"]
     assert [(ref.kind.value, ref.id, ref.where) for ref in imported.floating] == [
         ("agent", DEFAULT_AGENT, "tasks/live.json: step 'agent': a2a_agent_id")]
+
+
+def test_a_container_verifiers_hidden_tests_import_at_their_pinned_version_and_run_from_the_folder(store):
+    for reward in ("1", "0"):
+        (store / "tests" / "lib").mkdir(parents=True, exist_ok=True)
+        (store / "tests" / "test.sh").write_text("cp lib/reward.txt /logs/verifier/reward.txt\n")
+        (store / "tests" / "lib" / "reward.txt").write_text(reward)
+        FileArtifactUniverse.put_bundled("harbor-tests", files={
+            "test.sh": store / "tests" / "test.sh", "lib/reward.txt": store / "tests" / "lib" / "reward.txt"})
+    _task("graded", [{"id": "grade", "type": "run_container_unit_tests_verifier", "sandbox_name": "box",
+                      "container_name": "task", "command": "bash /tests/test.sh",
+                      "hidden_tests": {"id": "harbor-tests", "version": 1, "path": "/tests"}}])
+
+    imported = import_task("graded", store / "graded")
+    bundle = parse_bundle(imported.root)
+    with namespace_routing():
+        materialization = materialize(plan_bundle(resolve_bundle(bundle)))
+        written = Task.get(f"{bundle.id_root}/graded", materialization.version_of("task", f"{bundle.id_root}/graded"))
+        hidden = written.to_dict()["steps"][0]["hidden_tests"]
+        files = Artifact.get(hidden["id"], hidden.get("version")).get_file_artifacts()
+
+    assert [(entity.folder, entity.id, entity.version) for entity in imported.written] == [
+        ("artifacts/harbor-tests", "harbor-tests", 1)]
+    assert _steps(imported.root, "graded")[0]["hidden_tests"] == {
+        "id": "harbor-tests", "version": None, "path": "/tests"}
+    assert (hidden["id"], hidden["path"]) == (f"{bundle.id_root}/harbor-tests", "/tests")
+    assert {name: file.load() for name, file in files.items()} == {
+        "test.sh": b"cp lib/reward.txt /logs/verifier/reward.txt\n", "lib/reward.txt": b"1"}
 
 
 def test_a_pin_the_task_has_writes_that_version_and_is_dropped_and_one_the_store_doesnt_hold_is_refused(store):

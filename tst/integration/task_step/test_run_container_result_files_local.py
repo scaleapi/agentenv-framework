@@ -141,7 +141,8 @@ def _hidden_tests(tmp_path, reward="1", path="/tests"):
     """Tests that copy the reward their own folder holds to reward.txt, as a hidden_tests field names them."""
     folder = tmp_path / f"tests-{uuid.uuid4().hex[:8]}"
     (folder / "lib").mkdir(parents=True)
-    (folder / "test.sh").write_text(f"mkdir -p /tmp/verifier && cp {path}/lib/reward.txt /tmp/verifier/reward.txt\n")
+    (folder / "test.sh").write_text(
+        f"#!/bin/sh\nmkdir -p /tmp/verifier && cp {path}/lib/reward.txt /tmp/verifier/reward.txt\n")
     (folder / "lib" / "reward.txt").write_text(f"{reward}\n")
     universe = FileArtifactUniverse.put_bundled("hidden-tests", files={"test.sh": folder / "test.sh",
                                                                        "lib/reward.txt": folder / "lib" / "reward.txt"})
@@ -173,9 +174,9 @@ async def test_hidden_tests_are_in_the_container_only_once_it_grades_and_over_a_
 
 
 @pytest.mark.asyncio
-async def test_hidden_tests_load_as_root_into_a_container_whose_user_isnt(local_backends):
+async def test_hidden_tests_load_as_root_into_a_container_whose_user_isnt_and_its_scripts_run_as_is(local_backends):
     async with _container(user="1000:1000") as (context, name):
-        await _tests(name, "id -u > /tmp/uid && bash /opt/grading/tests/test.sh", user="1000",
+        await _tests(name, "id -u > /tmp/uid && /opt/grading/tests/test.sh", user="1000",
                      reward_paths=["/tmp/verifier/reward.txt"],
                      hidden_tests=_hidden_tests(local_backends, reward="0.5", path="/opt/grading/tests"),
                      result_paths=["/tmp/uid"]).execute(context)
