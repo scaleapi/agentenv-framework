@@ -304,6 +304,39 @@ async def test_a_failed_part_aborts_the_upload_and_fails_the_collect(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_a_sandbox_that_cannot_reach_the_store_falls_back_to_exec(monkeypatch):
+    monkeypatch.setattr(ca, "_PART_SIZE_BYTES", MIB)
+    monkeypatch.setattr(ca.asyncio, "sleep", _returning(None))
+    monkeypatch.setattr(ca, "DIRECT_UPLOAD_THRESHOLD_BYTES", MIB)
+    object_store = _ObjectStore()
+    sandbox = _Sandbox(size=3 * MIB, failing_parts={1, 2, 3})
+    step = _step()
+    read_over_exec = []
+
+    async def exec_read(sandbox, container, source_path, *args):
+        read_over_exec.append(source_path)
+        return OBJECT_URL
+
+    monkeypatch.setattr(step, "_collect_file", exec_read)
+
+    class _Provider:
+        async def close(self):
+            pass
+
+    class _Store(_ArtifactStore):
+        def object_destination(self, *args):
+            return self.object_store, OBJECT_URL
+
+    collected, _, failures = await step._collect_items(
+        _Provider(), sandbox, None, [("task.zip", "/tmp/harbor/out/task.zip", "task.zip")],
+        TaskStepContext(), _Store(object_store), "uid", 1,
+    )
+    assert (collected, failures) == ({"task.zip": OBJECT_URL}, [])
+    assert read_over_exec == ["/tmp/harbor/out/task.zip"]
+    assert object_store.aborted == ["upload-1"] and object_store.completed == []
+
+
+@pytest.mark.asyncio
 async def test_a_size_mismatch_after_completing_fails(monkeypatch):
     monkeypatch.setattr(ca, "_PART_SIZE_BYTES", MIB)
     object_store = _ObjectStore(stored_size=2 * MIB - 1)

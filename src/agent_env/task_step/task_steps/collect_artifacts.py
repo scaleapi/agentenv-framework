@@ -33,8 +33,9 @@ This allows the same step definition to collect different artifacts per seed.
 
 Files of DIRECT_UPLOAD_THRESHOLD_BYTES or more go straight from the sandbox to the object store as
 a presigned multipart upload, each part read with `dd` and PUT with `curl`, so the bytes never
-cross the exec channel. Smaller files, stores that can't presign (local, dev) and sandboxes
-without curl or bash use the base64-over-exec read. The object key and the returned URL are the
+cross the exec channel. Smaller files, stores that can't presign (local, dev), sandboxes
+without curl or bash, and sandboxes that can't reach the store (no part goes through, as under an
+egress allowlist) use the base64-over-exec read. The object key and the returned URL are the
 same either way.
 
 Usage in task JSON:
@@ -130,6 +131,10 @@ _STATUS_LINE = re.compile(r"^(HTTP/\S+ \d{3}[^\r\n]*)", re.MULTILINE)
 # Collect skips them rather than joining them to base_path (which would mangle
 # them to `/app/artifact/https://…` and fail the VM read).
 _URL_ENTRY = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+class _PartFailed(RuntimeError):
+    """A part failed every attempt."""
 
 
 def _is_url_entry(entry: str) -> bool:
@@ -602,11 +607,12 @@ class CollectArtifactsTaskStep(TaskStep):
     ) -> Optional[str]:
         """Upload ``source_path`` from the sandbox to the object store as a presigned multipart
         upload and return the object_url ``put_object_file`` would have. None when this sandbox or
-        store can't, so the caller reads it over exec instead.
+        store can't, or when every part failed before any went through, so the caller reads it over
+        exec instead.
 
         curl runs where commands land (the VM host, or a container-mode sandbox itself) and the
         file is read through ``_exec_args``, so in a VM it leaves the agent container over a local
-        ``docker exec`` pipe. Any failure aborts the upload and raises."""
+        ``docker exec`` pipe. Any other failure aborts the upload and raises."""
         exit_code, _, _ = await sandbox.exec_with_output("sh", "-c", "command -v curl && command -v bash")
         if exit_code != 0:
             logger.info(f"collect: no curl/bash in sandbox {sandbox.sandbox_id}; reading {source_path} over exec")
@@ -632,14 +638,18 @@ class CollectArtifactsTaskStep(TaskStep):
         )
         started = time.monotonic()
         slots = asyncio.Semaphore(_PART_CONCURRENCY)
+        sent = 0
 
         async def send(number: int) -> str:
+            nonlocal sent
             async with slots:
                 offset = (number - 1) * part_size
-                return await self._upload_part(
+                etag = await self._upload_part(
                     sandbox, container, source_path, object_store, object_url, upload_id, number,
                     offset, min(part_size, size - offset), part_size,
                 )
+                sent += 1
+                return etag
 
         try:
             async with asyncio.TaskGroup() as group:
@@ -655,6 +665,12 @@ class CollectArtifactsTaskStep(TaskStep):
             except Exception as abort_err:
                 logger.warning(f"collect: aborting the upload of {source_path} failed: {abort_err}")
             if isinstance(e, BaseExceptionGroup):
+                if not sent and all(isinstance(x, _PartFailed) for x in e.exceptions):
+                    logger.warning(
+                        f"collect: no part of {source_path} reached the store from sandbox {sandbox.sandbox_id} "
+                        f"({e.exceptions[0]}); reading it over exec"
+                    )
+                    return None
                 raise e.exceptions[0] from None
             raise
 
@@ -689,7 +705,7 @@ class CollectArtifactsTaskStep(TaskStep):
             logger.warning(f"collect: part {number} of {source_path} failed (attempt {attempt}/{_PART_ATTEMPTS}, {error})")
             if attempt < _PART_ATTEMPTS:
                 await asyncio.sleep(2 ** attempt)
-        raise RuntimeError(f"collect: part {number} of {source_path} failed after {_PART_ATTEMPTS} attempts ({error})")
+        raise _PartFailed(f"collect: part {number} of {source_path} failed after {_PART_ATTEMPTS} attempts ({error})")
 
     async def _controller_call(self, deployed_env, tool_name: str, arguments: dict) -> str:
         """Call a CUA MCP tool through the gateway's step/v1, as the env card declares it. Returns the text content."""
