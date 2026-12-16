@@ -173,6 +173,7 @@ def test_each_tuned_setting_writes_its_own_part_of_the_config():
     ("claude-opus-5-5", f"{PROXY}/anthropic"),
     ("anthropic/claude-opus-4-7", f"{PROXY}/anthropic"),
     ("bedrock/us.anthropic.claude-haiku-5-5", f"{PROXY}/v1"),
+    ("anthropic/eu.claude-opus-5-5", f"{PROXY}/v1"),
     ("gemini-4-neon", f"{PROXY}/gemini/v1beta"),
     ("gemini/gemini-3-pro", f"{PROXY}/gemini/v1beta"),
     ("vertex_ai/gemini-3-pro", f"{PROXY}/v1"),

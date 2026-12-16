@@ -327,9 +327,10 @@ def provider_api(model: str, transport_name: str, environ: Mapping[str, str], *,
     thought signatures, which chat completions drops (patch_hermes.py has the client serve it). Both are the endpoints
     the neutral harness sends these models to."""
     if native:
-        if transport_name == "anthropic_messages" and _on_route(model, _CLAUDE_ROUTES):
+        name = _base_name(model)
+        if transport_name == "anthropic_messages" and name.startswith("claude") and _on_route(model, _CLAUDE_ROUTES):
             return f"{_proxy_root(environ)}/anthropic"
-        if _base_name(model).startswith("gemini") and _on_route(model, _GEMINI_ROUTES):
+        if name.startswith("gemini") and _on_route(model, _GEMINI_ROUTES):
             return f"{_proxy_root(environ)}/gemini/v1beta"
     return _base_url(environ)
 
