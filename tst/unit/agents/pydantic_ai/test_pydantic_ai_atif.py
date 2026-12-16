@@ -676,7 +676,7 @@ def test_the_adapter_was_checked_against_the_pydantic_ai_the_image_pins():
 def test_the_image_installs_a_protocol_with_the_atif_kit_the_adapter_uses():
     requirements = (AGENT_DIR / "requirements.txt").read_text().splitlines()
 
-    assert "agentenv-framework-protocol[agent]>=0.1.670" in requirements
+    assert "agentenv-framework-protocol[agent]>=0.1.709" in requirements
 
 
 #: Pydantic AI's profile of Claude through an OpenAI-compatible endpoint, and of a model it sends ``thinking`` to.

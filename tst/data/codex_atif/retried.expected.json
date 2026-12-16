@@ -133,7 +133,27 @@
    "extra": {
     "agentenv": {
      "attempt": 2,
-     "state": "completed"
+     "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 2,
+        "cli_attempts": 2,
+        "token_usage": {
+         "input_tokens": 41064,
+         "cached_input_tokens": 40064,
+         "cache_write_input_tokens": 0,
+         "output_tokens": 55,
+         "reasoning_output_tokens": 0
+        },
+        "warnings": [
+         "{\"type\": \"error\", \"message\": \"Reconnecting... 1/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses)\", \"timestamp\": \"2026-11-28T05:58:23.773+00:00\"}",
+         "{\"type\": \"error\", \"message\": \"Reconnecting... 2/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses)\", \"timestamp\": \"2026-11-28T05:58:24.608+00:00\"}",
+         "{\"type\": \"error\", \"message\": \"unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses\", \"timestamp\": \"2026-11-28T05:58:25.607+00:00\"}"
+        ]
+       }
+      }
+     ]
     }
    }
   }

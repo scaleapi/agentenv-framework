@@ -223,8 +223,10 @@ and exits 1 when one is an error.
 | `live-unanswered` | No live page serves a step with an unanswered call before its task ends | error | not checked |
 
 The adapter kit, `check_adapter(adapter, recorded, expected=, from_atif=)`, is for an agent's CI. It runs an adapter
-over a context's recorded tasks as the SDK runs it live, applies the live rule after every record and the validator to
-the final document, and adds its own rules. `kit-from-atif` only warns when the adapter has no `from_atif`, unless it
+over a context's recorded tasks as the SDK runs it live, ending each with its final response, diagnostic data and
+error as the SDK does, applies the live rule after every record and the validator to the final document, and adds its
+own rules. Earlier kits ended tasks without the data and error, so an expected document one wrote lacks them: write it
+again. `kit-from-atif` only warns when the adapter has no `from_atif`, unless it
 declares `session`, which `kit-session` then fails.
 
 | Rule | Holds | Severity |

@@ -135,7 +135,15 @@
    "extra": {
     "agentenv": {
      "attempt": 2,
-     "state": "completed"
+     "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 2,
+        "cli_attempts": 2
+       }
+      }
+     ]
     }
    }
   }

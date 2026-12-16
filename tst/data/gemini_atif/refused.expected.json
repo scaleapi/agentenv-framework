@@ -45,7 +45,19 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "failed"
+     "state": "failed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 0
+       }
+      }
+     ],
+     "error": {
+      "kind": "agent_error",
+      "message": "gemini CLI exited with code 144: [API Error: {\"error\":{\"message\":\"refused by the recording proxy\",\"code\":400}}]",
+      "code": "cli_error"
+     }
     }
    }
   }

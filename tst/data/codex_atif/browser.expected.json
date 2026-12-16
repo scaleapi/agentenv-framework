@@ -185,7 +185,21 @@
    "llm_call_count": 1,
    "extra": {
     "agentenv": {
-     "state": "completed"
+     "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 2,
+        "token_usage": {
+         "input_tokens": 57995,
+         "cached_input_tokens": 42496,
+         "cache_write_input_tokens": 0,
+         "output_tokens": 141,
+         "reasoning_output_tokens": 25
+        }
+       }
+      }
+     ]
     }
    }
   }

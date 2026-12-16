@@ -67,7 +67,7 @@ def check_adapter(adapter: type[Adapter], recorded: Sequence[RecordedTask], *,
                     run.aux(fed.aux, fed.record)
                 result.pages.append(run.page())
             where = f"task {t}, its end"
-            run.end_task(state=task.state, final=task.final, ended_at=task.ended_at)
+            run.end_task(state=task.state, final=task.final, ended_at=task.ended_at, data=task.data, error=task.error)
             result.pages.append(run.page())
     except Exception as exc:
         result.findings.append(Finding("kit-run", ERROR, where, f"{type(exc).__name__}: {exc}"))
