@@ -7,6 +7,10 @@
     enabled. The system prompt is the profile's SOUL.md, Hermes' identity slot.
   - The turn runs in the plugin's process, not in a Hermes gateway, so killing that process stops the turn. The
     plugin writes each hook event as a JSON line to a pipe this module reads as it goes: the turn's trajectory.
+  - On an armed env clock, Hermes itself stays on real time and everything it starts follows the env's clock
+    (``cli_command``, ``cli_env``); the plugin shows the model the env's date.
+  - Hermes' environment holds no credential (``withheld``), so neither do the commands it runs: the model key and
+    headers reach it in the profile's config.
 """
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import shlex
 import shutil
 import signal
 import tempfile
@@ -27,6 +32,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
+from agent_egress import clock_armed, egress_env
 from hermes_kit import in_thread_to_its_end
 
 logger = logging.getLogger(__name__)
@@ -48,6 +54,18 @@ _PLUGIN_NAME = "agentenv"
 _SOUL_MARKER = ".agentenv-soul"
 _EVENTS_FD_ENV = "AGENTENV_EVENTS_FD"
 _RECORD_MEDIA_ENV = "AGENTENV_RECORD_MEDIA"
+# Keeps the process it's given to on real time under the image's libfaketime, which takes it out of that process's
+# environment, so everything the process starts follows the env's clock.
+REAL_TIME_ENV = "AGENTENV_REAL_TIME"
+# Where root.conf points the server's TLS trust: agent-env's bundles, which hold the egress proxy's CA.
+_CA_ENV = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS")
+# The credentials agent-env gives the agent that ``withheld``'s words don't name: the endpoint's [model.headers], which
+# can carry one. The profile's config hands Hermes those and the key.
+_WITHHELD_ENV = frozenset({MODEL_HEADERS_ENV})
+# A variable named with any of these, in any case, is a credential: the patterns of Codex's default excludes
+# (codex-rs/protocol/src/shell_environment.rs). They cover the model key (LITELLM_API_KEY), the agent's control token
+# (AGENTENV_CONTROL_TOKEN), the object store's shared AWS credentials, and those a sandbox provider or a task adds.
+_CREDENTIAL_WORDS = ("KEY", "SECRET", "TOKEN")
 # How long the event pipe may stay open after the turn's process exits, held by something it left behind.
 _EVENTS_DRAIN_S = 2
 
@@ -135,6 +153,55 @@ def get_last_attribution_snapshot() -> dict[str, str | None]:
         return dict(_last_attribution)
 
 
+def withheld(name: str) -> bool:
+    """Whether the variable ``name`` is a credential, which the turn's process doesn't get."""
+    return name in _WITHHELD_ENV or any(word in name.upper() for word in _CREDENTIAL_WORDS)
+
+
+def cli_env(environ: Mapping[str, str], home: Path, *, events_fd: int | None = None,
+            mcp_servers: dict[str, dict] | None = None, record_media: bool = False,
+            armed: bool = False) -> dict[str, str]:
+    """The turn's process's environment: this process's without its credentials (``withheld``), with the context's
+    profile as Hermes' home, the event pipe's descriptor for the plugin, and whether it keeps a result's image bytes. On
+    an armed clock (``armed``) it adds the real-time marker for Hermes (``cli_command``) and the egress proxy
+    (``egress_env``) for the model endpoint, the turn's MCP servers and what Hermes' commands reach.
+
+    Every command Hermes runs gets its environment from this one, whichever of Hermes' own scrubs it goes through, and
+    those go by name: none names LITELLM_API_KEY. A credential kept out of it reaches none of them."""
+    env = {name: value for name, value in environ.items() if not withheld(name)}
+    env["HERMES_HOME"] = str(home)
+    if events_fd is not None:
+        env[_EVENTS_FD_ENV] = str(events_fd)
+    if record_media:
+        env[_RECORD_MEDIA_ENV] = "1"
+    if armed:
+        env[REAL_TIME_ENV] = "1"
+    urls = [environ.get("LITELLM_BASE_URL", ""), *(str(info.get("url") or "") for info in (mcp_servers or {}).values())]
+    env.update(egress_env(environ, urls, armed=armed))
+    return env
+
+
+def cli_command(args: list[str], *, armed: bool = False) -> list[str]:
+    """``hermes`` with ``args``; on an armed clock, the command its launcher runs, without the shell that would take the
+    marker, and ``--env-clock`` for the env's date. Hermes stays on real time: its session records, turn lease, stall
+    check and the age cutoffs of its temp files, spills and checkpoints are set against real file and elapsed times."""
+    if not armed:
+        return [HERMES_BIN, *args]
+    return [*launcher_command(), *args, "--env-clock"]
+
+
+def launcher_command(launcher: str | None = None) -> list[str]:
+    """The command Hermes' launcher runs: the launcher is ``#!/bin/sh`` and ``exec <Hermes' Python> -I -c <bootstrap>
+    "$@"``, as Hermes' installer writes it (``shlex.join``). Any other ``exec``, such as Hermes' forwarder to another
+    launcher or ``env``, would take the marker in Hermes' place."""
+    name = launcher or HERMES_BIN
+    path = Path(shutil.which(name) or name).resolve()
+    words = shlex.split(path.read_text(), comments=True)
+    if len(words) != 6 or words[0] != "exec" or words[2:4] != ["-I", "-c"] or words[5] != "$@":
+        raise ValueError(f"{path} doesn't exec Hermes' interpreter as Hermes' launcher does")
+    return words[1:5]
+
+
 def _attribution_headers(project_id: str | None, task_id: str | None) -> dict[str, str]:
     """LiteLLM cost-attribution headers, x-litellm-customer-id + x-litellm-tags; {} when nothing to attribute."""
     headers: dict[str, str] = {}
@@ -200,10 +267,16 @@ def build_config(
     environ: Mapping[str, str] = os.environ,
     *,
     web_tools: bool,
+    armed: bool = False,
 ) -> dict:
     """The profile's config.yaml for one turn, as JSON (which YAML reads). Everything dynamic is rebuilt each turn, and
-    a context's turns run one at a time, so no turn reads another's."""
-    provider: dict = {"api": _base_url(environ), "key_env": "LITELLM_API_KEY", "transport": "chat_completions"}
+    a context's turns run one at a time, so no turn reads another's.
+
+    The endpoint's key goes in the provider's ``api_key``, not its ``key_env``, so it stays out of Hermes' environment
+    (``cli_env``)."""
+    provider: dict = {"api": _base_url(environ), "transport": "chat_completions"}
+    if environ.get("LITELLM_API_KEY"):
+        provider["api_key"] = environ["LITELLM_API_KEY"]
     if headers:
         provider["extra_headers"] = dict(headers)
     config: dict = {
@@ -215,6 +288,12 @@ def build_config(
         # its calls, which the proxy bills anyway, as Hermes turns it off for its own one-shot turns.
         "auxiliary": {"background_review": {"enabled": False}},
     }
+    if armed:
+        # Hermes' execute_code hands its scripts a fixed few variables and those this names: the egress proxy's, its
+        # CA's and the task's zone, which the terminal's commands get anyway, so scripts on the env's clock reach TLS
+        # hosts through it and read the time in the zone the terminal does.
+        names = {*egress_env(environ, armed=True), *(name for name in (*_CA_ENV, "TZ") if name in environ)}
+        config["terminal"] = {"env_passthrough": sorted(names)}
     if mcp_servers:
         servers: dict[str, dict] = {}
         for name, info in mcp_servers.items():
@@ -233,7 +312,7 @@ def prepare_profile(context_id: str, config: dict, system_prompt: str | None) ->
     home = profile_dir(context_id)
     plugins = home / "plugins"
     plugins.mkdir(parents=True, exist_ok=True)
-    (home / "config.yaml").write_text(json.dumps(config, indent=2))
+    _write_private(home / "config.yaml", json.dumps(config, indent=2))
     plugin = plugins / _PLUGIN_NAME
     if not plugin.is_symlink():
         shutil.rmtree(plugin, ignore_errors=True)
@@ -247,6 +326,14 @@ def prepare_profile(context_id: str, config: dict, system_prompt: str | None) ->
         soul.unlink(missing_ok=True)
         marker.unlink()
     return home
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write ``text`` to ``path``, readable by its owner alone: the profile's config holds the endpoint's key."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(text)
 
 
 _PROCESS_CLEANUP_TIMEOUT_S = 5
@@ -354,22 +441,25 @@ async def run_hermes(
             "\n\nReturn only a JSON object matching this schema, with no Markdown or surrounding text: "
             + json.dumps(schema, separators=(",", ":"))
         )
-    config = build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, skills_dir,
-                          web_tools=web_tools)
+    # Read once as the turn starts: its command, environment and config all follow the clock as it is now.
+    armed = clock_armed()
+    config = build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, skills_dir, os.environ,
+                          web_tools=web_tools, armed=armed)
     # To its end even for a cancelled turn: a snapshot may archive the profile as soon as the turn lets go.
     home = await in_thread_to_its_end(prepare_profile, context_id, config, system_prompt)
 
     with tempfile.TemporaryDirectory(prefix="hermes-turn-") as scratch:
         prompt_file, usage_file = Path(scratch) / "prompt.txt", Path(scratch) / "usage.json"
         prompt_file.write_text(prompt)
-        cmd = [HERMES_BIN, "agentenv", "turn", "--prompt-file", str(prompt_file), "--provider", PROVIDER,
-               "--model", model, "--usage-file", str(usage_file)]
+        args = ["agentenv", "turn", "--prompt-file", str(prompt_file), "--provider", PROVIDER,
+                "--model", model, "--usage-file", str(usage_file)]
         if session_id:
-            cmd += ["--resume", session_id]
+            args += ["--resume", session_id]
         if effort:
-            cmd += ["--reasoning", effort]
+            args += ["--reasoning", effort]
+        cmd = cli_command(args, armed=armed)
         logger.info(f"Running hermes (session={session_id}, model={model}, effort={effort}, ctx={context_id[:12]}, "
-                    f"mcp={list((mcp_servers or {}).keys())})")
+                    f"mcp={list((mcp_servers or {}).keys())}, env_clock={armed})")
         if attribution:
             logger.info(f"hermes attribution headers: {attribution}")
 
@@ -381,8 +471,8 @@ async def run_hermes(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=workspace,
-                env={**os.environ, "HERMES_HOME": str(home), _EVENTS_FD_ENV: str(write_end),
-                     **({_RECORD_MEDIA_ENV: "1"} if record_media else {})},
+                env=cli_env(os.environ, home, events_fd=write_end, mcp_servers=mcp_servers, record_media=record_media,
+                            armed=armed),
                 pass_fds=(write_end,),
                 start_new_session=True,
             ))
@@ -552,6 +642,11 @@ class _EventParser:
             usage=usage,
             side_calls=self.side_calls if self.side_calls.calls else None,
         )
+
+
+# The Hermes commit checked to take a providers entry's ``api_key`` (build_config), which stands in for the ``key_env``
+# that would put the key in Hermes' environment.
+API_KEY_CONFIG_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
 
 
 # The toolsets that reach the web, which agent.disabled_toolsets turns off.

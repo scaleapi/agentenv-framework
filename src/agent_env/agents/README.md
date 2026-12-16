@@ -48,8 +48,8 @@ deployed agent; nothing is stored. While an agent clock is armed the image's own
 variables, so an agent behind `egress_proxy` should not be armed. `egress_proxy` can't be combined with the step's
 `sandbox_name`: a restricting policy can't be applied to an existing sandbox, so the deploy is refused. `NO_PROXY` is
 fixed at deploy, so a host the agent learns later (another agent's URL, an env outside `env_ids`) goes through the
-proxy. Only the antigravity, claude-code, codex, grok-build, letta-code, muse-code and opencode images ship those two
-files and point `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` at them. On any other image
+proxy. Only the antigravity, claude-code, codex, grok-build, hermes, letta-code, muse-code and opencode images ship
+those two files and point `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` at them. On any other image
 `ca_cert_path` fails: the step closes the agent and raises `egress_proxy could not add the proxy's CA to the agent's
 trust files: no /etc/agentenv/ca.pem`. A client that ignores those variables rejects an intercepting proxy. The CA is
 appended as root in the agent's container on a VM, and as the provider's exec user otherwise; the step fails if any
@@ -102,7 +102,7 @@ The A2A server starts with the real-time marker, so it and its records stay on r
   take (`agent_clock = "utils/agent_clock"` in `shared_sources.toml`), so changing it rebuilds no computer base. The
   bridge imports it, and the image and `install.sh` copy it beside the bridge with the clock's `clockpage.py`, whose
   layout and check it reads the page by, so every agent put on the clock, OpenCode's, Letta Code's, Antigravity's,
-  Codex's, Grok Build's and Muse Code's too, goes out the same way.
+  Codex's, Grok Build's, Muse Code's and Hermes' too, goes out the same way.
 - **Codex's CLI on real time.** The Codex CLI is a static binary, which the preloaded library never reaches, so it
   keeps real time whatever the clock; the commands it runs read the env's time. While the clock is armed, each CLI
   run's model relay puts the env's date, read from `date`, where the CLI writes its own, and refuses a call it can't date
@@ -113,6 +113,12 @@ The A2A server starts with the real-time marker, so it and its records stay on r
 - **Muse Code's CLI on real time.** The Muse Code CLI is a static binary too, so it keeps real time whatever the clock,
   while the commands it runs read the env's time. While the clock is armed, each CLI run's model relay puts the env's
   date, read from `date`, where the CLI writes its own, and refuses a call it can't date (`muse_date.py`).
+- **Hermes' harness on real time.** Hermes compares its own clock with real file times and elapsed time to prune its
+  scratch files, spills and checkpoints and to bound a turn's lease, so on the env's clock a clock days ahead or a jump
+  deleted a conversation's files and ended its turns. Where the image follows the clock, the bridge starts Hermes on
+  real time; the commands it runs still read the env's time. While the clock is armed, Hermes' plugin has it read the
+  date it shows the model, its "Conversation started" line, its compaction summaries' date and its session ids' stamp,
+  from `date` (`agents/hermes/README.md`).
 
 Started as a user other than root, the image runs the A2A server alone, on real time, as before.
 
