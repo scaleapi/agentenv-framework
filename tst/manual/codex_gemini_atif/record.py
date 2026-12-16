@@ -61,8 +61,7 @@ SCENARIOS = {
     "subagent": {"agents": ["codex"], "prompts": [
         "Spawn a sub-agent and have it run `wc -l /etc/passwd` and report the count back to you. Then reply with only "
         "that number."]},
-    # On a model outside the CLI's code mode, such as gpt-5.5, Codex 0.172.0 forks the sub-agent with the parent's
-    # spawn_agent call in its history but without the collaboration tools, and the endpoint refuses its every call.
+    # In the CLI's code mode, so the recordings have a model's `exec` calls as well as gpt-5.5's plain ones.
     "forked": {"agents": ["codex"], "config": {"model": "gpt-6.2-astra"}, "prompts": [
         "Run `echo one` with your shell tool and reply with only its output.",
         "Spawn a sub-agent forked with this conversation's full history (all turns), have it run `echo two` with its "

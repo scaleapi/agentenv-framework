@@ -9,46 +9,49 @@
  "steps": [
   {
    "step_id": 1,
-   "timestamp": "2026-11-28T05:58:21.354325Z",
+   "timestamp": "2026-12-16T16:38:22.946293Z",
    "source": "user",
    "message": "Run `echo first` with your shell tool, then run `echo second` with it, then reply with both outputs on one line.",
    "extra": {
     "agentenv": {
      "context_id": "ctx-codex-retried",
-     "task_id": "e66ea040-d3e6-4a39-a1c1-d50e585cb84c",
-     "message_id": "b5715d409bcd41de95871984997691e5",
+     "task_id": "23a2ac80-d419-4894-a0e0-0a532d413556",
+     "message_id": "f570e37ec00740268c3d3a65e14b26fd",
      "turn": 0
     }
    }
   },
   {
    "step_id": 2,
-   "timestamp": "2026-11-28T05:58:23.124Z",
+   "timestamp": "2026-12-16T16:38:25.637Z",
    "source": "agent",
    "model_name": "gpt-5.5",
    "message": "",
    "tool_calls": [
     {
-     "tool_call_id": "call_XZcY85hsCq0eSVc4ABxhh7Vu",
+     "tool_call_id": "call_XhJTEk2oVURPRAHp6q4IwOCq",
      "function_name": "exec_command",
      "arguments": {
       "cmd": "echo first",
-      "shell": "sh"
+      "workdir": "/app",
+      "shell": "sh",
+      "yield_time_ms": 10000,
+      "max_output_tokens": 2000
      }
     }
    ],
    "observation": {
     "results": [
      {
-      "source_call_id": "call_XZcY85hsCq0eSVc4ABxhh7Vu",
-      "content": "Chunk ID: 3413a0\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nfirst\n"
+      "source_call_id": "call_XhJTEk2oVURPRAHp6q4IwOCq",
+      "content": "Chunk ID: b981e2\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nfirst\n"
      }
     ]
    },
    "metrics": {
-    "prompt_tokens": 13587,
-    "cached_tokens": 13184,
-    "completion_tokens": 26,
+    "prompt_tokens": 12143,
+    "cached_tokens": 11648,
+    "completion_tokens": 43,
     "extra": {
      "agentenv": {
       "cache_write_tokens": 0
@@ -59,7 +62,7 @@
   },
   {
    "step_id": 3,
-   "timestamp": "2026-11-28T05:58:25.607Z",
+   "timestamp": "2026-12-16T16:38:28.003Z",
    "source": "agent",
    "message": "",
    "llm_call_count": 0,
@@ -67,39 +70,42 @@
     "agentenv": {
      "error": {
       "kind": "infra_error",
-      "message": "unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses"
+      "message": "unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses"
      }
     }
    }
   },
   {
    "step_id": 4,
-   "timestamp": "2026-11-28T05:58:32.226Z",
+   "timestamp": "2026-12-16T16:38:36.897Z",
    "source": "agent",
    "model_name": "gpt-5.5",
    "message": "",
    "tool_calls": [
     {
-     "tool_call_id": "call_GjGxXWwJKCfxSwHS21NY3zyP",
+     "tool_call_id": "call_c4qQgxo1EnqxKtLEpPezpSQZ",
      "function_name": "exec_command",
      "arguments": {
       "cmd": "echo second",
-      "shell": "sh"
+      "workdir": "/app",
+      "shell": "sh",
+      "yield_time_ms": 10000,
+      "max_output_tokens": 2000
      }
     }
    ],
    "observation": {
     "results": [
      {
-      "source_call_id": "call_GjGxXWwJKCfxSwHS21NY3zyP",
-      "content": "Chunk ID: 747777\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nsecond\n"
+      "source_call_id": "call_c4qQgxo1EnqxKtLEpPezpSQZ",
+      "content": "Chunk ID: 5872e5\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nsecond\n"
      }
     ]
    },
    "metrics": {
-    "prompt_tokens": 13704,
-    "cached_tokens": 13184,
-    "completion_tokens": 23,
+    "prompt_tokens": 12279,
+    "cached_tokens": 11648,
+    "completion_tokens": 43,
     "extra": {
      "agentenv": {
       "cache_write_tokens": 0
@@ -115,13 +121,13 @@
   },
   {
    "step_id": 5,
-   "timestamp": "2026-11-28T05:58:33.600Z",
+   "timestamp": "2026-12-16T16:38:38.512Z",
    "source": "agent",
    "model_name": "gpt-5.5",
    "message": "first second",
    "metrics": {
-    "prompt_tokens": 13773,
-    "cached_tokens": 13696,
+    "prompt_tokens": 12370,
+    "cached_tokens": 12160,
     "completion_tokens": 6,
     "extra": {
      "agentenv": {
@@ -140,16 +146,16 @@
         "tool_call_count": 2,
         "cli_attempts": 2,
         "token_usage": {
-         "input_tokens": 41064,
-         "cached_input_tokens": 40064,
+         "input_tokens": 36792,
+         "cached_input_tokens": 35456,
          "cache_write_input_tokens": 0,
-         "output_tokens": 55,
+         "output_tokens": 92,
          "reasoning_output_tokens": 0
         },
         "warnings": [
-         "{\"type\": \"error\", \"message\": \"Reconnecting... 1/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses)\", \"timestamp\": \"2026-11-28T05:58:23.773+00:00\"}",
-         "{\"type\": \"error\", \"message\": \"Reconnecting... 2/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses)\", \"timestamp\": \"2026-11-28T05:58:24.608+00:00\"}",
-         "{\"type\": \"error\", \"message\": \"unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses\", \"timestamp\": \"2026-11-28T05:58:25.607+00:00\"}"
+         "{\"type\": \"error\", \"message\": \"Reconnecting... 1/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses)\", \"timestamp\": \"2026-12-16T16:38:26.257+00:00\"}",
+         "{\"type\": \"error\", \"message\": \"Reconnecting... 2/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses)\", \"timestamp\": \"2026-12-16T16:38:27.042+00:00\"}",
+         "{\"type\": \"error\", \"message\": \"unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses\", \"timestamp\": \"2026-12-16T16:38:28.002+00:00\"}"
         ]
        }
       }
@@ -159,9 +165,9 @@
   }
  ],
  "final_metrics": {
-  "total_prompt_tokens": 41064,
-  "total_completion_tokens": 55,
-  "total_cached_tokens": 40064,
+  "total_prompt_tokens": 36792,
+  "total_completion_tokens": 92,
+  "total_cached_tokens": 35456,
   "total_steps": 5,
   "extra": {
    "agentenv": {
