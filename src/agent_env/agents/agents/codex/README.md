@@ -20,10 +20,12 @@ Codex reads its settings from `$CODEX_HOME/config.toml`, which the agent writes:
   `[model.headers]` names, whose own keys, such as `taskId`, win. Its `capabilities.remote_compaction = "v2"` makes
   Codex compact through the endpoint, with the turn's tools declared, instead of locally. `tools.update_plan.enabled`
   is set too, since Codex leaves `update_plan` off by default.
-- Before each task, every registered MCP server, the task's `peer_agents` tools included unless a `deploy_agent`
-  `peer_tools: false` leaves them out (it also takes an entry an earlier task wrote out), as an `mcp-remote` stdio
-  server. Its `AgentEnv-Role` header is the role its registration names, unless the task has a role of its own, which
-  reaches that task's CLI alone as `-c` overrides, so tasks of different roles running at once share the file. Codex
+- Before each task, every registered MCP server, the task's `peer_agents` tools included, as an `mcp-remote` stdio
+  server. A `deploy_agent` `peer_tools: false` turns `peer_agents` off for that task's CLI alone, its retries included,
+  with a `-c mcp_servers.peer_agents.enabled=false` override, and the entry stays in the file, so a task that keeps the
+  tools can't hand them back to one that left them out. Its `AgentEnv-Role` header is the role its registration
+  names, unless the task has a role of its own, which reaches that task's CLI alone as `-c` overrides, so tasks of
+  different roles running at once share the file. Codex
   hands such a server only a few of its own variables, so the entry names `NODE_EXTRA_CA_CERTS`,
   `NODE_TLS_REJECT_UNAUTHORIZED` and `SSL_CERT_FILE` for it to pass on, and the proxy variables an armed clock sets
   (below); `--enable-proxy` has mcp-remote take them, and connect directly when none is set.

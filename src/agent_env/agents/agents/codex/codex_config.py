@@ -302,14 +302,12 @@ def _server_entry(url: str, headers: dict[str, str] | None = None) -> dict[str, 
     }
 
 
-async def write_mcp_servers(servers: Mapping[str, Mapping[str, Any]], drop: Iterable[str] = ()) -> None:
-    """Write every registered MCP server's entry, before each turn, and take out the ``drop`` ones an earlier write
-    left (a ``peer_tools`` False turn's peer_agents server)."""
+async def write_mcp_servers(servers: Mapping[str, Mapping[str, Any]]) -> None:
+    """Write every registered MCP server's entry, before each turn. No turn takes an entry out: concurrent turns share
+    the file, so a turn that leaves a server out does it with ``disabled_server_overrides`` on its own CLI run."""
     async with _write_lock:
         cfg = _read()
         target = cfg.setdefault("mcp_servers", {})
-        for name in drop:
-            target.pop(name, None)
         for name, info in servers.items():
             target[name] = _server_entry(info["url"], info.get("headers"))
         if _write(cfg):
@@ -323,6 +321,12 @@ def role_overrides(servers: Mapping[str, Any], role: str | None) -> list[str]:
         return []
     return [f"mcp_servers.{name}.env.{_ROLE_VARIABLE}={json.dumps(role, ensure_ascii=False)}" for name in servers]
 
+
+def disabled_server_overrides(names: Iterable[str]) -> list[str]:
+    """The `-c` overrides that keep one CLI run, its retries included, from loading ``names``: servers config.toml holds
+    for other turns. Each must have an entry there, since an override for a missing server fails the CLI's config load
+    (`invalid transport`); the turn writes them first."""
+    return [f"mcp_servers.{name}.enabled=false" for name in sorted(names)]
 
 
 # The CLI's own web tool: what a deploy_agent web_tools False turns off.
