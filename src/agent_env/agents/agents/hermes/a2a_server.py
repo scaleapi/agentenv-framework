@@ -97,6 +97,27 @@ _SNAPSHOT_EXCLUDED = frozenset({"cache", "logs", "plugins", "skills", "config.ya
 _SNAPSHOT_SESSION = "agentenv-session.json"
 
 
+# Hermes tuned's settings, as a registration of the image turns them on for every task it runs (its default_env_vars);
+# Hermes as shipped is the image without them. Each is also an agent-config field.
+NATIVE_TRANSPORTS_ENV = "AGENTENV_HERMES_NATIVE_TRANSPORTS"
+COMPACTION_THRESHOLD_ENV = "AGENTENV_HERMES_COMPACTION_THRESHOLD"
+_TRUE, _FALSE = frozenset({"1", "true", "yes", "on"}), frozenset({"", "0", "false", "no", "off"})
+
+
+def _env_flag(name: str) -> bool:
+    """A yes/no setting from this process's environment, off when unset; a value that's neither fails the config."""
+    value = os.environ.get(name, "").strip().lower()
+    if value not in _TRUE | _FALSE:
+        raise ValueError(f"{name}={value!r} is neither on (1, true, yes, on) nor off (0, false, no, off)")
+    return value in _TRUE
+
+
+def _env_float(name: str) -> float | None:
+    """A number from this process's environment, None when unset."""
+    value = os.environ.get(name, "").strip()
+    return float(value) if value else None
+
+
 class HermesConfig(AgentConfig):
     model: str | None = None
     effort: str | None = None
@@ -109,6 +130,16 @@ class HermesConfig(AgentConfig):
     # Which of Hermes' own tools the task keeps, by agent.disabled_toolsets; its MCP tools stay.
     builtin_tools: HermesTools | None = None
     timeout_seconds: int = Field(default=1800, gt=0)
+    # Hermes tuned, each off for Hermes as shipped. Claude through Anthropic's Messages API and GPT through OpenAI's
+    # Responses API, so their reasoning carries between calls, and Claude's signed thinking replayed through the proxy;
+    # other models stay on chat completions (hermes_bridge.transport).
+    native_transports: bool = Field(default_factory=lambda: _env_flag(NATIVE_TRANSPORTS_ENV))
+    # The model's window, as a step's context_window sends it, in place of the one Hermes guesses.
+    context_window: int | None = Field(default=None, gt=0)
+    # The share of the window Hermes compacts at, in place of its own (compression.threshold: 0.50, which Hermes raises
+    # to 0.75 for a window under 512K).
+    compaction_threshold: float | None = Field(default_factory=lambda: _env_float(COMPACTION_THRESHOLD_ENV), gt=0, le=1,
+                                               validate_default=True)
 
     @field_validator("output_format")
     @classmethod
@@ -423,6 +454,9 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                         workspace=str(WORKSPACE_DIR),
                         record_media=request.trajectory.builds_atif,
                         builtin_tools=request.config.builtin_tools,
+                        native_transports=request.config.native_transports,
+                        context_window=request.config.context_window,
+                        compaction_threshold=request.config.compaction_threshold,
                     )
                 except Exception:
                     logger.exception("Hermes invocation failed")

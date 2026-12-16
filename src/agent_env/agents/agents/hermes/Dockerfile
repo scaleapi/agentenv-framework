@@ -36,13 +36,30 @@ RUN set -eu; \
 WORKDIR /opt/agent
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY a2a_server.py hermes_atif.py hermes_bridge.py hermes_kit.py entrypoint.sh ./
+COPY a2a_server.py hermes_atif.py hermes_bridge.py hermes_kit.py patch_hermes.py entrypoint.sh ./
 # Every clocked agent's egress rule, which the bridge imports, and the clock page's format it reads (shared_sources.toml).
 COPY agent_clock/agent_egress.py clock/clockpage.py ./
 COPY agentenv_plugin ./agentenv_plugin
 # A turn on an armed clock runs the command Hermes' launcher runs, without its shell (hermes_bridge.cli_command): the
 # build fails, rather than such a turn, when the pinned release's launcher isn't one the bridge reads.
 RUN chmod 0755 entrypoint.sh && python3 -c 'import hermes_bridge; hermes_bridge.launcher_command()'
+# Hermes tuned's native transports (HermesConfig.native_transports). Hermes' Anthropic transport imports the anthropic
+# SDK, an optional extra Hermes would install at its first use, which fails as the agent's user; it goes into Hermes'
+# environment at the versions Hermes' uv.lock pins, pure-Python wheels whose other requirements Hermes already has. And
+# Hermes' Claude platform check takes the proxy the bridge names (patch_hermes.py), which fails the build, rather than a
+# turn, when the pinned release's text isn't the one it edits. Hermes as shipped uses neither: it stays on chat
+# completions, and the edited check takes no host without the bridge's variable.
+RUN set -eu; \
+    python3 patch_hermes.py /opt/hermes; \
+    set -- /data/.hermes/installs/*/environments/*/venv; \
+    [ "$#" -eq 1 ] && [ -x "$1/bin/python" ] || { echo "expected one Hermes environment, found: $*" >&2; exit 1; }; \
+    py="$1/bin/python"; \
+    site=$("$py" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])'); \
+    version=$("$py" -c 'import sys; print("%d.%d" % sys.version_info[:2])'); \
+    pip install --no-cache-dir --no-deps --only-binary=:all: --implementation cp --python-version "$version" \
+      --target "$site" anthropic==0.87.0 docstring-parser==0.18.0; \
+    chown -R agent:agent "$site"/anthropic* "$site"/docstring_parser*; \
+    "$py" -c 'import anthropic, docstring_parser; assert anthropic.__version__ == "0.87.0", anthropic.__version__'
 # The env's clock: the follower and the egress proxy, each as its own user, under root's supervisord (root.conf), and
 # agent-env's libfaketime and its TLS shim preloaded into every process, faking only the agent's (clock.conf). The
 # follower's config is the agent's user's to write (agentenv_protocol.a2a_agent.clock) and the follower's to read.

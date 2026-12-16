@@ -43,7 +43,7 @@ still theirs to read.
 
 | Extension | Implementation |
 |---|---|
-| `agent-config/v1` | `HermesConfig`: `model`, `effort` (Hermes' `--reasoning`), `system_prompt`, `output_format` (a JSON schema the answer is checked against), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `builtin_tools` (below), `web_tools` (`false` turns off Hermes' `web`, `search`, `browser` and `x_search` toolsets with `agent.disabled_toolsets`) |
+| `agent-config/v1` | `HermesConfig`: `model`, `effort` (Hermes' `--reasoning`), `system_prompt`, `output_format` (a JSON schema the answer is checked against), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `builtin_tools` (below), `web_tools` (`false` turns off Hermes' `web`, `search`, `browser` and `x_search` toolsets with `agent.disabled_toolsets`), and Hermes tuned's `native_transports`, `context_window` and `compaction_threshold` (below) |
 | `mcp-config/v1` | SDK default; each server written to the turn's profile config |
 | `skill-config/v1` | inline and bundle skills installed under `$HERMES_ROOT/agentenv-skills/<name>/`, which every profile reads as `skills.external_dirs` |
 | `trajectory/v1` | the turn's Hermes plugin hook events (`on_session_start`, `pre_tool_call`, `post_tool_call` with the images its result names in Hermes' media cache (`MEDIA:<path>`, as Hermes hands a screenshot to a model whose route takes no images), `post_api_request` with each model call's start, usage and assistant message whole, `api_request_error`, `post_auxiliary_call` for each title, compression or vision call, `subagent_start`, `subagent_stop`, `post_compaction`, `post_llm_call`, `on_session_end`), live while it runs (format `hermes-hook-events/1`); `atif/1` too when the run prescribes it, built from them by `hermes_atif.py` with the turn's effort and Hermes' cost as `turn` aux records: a step per model call, auxiliary ones included, each `delegate_task` child a sub-agent. An auxiliary call's step is written before a response not yet written, so the turn's answer stays its last step, as the protocol reads the reply there, rather than repeated in a step the SDK adds: a first turn's title call, which Hermes makes after its last response began, comes before that response, its time later |
@@ -75,6 +75,24 @@ that names part of a toolset is refused. `{"only": [...]}` turns off every tools
 a selection naming another agent's web tool turns them off through `deploy_agent`. The MCP tools agent-env gives the
 agent stay with any selection. A test fails when the Dockerfile's `HERMES_COMMIT` moves, until `TOOLSETS_COMMIT` moves
 with it.
+
+## Hermes as shipped and Hermes tuned
+
+One image serves two variants. Hermes as shipped is the image with none of Hermes tuned's settings: chat completions
+for every model, the window Hermes guesses, and Hermes' own compaction threshold, so its profile config is the one this
+agent wrote before the settings existed (a test holds it to that byte for byte). Hermes tuned turns them on, each its own
+`HermesConfig` field and off when unset; a registration turns the first and the last on for every task it runs through
+its `default_env_vars`, and a task's agent-config can set any of them:
+
+| Setting | Registration variable | Effect |
+|---|---|---|
+| `native_transports` | `AGENTENV_HERMES_NATIVE_TRANSPORTS=1` | A Claude model goes through Anthropic's Messages API (`anthropic_messages`), which carries its signed thinking from one call to the next, and a GPT model through OpenAI's Responses API (`codex_responses`), which carries its encrypted reasoning, both through the proxy; every other model, gpt-oss included, stays on `chat_completions` (`hermes_bridge.transport`). For a Claude turn the bridge names the proxy's host to Hermes, whose check for a Claude platform (Bedrock, Vertex AI, Azure AI Foundry) the image edits to take it (`patch_hermes.py`): on any other host Hermes strips the thinking of earlier calls as an unknown relay's. The image installs Hermes' optional `anthropic` extra, `anthropic==0.87.0` and `docstring-parser==0.18.0` as Hermes' `uv.lock` pins them, which Hermes would otherwise install at first use and can't as the agent's user |
+| `context_window` | none: a step's `context_window`, which `always_on` and `prompt_agent` send | The profile's `model.context_length`, in place of the window Hermes works out for the model (256K when it finds none) |
+| `compaction_threshold` | `AGENTENV_HERMES_COMPACTION_THRESHOLD=<share>` | The profile's `compression.threshold`, the share of the window at which Hermes compacts. Unset, Hermes' own: 0.50, which it raises to 0.75 for a window under 512K |
+
+The edit to Hermes is made at build and replaces text that must occur exactly once at the Hermes commit
+`PATCH_HERMES_COMMIT` names, which a test holds to `HERMES_COMMIT`. Without the bridge's variable the edited check takes
+no host, so Hermes as shipped runs Hermes' own.
 
 ## The env's clock
 

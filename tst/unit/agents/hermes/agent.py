@@ -19,6 +19,7 @@ agentenv_plugin = importlib.import_module("agentenv_plugin")
 hermes_atif = importlib.import_module("hermes_atif")
 hermes_bridge = importlib.import_module("hermes_bridge")
 hermes_kit = importlib.import_module("hermes_kit")
+patch_hermes = importlib.import_module("patch_hermes")
 agent_egress = importlib.import_module("agent_egress")
 # By its path: another agent's a2a_server, imported by the same name, may be loaded already.
 _spec = importlib.util.spec_from_file_location("hermes_a2a_server", AGENT_DIR / "a2a_server.py")

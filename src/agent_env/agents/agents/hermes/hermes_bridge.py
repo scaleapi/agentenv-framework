@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
 from agentenv_protocol.a2a_agent import BuiltinTools
@@ -37,6 +38,7 @@ from pydantic import model_validator
 
 from agent_egress import clock_armed, egress_env
 from hermes_kit import in_thread_to_its_end
+from patch_hermes import CLAUDE_PROXY_HOST_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -163,16 +165,20 @@ def withheld(name: str) -> bool:
 
 def cli_env(environ: Mapping[str, str], home: Path, *, events_fd: int | None = None,
             mcp_servers: dict[str, dict] | None = None, record_media: bool = False,
-            armed: bool = False) -> dict[str, str]:
+            armed: bool = False, claude_proxy_host: str | None = None) -> dict[str, str]:
     """The turn's process's environment: this process's without its credentials (``withheld``), with the context's
     profile as Hermes' home, the event pipe's descriptor for the plugin, and whether it keeps a result's image bytes. On
     an armed clock (``armed``) it adds the real-time marker for Hermes (``cli_command``) and the egress proxy
-    (``egress_env``) for the model endpoint, the turn's MCP servers and what Hermes' commands reach.
+    (``egress_env``) for the model endpoint, the turn's MCP servers and what Hermes' commands reach. With
+    ``claude_proxy_host``, Hermes takes that host as a Claude platform (patch_hermes.py); it takes none otherwise.
 
     Every command Hermes runs gets its environment from this one, whichever of Hermes' own scrubs it goes through, and
     those go by name: none names LITELLM_API_KEY. A credential kept out of it reaches none of them."""
     env = {name: value for name, value in environ.items() if not withheld(name)}
     env["HERMES_HOME"] = str(home)
+    env.pop(CLAUDE_PROXY_HOST_ENV, None)
+    if claude_proxy_host:
+        env[CLAUDE_PROXY_HOST_ENV] = claude_proxy_host
     if events_fd is not None:
         env[_EVENTS_FD_ENV] = str(events_fd)
     if record_media:
@@ -261,6 +267,20 @@ def _mcp_headers(headers: Mapping[str, str] | None, role: str | None) -> dict[st
     return merged
 
 
+def transport(model: str, *, native: bool) -> str:
+    """The provider transport a turn sends ``model`` through: ``chat_completions``, as Hermes does for a custom endpoint,
+    unless ``native`` (Hermes tuned's ``native_transports``). Then a Claude model goes through Anthropic's Messages API,
+    which carries its signed thinking from one call to the next, and a GPT model through OpenAI's Responses API, which
+    carries its encrypted reasoning; the proxy serves both. gpt-oss, open weights other hosts serve, keeps the default."""
+    if native:
+        name = model.lower().rsplit("/", 1)[-1]
+        if "claude" in name:
+            return "anthropic_messages"
+        if "gpt-" in name and "gpt-oss" not in name:
+            return "codex_responses"
+    return "chat_completions"
+
+
 def build_config(
     model: str,
     mcp_servers: dict[str, dict] | None,
@@ -272,13 +292,18 @@ def build_config(
     web_tools: bool,
     armed: bool = False,
     builtin_tools: HermesTools | None = None,
+    native_transports: bool = False,
+    context_window: int | None = None,
+    compaction_threshold: float | None = None,
 ) -> dict:
     """The profile's config.yaml for one turn, as JSON (which YAML reads). Everything dynamic is rebuilt each turn, and
     a context's turns run one at a time, so no turn reads another's.
 
     The endpoint's key goes in the provider's ``api_key``, not its ``key_env``, so it stays out of Hermes' environment
-    (``cli_env``)."""
-    provider: dict = {"api": _base_url(environ), "transport": "chat_completions"}
+    (``cli_env``). Hermes tuned's settings, each unset for Hermes as shipped, add to it: ``native_transports`` picks the
+    model's transport (``transport``), ``context_window`` is ``model.context_length`` in place of the window Hermes
+    guesses, and ``compaction_threshold`` is ``compression.threshold``, the share of the window Hermes compacts at."""
+    provider: dict = {"api": _base_url(environ), "transport": transport(model, native=native_transports)}
     if environ.get("LITELLM_API_KEY"):
         provider["api_key"] = environ["LITELLM_API_KEY"]
     if headers:
@@ -292,6 +317,8 @@ def build_config(
         # its calls, which the proxy bills anyway, as Hermes turns it off for its own one-shot turns.
         "auxiliary": {"background_review": {"enabled": False}},
     }
+    if context_window is not None:
+        config["model"]["context_length"] = context_window
     if armed:
         # Hermes' execute_code hands its scripts a fixed few variables and those this names: the egress proxy's, its
         # CA's and the task's zone, which the terminal's commands get anyway, so scripts on the env's clock reach TLS
@@ -308,6 +335,8 @@ def build_config(
         config["mcp_servers"] = servers
     if off := disabled_toolsets(builtin_tools, web_tools=web_tools):
         config["agent"] = {"disabled_toolsets": off}
+    if compaction_threshold is not None:
+        config["compression"] = {"threshold": compaction_threshold}
     return config
 
 
@@ -431,6 +460,9 @@ async def run_hermes(
     workspace: str = "/app",
     record_media: bool = False,
     builtin_tools: HermesTools | None = None,
+    native_transports: bool = False,
+    context_window: int | None = None,
+    compaction_threshold: float | None = None,
 ) -> HermesResult:
     """Run one Hermes turn in ``workspace``. ``event_callback`` gets each event as the plugin writes it: exactly the
     events of the returned trajectory, in order. ``record_media``, for a task that builds an atif/1 copy, has the plugin
@@ -449,7 +481,12 @@ async def run_hermes(
     # Read once as the turn starts: its command, environment and config all follow the clock as it is now.
     armed = clock_armed()
     config = build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, skills_dir, os.environ,
-                          web_tools=web_tools, armed=armed, builtin_tools=builtin_tools)
+                          web_tools=web_tools, armed=armed, builtin_tools=builtin_tools,
+                          native_transports=native_transports, context_window=context_window,
+                          compaction_threshold=compaction_threshold)
+    # Claude through Anthropic's Messages API keeps its signed thinking only on a host Hermes takes as a Claude platform.
+    claude_proxy_host = (urlparse(_base_url(os.environ)).hostname
+                         if config["providers"][PROVIDER]["transport"] == "anthropic_messages" else None)
     # To its end even for a cancelled turn: a snapshot may archive the profile as soon as the turn lets go.
     home = await in_thread_to_its_end(prepare_profile, context_id, config, system_prompt)
 
@@ -477,7 +514,7 @@ async def run_hermes(
                 stderr=asyncio.subprocess.PIPE,
                 cwd=workspace,
                 env=cli_env(os.environ, home, events_fd=write_end, mcp_servers=mcp_servers, record_media=record_media,
-                            armed=armed),
+                            armed=armed, claude_proxy_host=claude_proxy_host),
                 pass_fds=(write_end,),
                 start_new_session=True,
             ))
