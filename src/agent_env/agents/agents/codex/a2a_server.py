@@ -761,12 +761,12 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
                     if event.get("type") == "thread.started" and event.get("thread_id"):
                         self.set_session_ref_for_context(context_id, event["thread_id"])
 
-                # peer_tools False leaves the SDK's peer_agents server out of the turn's config.toml and overrides.
+                # peer_tools False turns the SDK's peer_agents server off for this turn's CLI run alone: config.toml,
+                # which concurrent turns share, keeps its entry, so a turn that wants it can't hand it back to this one.
                 mcp_servers = {name: server for name, server in request.mcp_servers.items()
                                if cfg.peer_tools or name != PEER_MCP_SERVER_NAME}
                 try:
-                    await codex_config.write_mcp_servers(
-                        mcp_servers, drop=() if cfg.peer_tools else (PEER_MCP_SERVER_NAME,))
+                    await codex_config.write_mcp_servers(request.mcp_servers)
                     # The catalog read a selection may need counts against the turn's time limit.
                     started = time.monotonic()
                     catalog = await codex_config.catalog_overrides(cfg.builtin_tools, cfg.timeout_seconds)
@@ -793,6 +793,8 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
                             max_turns=cfg.max_turns,
                             mcp_urls=[info["url"] for info in mcp_servers.values()],
                             config_overrides=[*codex_config.role_overrides(mcp_servers, cfg.role),
+                                              *codex_config.disabled_server_overrides(
+                                                  request.mcp_servers.keys() - mcp_servers.keys()),
                                               *codex_config.builtin_tools_overrides(
                                                   cfg.builtin_tools, web_tools=cfg.web_tools),
                                               *catalog],

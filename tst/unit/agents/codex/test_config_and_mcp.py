@@ -167,9 +167,9 @@ def test_turns_of_different_roles_share_one_config_and_each_cli_gets_its_own_rol
 
 
 
-def test_peer_tools_false_leaves_the_peer_agents_server_out(codex, monkeypatch):
-    """peer_tools False: the turn's config.toml, role overrides and MCP urls lack the SDK's peer_agents server, and the
-    entry an earlier turn wrote is taken out; the default keeps it."""
+def test_peer_tools_false_turns_the_peer_agents_server_off_for_its_run(codex, monkeypatch):
+    """peer_tools False: the turn's CLI run gets an override that turns the SDK's peer_agents server off, and its role
+    overrides and MCP urls lack it; config.toml keeps the entry, which concurrent turns share. The default keeps it."""
     codex_home = Path(os.environ["CODEX_HOME"])
     monkeypatch.setenv("A2A_PORT", "8000")
     turns = []
@@ -194,9 +194,56 @@ def test_peer_tools_false_leaves_the_peer_agents_server_out(codex, monkeypatch):
     assert on_servers == {"env4821", "peer_agents"}
     assert on_overrides == {f'mcp_servers.{name}.env.AGENTENV_ROLE="solver"' for name in ("env4821", "peer_agents")}
     assert set(on_urls) == {"https://gw/mcp", "http://127.0.0.1:8000/ext/peer-agents/mcp"}
-    assert off_servers == {"env4821"}
-    assert off_overrides == {'mcp_servers.env4821.env.AGENTENV_ROLE="solver"'}
+    assert off_servers == {"env4821", "peer_agents"}
+    assert off_overrides == {'mcp_servers.env4821.env.AGENTENV_ROLE="solver"', "mcp_servers.peer_agents.enabled=false"}
     assert off_urls == ["https://gw/mcp"]
+
+
+def test_peer_tools_false_holds_when_a_turn_that_keeps_peer_agents_overlaps(codex, monkeypatch):
+    """A turn that turns peer_agents off stays off when a turn of another context that keeps it writes config.toml while
+    the first waits to start its CLI: the off is that run's own override, and the file holds the entry it names."""
+    codex_home = Path(os.environ["CODEX_HOME"])
+    monkeypatch.setenv("A2A_PORT", "8000")
+    held, release = asyncio.Event(), asyncio.Event()
+    reads = 0
+
+    async def held_catalog(builtin_tools, timeout_s=0):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            held.set()
+            await release.wait()
+        return []
+
+    runs = []
+
+    async def fake_run_codex(**kwargs):
+        runs.append((set(_servers(codex_home)), set(kwargs["config_overrides"])))
+        return codex_bridge.CodexResult(response="ok", tool_call_count=0, session_id="t")
+
+    monkeypatch.setattr(a2a_server.codex_config, "catalog_overrides", held_catalog)
+    monkeypatch.setattr(a2a_server, "run_codex", fake_run_codex)
+
+    async def exercise():
+        async with codex.app.router.lifespan_context(codex.app), codex.client() as client:
+            await client.post("/ext/mcp-config", json={"url": "https://gw/mcp", "name": "env4821"})
+            await client.post("/ext/agent-config", json={"role": "solver", "peer_tools": False})
+            await codex.send(client, "off", "context-off", blocking=False)
+            await asyncio.wait_for(held.wait(), 5)
+            await client.post("/ext/agent-config", json={"role": "solver", "peer_tools": True})
+            await codex.send(client, "on", "context-on")
+            release.set()
+            for _ in range(500):
+                if len(runs) == 2:
+                    break
+                await asyncio.sleep(0.01)
+
+    asyncio.run(exercise())
+
+    (on_servers, on_overrides), (off_servers, off_overrides) = runs
+    assert on_servers == off_servers == {"env4821", "peer_agents"}
+    assert "mcp_servers.peer_agents.enabled=false" not in on_overrides
+    assert "mcp_servers.peer_agents.enabled=false" in off_overrides
 
 def test_config_toml_is_rewritten_for_a_new_server_alone_and_never_in_place(codex, monkeypatch):
     config = Path(os.environ["CODEX_HOME"]) / "config.toml"
