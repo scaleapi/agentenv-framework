@@ -20,7 +20,8 @@ Codex reads its settings from `$CODEX_HOME/config.toml`, which the agent writes:
   `[model.headers]` names, whose own keys, such as `taskId`, win. Its `capabilities.remote_compaction = "v2"` makes
   Codex compact through the endpoint, with the turn's tools declared, instead of locally. `tools.update_plan.enabled`
   is set too, since Codex leaves `update_plan` off by default.
-- Before each task, every registered MCP server, the task's `peer_agents` tools included, as an `mcp-remote` stdio
+- Before each task, every registered MCP server, the task's `peer_agents` tools included unless a `deploy_agent`
+  `peer_tools: false` leaves them out (it also takes an entry an earlier task wrote out), as an `mcp-remote` stdio
   server. Its `AgentEnv-Role` header is the role its registration names, unless the task has a role of its own, which
   reaches that task's CLI alone as `-c` overrides, so tasks of different roles running at once share the file. Codex
   hands such a server only a few of its own variables, so the entry names `NODE_EXTRA_CA_CERTS`,
@@ -33,7 +34,7 @@ come.
 
 | Extension | Implementation |
 |---|---|
-| `agent-config/v1` | `CodexConfig`: `model`, `effort` (Codex's `model_reasoning_effort`; a set without it clears it), `system_prompt` (Codex's `developer_instructions`), `output_format` (a JSON schema, as `--output-schema`), `project_id`, `task_id`, `timeout_seconds`, `builtin_tools`, `web_tools` (below) |
+| `agent-config/v1` | `CodexConfig`: `model`, `effort` (Codex's `model_reasoning_effort`; a set without it clears it), `system_prompt` (Codex's `developer_instructions`), `output_format` (a JSON schema, as `--output-schema`), `project_id`, `task_id`, `timeout_seconds`, `builtin_tools`, `peer_tools`, `web_tools` (below) |
 | `mcp-config/v1` | SDK default; written to `config.toml` before each task |
 | `skill-config/v1` | inline and bundle skills installed as `~/.agents/skills/<name>/SKILL.md`, where Codex finds them |
 | `trajectory/v1` | the task's `codex exec --json` events, live while it runs (format `codex-exec-json/1`); `atif/1` when the run prescribes it, built live from the CLI's rollout (`codex_atif.py`): a step per model response with its time (the rollout's, real time on an armed clock too) and usage, each sub-agent embedded under its `spawn_agent` call, a resumed attempt's steps numbered |
