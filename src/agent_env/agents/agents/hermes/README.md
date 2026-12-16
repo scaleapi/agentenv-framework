@@ -81,13 +81,13 @@ with it.
 One image serves two variants. Hermes as shipped is the image with none of Hermes tuned's settings: chat completions
 for every model, the window Hermes guesses, and Hermes' own compaction threshold, so its profile config is the one this
 agent wrote before the settings existed (a test holds it to that byte for byte). Hermes tuned turns them on, each its own
-`HermesConfig` field and off when unset; a registration turns the first and the last on for every task it runs through
-its `default_env_vars`, and a task's agent-config can set any of them:
+`HermesConfig` field and off when unset. A registration, which is for one model, turns them on for every task it runs
+through its `default_env_vars`, which the server reads as it starts; a task's agent-config can set any of them:
 
 | Setting | Registration variable | Effect |
 |---|---|---|
 | `native_transports` | `AGENTENV_HERMES_NATIVE_TRANSPORTS=1` | A Claude model goes through Anthropic's Messages API (`anthropic_messages`), which carries its signed thinking from one call to the next, and a GPT model through OpenAI's Responses API (`codex_responses`), which carries its encrypted reasoning, both through the proxy; every other model, gpt-oss included, stays on `chat_completions` (`hermes_bridge.transport`). For a Claude turn the bridge names the proxy's host to Hermes, whose check for a Claude platform (Bedrock, Vertex AI, Azure AI Foundry) the image edits to take it (`patch_hermes.py`): on any other host Hermes strips the thinking of earlier calls as an unknown relay's. The image installs Hermes' optional `anthropic` extra, `anthropic==0.87.0` and `docstring-parser==0.18.0` as Hermes' `uv.lock` pins them, which Hermes would otherwise install at first use and can't as the agent's user |
-| `context_window` | none: a step's `context_window`, which `always_on` and `prompt_agent` send | The profile's `model.context_length`, in place of the window Hermes works out for the model (256K when it finds none) |
+| `context_window` | `AGENTENV_HERMES_CONTEXT_WINDOW=<tokens>` | The profile's `model.context_length`, in place of the window Hermes works out for the model (256K when it finds none). A step's `context_window`, which `always_on` and `prompt_agent` send, wins; a step that sets none sends null, which takes the registration's |
 | `compaction_threshold` | `AGENTENV_HERMES_COMPACTION_THRESHOLD=<share>` | The profile's `compression.threshold`, the share of the window at which Hermes compacts. Unset, Hermes' own: 0.50, which it raises to 0.75 for a window under 512K |
 
 The edit to Hermes is made at build and replaces text that must occur exactly once at the Hermes commit

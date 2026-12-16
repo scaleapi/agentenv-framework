@@ -98,8 +98,10 @@ _SNAPSHOT_SESSION = "agentenv-session.json"
 
 
 # Hermes tuned's settings, as a registration of the image turns them on for every task it runs (its default_env_vars);
-# Hermes as shipped is the image without them. Each is also an agent-config field.
+# Hermes as shipped is the image without them. Each is also an agent-config field. A registration is for one model, so
+# its window is one of them.
 NATIVE_TRANSPORTS_ENV = "AGENTENV_HERMES_NATIVE_TRANSPORTS"
+CONTEXT_WINDOW_ENV = "AGENTENV_HERMES_CONTEXT_WINDOW"
 COMPACTION_THRESHOLD_ENV = "AGENTENV_HERMES_COMPACTION_THRESHOLD"
 _TRUE, _FALSE = frozenset({"1", "true", "yes", "on"}), frozenset({"", "0", "false", "no", "off"})
 
@@ -110,6 +112,17 @@ def _env_flag(name: str) -> bool:
     if value not in _TRUE | _FALSE:
         raise ValueError(f"{name}={value!r} is neither on (1, true, yes, on) nor off (0, false, no, off)")
     return value in _TRUE
+
+
+def _env_window(name: str) -> int | None:
+    """A number of tokens from this process's environment, None when unset; one that isn't a positive whole number fails
+    the config."""
+    value = os.environ.get(name, "").strip().replace("_", "")
+    if not value:
+        return None
+    if not value.isdigit() or int(value) <= 0:
+        raise ValueError(f"{name}={value!r} isn't a positive whole number of tokens")
+    return int(value)
 
 
 def _env_float(name: str) -> float | None:
@@ -134,12 +147,18 @@ class HermesConfig(AgentConfig):
     # Responses API, so their reasoning carries between calls, and Claude's signed thinking replayed through the proxy;
     # other models stay on chat completions (hermes_bridge.transport).
     native_transports: bool = Field(default_factory=lambda: _env_flag(NATIVE_TRANSPORTS_ENV))
-    # The model's window, as a step's context_window sends it, in place of the one Hermes guesses.
-    context_window: int | None = Field(default=None, gt=0)
+    # The model's window, in place of the one Hermes guesses: a step's context_window, else the registration's. A step
+    # that sets none sends null, so null takes the registration's too.
+    context_window: int | None = Field(default=None, gt=0, validate_default=True)
     # The share of the window Hermes compacts at, in place of its own (compression.threshold: 0.50, which Hermes raises
     # to 0.75 for a window under 512K).
     compaction_threshold: float | None = Field(default_factory=lambda: _env_float(COMPACTION_THRESHOLD_ENV), gt=0, le=1,
                                                validate_default=True)
+
+    @field_validator("context_window")
+    @classmethod
+    def registration_window(cls, value: int | None) -> int | None:
+        return value if value is not None else _env_window(CONTEXT_WINDOW_ENV)
 
     @field_validator("output_format")
     @classmethod

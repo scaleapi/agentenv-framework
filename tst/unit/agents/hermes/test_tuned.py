@@ -6,17 +6,20 @@ its own setting. The image's edit to Hermes for the first is tied to the Hermes 
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
+import sys
 import types
 from pathlib import Path
 from urllib.parse import urlparse
 
+import httpx
 import pytest
 
 from agent_env.a2a_agent import A2AAgent
 from tst.unit.agents.hermes.agent import AGENT_DIR, a2a_server, hermes_bridge, patch_hermes
-from tst.unit.agents.hermes.conftest import result
+from tst.unit.agents.hermes.conftest import Harness, result
 
 SHIPPED = json.loads((Path(__file__).with_name("shipped_configs.json")).read_text())
 PROXY = "https://litellm-proxy.ml.scale.com"
@@ -38,6 +41,7 @@ def _config(model: str, armed: bool, **tuned) -> dict:
 def no_registration_settings(monkeypatch):
     """The image as Hermes as shipped registers it: none of Hermes tuned's variables set."""
     monkeypatch.delenv(a2a_server.NATIVE_TRANSPORTS_ENV, raising=False)
+    monkeypatch.delenv(a2a_server.CONTEXT_WINDOW_ENV, raising=False)
     monkeypatch.delenv(a2a_server.COMPACTION_THRESHOLD_ENV, raising=False)
 
 
@@ -90,11 +94,22 @@ def test_a_registration_turns_hermes_tuned_on_through_its_environment(monkeypatc
     """A registration's default_env_vars reach the server's environment, so one image serves both variants; a task's
     agent-config can still set each."""
     monkeypatch.setenv(a2a_server.NATIVE_TRANSPORTS_ENV, "1")
+    monkeypatch.setenv(a2a_server.CONTEXT_WINDOW_ENV, "922000")
     monkeypatch.setenv(a2a_server.COMPACTION_THRESHOLD_ENV, "0.75")
 
     tuned = a2a_server.HermesConfig()
-    assert (tuned.native_transports, tuned.compaction_threshold, tuned.context_window) == (True, 0.75, None)
+    assert (tuned.native_transports, tuned.context_window, tuned.compaction_threshold) == (True, 922_000, 0.75)
     assert a2a_server.HermesConfig(native_transports=False, compaction_threshold=None).native_transports is False
+
+
+def test_a_steps_window_wins_and_a_step_that_sets_none_gets_the_registrations(monkeypatch):
+    """A step that sets no context_window sends null to an agent whose card takes null, so null is the registration's
+    window too."""
+    monkeypatch.setenv(a2a_server.CONTEXT_WINDOW_ENV, "1_048_576")
+
+    assert a2a_server.HermesConfig(context_window=200_000).context_window == 200_000
+    assert a2a_server.HermesConfig(context_window=None).context_window == 1_048_576
+    assert a2a_server.HermesConfig().context_window == 1_048_576
 
 
 @pytest.mark.parametrize("name, value, match", [
@@ -102,6 +117,9 @@ def test_a_registration_turns_hermes_tuned_on_through_its_environment(monkeypatc
     ("AGENTENV_HERMES_COMPACTION_THRESHOLD", "1.5", "less than or equal to 1"),
     ("AGENTENV_HERMES_COMPACTION_THRESHOLD", "0", "greater than 0"),
     ("AGENTENV_HERMES_COMPACTION_THRESHOLD", "most", "could not convert"),
+    ("AGENTENV_HERMES_CONTEXT_WINDOW", "0", "positive whole number"),
+    ("AGENTENV_HERMES_CONTEXT_WINDOW", "1e6", "positive whole number"),
+    ("AGENTENV_HERMES_CONTEXT_WINDOW", "large", "positive whole number"),
 ])
 def test_a_registration_setting_hermes_cant_take_fails_the_config(monkeypatch, name, value, match):
     monkeypatch.setenv(name, value)
@@ -140,6 +158,46 @@ async def test_the_tuned_settings_set_by_agent_config_reach_the_turn(monkeypatch
 
     assert [{name: call[name] for name in TUNED} for call in calls] == [
         {"native_transports": False, "context_window": None, "compaction_threshold": None}, tuned]
+
+
+def _server_started_with(monkeypatch, folders, **environ) -> types.ModuleType:
+    """The agent's server as a process started with ``environ`` runs it: the SDK takes agent-config's defaults from the
+    config class as the server's module loads, so the module is loaded again after the variables are set."""
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    spec = importlib.util.spec_from_file_location("hermes_a2a_server_tuned", AGENT_DIR / "a2a_server.py")
+    server = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, server)
+    spec.loader.exec_module(server)
+    for name in ("WORKSPACE_DIR", "INPUTS_DIR", "SKILLS_DIR"):
+        monkeypatch.setattr(server, name, getattr(a2a_server, name))
+    return server
+
+
+@pytest.mark.asyncio
+async def test_a_tuned_registration_gives_each_turn_its_settings_whatever_a_step_leaves_unset(monkeypatch, folders):
+    """As always_on and prompt_agent configure it: a step without a context_window sends null, and one with a window
+    sends it; a turn before any step's config has the registration's settings too."""
+    server = _server_started_with(monkeypatch, folders, AGENTENV_HERMES_NATIVE_TRANSPORTS="1",
+                                  AGENTENV_HERMES_CONTEXT_WINDOW="1000000", AGENTENV_HERMES_COMPACTION_THRESHOLD="0.75")
+    calls = []
+
+    async def stand_in(**kwargs):
+        calls.append(kwargs)
+        return result()
+
+    monkeypatch.setattr(server, "run_hermes", stand_in)
+    app = server.build_app(server.HermesAgent())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hermes") as client:
+        await Harness.send(client, "before any config")
+        await client.post("/ext/agent-config", json={"model": "claude-opus-5-5", "context_window": None})
+        await Harness.send(client, "a step without a window")
+        await client.post("/ext/agent-config", json={"model": "claude-opus-5-5", "context_window": 200_000})
+        await Harness.send(client, "a step with one")
+
+    registered = {"native_transports": True, "context_window": 1_000_000, "compaction_threshold": 0.75}
+    assert [{name: call[name] for name in TUNED} for call in calls] == [
+        registered, registered, {**registered, "context_window": 200_000}]
 
 
 async def _turn(fake_hermes, folders, model: str, **tuned) -> tuple[dict, dict]:
