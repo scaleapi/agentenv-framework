@@ -42,9 +42,7 @@ MODAL_APP_NAME_ENV_VAR = "AGENT_ENV_MODAL_APP_NAME"
 
 # An env whose container env sets this to "1" gets a Modal OIDC identity token (MODAL_IDENTITY_TOKEN, refreshed in the
 # file at MODAL_IDENTITY_TOKEN_FILE), which it exchanges for short-lived cloud credentials (an AWS role trusting
-# oidc.modal.com, for instance) instead of holding long-lived keys. Only a provider configured with
-# oidc_identity_token = true issues one: cloud roles trust a token by its workspace, so tokens are issued only from a
-# provider whose workspace is reserved for the envs those roles serve. Sandboxes get no token unless they ask for one.
+# oidc.modal.com, for instance) instead of holding long-lived keys. Sandboxes get no token unless they ask for one.
 OIDC_IDENTITY_TOKEN_ENV_VAR = "AGENT_ENV_OIDC_IDENTITY_TOKEN"
 
 # Public: out-of-tree Modal providers (a GPU one, for instance) import it too.
@@ -318,23 +316,8 @@ class ModalSandboxProvider(SandboxProvider):
         ecr_pull_secret_name: Optional[str] = None,
         environment_name: Optional[str] = None,
         idle_timeout: Optional[int] = None,
-        sandbox_type: Optional[str] = None,
-        token_id: Optional[str] = None,
-        token_secret: Optional[str] = None,
-        oidc_identity_token: bool = False,
     ):
-        """``sandbox_type``, ``token_id``/``token_secret`` (``env:``/``secret:`` references) and ``oidc_identity_token``
-        let a second ``[sandbox.providers.<name>]`` table run sandboxes in another Modal workspace, e.g. one reserved
-        for a restricted dataset, whose envs may request identity tokens. Without them the provider is the default
-        ``modal`` one: the deployment's Modal credentials, and no identity tokens."""
         self._app_name = _resolve_app_base_name(app_name)
-        if sandbox_type and sandbox_type != self._sandbox_cls.type:
-            # The registry requires a sandbox's .type to equal its provider's config key.
-            self._sandbox_cls = type(f"{self._sandbox_cls.__name__}[{sandbox_type}]", (self._sandbox_cls,), {"type": sandbox_type})
-        if (token_id is None) != (token_secret is None):
-            raise ValueError("set both token_id and token_secret, or neither")
-        self._credential_refs = (token_id, token_secret) if token_id is not None else None
-        self._oidc_identity_token = oidc_identity_token
         self._ecr_pull_secret_name = ecr_pull_secret_name
         self._environment_name = environment_name
         self._idle_timeout = idle_timeout
@@ -353,10 +336,7 @@ class ModalSandboxProvider(SandboxProvider):
     async def _get_client(self) -> modal.Client:
         if self._client is None:
             from agent_env.config import get_config
-            if self._credential_refs is not None:
-                token_id, token_secret = (get_config().resolve_reference(ref) for ref in self._credential_refs)
-            else:
-                token_id, token_secret = get_config().get_modal_credentials()
+            token_id, token_secret = get_config().get_modal_credentials()
             self._client = await modal.Client.from_credentials.aio(token_id, token_secret)
             self._token_id = token_id
         return self._client
@@ -473,11 +453,6 @@ class ModalSandboxProvider(SandboxProvider):
         if region is not None:
             create_kwargs["region"] = region
         if (env or {}).get(OIDC_IDENTITY_TOKEN_ENV_VAR) == "1":
-            if not self._oidc_identity_token:
-                raise ValueError(
-                    f"{OIDC_IDENTITY_TOKEN_ENV_VAR}=1 asks for a Modal identity token, which only a sandbox provider "
-                    "configured with oidc_identity_token = true issues"
-                )
             create_kwargs["include_oidc_identity_token"] = True
 
         async def create(image: modal.Image) -> modal.Sandbox:

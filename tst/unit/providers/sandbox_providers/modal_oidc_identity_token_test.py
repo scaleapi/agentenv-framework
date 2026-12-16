@@ -1,5 +1,4 @@
-"""Modal OIDC identity tokens: an env asks with AGENT_ENV_OIDC_IDENTITY_TOKEN=1, and only a provider configured with
-oidc_identity_token issues one (its own workspace, through its own credentials and sandbox type)."""
+"""An env asks for a Modal OIDC identity token with AGENT_ENV_OIDC_IDENTITY_TOKEN=1; other sandboxes get none."""
 
 from __future__ import annotations
 
@@ -7,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agent_env.providers.sandbox_providers.modal_sandbox import OIDC_IDENTITY_TOKEN_ENV_VAR, ModalSandbox, ModalSandboxProvider
+from agent_env.providers.sandbox_providers.modal_sandbox import OIDC_IDENTITY_TOKEN_ENV_VAR, ModalSandboxProvider
 
 MODULE = "agent_env.providers.sandbox_providers.modal_sandbox.modal.Sandbox"
 
@@ -25,64 +24,30 @@ def _local_image_store():
     yield
 
 
-def _provider(**kwargs) -> ModalSandboxProvider:
-    provider = ModalSandboxProvider(app_name="agent-env-test", **kwargs)
+def _provider() -> ModalSandboxProvider:
+    provider = ModalSandboxProvider(app_name="agent-env-test")
     provider._get_app = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
     provider._get_client = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
     return provider
 
 
-async def _create_kwargs(provider: ModalSandboxProvider, env: dict[str, str], *, private_network: bool = False) -> dict:
+async def _create_kwargs(env: dict[str, str], *, private_network: bool = False) -> dict:
     factory = "_experimental_create" if private_network else "create"
     with patch(f"{MODULE}.{factory}") as create:
         create.aio = AsyncMock(side_effect=_StopAfterCreate())
         with pytest.raises(RuntimeError):
-            await provider.create_container(image_name="img:latest", port=8000, env=env, private_network=private_network)
+            await _provider().create_container(image_name="img:latest", port=8000, env=env, private_network=private_network)
     return create.aio.call_args.kwargs
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("private_network", [False, True])
-async def test_a_provider_that_issues_tokens_gives_one_to_an_env_that_asks(private_network):
-    kwargs = await _create_kwargs(_provider(oidc_identity_token=True), {OIDC_IDENTITY_TOKEN_ENV_VAR: "1"},
-                                  private_network=private_network)
+async def test_opted_in_env_gets_an_identity_token(private_network):
+    kwargs = await _create_kwargs({OIDC_IDENTITY_TOKEN_ENV_VAR: "1"}, private_network=private_network)
     assert kwargs["include_oidc_identity_token"] is True
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("env", [{}, {OIDC_IDENTITY_TOKEN_ENV_VAR: "0"}, {OIDC_IDENTITY_TOKEN_ENV_VAR: "true"}])
-async def test_envs_that_do_not_ask_get_no_token(env):
-    assert "include_oidc_identity_token" not in await _create_kwargs(_provider(oidc_identity_token=True), env)
-
-
-@pytest.mark.asyncio
-async def test_the_default_provider_refuses_an_env_that_asks_for_a_token():
-    with patch(f"{MODULE}.create") as create:
-        create.aio = AsyncMock(side_effect=_StopAfterCreate())
-        with pytest.raises(ValueError, match="oidc_identity_token"):
-            await _provider().create_container(image_name="img:latest", port=8000, env={OIDC_IDENTITY_TOKEN_ENV_VAR: "1"})
-    create.aio.assert_not_called()
-
-
-def test_a_named_provider_makes_sandboxes_of_its_own_type():
-    provider = ModalSandboxProvider(app_name="agent-env-test", sandbox_type="modal-hv")
-    assert provider._sandbox_cls.type == "modal-hv"
-    assert issubclass(provider._sandbox_cls, ModalSandbox)
-    assert ModalSandboxProvider(app_name="agent-env-test")._sandbox_cls is ModalSandbox
-
-
-@pytest.mark.asyncio
-async def test_a_provider_with_its_own_credentials_uses_them(monkeypatch):
-    monkeypatch.setenv("HV_MODAL_TOKEN_ID", "ak-hv")
-    monkeypatch.setenv("HV_MODAL_TOKEN_SECRET", "as-hv")
-    provider = ModalSandboxProvider(app_name="agent-env-test", token_id="env:HV_MODAL_TOKEN_ID",
-                                    token_secret="env:HV_MODAL_TOKEN_SECRET")
-    with patch("agent_env.providers.sandbox_providers.modal_sandbox.modal.Client.from_credentials") as from_credentials:
-        from_credentials.aio = AsyncMock(return_value=MagicMock())
-        await provider._get_client()
-    from_credentials.aio.assert_awaited_once_with("ak-hv", "as-hv")
-
-
-def test_credentials_come_in_pairs():
-    with pytest.raises(ValueError, match="both"):
-        ModalSandboxProvider(app_name="agent-env-test", token_id="env:ONLY_ONE")
+async def test_other_envs_get_no_identity_token(env):
+    assert "include_oidc_identity_token" not in await _create_kwargs(env)
