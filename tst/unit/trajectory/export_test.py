@@ -244,3 +244,15 @@ def test_a_turn_whose_copy_was_never_stored_is_unexported_unless_a_later_copy_ho
     lost = {"status": "unavailable", "task_id": "task-91c3", "reason": "timeout"}
     stored = {"status": "valid", "task_id": "task-91c4", "reason": None}
     assert result.unexported([held, lost, stored]) == [lost]
+
+
+def test_contexts_whose_names_differ_only_in_unsafe_characters_or_case_get_folders_of_their_own(store, tmp_path):
+    copies = _stored(store, {"solver": [_document("coding", trajectory_id="a", session_id="ctx/1"),
+                                        _document("coding", trajectory_id="b", session_id="ctx_1"),
+                                        _document("coding", trajectory_id="c", session_id="CTX_1"),
+                                        _document("coding", trajectory_id="d", session_id="..")]})
+    result = export_copies(copies, tmp_path / "out")
+    names = sorted(trial.folder.name for trial in result.trials)
+    assert len({name.lower() for name in names}) == 4 and all(trial.folder.parent == tmp_path / "out"
+                                                                 for trial in result.trials)
+    assert "solver___" in names

@@ -96,9 +96,14 @@ def export_copies(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
     out.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
     try:
-        trials = [_write(staging, f"{_safe(agent)}__{_safe(session_id)}", agent, session_id, chain, store, folder,
-                         Redactor(known_secrets or ()), reasoning)
-                  for agent, session_id, chain, store, folder in planned]
+        trials, names = [], set()
+        for agent, session_id, chain, store, folder in planned:
+            name = base = f"{_safe(agent)}__{_safe(session_id)}"
+            while name.lower() in names:  # names apart only in their unsafe characters, or case, on a folding disk
+                name = f"{base}-{len(names) + 1}"
+            names.add(name.lower())
+            trials.append(_write(staging, name, agent, session_id, chain, store, folder,
+                                 Redactor(known_secrets or ()), reasoning))
         if out.exists():
             out.rmdir()
         staging.rename(out)
