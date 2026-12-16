@@ -12,7 +12,7 @@ import logging
 import os
 import stat
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -302,11 +302,14 @@ def _server_entry(url: str, headers: dict[str, str] | None = None) -> dict[str, 
     }
 
 
-async def write_mcp_servers(servers: Mapping[str, Mapping[str, Any]]) -> None:
-    """Write every registered MCP server's entry, before each turn."""
+async def write_mcp_servers(servers: Mapping[str, Mapping[str, Any]], drop: Iterable[str] = ()) -> None:
+    """Write every registered MCP server's entry, before each turn, and take out the ``drop`` ones an earlier write
+    left (a ``peer_tools`` False turn's peer_agents server)."""
     async with _write_lock:
         cfg = _read()
         target = cfg.setdefault("mcp_servers", {})
+        for name in drop:
+            target.pop(name, None)
         for name, info in servers.items():
             target[name] = _server_entry(info["url"], info.get("headers"))
         if _write(cfg):
