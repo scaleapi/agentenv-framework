@@ -4,6 +4,7 @@ out unless asked for, and every document written checked as a reader checks some
 from __future__ import annotations
 
 import copy
+import functools
 import json
 from pathlib import Path
 from typing import Any
@@ -13,13 +14,22 @@ from agentenv_protocol.atif import errors_in, media_refs, validate
 
 from agent_env.config import configure
 from agent_env.task_step.context import AtifCopiesMetadata
+from agent_env.task_step.snapshot_utils.atif_copies import document_name, is_document_name
 from agent_env.trajectory import CONTINUATION, TRAJECTORY, RUN_SECRET, export_copies
-from tst.util.atif_recorded import replayed
+from tst.util.atif_recorded import Replayed, replayed
 from tst.util.granting_object_store import GrantingObjectStore
 
-FIXTURES = Path(__file__).resolve().parents[3] / "packages/agentenv-protocol/src/agentenv_protocol/atif/fixtures"
+REPO = Path(__file__).resolve().parents[3]
+FIXTURES = REPO / "packages/agentenv-protocol/src/agentenv_protocol/atif/fixtures"
 PROTOCOL_FIXTURES = sorted(path.stem for path in FIXTURES.glob("*.json"))
-CLAUDE_CODE = {run.scenario: run for run in replayed("claude-code")}
+CLAUDE_CODE_SCENARIOS = sorted(path.stem for path in (REPO / "tst/data/claude_code_atif").glob("*.json")
+                               if not path.name.endswith(".expected.json"))
+
+
+@functools.cache
+def _claude_code() -> dict[str, Replayed]:
+    """Claude Code's recorded runs replayed with their media, once per process and only when a test reads them."""
+    return {run.scenario: run for run in replayed("claude-code")}
 
 
 @pytest.fixture
@@ -80,9 +90,9 @@ def test_each_protocol_fixture_exports_and_checks(store, tmp_path, name):
     assert all((agent_folder / path).is_file() for path in trial.media)
 
 
-@pytest.mark.parametrize("scenario", sorted(CLAUDE_CODE))
+@pytest.mark.parametrize("scenario", CLAUDE_CODE_SCENARIOS)
 def test_each_claude_code_recording_exports_and_checks(store, tmp_path, scenario):
-    run = CLAUDE_CODE[scenario]
+    run = _claude_code()[scenario]
     document = {**run.document, "trajectory_id": f"cc-{scenario}"}
     copies = _stored(store, {"claude-code": [document]}, run.media)
     [trial] = export_copies(copies, tmp_path / "out").trials
@@ -289,3 +299,14 @@ def test_a_copy_shaped_as_no_atif_is_reported_and_the_rest_still_export(store, t
     trials = {trial.session_id: trial for trial in result.trials}
     assert trials["ctx-ok"].errors == [] and trials["ctx-ok"].media
     assert trials["ctx-broken"].errors and trials["ctx-broken"].task_ids == frozenset()
+
+
+@pytest.mark.parametrize(("name", "document"), [
+    ("solver-1.json", True), ("a.b-c_d.json", True), (".hidden.json", False), ("notes.txt", False),
+    ("turns/t1/aux.json", False), ("media/" + "0" * 64 + ".png", False), ("t1/live/0-3.jsonl", False),
+    ("sub/x.json", False), ("x" * 129 + ".json", False),
+])
+def test_the_files_an_export_reads_as_documents_are_the_ones_a_run_stores_as_documents(name, document):
+    assert is_document_name(name) is document
+    if document:
+        assert document_name(name.removesuffix(".json")) == name

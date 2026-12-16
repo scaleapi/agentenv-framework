@@ -1,16 +1,17 @@
 """What an export redacts from each document before writing it: the run's secrets this machine's config can resolve
 (the model key and headers, and the per-run secrets the run names by reference) wherever they occur, in the forms an
-agent's own atif/1 reads redact them in, and any string shaped like a well-known credential. Each is written
+agent's own atif/1 reads redact them in; the password and credential-like query values of any URL; the credential of
+an Authorization header or a bearer token; and any string shaped like a well-known credential. Each is written
 ``[redacted:<length>]``, as an agent's reads write it; media files aren't scanned."""
 from __future__ import annotations
 
-import json
 import logging
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any, TypeVar
-from urllib.parse import quote
+
+from agentenv_protocol.a2a_agent import MIN_SECRET_LENGTH, header_secrets, secret_forms, url_credentials
 
 from agent_env.config import get_config
 from agent_env.config.loader import ENV_REF_PREFIX, SECRET_REF_PREFIX
@@ -20,25 +21,32 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-#: A shorter value isn't redacted wherever it occurs, as an agent's reads leave it: that would mangle ordinary text.
-MIN_SECRET_LENGTH = 8
 #: The rule a value of the run's own secrets is counted under.
 RUN_SECRET = "run-secret"
-#: Credentials told by their shape alone, each by a prefix its issuer reserves for it, so ordinary text rarely matches.
+#: The rule a URL's password or credential-like query value is counted under (``url_credentials``).
+URL_CREDENTIAL = "url-credential"
+#: A URL in text: a scheme, ``://``, and what follows up to a space, a quote or an angle bracket.
+_URL = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>\\]+")
+#: Credentials told by their shape alone: by a prefix their issuer reserves for them, or by the header or scheme that
+#: carries them, whose credential alone (the group, which holds a digit, as a token does and a word doesn't) is
+#: redacted. Ordinary text rarely matches.
 CREDENTIAL_SHAPES: dict[str, re.Pattern[str]] = {
+    "authorization": re.compile(
+        r"(?i)\b(?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?(?:(?:bearer|basic|token|digest)\s+)?"
+        r"((?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{8,})"),
+    "bearer-token": re.compile(r"(?i)\bbearer\s+((?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,})"),
     "private-key": re.compile(r"-----BEGIN[A-Z ]{0,40} PRIVATE KEY-----.*?-----END[A-Z ]{0,40} PRIVATE KEY-----",
                               re.DOTALL),
     "aws-access-key-id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     "github-token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b"),
     "slack-token": re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,250}"),
     "anthropic-key": re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
-    "openai-style-key": re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}"),
+    "openai-style-key": re.compile(r"\bsk-(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}"),
     "google-api-key": re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     "hugging-face-token": re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"),
     "stripe-live-key": re.compile(r"\b[rs]k_live_[A-Za-z0-9]{20,}\b"),
     "jwt": re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
 }
-_PLAIN_HEADERS = frozenset({"accept", "content-encoding", "content-length", "content-type", "user-agent"})
 
 
 class Redactor:
@@ -46,7 +54,7 @@ class Redactor:
     included, counting what it redacted by rule (``counts``)."""
 
     def __init__(self, known: Iterable[str] = ()) -> None:
-        forms = {form for value in known if len(value) >= MIN_SECRET_LENGTH for form in _forms(value)}
+        forms = {form for value in known if len(value) >= MIN_SECRET_LENGTH for form in secret_forms(value)}
         self._known = re.compile("|".join(map(re.escape, sorted(forms, key=len, reverse=True)))) if forms else None
         self.counts: Counter[str] = Counter()
 
@@ -62,13 +70,26 @@ class Redactor:
     def _text(self, text: str) -> str:
         if self._known is not None:
             text = self._known.sub(lambda match: self._redacted(RUN_SECRET, match), text)
+        text = _URL.sub(self._url, text)
         for rule, shape in CREDENTIAL_SHAPES.items():
             text = shape.sub(lambda match, rule=rule: self._redacted(rule, match), text)
         return text
 
+    def _url(self, match: re.Match[str]) -> str:
+        url = match.group(0)
+        for value in sorted({value for value in url_credentials(url) if len(value) >= MIN_SECRET_LENGTH},
+                            key=len, reverse=True):
+            self.counts[URL_CREDENTIAL] += url.count(value)
+            url = url.replace(value, f"[redacted:{len(value)}]")
+        return url
+
     def _redacted(self, rule: str, match: re.Match[str]) -> str:
+        """The match with its credential redacted: the shape's group where it has one, else the whole match."""
         self.counts[rule] += 1
-        return f"[redacted:{len(match.group(0))}]"
+        group = 1 if match.re.groups else 0
+        start, end = match.start(group) - match.start(), match.end(group) - match.start()
+        whole = match.group(0)
+        return f"{whole[:start]}[redacted:{end - start}]{whole[end:]}"
 
 
 def run_secrets(user_overrides: Mapping[str, Any] | None) -> list[str]:
@@ -76,15 +97,22 @@ def run_secrets(user_overrides: Mapping[str, Any] | None) -> list[str]:
     per-run secret the run names by a bare ``secret:``/``env:`` reference. One that doesn't resolve here is skipped with
     a warning naming its reference, never its value."""
     config = get_config()
+    model = config.section("model")
     found: list[str] = []
     try:
         found.append(config.get_litellm_api_key())
-    except ValueError:  # no model key configured here
-        pass
+    except ValueError as exc:
+        if model.get("api_key"):
+            _unresolved("[model] api_key", exc)
     try:
-        found += _header_values(config.get_model_headers(config.get_litellm_base_url()))
-    except ValueError:  # no model endpoint configured here, so no headers
-        pass
+        base_url = config.get_litellm_base_url()
+    except ValueError:  # no model endpoint here, so the run's agents were handed no headers from this config
+        base_url = None
+    if base_url:
+        try:
+            found += header_secrets(config.get_model_headers(base_url))
+        except ValueError as exc:
+            _unresolved("[model.headers]", exc)
     for key, value in (user_overrides or {}).items():
         if not redacted_key(key):
             continue
@@ -92,14 +120,18 @@ def run_secrets(user_overrides: Mapping[str, Any] | None) -> list[str]:
             try:
                 resolved = config.resolve_reference(reference)
             except Exception as exc:
-                logger.warning(f"the run's {key} names {reference}, which doesn't resolve here, so the export can't "
-                               f"redact its value wherever it occurs ({type(exc).__name__})")
+                _unresolved(f"the run's {key} ({reference})", exc)
                 continue
             if isinstance(resolved, str):
                 found.append(resolved)
             elif isinstance(resolved, Mapping):
-                found += _header_values(resolved)
+                found += header_secrets(resolved)
     return [value for value in found if value]
+
+
+def _unresolved(what: str, exc: Exception) -> None:
+    logger.warning(f"{what} doesn't resolve here, so the export can't redact its value wherever it occurs "
+                   f"({type(exc).__name__}: {exc})")
 
 
 def _references(value: Any) -> list[str]:
@@ -108,14 +140,3 @@ def _references(value: Any) -> list[str]:
     if isinstance(value, Mapping):
         return [reference for item in value.values() for reference in _references(item)]
     return []
-
-
-def _header_values(headers: Mapping[str, Any]) -> list[str]:
-    return [value for name, value in headers.items()
-            if isinstance(value, str) and str(name).lower() not in _PLAIN_HEADERS]
-
-
-def _forms(text: str) -> set[str]:
-    """How a secret can appear in a stored string, as an agent's reads match it: raw, JSON-escaped with and without
-    ASCII escapes, and percent-encoded, as in another URL's query."""
-    return {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], quote(text, safe="")}

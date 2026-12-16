@@ -76,7 +76,7 @@ class Secrets:
                 logger.warning("a secret from %s is shorter than %d characters, so atif/1 reads don't scrub it",
                                source, MIN_SECRET_LENGTH)
             return
-        forms = _forms(text)
+        forms = secret_forms(text)
         with self._lock:
             if not forms <= self._forms:
                 self._forms |= forms
@@ -109,7 +109,7 @@ class Secrets:
         except ValueError:
             return
         if isinstance(headers, dict):
-            self.add_all(_header_values(headers), source=MODEL_HEADERS_ENV)
+            self.add_all(header_secrets(headers), source=MODEL_HEADERS_ENV)
 
     def add_request(self, request: BaseModel | None) -> None:
         """Every secret an extension call hands the agent, whichever handler takes it: the parts of its grants' URLs
@@ -124,11 +124,11 @@ class Secrets:
                 self.add_all(_grant_secrets(item), source="a transfer grant")
             elif isinstance(item, McpAddRequest):
                 self.add_all(_query_values(item.url), source="an MCP registration", warn=False)
-                self.add_all(_header_values(item.headers), source="an MCP registration's headers")
+                self.add_all(header_secrets(item.headers), source="an MCP registration's headers")
             elif isinstance(item, CdpAddRequest):
                 self.add_all([*_url_secrets(item.http_url), *_url_secrets(item.ws_url)], source="a CDP registration",
                              warn=False)
-                self.add_all(_header_values(item.headers), source="a CDP registration's headers")
+                self.add_all(header_secrets(item.headers), source="a CDP registration's headers")
             elif isinstance(item, ClockSyncTimeRequest):
                 self.add(item.read_token, source="a clock follower's read token")
 
@@ -151,7 +151,7 @@ class Secrets:
             return self._pattern
 
 
-def _forms(text: str) -> set[str]:
+def secret_forms(text: str) -> set[str]:
     """How a secret can appear in a served string: raw, JSON-escaped with and without ASCII escapes (inbound DataParts
     are written without), and percent-encoded, as in another URL's query."""
     return {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], quote(text, safe="")}
@@ -230,7 +230,7 @@ def _names_credential(name: str) -> bool:
 
 def _grant_secrets(grant: HttpGetGrant | HttpPutGrant | HttpPostPolicyGrant) -> list[str]:
     """A grant's credential headers, and a signed upload form's signing fields."""
-    secrets = _header_values(grant.headers)
+    secrets = header_secrets(grant.headers)
     if isinstance(grant, HttpPostPolicyGrant):
         secrets += [value for name, value in grant.fields.items()
                     if name != grant.path_field and _names_credential(name)]
@@ -251,6 +251,13 @@ def _url_secrets(url: str) -> list[str]:
     return [*carried, *([parts.password] if parts.password else [])]
 
 
+def url_credentials(url: str) -> list[str]:
+    """The credentials any URL carries in the open: its password and its credential-like query values. Not the
+    token-like path segments ``_url_secrets`` reads from a grant's URL, which another URL's path rarely is."""
+    parts = urlsplit(url)
+    return [*_query_values(url), *([parts.password] if parts.password else [])]
+
+
 def _query_values(url: str) -> list[str]:
     """The values of a URL's credential-like query parameters (a signature, a credential, a token, a key), decoded and
     as the URL writes them, whose own percent-encoding is what a copy of the URL inside another URL's query holds."""
@@ -262,6 +269,7 @@ def _query_values(url: str) -> list[str]:
     return values
 
 
-def _header_values(headers: Mapping[str, Any] | None) -> list[str]:
+def header_secrets(headers: Mapping[str, Any] | None) -> list[str]:
+    """The values of the headers that may carry a credential: all but those that plainly describe the request."""
     return [value for name, value in (headers or {}).items()
             if isinstance(value, str) and name.lower() not in _PLAIN_HEADERS]

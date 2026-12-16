@@ -32,6 +32,7 @@ from agent_env.config import get_config
 from agent_env.store.object_store import ObjectStore
 from agent_env.task_step.context import AtifCopiesMetadata
 from agent_env.task_step.snapshot_utils.agent_state_capture import trajectory_prefix_key
+from agent_env.task_step.snapshot_utils.atif_copies import is_document_name
 from agent_env.trajectory.secrets import Redactor
 
 TRAJECTORY = "trajectory.json"
@@ -41,7 +42,6 @@ CONTINUATION = "trajectory.cont-{n}.json"
 #: ciphertext. They resume a session; left in, they'd hand a dataset what the provider meant to keep.
 OPAQUE_REASONING = ("signature", "data")
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
-_DOCUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json")
 
 
 @dataclass(frozen=True)
@@ -117,12 +117,11 @@ def export_copies(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
 
 
 def _documents(store: ObjectStore, folder: str) -> dict[str, dict[str, Any]]:
-    """The documents an agent's folder holds, by file name: the ``.json`` files at its top, its ``media/``, ``turns/``
-    and live pages being folders."""
+    """The documents an agent's folder holds, by file name."""
     found = {}
     for key in store.list(folder):
         name = key[len(folder):]
-        if _DOCUMENT.fullmatch(name):
+        if is_document_name(name):
             document = json.loads(store.read(key))
             if isinstance(document, dict):
                 found[name] = document

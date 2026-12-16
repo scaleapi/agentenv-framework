@@ -102,6 +102,7 @@ from .extensions import (
     extension,
     request_fields,
 )
+from ._secrets import MIN_SECRET_LENGTH, header_secrets, secret_forms, url_credentials
 from .control_token import ControlTokenMiddleware
 from ._snapshot_state import SNAPSHOT_STATE_PARAM
 from .framework import (
@@ -326,4 +327,8 @@ __all__ = [
     "serve",
     "staging_routes",
     "upload",
+    "MIN_SECRET_LENGTH",
+    "header_secrets",
+    "secret_forms",
+    "url_credentials",
 ]

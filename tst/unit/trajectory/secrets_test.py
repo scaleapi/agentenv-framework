@@ -9,7 +9,10 @@ from urllib.parse import quote
 import pytest
 
 from agent_env.trajectory import CREDENTIAL_SHAPES, RUN_SECRET, Redactor, run_secrets
-from tst.util.config import install_model_config
+from agent_env.config import runtime
+from agent_env.store import LocalSecretStore
+from agent_env.trajectory.secrets import URL_CREDENTIAL
+from tst.util.config import config_with_document, install_model_config
 
 SECRET = "s3cr3t-value-ü-42"
 
@@ -39,8 +42,8 @@ def test_a_known_value_too_short_to_redact_everywhere_is_left():
     ("github-token", "github_pat_" + "B" * 30),
     ("slack-token", "xoxb-1234567890-abcdefghij"),
     ("anthropic-key", "sk-ant-api03-" + "x" * 40),
-    ("openai-style-key", "sk-proj-" + "y" * 40),
-    ("openai-style-key", "sk-" + "Z" * 22),
+    ("openai-style-key", "sk-proj-" + "yA3" * 14),
+    ("openai-style-key", "sk-" + "Z1" * 11),
     ("google-api-key", "AIza" + "c" * 35),
     ("hugging-face-token", "hf_" + "d" * 34),
     ("stripe-live-key", "sk_live_" + "e" * 24),
@@ -56,6 +59,9 @@ def test_each_credential_shape_is_redacted(rule, credential):
     "media/482405b002a62efa8516c36709a7a100637507670576fa73a20ad5420d55c66f.png",
     "context 0f8fad5b-d9cb-469f-a165-70867728950e, trajectory_id solver-1",
     "run sk-learn and the task-runner, then ask a skilled reviewer",
+    "the sk-learn-preprocessing-pipeline-docs and sk-some-long-lowercase-slug-name pages",
+    "https://github.com/scaleapi/agentenv-framework/pull/1091?tab=files and https://docs.test/search?q=secret+keys&page=10",
+    "the authorization flow, a bearer bond, Authorization: required, bearer instruments-without-digits",
     "the key is AKIA but not a key; ghp_short; xoxb-; eyJhbGciOiJIUzI1NiJ9 alone",
     "BEGIN PRIVATE KEY without its armour",
 ])
@@ -91,3 +97,54 @@ def test_run_secrets_need_no_model_endpoint(monkeypatch):
 def test_the_configured_headers_are_known_with_no_configured_key(monkeypatch):
     install_model_config(monkeypatch, base_url="https://models.test", headers={"X-Gateway-Token": "gw-token-123456"})
     assert run_secrets({}) == ["gw-token-123456"]
+
+
+@pytest.mark.parametrize(("text", "kept", "redacted"), [
+    ("curl -H 'Authorization: Bearer abcdefghijklmnop1234' https://api.test", "Authorization: Bearer ",
+     "abcdefghijklmnop1234"),
+    ('{"authorization": "Basic dXNlcjpwYXNzd29yZA=="}', '"authorization": "Basic ', "dXNlcjpwYXNzd29yZA=="),
+    ("-H 'Proxy-Authorization: Token abc123def456'", "Proxy-Authorization: Token ", "abc123def456"),
+    ("send it with Bearer 0123456789abcdefXYZ please", "with Bearer ", "0123456789abcdefXYZ"),
+])
+def test_an_authorization_header_or_bearer_token_has_its_credential_redacted(text, kept, redacted):
+    result = Redactor().redact(text)
+    assert kept in result and redacted not in result and f"[redacted:{len(redacted)}]" in result
+
+
+@pytest.mark.parametrize(("url", "credentials", "kept"), [
+    ("https://user:s3cretpassw0rd@db.example.test/x", ["s3cretpassw0rd"], "https://user:"),
+    ("postgres://admin:hunter2hunter2@db:5432/app", ["hunter2hunter2"], "@db:5432/app"),
+    ("https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abcdef0123456789",
+     ["abcdef0123456789"], "X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+    ("https://api.test/v1/items?api_key=k-0123456789&page=2&access_token=tok-abcdefgh", ["k-0123456789", "tok-abcdefgh"],
+     "&page=2"),
+])
+def test_a_urls_password_and_credential_like_query_values_are_redacted(url, credentials, kept):
+    redactor = Redactor()
+    result = redactor.redact(f"fetched {url} ok")
+    assert kept in result and not any(credential in result for credential in credentials)
+    assert redactor.counts[URL_CREDENTIAL] == len(credentials)
+
+
+def _install(monkeypatch, document: dict, secrets: dict[str, str]) -> None:
+    config = config_with_document(document)
+    config.set_secret_store(LocalSecretStore(values=secrets, use_env=False))
+    monkeypatch.setattr(runtime, "_config", config)
+    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+    monkeypatch.delenv("LITELLM_BASE_URL", raising=False)
+
+
+def test_a_configured_key_or_header_that_does_not_resolve_here_is_named_in_a_warning(monkeypatch, caplog):
+    _install(monkeypatch, {"model": {"base_url": "https://models.test", "api_key": "secret:gone",
+                                     "headers": {"X-Gateway-Token": "secret:also-gone"}}}, {})
+    with caplog.at_level(logging.WARNING):
+        assert run_secrets({}) == []
+    assert "[model] api_key doesn't resolve here" in caplog.text and "secret:gone" in caplog.text
+    assert "[model.headers] doesn't resolve here" in caplog.text
+
+
+def test_nothing_configured_is_no_warning(monkeypatch, caplog):
+    _install(monkeypatch, {}, {})
+    with caplog.at_level(logging.WARNING):
+        assert run_secrets({}) == []
+    assert not caplog.text
