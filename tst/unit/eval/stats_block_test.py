@@ -156,6 +156,10 @@ def test_settings_carry_no_view_flag_and_a_show_time_override_does():
     assert shown["headline"]["pass_rate"]["value"] == 1.0
     assert stats_block(runs, plan).to_dict()["headline"]["pass_rate"]["value"] == 0.0
     assert stats_block(runs, plan, StatsOptions(min_passing_score=1)).to_dict()["settings"]["min_passing_score"] == 1.0
+    for threshold in (1e-15, 0.5000000000000004):
+        record = stats_block(runs, plan, StatsOptions(min_passing_score=threshold)).to_dict()
+        assert record["settings"]["min_passing_score"] == record["headline"]["min_passing_score"] == threshold
+        VALIDATOR.validate(record)
 
 
 def test_a_stats_version_bump_rebuilds_the_block_from_its_runs_alone(monkeypatch):

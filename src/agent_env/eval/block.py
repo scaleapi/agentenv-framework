@@ -31,8 +31,9 @@ STATS_LABEL = "stats v1, tasks independent"
 SCHEMA = Path(__file__).with_name("stats_block_v1.schema.json")
 # A row's minimum passing score when its tasks' thresholds differ.
 PER_TASK = "per_task"
-# The record's floats are rounded to this many decimal places: the t quantile's libm calls differ in the last bit
-# between platforms, and a stored block rebuilt on another machine must give the same bytes.
+# The record's computed floats are rounded to this many decimal places: the t quantile's libm calls differ in the last
+# bit between platforms, and a stored block rebuilt on another machine must give the same bytes. A minimum passing
+# score is a setting, written as given.
 DECIMALS = 12
 ROLES = {"solver": SOLVER, "user_simulator": USER_SIMULATOR, "judge": JUDGE}
 
@@ -155,7 +156,7 @@ class StatsBlock:
             "tasks_independent": True,
             "view": self.options.view,
             "partial": self.partial,
-            "settings": {"grade": self.options.grade, "min_passing_score": _number(self.options.min_passing_score)},
+            "settings": {"grade": self.options.grade, "min_passing_score": self.options.min_passing_score},
             "headline": {"single": self.headline.single, "picked": self.headline.picked,
                          **_row_dict(self.headline.row)},
             "grades": [_row_dict(row) for row in self.grades],
@@ -273,7 +274,7 @@ def _curve_dict(curve: Tuple[PassRow, ...], estimate: Callable[[PassRow], Option
 
 def _row_dict(row: GradeStats) -> dict[str, Any]:
     return {"grade": row.grade, "recorded_by": row.recorded_by, "tasks": row.tasks,
-            "min_passing_score": _number(row.min_passing_score), "mean": _estimate_dict(row.mean),
+            "min_passing_score": row.min_passing_score, "mean": _estimate_dict(row.mean),
             "pass_rate": _estimate_dict(row.pass_rate),
             "pass_at_k": _curve_dict(row.pass_curve, lambda r: r.pass_at),
             "pass_hat_k": _curve_dict(row.pass_curve, lambda r: r.pass_hat)}
@@ -288,7 +289,7 @@ def _split_dict(split: Split) -> dict[str, Any]:
 
 
 def _number(value: Any) -> Any:
-    """A float rounded to `DECIMALS`; anything else, a count, None or `PER_TASK`, as it is."""
+    """A computed float rounded to `DECIMALS`; None as it is."""
     return round(value, DECIMALS) if isinstance(value, float) else value
 
 
