@@ -103,15 +103,16 @@ async def tear_down_rolled_back(context: TaskStepContext) -> TeardownReport:
     ``ROLLBACK_TERMINATE_TIMEOUT_SECONDS``, and record them as torn down on its instance, so the run's teardown and
     ``recorded_still_up`` pass them by. A runner calls it once its undo has landed, before the span runs again. Only a
     ``retry_resets`` marker still names them (never one a surviving record names: ``_rolled_back_sandboxes``), so no
-    env is closed and no recording ended first. One that fails to terminate is logged and left to the run's teardown.
-    Never raises but on cancellation."""
+    env is closed and no recording ended first. One that fails to terminate is logged and left to the run's teardown,
+    and so is a local one's work folder, which that removes as it does any sandbox torn down before it, so the span waits
+    only for the terminates. Never raises but on cancellation."""
     sandboxes = _pending(context, [*{sandbox.sandbox_id: sandbox for sandbox in _rolled_back(context)}.values()])
     if not sandboxes:
         return TeardownReport()
     before = set(context.metadata.get(TORN_DOWN_KEY) or [])
     terminated: list[RecordedSandbox] = []
     failed: list[tuple[RecordedSandbox, str]] = []
-    await _take_down(context, sandboxes, ROLLBACK_TERMINATE_TIMEOUT_SECONDS, terminated, failed)
+    await _take_down(context, sandboxes, ROLLBACK_TERMINATE_TIMEOUT_SECONDS, terminated, failed, folders=False)
     if context.instance_id and (ids := [i for i in context.metadata.get(TORN_DOWN_KEY) or [] if i not in before]):
         await record_torn_down(context.instance_id, ids)
     logger.info("Rolled back sandboxes terminated: %s; left to the run's teardown: %s",
@@ -212,11 +213,12 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
 
 
 async def _take_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbox], timeout: float,
-                     terminated: list[RecordedSandbox], failed: list[tuple[RecordedSandbox, str]]) -> None:
+                     terminated: list[RecordedSandbox], failed: list[tuple[RecordedSandbox, str]], *,
+                     folders: bool = True) -> None:
     """Terminate each of ``sandboxes`` not torn down yet by id, all at once and each within ``timeout`` seconds, adding
-    it to ``context``'s ``TORN_DOWN_KEY``, and remove a local one's work folder once it's down, one torn down already
-    included. Fills ``terminated`` and ``failed``, each failure with why, so a caller that cancels it keeps what it
-    reached."""
+    it to ``context``'s ``TORN_DOWN_KEY``, and with ``folders`` remove a local one's work folder once it's down, one
+    torn down already included. Fills ``terminated`` and ``failed``, each failure with why, so a caller that cancels it
+    keeps what it reached."""
     pending = _pending(context, sandboxes)
 
     async def take_down(sandbox: RecordedSandbox) -> None:
@@ -233,7 +235,7 @@ async def _take_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandb
             failed.append((sandbox, reason))
             return
         context.metadata[TORN_DOWN_KEY] = [*context.metadata.get(TORN_DOWN_KEY, []), sandbox.sandbox_id]
-        if on_this_machine and (why := await _remove_folder(sandbox)):
+        if on_this_machine and folders and (why := await _remove_folder(sandbox)):
             failed.append((sandbox, why))
         else:
             terminated.append(sandbox)

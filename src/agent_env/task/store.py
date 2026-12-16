@@ -1210,7 +1210,7 @@ async def record_usage(instance_id: str, entries: list[dict]) -> bool:
 
 async def record_torn_down(instance_id: str, sandbox_ids: list[str]) -> bool:
     """Async ``TaskInstanceStore.record_torn_down_sync``; whether it was written. A store error is logged, not raised:
-    the run's teardown then tries those sandboxes again."""
+    the live context still holds those sandboxes, and ``Task.run``'s next undo writes them."""
     try:
         await asyncio.to_thread(get_task_instance_store().record_torn_down_sync, instance_id, sandbox_ids)
         return True

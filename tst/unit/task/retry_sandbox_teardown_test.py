@@ -12,7 +12,7 @@ from agent_env.providers.sandbox_providers import sandbox_provider
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
 from agent_env.store import LocalSqliteDocumentStore
 from agent_env.task import teardown
-from agent_env.task.store import TaskInstanceStore, set_task_instance_store, undo_steps
+from agent_env.task.store import TaskInstanceStore, record_torn_down, set_task_instance_store, undo_steps
 from agent_env.task.task import Task, _rolled_back_sandboxes
 from agent_env.task.teardown import TORN_DOWN_KEY, RecordedSandbox, recorded_still_up, tear_down_rolled_back, teardown_run
 from agent_env.task_step.context import DeployedAgent, TaskStepContext
@@ -203,6 +203,45 @@ async def test_a_later_rollback_keeps_the_sandboxes_an_earlier_one_terminated(st
 
 
 @pytest.mark.asyncio
+async def test_a_rolled_back_sandbox_whose_record_failed_is_written_by_the_next_rollback_and_not_terminated_again(
+        store, provider, monkeypatch, caplog):
+    written = TaskInstanceStore.record_torn_down_sync
+    calls = []
+
+    def fails_first(self, instance_id, sandbox_ids):
+        calls.append(sandbox_ids)
+        if len(calls) == 1:
+            raise RuntimeError("store down")
+        written(self, instance_id, sandbox_ids)
+
+    monkeypatch.setattr(TaskInstanceStore, "record_torn_down_sync", fails_first)
+    task, flaky = _retried_from_deploy(times=2)
+
+    with caplog.at_level(logging.WARNING, logger="agent_env.task.store"):
+        context = await task.run(context=TaskStepContext())
+
+    assert "Failed to record torn-down sandboxes ['sb-1']" in caplog.text
+    assert provider.terminated == ["sb-1", "sb-2"]
+    assert _stored_metadata(store, context)[TORN_DOWN_KEY] == ["sb-1", "sb-2"]
+    await teardown_run(context)
+    assert provider.terminated == ["sb-1", "sb-2", "sb-3"]
+
+
+@pytest.mark.asyncio
+async def test_the_rollback_leaves_a_local_sandboxs_folder_to_the_runs_teardown(store, provider, monkeypatch):
+    monkeypatch.setattr(provider, "ON_THIS_MACHINE", True)
+    monkeypatch.setattr(teardown, "remove_local_work_dir", lambda sandbox_id: provider.events.append(("remove", sandbox_id)))
+    task, _ = _retried_from_deploy()
+
+    context = await task.run(context=TaskStepContext())
+
+    assert provider.events == [("create", "sb-1"), ("terminate", "sb-1"), ("create", "sb-2")]
+    await teardown_run(context)
+    assert set(provider.events[3:]) == {("remove", "sb-1"), ("terminate", "sb-2"), ("remove", "sb-2")}
+    assert provider.terminated == ["sb-1", "sb-2"]
+
+
+@pytest.mark.asyncio
 async def test_a_sandbox_a_surviving_record_names_is_kept(store, provider):
     base = DeploySandboxTaskStep(id="base", version=1, sandbox_name="base", sandbox_mode="vm")
     place = _PlacesAgentOnBase("place", 1, depends_on=["base"])
@@ -250,6 +289,7 @@ async def test_a_runner_that_undoes_a_span_itself_terminates_what_it_rolled_back
                                                                                                          provider):
     deploy = DeploySandboxTaskStep(id="deploy", version=1, sandbox_name="box", sandbox_mode="vm")
     context = await Task(id="t", version=1, steps=[deploy]).run(context=TaskStepContext())
+    await record_torn_down(context.instance_id, ["sb-0"])
 
     def audit(before: dict, after: dict) -> ContextUpdateOps:
         reset = {"step_id": "deploy", "rolled_back_sandboxes": _rolled_back_sandboxes(before, after, {})}
@@ -259,4 +299,4 @@ async def test_a_runner_that_undoes_a_span_itself_terminates_what_it_rolled_back
     report = await tear_down_rolled_back(TaskStepContext.from_dict(doc["context"]))
 
     assert (provider.terminated, report.terminated) == (["sb-1"], (RecordedSandbox("sb-1", "fake", "sandbox"),))
-    assert _stored_metadata(store, context)[TORN_DOWN_KEY] == ["sb-1"]
+    assert _stored_metadata(store, context)[TORN_DOWN_KEY] == ["sb-0", "sb-1"]
