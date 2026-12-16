@@ -255,7 +255,51 @@ def test_a_sub_agent_with_no_times_sits_at_its_calls_time():
 
 
 @pytest.mark.parametrize("steps", [[None], "not steps", 7, [{"step_id": 1, "source": "agent", "tool_calls": 5,
-                                                            "observation": [1], "metrics": "x", "extra": 3}]])
+                                                            "observation": [1], "metrics": "x", "extra": 3}],
+                                   [{"step_id": 1, "source": "user", "message": [{"type": "image", "source": "bad"}]}]])
 def test_a_copy_shaped_as_no_atif_traces_as_far_as_it_goes(steps):
     traced = trace([{"schema_version": "ATIF-v1.8", "session_id": "s", "agent": {"name": "a"}, "steps": steps}])
     assert_otlp_json(traced)
+
+
+def _agent_step(step_id: int, call_id: str, function: str, output: str, *, ref: str | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = {"source_call_id": call_id, "content": output}
+    if ref:
+        result["subagent_trajectory_ref"] = [{"trajectory_id": ref}]
+    return {"step_id": step_id, "source": "agent", "timestamp": f"2026-05-01T10:00:0{step_id}Z", "message": "",
+            "llm_call_count": 1, "tool_calls": [{"tool_call_id": call_id, "function_name": function, "arguments": {}}],
+            "observation": {"results": [result]}}
+
+
+def _trajectory(trajectory_id: str, steps: list[dict[str, Any]], subagents=None) -> dict[str, Any]:
+    document = {"schema_version": "ATIF-v1.8", "session_id": "ctx", "trajectory_id": trajectory_id,
+                "agent": {"name": trajectory_id, "version": "1"},
+                "steps": [{"step_id": 0, "source": "user", "timestamp": "2026-05-01T10:00:00Z", "message": "go"},
+                          *steps]}
+    if subagents:
+        document["subagent_trajectories"] = subagents
+    return document
+
+
+def test_a_restart_that_reuses_a_call_id_keeps_each_calls_own_result():
+    first = _trajectory("a", [_agent_step(1, "call-1", "read", "from the first document")])
+    second = _trajectory("b", [_agent_step(1, "call-1", "read", "from the second document")])
+    outputs = [_attributes(span)["output.value"] for span in _spans(trace([first, second])) if _kind(span) == "TOOL"]
+    assert outputs == ["from the first document", "from the second document"]
+
+
+def test_a_sub_agent_a_sub_agent_spawns_hangs_under_its_call_and_a_loop_of_references_ends():
+    deeper = _trajectory("deeper", [_agent_step(1, "d1", "grep", "found", ref="sub")])
+    sub = _trajectory("sub", [_agent_step(1, "s1", "Task", "delegated", ref="deeper")])
+    root = _trajectory("root", [_agent_step(1, "r1", "Task", "delegated", ref="sub")], subagents=[sub, deeper])
+    spans = _spans(trace([root]))
+    assert_otlp_json({"resourceSpans": [{"resource": {"attributes": [
+        {"key": "service.name", "value": {"stringValue": "x"}},
+        {"key": "telemetry.sdk.name", "value": {"stringValue": "x"}}]},
+        "scopeSpans": [{"scope": {"name": "x", "version": "1"}, "spans": spans}]}]})
+    by_id = {span["spanId"]: span for span in spans}
+    agents = {span["name"]: span for span in spans if _kind(span) == "AGENT"}
+    assert set(agents) == {"root", "sub", "deeper"}
+    assert by_id[agents["deeper"]["parentSpanId"]]["name"] == "Task"
+    assert by_id[by_id[agents["deeper"]["parentSpanId"]]["parentSpanId"]]["name"] == "sub"
+    assert sum(span["name"] == "sub" for span in spans) == 1

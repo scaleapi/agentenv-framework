@@ -131,7 +131,8 @@ def export_traces(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
         trials = []
         with (staging / TRACES).open("w", encoding="utf-8") as lines:
             for trial in atif.trials:
-                traced = trace([json.loads((trial.folder / "agent" / name).read_text()) for name in trial.documents])
+                traced = trace([json.loads((trial.folder / "agent" / name).read_text()) for name in trial.documents],
+                               seed=f"{copies['run']}:{trial.agent}:{trial.session_id}")
                 lines.write(json.dumps(traced, ensure_ascii=False, separators=(",", ":")) + "\n")
                 spans = sum(len(scope["spans"]) for resource in traced["resourceSpans"] for scope in resource["scopeSpans"])
                 trials.append(replace(trial, folder=out / TRACES, media=[], spans=spans))

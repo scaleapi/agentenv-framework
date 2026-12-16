@@ -354,7 +354,7 @@ def test_an_otel_export_refuses_a_folder_that_holds_files_and_leaves_none_when_s
     (tmp_path / "full" / "x").write_text("x")
     with pytest.raises(ValueError, match="already holds files"):
         export_traces(copies, tmp_path / "full")
-    monkeypatch.setattr(export_module, "trace", lambda documents: (_ for _ in ()).throw(OSError("stopped")))
+    monkeypatch.setattr(export_module, "trace", lambda documents, **_: (_ for _ in ()).throw(OSError("stopped")))
     with pytest.raises(OSError, match="stopped"):
         export_traces(copies, tmp_path / "out")
     assert sorted(path.name for path in tmp_path.iterdir()) == ["full", "store"]
@@ -366,3 +366,17 @@ def test_an_export_folder_has_the_permissions_any_folder_its_owner_makes_has(sto
     (tmp_path / "plain").mkdir()
     (export_traces if otel else export_copies)(copies, tmp_path / "out")
     assert (tmp_path / "out").stat().st_mode & 0o777 == (tmp_path / "plain").stat().st_mode & 0o777
+
+
+def test_records_sharing_a_context_id_get_ids_of_their_own_and_one_record_the_same_each_time(store, tmp_path):
+    copies = _stored(store, {"solver": [_document("coding", trajectory_id="s", session_id="ctx")],
+                             "user": [_document("coding", trajectory_id="u", session_id="ctx")]})
+    export_traces(copies, tmp_path / "one")
+    export_traces(copies, tmp_path / "two")
+    one, two = _traced(tmp_path / "one"), _traced(tmp_path / "two")
+    assert one == two
+    ids = [{span["spanId"] for resource in traced["resourceSpans"] for scope in resource["scopeSpans"]
+            for span in scope["spans"]} for traced in one]
+    assert not ids[0] & ids[1]
+    assert one[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"] != \
+        one[1]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"]

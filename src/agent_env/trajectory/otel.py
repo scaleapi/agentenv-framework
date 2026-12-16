@@ -32,11 +32,13 @@ _VERSION = importlib.metadata.version("agentenv-framework")
 _CUT = "...[truncated]"
 
 
-def trace(documents: list[Mapping[str, Any]], *, service_name: str = "agentenv") -> dict[str, Any]:
+def trace(documents: list[Mapping[str, Any]], *, seed: str | None = None,
+          service_name: str = "agentenv") -> dict[str, Any]:
     """The OTLP JSON ``TracesData`` of one context's documents, in order: a continuation's steps follow the document
-    before it's, under one AGENT span."""
+    before it's, under one AGENT span. ``seed`` names the record (an export gives its run, agent and context) and so
+    its trace and span ids, the same for every export of it; without it, the documents' own ids do."""
     first = documents[0]
-    seed = first.get("session_id") or first.get("trajectory_id") or _digest(json.dumps(first, sort_keys=True))
+    seed = seed or first.get("session_id") or first.get("trajectory_id") or _digest(json.dumps(first, sort_keys=True))
     builder = _Trace(hashlib.sha256(str(seed).encode()).hexdigest()[:32])
     builder.trajectory(documents, parent=None, key="root")
     return {"resourceSpans": [{
@@ -52,11 +54,14 @@ class _Trace:
         self.trace_id = trace_id
         self.spans: list[dict[str, Any]] = []
 
-    def trajectory(self, documents: list[Mapping[str, Any]], *, parent: str | None, key: str,
-                   at: int = 0) -> dict[str, Any]:
+    def trajectory(self, documents: list[Mapping[str, Any]], *, parent: str | None, key: str, at: int = 0,
+                   visible: Mapping[str, Mapping[str, Any]] | None = None,
+                   expanding: frozenset[str] = frozenset()) -> dict[str, Any]:
         """An AGENT span for ``documents`` (one trajectory, or a context's chain of them), its turns, steps and
-        sub-agents under it, the span itself spanning them; ``at`` is the time of steps the run gave none, as a
-        sub-agent's call's."""
+        sub-agents under it, the span itself spanning them. ``at`` is the time of steps the run gave none, as a
+        sub-agent's call's; ``visible`` the sub-agents a sub-agent's calls can name, its parent's, as the builder
+        keeps them all at the top; ``expanding`` the sub-agents already being traced above, which a loop of references
+        names again."""
         first = documents[0]
         agent = _map(first.get("agent"))
         steps = [(index, step) for index, document in enumerate(documents) for step in _list(document.get("steps"))
@@ -79,11 +84,15 @@ class _Trace:
             *((f"llm.tools.{n}.tool.json_schema", _cut(json.dumps(tool), MAX_TOOL_BYTES))
               for n, tool in enumerate(agent.get("tool_definitions") or ())),
         ])
-        subagents = {sub.get("trajectory_id"): sub for document in documents
-                     for sub in _list(document.get("subagent_trajectories")) if isinstance(sub, Mapping)}
-        results = {result.get("source_call_id"): result for _, step in steps
-                   for result in _list(_map(step.get("observation")).get("results"))
-                   if isinstance(result, Mapping) and result.get("source_call_id")}
+        # Ids are unique within a document, so a restart may reuse them: each document's own are looked up.
+        subagents = [{**(visible or {}), **{sub.get("trajectory_id"): sub
+                                            for sub in _list(document.get("subagent_trajectories"))
+                                            if isinstance(sub, Mapping)}} for document in documents]
+        results: list[dict[Any, Mapping[str, Any]]] = [{} for _ in documents]
+        for document, step in steps:
+            for result in _list(_map(step.get("observation")).get("results")):
+                if isinstance(result, Mapping) and result.get("source_call_id"):
+                    results[document][result["source_call_id"]] = result
         turns = _turns(steps)
         children: list[dict[str, Any]] = []
         for number, turn in enumerate(turns):
@@ -94,7 +103,8 @@ class _Trace:
             for position in turn:
                 document, step = steps[position]
                 spans += self._step(f"{key}:{document}:{position}", within["spanId"], step, times[position], agent,
-                                    [steps[earlier][1] for earlier in turn if earlier < position], results, subagents)
+                                    [steps[earlier][1] for earlier in turn if earlier < position],
+                                    results[document], subagents[document], expanding)
                 error = _error(step)
                 if error and step.get("source") == "agent" and step.get("llm_call_count") == 0:
                     within["status"] = {"code": STATUS_ERROR, "message": error}  # no LLM span to hold it
@@ -109,7 +119,7 @@ class _Trace:
 
     def _step(self, key: str, parent: str, step: Mapping[str, Any], time: int, agent: Mapping[str, Any],
               before: list[Mapping[str, Any]], results: Mapping[str, Mapping[str, Any]],
-              subagents: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+              subagents: Mapping[str, Mapping[str, Any]], expanding: frozenset[str]) -> list[dict[str, Any]]:
         """The spans of one step, its sub-agents' included."""
         profile = profile_of(step)
         spans = []
@@ -161,10 +171,11 @@ class _Trace:
             spans.append(tool)
             refs = result.get("subagent_trajectory_ref")
             for ref_number, ref in enumerate(refs if isinstance(refs, list) else [refs] if refs else []):
-                sub = subagents.get(ref.get("trajectory_id")) if isinstance(ref, Mapping) else None
-                if sub is not None:
+                named = ref.get("trajectory_id") if isinstance(ref, Mapping) else None
+                sub = subagents.get(named)
+                if sub is not None and named not in expanding:
                     sub_root = self.trajectory([sub], parent=tool["spanId"], key=f"{key}:tool:{number}:sub:{ref_number}",
-                                               at=time)
+                                               at=time, visible=subagents, expanding=expanding | {named})
                     spans.append(sub_root)
         return spans
 
@@ -252,7 +263,7 @@ def _text(content: Any) -> str:
         parts = []
         for part in content:
             if isinstance(part, Mapping) and part.get("type") in ("image", "audio"):
-                source = part.get("source") or {}
+                source = _map(part.get("source"))
                 parts.append(f"[{part['type']}: {source.get('path') or source.get('url') or 'unknown'}]")
             elif isinstance(part, Mapping):
                 parts.append(str(part.get("text") or ""))
