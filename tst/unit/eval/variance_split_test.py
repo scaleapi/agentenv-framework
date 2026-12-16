@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 
 from agent_env.eval import stats
-from agent_env.eval.stats import Advice, Counts, PerTaskValues, SplitOf, TaskValues, variance_split
+from agent_env.eval.stats import Counts, PerTaskValues, SplitAdvice, SplitOf, TaskValues, variance_split
 
 REPLICATES, TASKS = 200, 200
+# Values are drawn at this scale around 0.5 so they stay in [0, 1]; a split doesn't change when every value is scaled.
+SCALE = 0.2
 VECTORS = json.loads((Path(__file__).parent / "vectors" / "variance_split_v1.json").read_text())["cases"]
 
 
@@ -42,8 +44,8 @@ def test_seeded_slots_recover_the_run_share_within_two_points(scenario):
         for _ in range(TASKS):
             sigma_w = 0.15 if scenario == "equal runs" else rng.uniform(0.05, 0.25)
             n = {"equal runs": 3, "mixed runs": rng.randint(1, 6)}.get(scenario, 2 + int(sigma_w * 20))
-            mean = rng.gauss(0.5, sigma_b)
-            samples.append([rng.gauss(mean, sigma_w) for _ in range(n)])
+            mean = rng.gauss(0.5, sigma_b * SCALE)
+            samples.append([rng.gauss(mean, sigma_w * SCALE) for _ in range(n)])
             within.append(sigma_w ** 2 / n)
         true_within = math.fsum(within) / TASKS
         truths.append(true_within / (true_within + sigma_b ** 2))
@@ -54,26 +56,39 @@ def test_seeded_slots_recover_the_run_share_within_two_points(scenario):
 def test_shares_sum_to_one_and_the_sentence_rounds_the_larger_to_the_nearest_five():
     split = variance_split(paired(20, 0.1, offset_for(0.776)))
     assert math.isclose(split.task_share, 0.776) and split.task_share + split.run_share == 1.0
-    assert not split.clamped and split.advice is Advice.TASK_TO_TASK
+    assert not split.clamped and split.advice is SplitAdvice.TASK_TO_TASK
     assert split.sentence == ("About 80% of the uncertainty is task to task. Doubling the tasks would narrow the "
                               "interval by 29%, doubling the runs per task by 6%.")
     assert math.isclose(split.more_tasks, 1 - 1 / math.sqrt(2))
     assert math.isclose(split.more_runs, 1 - math.sqrt(1 - split.run_share / 2))
 
 
-def test_most_of_it_switches_sides_at_half():
-    above, below = (variance_split(paired(20, 0.1, offset_for(share))) for share in (0.51, 0.49))
-    assert above.advice is Advice.TASK_TO_TASK and above.sentence.startswith("About 50% of the uncertainty is task to task.")
-    assert below.advice is Advice.RUN_TO_RUN and below.sentence.startswith("About 50% of the uncertainty is run to run.")
+def test_a_side_is_named_only_from_65_percent_and_a_closer_split_reads_about_even():
+    tasks, runs, even_task, even_run = (variance_split(paired(20, 0.1, offset_for(share)))
+                                        for share in (0.66, 0.34, 0.64, 0.36))
+    assert tasks.advice is SplitAdvice.TASK_TO_TASK and tasks.sentence.startswith("About 65% of the uncertainty is task to task.")
+    assert runs.advice is SplitAdvice.RUN_TO_RUN and runs.sentence.startswith("About 65% of the uncertainty is run to run.")
+    for split in (even_task, even_run):
+        assert split.advice is SplitAdvice.ABOUT_EVEN
+        assert split.sentence == ("The uncertainty splits about evenly between task to task and run to run. Doubling the "
+                                  f"tasks would narrow the interval by 29%, doubling the runs per task by "
+                                  f"{stats._nearest(split.more_runs * 100, 1)}%.")
+    assert stats.SPLIT_SIDE_SHARE == 0.65
+
+
+def test_values_that_arent_finite_or_in_unit_range_are_refused():
+    for bad in (float("nan"), float("inf"), -0.1, 1.5):
+        with pytest.raises(ValueError, match="finite and in \\[0, 1\\]"):
+            variance_split(values([[0.5, bad]] + [[0.5, 0.6]] * 20))
 
 
 def test_a_clamped_split_reads_nearly_all_run_to_run_never_one_hundred_percent():
     split = variance_split(paired(20, 0.1, 0.2))
     assert split.clamped and (split.task_share, split.run_share) == (0.0, 1.0)
-    assert split.advice is Advice.NEARLY_ALL_RUN_TO_RUN
+    assert split.advice is SplitAdvice.NEARLY_ALL_RUN_TO_RUN
     assert split.sentence.startswith("Nearly all of the uncertainty is run to run.") and "100%" not in split.sentence
     nearly = variance_split(paired(20, 0.1, offset_for(0.99)))
-    assert not nearly.clamped and nearly.advice is Advice.NEARLY_ALL_TASK_TO_TASK
+    assert not nearly.clamped and nearly.advice is SplitAdvice.NEARLY_ALL_TASK_TO_TASK
     assert nearly.sentence.startswith("Nearly all of the uncertainty is task to task.")
 
 

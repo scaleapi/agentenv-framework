@@ -27,6 +27,9 @@ _HALF_LN_PI = 0.5 * log(math.pi)
 _NO_VARIANCE = _NO_SPREAD * _NO_SPREAD
 #: The fewest graded tasks a variance split is given for: below it a share's own spread is 0.10 to 0.25.
 SPLIT_MIN_TASKS = 20
+#: The share a side needs before the advice names it: at 20 to 30 tasks a share's own spread is about 0.15 to 0.19, so
+#: a closer split would often name the wrong side.
+SPLIT_SIDE_SHARE = 0.65
 
 TaskKey = Tuple[str, int]
 # The cause a run left out is counted under when it names none, as a stored result does.
@@ -351,13 +354,19 @@ class SplitOf(StrEnum):
     PASS_RATE = "pass_rate"
 
 
-class Advice(StrEnum):
-    """Which side most of the uncertainty is on, and whether nearly all of it is: what a renderer words."""
+class SplitAdvice(StrEnum):
+    """Which side most of a split's uncertainty is on, whether nearly all of it is, or that it splits about evenly:
+    what a renderer words."""
 
     TASK_TO_TASK = "task_to_task"
     RUN_TO_RUN = "run_to_run"
     NEARLY_ALL_TASK_TO_TASK = "nearly_all_task_to_task"
     NEARLY_ALL_RUN_TO_RUN = "nearly_all_run_to_run"
+    ABOUT_EVEN = "about_even"
+
+
+_TASK_SIDE = frozenset({SplitAdvice.TASK_TO_TASK, SplitAdvice.NEARLY_ALL_TASK_TO_TASK})
+_NEARLY_ALL = frozenset({SplitAdvice.NEARLY_ALL_TASK_TO_TASK, SplitAdvice.NEARLY_ALL_RUN_TO_RUN})
 
 
 @dataclass(frozen=True)
@@ -369,17 +378,21 @@ class VarianceSplit:
     task_share: float
     run_share: float
     clamped: bool
-    advice: Advice
+    advice: SplitAdvice
     more_tasks: float
     more_runs: float
 
     @property
     def sentence(self) -> str:
-        """The advice in one wording: the larger side, its share to the nearest 5%, and both levers' narrowing."""
-        side = "task to task" if self.advice in (Advice.TASK_TO_TASK, Advice.NEARLY_ALL_TASK_TO_TASK) else "run to run"
-        share = max(self.task_share, self.run_share)
-        lead = (f"Nearly all of the uncertainty is {side}." if self.advice.startswith("nearly_all")
-                else f"About {_nearest(share * 100, 5)}% of the uncertainty is {side}.")
+        """The advice in one wording: the larger side and its share to the nearest 5%, or that it splits about evenly,
+        and both levers' narrowing."""
+        side = "task to task" if self.advice in _TASK_SIDE else "run to run"
+        if self.advice is SplitAdvice.ABOUT_EVEN:
+            lead = "The uncertainty splits about evenly between task to task and run to run."
+        elif self.advice in _NEARLY_ALL:
+            lead = f"Nearly all of the uncertainty is {side}."
+        else:
+            lead = f"About {_nearest(max(self.task_share, self.run_share) * 100, 5)}% of the uncertainty is {side}."
         return (f"{lead} Doubling the tasks would narrow the interval by {_nearest(self.more_tasks * 100, 1)}%, "
                 f"doubling the runs per task by {_nearest(self.more_runs * 100, 1)}%.")
 
@@ -389,10 +402,15 @@ def variance_split(values: PerTaskValues, of: SplitOf = SplitOf.MEAN) -> Optiona
     Var(m_i) ~ sigma_b^2 + sigma_w^2 / n_i (Miller, section 3) and its moment estimator. The run-to-run part W is the
     mean over tasks of s_i^2 / n_i, each task with its own run variance, and a task with one graded run takes the
     pooled within-task variance of those with two or more. The task-to-task part is max(s_m^2 - W, 0), s_m^2 being
-    the variance of the task means. None below SPLIT_MIN_TASKS graded tasks, when no task has two graded runs, and
-    when there's no variance to split. pass@k and pass^k per task aren't means of runs, so they get none."""
+    the variance of the task means. The advice names the larger side only from SPLIT_SIDE_SHARE. None below
+    SPLIT_MIN_TASKS graded tasks, when no task has two graded runs, and when there's no variance to split. pass@k and
+    pass^k per task aren't means of runs, so they get none."""
     samples = [task.scores if of is SplitOf.MEAN else tuple(1.0 if passed else 0.0 for passed in task.passes)
                for task in values.tasks]
+    for sample in samples:
+        for x in sample:
+            if not isfinite(x) or not 0.0 <= x <= 1.0:
+                raise ValueError(f"values must be finite and in [0, 1], got {x!r}")
     repeated = [sample for sample in samples if len(sample) >= 2]
     if len(samples) < SPLIT_MIN_TASKS or not repeated:
         return None
@@ -405,12 +423,21 @@ def variance_split(values: PerTaskValues, of: SplitOf = SplitOf.MEAN) -> Optiona
     task_share = task_part / (task_part + within)
     run_share = 1.0 - task_share
     clamped = between <= 0.0
-    if task_share >= 0.5:
-        advice = Advice.NEARLY_ALL_TASK_TO_TASK if _nearest(task_share * 100, 5) == 100 else Advice.TASK_TO_TASK
-    else:
-        nearly_all = clamped or _nearest(run_share * 100, 5) == 100
-        advice = Advice.NEARLY_ALL_RUN_TO_RUN if nearly_all else Advice.RUN_TO_RUN
-    return VarianceSplit(task_share, run_share, clamped, advice, 1.0 - 1.0 / sqrt(2.0), 1.0 - sqrt(1.0 - run_share / 2.0))
+    return VarianceSplit(task_share, run_share, clamped, _advice(task_share, run_share, clamped), 1.0 - 1.0 / sqrt(2.0),
+                         1.0 - sqrt(1.0 - run_share / 2.0))
+
+
+def _advice(task_share: float, run_share: float, clamped: bool) -> SplitAdvice:
+    """The side with SPLIT_SIDE_SHARE or more, nearly all of it when clamped or it rounds to 100%; else about even."""
+    if clamped or _nearest(run_share * 100, 5) == 100:
+        return SplitAdvice.NEARLY_ALL_RUN_TO_RUN
+    if _nearest(task_share * 100, 5) == 100:
+        return SplitAdvice.NEARLY_ALL_TASK_TO_TASK
+    if task_share >= SPLIT_SIDE_SHARE:
+        return SplitAdvice.TASK_TO_TASK
+    if run_share >= SPLIT_SIDE_SHARE:
+        return SplitAdvice.RUN_TO_RUN
+    return SplitAdvice.ABOUT_EVEN
 
 
 def _variance(sample: Sequence[float]) -> float:

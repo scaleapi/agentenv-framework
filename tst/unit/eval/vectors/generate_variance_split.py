@@ -15,6 +15,7 @@ from pathlib import Path
 OUT = Path(__file__).with_name("variance_split_v1.json")
 DENOMINATOR = 20  # every value is a whole number of twentieths, so the fractions stay exact
 MIN_TASKS = 20
+SIDE_SHARE = Fraction(65, 100)
 
 
 def variance(sample):
@@ -47,14 +48,16 @@ def split(samples):
     task_share = task_part / (task_part + within)
     run_share = 1 - task_share
     clamped = between <= 0
-    if task_share >= Fraction(1, 2):
-        side, share, nearly = "task to task", task_share, nearest(task_share * 100, 5) == 100
-        advice = "nearly_all_task_to_task" if nearly else "task_to_task"
+    if clamped or nearest(run_share * 100, 5) == 100:
+        advice, lead = "nearly_all_run_to_run", "Nearly all of the uncertainty is run to run."
+    elif nearest(task_share * 100, 5) == 100:
+        advice, lead = "nearly_all_task_to_task", "Nearly all of the uncertainty is task to task."
+    elif task_share >= SIDE_SHARE:
+        advice, lead = "task_to_task", f"About {nearest(task_share * 100, 5)}% of the uncertainty is task to task."
+    elif run_share >= SIDE_SHARE:
+        advice, lead = "run_to_run", f"About {nearest(run_share * 100, 5)}% of the uncertainty is run to run."
     else:
-        side, share, nearly = "run to run", run_share, clamped or nearest(run_share * 100, 5) == 100
-        advice = "nearly_all_run_to_run" if nearly else "run_to_run"
-    lead = f"Nearly all of the uncertainty is {side}." if nearly else \
-        f"About {nearest(share * 100, 5)}% of the uncertainty is {side}."
+        advice, lead = "about_even", "The uncertainty splits about evenly between task to task and run to run."
     more_runs = 1 - math.sqrt(1 - float(run_share) / 2)
     sentence = (f"{lead} Doubling the tasks would narrow the interval by {nearest((1 - 1 / math.sqrt(2)) * 100, 1)}%, "
                 f"doubling the runs per task by {nearest(more_runs * 100, 1)}%.")
@@ -88,7 +91,7 @@ def main():
     cases += [case(rng, 19, 3, 3), case(rng, 30, 1, 3), {"of": "mean", "denominator": DENOMINATOR,
                                                          "samples": [[20, 20]] * 25, "split": None}]
     kinds = {c["split"]["advice"] if c["split"] else None for c in cases}
-    assert {None, "task_to_task", "run_to_run", "nearly_all_run_to_run"} <= kinds, kinds
+    assert {None, "task_to_task", "run_to_run", "nearly_all_run_to_run", "about_even"} <= kinds, kinds
     assert any(c["split"] and c["split"]["clamped"] for c in cases)
     OUT.write_text(json.dumps({"cases": cases}, separators=(",", ":")) + "\n")
     print(f"wrote {len(cases)} cases to {OUT}: {sorted(map(str, kinds))}")
