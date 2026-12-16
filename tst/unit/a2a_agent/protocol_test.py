@@ -378,6 +378,7 @@ async def test_an_agent_whose_sandbox_died_is_given_up_on_naming_it(monkeypatch,
         await poll_a2a_task("http://agent", "t-1", 1200, 2, sandbox_id="sb-1")
 
     assert isinstance(raised.value, TimeoutError)
+    assert (raised.value.task_id, raised.value.canceled) == ("t-1", False)
     assert agent.first_called_at["tasks/cancel"] <= 2 * UNREACHABLE_AFTER_SECONDS
     assert agent.calls[-1] == "tasks/cancel"
 
@@ -394,10 +395,11 @@ async def test_an_agent_given_up_on_is_asked_to_cancel_in_case_it_is_still_worki
 
     _Agent(monkeypatch, answer)
 
-    with pytest.raises(AgentUnreachableError):
+    with pytest.raises(AgentUnreachableError) as raised:
         await poll_a2a_task("http://agent", "t-1", 1200, 2, sandbox_id="sb-1")
 
     assert cancelled == [{"id": "t-1"}]
+    assert (raised.value.task_id, raised.value.canceled) == ("t-1", True)
 
 
 @pytest.mark.asyncio
@@ -520,3 +522,17 @@ async def test_a_cancel_that_fails_still_reports_the_timeout(monkeypatch, caplog
             await poll_a2a_task("http://agent", "t-1", 60, 2)
 
     assert logged in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply, answered", [
+    (lambda request, agent: _task("canceled"), True),
+    (_unsupported, True),
+    (lambda request, agent: httpx.Response(500), False),
+    (lambda request, agent: httpx.Response(200, text="<html>bad gateway</html>"), False),
+    (_refused, False),
+], ids=["canceled", "unsupported", "http-500", "not-json", "unreachable"])
+async def test_a_cancel_says_whether_the_agent_answered_it(monkeypatch, reply, answered):
+    _Agent(monkeypatch, lambda method, request, agent: reply(request, agent))
+
+    assert await protocol.cancel_a2a_task("http://agent", "t-1") is answered

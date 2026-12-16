@@ -38,7 +38,14 @@ _WOKEN_FOR_SECONDS = 2.0
 
 class AgentUnreachableError(TimeoutError):
     """The agent stopped answering, as one whose sandbox died does. A ``TimeoutError``, so whatever handles an
-    agent running out of time handles this the same way, only sooner."""
+    agent running out of time handles this the same way, only sooner. ``task_id`` is the task given up on and
+    ``canceled`` whether the agent answered the cancel sent then: if it didn't, it may still be working on the task
+    once its sandbox answers again."""
+
+    def __init__(self, message: str, *, task_id: Optional[str] = None, canceled: bool = False):
+        super().__init__(message)
+        self.task_id = task_id
+        self.canceled = canceled
 
 
 _ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -235,10 +242,10 @@ async def _poll(
             continue
         silent = time.monotonic() - answered_at
         if sandbox_id is not None and unanswered >= _UNREACHABLE_MIN_POLLS and silent >= UNREACHABLE_AFTER_SECONDS:
-            await cancel_a2a_task(a2a_url, task_id)
+            canceled = await cancel_a2a_task(a2a_url, task_id)
             raise AgentUnreachableError(
                 f"The agent on sandbox {sandbox_id} stopped answering: {unanswered} polls in a row over "
-                f"{silent:.0f}s got no reply (last: {last_failure})")
+                f"{silent:.0f}s got no reply (last: {last_failure})", task_id=task_id, canceled=canceled)
 
     await cancel_a2a_task(a2a_url, task_id)
     raise TimeoutError(f"A2A task {task_id} did not complete within {timeout_seconds}s")
@@ -253,9 +260,9 @@ async def _nap(woken: asyncio.Event, seconds: float) -> bool:
     return False
 
 
-async def cancel_a2a_task(a2a_url: str, task_id: str) -> None:
-    """POST /a2a tasks/cancel, so the agent stops working on ``task_id``. Best effort: an agent that can't be
-    reached, or won't cancel, is only logged."""
+async def cancel_a2a_task(a2a_url: str, task_id: str) -> bool:
+    """POST /a2a tasks/cancel, so the agent stops working on ``task_id``; whether the agent answered it. Best
+    effort: an agent that can't be reached, or won't cancel, is only logged."""
     try:
         async with httpx.AsyncClient() as client:
             resp = await client.post(f"{a2a_url}/a2a", json={
@@ -266,11 +273,12 @@ async def cancel_a2a_task(a2a_url: str, task_id: str) -> None:
         error = resp.json().get("error")
     except (httpx.HTTPError, ValueError) as e:
         logger.warning(f"Couldn't cancel A2A task {task_id}: {type(e).__name__}: {e}")
-        return
+        return False
     if error:
         logger.warning(f"The agent didn't cancel A2A task {task_id}: {error}")
     else:
         logger.info(f"Canceled A2A task {task_id}")
+    return True
 
 
 _USAGE_FIELDS = frozenset(f.name for f in fields(Usage)) - {"provider_details"}
