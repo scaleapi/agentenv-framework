@@ -141,24 +141,24 @@ it follow.
   commands see them real. A file keeps the time it showed when the clock is set: as the neutral harness re-stamps its
   work folder each wake whose offset changed, a tuned turn on a clock set since the workspace was last re-stamped (a new
   universe time, anchor or rate on the clock's page) first re-stamps the workspace (`/app`), each entry moved by the
-  offset it shows its times at less the new one (the offset the workspace was put on, or for an entry changed since, the
-  clock's as it was changed, so a file made on a frozen clock keeps the time it read then), every entry once (a link's
-  own times, a file with several links once; a folder it can't read, or deeper than 64, keeps its contents' times), with
-  no turn or snapshot in it meanwhile, and its commands wait until that and the neutral harness's clock check (`date`,
-  Python's time, a new file's time by `stat` and by Python, within 6 s of the env's time over the check, which a clock
-  at a high rate runs on by more than that) are done; a workspace that can't be opened, or a check that fails, fails the
-  turn rather than run it off the clock. The turn then holds the workspace with the turns of other contexts, finding it
-  still on the clock first: a snapshot or a clock set since its re-stamp has it re-stamped again. A frozen clock's
-  offset, or one's at another rate, moves on with the real time while its setting stays, and no turn re-stamps for that,
-  which would take the workspace from every running turn for each one that starts; until the clock is set again a file
-  reads its time on disk plus the offset as it is read, as the library computes it. The workspace's offset, the setting
-  it was taken on and when are kept in Hermes' home (`agentenv-file-times.json`), replaced in one step and written once
-  a re-stamp ends, so a restart never applies one twice: one cut short is finished first, each entry it moved already
-  told by its change time. With no record, nothing ever moved the workspace's times, and the first turn on an armed
-  clock takes its offset as the workspace's, as the neutral harness's first wake does. A snapshot holds on disk the
-  times its files showed (the workspace is put back on real time before it is saved), and a loaded one is at offset 0,
-  so its files read those times at the next turn's offset. Programs that call the kernel themselves (Go's, static
-  binaries) see real times.
+  offset it shows its times at less the new one (the offset the workspace was put on, or for an entry written since, the
+  clock's as it was written, so a file made on a frozen clock keeps the time it read then; a change of permissions or
+  name alone moves none), every entry once (a link's own times, a file with several links once; a folder it can't read,
+  or deeper than 64, keeps its contents' times), with no turn or snapshot in it meanwhile, and its commands wait until
+  that and the neutral harness's clock check (`date`, Python's time, a new file's time by `stat` and by Python, within 6
+  s of the env's time over the check, which a clock at a high rate runs on by more than that) are done; a workspace that
+  can't be opened, or a check that fails, fails the turn rather than run it off the clock. The turn then holds the
+  workspace with the turns of other contexts, finding it still on the clock first: a snapshot or a clock set since its
+  re-stamp has it re-stamped again. A frozen clock's offset, or one's at another rate, moves on with the real time while
+  its setting stays, and no turn re-stamps for that, which would take the workspace from every running turn for each one
+  that starts; until the clock is set again a file reads its time on disk plus the offset as it is read, as the library
+  computes it. The workspace's offset, the setting it was taken on and when are kept in Hermes' home
+  (`agentenv-file-times.json`), replaced in one step and written once a re-stamp ends, so a restart never applies one
+  twice: one cut short is finished first, each entry it moved already told by its change time. With no record, nothing
+  ever moved the workspace's times, and the first turn on an armed clock takes its offset as the workspace's, as the
+  neutral harness's first wake does. A snapshot holds on disk the times its files showed (the workspace is put back on
+  real time before it is saved), and a loaded one is at offset 0, so its files read those times at the next turn's
+  offset. Programs that call the kernel themselves (Go's, static binaries) see real times.
 - **A clock armed mid-turn.** The command and environment are chosen as a turn starts. A turn already running when the
   clock is armed was started as an unarmed turn is, through the launcher with no marker, so its Hermes follows the
   env's clock from then on, without the proxy. Its own model and MCP calls then check certificates on the env's

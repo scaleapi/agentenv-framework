@@ -326,13 +326,14 @@ def test_a_restamp_cut_short_is_finished_before_a_clock_that_moved_on_is_followe
 def _changed_since(tree, record, setting: list) -> tuple[int, int, int]:
     """The workspace put on ``setting`` at its offset now, then a.txt written: the offset recorded, which the rest show
     their times at, the one the clock had as a.txt was written, which it shows its times at (another on a frozen clock
-    or one at another rate), and a.txt's time on disk, the real time it was written at."""
+    or one at another rate), and a.txt's time on disk, the real time it was written at, which is its change time too."""
     recorded = file_times._offset_at(setting, time.time_ns())
     file_times._write(record, {"offset": recorded, "setting": setting, "since_ns": time.time_ns()})
     time.sleep(0.05)   # past the kernel's coarse clock, which change times come from
     (tree / "a.txt").write_text("written")
     st = os.lstat(tree / "a.txt")
-    return recorded, file_times._offset_at(setting, st.st_ctime_ns), st.st_mtime_ns
+    assert st.st_mtime_ns == st.st_ctime_ns
+    return recorded, file_times._offset_at(setting, st.st_mtime_ns), st.st_mtime_ns
 
 
 def test_a_file_changed_on_a_frozen_clock_keeps_the_time_it_read_then_when_the_clock_is_set(tree, record):
@@ -350,6 +351,26 @@ def test_a_file_changed_on_a_frozen_clock_keeps_the_time_it_read_then_when_the_c
     assert monday - NS < _mtime(tree / "a.txt") + resumed <= monday   # Monday 10:00, the time it was written at
     assert {name: t + resumed for name, t in _times(tree).items() if name != "a.txt"} == \
         dict.fromkeys((n for n in ENTRIES if n != "a.txt"), T0 + recorded)
+
+
+def test_permissions_or_a_name_changed_on_a_frozen_clock_move_no_files_time(tree, record):
+    """A change of permissions or name moves a file's change time, not the time it was written: a file the workspace
+    was put on the frozen clock with, made executable and renamed later, still reads as it did, and a file written on
+    the frozen clock and made executable later reads the time it was written at, once the clock is set going again."""
+    monday = REAL + MON
+    recorded, then, written = _changed_since(tree, record, [monday, time.time_ns() - 10 * NS, 0.0])
+    time.sleep(0.05)
+    for path in (tree / "a.txt", tree / "sub" / "b.txt"):
+        path.chmod(0o755)
+    (tree / "sub" / "b.txt").rename(tree / "sub" / "c.txt")
+    assert os.lstat(tree / "sub" / "c.txt").st_ctime_ns > os.lstat(tree / "sub" / "c.txt").st_mtime_ns
+    later = time.time_ns() + 3600 * NS
+    resumed = monday - later
+
+    file_times.restamp_to(tree, resumed, record, [monday, later, 1.0])
+
+    assert _mtime(tree / "sub" / "c.txt") + resumed == T0 + recorded
+    assert _mtime(tree / "a.txt") + resumed == written + then
 
 
 def test_a_file_changed_on_a_clock_at_another_rate_keeps_the_time_it_read_then(tree, record):
