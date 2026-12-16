@@ -53,12 +53,12 @@ _CREATES = {
         image_name="img:latest", port=8000, env={"A": "1"}, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
     "gpu container": (ModalSandboxProvider, {"gpu": "H100"}, "create", lambda p: p.create_container(
         image_name="img:latest", port=8000, env={"A": "1"}, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
-    "private container with an identity token": (ModalSandboxProvider, {}, "_experimental_create", lambda p: p.create_container(
+    "private container with an identity token": (ModalSandboxProvider, {"oidc_identity_token": True}, "_experimental_create", lambda p: p.create_container(
         image_name="img:latest", port=8000, env=_OIDC_ENV, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION,
         private_network=True)),
-    "container with an identity token": (ModalSandboxProvider, {}, "create", lambda p: p.create_container(
+    "container with an identity token": (ModalSandboxProvider, {"oidc_identity_token": True, "network_policy": {"mode": "allowlist", "allow_hosts": ["sts.us-west-2.amazonaws.com"]}}, "create", lambda p: p.create_container(
         image_name="img:latest", port=8000, env=_OIDC_ENV, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
-    "gpu container with an identity token": (ModalSandboxProvider, {"gpu": "H100"}, "create", lambda p: p.create_container(
+    "gpu container with an identity token": (ModalSandboxProvider, {"gpu": "H100", "oidc_identity_token": True}, "create", lambda p: p.create_container(
         image_name="img:latest", port=8000, env=_OIDC_ENV, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
     "vm": (ModalVmSandboxProvider, {}, "create", lambda p: p.create_vm(
         exposed_ports=[8000], network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
