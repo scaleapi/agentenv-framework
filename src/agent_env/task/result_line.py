@@ -1,6 +1,6 @@
-"""One line for how a run ended, as ``agent-env run``, ``task run`` and ``eval run`` print it: its result led by the
-task's headline grade, the criteria a headline below its threshold missed, why a run is ungraded, and what it was
-flagged for."""
+"""One line for how a run ended, as ``agent-env run``, ``task run``, ``eval run`` and the explorer show it: its result
+led by the task's headline grade, the criteria a headline below its threshold missed, why a run is ungraded, and what
+it was flagged for."""
 
 from __future__ import annotations
 
@@ -127,15 +127,52 @@ def _one_line(error: Any) -> str:
 
 def stored(task: Any, instance: Any) -> Optional[tuple[str, str]]:
     """The line and its colour for ``instance``'s last stored result, a run of ``task``; None when it kept none."""
-    entries = getattr(instance, "result", None) or []
-    if not entries or not isinstance(entries[-1], Mapping):
+    return _line(task, getattr(instance, "result", None), getattr(instance, "context", None))
+
+
+def shown(task: Any, result: Any, context: Any) -> Optional[dict[str, Any]]:
+    """A run's last stored result, from its instance's ``result`` and ``context``, as the explorer shows it: its line
+    and colour, and its headline's score when the headline decided it; None when it kept none."""
+    line = _line(task, result, context)
+    if line is None:
         return None
-    entry = entries[-1]
-    metadata = (getattr(instance, "context", None) or {}).get("metadata") or {}
-    result, cause = str(entry.get("result")), entry.get("cause")
-    text = describe(result, cause, entry.get("cause_step"), entry.get("flags") or [], entry.get("scores") or {},
+    entry, headline = result[-1], headline_of(task).grade
+    decided = entry.get("result") in (RunResult.PASSED, RunResult.BELOW_THRESHOLD)
+    return {"text": line[0], "color": line[1], "result": entry.get("result"),
+            "score": (entry.get("scores") or {}).get(headline) if decided and headline else None}
+
+
+def _line(task: Any, result: Any, context: Any) -> Optional[tuple[str, str]]:
+    """The line and colour for the last of a run's ``result`` entries, its ``context`` giving its grades' rows and
+    failures. A result stored under rules 0 reads in rules 0's words, which meant other things."""
+    if not result or not isinstance(result[-1], Mapping):
+        return None
+    entry, metadata = result[-1], (context or {}).get("metadata") or {}
+    outcome, cause = str(entry.get("result")), entry.get("cause")
+    if entry.get("result_rules_version") == 0:
+        return _rules_0_line(outcome, entry.get("scores") or {}, metadata.get("failed_steps") or [])
+    text = describe(outcome, cause, entry.get("cause_step"), entry.get("flags") or [], entry.get("scores") or {},
                     metadata.get("grades") or {}, headline_of(task), metadata.get("failed_steps") or [])
-    return text, "yellow" if unscored(result, cause) else _COLORS.get(result, "red")
+    return text, "yellow" if unscored(outcome, cause) else _COLORS.get(outcome, "red")
+
+
+def _rules_0_line(result: str, scores: Mapping[str, float], failed_steps: Sequence[Any]) -> tuple[str, str]:
+    """A rules 0 result as the bundle summary said it then: ``passed`` when every score was at least 1, ``scored
+    below 1``, ``unscored`` for its ``graded`` (no score recorded), ``failed`` for its ``ungraded`` (the run raised or a
+    step failed), naming the first failure."""
+    marks = f" ({_scores(scores, None, None)})" if scores else ""
+    if result == RunResult.PASSED:
+        return f"passed{marks}", "green"
+    if result == RunResult.BELOW_THRESHOLD:
+        return f"scored below 1{marks}", "yellow"
+    if result == RunResult.GRADED:
+        return "unscored", "yellow"
+    if result == RunResult.CANCELLED:
+        return "cancelled", "yellow"
+    failure = next((entry for entry in failed_steps if isinstance(entry, Mapping) and not entry.get("retried")), None)
+    where = (f" at step {failure.get('step_id')!r}: {failure.get('error_type')}: {_one_line(failure.get('error'))}"
+             if failure is not None else "")
+    return f"failed{where}", "red"
 
 
 def stood(instance: Any, completed: bool) -> bool:

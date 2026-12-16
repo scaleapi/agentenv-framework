@@ -15,7 +15,7 @@ from agent_env.bundle.hub import SOURCE_KEY, HubSource
 from agent_env.bundle.installed import InstalledBundle, checked, installed_bundles, locate_bundle, run_name
 from agent_env.bundle.plan import NotInStore
 from agent_env.bundle.requires import UnmetRequirements
-from agent_env.cli.result_line import describe, full_error, headline_of
+from agent_env.task.result_line import describe, full_error, headline_of
 from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
 from agent_env.cli._install_prompt import offer_to_install
 from agent_env.cli.teardown_output import echo_finish_teardown, gone

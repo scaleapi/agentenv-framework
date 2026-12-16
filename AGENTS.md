@@ -481,7 +481,7 @@ orchestrators call it the same way. What callers rely on:
   run check's failing verdict (a grade that can't be a reward, as user_sim_judge's gate) or any other failure that
   stopped the run, but the agent's own, leaves it ungraded; a grader's own verdict on a grade the result reads stands;
   any other failure, and any failed grade, stands in `flags`. Rules 0, the bundle classifier, stay for the results
-  stored under them. `agent-env run`, `task run` and `eval run` print it as one line (`cli/result_line.py`).
+  stored under them. `agent-env run`, `task run` and `eval run` print it as one line (`task/result_line.py`), which the explorer's instance API gives as `result_line`.
   A run that ends again replaces it, and an attempt a later one replaced can't. The write runs on a thread, and a run
   cancelled during it is recorded `cancelled`, as its caller takes it. A runner that calls `step.execute()` itself
   awaits `record_run_end` when its run ends, with the task's `headline_verifiers` (required), so the run gets the same

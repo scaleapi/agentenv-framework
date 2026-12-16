@@ -100,6 +100,10 @@ async function main(): Promise<void> {
   const progressed = reconcileInstances(
     [{ instance_id: 'i-2', status: 'running', current_step: 1 }, ...before], appeared!.snapshot, appeared!.ids, false);
   assert(progressed !== null && progressed.startedInstanceId === null, 'poll: step progress updates without re-selecting');
+  const resulted = reconcileInstances(
+    [{ instance_id: 'i-1', status: 'completed', current_step: 3, result_line: { text: 'passed (check: 1)' } }],
+    first!.snapshot, first!.ids, false);
+  assert(resulted !== null, 'poll: a stored result arriving after its run finished is a change');
 
   // When polling stops.
   const done = allTerminal(before);

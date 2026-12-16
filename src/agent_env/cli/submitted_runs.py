@@ -9,10 +9,10 @@ from dataclasses import dataclass, field
 
 import click
 
-from agent_env.cli import result_line
 from agent_env.config import get_runner
 from agent_env.runner.runner import RunHandle, RunRecord, RunStatus
 from agent_env.task import Task
+from agent_env.task import result_line
 from agent_env.task.interrupts import Interrupts, tearing_down
 from agent_env.task.step_journal import replay_context
 from agent_env.task.store import TaskInstance, TaskStepStatus, find_task_instance, get_task_instance_store
