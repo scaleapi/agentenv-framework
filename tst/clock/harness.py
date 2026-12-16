@@ -4,6 +4,7 @@ under test runs as the session user, whom the library fakes. Each gate prints on
 
   harness.py waits | ratechange | jumps [ROUNDS] | cancel | timerfds | condstress [SECONDS] | semstress [SECONDS]
              | stall | torn [SECONDS] | deadwriter | marker | identity | envrace [SECONDS] | forklock [FORKS] | tls
+             | filetimes
              | chromium [agentenv|stock LAUNCHES PARALLEL LIMIT] | probe
 """
 import ctypes
@@ -23,6 +24,7 @@ import clockpage  # noqa: E402
 LIB = "/opt/clock/lib/libfaketimeMT.so.1"
 SHIM = "/opt/clock/lib/libtls_realtime.so"
 STOCK = "/opt/clock/stock/libfaketimeMT.so.1"
+FILE_TIMES = "/opt/clock/files/libfaketimeMT.so.1"   # build.sh --file-times
 PROGRAMS = "/opt/clock/programs"
 CHROME = "/opt/chrome/chrome"
 ENV = {"PATH": "/opt/clock/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/home/user",
@@ -496,6 +498,44 @@ def identity():
             for name, value in (("unarmed_session", unarmed), ("session", session), ("root", root), ("other_user", other))}
 
 
+def filetimes():
+    """The file-times build: a session program started with AGENTENV_FILE_TIMES=1 reads file times on the universe's
+    clock through every stat path (filetimes.sh), and a time it sets reads back as set while the disk, which root reads
+    (the library leaves it real), holds it moved back by the clock's offset. Without the marker, and in the default
+    build with it, file times stay real. The offset is the clock's, to the nanosecond."""
+    fresh_page()
+    universe = set_clock(time.time() - 182 * DAY + 0.25, 1)
+    _, _, _, universe_ns, anchor_ns, _, _, _, _, _, _, _ = page()
+    offset_ns = universe_ns - anchor_ns   # the library's, at rate 1
+    offset = offset_ns / 1e9
+    folder = "/tmp/filetimes"
+    os.makedirs(folder, exist_ok=True)
+    os.chown(folder, 1000, 1000)
+    chosen = int(universe["universe"]) - 3 * DAY
+    on_disk = chosen * 1_000_000_000 - offset_ns   # what the library sets for it
+
+    def lines(env, lib=FILE_TIMES):
+        preload(lib)
+        before = time.time()
+        r = subprocess.run(user_cmd([f"{PROGRAMS}/filetimes.sh", folder, str(chosen), str(int(universe_now()[0]) - 60),
+                                     str(int(universe_now()[0]) + 60)], env), capture_output=True, text=True, timeout=120)
+        preload(None)
+        out = {}
+        for line in r.stdout.splitlines():
+            key, _, value = line.partition(" ")
+            value = int(value)
+            out[key] = ("chosen" if value == chosen else "chosen_on_real_time" if value == on_disk // 1_000_000_000
+                        else value if key.startswith("find_") else _classify(value, before, offset))
+        return {"rc": r.returncode, "stderr": r.stderr[-500:], "lines": out}
+
+    marked = lines({"AGENTENV_FILE_TIMES": "1"})
+    disk = {name: _classify(os.stat(f"{folder}/{name}").st_mtime, time.time(), offset) for name in ("new",)}
+    disk.update({name: "chosen_on_real_time" if os.stat(f"{folder}/{name}").st_mtime_ns == on_disk
+                 else os.stat(f"{folder}/{name}").st_mtime_ns for name in ("set", "copied", "utimed")})
+    return {"offset_ns": offset_ns, "marked": marked, "disk": disk, "unmarked": lines({}),
+            "default_build_marked": lines({"AGENTENV_FILE_TIMES": "1"}, LIB)}
+
+
 def envrace(seconds=10.0):
     """envrace three times: setenv and unsetenv on one thread while others read the clock and make timed waits, which
     stock libfaketime follows with getenv(), the race behind its Chromium crashes. This library reads its settings once,
@@ -675,7 +715,8 @@ def probe():
 
 
 GATES = {f.__name__: f for f in (waits, ratechange, jumps, cancel, timerfds, condstress, semstress, stall, torn,
-                                 deadwriter, marker, identity, envrace, forklock, chromium, tls, probe)}
+                                 deadwriter, marker, identity, envrace, forklock, chromium, tls, probe,
+                                 filetimes)}
 
 if __name__ == "__main__":
     gate = GATES[sys.argv[1]]

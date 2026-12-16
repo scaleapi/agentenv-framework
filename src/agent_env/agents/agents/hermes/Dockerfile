@@ -1,6 +1,8 @@
 # The env's clock: the egress proxy, one static Go binary, and agent-env's libfaketime and its TLS shim, taken from
 # agent-env's sources as clock/ and egress/ (shared_sources.toml) and built for this image's libc (Debian bookworm) in
-# stages of their own, so no toolchain is left in the image.
+# stages of their own, so no toolchain is left in the image. Its libfaketime is the file-times build (build.sh
+# --file-times), whose file times follow the clock only in the processes a tuned turn marks (file_times.py); in every
+# other process it is agent-env's libfaketime.
 FROM public.ecr.aws/docker/library/golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS egress
 COPY egress/ /egress/
 RUN cd /egress && go vet ./... && go test -count=1 ./... \
@@ -10,7 +12,7 @@ FROM public.ecr.aws/docker/library/python:3.11-slim@sha256:c20888b6acdd1e63e1c43
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential patch curl ca-certificates
 COPY clock/ /clock/
-RUN sh /clock/build.sh /out
+RUN sh /clock/build.sh --file-times /out
 
 FROM public.ecr.aws/docker/library/python:3.11-slim@sha256:c20888b6acdd1e63e1c433a185bf3ad162c0288fe484616ce062e0d28add2900
 # Hermes Agent at a pinned release, installed by its own installer, which the image checks against its checksum. The
@@ -37,7 +39,7 @@ RUN set -eu; \
 WORKDIR /opt/agent
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY a2a_server.py hermes_atif.py hermes_bridge.py hermes_kit.py patch_hermes.py entrypoint.sh ./
+COPY a2a_server.py file_times.py hermes_atif.py hermes_bridge.py hermes_kit.py patch_hermes.py entrypoint.sh ./
 # Every clocked agent's egress rule, which the bridge imports, and the clock page's format it reads (shared_sources.toml).
 COPY agent_clock/agent_egress.py clock/clockpage.py ./
 COPY agentenv_plugin ./agentenv_plugin

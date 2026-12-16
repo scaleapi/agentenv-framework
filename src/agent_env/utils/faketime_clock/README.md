@@ -37,6 +37,16 @@ What follows the universe, and what doesn't:
   stays real; the marker is taken out of its environment block, so its children are faked.
 - **Init:** a clock read made while the library initializes (an allocator `dlsym` calls, say) reads the kernel's
   clock rather than wait on the initialization it is part of; Claude Code's CLI never started without it.
+- **File times:** real, in the default build: what a program reads through `stat` and the times it sets are the disk's.
+  The file-times build (`build.sh --file-times`, `agentenv_file_times.c`), which Hermes tuned's image runs, puts them on
+  the universe's clock for a program started with `AGENTENV_FILE_TIMES=1` (kept in its environment, so its children
+  inherit it), as the neutral harness's shell has them with stock libfaketime's `FAKE_STAT` and `FAKE_UTIME=1`: what
+  it reads through the stat, lstat, fstat, fstatat and statx families (and statx through `syscall()`, as libuv calls
+  it) is moved forward by the clock's offset, to the nanosecond, and the times it sets (utimensat,
+  futimens, utime, utimes, lutimes, futimes, futimesat) back by it, so `touch -d` and `cp -p` work on that clock and
+  the disk keeps real times. Upstream's stat faking stays out: it maps each time through the clock as a moment, which
+  the page clamps to its anchor for anything earlier. Programs that call the kernel themselves (Go's, static binaries)
+  aren't covered. A process without the marker, on real time, or with an unarmed page sees real file times.
 - **Settings:** read once as the library loads, from `/etc/agentenv/clock.conf` (`clock.conf` is the default), or from
   the environment where there is no such file. While the file exists the environment changes none of them; the marker
   above is the one switch a program's environment has. No `getenv()` runs once the program has started: a `getenv()`
@@ -49,6 +59,7 @@ What follows the universe, and what doesn't:
 | `libfaketime.patch` | agent-env's changes to upstream 0.9.12's `src/` (applied with `patch -p1`) | GPL-2.0-only |
 | `agentenv_clock_page.c` | settings, who is faked, the clock page reader; included by the patched `libfaketime.c` | GPL-2.0-only |
 | `agentenv_clock_waits.c` | universe-time reads and waits, the per-process helper thread; included the same way | GPL-2.0-only |
+| `agentenv_file_times.c` | the file-times build's file times on the universe's clock; included by `agentenv_clock_waits.c` with `-DAGENTENV_FILE_TIMES` | GPL-2.0-only |
 | `COPYING` | the GNU General Public License version 2, libfaketime's license | |
 | `build.sh` | builds `libfaketimeMT.so.1` from upstream's sha256-pinned tarball and the files above, and the shim's `libtls_realtime.so` | Apache-2.0 |
 | `tls_realtime.c` | the TLS shim: OpenSSL's certificate checks on real time, preloaded after the library | Apache-2.0 |
@@ -58,7 +69,9 @@ What follows the universe, and what doesn't:
 
 Build it on x86_64 or aarch64 Linux with a C toolchain, make, patch and curl:
 
-    src/agent_env/utils/faketime_clock/build.sh OUT [TARBALL]
+    src/agent_env/utils/faketime_clock/build.sh [--file-times] OUT [TARBALL]
+
+Without `--file-times` the library is the same, byte for byte, as before that build existed.
 
 ## The clock page
 
@@ -74,7 +87,8 @@ computed from a read a moment earlier) continues from where the page has it inst
 there: every wait API in C, Python, Java and Node at several rates, jumps, cancelled waits, timerfd duplicates,
 condition-variable and semaphore stress, the waits again in a container that refuses `futex_waitv` (as kernels before
 5.16 and gVisor do), a stalled writer, one that died mid-write, torn reads, the marker, the environment race, forks
-while another thread closes a timerfd, the TLS shim (curl, Python and `openssl s_client` with the clock 182 days back:
+while another thread closes a timerfd, the file-times build (coreutils, Python, Node and Java read and set file times
+on the clock with the marker and real times without it or in the default build, the disk real), the TLS shim (curl, Python and `openssl s_client` with the clock 182 days back:
 live sites verify, two local servers show the check is on real time and expired and untrusted certificates are still
 refused, and two copies of OpenSSL in one process, the system's 3.0 and a 1.1, each check with their own), and
 Chromium launches. `.github/workflows/clock.yml` runs them on x86_64 and arm64. The gates hold correctness strictly

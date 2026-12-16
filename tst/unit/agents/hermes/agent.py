@@ -16,6 +16,7 @@ IMPORTED = [str(AGENT_DIR), str(sent(AGENT_DIR, "agent_clock/agent_egress.py").p
 PYTHONPATH = os.pathsep.join(IMPORTED)
 sys.path[:0] = IMPORTED
 agentenv_plugin = importlib.import_module("agentenv_plugin")
+file_times = importlib.import_module("file_times")
 hermes_atif = importlib.import_module("hermes_atif")
 hermes_bridge = importlib.import_module("hermes_bridge")
 hermes_kit = importlib.import_module("hermes_kit")

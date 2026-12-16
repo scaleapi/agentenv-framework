@@ -773,6 +773,10 @@ static int ft_u_mutex_lock(pthread_mutex_t *mutex, int64_t due, bool *handled)
   }
 }
 
+#if defined(AGENTENV_FILE_TIMES) && defined(SYS_statx)
+static long ft_files_syscall_statx(const long a[6]);   /* agentenv_file_times.c */
+#endif
+
 /* syscall(): futex waits for a realtime clock time follow the universe (raw futex users such as Rust's std
    and GLib call it), clock_gettime reads it once the library is up; everything else goes straight to the kernel. */
 long syscall(long number, ...)
@@ -796,6 +800,10 @@ long syscall(long number, ...)
   }
   else if (number == SYS_clock_gettime && ft_page != NULL && !ft_disabled && !dont_fake)
     return clock_gettime((clockid_t) a[0], (struct timespec *) a[1]);
+#if defined(AGENTENV_FILE_TIMES) && defined(SYS_statx)
+  else if (number == SYS_statx)   /* the file-times build's: libuv (Node) calls statx this way */
+    return ft_files_syscall_statx(a);
+#endif
   return ft_raw_syscall6(number, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
@@ -1173,3 +1181,6 @@ int timer_gettime(timer_t id, struct itimerspec *cur)
   return (*real_timer_gettime_new)(id, cur);
 }
 
+#ifdef AGENTENV_FILE_TIMES
+#include "agentenv_file_times.c"  /* the file-times build's: file times on universe time */
+#endif

@@ -296,7 +296,7 @@ def _server_started_with(monkeypatch, folders, **environ) -> types.ModuleType:
     server = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, server)
     spec.loader.exec_module(server)
-    for name in ("WORKSPACE_DIR", "INPUTS_DIR", "SKILLS_DIR"):
+    for name in ("WORKSPACE_DIR", "INPUTS_DIR", "SKILLS_DIR", "FILE_TIMES_RECORD"):
         monkeypatch.setattr(server, name, getattr(a2a_server, name))
     return server
 

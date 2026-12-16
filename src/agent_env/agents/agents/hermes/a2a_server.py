@@ -65,6 +65,8 @@ from pydantic import Field, field_validator
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 
+import file_times
+from agent_egress import clock_armed
 from hermes_atif import AUX, HermesAtif
 from hermes_bridge import (
     DEFAULT_MODEL,
@@ -74,11 +76,13 @@ from hermes_bridge import (
     HermesTools,
     get_last_attribution_snapshot,
     kill_running_clis,
+    launcher_command,
     profile_dir,
     run_hermes,
     transport,
     turn_effort,
     validate_output_format,
+    withheld,
 )
 from hermes_kit import DurableSessionRefs, in_thread_to_its_end, install_skill, json_error_bodies, to_its_end
 
@@ -88,6 +92,8 @@ logger = logging.getLogger(__name__)
 # Skills agent-env installs, which every context's profile reads as an external skills folder.
 SKILLS_DIR = Path(os.environ.get("HERMES_AGENTENV_SKILLS_DIR") or HERMES_ROOT / "agentenv-skills")
 WORKSPACE_DIR = Path(os.environ.get("HERMES_WORKSPACE_DIR", "/app"))
+# The workspace's offset from the env's clock (file_times.py), in Hermes' home, outside the workspace and its snapshots.
+FILE_TIMES_RECORD = HERMES_ROOT / file_times.RECORD_NAME
 INPUTS_DIR = WORKSPACE_DIR / "inputs"
 _FILE_DOWNLOAD_TIMEOUT_S = 60
 _PDF_RENDER_TIMEOUT_S = 60
@@ -427,6 +433,35 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
     def _turn_lock(self, context_id: str) -> asyncio.Lock:
         return self._turn_locks.setdefault(context_id, asyncio.Lock())
 
+    async def _file_times(self) -> str:
+        """Hermes tuned's file times on the env's clock (file_times.py): the workspace re-stamped to the clock's offset
+        when it isn't on it, alone (no turn or snapshot has the workspace meanwhile, and a cancel doesn't stop it), then,
+        on an armed clock, checked as Hermes' commands read it. '' when the turn can run, else why not: one whose files
+        can't follow the clock doesn't run."""
+        try:
+            state = await asyncio.to_thread(file_times.applied, FILE_TIMES_RECORD)
+            offset = file_times.offset_now()
+            if (offset is not None if state is None else
+                    state["offset"] != (offset or 0) or state.get("moving_to") is not None):
+                async with self._workspace.exclusive():
+                    offset = file_times.offset_now()   # as it is once the workspace is this re-stamp's alone
+                    moved = await in_thread_to_its_end(file_times.restamp_to, WORKSPACE_DIR, offset, FILE_TIMES_RECORD)
+                logger.info(f"Workspace file times on offset {offset}ns ({moved} entries re-stamped)")
+        except (file_times.WorkspaceError, OSError, ValueError) as exc:
+            return f"The workspace's file times couldn't follow the env's clock: {exc}"
+        if not clock_armed():
+            return ""
+        pythons = ["python3"]
+        with contextlib.suppress(OSError, ValueError):
+            pythons.append(launcher_command()[0])   # Hermes' own, which runs execute_code's scripts
+        env = {name: value for name, value in os.environ.items() if not withheld(name)}
+        result = await in_thread_to_its_end(file_times.check, file_times.offset_now() or 0, pythons, env)
+        if result["ok"]:
+            return ""
+        logger.warning(f"File times check failed: {result}")
+        return ("File times couldn't be set to the env's clock (" +
+                (", ".join(result.get("wrong") or []) or result.get("error") or "the check failed") + " wrong)")
+
     async def run(self, request: TaskRequest[HermesConfig]) -> TaskResult:
         # The plugin's hook events, appended as Hermes writes them, are the turn's trajectory: readable while it runs,
         # and its final record once it ends. They feed the atif/1 copy too, with the effort and cost only this server
@@ -434,6 +469,10 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
         request.trajectory.set_format(TRAJECTORY_FORMAT)
         prompt = "\n".join(part.text for part in request.parts if isinstance(part, TextPart) and part.text)
         context_id = request.context_id
+        if request.config.native_transports:
+            # Before the turn takes the workspace, so the attachments it saves there are on the clock as it is now.
+            if refused := await self._file_times():
+                return TaskResult.failure("file_times_error", refused, error_type="infra_error")
         async with self._workspace.shared(), self._turn_lock(context_id):
             # Read under the lock rather than from the request: a snapshot load that held it may have just bound this
             # context to a restored session.
@@ -552,6 +591,9 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                 # Each to its end even for a cancelled save, so neither writes past the exclusive hold.
                 await in_thread_to_its_end(_archive_profile, profile_dir(request.context_id), session_id, conversation)
                 if request.objects.workspace is not None:
+                    # A snapshot's workspace holds on disk the times it showed: one Hermes tuned re-stamped is put
+                    # back on real time first (file_times.py; nothing to do for any other).
+                    await in_thread_to_its_end(file_times.restamp_to, WORKSPACE_DIR, None, FILE_TIMES_RECORD)
                     await in_thread_to_its_end(_tar, "-czf", str(workspace), "-C", str(WORKSPACE_DIR), ".")
             objects = {"trajectory": (await upload(request.objects.trajectory, conversation)).model_dump(mode="json")}
             if request.objects.workspace is not None:
@@ -588,6 +630,8 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                     try:
                         if staged is not None:
                             await asyncio.to_thread(_replace_workspace, staged, commit)
+                            # its times on disk are the ones it showed (save_snapshot): offset 0
+                            await asyncio.to_thread(file_times.restored, FILE_TIMES_RECORD)
                         else:
                             await asyncio.to_thread(commit)
                     finally:

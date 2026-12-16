@@ -1,6 +1,7 @@
-# The clock gates' image: Ubuntu 24.04 as the base computer has it, agent-env's libfaketime built by its build.sh and
-# stock 0.9.12 from the same tarball beside it, the gate programs in C, Python, Java and Node, Chrome for Testing at
-# the browsers bundle's pin, and OpenSSL 1.1.1w's libraries, a second copy of OpenSSL for the TLS gate.
+# The clock gates' image: Ubuntu 24.04 as the base computer has it, agent-env's libfaketime built by its build.sh (and
+# its file-times build, build.sh --file-times) and stock 0.9.12 from the same tarball beside it, the gate programs in
+# C, Python, Java and Node, Chrome for Testing at the browsers bundle's pin, and OpenSSL 1.1.1w's libraries, a second
+# copy of OpenSSL for the TLS gate.
 # tst/clock/conftest.py assembles its context, with the downloads, checked.
 FROM public.ecr.aws/docker/library/ubuntu:24.04@sha256:24737cef17f4e22b1977df7d9a05e77c4e28b7da5b8911f8d8ccda136bf3573c
 ARG CHROME_SHA256
@@ -16,6 +17,7 @@ RUN echo "$CHROME_SHA256  /tmp/chrome.zip" | sha256sum -c - \
 COPY clock /opt/clock-src
 COPY downloads/libfaketime.tar.gz /tmp/lft.tgz
 RUN /opt/clock-src/build.sh /opt/clock/lib /tmp/lft.tgz \
+    && /opt/clock-src/build.sh --file-times /opt/clock/files /tmp/lft.tgz \
     && tar xzf /tmp/lft.tgz -C /tmp && make -s -C /tmp/libfaketime-0.9.12/src libfaketimeMT.so.1 \
     && mkdir -p /opt/clock/stock && cp /tmp/libfaketime-0.9.12/src/libfaketimeMT.so.1 /opt/clock/stock/ \
     && rm -rf /tmp/lft.tgz /tmp/libfaketime-0.9.12 \
@@ -35,5 +37,5 @@ RUN mkdir -p /opt/clock/bin /opt/clock/java && cd /opt/clock/programs \
     && gcc -O2 -fPIC -shared -I/opt/openssl-1.1/include -o /opt/clock/tls/tlsverify11.so tlsverify.c \
         -L/opt/openssl-1.1/lib -lcrypto -Wl,-rpath,/opt/openssl-1.1/lib \
     && gcc -O2 -o /opt/clock/bin/tlscopies tlscopies.c -ldl \
-    && javac -d /opt/clock/java UWait.java && chmod 755 marker.sh
+    && javac -d /opt/clock/java UWait.java FileTimes.java && chmod 755 marker.sh filetimes.sh
 COPY harness.py /opt/clock/harness.py

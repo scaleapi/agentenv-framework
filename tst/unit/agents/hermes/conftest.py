@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tst.unit.agents.hermes.agent import a2a_server, hermes_bridge
+from tst.unit.agents.hermes.agent import a2a_server, file_times, hermes_bridge
 
 FAKE_HERMES = os.path.join(os.path.dirname(__file__), "fake_hermes.py")
 # What the fake launcher's Python runs with -I -c, as Hermes' runs its bootstrap: fake_hermes.py, with the launcher's
@@ -68,6 +68,7 @@ def folders(monkeypatch, tmp_path):
     monkeypatch.setattr(a2a_server, "INPUTS_DIR", workspace / "inputs")
     monkeypatch.setattr(a2a_server, "SKILLS_DIR", tmp_path / "skills")
     monkeypatch.setattr(hermes_bridge, "HERMES_ROOT", tmp_path / "hermes")
+    monkeypatch.setattr(a2a_server, "FILE_TIMES_RECORD", tmp_path / "hermes" / file_times.RECORD_NAME)
     return workspace
 
 
