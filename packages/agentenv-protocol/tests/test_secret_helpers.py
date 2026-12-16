@@ -20,3 +20,7 @@ def test_a_url_carries_its_password_and_credential_like_query_values_in_the_open
     url = "https://u:pw%21word@h.test/v1/agentenv-framework-long-path?X-Amz-Signature=ab%2Fcd&page=2&token=t1"
     assert sorted(set(url_credentials(url))) == sorted({"ab/cd", "ab%2Fcd", "t1", "pw%21word"})
     assert url_credentials("https://github.com/scaleapi/agentenv-framework/pull/1091") == []
+
+
+def test_a_url_urlsplit_cannot_read_gives_its_query_credentials():
+    assert url_credentials("https://h[x.test/p?api_key=k-0123456789&page=2#f") == ["k-0123456789", "k-0123456789"]

@@ -253,16 +253,24 @@ def _url_secrets(url: str) -> list[str]:
 
 def url_credentials(url: str) -> list[str]:
     """The credentials any URL carries in the open: its password and its credential-like query values. Not the
-    token-like path segments ``_url_secrets`` reads from a grant's URL, which another URL's path rarely is."""
-    parts = urlsplit(url)
-    return [*_query_values(url), *([parts.password] if parts.password else [])]
+    token-like path segments ``_url_secrets`` reads from a grant's URL, which another URL's path rarely is. Of a URL
+    ``urlsplit`` can't read, as one whose host holds a stray bracket, its query's alone."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return _credential_values(url.partition("?")[2].partition("#")[0])
+    return [*_credential_values(parts.query), *([parts.password] if parts.password else [])]
 
 
 def _query_values(url: str) -> list[str]:
     """The values of a URL's credential-like query parameters (a signature, a credential, a token, a key), decoded and
     as the URL writes them, whose own percent-encoding is what a copy of the URL inside another URL's query holds."""
+    return _credential_values(urlsplit(url).query)
+
+
+def _credential_values(query: str) -> list[str]:
     values: list[str] = []
-    for pair in urlsplit(url).query.split("&"):
+    for pair in query.split("&"):
         name, _, written = pair.partition("=")
         if written and _names_credential(unquote_plus(name)):
             values += [unquote_plus(written), written]

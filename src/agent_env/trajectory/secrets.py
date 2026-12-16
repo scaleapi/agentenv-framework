@@ -25,8 +25,9 @@ T = TypeVar("T")
 RUN_SECRET = "run-secret"
 #: The rule a URL's password or credential-like query value is counted under (``url_credentials``).
 URL_CREDENTIAL = "url-credential"
-#: A URL in text: a scheme, ``://``, and what follows up to a space, a quote or an angle bracket.
-_URL = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>\\]+")
+#: A URL in text: a scheme, ``://``, and what follows up to a space, a quote or an angle bracket. Matched from every
+#: place a scheme starts, so a URL inside another URL's text is read as one of its own.
+_URL = re.compile(r"\b(?=([A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>\\]+))")
 #: Credentials told by their shape alone: by a prefix their issuer reserves for them, or by the header or scheme that
 #: carries them, whose credential alone (the group, which holds a digit, as a token does and a word doesn't) is
 #: redacted. Ordinary text rarely matches.
@@ -70,18 +71,19 @@ class Redactor:
     def _text(self, text: str) -> str:
         if self._known is not None:
             text = self._known.sub(lambda match: self._redacted(RUN_SECRET, match), text)
-        text = _URL.sub(self._url, text)
+        text = self._urls(text)
         for rule, shape in CREDENTIAL_SHAPES.items():
             text = shape.sub(lambda match, rule=rule: self._redacted(rule, match), text)
         return text
 
-    def _url(self, match: re.Match[str]) -> str:
-        url = match.group(0)
-        for value in sorted({value for value in url_credentials(url) if len(value) >= MIN_SECRET_LENGTH},
-                            key=len, reverse=True):
-            self.counts[URL_CREDENTIAL] += url.count(value)
-            url = url.replace(value, f"[redacted:{len(value)}]")
-        return url
+    def _urls(self, text: str) -> str:
+        """``text`` with the credentials each URL in it carries redacted wherever they occur."""
+        found = {value for match in _URL.finditer(text) for value in url_credentials(match.group(1))
+                 if len(value) >= MIN_SECRET_LENGTH}
+        for value in sorted(found, key=len, reverse=True):
+            self.counts[URL_CREDENTIAL] += text.count(value)
+            text = text.replace(value, f"[redacted:{len(value)}]")
+        return text
 
     def _redacted(self, rule: str, match: re.Match[str]) -> str:
         """The match with its credential redacted: the shape's group where it has one, else the whole match."""

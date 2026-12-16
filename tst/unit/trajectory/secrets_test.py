@@ -148,3 +148,16 @@ def test_nothing_configured_is_no_warning(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         assert run_secrets({}) == []
     assert not caplog.text
+
+
+def test_a_url_inside_another_urls_text_has_its_credentials_redacted_too():
+    text = "see https://ex(https://admin:p4Ssw0rd-inner@db.test:5432/app)ample.com/ now"
+    result = Redactor().redact(text)
+    assert "p4Ssw0rd-inner" not in result and "https://ex(https://admin:[redacted:14]@db.test" in result
+
+
+def test_a_url_urlsplit_cannot_read_still_has_its_query_credentials_redacted():
+    redactor = Redactor(["host-secret-value"])
+    result = redactor.redact("GET https://a.host-secret-value.test/x?token=tok-0123456789 done")
+    assert "tok-0123456789" not in result and "host-secret-value" not in result
+    assert redactor.counts == {RUN_SECRET: 1, URL_CREDENTIAL: 1}
