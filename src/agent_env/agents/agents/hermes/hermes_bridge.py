@@ -39,7 +39,7 @@ from pydantic import model_validator
 
 from agent_egress import clock_armed, egress_env
 from hermes_kit import in_thread_to_its_end
-from patch_hermes import CLAUDE_BINDING_BETA, CLAUDE_PROXY_HOST_ENV, GEMINI_PROXY_BASE_ENV
+from patch_hermes import CLAUDE_BINDING_BETA, CLAUDE_BINDING_ENV, CLAUDE_PROXY_HOST_ENV, GEMINI_PROXY_BASE_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -171,20 +171,22 @@ def withheld(name: str) -> bool:
 
 def cli_env(environ: Mapping[str, str], home: Path, *, events_fd: int | None = None,
             mcp_servers: dict[str, dict] | None = None, record_media: bool = False,
-            armed: bool = False, claude_proxy_host: str | None = None,
+            armed: bool = False, claude_proxy_host: str | None = None, claude_binding: bool = False,
             gemini_proxy_base: str | None = None) -> dict[str, str]:
     """The turn's process's environment: this process's without its credentials (``withheld``), with the context's
     profile as Hermes' home, the event pipe's descriptor for the plugin, and whether it keeps a result's image bytes. On
     an armed clock (``armed``) it adds the real-time marker for Hermes (``cli_command``) and the egress proxy
     (``egress_env``) for the model endpoint, the turn's MCP servers and what Hermes' commands reach. With
-    ``claude_proxy_host``, Hermes takes that host as a Claude platform, and with ``gemini_proxy_base`` that endpoint as
-    Gemini's own API (patch_hermes.py); it takes neither otherwise.
+    ``claude_proxy_host``, Hermes takes that host as a Claude platform, with ``claude_binding`` binds Claude's thinking
+    blocks to their conversation, and with ``gemini_proxy_base`` takes that endpoint as Gemini's own API
+    (patch_hermes.py); it does none of these otherwise.
 
     Every command Hermes runs gets its environment from this one, whichever of Hermes' own scrubs it goes through, and
     those go by name: none names LITELLM_API_KEY. A credential kept out of it reaches none of them."""
     env = {name: value for name, value in environ.items() if not withheld(name)}
     env["HERMES_HOME"] = str(home)
-    for name, value in ((CLAUDE_PROXY_HOST_ENV, claude_proxy_host), (GEMINI_PROXY_BASE_ENV, gemini_proxy_base)):
+    for name, value in ((CLAUDE_PROXY_HOST_ENV, claude_proxy_host), (CLAUDE_BINDING_ENV, "1" if claude_binding else None),
+                        (GEMINI_PROXY_BASE_ENV, gemini_proxy_base)):
         env.pop(name, None)
         if value:
             env[name] = value
@@ -407,6 +409,12 @@ def turn_effort(model: str, effort: str | None, transport_name: str) -> str | No
 _SMIG_TAGS_HEADER = "x-smig-tags"
 
 
+def claude_passthrough(provider: Mapping[str, str]) -> bool:
+    """Whether a turn's provider sends Claude to the proxy's Anthropic passthrough (``provider_api``): the one route the
+    turn gets the thinking-binding beta on (``tuned_headers``), and so the one whose thinking blocks Hermes binds."""
+    return provider.get("transport") == "anthropic_messages" and str(provider.get("api", "")).endswith("/anthropic")
+
+
 def tuned_headers(headers: Mapping[str, str], *, claude_passthrough: bool) -> dict[str, str]:
     """A Hermes tuned turn's provider headers: ``headers``, with the run's tags (x-litellm-tags) in x-smig-tags too,
     which the model gateway behind the proxy reads, and on Claude's passthrough (``provider_api``) Anthropic's
@@ -448,7 +456,7 @@ def build_config(
     if environ.get("LITELLM_API_KEY"):
         provider["api_key"] = environ["LITELLM_API_KEY"]
     if native_transports:
-        headers = tuned_headers(headers, claude_passthrough=api.endswith("/anthropic"))
+        headers = tuned_headers(headers, claude_passthrough=claude_passthrough(provider))
     if headers:
         provider["extra_headers"] = dict(headers)
     config: dict = {
@@ -663,6 +671,7 @@ async def run_hermes(
                 cwd=workspace,
                 env=cli_env(os.environ, home, events_fd=write_end, mcp_servers=mcp_servers, record_media=record_media,
                             armed=armed, claude_proxy_host=claude_proxy_host,
+                            claude_binding=claude_passthrough(provider),
                             gemini_proxy_base=gemini_proxy_base),
                 pass_fds=(write_end,),
                 start_new_session=True,

@@ -4,9 +4,10 @@ variable the bridge sets for that turn (``native_transports``), so Hermes as shi
 - Claude. Hermes' check for a cloud platform that serves Claude under Anthropic's own thinking signatures (Bedrock,
   Vertex AI, Azure AI Foundry) also takes the model proxy whose host the bridge names in ``CLAUDE_PROXY_HOST_ENV``. The
   proxy relays Claude's signed thinking unchanged, as those platforms do; on any other host Hermes' Anthropic transport
-  strips the thinking from earlier calls as an unknown relay's (``agent/anthropic_thinking_policy.py``). On the same
-  turn each thinking block is bound to the conversation before it (``thinking.block_binding``, prefix mismatch: drop
-  the block), as the neutral harness sends Claude, with the beta header the bridge adds.
+  strips the thinking from earlier calls as an unknown relay's (``agent/anthropic_thinking_policy.py``). On a turn
+  sent to the proxy's Anthropic passthrough, which the bridge marks with ``CLAUDE_BINDING_ENV`` as it adds the beta
+  header ``CLAUDE_BINDING_BETA``, each thinking block is also bound to the conversation before it
+  (``thinking.block_binding``, prefix mismatch: drop the block), as the neutral harness sends Claude.
 - Gemini. Hermes' native Gemini client (``agent/gemini_native_adapter.py``: generateContent, thought signatures kept on
   the parts they came on) serves only Google's own hosts, and only for its Gemini providers; it also serves the proxy's
   Gemini passthrough the bridge names in ``GEMINI_PROXY_BASE_ENV``, for the turn's calls and its auxiliary ones (its
@@ -30,6 +31,9 @@ PATCH_HERMES_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
 CLAUDE_PROXY_HOST_ENV = "AGENTENV_HERMES_CLAUDE_PROXY_HOST"
 # The proxy's Gemini passthrough (``<proxy>/gemini/v1beta``), in the environment of a Hermes tuned Gemini turn.
 GEMINI_PROXY_BASE_ENV = "AGENTENV_HERMES_GEMINI_PROXY_BASE"
+# Set ("1") for a Hermes tuned Claude turn on the proxy's Anthropic passthrough, the one route the bridge sends the beta
+# on: thinking.block_binding goes only where its beta goes.
+CLAUDE_BINDING_ENV = "AGENTENV_HERMES_CLAUDE_BLOCK_BINDING"
 # Anthropic's thinking-binding control: the beta header a request with ``thinking.block_binding`` carries.
 CLAUDE_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 
@@ -60,12 +64,13 @@ def _is_agentenv_claude_proxy(base_url: str | None) -> bool:
 _THINKING_KWARGS_DEF = ("def _thinking_kwargs(reasoning_config: dict[str, Any], model: str, effective_max_tokens: int) "
                         "-> dict[str, Any]:\n")
 _BLOCK_BINDING = f'''def _agentenv_block_binding() -> dict[str, Any]:
-    """agent-env: on a Hermes tuned Claude turn (the bridge names the proxy's host in {CLAUDE_PROXY_HOST_ENV}) each
-    thinking block is bound to the conversation before it, and dropped rather than refused when it goes back on a
-    changed history (the bridge sends the beta header, {CLAUDE_BINDING_BETA}); nothing otherwise."""
+    """agent-env: on a Hermes tuned Claude turn on the proxy's Anthropic passthrough (the bridge sets
+    {CLAUDE_BINDING_ENV} as it sends the beta header, {CLAUDE_BINDING_BETA}) each thinking block is bound to the
+    conversation before it, and dropped rather than refused when it goes back on a changed history; nothing otherwise,
+    the binding being a beta field no other route gets the beta for."""
     import os
 
-    if os.environ.get("{CLAUDE_PROXY_HOST_ENV}", "").strip():
+    if os.environ.get("{CLAUDE_BINDING_ENV}") == "1":
         return {{"block_binding": {{"prefix_mismatch_behavior": "drop_block"}}}}
     return {{}}
 

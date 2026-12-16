@@ -338,10 +338,12 @@ async def test_only_a_tuned_claude_or_gemini_turn_names_its_passthrough_to_herme
     # Set in the server's environment, as a registration might: no turn but a tuned Claude or Gemini one passes on its own.
     monkeypatch.setenv(patch_hermes.CLAUDE_PROXY_HOST_ENV, "stale.example")
     monkeypatch.setenv(patch_hermes.GEMINI_PROXY_BASE_ENV, "https://stale.example/gemini/v1beta")
+    monkeypatch.setenv(patch_hermes.CLAUDE_BINDING_ENV, "1")
     host = urlparse(PROXY).hostname
 
     seen = {}
     for label, model, tuned in [("tuned claude", "anthropic/claude-opus-4-7", True),
+                                ("tuned bedrock claude", "bedrock/us.anthropic.claude-haiku-5-5", True),
                                 ("tuned gemini", "gemini-4-neon", True),
                                 ("tuned gpt", "openai/gpt-6.2-astra", True),
                                 ("shipped claude", "anthropic/claude-opus-4-7", False),
@@ -349,13 +351,27 @@ async def test_only_a_tuned_claude_or_gemini_turn_names_its_passthrough_to_herme
         config, ran = await _turn(fake_hermes, folders, model, native_transports=tuned)
         provider = config["providers"]["litellm"]
         seen[label] = (provider["transport"], provider["api"], ran["env"][patch_hermes.CLAUDE_PROXY_HOST_ENV],
-                       ran["env"][patch_hermes.GEMINI_PROXY_BASE_ENV])
+                       ran["env"][patch_hermes.CLAUDE_BINDING_ENV], ran["env"][patch_hermes.GEMINI_PROXY_BASE_ENV])
 
-    assert seen == {"tuned claude": ("anthropic_messages", f"{PROXY}/anthropic", host, None),
-                    "tuned gemini": ("chat_completions", f"{PROXY}/gemini/v1beta", None, f"{PROXY}/gemini/v1beta"),
-                    "tuned gpt": ("codex_responses", f"{PROXY}/v1", None, None),
-                    "shipped claude": ("chat_completions", f"{PROXY}/v1", None, None),
-                    "shipped gemini": ("chat_completions", f"{PROXY}/v1", None, None)}
+    # Claude off the passthrough keeps its thinking on the proxy but gets no binding: no beta goes with it there.
+    assert seen == {"tuned claude": ("anthropic_messages", f"{PROXY}/anthropic", host, "1", None),
+                    "tuned bedrock claude": ("anthropic_messages", f"{PROXY}/v1", host, None, None),
+                    "tuned gemini": ("chat_completions", f"{PROXY}/gemini/v1beta", None, None, f"{PROXY}/gemini/v1beta"),
+                    "tuned gpt": ("codex_responses", f"{PROXY}/v1", None, None, None),
+                    "shipped claude": ("chat_completions", f"{PROXY}/v1", None, None, None),
+                    "shipped gemini": ("chat_completions", f"{PROXY}/v1", None, None, None)}
+
+
+@pytest.mark.parametrize("model, on_passthrough", [
+    ("claude-opus-5-5", True), ("claude-sonnet-5-5", True), ("anthropic/claude-opus-4-7", True),
+    ("bedrock/us.anthropic.claude-haiku-5-5", False), ("vertex_ai/claude-opus-5-5", False),
+    ("anthropic/eu.claude-opus-5-5", False)])
+@pytest.mark.parametrize("native", [False, True])
+def test_claudes_thinking_is_bound_exactly_where_the_binding_beta_goes(model, on_passthrough, native):
+    provider = _config(model, False, native_transports=native)["providers"]["litellm"]
+    beta = (provider.get("extra_headers") or {}).get("anthropic-beta") == patch_hermes.CLAUDE_BINDING_BETA
+
+    assert hermes_bridge.claude_passthrough(provider) is beta is (native and on_passthrough)
 
 
 def _platform_check(environ_host: str | None, monkeypatch) -> types.ModuleType:
@@ -399,22 +415,26 @@ def _edited(name: str, text: str, monkeypatch, env: dict[str, str | None], count
     return module
 
 
-def _thinking(monkeypatch, host: str | None) -> types.ModuleType:
+def _thinking(monkeypatch, host: str | None, binding: str | None) -> types.ModuleType:
     text = ("from typing import Any\n\n\n" + patch_hermes._THINKING_KWARGS_DEF
             + "    adaptive_effort = reasoning_config['effort']\n    if adaptive_effort:\n" + patch_hermes._ADAPTIVE_RETURN
             + "    return {}\n")
-    return _edited("agent/anthropic_adapter.py", text, monkeypatch, {patch_hermes.CLAUDE_PROXY_HOST_ENV: host})
+    return _edited("agent/anthropic_adapter.py", text, monkeypatch,
+                   {patch_hermes.CLAUDE_PROXY_HOST_ENV: host, patch_hermes.CLAUDE_BINDING_ENV: binding})
 
 
-def test_a_tuned_claude_turn_binds_each_thinking_block_to_its_conversation_and_hermes_as_shipped_doesnt(monkeypatch):
+def test_only_a_tuned_claude_turn_on_the_passthrough_binds_each_thinking_block_to_its_conversation(monkeypatch):
     adaptive = {"type": "adaptive", "display": "summarized"}
     binding = {"block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+    host = "litellm-proxy.ml.scale.com"
 
-    assert _thinking(monkeypatch, None)._thinking_kwargs({"effort": "max"}, "claude-opus-5-5", 128_000) == {
-        "thinking": adaptive, "output_config": {"effort": "max"}}
-    assert _thinking(monkeypatch, "litellm-proxy.ml.scale.com")._thinking_kwargs(
-        {"effort": "max"}, "claude-opus-5-5", 128_000) == {"thinking": {**adaptive, **binding},
-                                                           "output_config": {"effort": "max"}}
+    def sent(host, bound):
+        return _thinking(monkeypatch, host, bound)._thinking_kwargs({"effort": "max"}, "claude-opus-5-5", 128_000)
+
+    assert sent(None, None) == {"thinking": adaptive, "output_config": {"effort": "max"}}
+    # A tuned Claude turn off the passthrough (Bedrock, Vertex AI on /v1): the proxy's host, no binding.
+    assert sent(host, None) == {"thinking": adaptive, "output_config": {"effort": "max"}}
+    assert sent(host, "1") == {"thinking": {**adaptive, **binding}, "output_config": {"effort": "max"}}
 
 
 GEMINI_BASE = f"{PROXY}/gemini/v1beta"
