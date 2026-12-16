@@ -153,7 +153,7 @@ def all_local(monkeypatch, tmp_path):
 def _build_server_image(tag: str, port: int) -> None:
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "Dockerfile").write_text(
-            f'FROM python:3.12-slim\nCMD ["python", "-m", "http.server", "{port}"]\n'
+            f'FROM mirror.gcr.io/library/python:3.12-slim\nCMD ["python", "-m", "http.server", "{port}"]\n'
         )
         result = _docker("build", "-t", tag, str(d))
         if result.returncode != 0:

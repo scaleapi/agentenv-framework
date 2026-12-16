@@ -126,7 +126,7 @@ async def test_a_container_mode_deploy_sandbox(local_registry):
     with tempfile.TemporaryDirectory() as d:
         # A non-root image user and a root-only probe dir: the steps only reach the loaded files as root.
         (Path(d) / "Dockerfile").write_text(
-            f"FROM python:3.12-slim\nRUN mkdir -m 700 {probe_dir}\nUSER nobody\n"
+            f"FROM mirror.gcr.io/library/python:3.12-slim\nRUN mkdir -m 700 {probe_dir}\nUSER nobody\n"
             f'CMD ["python", "-m", "http.server", "{port}"]\n'
         )
         built = _docker("build", "-t", f"files-local-box-{suffix}", d)
