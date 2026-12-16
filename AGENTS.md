@@ -457,6 +457,11 @@ orchestrators call it the same way. What callers rely on:
   `record_usage()`, which merges any finished entries into the ledger alone, so an embedder can record usage of its own
   under a role it names. `executor` is no `[model.roles]` key; `summarize` lists it after the solver, user simulator and
   judge, and any other role after that.
+- A prompt step that gives up on an agent whose sandbox stopped answering (`AgentUnreachableError`) before the agent
+  heard its cancel keeps that agent task on the instance (`unended_agent_tasks`, `task_step/unended_agent_tasks.py`),
+  since no runner carries a failed try's context into the next. The step's next try cancels it before sending, and
+  while that agent still can't be reached it fails without sending. A re-register keeps it; a runner that writes the
+  instance some other way loses it, and its retries may run beside the turn they gave up on.
 - The runner writes its run identifier to `context.metadata["workflow_id"]` before calling `run()`;
   core stores it opaquely with the instance.
 - Each step runs under `protocol_v1.authorized` for the deployed envs in its context: a protocol-client

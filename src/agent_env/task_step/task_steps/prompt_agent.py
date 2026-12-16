@@ -48,6 +48,7 @@ from agent_env.task_step.context import (
     TurnTrajectory,
 )
 from agent_env.task_step.usage import StepUsage
+from agent_env.task_step import unended_agent_tasks
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import RetryConfig, StepRole, TaskStep, TaskStepDependency
@@ -583,6 +584,7 @@ class PromptAgentTaskStep(TaskStep):
         if agent is None:
             raise StepContextError(f"Agent with name '{self.agent_name}' not found in context.deployed_agents")
         target_url = agent.a2a_url or agent.api_url
+        await unended_agent_tasks.end(context.instance_id, self.id, self.agent_name, target_url, agent.sandbox_id)
         user_sim = next((a for a in context.deployed_agents if a.agent_name == self.user_agent_name), None)
         # A user deployed by deploy_user_sim_agent answers always_on's reads, so the user side reads it that way.
         built_in = self._built_in_user_sim(context)
@@ -885,8 +887,11 @@ class PromptAgentTaskStep(TaskStep):
                                 "nothing was sent to the agent") from None
                         logger.info(f"Conversation {conversation_id} was closed before turn {turn+1}; ending multi-turn")
                         break
-                    except (TimeoutError, asyncio.CancelledError):
+                    except (TimeoutError, asyncio.CancelledError) as e:
                         usage.cut_off(ModelRole.SOLVER)
+                        if isinstance(e, protocol.AgentUnreachableError):
+                            await unended_agent_tasks.remember(context.instance_id, self.id, self.agent_name,
+                                                               target_url, e)
                         raise
                     usage.turn(ModelRole.SOLVER, agent_turn.reply)
                     sent_task_id, status_msg, final_terminal = agent_turn.task_id, agent_turn.message, agent_turn.reply
