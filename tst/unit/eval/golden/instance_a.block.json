@@ -105,6 +105,14 @@
  },
  "grades": [
   {
+   "counts": {
+    "failed": 0,
+    "invalid_score": 0,
+    "runs_without_grade": 0,
+    "skipped": 0,
+    "values": 144,
+    "zero_after_agent_failure": 1
+   },
    "grade": "resolved",
    "mean": {
     "basis": "tasks",
@@ -191,6 +199,14 @@
    "tasks": 49
   },
   {
+   "counts": {
+    "failed": 0,
+    "invalid_score": 0,
+    "runs_without_grade": 0,
+    "skipped": 0,
+    "values": 144,
+    "zero_after_agent_failure": 0
+   },
    "grade": "user-check",
    "mean": {
     "basis": "tasks",
@@ -278,6 +294,14 @@
   }
  ],
  "headline": {
+  "counts": {
+   "failed": 0,
+   "invalid_score": 0,
+   "runs_without_grade": 0,
+   "skipped": 0,
+   "values": 144,
+   "zero_after_agent_failure": 1
+  },
   "grade": "resolved",
   "mean": {
    "basis": "tasks",
@@ -368,6 +392,7 @@
  "partial": false,
  "per_task": [
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.833333333333,
    "passed": 2,
@@ -375,6 +400,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.416666666667,
    "passed": 0,
@@ -382,6 +408,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.583333333333,
    "passed": 0,
@@ -389,6 +416,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.583333333333,
    "passed": 0,
@@ -396,6 +424,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.833333333333,
    "passed": 2,
@@ -403,6 +432,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.083333333333,
    "passed": 0,
@@ -410,6 +440,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.5,
    "passed": 1,
@@ -417,6 +448,7 @@
    "version": 4
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 2,
@@ -424,6 +456,7 @@
    "version": 4
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.833333333333,
    "passed": 2,
@@ -431,6 +464,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.75,
    "passed": 2,
@@ -438,6 +472,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.333333333333,
    "passed": 0,
@@ -445,6 +480,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 1.0,
    "passed": 3,
@@ -452,6 +488,7 @@
    "version": 4
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.833333333333,
    "passed": 1,
@@ -459,6 +496,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.416666666667,
    "passed": 1,
@@ -466,6 +504,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 2,
@@ -473,6 +512,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.75,
    "passed": 2,
@@ -480,6 +520,7 @@
    "version": 4
   },
   {
+   "grade": "resolved",
    "graded": 2,
    "mean": 0.25,
    "passed": 0,
@@ -487,6 +528,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.416666666667,
    "passed": 0,
@@ -494,6 +536,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.75,
    "passed": 2,
@@ -501,6 +544,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.583333333333,
    "passed": 1,
@@ -508,6 +552,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 1.0,
    "passed": 3,
@@ -515,6 +560,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 1,
@@ -522,6 +568,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.416666666667,
    "passed": 1,
@@ -529,6 +576,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.916666666667,
    "passed": 2,
@@ -536,6 +584,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.5,
    "passed": 0,
@@ -543,6 +592,7 @@
    "version": 4
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 1,
@@ -550,6 +600,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.333333333333,
    "passed": 0,
@@ -557,6 +608,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.416666666667,
    "passed": 0,
@@ -564,6 +616,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 1.0,
    "passed": 3,
@@ -571,6 +624,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 2,
    "mean": 0.75,
    "passed": 0,
@@ -578,6 +632,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 2,
@@ -585,6 +640,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.583333333333,
    "passed": 0,
@@ -592,6 +648,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 1.0,
    "passed": 3,
@@ -599,6 +656,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.916666666667,
    "passed": 2,
@@ -606,6 +664,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 1.0,
    "passed": 3,
@@ -613,6 +672,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.416666666667,
    "passed": 1,
@@ -620,6 +680,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 2,
@@ -627,6 +688,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.75,
    "passed": 1,
@@ -634,6 +696,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 2,
@@ -641,6 +704,7 @@
    "version": 4
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 1.0,
    "passed": 3,
@@ -648,6 +712,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 2,
    "mean": 1.0,
    "passed": 2,
@@ -655,6 +720,7 @@
    "version": 4
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 1,
@@ -662,6 +728,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 0,
@@ -669,6 +736,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.666666666667,
    "passed": 1,
@@ -676,6 +744,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.75,
    "passed": 2,
@@ -683,6 +752,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.916666666667,
    "passed": 2,
@@ -690,6 +760,7 @@
    "version": 1
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 1.0,
    "passed": 3,
@@ -697,6 +768,7 @@
    "version": 3
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.916666666667,
    "passed": 2,
@@ -704,6 +776,7 @@
    "version": 2
   },
   {
+   "grade": "resolved",
    "graded": 3,
    "mean": 0.416666666667,
    "passed": 1,

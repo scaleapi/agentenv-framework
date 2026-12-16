@@ -120,6 +120,14 @@
  },
  "grades": [
   {
+   "counts": {
+    "failed": 0,
+    "invalid_score": 0,
+    "runs_without_grade": 0,
+    "skipped": 0,
+    "values": 18,
+    "zero_after_agent_failure": 0
+   },
    "grade": "check",
    "mean": {
     "basis": "tasks",
@@ -187,6 +195,14 @@
   }
  ],
  "headline": {
+  "counts": {
+   "failed": 0,
+   "invalid_score": 0,
+   "runs_without_grade": 0,
+   "skipped": 0,
+   "values": 18,
+   "zero_after_agent_failure": 0
+  },
   "grade": "check",
   "mean": {
    "basis": "tasks",
@@ -257,6 +273,7 @@
  "partial": false,
  "per_task": [
   {
+   "grade": "check",
    "graded": 2,
    "mean": 0.595,
    "passed": 1,
@@ -264,6 +281,7 @@
    "version": 2
   },
   {
+   "grade": "check",
    "graded": 2,
    "mean": 0.45,
    "passed": 0,
@@ -271,6 +289,7 @@
    "version": 2
   },
   {
+   "grade": "check",
    "graded": 2,
    "mean": 0.615,
    "passed": 0,
@@ -278,6 +297,7 @@
    "version": 2
   },
   {
+   "grade": "check",
    "graded": 2,
    "mean": 0.725,
    "passed": 1,
@@ -285,6 +305,7 @@
    "version": 2
   },
   {
+   "grade": "check",
    "graded": 2,
    "mean": 0.76,
    "passed": 1,
@@ -292,6 +313,7 @@
    "version": 2
   },
   {
+   "grade": "check",
    "graded": 2,
    "mean": 0.67,
    "passed": 1,
@@ -299,6 +321,7 @@
    "version": 2
   },
   {
+   "grade": "check",
    "graded": 2,
    "mean": 0.33,
    "passed": 0,
@@ -306,6 +329,7 @@
    "version": 2
   },
   {
+   "grade": "check",
    "graded": 1,
    "mean": 0.64,
    "passed": 0,
@@ -313,6 +337,7 @@
    "version": 2
   },
   {
+   "grade": "check",
    "graded": 2,
    "mean": 0.73,
    "passed": 1,
@@ -320,6 +345,7 @@
    "version": 2
   },
   {
+   "grade": "check",
    "graded": 1,
    "mean": 0.77,
    "passed": 0,

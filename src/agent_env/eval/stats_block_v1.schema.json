@@ -56,7 +56,7 @@
       }
     },
     "headline": {
-      "description": "The row the eval leads with. Without a single headline it is empty and the grade rows are the results.",
+      "description": "The row the eval leads with: one grade, or each task's own headline when they differ (grade null, each task's in per_task). Its passes are each run's own result unless settings.min_passing_score re-derives them, where a grade row's are that grade's own. Without a single headline the row is empty and the grade rows are the results.",
       "allOf": [
         {
           "$ref": "#/$defs/row_fields"
@@ -171,7 +171,9 @@
             "required": [
               "task_id",
               "version",
-              "why"
+              "reason",
+              "grades",
+              "eligible"
             ],
             "properties": {
               "task_id": {
@@ -180,8 +182,30 @@
               "version": {
                 "$ref": "#/$defs/count"
               },
-              "why": {
-                "type": "string"
+              "reason": {
+                "enum": [
+                  "several_named",
+                  "named_records_no_score",
+                  "named_cannot_be_reward",
+                  "no_reward_grade",
+                  "several_reward_grades",
+                  "lacks_picked_grade"
+                ],
+                "description": "Why the task has no headline (agent_env.eval.headline.HeadlineReason)."
+              },
+              "grades": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The grades the reason names: headline_verifiers' names, the reward-capable grades, or the picked grade."
+              },
+              "eligible": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The task's grades that can be a reward."
               }
             }
           }
@@ -197,6 +221,7 @@
         "required": [
           "task_id",
           "version",
+          "grade",
           "mean",
           "passed",
           "graded"
@@ -207,6 +232,10 @@
           },
           "version": {
             "$ref": "#/$defs/count"
+          },
+          "grade": {
+            "type": "string",
+            "description": "The grade the task leads with."
           },
           "mean": {
             "$ref": "#/$defs/unit"
@@ -553,7 +582,8 @@
         "mean",
         "pass_rate",
         "pass_at_k",
-        "pass_hat_k"
+        "pass_hat_k",
+        "counts"
       ],
       "properties": {
         "grade": {
@@ -561,7 +591,7 @@
             "string",
             "null"
           ],
-          "description": "The grade's step id, or \"headline\" when the tasks lead with different grades."
+          "description": "The grade's step id; null in the headline row when the tasks lead with different grades, or when there is no single headline."
         },
         "recorded_by": {
           "$ref": "#/$defs/count",
@@ -596,6 +626,39 @@
         },
         "pass_hat_k": {
           "$ref": "#/$defs/curve"
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "What each graded run of the row's tasks gave its grade: a value (zeros after an agent failure among them), or none because the grade was skipped, failed, scored outside [0, 1], or wasn't recorded by that run.",
+          "required": [
+            "values",
+            "zero_after_agent_failure",
+            "skipped",
+            "failed",
+            "invalid_score",
+            "runs_without_grade"
+          ],
+          "properties": {
+            "values": {
+              "$ref": "#/$defs/count"
+            },
+            "zero_after_agent_failure": {
+              "$ref": "#/$defs/count"
+            },
+            "skipped": {
+              "$ref": "#/$defs/count"
+            },
+            "failed": {
+              "$ref": "#/$defs/count"
+            },
+            "invalid_score": {
+              "$ref": "#/$defs/count"
+            },
+            "runs_without_grade": {
+              "$ref": "#/$defs/count"
+            }
+          }
         }
       }
     },

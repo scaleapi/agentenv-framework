@@ -1,5 +1,4 @@
 """An eval's stats block (eval.block.stats_block), its schema and its text (eval.render.render_stats)."""
-import dataclasses
 import json
 import math
 import os
@@ -16,21 +15,23 @@ from agent_env.eval.block import (
     DECIMALS,
     PER_TASK,
     SCHEMA,
-    STATS_LABEL,
     StatsOptions,
     is_current,
     stats_block,
 )
-from agent_env.eval.headline import TaskGrades
+from agent_env.eval.headline import HeadlineReason, TaskGrades
 from agent_env.eval.render import render_stats
 from agent_env.eval.stats import (
     STATS_VERSION,
+    Basis,
     GradeStatus,
     GradeValue,
+    Method,
     NoSplit,
     NoSplitReason,
     RunState,
     RunValue,
+    SplitAdvice,
     SplitOf,
     per_task_values,
 )
@@ -163,19 +164,14 @@ def test_settings_carry_no_view_flag_and_a_show_time_override_does():
 
 
 def test_a_stats_version_bump_rebuilds_the_block_from_its_runs_alone(monkeypatch):
-    """A stored v1 block isn't current under v2, and both versions rebuild it from the runs: v2 by its own rules and
-    v1 byte for byte, as a missing summary is rebuilt under its stored version."""
+    """A stored v1 block isn't current once the version moves, and the runs alone rebuild it under the new one."""
     runs, plan, options = load("instance_a")
     stored = json.loads(block_path("instance_a").read_text())
     assert is_current(stored) and STATS_VERSION == 1
-    v1 = block_module._BUILDERS[1]
     monkeypatch.setattr(block_module, "STATS_VERSION", 2)
-    monkeypatch.setitem(block_module._BUILDERS, 2,
-                        lambda *args: dataclasses.replace(v1(*args), stats_version=2))
     assert not is_current(stored)
     rebuilt = stats_block(runs, plan, options).to_dict()
-    assert rebuilt["stats_version"] == 2 and {**rebuilt, "stats_version": 1} == stored
-    assert stats_block(runs, plan, options, version=stored["stats_version"]).to_json() == canonical_json(stored)
+    assert is_current(rebuilt) and rebuilt["stats_version"] == 2 and {**rebuilt, "stats_version": 1} == stored
 
 
 def test_building_and_rendering_a_block_loads_no_judge_verifier_agent_or_environment_code():
@@ -195,12 +191,12 @@ def test_building_and_rendering_a_block_loads_no_judge_verifier_agent_or_environ
         tuple(f"{prefix}." for prefix in forbidden)) or name in forbidden] == []
 
 
-def test_runs_outside_the_plan_an_unknown_version_and_a_threshold_out_of_range_are_refused():
+def test_runs_outside_the_plan_a_task_with_no_version_and_a_threshold_out_of_range_are_refused():
     plan = [TaskGrades("t", 1, {"check": True})]
     with pytest.raises(ValueError, match="1 task\\(s\\) have runs but aren't in the plan: u v1"):
         stats_block(runs_of(TaskGrades("u", 1, {}), 1.0), plan)
-    with pytest.raises(ValueError, match="no stats version 7; this agent-env builds versions \\[1\\]"):
-        stats_block([], plan, version=7)
+    with pytest.raises(ValueError, match="every planned task needs its version; these have none: u"):
+        stats_block([], plan + [TaskGrades("u", None, {"check": True})])
     multi = [TaskGrades("t", 1, {"check": True, "style": True})]
     for threshold in (0, 1.5):
         with pytest.raises(ValueError, match="min_passing_score must be above 0 and at most 1"):
@@ -220,8 +216,8 @@ def test_a_picked_grade_leads_and_coverage_names_the_tasks_without_it():
     runs = runs_of(plan[0], 0.5, 1.0, grade="style") + runs_of(plan[1], 1.0, 1.0)
     record = stats_block(runs, plan, StatsOptions(grade="style")).to_dict()
     assert record["headline"]["single"] and record["coverage"]["headline_tasks"] == 1
-    assert record["coverage"]["without_headline"] == [{"task_id": "b", "version": 2,
-                                                       "why": "has no grade named 'style'"}]
+    assert record["coverage"]["without_headline"] == [{"task_id": "b", "version": 2, "reason": "lacks_picked_grade",
+                                                       "grades": ["style"], "eligible": ["check"]}]
     lines = render_stats(record)
     assert lines[0] == "Headline: style, picked with --grade (min passing score 1.0), 1 task"
     assert "Coverage: 2 of 2 tasks graded; headline for 1 of 2 tasks" in lines
@@ -267,10 +263,19 @@ def test_every_interval_in_the_schema_is_its_bounds():
     assert not [name for name in names(schema) if any(word in name for word in ("half", "width", "ci", "margin"))]
 
 
-def test_the_schema_is_a_valid_2020_12_schema_beside_the_module_and_the_label_names_its_version():
-    jsonschema.Draft202012Validator.check_schema(json.loads(SCHEMA.read_text()))
-    assert SCHEMA.parent == block_module.SCHEMA.parent and SCHEMA.name == "stats_block_v1.schema.json"
-    assert STATS_LABEL == "stats v1, tasks independent"
+def test_the_schemas_enums_are_the_codes_enums():
+    """The schema names each enum's values by hand; they are the StrEnums' own, so a new value fails here first."""
+    schema = json.loads(SCHEMA.read_text())
+    defs = schema["$defs"]
+    split, no_split = (branch["properties"] for branch in defs["split"]["oneOf"])
+    reason = schema["properties"]["coverage"]["properties"]["without_headline"]["items"]["properties"]["reason"]
+    for listed, enum in ((defs["estimate_fields"]["properties"]["method"]["enum"], Method),
+                         (defs["estimate_fields"]["properties"]["basis"]["enum"], Basis),
+                         (split["advice"]["enum"], SplitAdvice), (split["of"]["enum"], SplitOf),
+                         (no_split["reason"]["enum"], NoSplitReason), (no_split["of"]["enum"], SplitOf),
+                         (reason["enum"], HeadlineReason)):
+        assert listed == [str(value) for value in enum], enum
+    assert list(defs["row_fields"]["properties"]["counts"]["required"]) == list(block_module.ROW_COUNTS)
 
 
 def test_the_text_shows_as_many_of_the_lowest_tasks_as_asked_and_none_for_zero():
@@ -283,3 +288,66 @@ def test_the_text_shows_as_many_of_the_lowest_tasks_as_asked_and_none_for_zero()
     assert render_stats(record, lowest=99)[-1].split()[0] == "b-10" and "more)" not in render_stats(record, lowest=99)[-1]
     with pytest.raises(ValueError, match="lowest must be 0 or more, got -1"):
         render_stats(record, lowest=-1)
+
+
+def test_a_whole_number_threshold_gives_the_bytes_its_float_does_in_any_run_order():
+    plan = [TaskGrades("t", 1, {"check": True})]
+    runs = runs_of(plan[0], 1.0, 0.5)
+    assert (stats_block(runs, plan, StatsOptions(min_passing_score=1)).to_json()
+            == stats_block(runs, plan, StatsOptions(min_passing_score=1.0)).to_json())
+    mixed = [RunValue("t", 1, RunState.GRADED, {"check": GradeValue(GradeStatus.GRADED, 1.0, True, threshold)})
+             for threshold in (1, 1.0)]
+    record = stats_block(mixed, plan).to_dict()
+    assert stats_block(mixed[::-1], plan).to_json() == canonical_json(record)
+    assert isinstance(record["headline"]["min_passing_score"], float)
+
+
+def test_each_rows_counts_say_what_every_graded_run_of_its_tasks_gave_its_grade():
+    plan = [TaskGrades("t", 1, {"check": True, "style": True}, ("check",))]
+    grades = ({"check": GradeValue(GradeStatus.GRADED, 0.5), "style": GradeValue(GradeStatus.FAILED)},
+              {"check": GradeValue(GradeStatus.FAILED)},
+              {"check": GradeValue(GradeStatus.SKIPPED)},
+              {"check": GradeValue(GradeStatus.GRADED, 1.5)},
+              {"style": GradeValue(GradeStatus.GRADED, 1.0, True)})
+    runs = [RunValue("t", 1, RunState.GRADED, g) for g in grades]
+    runs.append(RunValue("t", 1, RunState.GRADED, {"check": GradeValue(GradeStatus.SKIPPED)}, agent_failed=True))
+    runs.append(RunValue("t", 1, RunState.UNGRADED, cause="task_error"))
+    record = stats_block(runs, plan).to_dict()
+    assert record["headline"]["counts"] == {"values": 2, "zero_after_agent_failure": 1, "skipped": 1, "failed": 1,
+                                            "invalid_score": 1, "runs_without_grade": 1}
+    assert sum(record["headline"]["counts"].values()) - 1 == record["runs"]["graded"] == 6
+    style = next(row for row in record["grades"] if row["grade"] == "style")
+    assert (style["counts"]["failed"], style["counts"]["values"], style["counts"]["runs_without_grade"]) == (1, 1, 4)
+
+
+def test_tasks_leading_with_different_grades_give_no_one_name_and_each_task_says_its_own():
+    plan = [TaskGrades("a", 1, {"check": True}), TaskGrades("b", 1, {"tests": True}),
+            TaskGrades("c", 1, {"headline": True})]
+    runs = runs_of(plan[0], 1.0) + runs_of(plan[1], 0.5, grade="tests") + runs_of(plan[2], 0.0, grade="headline")
+    record = stats_block(runs, plan).to_dict()
+    assert record["headline"]["single"] and record["headline"]["grade"] is None
+    assert [(t["task_id"], t["grade"]) for t in record["per_task"]] == [("a", "check"), ("b", "tests"), ("c", "headline")]
+    assert render_stats(record)[0] == "Headline: each task's headline (min passing score 1.0), 3 tasks"
+    named = stats_block(runs_of(plan[2], 0.0, grade="headline"), plan[2:]).to_dict()
+    assert named["headline"]["grade"] == "headline" and render_stats(named)[0].startswith("Headline: headline (")
+
+
+def test_a_reason_is_stored_as_its_code_and_worded_only_by_the_text():
+    plan = [TaskGrades("a", 1, {"check": True, "style": True}), TaskGrades("b", 1, {"check": False}, ("check",))]
+    record = stats_block([], plan).to_dict()
+    assert [(w["reason"], w["grades"], w["eligible"]) for w in record["coverage"]["without_headline"]] == [
+        ("several_reward_grades", ["check", "style"], ["check", "style"]), ("named_cannot_be_reward", ["check"], [])]
+    lines = render_stats(record)
+    assert lines[lines.index("Without a headline:") + 1:] == [
+        "  b: names 'check' in headline_verifiers, a score that checks the run and can't be its reward; add a "
+        "verifier that grades the agent",
+        "  a: records a score at each of check, style; name its headline in headline_verifiers"]
+
+
+def test_the_text_refuses_a_version_it_doesnt_read_and_says_when_no_task_records_a_score():
+    record = json.loads(block_path("single_task").read_text())
+    with pytest.raises(ValueError, match="this agent-env renders stats version 1, not 2"):
+        render_stats({**record, "stats_version": 2})
+    empty = stats_block([RunValue("t", 1, RunState.GRADED)], [TaskGrades("t", 1, {})]).to_dict()
+    VALIDATOR.validate(empty)
+    assert render_stats(empty)[0] == "No task records a score, so there is no headline (1 tasks)."

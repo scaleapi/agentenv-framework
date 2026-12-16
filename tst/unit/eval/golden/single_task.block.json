@@ -100,6 +100,14 @@
  },
  "grades": [
   {
+   "counts": {
+    "failed": 0,
+    "invalid_score": 0,
+    "runs_without_grade": 0,
+    "skipped": 0,
+    "values": 5,
+    "zero_after_agent_failure": 0
+   },
    "grade": "tests",
    "mean": {
     "basis": "runs",
@@ -227,6 +235,14 @@
   }
  ],
  "headline": {
+  "counts": {
+   "failed": 0,
+   "invalid_score": 0,
+   "runs_without_grade": 0,
+   "skipped": 0,
+   "values": 5,
+   "zero_after_agent_failure": 0
+  },
   "grade": "tests",
   "mean": {
    "basis": "runs",
@@ -357,6 +373,7 @@
  "partial": false,
  "per_task": [
   {
+   "grade": "tests",
    "graded": 5,
    "mean": 0.86,
    "passed": 2,

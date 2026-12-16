@@ -14,64 +14,160 @@
   "total_tasks": 12,
   "without_headline": [
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-01",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-02",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-03",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-04",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-05",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-06",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-07",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-08",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-09",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-10",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    },
    {
+    "eligible": [
+     "correct",
+     "style"
+    ],
+    "grades": [
+     "correct",
+     "style"
+    ],
+    "reason": "several_reward_grades",
     "task_id": "qa-11",
-    "version": 1,
-    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+    "version": 1
    }
   ]
  },
  "grades": [
   {
+   "counts": {
+    "failed": 0,
+    "invalid_score": 0,
+    "runs_without_grade": 0,
+    "skipped": 0,
+    "values": 24,
+    "zero_after_agent_failure": 0
+   },
    "grade": "correct",
    "mean": {
     "basis": "tasks",
@@ -138,6 +234,14 @@
    "tasks": 12
   },
   {
+   "counts": {
+    "failed": 1,
+    "invalid_score": 0,
+    "runs_without_grade": 0,
+    "skipped": 0,
+    "values": 21,
+    "zero_after_agent_failure": 0
+   },
    "grade": "style",
    "mean": {
     "basis": "tasks",
@@ -205,6 +309,14 @@
   }
  ],
  "headline": {
+  "counts": {
+   "failed": 0,
+   "invalid_score": 0,
+   "runs_without_grade": 0,
+   "skipped": 0,
+   "values": 0,
+   "zero_after_agent_failure": 0
+  },
   "grade": null,
   "mean": null,
   "min_passing_score": null,

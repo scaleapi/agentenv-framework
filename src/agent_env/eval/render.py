@@ -8,10 +8,12 @@ from collections import Counter
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from agent_env.eval.block import PER_TASK
-from agent_env.eval.headline import HEADLINE
+from agent_env.eval.headline import TaskHeadline
 from agent_env.eval.stats import Basis, NoSplit, NoSplitReason, SplitAdvice, SplitOf, VarianceSplit
 
 LOWEST = 5
+# The stats version whose records this module reads.
+RENDERS = 1
 NAMED = 5
 TASKS_TITLE = "Tasks, lowest first"
 
@@ -20,6 +22,8 @@ def render_stats(block: Mapping[str, Any], *, lowest: int = LOWEST) -> list[str]
     """The block's lines, the `lowest` tasks by headline mean among them; 0 leaves the tasks out."""
     if lowest < 0:
         raise ValueError(f"lowest must be 0 or more, got {lowest!r}")
+    if block.get("stats_version") != RENDERS:
+        raise ValueError(f"this agent-env renders stats version {RENDERS}, not {block.get('stats_version')!r}")
     lines = _headline(block) if block["headline"]["single"] else _grades(block)
     lines += ["", _runs(block["runs"]), _coverage(block), *_without(block["coverage"]["without_headline"])]
     if block["per_task"] and lowest:
@@ -29,7 +33,7 @@ def render_stats(block: Mapping[str, Any], *, lowest: int = LOWEST) -> list[str]
 
 def _headline(block: Mapping[str, Any]) -> list[str]:
     head = block["headline"]
-    name = "each task's headline" if head["grade"] == HEADLINE else head["grade"]
+    name = "each task's headline" if head["grade"] is None else head["grade"]
     if head["picked"]:
         name += ", picked with --grade"
     if not head["tasks"]:
@@ -49,6 +53,8 @@ def _headline(block: Mapping[str, Any]) -> list[str]:
 
 def _grades(block: Mapping[str, Any]) -> list[str]:
     coverage = block["coverage"]
+    if not block["grades"]:
+        return [f"No task records a score, so there is no headline ({coverage['total_tasks']} tasks)."]
     lines = [f"No single headline ({coverage['headline_tasks']} of {coverage['total_tasks']} tasks have one): each "
              "grade over the tasks that record it; --grade leads with one."]
     rows = [(row["grade"], f"{row['tasks']} of {row['recorded_by']}", _value(row["mean"]), _bounds(row["mean"]),
@@ -86,7 +92,8 @@ def _without(without: Sequence[Mapping[str, Any]]) -> list[str]:
         return []
     by_why: dict[str, list[Mapping[str, Any]]] = {}
     for entry in without:
-        by_why.setdefault(entry["why"], []).append(entry)
+        why = TaskHeadline.worded(entry["reason"], entry["grades"], entry["eligible"]).sentence
+        by_why.setdefault(why, []).append(entry)
     order = sorted(by_why, key=lambda why: (-len(by_why[why]), why))
     return ["Without a headline:", *(f"  {_named(by_why[why])}: {why}" for why in order)]
 
