@@ -123,6 +123,7 @@ _PART_CONCURRENCY = 4
 _PART_ATTEMPTS = 3
 _PART_MAX_SECONDS = 1800
 _PART_CONNECT_SECONDS = 30
+_PART_ERROR_CHARS = 300
 _ETAG_LINE = re.compile(r"^etag:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
 _STATUS_LINE = re.compile(r"^(HTTP/\S+ \d{3}[^\r\n]*)", re.MULTILINE)
 
@@ -700,7 +701,7 @@ class CollectArtifactsTaskStep(TaskStep):
             if exit_code == 0 and etags:
                 return etags[-1]
             status = _STATUS_LINE.findall(stdout)
-            detail = stderr.strip()[-300:] or f"no ETag in the response ({status[-1] if status else 'no response'})"
+            detail = stderr.strip()[-_PART_ERROR_CHARS:] or f"no ETag in the response ({status[-1] if status else 'no response'})"
             error = f"exit {exit_code}: {detail}"
             logger.warning(f"collect: part {number} of {source_path} failed (attempt {attempt}/{_PART_ATTEMPTS}, {error})")
             if attempt < _PART_ATTEMPTS:
