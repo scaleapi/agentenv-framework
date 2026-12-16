@@ -12,10 +12,11 @@ from typing import Any
 import pytest
 from agentenv_protocol.atif import errors_in, media_refs, validate
 
+import agent_env.trajectory.export as export_module
 from agent_env.config import configure
 from agent_env.task_step.context import AtifCopiesMetadata
 from agent_env.task_step.snapshot_utils.atif_copies import document_name, is_document_name
-from agent_env.trajectory import CONTINUATION, TRAJECTORY, RUN_SECRET, export_copies
+from agent_env.trajectory import CONTINUATION, RUN_SECRET, TRACES, TRAJECTORY, export_copies, export_traces
 from tst.util.atif_recorded import Replayed, replayed
 from tst.util.granting_object_store import GrantingObjectStore
 
@@ -310,3 +311,50 @@ def test_the_files_an_export_reads_as_documents_are_the_ones_a_run_stores_as_doc
     assert is_document_name(name) is document
     if document:
         assert document_name(name.removesuffix(".json")) == name
+
+
+def _traced(out: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in (out / TRACES).read_text().splitlines()]
+
+
+def test_an_otel_export_writes_a_trace_per_agent_and_context_and_nothing_else(store, tmp_path):
+    first = _document("coding", trajectory_id="first", session_id="ctx-1")
+    second = _document("two_turns", trajectory_id="second", session_id="ctx-1")
+    first["continued_trajectory_ref"] = "second.json"
+    copies = _stored(store, {"solver": [first, second, _document("computer_use", trajectory_id="c", session_id="ctx-2")],
+                             "user": [_document("late_result", session_id="ctx-3")]}, _fixture_media())
+    result = export_traces(copies, tmp_path / "out")
+    assert sorted(path.name for path in (tmp_path / "out").iterdir()) == [TRACES]
+    traces = _traced(tmp_path / "out")
+    assert len(traces) == len(result.trials) == 3
+    assert [trial.folder for trial in result.trials] == [tmp_path / "out" / TRACES] * 3
+    assert all(trial.errors == [] and trial.media == [] for trial in result.trials)
+    spans = [scope["spans"] for traced in traces for resource in traced["resourceSpans"]
+             for scope in resource["scopeSpans"]]
+    assert [len(found) for found in spans] == [trial.spans for trial in result.trials]
+    chained = next(trial for trial in result.trials if trial.session_id == "ctx-1")
+    assert chained.documents == [TRAJECTORY, CONTINUATION.format(n=1)]
+    assert sum("parentSpanId" not in span for span in spans[result.trials.index(chained)]) == 1
+
+
+def test_an_otel_export_is_redacted_as_an_atif_export_is(store, tmp_path):
+    document = _document("coding")
+    result_step = next(step for step in document["steps"] if (step.get("observation") or {}).get("results"))
+    result_step["observation"]["results"][0]["content"] = "AKIAABCDEFGHIJKLMNOP and run-secret-value-123"
+    [trial] = export_traces(_stored(store, {"solver": [document]}), tmp_path / "out",
+                            known_secrets=["run-secret-value-123"]).trials
+    text = (tmp_path / "out" / TRACES).read_text()
+    assert "AKIAABCDEFGHIJKLMNOP" not in text and "run-secret-value-123" not in text and "[redacted:20]" in text
+    assert trial.redacted == {"aws-access-key-id": 1, RUN_SECRET: 1}
+
+
+def test_an_otel_export_refuses_a_folder_that_holds_files_and_leaves_none_when_stopped(store, tmp_path, monkeypatch):
+    copies = _stored(store, {"solver": [_document("coding")]})
+    (tmp_path / "full").mkdir()
+    (tmp_path / "full" / "x").write_text("x")
+    with pytest.raises(ValueError, match="already holds files"):
+        export_traces(copies, tmp_path / "full")
+    monkeypatch.setattr(export_module, "trace", lambda documents: (_ for _ in ()).throw(OSError("stopped")))
+    with pytest.raises(OSError, match="stopped"):
+        export_traces(copies, tmp_path / "out")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["full", "store"]
