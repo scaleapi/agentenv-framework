@@ -710,3 +710,59 @@ def test_a_run_says_each_kind_of_finding_once_with_how_many_tasks_have_it_errors
         "warning: grades nothing (5 tasks: tasks/a.json, tasks/b.json, tasks/c.json and 2 more; agent-env task lint "
         "lists each)",
         "tasks/a.json: warning: unpinned"]
+
+
+TASK_BOX = {"id": "task", "type": "run_docker_container", "sandbox_name": "box", "container_name": "task",
+            "image_artifact_id": "task-image", "image_artifact_version": 1}
+SOLVER = {"id": "install", "type": "install_agent", "sandbox_name": "box", "container_name": "task",
+          "agent_name": "solver"}
+SOLVE = {"id": "solve", "type": "prompt_agent", "agent_name": "solver", "prompt": "fix it"}
+GRADE = {"id": "grade", "type": "run_container_unit_tests_verifier", "sandbox_name": "box", "container_name": "task",
+         "verifier_id": "grade", "command": "bash /tests/test.sh"}
+HIDDEN = {"id": "tests", "version": 2, "path": "/tests"}
+LOAD_TESTS = {"id": "load", "type": "load_artifact", "sandbox_name": "box", "container_name": "task",
+              "artifact_id": "tests", "artifact_version": 2, "destination_path": "/tests"}
+WORKS_IN = "container 'task', which agent 'solver' works in"
+
+
+def _visible(*steps) -> list[str]:
+    return [f.text for f in lint(_task(*steps)) if f.rule == "visible-tests" and f.severity is Severity.WARNING]
+
+
+@pytest.mark.parametrize(("install", "where"), [
+    (SOLVER, WORKS_IN),
+    ({**SOLVER, "container_name": None}, "container 'task', which agent 'solver' reaches from the host of sandbox 'box'"),
+], ids=["in-the-container", "on-its-host"])
+def test_unit_tests_an_agent_reaches_with_no_hidden_tests_warn_that_it_can_read_them_before_grading(install, where):
+    assert _visible(BOX, TASK_BOX, install, SOLVE, GRADE) == [
+        f"step 'grade': its tests run in {where}, and it names no hidden_tests: unless its command needs no files, "
+        "they're in the image or put there before the last turn of 'solver', which can read or edit them before "
+        "grading; name them in hidden_tests, which loads them only when it grades"]
+
+
+@pytest.mark.parametrize("steps", [
+    (BOX, TASK_BOX, SOLVER, SOLVE, {**GRADE, "hidden_tests": HIDDEN}),
+    (BOX, TASK_BOX, SOLVER, SOLVE, LOAD_TESTS, GRADE),
+    (BOX, TASK_BOX, {**TASK_BOX, "id": "grader", "container_name": "grader"}, SOLVER, SOLVE,
+     {**GRADE, "container_name": "grader"}),
+    (BOX, TASK_BOX, {**SOLVER, "sandbox_name": "other"}, SOLVE, GRADE),
+], ids=["hidden-tests", "loaded-after-the-last-turn", "a-grading-container", "an-agent-elsewhere"])
+def test_unit_tests_no_agent_can_read_before_grading_dont_warn(steps):
+    assert _visible(*steps) == []
+
+
+def test_hidden_tests_a_verifier_loads_before_the_agents_last_turn_warn():
+    concurrent = {**GRADE, "hidden_tests": HIDDEN, "depends_on": [{"task_step_id": "install"}]}
+
+    assert _visible(BOX, TASK_BOX, SOLVER, SOLVE, concurrent) == [
+        f"step 'grade': its hidden_tests load into {WORKS_IN}, but it doesn't run after the last turn of 'solver', "
+        "which can read or edit them in a turn after they load; have it depend on that turn"]
+
+
+def test_hidden_tests_a_load_also_puts_in_the_container_before_the_agents_last_turn_warn():
+    other = {**LOAD_TESTS, "id": "data", "artifact_id": "data"}
+
+    assert _visible(BOX, TASK_BOX, SOLVER, LOAD_TESTS, other, SOLVE, {**GRADE, "hidden_tests": HIDDEN}) == [
+        f"step 'grade': load_artifact 'load' puts 'tests', its hidden_tests, into {WORKS_IN}, before the last turn of "
+        "'solver', which can read or edit the tests before grading; leave that load out, since hidden_tests loads them "
+        "when it grades"]

@@ -10,7 +10,9 @@ from types import SimpleNamespace
 import pytest
 
 import agent_env.providers.sandbox_providers.sandbox_provider as sandbox_provider
+from agent_env.artifact import FileArtifactUniverse
 from agent_env.config import configure, get_config
+from agent_env.entity.refs import ref_sites
 from agent_env.task.result import recorded_scores
 from agent_env.task_step.context import DeployedSandbox, TaskStepContext
 from agent_env.task_step.task_steps.verifiers import run_container_unit_tests_verifier as verifier_module
@@ -825,3 +827,125 @@ def test_reward_path_reads_nan_and_infinity_as_a_pass_a_known_bug(local_stores, 
         recorded = _recorded(monkeypatch, _ContainerSandbox({}, _writes({REWARD_TXT: written})),
                              _step(command="bash /tests/test.sh", reward_path=REWARD_TXT))
         assert (recorded["score"], recorded["results"][0]["result"]) == (1.0, True)
+
+
+class _HiddenTestsSandbox(_ContainerSandbox):
+    """A container as ``_ContainerSandbox``, with what its host stages and every command and copy it runs, in order. A
+    staged file holds the object it came from; a copy of a staged folder puts its files in the container."""
+
+    def __init__(self, files, test_sh, copy_fails=False):
+        super().__init__(files, test_sh)
+        self.calls: list[str] = []
+        self.staged: dict[str, str] = {}
+        self.copy_fails = copy_fails
+
+    async def exec_script(self, script: str) -> str:
+        self.calls.append(script)
+        return await super().exec_script(script)
+
+    async def load_object_file(self, object_url: str, destination_path: str) -> None:
+        self.staged[destination_path] = object_url
+
+    async def docker_cp(self, source: str, destination: str, *, remove_source: bool = False) -> None:
+        self.calls.append(f"docker cp {source} {destination}")
+        if self.copy_fails:
+            raise RuntimeError("docker cp failed")
+        stage, (_, path) = source.removesuffix("/."), destination.split(":", 1)
+        self.files.update({path + staged[len(stage):]: url for staged, url in self.staged.items()
+                           if staged.startswith(f"{stage}/")})
+
+    async def exec_with_output(self, *args) -> tuple[int, str, str]:
+        if verifier_module.READ_REGULAR_FILE not in args and verifier_module.READ_FILE_IF_THERE not in args:
+            self.calls.append("the tests")
+        return await super().exec_with_output(*args)
+
+
+def _hidden_tests(tmp_path):
+    for name in ("test.sh", "lib/expected.txt"):
+        (tmp_path / "tests" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "tests" / name).write_text(name)
+    universe = FileArtifactUniverse.put_bundled("hidden", files={name: tmp_path / "tests" / name
+                                                                 for name in ("test.sh", "lib/expected.txt")})
+    return {"id": universe.id, "version": universe.version, "path": "/tests"}
+
+
+def _passes_with_the_tests_there(files):
+    if {"/tests/test.sh", "/tests/lib/expected.txt"} <= files.keys():
+        files[REWARD_TXT] = "1\n"
+    return 0
+
+
+def test_hidden_tests_load_into_the_container_as_it_grades_before_its_setup_commands(local_stores, monkeypatch,
+                                                                                       tmp_path):
+    hidden = _hidden_tests(tmp_path)
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there)
+    step = _step(command="bash /tests/test.sh", reward_paths=[REWARD_TXT], hidden_tests=hidden,
+                 setup_commands=["pip install -r /tests/requirements.txt"])
+
+    ctx = _executed(monkeypatch, sandbox, step)
+
+    assert ctx.metadata["grades"]["scrape"]["score"] == 1.0
+    assert ctx.metadata["verifications"]["scrape"]["hidden_tests"] == {**hidden, "files": ["test.sh",
+                                                                                           "lib/expected.txt"]}
+    [stage] = {path.removesuffix("/test.sh") for path in sandbox.staged if path.endswith("/test.sh")}
+    assert [call.split(" bash -c ")[0] if "pip install" in call else call for call in sandbox.calls] == [
+        f"mkdir -p {stage}", f"mkdir -p {stage}/lib", "docker exec -u 0 -w / c mkdir -p -- /tests",
+        f"docker cp {stage}/. c:/tests", f"rm -rf -- {stage}", f"docker exec -u root {_env_flags(ctx, step)} c",
+        f"docker exec -u 0 -w / c rm -f -- {REWARD_TXT}", "the tests"]
+
+
+def _env_flags(ctx, step):
+    env = step._merged_env(get_config(), None, {}, ctx.metadata.get("user_overrides"))
+    return " ".join(f"-e {k}={shlex.quote(v)}" for k, v in env.items())
+
+
+def test_hidden_tests_that_cant_load_fail_the_grade_run_no_tests_and_leave_nothing_staged(local_stores, monkeypatch,
+                                                                                          tmp_path):
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there, copy_fails=True)
+    step = _step(command="bash /tests/test.sh", reward_paths=[REWARD_TXT], hidden_tests=_hidden_tests(tmp_path))
+
+    ctx = _executed(monkeypatch, sandbox, step, raises=(RuntimeError, "docker cp failed"))
+
+    grade = ctx.metadata["grades"]["scrape"]
+    assert (grade["verifier_status"], grade["score"]) == ("failed", None)
+    assert "the tests" not in sandbox.calls and sandbox.calls[-1].startswith("rm -rf -- /tmp/_hidden_tests_")
+
+
+def test_hidden_tests_naming_an_artifact_that_isnt_files_fail_the_grade(local_stores, monkeypatch):
+    image = SimpleNamespace(type="docker_image", id="task-image", version=1)
+    monkeypatch.setattr(verifier_module.Artifact, "get", classmethod(lambda cls, id, version=None: image))
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there)
+    step = _step(command="bash /tests/test.sh", hidden_tests={"id": "task-image", "path": "/tests"})
+
+    _executed(monkeypatch, sandbox, step, raises=(RuntimeError, "hidden_tests names docker_image artifact 'task-image'; "
+                                                                "it takes a file or a file_artifact_universe"))
+
+    assert sandbox.calls == []
+
+
+@pytest.mark.parametrize("hidden_tests", [
+    "tests", {"id": "tests"}, {"id": "tests", "path": "tests"}, {"id": "", "path": "/tests"},
+    {"id": "tests", "path": "/tests", "version": 0}, {"id": "tests", "path": "/tests", "version": True},
+    {"id": "tests", "path": "/tests", "folder": "/tests"},
+], ids=["a-string", "no-path", "a-relative-path", "an-empty-id", "version-0", "version-true", "an-unknown-key"])
+def test_hidden_tests_a_run_cant_load_are_refused(hidden_tests):
+    with pytest.raises(ValueError, match="hidden_tests is {\"id\": <artifact id>, \"version\": <n>, \"path\": "
+                                         "<absolute folder>}, the version optional, not "):
+        _step(hidden_tests=hidden_tests)
+
+
+def test_hidden_tests_load_into_a_container_not_a_computer():
+    with pytest.raises(ValueError, match="hidden_tests load into a container; set sandbox_name and container_name"):
+        Step(id="scrape", version=None, env_id="desk", command="true", hidden_tests={"id": "t", "path": "/tests"})
+
+
+def test_hidden_tests_are_stored_and_recorded_only_when_set_and_a_bundle_pins_their_artifact():
+    hidden = _step(hidden_tests={"id": "tests", "path": "/tests"})
+
+    assert "hidden_tests" not in _step().to_dict()
+    assert Step.from_dict(hidden.to_dict()).to_dict() == hidden.to_dict()
+    assert hidden.recorded_settings(TaskStepContext())["hidden_tests"] == {"id": "tests", "path": "/tests"}
+    data = hidden.to_dict()
+    [site] = [site for site in ref_sites(Step.entity_refs, data) if site.path == "hidden_tests.id"]
+    site.rewrite("@local/b/artifacts/tests", 3)
+    assert data["hidden_tests"] == {"id": "@local/b/artifacts/tests", "path": "/tests", "version": 3}
