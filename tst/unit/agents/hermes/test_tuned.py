@@ -1,8 +1,8 @@
 """Two variants from one image. Hermes as shipped is the image with none of Hermes tuned's settings: its profile config is
 the one the bridge wrote before they existed, byte for byte. Hermes tuned turns on, by agent-config or by a
 registration's environment, native transports (Claude through Anthropic's Messages API with its signed thinking replayed
-through the proxy, GPT through OpenAI's Responses API), the model's real window, and a compaction threshold; each writes
-its own setting. The image's edit to Hermes for the first is tied to the Hermes commit it was read against."""
+through the proxy, GPT, Grok and Muse through OpenAI's Responses API, each model sent its family's level of the run's
+effort), the model's real window, and a compaction threshold; each writes its own setting. The image's edit to Hermes for the first is tied to the Hermes commit it was read against."""
 
 from __future__ import annotations
 
@@ -69,12 +69,86 @@ def test_hermes_as_shipped_has_every_tuned_setting_off():
     ("azure/gpt-5.5-mini", "codex_responses"),
     ("openai/gpt-oss-120b", "chat_completions"),
     ("gemini/gemini-3-pro", "chat_completions"),
-    ("xai/grok-4.6", "chat_completions"),
+    ("xai/grok-4.7", "codex_responses"),
+    ("grok-4.6", "codex_responses"),
+    ("vertex_ai/xai/grok-4.7", "chat_completions"),
+    ("meta_ai/muse-wonder-1.0", "codex_responses"),
+    ("muse-ember-1.1", "codex_responses"),
+    ("fireworks_ai/accounts/fireworks/models/muse-spark-open", "chat_completions"),
     ("moonshot/kimi-k3", "chat_completions"),
+    ("fireworks_ai/kimi-k3p1-pro", "chat_completions"),
 ])
 def test_native_transports_go_by_the_models_family(model, native):
     assert hermes_bridge.transport(model, native=True) == native
     assert hermes_bridge.transport(model, native=False) == "chat_completions"
+
+
+# The comparison's 12 models: (model, tuned transport, the level tuned sends for a run's max), as the neutral harness v24
+# sends each (hermes_bridge.EFFORTS).
+COMPARISON = [
+    ("claude-opus-5-5", "anthropic_messages", "max"),
+    ("claude-sonnet-5-5", "anthropic_messages", "max"),
+    ("gpt-6.1-terra", "codex_responses", "max"),
+    ("openai/gpt-6.3-astra", "codex_responses", "max"),
+    ("gemini-4-neon", "chat_completions", "xhigh"),
+    ("gemini-4-carbon", "chat_completions", "high"),
+    ("xai/grok-4.7", "codex_responses", "xhigh"),
+    ("meta_ai/muse-wonder-1.0", "codex_responses", "max"),
+    ("meta_ai/muse-ember-1.1", "codex_responses", "max"),
+    ("fireworks_ai/deepseek-v4p1-flash", "chat_completions", "max"),
+    ("fireworks_ai/kimi-k3p1-pro", "chat_completions", "max"),
+    ("fireworks_ai/accounts/fireworks/models/inkling-2-small", "chat_completions", "max"),
+]
+
+
+@pytest.mark.parametrize("model, native, level", COMPARISON)
+def test_hermes_tuned_sends_each_comparison_model_its_familys_level_of_a_runs_max(model, native, level):
+    assert hermes_bridge.transport(model, native=True) == native
+    assert hermes_bridge.turn_effort(model, "max", native) == level
+
+
+@pytest.mark.parametrize("model, transport, effort, sent", [
+    # Below a family's top a level goes as given.
+    ("gemini-4-neon", "chat_completions", "high", "high"),
+    ("xai/grok-4.7", "codex_responses", "medium", "medium"),
+    # minimal, which GPT-6, Gemini 4, Grok and Claude refuse, goes as low; Muse and the open models take it.
+    ("gpt-6.1-terra", "codex_responses", "minimal", "low"),
+    ("gemini-4-carbon", "chat_completions", "minimal", "low"),
+    ("xai/grok-4.7", "codex_responses", "minimal", "low"),
+    ("claude-opus-5-5", "anthropic_messages", "minimal", "low"),
+    ("meta_ai/muse-ember-1.1", "codex_responses", "minimal", "minimal"),
+    ("fireworks_ai/kimi-k3p1-pro", "chat_completions", "minimal", "minimal"),
+    # GPT-6 takes max on Responses alone; LiteLLM gives Azure's gpt-6.2-astra and gpt-6-cyber no max.
+    ("openai/gpt-6.3-astra", "chat_completions", "max", "xhigh"),
+    ("azure_ai/gpt-6.2-astra", "codex_responses", "max", "xhigh"),
+    ("azure_ai/gpt-6.1-terra", "codex_responses", "max", "max"),
+    ("gpt-6-cyber", "codex_responses", "max", "xhigh"),
+    ("gpt-5.6", "codex_responses", "max", "xhigh"),
+    # Never max to Gemini; Grok and Muse served by another host aren't xAI's or Meta's.
+    ("gemini/gemini-3-pro", "chat_completions", "max", "high"),
+    ("vertex_ai/xai/grok-4.7", "chat_completions", "max", "max"),
+    ("fireworks_ai/accounts/fireworks/models/muse-spark-open", "chat_completions", "max", "max"),
+    # Unset, none (Hermes turns reasoning off), a name off the ladder and a model no row matches go as given.
+    ("gemini-4-carbon", "chat_completions", None, None),
+    ("gemini-4-carbon", "chat_completions", "none", "none"),
+    ("gemini-4-carbon", "chat_completions", "ultra", "ultra"),
+    ("mistral/zai-glm-5-4", "chat_completions", "max", "max"),
+    ("gemini-4-neon", "chat_completions", "MAX", "xhigh"),
+])
+def test_a_runs_effort_goes_as_the_nearest_level_at_or_below_it_that_the_family_takes(model, transport, effort, sent):
+    assert hermes_bridge.turn_effort(model, effort, transport) == sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model, shipped, tuned", [("gemini-4-carbon", "max", "high"), ("xai/grok-4.7", "max", "xhigh"),
+                                                   ("gpt-6.1-terra", "max", "max"), ("claude-opus-5-5", "max", "max")])
+async def test_only_hermes_tuned_changes_the_effort_hermes_is_given(fake_hermes, folders, model, shipped, tuned):
+    sent = {}
+    for label, native in [("shipped", False), ("tuned", True)]:
+        _, ran = await _turn(fake_hermes, folders, model, effort="max", native_transports=native)
+        sent[label] = ran["args"][ran["args"].index("--reasoning") + 1]
+
+    assert sent == {"shipped": shipped, "tuned": tuned}
 
 
 def test_each_tuned_setting_writes_its_own_part_of_the_config():
@@ -200,11 +274,11 @@ async def test_a_tuned_registration_gives_each_turn_its_settings_whatever_a_step
         registered, registered, {**registered, "context_window": 200_000}]
 
 
-async def _turn(fake_hermes, folders, model: str, **tuned) -> tuple[dict, dict]:
+async def _turn(fake_hermes, folders, model: str, effort: str | None = None, **tuned) -> tuple[dict, dict]:
     """A turn of the fake Hermes: its profile config and what its process was run with."""
     context = f"ctx-{model}-{sorted(tuned.items())}"
     turn = await hermes_bridge.run_hermes(prompt="go", context_id=context, model=model, workspace=str(folders),
-                                          web_tools=True, **tuned)
+                                          web_tools=True, effort=effort, **tuned)
     assert turn.error is None
     return (json.loads((hermes_bridge.profile_dir(context) / "config.yaml").read_text()),
             json.loads(fake_hermes.read_text()))

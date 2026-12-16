@@ -67,6 +67,7 @@ from starlette.exceptions import HTTPException
 
 from hermes_atif import AUX, HermesAtif
 from hermes_bridge import (
+    DEFAULT_MODEL,
     ERROR_MESSAGE_LIMIT,
     HERMES_ROOT,
     CallCounts,
@@ -75,6 +76,8 @@ from hermes_bridge import (
     kill_running_clis,
     profile_dir,
     run_hermes,
+    transport,
+    turn_effort,
     validate_output_format,
 )
 from hermes_kit import DurableSessionRefs, in_thread_to_its_end, install_skill, json_error_bodies, to_its_end
@@ -143,9 +146,10 @@ class HermesConfig(AgentConfig):
     # Which of Hermes' own tools the task keeps, by agent.disabled_toolsets; its MCP tools stay.
     builtin_tools: HermesTools | None = None
     timeout_seconds: int = Field(default=1800, gt=0)
-    # Hermes tuned, each off for Hermes as shipped. Claude through Anthropic's Messages API and GPT through OpenAI's
-    # Responses API, so their reasoning carries between calls, and Claude's signed thinking replayed through the proxy;
-    # other models stay on chat completions (hermes_bridge.transport).
+    # Hermes tuned, each off for Hermes as shipped. Claude through Anthropic's Messages API and GPT, Grok and Muse
+    # through OpenAI's Responses API, so their reasoning carries between calls, and Claude's signed thinking replayed
+    # through the proxy; other models stay on chat completions (hermes_bridge.transport). And each model is sent its
+    # family's level of the run's effort, as the neutral harness sends it (hermes_bridge.EFFORTS).
     native_transports: bool = Field(default_factory=lambda: _env_flag(NATIVE_TRANSPORTS_ENV))
     # The model's window, in place of the one Hermes guesses: a step's context_window, else the registration's. A step
     # that sets none sends null, so null takes the registration's too.
@@ -452,7 +456,11 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                 except FilePartMaterializeError as exc:
                     return TaskResult.failure("filepart_error", str(exc), error_type="infra_error")
                 if request.trajectory.builds_atif:
-                    request.trajectory.aux(AUX, {"type": "start", "effort": request.config.effort})
+                    # The level the turn sends, which Hermes tuned picks for the model's family (run_hermes).
+                    effort, model = request.config.effort, request.config.model or DEFAULT_MODEL
+                    if request.config.native_transports:
+                        effort = turn_effort(model, effort, transport(model, native=True))
+                    request.trajectory.aux(AUX, {"type": "start", "effort": effort})
                 try:
                     result = await run_hermes(
                         prompt=_with_attachments(prompt, attachments),

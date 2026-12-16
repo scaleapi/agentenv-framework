@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import hashlib
 import json
 import logging
@@ -267,18 +268,110 @@ def _mcp_headers(headers: Mapping[str, str] | None, role: str | None) -> dict[st
     return merged
 
 
+def _on_route(model: str, routes: tuple[str, ...]) -> bool:
+    """Whether a model id is served on one of ``routes``, each the id's first part with its ``/`` ("": a bare id)."""
+    name = model.strip().lower()
+    return any(name.startswith(route) for route in routes if route) or ("" in routes and "/" not in name)
+
+
+def _base_name(model: str) -> str:
+    return model.strip().lower().rsplit("/", 1)[-1]
+
+
+# Grok and Muse on their makers' own APIs (xai/, meta_ai/, or a bare id), as the neutral harness tells them apart
+# (neutral_patch.py, _psi_family): a Grok or Muse id another host serves is another model to the proxy.
+_GROK_ROUTES = ("xai/", "")
+_MUSE_ROUTES = ("meta_ai/", "")
+
+
 def transport(model: str, *, native: bool) -> str:
     """The provider transport a turn sends ``model`` through: ``chat_completions``, as Hermes does for a custom endpoint,
     unless ``native`` (Hermes tuned's ``native_transports``). Then a Claude model goes through Anthropic's Messages API,
-    which carries its signed thinking from one call to the next, and a GPT model through OpenAI's Responses API, which
-    carries its encrypted reasoning; the proxy serves both. gpt-oss, open weights other hosts serve, keeps the default."""
+    which carries its signed thinking from one call to the next, and GPT, Grok (xAI's) and Muse (Meta's) through
+    OpenAI's Responses API, which carries their encrypted reasoning: chat completions returns none of it for these
+    three, so nothing of it reached a later call. The proxy serves all of them. Hermes replays the reasoning items
+    without their ids, with store false, and on a refusal of a replayed item (Muse's "not issued to this caller", when
+    the proxy's router serves a later call from another gateway) drops it and calls again. gpt-oss, open weights other
+    hosts serve, keeps the default."""
     if native:
-        name = model.lower().rsplit("/", 1)[-1]
+        name = _base_name(model)
         if "claude" in name:
             return "anthropic_messages"
         if "gpt-" in name and "gpt-oss" not in name:
             return "codex_responses"
+        if (name.startswith("grok") and _on_route(model, _GROK_ROUTES)) or (
+                name.startswith("muse") and _on_route(model, _MUSE_ROUTES)):
+            return "codex_responses"
     return "chat_completions"
+
+
+_EFFORT_LADDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+_TO_XHIGH = ("low", "medium", "high", "xhigh")
+_TO_MAX = ("low", "medium", "high", "xhigh", "max")
+# Hermes tuned's reasoning effort, by model family (Hermes as shipped sends the run's effort as given): the levels each
+# family takes, as the neutral harness v24 (psi-neutral-harness, neutral_patch.py, its FD-5372 and v24 sections), the
+# comparison's baseline, sends them. A turn's effort goes as given when the family takes it, else as the nearest level
+# below it that the family takes (its lowest when none is below), as Hermes clamps to a wire's levels
+# (agent/reasoning_effort.py, clamp_effort). PSI runs ask for max: Claude, GPT-6 (on Responses, where tuned sends it),
+# Muse and the open-weight models get max, Gemini 4 neon xhigh, other Gemini high, Grok xhigh. Hermes itself would send
+# every one of them max: a custom endpoint gets the run's level as is (plugins/model-providers/custom,
+# OPENAI_COMPAT_WIRE_EFFORTS). A model no row matches, an unset effort and none go as given. Rows by the base name of
+# the model id (after its last "/"), first match first; routes as _on_route reads them, and transports the ones the row
+# holds on, None for any.
+#   (patterns, routes, transports, levels)
+EFFORTS: tuple[tuple[tuple[str, ...], tuple[str, ...] | None, tuple[str, ...] | None, tuple[str, ...]], ...] = (
+    # Claude 4.7 and later take low to max (output_config.effort, which LiteLLM sets from chat completions'
+    # reasoning_effort too); none takes minimal.
+    (("*claude*",), None, None, _TO_MAX),
+    # GPT-6 takes max on Responses only, and refuses minimal: OpenAI's model pages for gpt-6.3-astra and gpt-6.1-terra
+    # (low to max, no minimal); through the proxy max served and echoed on Responses and a 400 on chat completions
+    # ("'reasoning_effort' does not support 'max' with this model"), for openai/gpt-6.3-astra and gpt-6.1-terra
+    # (neutral v24's probes, Dec 15). LiteLLM's map says no max for gpt-6-cyber, nor for gpt-6-astra and gpt-6.2-astra
+    # on Azure: xhigh there, as neutral v24 sends them.
+    (("gpt-6-cyber*",), None, None, _TO_XHIGH),
+    (("gpt-6-astra*", "gpt-6.2-astra*"), ("azure/", "azure_ai/"), None, _TO_XHIGH),
+    (("gpt-6-*", "gpt-6.*"), None, ("codex_responses",), _TO_MAX),
+    (("gpt-6-*", "gpt-6.*"), None, None, _TO_XHIGH),
+    # Earlier GPT and gpt-oss: xhigh at most, as neutral sends every GPT but GPT-6.
+    (("gpt-*",), None, None, ("minimal", "low", "medium", "high", "xhigh")),
+    # Gemini: never max, which Gemini takes with a 200 and doesn't think more at. Google's thinking guide: Gemini 4
+    # neon and hydrogen take low to xhigh, argon and carbon low to high, and Gemini 4 refuses minimal. Neutral v24 sends
+    # neon and hydrogen xhigh only where its calls stream on Gemini's own API, and high on chat completions: its
+    # unstreamed calls get 32,768 tokens of output, thoughts included, and every neon xhigh call it made unstreamed
+    # stopped there with no answer. Hermes streams its chat-completions calls and sets no max_tokens, so tuned sends
+    # xhigh there.
+    (("gemini-4-neon*", "gemini-4-hydrogen*"), None, None, _TO_XHIGH),
+    (("gemini-4-*",), None, None, ("low", "medium", "high")),
+    (("gemini-*",), None, None, ("minimal", "low", "medium", "high")),
+    # Grok on xAI: low, medium, high and xhigh (xAI's docs for grok-4.7).
+    (("grok-*",), _GROK_ROUTES, None, _TO_XHIGH),
+    # Muse on Meta's API and the open-weight models neutral sends an effort take every level, max included (neutral's
+    # live checks through the proxy, Nov 24): as given.
+    (("muse-*",), _MUSE_ROUTES, None, _EFFORT_LADDER),
+    (("kimi-k3*", "deepseek-v4*", "inkling*"), None, None, _EFFORT_LADDER),
+)
+
+
+def effort_levels(model: str, transport_name: str) -> tuple[str, ...] | None:
+    """The levels ``model`` is sent on ``transport_name`` (``EFFORTS``), None for a model no row matches."""
+    name = _base_name(model)
+    for patterns, routes, transports, levels in EFFORTS:
+        if (any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+                and (routes is None or _on_route(model, routes))
+                and (transports is None or transport_name in transports)):
+            return levels
+    return None
+
+
+def turn_effort(model: str, effort: str | None, transport_name: str) -> str | None:
+    """The reasoning effort a turn gives Hermes for the run's ``effort``: the level ``EFFORTS`` sends ``model`` on
+    ``transport_name``."""
+    levels = effort_levels(model, transport_name)
+    requested = (effort or "").strip().lower()
+    if levels is None or requested not in _EFFORT_LADDER or requested in levels:
+        return effort
+    below = [level for level in levels if _EFFORT_LADDER.index(level) < _EFFORT_LADDER.index(requested)]
+    return below[-1] if below else levels[0]
 
 
 def build_config(
@@ -466,7 +559,8 @@ async def run_hermes(
 ) -> HermesResult:
     """Run one Hermes turn in ``workspace``. ``event_callback`` gets each event as the plugin writes it: exactly the
     events of the returned trajectory, in order. ``record_media``, for a task that builds an atif/1 copy, has the plugin
-    keep the bytes of the images a tool's result names."""
+    keep the bytes of the images a tool's result names. Hermes tuned (``native_transports``) sends ``model`` its
+    family's level of ``effort`` on its transport (``turn_effort``); Hermes as shipped sends ``effort`` as given."""
     model = model or DEFAULT_MODEL
     attribution = _attribution_headers(project_id, task_id)
     if attribution:
@@ -484,6 +578,8 @@ async def run_hermes(
                           web_tools=web_tools, armed=armed, builtin_tools=builtin_tools,
                           native_transports=native_transports, context_window=context_window,
                           compaction_threshold=compaction_threshold)
+    if native_transports:
+        effort = turn_effort(model, effort, config["providers"][PROVIDER]["transport"])
     # Claude through Anthropic's Messages API keeps its signed thinking only on a host Hermes takes as a Claude platform.
     claude_proxy_host = (urlparse(_base_url(os.environ)).hostname
                          if config["providers"][PROVIDER]["transport"] == "anthropic_messages" else None)
