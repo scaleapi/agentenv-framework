@@ -167,9 +167,9 @@ def test_turns_of_different_roles_share_one_config_and_each_cli_gets_its_own_rol
 
 
 
-def test_peer_tools_false_leaves_the_peer_agents_server_out(codex, monkeypatch):
-    """peer_tools False: the turn's config.toml, role overrides and MCP urls lack the SDK's peer_agents server, and the
-    entry an earlier turn wrote is taken out; the default keeps it."""
+def test_peer_tools_false_turns_the_peer_agents_server_off_for_that_turn_alone(codex, monkeypatch):
+    """peer_tools False: the turn's CLI gets a -c override that turns the SDK's peer_agents server off, no role override
+    and no MCP url for it; config.toml, which turns running at once share, keeps the entry. The default leaves it on."""
     codex_home = Path(os.environ["CODEX_HOME"])
     monkeypatch.setenv("A2A_PORT", "8000")
     turns = []
@@ -191,11 +191,10 @@ def test_peer_tools_false_leaves_the_peer_agents_server_out(codex, monkeypatch):
     asyncio.run(exercise())
 
     (on_servers, on_overrides, on_urls), (off_servers, off_overrides, off_urls) = turns
-    assert on_servers == {"env4821", "peer_agents"}
+    assert on_servers == off_servers == {"env4821", "peer_agents"}
     assert on_overrides == {f'mcp_servers.{name}.env.AGENTENV_ROLE="solver"' for name in ("env4821", "peer_agents")}
     assert set(on_urls) == {"https://gw/mcp", "http://127.0.0.1:8000/ext/peer-agents/mcp"}
-    assert off_servers == {"env4821"}
-    assert off_overrides == {'mcp_servers.env4821.env.AGENTENV_ROLE="solver"'}
+    assert off_overrides == {'mcp_servers.env4821.env.AGENTENV_ROLE="solver"', "mcp_servers.peer_agents.enabled=false"}
     assert off_urls == ["https://gw/mcp"]
 
 def test_config_toml_is_rewritten_for_a_new_server_alone_and_never_in_place(codex, monkeypatch):
