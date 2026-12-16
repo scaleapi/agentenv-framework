@@ -60,6 +60,8 @@ logger = logging.getLogger(__name__)
 _VOLATILE_DIRS = {"__pycache__"}
 _VOLATILE_SUFFIXES = (".pyc",)
 _VOLATILE_NAMES = {".DS_Store"}
+# How many random hex characters a build's local tag ends with, so parallel builds of one tag never share a name.
+_LOCAL_TAG_RANDOM_CHARS = 8
 
 
 def _is_volatile(rel: Path) -> bool:
@@ -157,7 +159,7 @@ def build_or_reuse(
         logger.info(f"Reusing {content_id} v{existing.version}")
         return existing
 
-    local = f"{tag}:{ctx_hash}-{uuid.uuid4().hex[:8]}"
+    local = f"{tag}:{ctx_hash}-{uuid.uuid4().hex[:_LOCAL_TAG_RANDOM_CHARS]}"
     logger.info(f"Building {local} for {content_id}...")
     result = subprocess.run(
         ["docker", "build", "--platform", platform, "-f", str(dockerfile), "-t", local, str(context)],
