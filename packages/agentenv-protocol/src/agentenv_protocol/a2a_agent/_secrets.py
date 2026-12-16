@@ -76,7 +76,7 @@ class Secrets:
                 logger.warning("a secret from %s is shorter than %d characters, so atif/1 reads don't scrub it",
                                source, MIN_SECRET_LENGTH)
             return
-        forms = secret_forms(text)
+        forms = _forms(text)
         with self._lock:
             if not forms <= self._forms:
                 self._forms |= forms
@@ -151,7 +151,7 @@ class Secrets:
             return self._pattern
 
 
-def secret_forms(text: str) -> set[str]:
+def _forms(text: str) -> set[str]:
     """How a secret can appear in a served string: raw, JSON-escaped with and without ASCII escapes (inbound DataParts
     are written without), and percent-encoded, as in another URL's query."""
     return {text, json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1], quote(text, safe="")}
@@ -251,24 +251,15 @@ def _url_secrets(url: str) -> list[str]:
     return [*carried, *([parts.password] if parts.password else [])]
 
 
-def url_credentials(url: str) -> list[str]:
-    """The credentials any URL carries in the open: its password and its credential-like query values. Not the
-    token-like path segments ``_url_secrets`` reads from a grant's URL, which another URL's path rarely is. Of a URL
-    ``urlsplit`` can't read, as one whose host holds a stray bracket, its query's alone."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return _credential_values(url.partition("?")[2].partition("#")[0])
-    return [*_credential_values(parts.query), *([parts.password] if parts.password else [])]
-
-
 def _query_values(url: str) -> list[str]:
     """The values of a URL's credential-like query parameters (a signature, a credential, a token, a key), decoded and
     as the URL writes them, whose own percent-encoding is what a copy of the URL inside another URL's query holds."""
-    return _credential_values(urlsplit(url).query)
+    return query_credentials(urlsplit(url).query)
 
 
-def _credential_values(query: str) -> list[str]:
+def query_credentials(query: str) -> list[str]:
+    """The values of a query string's credential-like parameters, ``name=value`` pairs joined by ``&``: each decoded
+    and as written."""
     values: list[str] = []
     for pair in query.split("&"):
         name, _, written = pair.partition("=")

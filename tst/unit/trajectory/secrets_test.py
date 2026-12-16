@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from urllib.parse import quote
 
 import pytest
@@ -156,8 +157,31 @@ def test_a_url_inside_another_urls_text_has_its_credentials_redacted_too():
     assert "p4Ssw0rd-inner" not in result and "https://ex(https://admin:[redacted:14]@db.test" in result
 
 
-def test_a_url_urlsplit_cannot_read_still_has_its_query_credentials_redacted():
+def test_a_urls_credentials_are_read_before_a_known_secret_in_its_host_is_redacted():
     redactor = Redactor(["host-secret-value"])
-    result = redactor.redact("GET https://a.host-secret-value.test/x?token=tok-0123456789 done")
-    assert "tok-0123456789" not in result and "host-secret-value" not in result
-    assert redactor.counts == {RUN_SECRET: 1, URL_CREDENTIAL: 1}
+    result = redactor.redact("GET https://admin:unlisted-password@a.host-secret-value.test/x?token=tok-0123456789 ok")
+    assert not any(secret in result for secret in ("unlisted-password", "tok-0123456789", "host-secret-value"))
+    assert redactor.counts == {URL_CREDENTIAL: 2, RUN_SECRET: 1}
+
+
+@pytest.mark.parametrize("text", ["https://h[x.test/p?api_key=k-0123456789#f", "http://[::1:8080/a?token=tok-01234567"])
+def test_a_url_no_parser_would_read_still_has_its_query_credentials_redacted(text):
+    result = Redactor().redact(text)
+    assert "k-0123456789" not in result and "tok-01234567" not in result
+
+
+def test_a_long_run_of_adjacent_urls_is_read_once():
+    urls = ",".join(f"https://u{n}.test/p?page={n}" for n in range(40_000)) + ",https://x.test/?token=tok-0123456789"
+    started = time.monotonic()
+    result = Redactor().redact(urls)
+    assert time.monotonic() - started < 10
+    assert "tok-0123456789" not in result and result.count("https://") == 40_001
+
+
+def test_many_distinct_url_credentials_are_redacted_in_one_pass():
+    urls = ",".join(f"https://u{n}:pw{n}-xxxxxx@h.test/p?token=tok{n}-xxxxxx" for n in range(20_000))
+    started = time.monotonic()
+    redactor = Redactor()
+    result = redactor.redact(urls)
+    assert time.monotonic() - started < 10
+    assert "-xxxxxx" not in result and redactor.counts == {URL_CREDENTIAL: 40_000}

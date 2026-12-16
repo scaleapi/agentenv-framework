@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any, TypeVar
 
-from agentenv_protocol.a2a_agent import MIN_SECRET_LENGTH, header_secrets, secret_forms, url_credentials
+from agentenv_protocol.a2a_agent import Secrets, header_secrets, query_credentials
 
 from agent_env.config import get_config
 from agent_env.config.loader import ENV_REF_PREFIX, SECRET_REF_PREFIX
@@ -23,11 +23,19 @@ T = TypeVar("T")
 
 #: The rule a value of the run's own secrets is counted under.
 RUN_SECRET = "run-secret"
-#: The rule a URL's password or credential-like query value is counted under (``url_credentials``).
+#: The rule a URL's password or credential-like query value is counted under.
 URL_CREDENTIAL = "url-credential"
-#: A URL in text: a scheme, ``://``, and what follows up to a space, a quote or an angle bracket. Matched from every
-#: place a scheme starts, so a URL inside another URL's text is read as one of its own.
-_URL = re.compile(r"\b(?=([A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>\\]+))")
+_MARKER = "[redacted:"
+#: A run of the characters a URL holds, up to a space, a quote or an angle bracket; one holding ``://`` holds URLs.
+_URL_TEXT = re.compile(r"[^\s\"'<>\\]+")
+#: Each place a URL starts in such a run, a URL inside another URL's text included, and its authority, which runs to
+#: the next ``/``, ``?`` or ``#`` (so no further than the next URL's ``//``) and ends in ``user:password@`` when it
+#: carries one.
+_AUTHORITY = re.compile(r"\b(?=[A-Za-z][A-Za-z0-9+.-]*://([^/?#]*))")
+#: A ``name=value`` query pair in such a run.
+_QUERY_PAIR = re.compile(r"[?&]([^=&?#]*=[^&?#]*)")
+#: What a sentence or a list puts after a URL, which isn't part of a query value it ends.
+_TRAILING = ",.;)"
 #: Credentials told by their shape alone: by a prefix their issuer reserves for them, or by the header or scheme that
 #: carries them, whose credential alone (the group, which holds a digit, as a token does and a word doesn't) is
 #: redacted. Ordinary text rarely matches.
@@ -51,12 +59,13 @@ CREDENTIAL_SHAPES: dict[str, re.Pattern[str]] = {
 
 
 class Redactor:
-    """Redacts ``known`` values and credential-shaped strings from every string a value holds, its mappings' keys
-    included, counting what it redacted by rule (``counts``)."""
+    """Redacts ``known`` values, URL credentials and credential-shaped strings from every string a value holds, its
+    mappings' keys included, counting what it redacted by rule (``counts``). Values are matched as an agent's own reads
+    match its secrets (``Secrets``), a value too short to redact everywhere left as they leave it."""
 
     def __init__(self, known: Iterable[str] = ()) -> None:
-        forms = {form for value in known if len(value) >= MIN_SECRET_LENGTH for form in secret_forms(value)}
-        self._known = re.compile("|".join(map(re.escape, sorted(forms, key=len, reverse=True)))) if forms else None
+        self._known = Secrets()
+        self._known.add_all(known, source="the run's configuration", warn=False)
         self.counts: Counter[str] = Counter()
 
     def redact(self, value: T) -> T:
@@ -69,20 +78,37 @@ class Redactor:
         return value
 
     def _text(self, text: str) -> str:
-        if self._known is not None:
-            text = self._known.sub(lambda match: self._redacted(RUN_SECRET, match), text)
-        text = self._urls(text)
+        text = self._scrubbed(URL_CREDENTIAL, self._url_credentials(text), text)
+        text = self._scrubbed(RUN_SECRET, self._known, text)
         for rule, shape in CREDENTIAL_SHAPES.items():
             text = shape.sub(lambda match, rule=rule: self._redacted(rule, match), text)
         return text
 
-    def _urls(self, text: str) -> str:
-        """``text`` with the credentials each URL in it carries redacted wherever they occur."""
-        found = {value for match in _URL.finditer(text) for value in url_credentials(match.group(1))
-                 if len(value) >= MIN_SECRET_LENGTH}
-        for value in sorted(found, key=len, reverse=True):
-            self.counts[URL_CREDENTIAL] += text.count(value)
-            text = text.replace(value, f"[redacted:{len(value)}]")
+    def _url_credentials(self, text: str) -> Secrets:
+        """The credentials ``text``'s URLs carry in the open, each password and credential-like query value. Read
+        before any other rule writes a marker into a URL, and in one pass over each run of URL characters, however many
+        URLs it holds."""
+        found = Secrets()
+        for run in _URL_TEXT.finditer(text):
+            chunk = run.group(0)
+            if "://" not in chunk:
+                continue
+            starts = list(_AUTHORITY.finditer(chunk))
+            for start, after in zip(starts, [*(later.start() for later in starts[1:]), len(chunk)]):
+                userinfo, at, _ = start.group(1).rpartition("@")
+                if at and ":" in userinfo:
+                    found.add(userinfo.partition(":")[2], source="a URL", warn=False)
+                for pair in _QUERY_PAIR.finditer(chunk, start.start(), after):  # a value ends where the next URL starts
+                    found.add_all([value.rstrip(_TRAILING) for value in query_credentials(pair.group(1))],
+                                  source="a URL", warn=False)
+        return found
+
+    def _scrubbed(self, rule: str, secrets: Secrets, text: str) -> str:
+        """``text`` with ``secrets`` redacted wherever they occur, each counted under ``rule``."""
+        before = text.count(_MARKER)
+        text = secrets.scrub(text)
+        if redacted := text.count(_MARKER) - before:
+            self.counts[rule] += redacted
         return text
 
     def _redacted(self, rule: str, match: re.Match[str]) -> str:
