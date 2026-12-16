@@ -199,12 +199,15 @@ def test_peer_tools_false_turns_the_peer_agents_server_off_for_its_run(codex, mo
     assert off_urls == ["https://gw/mcp"]
 
 
+OVERLAP_WAIT_SECONDS = 5
+
+
 def test_peer_tools_false_holds_when_a_turn_that_keeps_peer_agents_overlaps(codex, monkeypatch):
     """A turn that turns peer_agents off stays off when a turn of another context that keeps it writes config.toml while
     the first waits to start its CLI: the off is that run's own override, and the file holds the entry it names."""
     codex_home = Path(os.environ["CODEX_HOME"])
     monkeypatch.setenv("A2A_PORT", "8000")
-    held, release = asyncio.Event(), asyncio.Event()
+    held, release, both_ran = asyncio.Event(), asyncio.Event(), asyncio.Event()
     reads = 0
 
     async def held_catalog(builtin_tools, timeout_s=0):
@@ -219,6 +222,8 @@ def test_peer_tools_false_holds_when_a_turn_that_keeps_peer_agents_overlaps(code
 
     async def fake_run_codex(**kwargs):
         runs.append((set(_servers(codex_home)), set(kwargs["config_overrides"])))
+        if len(runs) == 2:
+            both_ran.set()
         return codex_bridge.CodexResult(response="ok", tool_call_count=0, session_id="t")
 
     monkeypatch.setattr(a2a_server.codex_config, "catalog_overrides", held_catalog)
@@ -229,14 +234,11 @@ def test_peer_tools_false_holds_when_a_turn_that_keeps_peer_agents_overlaps(code
             await client.post("/ext/mcp-config", json={"url": "https://gw/mcp", "name": "env4821"})
             await client.post("/ext/agent-config", json={"role": "solver", "peer_tools": False})
             await codex.send(client, "off", "context-off", blocking=False)
-            await asyncio.wait_for(held.wait(), 5)
+            await asyncio.wait_for(held.wait(), OVERLAP_WAIT_SECONDS)
             await client.post("/ext/agent-config", json={"role": "solver", "peer_tools": True})
             await codex.send(client, "on", "context-on")
             release.set()
-            for _ in range(500):
-                if len(runs) == 2:
-                    break
-                await asyncio.sleep(0.01)
+            await asyncio.wait_for(both_ran.wait(), OVERLAP_WAIT_SECONDS)
 
     asyncio.run(exercise())
 
