@@ -40,6 +40,13 @@ DEFAULT_APP_NAME = "agent-env"
 # from the env at deploy time, not import time.
 MODAL_APP_NAME_ENV_VAR = "AGENT_ENV_MODAL_APP_NAME"
 
+# An env whose container env sets this to "1" gets a Modal OIDC identity token (MODAL_IDENTITY_TOKEN, refreshed in the
+# file at MODAL_IDENTITY_TOKEN_FILE), which it exchanges for short-lived cloud credentials (an AWS role trusting
+# oidc.modal.com, for instance) instead of holding long-lived keys. Only a provider configured with
+# oidc_identity_token = true issues one: cloud roles trust a token by its workspace, so tokens are issued only from a
+# provider whose workspace is reserved for the envs those roles serve. Sandboxes get no token unless they ask for one.
+OIDC_IDENTITY_TOKEN_ENV_VAR = "AGENT_ENV_OIDC_IDENTITY_TOKEN"
+
 # Public: out-of-tree Modal providers (a GPU one, for instance) import it too.
 ECR_READER_SECRET_KEYS = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]
 
@@ -102,6 +109,38 @@ async def _terminate_by_id(client, sandbox_id: str) -> None:
         await sb.terminate.aio()
     except modal.exception.NotFoundError:
         logger.info("Modal sandbox %s was already gone at terminate", sandbox_id)
+
+
+def _host_within(host: str, ceiling: str) -> bool:
+    """Whether every name ``host`` admits is also admitted by ``ceiling``: equal names, or a ``*.suffix`` ceiling and a
+    host (or ``*.`` pattern) under that suffix."""
+    host, ceiling = host.lower(), ceiling.lower()
+    if ceiling.startswith("*."):
+        return host.endswith(ceiling[1:])
+    return host == ceiling
+
+
+def _cidr_within(cidr: str, ceiling: str) -> bool:
+    import ipaddress
+
+    inner, outer = ipaddress.ip_network(cidr, strict=False), ipaddress.ip_network(ceiling, strict=False)
+    return inner.version == outer.version and inner.subnet_of(outer)
+
+
+def _within_ceiling(requested: NetworkPolicy, ceiling: NetworkPolicy) -> NetworkPolicy:
+    """The egress a sandbox gets under a provider's ceiling: the ceiling when the deploy asks for no limit, otherwise
+    the destinations the deploy asks for that the ceiling also allows. Never more than either; what the ceiling
+    forbids is dropped (and logged), so a narrower request stays narrow."""
+    if not ceiling.restricts_egress:
+        return requested
+    if not requested.restricts_egress:
+        return ceiling
+    hosts = tuple(h for h in requested.allow_hosts if any(_host_within(h, c) for c in ceiling.allow_hosts))
+    cidrs = tuple(c for c in requested.allow_cidrs if any(_cidr_within(c, x) for x in ceiling.allow_cidrs))
+    dropped = [h for h in requested.allow_hosts if h not in hosts] + [c for c in requested.allow_cidrs if c not in cidrs]
+    if dropped:
+        logger.warning(f"egress outside the provider's network policy dropped: {dropped}")
+    return NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=hosts, allow_cidrs=cidrs)
 
 
 def _modal_network_kwargs(policy: NetworkPolicy) -> dict:
@@ -311,8 +350,29 @@ class ModalSandboxProvider(SandboxProvider):
         ecr_pull_secret_name: Optional[str] = None,
         environment_name: Optional[str] = None,
         idle_timeout: Optional[int] = None,
+        sandbox_type: Optional[str] = None,
+        token_id: Optional[str] = None,
+        token_secret: Optional[str] = None,
+        oidc_identity_token: bool = False,
+        network_policy: Optional[dict] = None,
     ):
+        """``sandbox_type``, ``token_id``/``token_secret`` (``env:``/``secret:`` references) and ``oidc_identity_token``
+        let a second ``[sandbox.providers.<name>]`` table run sandboxes in another Modal workspace, e.g. one reserved
+        for a restricted dataset, whose envs may request identity tokens. Without them the provider is the default
+        ``modal`` one: the deployment's Modal credentials, and no identity tokens. ``network_policy`` (a NetworkPolicy
+        dict, e.g. ``{"mode": "allowlist", "allow_hosts": [...]}``) is a ceiling on every sandbox the provider makes: a
+        deploy gets its own narrower policy, or the ceiling when it asks for none."""
         self._app_name = _resolve_app_base_name(app_name)
+        if sandbox_type and sandbox_type != self._sandbox_cls.type:
+            # The registry requires a sandbox's .type to equal its provider's config key.
+            self._sandbox_cls = type(f"{self._sandbox_cls.__name__}[{sandbox_type}]", (self._sandbox_cls,), {"type": sandbox_type})
+        if (token_id is None) != (token_secret is None):
+            raise ValueError("set both token_id and token_secret, or neither")
+        self._credential_refs = (token_id, token_secret) if token_id is not None else None
+        self._oidc_identity_token = oidc_identity_token
+        # A ceiling on every sandbox's egress, whatever a deploy asks for: a provider whose sandboxes hold credentials
+        # to restricted data (oidc_identity_token) pins where they may connect. A narrower deploy policy stays narrower.
+        self._enforced_policy = NetworkPolicy.from_dict(network_policy) if network_policy else None
         self._ecr_pull_secret_name = ecr_pull_secret_name
         self._environment_name = environment_name
         self._idle_timeout = idle_timeout
@@ -331,7 +391,10 @@ class ModalSandboxProvider(SandboxProvider):
     async def _get_client(self) -> modal.Client:
         if self._client is None:
             from agent_env.config import get_config
-            token_id, token_secret = get_config().get_modal_credentials()
+            if self._credential_refs is not None:
+                token_id, token_secret = (get_config().resolve_reference(ref) for ref in self._credential_refs)
+            else:
+                token_id, token_secret = get_config().get_modal_credentials()
             self._client = await modal.Client.from_credentials.aio(token_id, token_secret)
             self._token_id = token_id
         return self._client
@@ -406,6 +469,8 @@ class ModalSandboxProvider(SandboxProvider):
                 "(modal.Sandbox.create) has no i6pn parameter."
             )
         effective = self.effective_network_policy(network_policy)
+        if self._enforced_policy is not None:
+            effective = _within_ceiling(effective, self._enforced_policy)
         attribution = dict(attribution or {})
 
         # Modal bills by App tags, and the one shared App is tagged once, so it carries only the
@@ -447,6 +512,13 @@ class ModalSandboxProvider(SandboxProvider):
         )
         if region is not None:
             create_kwargs["region"] = region
+        if (env or {}).get(OIDC_IDENTITY_TOKEN_ENV_VAR) == "1":
+            if not self._oidc_identity_token:
+                raise ValueError(
+                    f"{OIDC_IDENTITY_TOKEN_ENV_VAR}=1 asks for a Modal identity token, which only a sandbox provider "
+                    "configured with oidc_identity_token = true issues"
+                )
+            create_kwargs["include_oidc_identity_token"] = True
 
         async def create(image: modal.Image) -> modal.Sandbox:
             if self._gpu:
