@@ -1,6 +1,7 @@
 """An eval's stats block (eval.block.stats_block), its schema and its text (eval.render.render_stats)."""
 import dataclasses
 import json
+import math
 import os
 import random
 import subprocess
@@ -10,7 +11,9 @@ import jsonschema
 import pytest
 
 from agent_env.eval import block as block_module
+from agent_env.eval import stats as stats_module
 from agent_env.eval.block import (
+    DECIMALS,
     PER_TASK,
     SCHEMA,
     STATS_LABEL,
@@ -88,6 +91,31 @@ def test_processes_with_different_string_hashing_give_the_same_bytes():
                               env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in ("1", "2", "3")}
     assert outputs == {b"\n".join(canonical_json(json.loads(block_path(name).read_text())) for name in NAMES)}
 
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_a_t_quantile_a_bit_off_as_another_platforms_libm_gives_it_writes_the_same_bytes(name, monkeypatch):
+    """Linux's and macOS's libm round the t quantile's lgamma, log and exp differently in the last bit; the record's
+    floats are rounded to DECIMALS places so that a block rebuilt on either gives the same bytes."""
+    runs, plan, options = load(name)
+    here = stats_block(runs, plan, options).to_json()
+    quantile = stats_module.t_quantile
+    for direction in (math.inf, -math.inf):
+        monkeypatch.setattr(stats_module, "t_quantile", lambda p, df: math.nextafter(quantile(p, df), direction))
+        assert stats_block(runs, plan, options).to_json() == here
+    floats = [x for x in _numbers(json.loads(here)) if isinstance(x, float)]
+    assert floats and all(x == round(x, DECIMALS) for x in floats)
+
+
+def _numbers(node):
+    if isinstance(node, dict):
+        for value in node.values():
+            yield from _numbers(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _numbers(value)
+    elif not isinstance(node, (bool, str)) and node is not None:
+        yield node
 
 @pytest.mark.parametrize("name", NAMES)
 def test_every_row_has_pass_at_k_and_pass_hat_k_at_every_k_from_one_to_the_most_values_a_task_has(name):

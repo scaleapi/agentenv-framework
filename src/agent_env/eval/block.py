@@ -31,6 +31,9 @@ STATS_LABEL = "stats v1, tasks independent"
 SCHEMA = Path(__file__).with_name("stats_block_v1.schema.json")
 # A row's minimum passing score when its tasks' thresholds differ.
 PER_TASK = "per_task"
+# The record's floats are rounded to this many decimal places: the t quantile's libm calls differ in the last bit
+# between platforms, and a stored block rebuilt on another machine must give the same bytes.
+DECIMALS = 12
 ROLES = {"solver": SOLVER, "user_simulator": USER_SIMULATOR, "judge": JUDGE}
 
 Split = Union[VarianceSplit, NoSplit]
@@ -152,7 +155,7 @@ class StatsBlock:
             "tasks_independent": True,
             "view": self.options.view,
             "partial": self.partial,
-            "settings": {"grade": self.options.grade, "min_passing_score": self.options.min_passing_score},
+            "settings": {"grade": self.options.grade, "min_passing_score": _number(self.options.min_passing_score)},
             "headline": {"single": self.headline.single, "picked": self.headline.picked,
                          **_row_dict(self.headline.row)},
             "grades": [_row_dict(row) for row in self.grades],
@@ -167,7 +170,7 @@ class StatsBlock:
                          "no_graded_run": [_key_dict(key) for key in self.coverage.no_graded_run],
                          "without_headline": [{**_key_dict(key), "why": why}
                                               for key, why in self.coverage.without_headline]},
-            "per_task": [{"task_id": task.task_id, "version": task.version, "mean": task.mean,
+            "per_task": [{"task_id": task.task_id, "version": task.version, "mean": _number(task.mean),
                           "passed": task.passed, "graded": task.graded} for task in self.per_task],
             "breakdowns": {"agent": [_breakdown_dict(group) for group in self.by_agent],
                            "model": {role: [_breakdown_dict(group) for group in groups]
@@ -258,8 +261,8 @@ def _by_cause(runs: Sequence[RunValue], state: RunState) -> dict[str, int]:
 def _estimate_dict(estimate: Optional[Estimate]) -> Optional[dict[str, Any]]:
     if estimate is None:
         return None
-    return {"value": estimate.value, "lo": estimate.lo, "hi": estimate.hi, "method": str(estimate.method),
-            "basis": str(estimate.basis), "n": estimate.n}
+    return {"value": _number(estimate.value), "lo": _number(estimate.lo), "hi": _number(estimate.hi),
+            "method": str(estimate.method), "basis": str(estimate.basis), "n": estimate.n}
 
 
 def _curve_dict(curve: Tuple[PassRow, ...], estimate: Callable[[PassRow], Optional[Estimate]]) -> dict[str, Any]:
@@ -270,7 +273,7 @@ def _curve_dict(curve: Tuple[PassRow, ...], estimate: Callable[[PassRow], Option
 
 def _row_dict(row: GradeStats) -> dict[str, Any]:
     return {"grade": row.grade, "recorded_by": row.recorded_by, "tasks": row.tasks,
-            "min_passing_score": row.min_passing_score, "mean": _estimate_dict(row.mean),
+            "min_passing_score": _number(row.min_passing_score), "mean": _estimate_dict(row.mean),
             "pass_rate": _estimate_dict(row.pass_rate),
             "pass_at_k": _curve_dict(row.pass_curve, lambda r: r.pass_at),
             "pass_hat_k": _curve_dict(row.pass_curve, lambda r: r.pass_hat)}
@@ -279,9 +282,14 @@ def _row_dict(row: GradeStats) -> dict[str, Any]:
 def _split_dict(split: Split) -> dict[str, Any]:
     if isinstance(split, NoSplit):
         return {"of": str(split.of), "reason": str(split.reason), "tasks": split.tasks}
-    return {"of": str(split.of), "task_share": split.task_share, "run_share": split.run_share,
-            "clamped": split.clamped, "advice": str(split.advice), "more_tasks": split.more_tasks,
-            "more_runs": split.more_runs}
+    return {"of": str(split.of), "task_share": _number(split.task_share), "run_share": _number(split.run_share),
+            "clamped": split.clamped, "advice": str(split.advice), "more_tasks": _number(split.more_tasks),
+            "more_runs": _number(split.more_runs)}
+
+
+def _number(value: Any) -> Any:
+    """A float rounded to `DECIMALS`; anything else, a count, None or `PER_TASK`, as it is."""
+    return round(value, DECIMALS) if isinstance(value, float) else value
 
 
 def _key_dict(key: TaskKey) -> dict[str, Any]:
