@@ -19,8 +19,9 @@ from typing import Any
 
 from agentenv_protocol.atif import profile_of
 
-#: OTLP's span kind and status codes, as OTLP JSON writes them.
+#: OTLP's span kind and status codes, as OTLP JSON writes them, and its id widths in hex digits.
 SPAN_KIND_INTERNAL = 1
+TRACE_ID_HEX, SPAN_ID_HEX = 32, 16
 STATUS_OK, STATUS_ERROR = 1, 2
 #: How much of a value an attribute holds, as harbor-atif2otel cuts them: a message, and a call's arguments or result.
 MAX_ATTRIBUTE_BYTES = 10240
@@ -39,7 +40,7 @@ def trace(documents: list[Mapping[str, Any]], *, seed: str | None = None,
     its trace and span ids, the same for every export of it; without it, the documents' own ids do."""
     first = documents[0]
     seed = seed or first.get("session_id") or first.get("trajectory_id") or _digest(json.dumps(first, sort_keys=True))
-    builder = _Trace(hashlib.sha256(str(seed).encode()).hexdigest()[:32])
+    builder = _Trace(_digest(str(seed))[:TRACE_ID_HEX])
     builder.trajectory(documents, parent=None, key="root")
     return {"resourceSpans": [{
         "resource": {"attributes": _attributes([
@@ -56,12 +57,12 @@ class _Trace:
 
     def trajectory(self, documents: list[Mapping[str, Any]], *, parent: str | None, key: str, at: int = 0,
                    visible: Mapping[str, Mapping[str, Any]] | None = None,
-                   expanding: frozenset[str] = frozenset()) -> dict[str, Any]:
+                   expanding: frozenset[int] = frozenset()) -> dict[str, Any]:
         """An AGENT span for ``documents`` (one trajectory, or a context's chain of them), its turns, steps and
         sub-agents under it, the span itself spanning them. ``at`` is the time of steps the run gave none, as a
         sub-agent's call's; ``visible`` the sub-agents a sub-agent's calls can name, its parent's, as the builder
-        keeps them all at the top; ``expanding`` the sub-agents already being traced above, which a loop of references
-        names again."""
+        keeps them all at the top; ``expanding`` the sub-agents already being traced above, by the trajectory object
+        itself, since an id is unique only among its siblings: a loop of references reaches one of them again."""
         first = documents[0]
         agent = _map(first.get("agent"))
         steps = [(index, step) for index, document in enumerate(documents) for step in _list(document.get("steps"))
@@ -119,7 +120,7 @@ class _Trace:
 
     def _step(self, key: str, parent: str, step: Mapping[str, Any], time: int, agent: Mapping[str, Any],
               before: list[Mapping[str, Any]], results: Mapping[str, Mapping[str, Any]],
-              subagents: Mapping[str, Mapping[str, Any]], expanding: frozenset[str]) -> list[dict[str, Any]]:
+              subagents: Mapping[str, Mapping[str, Any]], expanding: frozenset[int]) -> list[dict[str, Any]]:
         """The spans of one step, its sub-agents' included."""
         profile = profile_of(step)
         spans = []
@@ -173,15 +174,15 @@ class _Trace:
             for ref_number, ref in enumerate(refs if isinstance(refs, list) else [refs] if refs else []):
                 named = ref.get("trajectory_id") if isinstance(ref, Mapping) else None
                 sub = subagents.get(named)
-                if sub is not None and named not in expanding:
+                if sub is not None and id(sub) not in expanding:
                     sub_root = self.trajectory([sub], parent=tool["spanId"], key=f"{key}:tool:{number}:sub:{ref_number}",
-                                               at=time, visible=subagents, expanding=expanding | {named})
+                                               at=time, visible=subagents, expanding=expanding | {id(sub)})
                     spans.append(sub_root)
         return spans
 
     def _span(self, key: str, parent: str | None, name: str, attributes: Iterable[tuple[str, Any]], time: int = 0, *,
               end: int | None = None, error: str | None = None) -> dict[str, Any]:
-        span = {"traceId": self.trace_id, "spanId": _digest(f"{self.trace_id}:{key}")[:16], "name": str(name),
+        span = {"traceId": self.trace_id, "spanId": _digest(f"{self.trace_id}:{key}")[:SPAN_ID_HEX], "name": str(name),
                 "kind": SPAN_KIND_INTERNAL, "startTimeUnixNano": str(time),
                 "endTimeUnixNano": str(time if end is None else end), "attributes": _attributes(attributes),
                 "status": {"code": STATUS_ERROR, "message": error} if error else {"code": STATUS_OK}}

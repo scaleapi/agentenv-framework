@@ -303,3 +303,12 @@ def test_a_sub_agent_a_sub_agent_spawns_hangs_under_its_call_and_a_loop_of_refer
     assert by_id[agents["deeper"]["parentSpanId"]]["name"] == "Task"
     assert by_id[by_id[agents["deeper"]["parentSpanId"]]["parentSpanId"]]["name"] == "sub"
     assert sum(span["name"] == "sub" for span in spans) == 1
+
+
+def test_a_sub_agent_named_as_its_parent_is_traced_and_only_a_reference_back_to_the_same_one_stops():
+    child = _trajectory("worker", [_agent_step(1, "c1", "grep", "the child's work")])
+    worker = _trajectory("worker", [_agent_step(1, "w1", "Task", "delegated", ref="worker")], subagents=[child])
+    root = _trajectory("root", [_agent_step(1, "r1", "Task", "delegated", ref="worker")], subagents=[worker])
+    spans = _spans(trace([root]))
+    assert [span["name"] for span in spans if _kind(span) == "AGENT"] == ["root", "worker", "worker"]
+    assert "the child's work" in {_attributes(span)["output.value"] for span in spans if _kind(span) == "TOOL"}
