@@ -131,6 +131,8 @@ def _within_ceiling(requested: NetworkPolicy, ceiling: NetworkPolicy) -> Network
     """The egress a sandbox gets under a provider's ceiling: the ceiling when the deploy asks for no limit, otherwise
     the destinations the deploy asks for that the ceiling also allows. Never more than either; what the ceiling
     forbids is dropped (and logged), so a narrower request stays narrow."""
+    if not ceiling.restricts_egress:
+        return requested
     if not requested.restricts_egress:
         return ceiling
     hosts = tuple(h for h in requested.allow_hosts if any(_host_within(h, c) for c in ceiling.allow_hosts))

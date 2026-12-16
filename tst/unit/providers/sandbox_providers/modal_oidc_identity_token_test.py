@@ -137,5 +137,18 @@ async def test_platform_hosts_need_the_ceiling_too():
 
 
 @pytest.mark.asyncio
+async def test_an_unrestricted_ceiling_leaves_a_deploy_allowlist_as_it_is():
+    asked = NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=("pypi.org",), allow_cidrs=("10.0.0.0/8",))
+    kwargs = await _egress({"mode": "allow_all"}, asked)
+    assert "pypi.org" in kwargs["outbound_domain_allowlist"]
+    assert kwargs["outbound_cidr_allowlist"] == ["10.0.0.0/8"]
+
+
+@pytest.mark.asyncio
+async def test_an_unrestricted_ceiling_with_no_deploy_limit_stays_open():
+    assert "outbound_domain_allowlist" not in await _egress({"mode": "allow_all"}, None)
+
+
+@pytest.mark.asyncio
 async def test_without_a_provider_policy_the_deploy_policy_applies():
     assert "outbound_domain_allowlist" not in await _create_kwargs(_provider(), {})
