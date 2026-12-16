@@ -1,0 +1,611 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent-env stats block, stats version 1",
+  "description": "An eval's results by stats version 1's rules (agent_env.eval.block.stats_block). Every interval is its bounds, lo and hi, never a half-width: Wilson intervals and t intervals cut at 0 or 1 aren't even about their value. An estimate with no graded task is null.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "stats_version",
+    "tasks_independent",
+    "view",
+    "partial",
+    "settings",
+    "headline",
+    "grades",
+    "variance_split",
+    "runs",
+    "coverage",
+    "per_task",
+    "breakdowns"
+  ],
+  "properties": {
+    "stats_version": {
+      "const": 1
+    },
+    "tasks_independent": {
+      "const": true,
+      "description": "Version 1 treats the tasks as independent draws: the task is the unit of every interval."
+    },
+    "view": {
+      "type": "boolean",
+      "description": "Built with a show-time override (eval show's flags, a hub view): never an instance's stored record."
+    },
+    "partial": {
+      "type": "boolean",
+      "description": "Some run was pending when the block was built."
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grade",
+        "min_passing_score"
+      ],
+      "properties": {
+        "grade": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The grade --grade picked in place of each task's headline."
+        },
+        "min_passing_score": {
+          "$ref": "#/$defs/threshold_or_null",
+          "description": "The minimum passing score that re-derived the headline's passes."
+        }
+      }
+    },
+    "headline": {
+      "description": "The row the eval leads with. Without a single headline it is empty and the grade rows are the results.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/row_fields"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "single",
+        "picked"
+      ],
+      "properties": {
+        "single": {
+          "type": "boolean"
+        },
+        "picked": {
+          "type": "boolean",
+          "description": "--grade chose the grade."
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "grades": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/row"
+      },
+      "description": "A row per grade any task records, by name, each over the tasks that record it."
+    },
+    "variance_split": {
+      "description": "How the headline's uncertainty splits between task to task and run to run; null without a single headline.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mean",
+            "pass_rate"
+          ],
+          "properties": {
+            "mean": {
+              "$ref": "#/$defs/split"
+            },
+            "pass_rate": {
+              "$ref": "#/$defs/split"
+            }
+          }
+        }
+      ]
+    },
+    "runs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "slots",
+        "graded",
+        "ungraded_by_cause",
+        "not_run_by_reason",
+        "pending"
+      ],
+      "properties": {
+        "slots": {
+          "$ref": "#/$defs/count"
+        },
+        "graded": {
+          "$ref": "#/$defs/count"
+        },
+        "ungraded_by_cause": {
+          "$ref": "#/$defs/counts"
+        },
+        "not_run_by_reason": {
+          "$ref": "#/$defs/counts"
+        },
+        "pending": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_tasks",
+        "graded_tasks",
+        "headline_tasks",
+        "no_graded_run",
+        "without_headline"
+      ],
+      "properties": {
+        "total_tasks": {
+          "$ref": "#/$defs/count"
+        },
+        "graded_tasks": {
+          "$ref": "#/$defs/count"
+        },
+        "headline_tasks": {
+          "$ref": "#/$defs/count"
+        },
+        "no_graded_run": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/task_key"
+          }
+        },
+        "without_headline": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "task_id",
+              "version",
+              "why"
+            ],
+            "properties": {
+              "task_id": {
+                "type": "string"
+              },
+              "version": {
+                "$ref": "#/$defs/count"
+              },
+              "why": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "per_task": {
+      "type": "array",
+      "description": "Each task's headline over its runs, by task id and version; empty without a single headline.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "task_id",
+          "version",
+          "mean",
+          "passed",
+          "graded"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "version": {
+            "$ref": "#/$defs/count"
+          },
+          "mean": {
+            "$ref": "#/$defs/unit"
+          },
+          "passed": {
+            "$ref": "#/$defs/count"
+          },
+          "graded": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "breakdowns": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agent",
+        "model"
+      ],
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/groups"
+        },
+        "model": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "solver",
+            "user_simulator",
+            "judge"
+          ],
+          "properties": {
+            "solver": {
+              "$ref": "#/$defs/groups"
+            },
+            "user_simulator": {
+              "$ref": "#/$defs/groups"
+            },
+            "judge": {
+              "$ref": "#/$defs/groups"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "unit": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "share": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "threshold": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1
+    },
+    "threshold_or_null": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/threshold"
+        }
+      ]
+    },
+    "task_key": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "version"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string"
+        },
+        "version": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "estimate_fields": {
+      "description": "A mean with its 95% interval: lo and hi are null when it is a single value (method none). basis is tasks, or runs for one task's mean over its runs; n counts the values the interval is over.",
+      "type": "object",
+      "required": [
+        "value",
+        "lo",
+        "hi",
+        "method",
+        "basis",
+        "n"
+      ],
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/unit"
+        },
+        "lo": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/unit"
+            }
+          ]
+        },
+        "hi": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/unit"
+            }
+          ]
+        },
+        "method": {
+          "enum": [
+            "t",
+            "wilson",
+            "none"
+          ]
+        },
+        "basis": {
+          "enum": [
+            "tasks",
+            "runs"
+          ]
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "if": {
+        "properties": {
+          "method": {
+            "const": "none"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "lo": {
+            "type": "null"
+          },
+          "hi": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "lo": {
+            "$ref": "#/$defs/unit"
+          },
+          "hi": {
+            "$ref": "#/$defs/unit"
+          }
+        }
+      }
+    },
+    "estimate": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/estimate_fields"
+            }
+          ],
+          "unevaluatedProperties": false
+        }
+      ]
+    },
+    "pass_entry": {
+      "description": "pass@k or pass^k at one k, over the tasks with at least k values (tasks); left_out counts the tasks with values but fewer than k.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/estimate_fields"
+        }
+      ],
+      "required": [
+        "tasks",
+        "left_out"
+      ],
+      "properties": {
+        "tasks": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "left_out": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "curve": {
+      "description": "An entry for every k from 1 to the most values any task has, keyed by k.",
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[1-9][0-9]*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/pass_entry"
+      }
+    },
+    "split": {
+      "description": "A variance split (shares summing to 1), or why there is none.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "of",
+            "task_share",
+            "run_share",
+            "clamped",
+            "advice",
+            "more_tasks",
+            "more_runs"
+          ],
+          "properties": {
+            "of": {
+              "enum": [
+                "mean",
+                "pass_rate"
+              ]
+            },
+            "task_share": {
+              "$ref": "#/$defs/share"
+            },
+            "run_share": {
+              "$ref": "#/$defs/share"
+            },
+            "clamped": {
+              "type": "boolean"
+            },
+            "advice": {
+              "enum": [
+                "task_to_task",
+                "run_to_run",
+                "nearly_all_task_to_task",
+                "nearly_all_run_to_run",
+                "about_even"
+              ]
+            },
+            "more_tasks": {
+              "$ref": "#/$defs/share"
+            },
+            "more_runs": {
+              "$ref": "#/$defs/share"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "of",
+            "reason",
+            "tasks"
+          ],
+          "properties": {
+            "of": {
+              "enum": [
+                "mean",
+                "pass_rate"
+              ]
+            },
+            "reason": {
+              "enum": [
+                "too_few_tasks",
+                "no_repeated_runs",
+                "no_variance"
+              ]
+            },
+            "tasks": {
+              "$ref": "#/$defs/count"
+            }
+          }
+        }
+      ]
+    },
+    "groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "value",
+          "tasks",
+          "mean",
+          "pass_rate"
+        ],
+        "properties": {
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tasks": {
+            "$ref": "#/$defs/count"
+          },
+          "mean": {
+            "$ref": "#/$defs/estimate"
+          },
+          "pass_rate": {
+            "$ref": "#/$defs/estimate"
+          }
+        }
+      }
+    },
+    "row_fields": {
+      "type": "object",
+      "required": [
+        "grade",
+        "recorded_by",
+        "tasks",
+        "min_passing_score",
+        "mean",
+        "pass_rate",
+        "pass_at_k",
+        "pass_hat_k"
+      ],
+      "properties": {
+        "grade": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The grade's step id, or \"headline\" when the tasks lead with different grades."
+        },
+        "recorded_by": {
+          "$ref": "#/$defs/count",
+          "description": "The tasks that record it."
+        },
+        "tasks": {
+          "$ref": "#/$defs/count",
+          "description": "The tasks whose runs gave it a value."
+        },
+        "min_passing_score": {
+          "description": "The one minimum passing score its passes were judged at, \"per_task\" when they differ, null with no value.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/threshold"
+            },
+            {
+              "const": "per_task"
+            }
+          ]
+        },
+        "mean": {
+          "$ref": "#/$defs/estimate"
+        },
+        "pass_rate": {
+          "$ref": "#/$defs/estimate"
+        },
+        "pass_at_k": {
+          "$ref": "#/$defs/curve"
+        },
+        "pass_hat_k": {
+          "$ref": "#/$defs/curve"
+        }
+      }
+    },
+    "row": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/row_fields"
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

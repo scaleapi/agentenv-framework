@@ -1,0 +1,236 @@
+{
+ "breakdowns": {
+  "agent": [],
+  "model": {
+   "judge": [],
+   "solver": [],
+   "user_simulator": []
+  }
+ },
+ "coverage": {
+  "graded_tasks": 12,
+  "headline_tasks": 1,
+  "no_graded_run": [],
+  "total_tasks": 12,
+  "without_headline": [
+   {
+    "task_id": "qa-01",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-02",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-03",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-04",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-05",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-06",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-07",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-08",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-09",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-10",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   },
+   {
+    "task_id": "qa-11",
+    "version": 1,
+    "why": "records a score at each of correct, style; name its headline in headline_verifiers"
+   }
+  ]
+ },
+ "grades": [
+  {
+   "grade": "correct",
+   "mean": {
+    "basis": "tasks",
+    "hi": 0.7686783765482609,
+    "lo": 0.4813216234517391,
+    "method": "t",
+    "n": 12,
+    "value": 0.625
+   },
+   "min_passing_score": 1.0,
+   "pass_at_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.7686783765482609,
+     "left_out": 0,
+     "lo": 0.4813216234517391,
+     "method": "t",
+     "n": 12,
+     "tasks": 12,
+     "value": 0.625
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 1.0,
+     "left_out": 0,
+     "lo": 0.7575059933447592,
+     "method": "wilson",
+     "n": 12,
+     "tasks": 12,
+     "value": 1.0
+    }
+   },
+   "pass_hat_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.7686783765482609,
+     "left_out": 0,
+     "lo": 0.4813216234517391,
+     "method": "t",
+     "n": 12,
+     "tasks": 12,
+     "value": 0.625
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 0.5323053349335657,
+     "left_out": 0,
+     "lo": 0.08894166839405473,
+     "method": "wilson",
+     "n": 12,
+     "tasks": 12,
+     "value": 0.25
+    }
+   },
+   "pass_rate": {
+    "basis": "tasks",
+    "hi": 0.7686783765482609,
+    "lo": 0.4813216234517391,
+    "method": "t",
+    "n": 12,
+    "value": 0.625
+   },
+   "recorded_by": 12,
+   "tasks": 12
+  },
+  {
+   "grade": "style",
+   "mean": {
+    "basis": "tasks",
+    "hi": 0.8035772836319152,
+    "lo": 0.5936954436408121,
+    "method": "t",
+    "n": 11,
+    "value": 0.6986363636363636
+   },
+   "min_passing_score": 0.8,
+   "pass_at_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.6277397847817162,
+     "left_out": 0,
+     "lo": 0.09953294249101108,
+     "method": "t",
+     "n": 11,
+     "tasks": 11,
+     "value": 0.36363636363636365
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 0.8318196702937639,
+     "left_out": 1,
+     "lo": 0.31267376973365835,
+     "method": "wilson",
+     "n": 10,
+     "tasks": 10,
+     "value": 0.6
+    }
+   },
+   "pass_hat_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.6277397847817162,
+     "left_out": 0,
+     "lo": 0.09953294249101108,
+     "method": "t",
+     "n": 11,
+     "tasks": 11,
+     "value": 0.36363636363636365
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 0.5098375284633583,
+     "left_out": 1,
+     "lo": 0.056682151454375274,
+     "method": "wilson",
+     "n": 10,
+     "tasks": 10,
+     "value": 0.2
+    }
+   },
+   "pass_rate": {
+    "basis": "tasks",
+    "hi": 0.6277397847817162,
+    "lo": 0.09953294249101108,
+    "method": "t",
+    "n": 11,
+    "value": 0.36363636363636365
+   },
+   "recorded_by": 11,
+   "tasks": 11
+  }
+ ],
+ "headline": {
+  "grade": null,
+  "mean": null,
+  "min_passing_score": null,
+  "pass_at_k": {},
+  "pass_hat_k": {},
+  "pass_rate": null,
+  "picked": false,
+  "recorded_by": 1,
+  "single": false,
+  "tasks": 0
+ },
+ "partial": false,
+ "per_task": [],
+ "runs": {
+  "graded": 24,
+  "not_run_by_reason": {},
+  "pending": 0,
+  "slots": 24,
+  "ungraded_by_cause": {}
+ },
+ "settings": {
+  "grade": null,
+  "min_passing_score": null
+ },
+ "stats_version": 1,
+ "tasks_independent": true,
+ "variance_split": null,
+ "view": false
+}

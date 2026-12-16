@@ -1,0 +1,753 @@
+{
+ "breakdowns": {
+  "agent": [
+   {
+    "mean": {
+     "basis": "tasks",
+     "hi": 0.7480095887179977,
+     "lo": 0.6159359895132946,
+     "method": "t",
+     "n": 49,
+     "value": 0.6819727891156462
+    },
+    "pass_rate": {
+     "basis": "tasks",
+     "hi": 0.5637914190979111,
+     "lo": 0.3613786489292997,
+     "method": "t",
+     "n": 49,
+     "value": 0.4625850340136054
+    },
+    "tasks": 49,
+    "value": "pi"
+   }
+  ],
+  "model": {
+   "judge": [
+    {
+     "mean": {
+      "basis": "tasks",
+      "hi": 0.7480095887179977,
+      "lo": 0.6159359895132946,
+      "method": "t",
+      "n": 49,
+      "value": 0.6819727891156462
+     },
+     "pass_rate": {
+      "basis": "tasks",
+      "hi": 0.5637914190979111,
+      "lo": 0.3613786489292997,
+      "method": "t",
+      "n": 49,
+      "value": 0.4625850340136054
+     },
+     "tasks": 49,
+     "value": "claude-sonnet-5-5"
+    }
+   ],
+   "solver": [
+    {
+     "mean": {
+      "basis": "tasks",
+      "hi": 0.7480095887179977,
+      "lo": 0.6159359895132946,
+      "method": "t",
+      "n": 49,
+      "value": 0.6819727891156462
+     },
+     "pass_rate": {
+      "basis": "tasks",
+      "hi": 0.5637914190979111,
+      "lo": 0.3613786489292997,
+      "method": "t",
+      "n": 49,
+      "value": 0.4625850340136054
+     },
+     "tasks": 49,
+     "value": "claude-opus-5-5"
+    }
+   ],
+   "user_simulator": [
+    {
+     "mean": {
+      "basis": "tasks",
+      "hi": 0.7480095887179977,
+      "lo": 0.6159359895132946,
+      "method": "t",
+      "n": 49,
+      "value": 0.6819727891156462
+     },
+     "pass_rate": {
+      "basis": "tasks",
+      "hi": 0.5637914190979111,
+      "lo": 0.3613786489292997,
+      "method": "t",
+      "n": 49,
+      "value": 0.4625850340136054
+     },
+     "tasks": 49,
+     "value": null
+    }
+   ]
+  }
+ },
+ "coverage": {
+  "graded_tasks": 49,
+  "headline_tasks": 50,
+  "no_graded_run": [
+   {
+    "task_id": "summarize-receipt-07",
+    "version": 2
+   }
+  ],
+  "total_tasks": 50,
+  "without_headline": []
+ },
+ "grades": [
+  {
+   "grade": "resolved",
+   "mean": {
+    "basis": "tasks",
+    "hi": 0.7480095887179977,
+    "lo": 0.6159359895132946,
+    "method": "t",
+    "n": 49,
+    "value": 0.6819727891156462
+   },
+   "min_passing_score": 1.0,
+   "pass_at_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.5637914190979111,
+     "left_out": 0,
+     "lo": 0.3613786489292997,
+     "method": "t",
+     "n": 49,
+     "tasks": 49,
+     "value": 0.4625850340136054
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 0.7734723739903946,
+     "left_out": 0,
+     "lo": 0.5326500749891971,
+     "method": "t",
+     "n": 49,
+     "tasks": 49,
+     "value": 0.6530612244897959
+    },
+    "3": {
+     "basis": "tasks",
+     "hi": 0.8608782222272218,
+     "left_out": 3,
+     "lo": 0.6206486144237797,
+     "method": "wilson",
+     "n": 46,
+     "tasks": 46,
+     "value": 0.7608695652173914
+    }
+   },
+   "pass_hat_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.5637914190979111,
+     "left_out": 0,
+     "lo": 0.3613786489292997,
+     "method": "t",
+     "n": 49,
+     "tasks": 49,
+     "value": 0.4625850340136054
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 0.3749199599320512,
+     "left_out": 0,
+     "lo": 0.16929772714277866,
+     "method": "t",
+     "n": 49,
+     "tasks": 49,
+     "value": 0.27210884353741494
+    },
+    "3": {
+     "basis": "tasks",
+     "hi": 0.28224139552060995,
+     "left_out": 3,
+     "lo": 0.07572282227805467,
+     "method": "wilson",
+     "n": 46,
+     "tasks": 46,
+     "value": 0.15217391304347827
+    }
+   },
+   "pass_rate": {
+    "basis": "tasks",
+    "hi": 0.5637914190979111,
+    "lo": 0.3613786489292997,
+    "method": "t",
+    "n": 49,
+    "value": 0.4625850340136054
+   },
+   "recorded_by": 50,
+   "tasks": 49
+  },
+  {
+   "grade": "user-check",
+   "mean": {
+    "basis": "tasks",
+    "hi": 0.9263452509775401,
+    "lo": 0.8219540687503513,
+    "method": "t",
+    "n": 49,
+    "value": 0.8741496598639457
+   },
+   "min_passing_score": 1.0,
+   "pass_at_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.9263452509775401,
+     "left_out": 0,
+     "lo": 0.8219540687503513,
+     "method": "t",
+     "n": 49,
+     "tasks": 49,
+     "value": 0.8741496598639457
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 1.0,
+     "left_out": 0,
+     "lo": 0.979519491444733,
+     "method": "t",
+     "n": 49,
+     "tasks": 49,
+     "value": 0.9931972789115646
+    },
+    "3": {
+     "basis": "tasks",
+     "hi": 1.0,
+     "left_out": 3,
+     "lo": 0.9229264369144196,
+     "method": "wilson",
+     "n": 46,
+     "tasks": 46,
+     "value": 1.0
+    }
+   },
+   "pass_hat_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.9263452509775401,
+     "left_out": 0,
+     "lo": 0.8219540687503513,
+     "method": "t",
+     "n": 49,
+     "tasks": 49,
+     "value": 0.8741496598639457
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 0.8543249384161682,
+     "left_out": 0,
+     "lo": 0.6558791432164848,
+     "method": "t",
+     "n": 49,
+     "tasks": 49,
+     "value": 0.7551020408163265
+    },
+    "3": {
+     "basis": "tasks",
+     "hi": 0.7731900662924567,
+     "left_out": 3,
+     "lo": 0.5077005884206276,
+     "method": "wilson",
+     "n": 46,
+     "tasks": 46,
+     "value": 0.6521739130434783
+    }
+   },
+   "pass_rate": {
+    "basis": "tasks",
+    "hi": 0.9263452509775401,
+    "lo": 0.8219540687503513,
+    "method": "t",
+    "n": 49,
+    "value": 0.8741496598639457
+   },
+   "recorded_by": 50,
+   "tasks": 49
+  }
+ ],
+ "headline": {
+  "grade": "resolved",
+  "mean": {
+   "basis": "tasks",
+   "hi": 0.7480095887179977,
+   "lo": 0.6159359895132946,
+   "method": "t",
+   "n": 49,
+   "value": 0.6819727891156462
+  },
+  "min_passing_score": 1.0,
+  "pass_at_k": {
+   "1": {
+    "basis": "tasks",
+    "hi": 0.5637914190979111,
+    "left_out": 0,
+    "lo": 0.3613786489292997,
+    "method": "t",
+    "n": 49,
+    "tasks": 49,
+    "value": 0.4625850340136054
+   },
+   "2": {
+    "basis": "tasks",
+    "hi": 0.7734723739903946,
+    "left_out": 0,
+    "lo": 0.5326500749891971,
+    "method": "t",
+    "n": 49,
+    "tasks": 49,
+    "value": 0.6530612244897959
+   },
+   "3": {
+    "basis": "tasks",
+    "hi": 0.8608782222272218,
+    "left_out": 3,
+    "lo": 0.6206486144237797,
+    "method": "wilson",
+    "n": 46,
+    "tasks": 46,
+    "value": 0.7608695652173914
+   }
+  },
+  "pass_hat_k": {
+   "1": {
+    "basis": "tasks",
+    "hi": 0.5637914190979111,
+    "left_out": 0,
+    "lo": 0.3613786489292997,
+    "method": "t",
+    "n": 49,
+    "tasks": 49,
+    "value": 0.4625850340136054
+   },
+   "2": {
+    "basis": "tasks",
+    "hi": 0.3749199599320512,
+    "left_out": 0,
+    "lo": 0.16929772714277866,
+    "method": "t",
+    "n": 49,
+    "tasks": 49,
+    "value": 0.27210884353741494
+   },
+   "3": {
+    "basis": "tasks",
+    "hi": 0.28224139552060995,
+    "left_out": 3,
+    "lo": 0.07572282227805467,
+    "method": "wilson",
+    "n": 46,
+    "tasks": 46,
+    "value": 0.15217391304347827
+   }
+  },
+  "pass_rate": {
+   "basis": "tasks",
+   "hi": 0.5637914190979111,
+   "lo": 0.3613786489292997,
+   "method": "t",
+   "n": 49,
+   "value": 0.4625850340136054
+  },
+  "picked": false,
+  "recorded_by": 50,
+  "single": true,
+  "tasks": 49
+ },
+ "partial": false,
+ "per_task": [
+  {
+   "graded": 3,
+   "mean": 0.8333333333333334,
+   "passed": 2,
+   "task_id": "archive-invoice-10",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.4166666666666667,
+   "passed": 0,
+   "task_id": "archive-meeting-42",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.5833333333333334,
+   "passed": 0,
+   "task_id": "archive-newsletter-15",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.5833333333333334,
+   "passed": 0,
+   "task_id": "archive-receipt-11",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.8333333333333334,
+   "passed": 2,
+   "task_id": "archive-thread-16",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.08333333333333333,
+   "passed": 0,
+   "task_id": "draft-invoice-09",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.5,
+   "passed": 1,
+   "task_id": "draft-meeting-34",
+   "version": 4
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 2,
+   "task_id": "draft-newsletter-01",
+   "version": 4
+  },
+  {
+   "graded": 3,
+   "mean": 0.8333333333333334,
+   "passed": 2,
+   "task_id": "draft-receipt-22",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.75,
+   "passed": 2,
+   "task_id": "draft-thread-35",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.3333333333333333,
+   "passed": 0,
+   "task_id": "flag-invoice-21",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 1.0,
+   "passed": 3,
+   "task_id": "flag-meeting-44",
+   "version": 4
+  },
+  {
+   "graded": 3,
+   "mean": 0.8333333333333334,
+   "passed": 1,
+   "task_id": "flag-newsletter-33",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.4166666666666667,
+   "passed": 1,
+   "task_id": "flag-receipt-38",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 2,
+   "task_id": "flag-thread-24",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.75,
+   "passed": 2,
+   "task_id": "forward-invoice-20",
+   "version": 4
+  },
+  {
+   "graded": 2,
+   "mean": 0.25,
+   "passed": 0,
+   "task_id": "forward-meeting-50",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.4166666666666667,
+   "passed": 0,
+   "task_id": "forward-newsletter-48",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.75,
+   "passed": 2,
+   "task_id": "forward-receipt-13",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.5833333333333334,
+   "passed": 1,
+   "task_id": "forward-thread-14",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 1.0,
+   "passed": 3,
+   "task_id": "label-invoice-02",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 1,
+   "task_id": "label-meeting-41",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.4166666666666667,
+   "passed": 1,
+   "task_id": "label-newsletter-28",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.9166666666666666,
+   "passed": 2,
+   "task_id": "label-receipt-04",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.5,
+   "passed": 0,
+   "task_id": "label-thread-45",
+   "version": 4
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 1,
+   "task_id": "merge-invoice-47",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.3333333333333333,
+   "passed": 0,
+   "task_id": "merge-meeting-43",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.4166666666666667,
+   "passed": 0,
+   "task_id": "merge-newsletter-32",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 1.0,
+   "passed": 3,
+   "task_id": "merge-receipt-29",
+   "version": 3
+  },
+  {
+   "graded": 2,
+   "mean": 0.75,
+   "passed": 0,
+   "task_id": "merge-thread-12",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 2,
+   "task_id": "reply-invoice-25",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.5833333333333334,
+   "passed": 0,
+   "task_id": "reply-meeting-18",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 1.0,
+   "passed": 3,
+   "task_id": "reply-newsletter-17",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.9166666666666666,
+   "passed": 2,
+   "task_id": "reply-receipt-08",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 1.0,
+   "passed": 3,
+   "task_id": "reply-thread-26",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.4166666666666667,
+   "passed": 1,
+   "task_id": "schedule-invoice-05",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 2,
+   "task_id": "schedule-meeting-46",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.75,
+   "passed": 1,
+   "task_id": "schedule-newsletter-30",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 2,
+   "task_id": "schedule-receipt-31",
+   "version": 4
+  },
+  {
+   "graded": 3,
+   "mean": 1.0,
+   "passed": 3,
+   "task_id": "schedule-thread-06",
+   "version": 2
+  },
+  {
+   "graded": 2,
+   "mean": 1.0,
+   "passed": 2,
+   "task_id": "search-invoice-49",
+   "version": 4
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 1,
+   "task_id": "search-meeting-36",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 0,
+   "task_id": "search-newsletter-27",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.6666666666666666,
+   "passed": 1,
+   "task_id": "search-receipt-37",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 0.75,
+   "passed": 2,
+   "task_id": "search-thread-39",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.9166666666666666,
+   "passed": 2,
+   "task_id": "summarize-invoice-40",
+   "version": 1
+  },
+  {
+   "graded": 3,
+   "mean": 1.0,
+   "passed": 3,
+   "task_id": "summarize-meeting-23",
+   "version": 3
+  },
+  {
+   "graded": 3,
+   "mean": 0.9166666666666666,
+   "passed": 2,
+   "task_id": "summarize-newsletter-19",
+   "version": 2
+  },
+  {
+   "graded": 3,
+   "mean": 0.4166666666666667,
+   "passed": 1,
+   "task_id": "summarize-thread-03",
+   "version": 3
+  }
+ ],
+ "runs": {
+  "graded": 144,
+  "not_run_by_reason": {
+   "budget": 2
+  },
+  "pending": 0,
+  "slots": 150,
+  "ungraded_by_cause": {
+   "task_error": 1,
+   "verifier_failed": 3
+  }
+ },
+ "settings": {
+  "grade": null,
+  "min_passing_score": null
+ },
+ "stats_version": 1,
+ "tasks_independent": true,
+ "variance_split": {
+  "mean": {
+   "advice": "run_to_run",
+   "clamped": false,
+   "more_runs": 0.2029127991183105,
+   "more_tasks": 0.29289321881345254,
+   "of": "mean",
+   "run_share": 0.7293039883811865,
+   "task_share": 0.27069601161881357
+  },
+  "pass_rate": {
+   "advice": "about_even",
+   "clamped": false,
+   "more_runs": 0.13727626818145178,
+   "more_tasks": 0.29289321881345254,
+   "of": "pass_rate",
+   "run_share": 0.5114155251141552,
+   "task_share": 0.48858447488584483
+  }
+ },
+ "view": false
+}
