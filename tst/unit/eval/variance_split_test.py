@@ -94,27 +94,36 @@ def test_a_clamped_split_reads_nearly_all_run_to_run_never_one_hundred_percent()
 
 
 def test_no_split_says_why_and_what_would_give_one():
-    assert variance_split(paired(19, 0.1, 0.05)) == NoSplit(NoSplitReason.TOO_FEW_TASKS, 19)
+    assert variance_split(paired(19, 0.1, 0.05)) == NoSplit(SplitOf.MEAN, NoSplitReason.TOO_FEW_TASKS, 19)
     assert isinstance(variance_split(paired(20, 0.1, 0.05)), VarianceSplit)
-    assert variance_split(values([[0.1, 0.5, 0.9] * 10])) == NoSplit(NoSplitReason.TOO_FEW_TASKS, 1)
-    assert variance_split(values([[0.1 * (i % 10)] for i in range(40)])) == NoSplit(NoSplitReason.NO_REPEATED_RUNS, 40)
-    assert variance_split(values([[1.0, 1.0]] * 30)) == NoSplit(NoSplitReason.NO_VARIANCE, 30)
-    assert [NoSplit(reason, 12).sentence for reason in NoSplitReason] == [
+    assert variance_split(values([[0.1, 0.5, 0.9] * 10])) == NoSplit(SplitOf.MEAN, NoSplitReason.TOO_FEW_TASKS, 1)
+    assert variance_split(values([[0.1 * (i % 10)] for i in range(40)])) == NoSplit(SplitOf.MEAN, NoSplitReason.NO_REPEATED_RUNS, 40)
+    assert variance_split(values([[1.0, 1.0]] * 30)) == NoSplit(SplitOf.MEAN, NoSplitReason.NO_VARIANCE, 30)
+    assert [NoSplit(SplitOf.MEAN, reason, 12).sentence for reason in NoSplitReason] == [
         "Too few tasks to split the uncertainty (12; it needs 20).",
         "Run each task at least twice to see how much of the uncertainty is run to run.",
         "Every run scored the same, so there's no uncertainty to split."]
 
 
 def test_for_its_estimate_the_advice_says_how_wide_the_interval_would_be_with_twice_the_tasks_or_runs():
-    split = VarianceSplit(0.26, 0.74, False, SplitAdvice.RUN_TO_RUN, 1 - 1 / math.sqrt(2), 1 - math.sqrt(1 - 0.74 / 2))
+    split = VarianceSplit(SplitOf.MEAN, 0.26, 0.74, False, SplitAdvice.RUN_TO_RUN, 1 - 1 / math.sqrt(2), 1 - math.sqrt(1 - 0.74 / 2))
     estimate = Estimate(0.62, 0.539, 0.701, Method.T, Basis.TASKS, 40)
     assert split.sentence_for(estimate) == (
         "62% ± 8.1 (95% interval). About 75% of the uncertainty is run to run: twice the tasks would make it about "
         "± 5.7, twice the runs per task about ± 6.4.")
-    even = VarianceSplit(0.5, 0.5, False, SplitAdvice.ABOUT_EVEN, split.more_tasks, 1 - math.sqrt(0.75))
+    even = VarianceSplit(SplitOf.MEAN, 0.5, 0.5, False, SplitAdvice.ABOUT_EVEN, split.more_tasks, 1 - math.sqrt(0.75))
     assert even.sentence_for(estimate).startswith(
         "62% ± 8.1 (95% interval). The uncertainty splits about evenly between task to task and run to run: twice")
     assert split.sentence_for(Estimate(0.62, None, None, Method.NONE, Basis.TASKS, 1)) == split.sentence
+
+
+def test_a_t_interval_cut_at_one_narrows_its_whole_width_then_is_cut_again():
+    """95% with a t interval of 88-100% (its uncut side 7 points): twice the tasks gives 95 ± 4.95, cut to 90.1-99.9%."""
+    split = VarianceSplit(SplitOf.MEAN, 0.8, 0.2, False, SplitAdvice.TASK_TO_TASK, 1 - 1 / math.sqrt(2),
+                          1 - math.sqrt(0.9))
+    assert split.sentence_for(Estimate(0.95, 0.88, 1.0, Method.T, Basis.TASKS, 25)) == (
+        "95% (95% interval 88.0–100.0%). About 80% of the uncertainty is task to task: twice the tasks would make it "
+        "about 90.1–99.9%, twice the runs per task about 88.4–100.0%.")
 
 
 def test_an_interval_uneven_about_its_value_reads_as_its_bounds_each_side_narrowed_on_its_own():
@@ -137,7 +146,8 @@ def test_the_pass_rate_splits_its_own_passes_and_a_single_run_task_takes_the_poo
     between = stats._variance([0.5] * 10 + [1.0] * 10 + [0.0] * 15) - within
     assert between > 0 and not split.clamped
     assert math.isclose(split.task_share, between / (between + within))
-    assert variance_split(values(scores, passes=passes)) == NoSplit(NoSplitReason.NO_VARIANCE, 35)
+    assert variance_split(values(scores, passes=passes)) == NoSplit(SplitOf.MEAN, NoSplitReason.NO_VARIANCE, 35)
+    assert split.of is SplitOf.PASS_RATE
 
 
 def test_each_split_matches_its_exact_reference():
@@ -150,7 +160,7 @@ def test_each_split_matches_its_exact_reference():
         got = variance_split(values(samples, passes=[[x == 1 for x in s] for s in samples]), of)
         want = case["split"]
         if "no_split" in want:
-            assert got == NoSplit(NoSplitReason(want["no_split"]), want["tasks"]), case["samples"][:2]
+            assert got == NoSplit(of, NoSplitReason(want["no_split"]), want["tasks"]), case["samples"][:2]
             assert got.sentence == want["sentence"]
             continue
         assert math.isclose(got.task_share, want["task_share"], abs_tol=1e-12), (got, want)

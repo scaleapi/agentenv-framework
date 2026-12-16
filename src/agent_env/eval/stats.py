@@ -381,10 +381,12 @@ _NEARLY_ALL = frozenset({SplitAdvice.NEARLY_ALL_TASK_TO_TASK, SplitAdvice.NEARLY
 
 @dataclass(frozen=True)
 class VarianceSplit:
-    """How an estimate's uncertainty splits between task to task and run to run, the shares unrounded and summing to
-    1, `clamped` when the task-to-task part's estimate fell to its floor of 0. `more_tasks` and `more_runs` are how much
-    doubling the tasks, or the runs per task, would narrow the interval; `advice` and `sentence` say it."""
+    """How the uncertainty of an estimate, the mean or the pass rate (`of`), splits between task to task and run to run,
+    the shares unrounded and summing to 1, `clamped` when the task-to-task part's estimate fell to its floor of 0.
+    `more_tasks` and `more_runs` are how much doubling the tasks, or the runs per task, would narrow the interval;
+    `advice` and `sentence` say it."""
 
+    of: SplitOf
     task_share: float
     run_share: float
     clamped: bool
@@ -400,19 +402,21 @@ class VarianceSplit:
                 f"doubling the runs per task by {_nearest(self.more_runs * 100, 1)}%.")
 
     def sentence_for(self, estimate: Estimate) -> str:
-        """The advice for ``estimate``, the mean or pass rate the split is of, with what its 95% interval would be with
-        twice the tasks or twice the runs per task, each side narrowed about the value: as ``± points`` while the
-        interval is even about the value, else as its bounds, as a Wilson interval or one cut at 0 or 1 is. ``sentence``
-        for an estimate with no interval."""
+        """The advice for ``estimate``, the split's own mean or pass rate (``of``), with what its 95% interval would be
+        with twice the tasks or twice the runs per task: as ``± points`` while the interval is even about the value,
+        else as its bounds. A Student's t interval narrows its whole width, then is cut at 0 and 1 as it was; a Wilson
+        interval, uneven of itself, narrows each side about the value. ``sentence`` for an estimate with no interval."""
         if estimate.lo is None or estimate.hi is None:
             return self.sentence
         value, below, above = estimate.value * 100, (estimate.value - estimate.lo) * 100, (estimate.hi - estimate.value) * 100
         even = abs(below - above) < _EVEN_POINTS
+        if estimate.method is Method.T:
+            below = above = max(below, above)
 
         def interval(keep: float) -> str:
             if even:
                 return f"± {(below + above) / 2 * keep:.1f}"
-            return f"{value - below * keep:.1f}–{value + above * keep:.1f}%"
+            return f"{max(value - below * keep, 0.0):.1f}–{min(value + above * keep, 100.0):.1f}%"
 
         now = f"{estimate.value:.0%} {interval(1.0)} (95% interval)" if even else \
             f"{estimate.value:.0%} (95% interval {interval(1.0)})"
@@ -431,8 +435,10 @@ class VarianceSplit:
 
 @dataclass(frozen=True)
 class NoSplit:
-    """Why a variance split wasn't given, over how many graded tasks, with what would give one."""
+    """Why a variance split of the mean or the pass rate (`of`) wasn't given, over how many graded tasks, with what
+    would give one."""
 
+    of: SplitOf
     reason: NoSplitReason
     tasks: int
 
@@ -461,20 +467,20 @@ def variance_split(values: PerTaskValues, of: SplitOf = SplitOf.MEAN) -> Union[V
                 raise ValueError(f"values must be finite and in [0, 1], got {x!r}")
     repeated = [sample for sample in samples if len(sample) >= 2]
     if len(samples) < SPLIT_MIN_TASKS:
-        return NoSplit(NoSplitReason.TOO_FEW_TASKS, len(samples))
+        return NoSplit(of, NoSplitReason.TOO_FEW_TASKS, len(samples))
     if not repeated:
-        return NoSplit(NoSplitReason.NO_REPEATED_RUNS, len(samples))
+        return NoSplit(of, NoSplitReason.NO_REPEATED_RUNS, len(samples))
     pooled = fsum((len(sample) - 1) * _variance(sample) for sample in repeated) / fsum(len(s) - 1 for s in repeated)
     within = fsum((_variance(sample) if len(sample) >= 2 else pooled) / len(sample) for sample in samples) / len(samples)
     between = _variance([fsum(sample) / len(sample) for sample in samples]) - within
     task_part = max(between, 0.0)
     if task_part + within <= _NO_VARIANCE:
-        return NoSplit(NoSplitReason.NO_VARIANCE, len(samples))
+        return NoSplit(of, NoSplitReason.NO_VARIANCE, len(samples))
     task_share = task_part / (task_part + within)
     run_share = 1.0 - task_share
     clamped = between <= 0.0
-    return VarianceSplit(task_share, run_share, clamped, _advice(task_share, run_share, clamped), 1.0 - 1.0 / sqrt(2.0),
-                         1.0 - sqrt(1.0 - run_share / 2.0))
+    return VarianceSplit(of, task_share, run_share, clamped, _advice(task_share, run_share, clamped),
+                         1.0 - 1.0 / sqrt(2.0), 1.0 - sqrt(1.0 - run_share / 2.0))
 
 
 def _advice(task_share: float, run_share: float, clamped: bool) -> SplitAdvice:
