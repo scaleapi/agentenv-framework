@@ -117,6 +117,17 @@ def test_for_its_estimate_the_advice_says_how_wide_the_interval_would_be_with_tw
     assert split.sentence_for(Estimate(0.62, None, None, Method.NONE, Basis.TASKS, 1)) == split.sentence
 
 
+def test_an_interval_uneven_about_its_value_reads_as_its_bounds_each_side_narrowed_on_its_own():
+    """19 tasks failing both runs and one passing both: a 5% mean with Wilson's 0.9-23.6%, never ± a width below 0."""
+    tasks = [[0.0, 0.0]] * 19 + [[1.0, 1.0]]
+    split = variance_split(values(tasks))
+    estimate = stats.mean_over_tasks(values(tasks))
+    assert estimate.method is Method.WILSON and split.advice is SplitAdvice.NEARLY_ALL_TASK_TO_TASK
+    assert split.sentence_for(estimate) == (
+        "5% (95% interval 0.9–23.6%). Nearly all of the uncertainty is task to task: twice the tasks would make it "
+        "about 2.1–18.2%, twice the runs per task about 0.9–23.6%.")
+
+
 def test_the_pass_rate_splits_its_own_passes_and_a_single_run_task_takes_the_pooled_variance():
     passes = [(True, False)] * 10 + [(True, True)] * 10 + [(False, False)] * 10 + [(False,)] * 5
     scores = [[1.0, 1.0]] * 30 + [[1.0]] * 5

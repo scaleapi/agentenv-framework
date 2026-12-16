@@ -30,6 +30,8 @@ SPLIT_MIN_TASKS = 20
 #: The share a side needs before the advice names it: at 20 to 30 tasks a share's own spread is about 0.15 to 0.19, so
 #: a closer split would often name the wrong side.
 SPLIT_SIDE_SHARE = 0.65
+# How far apart, in percentage points, an interval's two sides may be and still read as ± one width.
+_EVEN_POINTS = 0.05
 
 TaskKey = Tuple[str, int]
 # The cause a run left out is counted under when it names none, as a stored result does.
@@ -398,14 +400,24 @@ class VarianceSplit:
                 f"doubling the runs per task by {_nearest(self.more_runs * 100, 1)}%.")
 
     def sentence_for(self, estimate: Estimate) -> str:
-        """The advice for ``estimate``, the mean or pass rate the split is of, with the half-width its 95% interval would
-        have with twice the tasks or twice the runs per task, in percentage points; ``sentence`` for an estimate with no
-        interval."""
+        """The advice for ``estimate``, the mean or pass rate the split is of, with what its 95% interval would be with
+        twice the tasks or twice the runs per task, each side narrowed about the value: as ``± points`` while the
+        interval is even about the value, else as its bounds, as a Wilson interval or one cut at 0 or 1 is. ``sentence``
+        for an estimate with no interval."""
         if estimate.lo is None or estimate.hi is None:
             return self.sentence
-        half = (estimate.hi - estimate.lo) * 50
-        return (f"{estimate.value:.0%} ± {half:.1f} (95% interval). {self._lead}: twice the tasks would make it about "
-                f"± {half * (1 - self.more_tasks):.1f}, twice the runs per task about ± {half * (1 - self.more_runs):.1f}.")
+        value, below, above = estimate.value * 100, (estimate.value - estimate.lo) * 100, (estimate.hi - estimate.value) * 100
+        even = abs(below - above) < _EVEN_POINTS
+
+        def interval(keep: float) -> str:
+            if even:
+                return f"± {(below + above) / 2 * keep:.1f}"
+            return f"{value - below * keep:.1f}–{value + above * keep:.1f}%"
+
+        now = f"{estimate.value:.0%} {interval(1.0)} (95% interval)" if even else \
+            f"{estimate.value:.0%} (95% interval {interval(1.0)})"
+        return (f"{now}. {self._lead}: twice the tasks would make it about {interval(1 - self.more_tasks)}, twice the "
+                f"runs per task about {interval(1 - self.more_runs)}.")
 
     @property
     def _lead(self) -> str:
