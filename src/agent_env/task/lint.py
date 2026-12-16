@@ -311,45 +311,48 @@ def _judge_as_solver(steps: Sequence[TaskStep]) -> Iterator[Finding]:
 def _visible_tests(steps: Sequence[TaskStep]) -> Iterator[Finding]:
     """A warning for each container verifier whose tests an agent can read or edit before it grades, the agent installed
     in its container or on its sandbox's host, which reaches every container there. Without ``hidden_tests``, its tests
-    are in the image or loaded before that agent's last turn, unless a load into the container comes after it; with
-    them, they load early when the verifier doesn't run after that turn or a load of the same artifact into the
-    container doesn't."""
+    are in the image or loaded before that agent's last turn, unless a load into the container comes between that turn
+    and the verifier; with them, they load early when the verifier doesn't run after that turn, or when a load of the
+    same artifact where the agent can read it (the container, the agent itself, or the host it's installed on) doesn't."""
     deps = _dependency_ids(list(steps))
+    loads = [step for step in steps if isinstance(step, LoadArtifactTaskStep)]
     for verifier in steps:
         if not isinstance(verifier, RunContainerUnitTestsVerifierTaskStep) or verifier.container_name is None:
             continue
-        target = (verifier.sandbox_name, verifier.container_name)
+        target, graded_after = (verifier.sandbox_name, verifier.container_name), _ancestor_ids(verifier.id, deps)
         reaching = {step.agent_name: step.container_name is not None for step in steps
                     if isinstance(step, InstallAgentTaskStep) and step.sandbox_name == verifier.sandbox_name
                     and step.container_name in (None, verifier.container_name)}
         for agent, in_container in reaching.items():
             turns = {step.id for step in steps if is_prompt_step(step) and agent_name_of(step) == agent}
-            loads = [step for step in steps if isinstance(step, LoadArtifactTaskStep)
-                     and ((step.sandbox_name, step.container_name) == target or (in_container and step.agent_name == agent))]
-            early = [load for load in loads if not turns <= _ancestor_ids(load.id, deps)]
+            into = {load.id for load in loads
+                    if (load.sandbox_name, load.container_name) == target or (in_container and load.agent_name == agent)}
             where = (f"container {verifier.container_name!r}, which agent {agent!r} works in" if in_container else
                      f"container {verifier.container_name!r}, which agent {agent!r} reaches from the host of sandbox "
                      f"{verifier.sandbox_name!r}")
             if verifier.hidden_tests is None:
-                if len(early) == len(loads):
+                if not any(load.id in into and load.id in graded_after and turns <= _ancestor_ids(load.id, deps)
+                           for load in loads):
                     yield Finding(Severity.WARNING, "visible-tests",
                                   f"its tests run in {where}, and it names no hidden_tests: unless its command needs no "
                                   f"files, they're in the image or put there before the last turn of {agent!r}, which "
                                   "can read or edit them before grading; name them in hidden_tests, which loads them "
                                   "only when it grades", verifier.id)
                 continue
-            if not turns <= _ancestor_ids(verifier.id, deps):
+            if not turns <= graded_after:
                 yield Finding(Severity.WARNING, "visible-tests",
                               f"its hidden_tests load into {where}, but it doesn't run after the last turn of {agent!r}, "
                               "which can read or edit them in a turn after they load; have it depend on that turn",
                               verifier.id)
-            for load in early:
-                if any(ref.get("id") == verifier.hidden_tests["id"] for ref in load.artifacts):
+            for load in loads:
+                readable = load.id in into or load.agent_name == agent or (
+                    not in_container and load.sandbox_name == verifier.sandbox_name and load.container_name is None)
+                if (readable and not turns <= _ancestor_ids(load.id, deps)
+                        and any(ref.get("id") == verifier.hidden_tests["id"] for ref in load.artifacts)):
                     yield Finding(Severity.WARNING, "visible-tests",
                                   f"load_artifact {load.id!r} puts {verifier.hidden_tests['id']!r}, its hidden_tests, "
-                                  f"into {where}, before the last turn of {agent!r}, which can read or edit the tests "
-                                  "before grading; leave that load out, since hidden_tests loads them when it grades",
-                                  verifier.id)
+                                  f"where agent {agent!r} can read or edit them before its last turn; leave that load "
+                                  "out, since hidden_tests loads them when it grades", verifier.id)
 
 
 def _lopsided(steps: Sequence[TaskStep]) -> Iterator[Finding]:

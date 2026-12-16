@@ -604,7 +604,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
     async def _load_hidden_tests(self, sandbox) -> dict[str, Any]:
         """``hidden_tests``' files loaded into the container at its path as root, over what is there; the artifact, the
         path and the files, as the output records them."""
-        artifact = Artifact.get(self.hidden_tests["id"], self.hidden_tests.get("version"))
+        artifact = await asyncio.to_thread(Artifact.get, self.hidden_tests["id"], self.hidden_tests.get("version"))
         if not isinstance(artifact, (FileArtifact, FileArtifactUniverse)):
             raise RuntimeError(f"hidden_tests names {artifact.type} artifact '{artifact.id}'; it takes a file or a "
                                "file_artifact_universe, a folder of files")

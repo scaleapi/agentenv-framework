@@ -746,9 +746,18 @@ def test_unit_tests_an_agent_reaches_with_no_hidden_tests_warn_that_it_can_read_
     (BOX, TASK_BOX, {**TASK_BOX, "id": "grader", "container_name": "grader"}, SOLVER, SOLVE,
      {**GRADE, "container_name": "grader"}),
     (BOX, TASK_BOX, {**SOLVER, "sandbox_name": "other"}, SOLVE, GRADE),
-], ids=["hidden-tests", "loaded-after-the-last-turn", "a-grading-container", "an-agent-elsewhere"])
+    (BOX, TASK_BOX, SOLVER, {**LOAD_TESTS, "container_name": None}, SOLVE, {**GRADE, "hidden_tests": HIDDEN}),
+], ids=["hidden-tests", "loaded-after-the-last-turn", "a-grading-container", "an-agent-elsewhere",
+        "on-the-host-of-an-agent-in-the-container"])
 def test_unit_tests_no_agent_can_read_before_grading_dont_warn(steps):
     assert _visible(*steps) == []
+
+
+def test_unit_tests_loaded_only_after_grading_warn():
+    assert _visible(BOX, TASK_BOX, SOLVER, SOLVE, GRADE, LOAD_TESTS) == [
+        f"step 'grade': its tests run in {WORKS_IN}, and it names no hidden_tests: unless its command needs no files, "
+        "they're in the image or put there before the last turn of 'solver', which can read or edit them before "
+        "grading; name them in hidden_tests, which loads them only when it grades"]
 
 
 def test_hidden_tests_a_verifier_loads_before_the_agents_last_turn_warn():
@@ -763,6 +772,17 @@ def test_hidden_tests_a_load_also_puts_in_the_container_before_the_agents_last_t
     other = {**LOAD_TESTS, "id": "data", "artifact_id": "data"}
 
     assert _visible(BOX, TASK_BOX, SOLVER, LOAD_TESTS, other, SOLVE, {**GRADE, "hidden_tests": HIDDEN}) == [
-        f"step 'grade': load_artifact 'load' puts 'tests', its hidden_tests, into {WORKS_IN}, before the last turn of "
-        "'solver', which can read or edit the tests before grading; leave that load out, since hidden_tests loads them "
-        "when it grades"]
+        "step 'grade': load_artifact 'load' puts 'tests', its hidden_tests, where agent 'solver' can read or edit them "
+        "before its last turn; leave that load out, since hidden_tests loads them when it grades"]
+
+
+@pytest.mark.parametrize("load", [
+    {**LOAD_TESTS, "container_name": None},
+    {**LOAD_TESTS, "sandbox_name": None, "container_name": None, "agent_name": "solver"},
+], ids=["onto-its-host", "to-the-agent"])
+def test_hidden_tests_a_load_puts_where_a_host_agent_reads_before_its_last_turn_warn(load):
+    on_host = {**SOLVER, "container_name": None}
+
+    assert _visible(BOX, TASK_BOX, on_host, load, SOLVE, {**GRADE, "hidden_tests": HIDDEN}) == [
+        "step 'grade': load_artifact 'load' puts 'tests', its hidden_tests, where agent 'solver' can read or edit them "
+        "before its last turn; leave that load out, since hidden_tests loads them when it grades"]
