@@ -1,8 +1,11 @@
 """Two variants from one image. Hermes as shipped is the image with none of Hermes tuned's settings: its profile config is
 the one the bridge wrote before they existed, byte for byte. Hermes tuned turns on, by agent-config or by a
-registration's environment, native transports (Claude through Anthropic's Messages API with its signed thinking replayed
-through the proxy, GPT, Grok and Muse through OpenAI's Responses API, each model sent its family's level of the run's
-effort), the model's real window, and a compaction threshold; each writes its own setting. The image's edit to Hermes for the first is tied to the Hermes commit it was read against."""
+registration's environment, native transports (Claude through Anthropic's Messages API on the proxy's Anthropic
+passthrough, its signed thinking replayed and bound to the conversation, Gemini through its own API on the proxy's Gemini
+passthrough with its thought signatures, GPT, Grok and Muse through OpenAI's Responses API, each model sent its family's
+level of the run's effort and the run's tags for the gateway too), the model's real window, and a compaction threshold;
+each writes its own setting. The image's edits to Hermes for the first are tied to the Hermes commit they were read
+against, and do nothing without the variable the bridge sets for a tuned turn."""
 
 from __future__ import annotations
 
@@ -161,7 +164,51 @@ def test_each_tuned_setting_writes_its_own_part_of_the_config():
     assert tuned["compression"] == {"threshold": 0.75}
     changed = {"providers", "model", "compression"}
     assert {k: v for k, v in tuned.items() if k not in changed} == {k: v for k, v in shipped.items() if k not in changed}
-    assert {**tuned["providers"]["litellm"], "transport": "chat_completions"} == shipped["providers"]["litellm"]
+    shipped_provider = shipped["providers"]["litellm"]
+    assert tuned["providers"]["litellm"] == {**shipped_provider, "transport": "codex_responses", "extra_headers": {
+        **shipped_provider["extra_headers"], "x-smig-tags": shipped_provider["extra_headers"]["x-litellm-tags"]}}
+
+
+@pytest.mark.parametrize("model, api", [
+    ("claude-opus-5-5", f"{PROXY}/anthropic"),
+    ("anthropic/claude-opus-4-7", f"{PROXY}/anthropic"),
+    ("bedrock/us.anthropic.claude-haiku-5-5", f"{PROXY}/v1"),
+    ("gemini-4-neon", f"{PROXY}/gemini/v1beta"),
+    ("gemini/gemini-3-pro", f"{PROXY}/gemini/v1beta"),
+    ("vertex_ai/gemini-3-pro", f"{PROXY}/v1"),
+    ("google/gemini-3-pro", f"{PROXY}/v1"),
+    ("openai/gpt-6.2-astra", f"{PROXY}/v1"),
+    ("xai/grok-4.7", f"{PROXY}/v1"),
+    ("fireworks_ai/kimi-k3p1-pro", f"{PROXY}/v1"),
+])
+def test_hermes_tuned_sends_claude_and_gemini_on_their_makers_apis_to_the_proxys_passthroughs(model, api):
+    assert _config(model, False, native_transports=True)["providers"]["litellm"]["api"] == api
+    assert _config(model, False)["providers"]["litellm"]["api"] == f"{PROXY}/v1"
+
+
+def test_the_passthroughs_hang_off_the_proxys_root_whether_its_url_ends_in_v1_or_not():
+    for base in (PROXY, f"{PROXY}/", f"{PROXY}/v1", f"{PROXY}/v1/"):
+        environ = {**ENVIRON, "LITELLM_BASE_URL": base}
+        assert hermes_bridge.provider_api("claude-opus-5-5", "anthropic_messages", environ, native=True) == (
+            f"{PROXY}/anthropic")
+        assert hermes_bridge.provider_api("gemini-4-neon", "chat_completions", environ, native=True) == (
+            f"{PROXY}/gemini/v1beta")
+
+
+def test_hermes_tuned_sends_the_runs_tags_to_the_gateway_too_and_claude_only_the_binding_beta():
+    tags = {"x-litellm-tags": "taskId:t-1", "x-smig-tags": "taskId:t-1"}
+    sent = {model: _config(model, False, native_transports=True)["providers"]["litellm"]["extra_headers"]
+            for model in ("claude-opus-5-5", "bedrock/us.anthropic.claude-haiku-5-5", "gemini-4-neon", "gpt-6.1-terra")}
+
+    assert sent == {"claude-opus-5-5": {**tags, "anthropic-beta": patch_hermes.CLAUDE_BINDING_BETA},
+                    # Off the passthrough Hermes sends its own betas.
+                    "bedrock/us.anthropic.claude-haiku-5-5": tags, "gemini-4-neon": tags, "gpt-6.1-terra": tags}
+
+
+def test_the_gateways_tags_are_the_runs_unless_model_headers_name_their_own():
+    assert hermes_bridge.tuned_headers({}, claude_passthrough=False) == {}
+    assert hermes_bridge.tuned_headers({"x-litellm-tags": "a:1", "x-smig-tags": "b:2"}, claude_passthrough=False) == {
+        "x-litellm-tags": "a:1", "x-smig-tags": "b:2"}
 
 
 def test_a_registration_turns_hermes_tuned_on_through_its_environment(monkeypatch):
@@ -285,22 +332,29 @@ async def _turn(fake_hermes, folders, model: str, effort: str | None = None, **t
 
 
 @pytest.mark.asyncio
-async def test_only_a_tuned_claude_turn_names_the_proxy_to_hermes_as_a_claude_platform(monkeypatch, fake_hermes,
-                                                                                    folders):
+async def test_only_a_tuned_claude_or_gemini_turn_names_its_passthrough_to_hermes(monkeypatch, fake_hermes, folders):
     monkeypatch.setenv("LITELLM_BASE_URL", PROXY)
-    # Set in the server's environment, as a registration might: no turn but a tuned Claude one passes it on.
+    # Set in the server's environment, as a registration might: no turn but a tuned Claude or Gemini one passes on its own.
     monkeypatch.setenv(patch_hermes.CLAUDE_PROXY_HOST_ENV, "stale.example")
+    monkeypatch.setenv(patch_hermes.GEMINI_PROXY_BASE_ENV, "https://stale.example/gemini/v1beta")
     host = urlparse(PROXY).hostname
 
     seen = {}
     for label, model, tuned in [("tuned claude", "anthropic/claude-opus-4-7", True),
+                                ("tuned gemini", "gemini-4-neon", True),
                                 ("tuned gpt", "openai/gpt-6.2-astra", True),
-                                ("shipped claude", "anthropic/claude-opus-4-7", False)]:
+                                ("shipped claude", "anthropic/claude-opus-4-7", False),
+                                ("shipped gemini", "gemini-4-neon", False)]:
         config, ran = await _turn(fake_hermes, folders, model, native_transports=tuned)
-        seen[label] = (config["providers"]["litellm"]["transport"], ran["env"][patch_hermes.CLAUDE_PROXY_HOST_ENV])
+        provider = config["providers"]["litellm"]
+        seen[label] = (provider["transport"], provider["api"], ran["env"][patch_hermes.CLAUDE_PROXY_HOST_ENV],
+                       ran["env"][patch_hermes.GEMINI_PROXY_BASE_ENV])
 
-    assert seen == {"tuned claude": ("anthropic_messages", host), "tuned gpt": ("codex_responses", None),
-                    "shipped claude": ("chat_completions", None)}
+    assert seen == {"tuned claude": ("anthropic_messages", f"{PROXY}/anthropic", host, None),
+                    "tuned gemini": ("chat_completions", f"{PROXY}/gemini/v1beta", None, f"{PROXY}/gemini/v1beta"),
+                    "tuned gpt": ("codex_responses", f"{PROXY}/v1", None, None),
+                    "shipped claude": ("chat_completions", f"{PROXY}/v1", None, None),
+                    "shipped gemini": ("chat_completions", f"{PROXY}/v1", None, None)}
 
 
 def _platform_check(environ_host: str | None, monkeypatch) -> types.ModuleType:
@@ -331,6 +385,171 @@ def test_the_edited_check_takes_the_proxy_the_bridge_names_and_no_host_without_i
     assert not named._is_claude_platform_endpoint(None)
 
 
+def _edited(name: str, text: str, monkeypatch, env: dict[str, str | None], count: int | None = None) -> types.ModuleType:
+    """``text``, a stand-in for the Hermes file ``name`` holding the text the image edits, after its first ``count``
+    edits (all by default), as a module, with the edits' variables as ``env`` sets them."""
+    for variable, value in env.items():
+        if value is None:
+            monkeypatch.delenv(variable, raising=False)
+        else:
+            monkeypatch.setenv(variable, value)
+    module = types.ModuleType(name)
+    exec(patch_hermes.edited(text, patch_hermes.EDITS[name][:count], name), module.__dict__)
+    return module
+
+
+def _thinking(monkeypatch, host: str | None) -> types.ModuleType:
+    text = ("from typing import Any\n\n\n" + patch_hermes._THINKING_KWARGS_DEF
+            + "    adaptive_effort = reasoning_config['effort']\n    if adaptive_effort:\n" + patch_hermes._ADAPTIVE_RETURN
+            + "    return {}\n")
+    return _edited("agent/anthropic_adapter.py", text, monkeypatch, {patch_hermes.CLAUDE_PROXY_HOST_ENV: host})
+
+
+def test_a_tuned_claude_turn_binds_each_thinking_block_to_its_conversation_and_hermes_as_shipped_doesnt(monkeypatch):
+    adaptive = {"type": "adaptive", "display": "summarized"}
+    binding = {"block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+
+    assert _thinking(monkeypatch, None)._thinking_kwargs({"effort": "max"}, "claude-opus-5-5", 128_000) == {
+        "thinking": adaptive, "output_config": {"effort": "max"}}
+    assert _thinking(monkeypatch, "litellm-proxy.ml.scale.com")._thinking_kwargs(
+        {"effort": "max"}, "claude-opus-5-5", 128_000) == {"thinking": {**adaptive, **binding},
+                                                           "output_config": {"effort": "max"}}
+
+
+GEMINI_BASE = f"{PROXY}/gemini/v1beta"
+SKIP = "skip_thought_signature_validator"
+
+
+def _gemini(monkeypatch, base: str | None) -> types.ModuleType:
+    """The Gemini adapter's native check and the helpers the edits add, after the first two edits; the other three
+    change the client's calls, which the wire check runs against Hermes itself."""
+    text = ("from typing import Any, Optional\n_SKIP_SIGNATURE = " + repr(SKIP) + "\n\n\n"
+            "def bare_gemini_model_id(model):\n    return model.removeprefix('gemini/')\n\n\n"
+            "def is_vertex_express_base_url(url):\n    return 'aiplatform.googleapis.com' in url\n\n\n"
+            + patch_hermes._NATIVE_CHECK_DEF
+            + "    normalized = str(base_url or '').strip().rstrip('/').lower()\n" + patch_hermes._NATIVE_CHECK_RETURN)
+    return _edited("agent/gemini_native_adapter.py", text, monkeypatch, {patch_hermes.GEMINI_PROXY_BASE_ENV: base},
+                   count=2)
+
+
+def test_hermes_takes_the_proxys_gemini_passthrough_as_geminis_own_api_only_on_a_tuned_gemini_turn(monkeypatch):
+    unnamed = _gemini(monkeypatch, None)
+    assert not unnamed.is_native_gemini_base_url(GEMINI_BASE)
+    assert unnamed.is_native_gemini_base_url("https://generativelanguage.googleapis.com/v1beta")
+
+    named = _gemini(monkeypatch, GEMINI_BASE)
+    assert named.is_native_gemini_base_url(GEMINI_BASE)
+    assert named.is_native_gemini_base_url(f"{GEMINI_BASE}/")
+    assert named.is_native_gemini_base_url(f"{PROXY}/gemini")
+    assert not named.is_native_gemini_base_url(f"{PROXY}/v1")
+    assert not named.is_native_gemini_base_url(f"{PROXY}.evil.example/gemini/v1beta")
+
+
+def test_a_tuned_gemini_turn_sends_its_effort_as_geminis_thinking_level_with_thoughts(monkeypatch):
+    named = _gemini(monkeypatch, GEMINI_BASE)
+
+    assert named._agentenv_thinking_config(GEMINI_BASE, "gemini-4-neon", "xhigh") == {
+        "thinkingLevel": "xhigh", "includeThoughts": True}
+    assert named._agentenv_thinking_config(GEMINI_BASE, "gemini-4-carbon", "High") == {
+        "thinkingLevel": "high", "includeThoughts": True}
+    assert named._agentenv_thinking_config(GEMINI_BASE, "gemini-4-neon", None) is None
+    assert named._agentenv_thinking_config(f"{PROXY}/v1", "gemini-4-neon", "xhigh") is None
+    assert _gemini(monkeypatch, None)._agentenv_thinking_config(GEMINI_BASE, "gemini-4-neon", "xhigh") is None
+
+
+def test_effort_none_on_a_tuned_gemini_turn_is_hermes_own_thinking_off(monkeypatch):
+    named = _gemini(monkeypatch, GEMINI_BASE)
+    asked = []
+    chat = types.ModuleType("agent.transports.chat_completions")
+    chat._build_gemini_thinking_config = lambda model, config: asked.append((model, config)) or {"off": True}
+    for name, module in (("agent", types.ModuleType("agent")), ("agent.transports", types.ModuleType("t")),
+                         ("agent.transports.chat_completions", chat)):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    assert named._agentenv_thinking_config(GEMINI_BASE, "gemini/gemini-4-neon", "none") == {"off": True}
+    assert asked == [("gemini-4-neon", {"effort": "none"})]
+
+
+def _hermes_modules(monkeypatch, gemini: types.ModuleType) -> None:
+    """Hermes' ``agent`` package as the edited client builders import it: the edited Gemini adapter, with a stand-in
+    for its client, and the auxiliary module's Gemini provider names."""
+    gemini.GeminiNativeClient = lambda **kwargs: ("gemini", kwargs["base_url"])
+    auxiliary = types.ModuleType("agent.auxiliary_client")
+    auxiliary._GEMINI_NATIVE_PROVIDER_NAMES = {"gemini", "google"}
+    for name, module in (("agent", types.ModuleType("agent")), ("agent.gemini_native_adapter", gemini),
+                         ("agent.auxiliary_client", auxiliary)):
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+def _client_builders(monkeypatch, base: str | None) -> tuple[types.ModuleType, types.ModuleType]:
+    """Hermes' builders of the turn's client and of its auxiliary calls' client, reduced to the edited text."""
+    _hermes_modules(monkeypatch, _gemini(monkeypatch, base))
+    main = ("def _gemini_native_client(agent, client_kwargs, httpx_verify, *, reason, shared):\n"
+            "    return ('gemini', client_kwargs['base_url'])\n\n\n"
+            "def create_openai_client(agent, client_kwargs, *, reason='', shared=False):\n    httpx_verify = True\n"
+            + patch_hermes._NATIVE_PROVIDER_GATE
+            + "        client = _gemini_native_client(agent, client_kwargs, httpx_verify, reason=reason, shared=shared)\n"
+              "        if client is not None:\n            return client\n"
+              "    return ('openai', client_kwargs['base_url'])\n")
+    auxiliary = ("def _openai_http_client_kwargs(base_url):\n    return {}\n\n\n"
+                 "def _create_openai_client(*, api_key, base_url, **kwargs):\n" + patch_hermes._AUX_CLIENT
+                 + "    return ('openai', base_url)\n")
+    return (_edited("agent/agent_runtime_helpers.py", main, monkeypatch, {}),
+            _edited("agent/auxiliary_client.py", auxiliary, monkeypatch, {}))
+
+
+def test_hermes_builds_its_native_gemini_client_for_the_passthrough_only_on_a_tuned_gemini_turn(monkeypatch):
+    custom = types.SimpleNamespace(provider="litellm")
+    for base, client in [(GEMINI_BASE, "gemini"), (None, "openai")]:
+        main, auxiliary = _client_builders(monkeypatch, base)
+        assert main.create_openai_client(custom, {"base_url": GEMINI_BASE}) == (client, GEMINI_BASE)
+        assert auxiliary._create_openai_client(api_key="k", base_url=GEMINI_BASE) == (client, GEMINI_BASE)
+        assert main.create_openai_client(custom, {"base_url": f"{PROXY}/v1"}) == ("openai", f"{PROXY}/v1")
+        assert auxiliary._create_openai_client(api_key="k", base_url=f"{PROXY}/v1") == ("openai", f"{PROXY}/v1")
+        # Hermes' own Gemini provider keeps its native client.
+        assert main.create_openai_client(types.SimpleNamespace(provider="gemini"), {"base_url": GEMINI_BASE})[0] == (
+            "gemini")
+
+
+def _turns(*model_parts) -> dict:
+    """A request whose history is a user turn, then each model turn's parts, each answered with a function response."""
+    contents = [{"role": "user", "parts": [{"text": "go"}]}]
+    for parts in model_parts:
+        contents += [{"role": "model", "parts": parts},
+                     {"role": "user", "parts": [{"functionResponse": {"name": "todo_list", "response": {}}}]}]
+    return {"contents": contents, "generationConfig": {"thinkingConfig": {"thinkingLevel": "xhigh"}}}
+
+
+def test_a_refused_thought_signature_is_sent_again_once_with_its_turns_rebuilt_as_the_neutral_harness_does(monkeypatch):
+    named = _gemini(monkeypatch, GEMINI_BASE)
+    call = {"functionCall": {"name": "todo_list", "args": {}}}
+    request = _turns([{"text": "thinking", "thought": True}, {**call, "thoughtSignature": "R1NJRy0"},
+                      {**call, "thoughtSignature": "R1NJRy1"}],
+                     [{"text": "only a thought", "thought": True}],
+                     [{"text": "plain"}])
+    refused = '{"error": {"code": 400, "message": "Corrupted thought signature.", "status": "INVALID_ARGUMENT"}}'
+
+    rebuilt = named._agentenv_without_signatures(GEMINI_BASE, 400, refused, request)
+
+    assert rebuilt == {**request, "contents": [
+        request["contents"][0], {"role": "model", "parts": [{**call, "thoughtSignature": SKIP}, call]},
+        request["contents"][2], request["contents"][4], request["contents"][5], request["contents"][6]]}
+    # Once: the rebuilt request carries no signature to refuse again.
+    assert named._agentenv_without_signatures(GEMINI_BASE, 400, refused, rebuilt) is None
+
+
+@pytest.mark.parametrize("base, status, text", [
+    (GEMINI_BASE, 400, "Request contains an invalid argument."),
+    (GEMINI_BASE, 500, "thought_signature backend error"),
+    (f"{PROXY}/v1", 400, "Corrupted thought signature."),
+])
+def test_any_other_refusal_or_endpoint_raises_as_hermes_does(monkeypatch, base, status, text):
+    request = _turns([{"functionCall": {"name": "todo_list", "args": {}}, "thoughtSignature": "R1NJRy0"}])
+
+    assert _gemini(monkeypatch, GEMINI_BASE)._agentenv_without_signatures(base, status, text, request) is None
+    assert _gemini(monkeypatch, None)._agentenv_without_signatures(GEMINI_BASE, 400, "thought signature", request) is None
+
+
 @pytest.mark.parametrize("times", [0, 2])
 def test_the_edit_fails_unless_its_text_occurs_exactly_once(times):
     text = "header\n" + patch_hermes._PLATFORM_CHECK * times
@@ -343,8 +562,8 @@ def test_the_edit_was_read_against_the_hermes_the_image_installs():
     pinned = re.search(r"^ARG HERMES_COMMIT=(\w+)$", (AGENT_DIR / "Dockerfile").read_text(), re.MULTILINE).group(1)
 
     assert patch_hermes.PATCH_HERMES_COMMIT == pinned, (
-        "Hermes moved: check that agent/anthropic_endpoints.py's _is_claude_platform_endpoint is still the text "
-        "patch_hermes.py edits and that the proxy still keeps Claude's thinking, then move PATCH_HERMES_COMMIT")
+        "Hermes moved: check that each file patch_hermes.EDITS names still holds the text its edits replace and that "
+        "they still do what they did (the wire check), then move PATCH_HERMES_COMMIT")
 
 
 def test_the_build_edits_hermes_and_installs_the_anthropic_extra_at_hermes_lock():

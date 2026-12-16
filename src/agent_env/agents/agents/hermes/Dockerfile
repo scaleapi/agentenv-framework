@@ -46,9 +46,10 @@ RUN chmod 0755 entrypoint.sh && python3 -c 'import hermes_bridge; hermes_bridge.
 # Hermes tuned's native transports (HermesConfig.native_transports). Hermes' Anthropic transport imports the anthropic
 # SDK, an optional extra Hermes would install at its first use, which fails as the agent's user; it goes into Hermes'
 # environment at the versions Hermes' uv.lock pins, pure-Python wheels whose other requirements Hermes already has. And
-# Hermes' Claude platform check takes the proxy the bridge names (patch_hermes.py), which fails the build, rather than a
-# turn, when the pinned release's text isn't the one it edits. Hermes as shipped uses neither: it stays on chat
-# completions, and the edited check takes no host without the bridge's variable.
+# Hermes is edited (patch_hermes.py) to take the proxy as a Claude platform and its Gemini passthrough as Gemini's own
+# API on the turns the bridge names them for, which fails the build, rather than a turn, when the pinned release's text
+# isn't the text an edit replaces. Hermes as shipped uses neither: it stays on chat completions, and the edits do nothing
+# without the bridge's variables.
 RUN set -eu; \
     python3 patch_hermes.py /opt/hermes; \
     set -- /data/.hermes/installs/*/environments/*/venv; \

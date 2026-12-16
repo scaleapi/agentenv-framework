@@ -18,7 +18,8 @@ with open(os.environ["FAKE_HERMES_RECORD"], "w") as record:
                "record_media": os.environ.get("AGENTENV_RECORD_MEDIA"),
                "prompt": open(option["--prompt-file"]).read(),
                "env": {name: os.environ.get(name) for name in ("AGENTENV_REAL_TIME", "HTTPS_PROXY", "NO_PROXY",
-                                                          "AGENTENV_HERMES_CLAUDE_PROXY_HOST")},
+                                                          "AGENTENV_HERMES_CLAUDE_PROXY_HOST",
+                                                          "AGENTENV_HERMES_GEMINI_PROXY_BASE")},
                "names": sorted(os.environ)},
               record)
 

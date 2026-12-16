@@ -39,7 +39,7 @@ from pydantic import model_validator
 
 from agent_egress import clock_armed, egress_env
 from hermes_kit import in_thread_to_its_end
-from patch_hermes import CLAUDE_PROXY_HOST_ENV
+from patch_hermes import CLAUDE_BINDING_BETA, CLAUDE_PROXY_HOST_ENV, GEMINI_PROXY_BASE_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +80,11 @@ def _base_url(environ: Mapping[str, str]) -> str:
     """The endpoint's chat-completions root: LITELLM_BASE_URL may end in /v1 or not."""
     base = (environ.get("LITELLM_BASE_URL") or "").rstrip("/")
     return base if base.endswith("/v1") else f"{base}/v1"
+
+
+def _proxy_root(environ: Mapping[str, str]) -> str:
+    """The endpoint's root, the proxy's own passthroughs (/anthropic, /gemini) under it: LITELLM_BASE_URL without /v1."""
+    return _base_url(environ).removesuffix("/v1")
 
 
 def profile_dir(context_id: str) -> Path:
@@ -166,20 +171,23 @@ def withheld(name: str) -> bool:
 
 def cli_env(environ: Mapping[str, str], home: Path, *, events_fd: int | None = None,
             mcp_servers: dict[str, dict] | None = None, record_media: bool = False,
-            armed: bool = False, claude_proxy_host: str | None = None) -> dict[str, str]:
+            armed: bool = False, claude_proxy_host: str | None = None,
+            gemini_proxy_base: str | None = None) -> dict[str, str]:
     """The turn's process's environment: this process's without its credentials (``withheld``), with the context's
     profile as Hermes' home, the event pipe's descriptor for the plugin, and whether it keeps a result's image bytes. On
     an armed clock (``armed``) it adds the real-time marker for Hermes (``cli_command``) and the egress proxy
     (``egress_env``) for the model endpoint, the turn's MCP servers and what Hermes' commands reach. With
-    ``claude_proxy_host``, Hermes takes that host as a Claude platform (patch_hermes.py); it takes none otherwise.
+    ``claude_proxy_host``, Hermes takes that host as a Claude platform, and with ``gemini_proxy_base`` that endpoint as
+    Gemini's own API (patch_hermes.py); it takes neither otherwise.
 
     Every command Hermes runs gets its environment from this one, whichever of Hermes' own scrubs it goes through, and
     those go by name: none names LITELLM_API_KEY. A credential kept out of it reaches none of them."""
     env = {name: value for name, value in environ.items() if not withheld(name)}
     env["HERMES_HOME"] = str(home)
-    env.pop(CLAUDE_PROXY_HOST_ENV, None)
-    if claude_proxy_host:
-        env[CLAUDE_PROXY_HOST_ENV] = claude_proxy_host
+    for name, value in ((CLAUDE_PROXY_HOST_ENV, claude_proxy_host), (GEMINI_PROXY_BASE_ENV, gemini_proxy_base)):
+        env.pop(name, None)
+        if value:
+            env[name] = value
     if events_fd is not None:
         env[_EVENTS_FD_ENV] = str(events_fd)
     if record_media:
@@ -282,6 +290,10 @@ def _base_name(model: str) -> str:
 # (neutral_patch.py, _psi_family): a Grok or Muse id another host serves is another model to the proxy.
 _GROK_ROUTES = ("xai/", "")
 _MUSE_ROUTES = ("meta_ai/", "")
+# Claude and Gemini on their makers' own APIs, which the proxy's passthroughs serve, as the neutral harness routes them
+# (PSI_CLAUDE_MESSAGES_MODELS claude-*, anthropic/claude-*; PSI_GEMINI_NATIVE_MODELS gemini/*, gemini-*).
+_CLAUDE_ROUTES = ("anthropic/", "")
+_GEMINI_ROUTES = ("gemini/", "")
 
 
 def transport(model: str, *, native: bool) -> str:
@@ -303,6 +315,23 @@ def transport(model: str, *, native: bool) -> str:
                 name.startswith("muse") and _on_route(model, _MUSE_ROUTES)):
             return "codex_responses"
     return "chat_completions"
+
+
+def provider_api(model: str, transport_name: str, environ: Mapping[str, str], *, native: bool) -> str:
+    """The endpoint a turn sends ``model`` to on ``transport_name``: the proxy's OpenAI-compatible root (``/v1``), as
+    Hermes takes a custom endpoint, unless ``native`` (Hermes tuned). Then Claude on its maker's own API
+    (``_CLAUDE_ROUTES``) goes to the proxy's Anthropic passthrough, ``<proxy>/anthropic``, under which Hermes'
+    Anthropic client calls ``/v1/messages``: the proxy relays the request to Anthropic as it is, where its ``/v1/messages``
+    reshapes it as LiteLLM's. Gemini on Google's own API (``_GEMINI_ROUTES``) goes to the proxy's Gemini passthrough,
+    ``<proxy>/gemini/v1beta``, where Hermes' native Gemini client calls ``streamGenerateContent`` and carries Gemini's
+    thought signatures, which chat completions drops (patch_hermes.py has the client serve it). Both are the endpoints
+    the neutral harness sends these models to."""
+    if native:
+        if transport_name == "anthropic_messages" and _on_route(model, _CLAUDE_ROUTES):
+            return f"{_proxy_root(environ)}/anthropic"
+        if _base_name(model).startswith("gemini") and _on_route(model, _GEMINI_ROUTES):
+            return f"{_proxy_root(environ)}/gemini/v1beta"
+    return _base_url(environ)
 
 
 _EFFORT_LADDER = ("minimal", "low", "medium", "high", "xhigh", "max")
@@ -374,6 +403,21 @@ def turn_effort(model: str, effort: str | None, transport_name: str) -> str | No
     return below[-1] if below else levels[0]
 
 
+_SMIG_TAGS_HEADER = "x-smig-tags"
+
+
+def tuned_headers(headers: Mapping[str, str], *, claude_passthrough: bool) -> dict[str, str]:
+    """A Hermes tuned turn's provider headers: ``headers``, with the run's tags (x-litellm-tags) in x-smig-tags too,
+    which the model gateway behind the proxy reads, and on Claude's passthrough (``provider_api``) Anthropic's
+    thinking-binding beta, the one beta the neutral harness sends Claude, in place of the two Hermes sends."""
+    out = dict(headers)
+    if out.get(_TAGS_HEADER) and _SMIG_TAGS_HEADER not in out:
+        out[_SMIG_TAGS_HEADER] = out[_TAGS_HEADER]
+    if claude_passthrough:
+        out["anthropic-beta"] = CLAUDE_BINDING_BETA
+    return out
+
+
 def build_config(
     model: str,
     mcp_servers: dict[str, dict] | None,
@@ -394,11 +438,16 @@ def build_config(
 
     The endpoint's key goes in the provider's ``api_key``, not its ``key_env``, so it stays out of Hermes' environment
     (``cli_env``). Hermes tuned's settings, each unset for Hermes as shipped, add to it: ``native_transports`` picks the
-    model's transport (``transport``), ``context_window`` is ``model.context_length`` in place of the window Hermes
-    guesses, and ``compaction_threshold`` is ``compression.threshold``, the share of the window Hermes compacts at."""
-    provider: dict = {"api": _base_url(environ), "transport": transport(model, native=native_transports)}
+    model's transport (``transport``) and its endpoint (``provider_api``) with the headers the neutral harness sends
+    there (``tuned_headers``), ``context_window`` is ``model.context_length`` in place of the window Hermes guesses, and
+    ``compaction_threshold`` is ``compression.threshold``, the share of the window Hermes compacts at."""
+    transport_name = transport(model, native=native_transports)
+    api = provider_api(model, transport_name, environ, native=native_transports)
+    provider: dict = {"api": api, "transport": transport_name}
     if environ.get("LITELLM_API_KEY"):
         provider["api_key"] = environ["LITELLM_API_KEY"]
+    if native_transports:
+        headers = tuned_headers(headers, claude_passthrough=api.endswith("/anthropic"))
     if headers:
         provider["extra_headers"] = dict(headers)
     config: dict = {
@@ -580,9 +629,11 @@ async def run_hermes(
                           compaction_threshold=compaction_threshold)
     if native_transports:
         effort = turn_effort(model, effort, config["providers"][PROVIDER]["transport"])
-    # Claude through Anthropic's Messages API keeps its signed thinking only on a host Hermes takes as a Claude platform.
-    claude_proxy_host = (urlparse(_base_url(os.environ)).hostname
-                         if config["providers"][PROVIDER]["transport"] == "anthropic_messages" else None)
+    # Claude through Anthropic's Messages API keeps its signed thinking only on a host Hermes takes as a Claude platform;
+    # Hermes' native Gemini client serves only an endpoint it takes as Gemini's own API.
+    provider = config["providers"][PROVIDER]
+    claude_proxy_host = urlparse(provider["api"]).hostname if provider["transport"] == "anthropic_messages" else None
+    gemini_proxy_base = provider["api"] if provider["api"].endswith("/gemini/v1beta") else None
     # To its end even for a cancelled turn: a snapshot may archive the profile as soon as the turn lets go.
     home = await in_thread_to_its_end(prepare_profile, context_id, config, system_prompt)
 
@@ -610,7 +661,8 @@ async def run_hermes(
                 stderr=asyncio.subprocess.PIPE,
                 cwd=workspace,
                 env=cli_env(os.environ, home, events_fd=write_end, mcp_servers=mcp_servers, record_media=record_media,
-                            armed=armed, claude_proxy_host=claude_proxy_host),
+                            armed=armed, claude_proxy_host=claude_proxy_host,
+                            gemini_proxy_base=gemini_proxy_base),
                 pass_fds=(write_end,),
                 start_new_session=True,
             ))
