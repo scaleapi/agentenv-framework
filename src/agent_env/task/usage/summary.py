@@ -6,8 +6,8 @@ $0, and makes the cost a lower bound, as a partial or a still running entry does
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass, field, fields
 from enum import StrEnum
 from functools import reduce
 from typing import TYPE_CHECKING, Any
@@ -74,6 +74,14 @@ class Share:
         return {**asdict(self), "bound": self.bound.value, "unpriced_reasons": sorted(self.unpriced_reasons),
                 "cost_assumed": sorted(self.cost_assumed)}
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Share:
+        """A share from its JSON, as a stored summary keeps it; ``bound`` is derived, so it isn't read."""
+        names = {f.name for f in fields(cls)}
+        share = cls(**{key: value for key, value in data.items() if key in names})
+        share.unpriced_reasons, share.cost_assumed = set(share.unpriced_reasons), set(share.cost_assumed)
+        return share
+
     def add(self, part: UsageEntry | ModelEntry, partial: bool) -> None:
         self.input_tokens = _plus(self.input_tokens, part.get("input_tokens"))
         self.output_tokens = _plus(self.output_tokens, part.get("output_tokens"))
@@ -135,6 +143,12 @@ class UsageSummary:
         return {"cost_usd": self.cost_usd, "bound": self.bound.value, "input_tokens": self.input_tokens,
                 "output_tokens": self.output_tokens, "attempts": self.attempts if attempts else None,
                 "sources": list(self.sources), "shares": [share.to_dict() for share in self.shares]}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> UsageSummary:
+        """A summary from its JSON; a total over several runs, whose ``attempts`` is null, counts one."""
+        return cls(shares=tuple(Share.from_dict(share) for share in data["shares"]), attempts=data.get("attempts") or 1,
+                   sources=tuple(data.get("sources") or ()))
 
 
 def summarize(ledger: Iterable[UsageEntry]) -> UsageSummary | None:
