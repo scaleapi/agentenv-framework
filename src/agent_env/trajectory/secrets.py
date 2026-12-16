@@ -98,9 +98,12 @@ class Redactor:
                 userinfo, at, _ = start.group(1).rpartition("@")
                 if at and ":" in userinfo:
                     found.add(userinfo.partition(":")[2], source="a URL", warn=False)
-                for pair in _QUERY_PAIR.finditer(chunk, start.start(), after):  # a value ends where the next URL starts
-                    found.add_all([value.rstrip(_TRAILING) for value in query_credentials(pair.group(1))],
-                                  source="a URL", warn=False)
+                segment = chunk[start.start():after]
+                # Its query as a parser reads it, a value holding '?' included, and each pair, as one that goes on
+                # after a URL inside it does. A value ends where the next URL starts.
+                values = query_credentials(segment.partition("?")[2].partition("#")[0])
+                values += [value for pair in _QUERY_PAIR.finditer(segment) for value in query_credentials(pair.group(1))]
+                found.add_all([value.rstrip(_TRAILING) for value in values], source="a URL", warn=False)
         return found
 
     def _scrubbed(self, rule: str, secrets: Secrets, text: str) -> str:

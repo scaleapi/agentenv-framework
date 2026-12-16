@@ -119,6 +119,7 @@ def test_an_authorization_header_or_bearer_token_has_its_credential_redacted(tex
      ["abcdef0123456789"], "X-Amz-Algorithm=AWS4-HMAC-SHA256"),
     ("https://api.test/v1/items?api_key=k-0123456789&page=2&access_token=tok-abcdefgh", ["k-0123456789", "tok-abcdefgh"],
      "&page=2"),
+    ("https://h.test/?password=abc?defghijk&x=1", ["abc?defghijk"], "&x=1"),
 ])
 def test_a_urls_password_and_credential_like_query_values_are_redacted(url, credentials, kept):
     redactor = Redactor()
