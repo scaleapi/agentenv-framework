@@ -18,10 +18,16 @@ The command and env are resolved per run from ``step_overrides`` and
 ``metadata["seed"]`` (see ``_resolve_command``), so one stored task can be pointed
 at a different input without a new task version.
 
-A timeout fails the step's grade, and a non-zero exit without ``reward_path`` grades it 0; both raise once the grade
+A timeout fails the step's grade, and a non-zero exit without a reward file grades it 0; both raise once the grade
 and the entry are recorded, so the run instance has the verification context even when the verifier aborts the task.
 Verifiers that always exit 0 and encode pass/fail inside a result JSON (Harbor-style test.sh) will always look "passed"
 at the step level; downstream consumers must read `extracted_files` to grade.
+
+``reward_paths`` reads the reward by Harbor's rules instead of ``reward_path``'s: the first of its files there after the
+tests, a ``.json`` one a number or a map of numbers (a row per key, the grade their mean), any other one number, each
+finite. With ``on_invalid_reward`` ``zero``, the default, an unusable reward grades 0 and one outside 0 to 1 is
+clamped, as ``reward_path`` does; with ``fail``, either, or a timeout, fails the grade, as Harbor's ``verifier_failed``
+does, without raising, since the failed grade decides the run.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -37,6 +44,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, ClassVar, Optional
 
 from agent_env.config import ConfigError, get_config
@@ -85,8 +93,30 @@ _RESERVED_ENV_KEYS = frozenset({
     "PATH", "HOME",
 })
 _MODEL_URL_KEYS = frozenset({"LITELLM_BASE_URL", "ANTHROPIC_BASE_URL"})
+# Exits 3 unless its argument names a regular file, not a link.
+_REGULAR_FILE = 'if [ -L "$1" ] || [ ! -f "$1" ]; then echo "not a regular file" >&2; exit 3; fi'
 # Prints the file its argument names, which must be a regular file and not a link; `-w /` resolves a relative path.
-READ_REGULAR_FILE = 'if [ -L "$1" ] || [ ! -f "$1" ]; then echo "not a regular file" >&2; exit 3; fi; exec cat -- "$1"'
+READ_REGULAR_FILE = f'{_REGULAR_FILE}; exec cat -- "$1"'
+# Exits NOTHING_THERE when nothing, not even a dangling link, is at the path, so a reward file that isn't there is told
+# from one that is but is refused: READ_FILE_IF_THERE reads it in a container, REGULAR_FILE_IF_THERE checks it in a
+# computer, whose data/get leaves out what isn't a file.
+NOTHING_THERE = 4
+_THERE = f'if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit {NOTHING_THERE}; fi'
+READ_FILE_IF_THERE = f'{_THERE}; {READ_REGULAR_FILE}'
+REGULAR_FILE_IF_THERE = f'{_THERE}; {_REGULAR_FILE}'
+ON_INVALID_REWARD = ("zero", "fail")
+# How much of an unusable reward a reason quotes.
+_QUOTED_CHARS = 100
+
+
+@dataclass(frozen=True)
+class RewardFile:
+    """The first of a verifier's ``reward_paths`` there after its tests: its path and text, or why it couldn't be read;
+    no path when none was there."""
+
+    path: Optional[str] = None
+    text: Optional[str] = None
+    unreadable: Optional[str] = None
 
 
 class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
@@ -109,6 +139,8 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         env_vars: Optional[dict[str, str]] = None,
         result_paths: Optional[list[str]] = None,
         reward_path: Optional[str] = None,
+        reward_paths: Optional[list[str]] = None,
+        on_invalid_reward: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
         score_aggregator: Optional[ScoreAggregator | str] = None,
@@ -123,6 +155,20 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         if env_id is not None and user is not None:
             raise ValueError(f"run_container_unit_tests_verifier '{id}': commands in env '{env_id}' run as its "
                              "computer's session user; leave user unset")
+        if reward_paths is not None:
+            if reward_path is not None:
+                raise ValueError(f"run_container_unit_tests_verifier '{id}': set reward_path or reward_paths, not both")
+            if not isinstance(reward_paths, list) or not reward_paths or not all(
+                    isinstance(path, str) and path for path in reward_paths):
+                raise ValueError(f"run_container_unit_tests_verifier '{id}': reward_paths must name at least one "
+                                 f"file, each a path, not {reward_paths!r}")
+        if on_invalid_reward is not None:
+            if reward_paths is None:
+                raise ValueError(f"run_container_unit_tests_verifier '{id}': on_invalid_reward applies to "
+                                 "reward_paths; set them, a list of one for a single file")
+            if on_invalid_reward not in ON_INVALID_REWARD:
+                raise ValueError(f"run_container_unit_tests_verifier '{id}': on_invalid_reward is one of "
+                                 f"{', '.join(ON_INVALID_REWARD)}, not {on_invalid_reward!r}")
         self.sandbox_name = sandbox_name
         self.container_name = container_name
         self.env_id = env_id
@@ -144,13 +190,22 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         self.reward_path = reward_path
         if reward_path and reward_path not in self.result_paths:
             self.result_paths.append(reward_path)
-        if env_id is not None and (absolute := [path for path in self.result_paths if posixpath.isabs(path)]):
+        self.reward_paths = list(reward_paths) if reward_paths is not None else None
+        self.on_invalid_reward = on_invalid_reward or "zero"
+        if env_id is not None and (absolute := [path for path in [*self.result_paths, *(self.reward_paths or [])]
+                                                if posixpath.isabs(path)]):
             raise ValueError(f"run_container_unit_tests_verifier '{id}': result paths in env '{env_id}' are relative "
                              f"to its session user's home, not {absolute}")
 
+    @property
+    def cleared_paths(self) -> list[str]:
+        """The reward files removed before the tests run, so one left there isn't graded."""
+        return [self.reward_path] if self.reward_path else list(self.reward_paths or [])
+
     def criterion_rows(self) -> Optional[int]:
-        """One: the test command's pass or fail, or its reward."""
-        return 1
+        """One: the test command's pass or fail, or its reward; with ``reward_paths``, a row per key of the reward a
+        run's tests write, which only the run tells."""
+        return None if self.reward_paths is not None else 1
 
     def config_problems(self) -> list[str]:
         """A ``command`` or ``timeout_sec`` a run can't use, and a negative ``timeout_sec``, which ``timeout``
@@ -168,7 +223,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         """What runs without testing anything: an empty ``command``, which exits 0 and so passes without a
         ``reward_path``, and a ``timeout_sec`` of 0, which ``timeout`` reads as no limit."""
         warnings = super().config_warnings()
-        if isinstance(self.command, str) and not self.command.strip() and self.reward_path is None:
+        if isinstance(self.command, str) and not self.command.strip() and not self.cleared_paths:
             warnings.append("command is empty, so it exits 0 and the tests pass without running anything")
         if self.timeout_sec == 0:
             warnings.append("timeout_sec 0 means no time limit, so a hung test runs until the sandbox's own TTL")
@@ -188,6 +243,9 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         base["env_vars"] = self.env_vars
         base["result_paths"] = self.result_paths
         base["reward_path"] = self.reward_path
+        if self.reward_paths is not None:  # only beside them, so a task without them keeps its document and settings
+            base["reward_paths"] = self.reward_paths
+            base["on_invalid_reward"] = self.on_invalid_reward
         return base
 
     @classmethod
@@ -204,6 +262,8 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             env_vars=data.get("env_vars"),
             result_paths=data.get("result_paths"),
             reward_path=data.get("reward_path"),
+            reward_paths=data.get("reward_paths"),
+            on_invalid_reward=data.get("on_invalid_reward"),
         )
 
     def verifier_settings(self, context: TaskStepContext) -> dict[str, Any]:
@@ -284,11 +344,14 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         if self.env_id is not None:
             target = self._computer(context)
             target.env = self._merged_env(config, target.deployed.sandbox_type, extra_env, user_overrides)
-            exit_code, stdout, stderr, extracted_files = await self._run_in_computer(target, command)
+            exit_code, stdout, stderr, extracted_files, reward_file = await self._run_in_computer(target, command)
         else:
             sandbox = await self._container_sandbox(context)
             merged_env = self._merged_env(config, sandbox.type, extra_env, user_overrides)
-            exit_code, stdout, stderr, extracted_files = await self._run_in_container(sandbox, merged_env, command)
+            exit_code, stdout, stderr, extracted_files, reward_file = await self._run_in_container(
+                sandbox, merged_env, command)
+        if reward_file is not None and reward_file.text is not None:
+            extracted_files.setdefault(reward_file.path, _parsed(reward_file.text))
         timed_out = exit_code in (124, 137)
         logger.info(
             f"[{self.verifier_id}] exit_code={exit_code} timed_out={timed_out} "
@@ -322,6 +385,27 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             object_url=store.object_url(f"{outputs}/stderr.txt"),
         )
 
+        output = {
+            "command": command,
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "stdout_artifact": {
+                "id": stdout_artifact.id,
+                "version": stdout_artifact.version,
+                **dual_keyed("s3_url", "object_url", stdout_artifact.object_url),
+            },
+            "stderr_artifact": {
+                "id": stderr_artifact.id,
+                "version": stderr_artifact.version,
+                **dual_keyed("s3_url", "object_url", stderr_artifact.object_url),
+            },
+            "stdout_head": stdout[:_OUTPUT_PREVIEW_CHARS],
+            "stderr_head": stderr[:_OUTPUT_PREVIEW_CHARS],
+            "extracted_files": extracted_files,
+        }
+        if reward_file is not None:
+            return self._graded_by_reward_paths(reward_file, exit_code, timed_out, output)
+
         # The entry's shape is the one aggregate_verifiers reads.
         # Harbor-style verifiers (reward_path set) grade by the reward file, not
         # the exit code: test.sh exits 0 and encodes pass/fail in the reward.
@@ -345,24 +429,6 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             result_bool = passed_surrogate
             message = f"exit_code={exit_code} timed_out={timed_out}"
             result_id = "exit_code"
-        output = {
-            "command": command,
-            "exit_code": exit_code,
-            "timed_out": timed_out,
-            "stdout_artifact": {
-                "id": stdout_artifact.id,
-                "version": stdout_artifact.version,
-                **dual_keyed("s3_url", "object_url", stdout_artifact.object_url),
-            },
-            "stderr_artifact": {
-                "id": stderr_artifact.id,
-                "version": stderr_artifact.version,
-                **dual_keyed("s3_url", "object_url", stderr_artifact.object_url),
-            },
-            "stdout_head": stdout[:_OUTPUT_PREVIEW_CHARS],
-            "stderr_head": stderr[:_OUTPUT_PREVIEW_CHARS],
-            "extracted_files": extracted_files,
-        }
         verification = Verification(criteria=[{"id": result_id, "score": score, "result": result_bool,
                                                "message": message}], score=score, output=output)
 
@@ -378,6 +444,42 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
                 f"Verifier '{self.verifier_id}' exited {exit_code}; "
                 f"stderr (last {_ERROR_TAIL_CHARS} chars):\n{stderr[-_ERROR_TAIL_CHARS:]}"
             )
+        return verification
+
+    def _graded_by_reward_paths(self, found: RewardFile, exit_code: int, timed_out: bool,
+                                output: dict[str, Any]) -> Verification:
+        """The grade the reward ``found`` gives by Harbor's rules: a row per key, passed at 1, and their mean. Under
+        ``on_invalid_reward`` ``fail``, an unusable reward, one outside 0 to 1, or a timeout is a failed grade with no
+        score, the reason naming the file and its value; under ``zero``, an unusable reward is one row, ``reward``,
+        scoring 0, each key is clamped to 0..1, and a timeout raises, as with ``reward_path``."""
+        ran = f"exit_code={exit_code} timed_out={timed_out}"
+        if found.path is None:
+            rewards, problem = {}, f"no reward file at {' or '.join(self.reward_paths)}"
+        elif found.text is None:
+            rewards, problem = {}, f"reward file {found.path!r} couldn't be read: {found.unreadable}"
+        else:
+            rewards, problem = _harbor_rewards(found.path, found.text)
+        failing = self.on_invalid_reward == "fail"
+        if failing and problem is None and (outside := next(
+                ((key, value) for key, value in rewards.items() if not 0.0 <= value <= 1.0), None)):
+            problem = f"reward file {found.path!r} holds {outside[0]} = {_quoted(outside[1])}, outside 0 to 1"
+        if failing and (timed_out or problem is not None):
+            why = f"Verifier '{self.verifier_id}' timed out after {self.timeout_sec}s" if timed_out else problem
+            return Verification(output=output, error=f"{why} ({ran})")
+        if problem is not None:
+            criteria = [{"id": "reward", "score": 0.0, "result": False, "message": f"{problem} ({ran})"}]
+        else:
+            criteria = []
+            for key, value in rewards.items():
+                score = max(0.0, min(1.0, value))
+                clamped = f", clamped to {score}" if score != value else ""
+                criteria.append({"id": key, "score": score, "result": score >= 1.0,
+                                 "message": f"{key}={value}{clamped} in {found.path} ({ran})"})
+        verification = Verification(criteria=criteria, output=output,
+                                    score=sum(row["score"] for row in criteria) / len(criteria))
+        if timed_out:
+            verification.error = f"Verifier '{self.verifier_id}' timed out after {self.timeout_sec}s"
+            verification.raise_after = RuntimeError(verification.error)
         return verification
 
     def model_key_problem(self, extra_env: Optional[Mapping[str, str]] = None) -> Optional[str]:
@@ -474,9 +576,9 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         return await provider.get_sandbox(ds.sandbox_id)
 
     async def _run_in_container(self, sandbox, merged_env: dict[str, str],
-                                command: str) -> tuple[int, str, str, dict[str, Any]]:
-        """Run the setup commands and the command in the container; the command's exit code, stdout and stderr, and
-        the result files."""
+                                command: str) -> tuple[int, str, str, dict[str, Any], Optional[RewardFile]]:
+        """Run the setup commands and the command in the container; the command's exit code, stdout and stderr, the
+        result files, and the reward file ``reward_paths`` finds."""
         env_flags = " ".join(f"-e {k}={shlex.quote(v)}" for k, v in merged_env.items())
         user = shlex.quote(self.user or "root")
         container = shlex.quote(sandbox.scoped_name(self.container_name))
@@ -486,12 +588,13 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             self._log_setup(i, setup_cmd)
             await sandbox.exec_script(f"docker exec -u {user} {env_flags} {container} bash -c {shlex.quote(setup_cmd)}")
 
-        # Clear the reward file the score is read from, so one the agent left in this container
+        # Clear the reward files the score is read from, so one the agent left in this container
         # isn't graded; a process the agent left running can still write it. Other result files
         # stay: a step can extract what an earlier step's job wrote. `-w /` resolves a relative
         # path as `docker cp` does, and uid 0 needs no passwd entry.
-        if self.reward_path:
-            await sandbox.exec_script(f"docker exec -u 0 -w / {container} rm -f -- {shlex.quote(self.reward_path)}")
+        if cleared := self.cleared_paths:
+            paths = " ".join(shlex.quote(path) for path in cleared)
+            await sandbox.exec_script(f"docker exec -u 0 -w / {container} rm -f -- {paths}")
 
         # The command, bounded by in-container timeout(1).
         logger.info(
@@ -503,7 +606,8 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             f"timeout --kill-after=10 {shlex.quote(str(self.timeout_sec))} bash -c {shlex.quote(command)}"
         )
         exit_code, stdout, stderr = await sandbox.exec_with_output("sudo", "bash", "-c", wrapped)
-        return exit_code, stdout, stderr, await self._extracted(lambda path: self._extract_file(sandbox, path))
+        return (exit_code, stdout, stderr, await self._extracted(lambda path: self._extract_file(sandbox, path)),
+                await self._reward_file(lambda path: self._extract_file(sandbox, path, if_there=True)))
 
     def _computer(self, context: TaskStepContext) -> _DriverTarget:
         """``env_id``'s computer, through its driver, once its card serves what the commands need and allows their
@@ -520,24 +624,37 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
                                "command run")
         return _DriverTarget(deployed, self.timeout_sec)
 
-    async def _run_in_computer(self, target: _DriverTarget, command: str) -> tuple[int, str, str, dict[str, Any]]:
+    async def _run_in_computer(self, target: _DriverTarget,
+                               command: str) -> tuple[int, str, str, dict[str, Any], Optional[RewardFile]]:
         """Run the setup commands and the command in the computer as its session user; the command's exit code, stdout
-        and stderr, each cut at the driver's output cap, and the result files."""
+        and stderr, each cut at the driver's output cap, the result files, and the reward file ``reward_paths``
+        finds."""
         for i, setup_cmd in enumerate(self.setup_commands, 1):
             self._log_setup(i, setup_cmd)
             exit_code, _, stderr = await target.run("bash", "-c", setup_cmd)
             if exit_code != 0:
                 raise RuntimeError(f"Verifier '{self.verifier_id}' setup command {i} exited {exit_code}: "
                                    f"{stderr[-_ERROR_TAIL_CHARS:]}")
-        if self.reward_path:
-            exit_code, _, stderr = await target.run("rm", "-f", "--", self.reward_path)
+        if cleared := self.cleared_paths:
+            exit_code, _, stderr = await target.run("rm", "-f", "--", *cleared)
             if exit_code != 0:
-                raise RuntimeError(f"Verifier '{self.verifier_id}' couldn't clear the reward file {self.reward_path!r} "
-                                   f"before the tests, so one left there would be graded: {stderr.strip()}")
+                files = f"file {cleared[0]!r}" if len(cleared) == 1 else f"files {' and '.join(map(repr, cleared))}"
+                raise RuntimeError(f"Verifier '{self.verifier_id}' couldn't clear the reward {files} before the tests, "
+                                   f"so one left there would be graded: {stderr.strip()}")
         logger.info(f"[{self.verifier_id}] running verifier (timeout={self.timeout_sec}s) in env '{self.env_id}': "
                     f"{command[:160]}")
         exit_code, stdout, stderr = await target.run("bash", "-c", command)
-        return exit_code, stdout, stderr, await self._extracted(target.read_file)
+
+        async def read_if_there(path: str) -> Optional[str]:
+            exit_code, _, stderr = await target.run("sh", "-c", REGULAR_FILE_IF_THERE, "check", path)
+            if exit_code == NOTHING_THERE:
+                return None
+            if exit_code != 0:
+                raise RuntimeError(f"couldn't read {path!r} (exit {exit_code}): {stderr.strip()[-_ERROR_TAIL_CHARS:]}")
+            return await target.read_file(path)
+
+        return (exit_code, stdout, stderr, await self._extracted(target.read_file),
+                await self._reward_file(read_if_there))
 
     def _log_setup(self, i: int, setup_cmd: str) -> None:
         logger.info(f"[{self.verifier_id}] setup [{i}/{len(self.setup_commands)}]: {setup_cmd.splitlines()[0][:140]}")
@@ -547,15 +664,26 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         extracted_files: dict[str, Any] = {}
         for result_path in self.result_paths:
             try:
-                content = await read(result_path)
-                try:
-                    extracted_files[result_path] = json.loads(content)
-                except json.JSONDecodeError:
-                    extracted_files[result_path] = content
+                extracted_files[result_path] = _parsed(await read(result_path))
             except Exception as e:
                 logger.warning(f"[{self.verifier_id}] failed to extract {result_path}: {e}")
                 extracted_files[result_path] = None
         return extracted_files
+
+    async def _reward_file(self, read: Callable[[str], Awaitable[Optional[str]]]) -> Optional[RewardFile]:
+        """The first of ``reward_paths`` there, as ``read`` reads it, None for a path with nothing at it; one there that
+        couldn't be read stops the search, since a later file can't stand in for it. None without ``reward_paths``."""
+        if self.reward_paths is None:
+            return None
+        for path in self.reward_paths:
+            try:
+                text = await read(path)
+            except Exception as e:
+                logger.warning(f"[{self.verifier_id}] failed to read the reward file {path}: {e}")
+                return RewardFile(path, unreadable=str(e))
+            if text is not None:
+                return RewardFile(path, text)
+        return RewardFile()
 
     @staticmethod
     def _parse_reward(raw: Any) -> Optional[float]:
@@ -593,13 +721,68 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             except OSError:
                 pass
 
-    async def _extract_file(self, sandbox, path_in_container: str) -> str:
+    async def _extract_file(self, sandbox, path_in_container: str, *, if_there: bool = False) -> Optional[str]:
         """A result file's text, read in the container as root: a link, or anything but a regular file, is refused, so
-        one the agent left there can't point the read at a file outside the container."""
+        one the agent left there can't point the read at a file outside the container. ``if_there``: None when nothing
+        is at the path."""
         exit_code, stdout, stderr = await sandbox.exec_with_output(
             "sudo", "docker", "exec", "-u", "0", "-w", "/", sandbox.scoped_name(self.container_name),
-            "sh", "-c", READ_REGULAR_FILE, "read", path_in_container)
+            "sh", "-c", READ_FILE_IF_THERE if if_there else READ_REGULAR_FILE, "read", path_in_container)
+        if if_there and exit_code == NOTHING_THERE:
+            return None
         if exit_code != 0:
             raise RuntimeError(f"couldn't read {path_in_container!r} (exit {exit_code}): "
                                f"{stderr.strip()[-_ERROR_TAIL_CHARS:]}")
         return stdout
+
+
+def _parsed(text: str) -> Any:
+    """A result file's content as ``extracted_files`` holds it: parsed when it's JSON, else its text; None for JSON
+    nested too deep, or with an integer too long, to parse."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    except (ValueError, RecursionError):
+        return None
+
+
+def _harbor_rewards(path: str, text: str) -> tuple[dict[str, float], Optional[str]]:
+    """The rewards reward file ``path`` holds by Harbor's rules, by key, or why it holds none: a ``.json`` file holds a
+    number, kept as ``reward``, or a map of numbers, any other file one number as text; every value finite."""
+    quoted = _quoted(text)
+    if not text.strip():
+        return {}, f"reward file {path!r} is empty"
+    if path.endswith(".json"):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return {}, f"reward file {path!r} isn't JSON: {quoted}"
+        except (ValueError, RecursionError):
+            return {}, f"reward file {path!r} holds JSON nested too deep or a number too long to read: {quoted}"
+        rewards = parsed if isinstance(parsed, dict) else {"reward": parsed}
+        if not rewards:
+            return {}, f"reward file {path!r} holds no rewards: {quoted}"
+    else:
+        try:
+            rewards = {"reward": float(text)}
+        except ValueError:
+            return {}, f"reward file {path!r} isn't a number: {quoted}"
+    numbers = {}
+    for key, value in rewards.items():
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return {}, f"reward file {path!r} holds {key} = {_quoted(value)}, which isn't a number"
+        try:
+            number = float(value)
+        except OverflowError:
+            number = math.inf
+        if not math.isfinite(number):
+            return {}, f"reward file {path!r} holds {key} = {_quoted(value)}, which isn't finite"
+        numbers[key] = number
+    return numbers, None
+
+
+def _quoted(value: Any) -> str:
+    """``value`` as a reason quotes it, cut at ``_QUOTED_CHARS``."""
+    text = repr(value)
+    return text if len(text) <= _QUOTED_CHARS else f"{text[:_QUOTED_CHARS]}… ({len(text)} characters)"
