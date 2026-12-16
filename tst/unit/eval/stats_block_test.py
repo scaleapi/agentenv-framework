@@ -163,12 +163,16 @@ def test_building_and_rendering_a_block_loads_no_judge_verifier_agent_or_environ
         tuple(f"{prefix}." for prefix in forbidden)) or name in forbidden] == []
 
 
-def test_runs_outside_the_plan_and_an_unknown_version_are_refused():
+def test_runs_outside_the_plan_an_unknown_version_and_a_threshold_out_of_range_are_refused():
     plan = [TaskGrades("t", 1, {"check": True})]
     with pytest.raises(ValueError, match="1 task\\(s\\) have runs but aren't in the plan: u v1"):
         stats_block(runs_of(TaskGrades("u", 1, {}), 1.0), plan)
     with pytest.raises(ValueError, match="no stats version 7; this agent-env builds versions \\[1\\]"):
         stats_block([], plan, version=7)
+    multi = [TaskGrades("t", 1, {"check": True, "style": True})]
+    for threshold in (0, 1.5):
+        with pytest.raises(ValueError, match="min_passing_score must be above 0 and at most 1"):
+            stats_block(runs_of(multi[0], 1.0), multi, StatsOptions(min_passing_score=threshold))
 
 
 def test_differing_task_thresholds_read_per_task():

@@ -187,6 +187,9 @@ def stats_block(runs: Sequence[RunValue], plan: Sequence[TaskGrades], options: S
     build = _BUILDERS.get(version)
     if build is None:
         raise ValueError(f"no stats version {version!r}; this agent-env builds versions {sorted(_BUILDERS)}")
+    threshold = options.min_passing_score
+    if threshold is not None and not 0.0 < threshold <= 1.0:
+        raise ValueError(f"min_passing_score must be above 0 and at most 1, got {threshold!r}")
     planned = {task.key for task in plan}
     outside = sorted({(run.task_id, run.task_version) for run in runs} - planned)
     if outside:
