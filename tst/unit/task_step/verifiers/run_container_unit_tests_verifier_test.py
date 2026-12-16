@@ -893,8 +893,8 @@ def test_hidden_tests_load_into_the_container_as_it_grades_before_its_setup_comm
                                                                                            "lib/expected.txt"]}
     [stage] = {path.removesuffix("/test.sh") for path in sandbox.staged if path.endswith("/test.sh")}
     assert [call.split(" bash -c ")[0] if "pip install" in call else call for call in sandbox.calls] == [
-        f"mkdir -p {stage}", f"mkdir -p {stage}/lib", "docker exec -u 0 -w / c mkdir -p -- /tests",
-        f"docker cp {stage}/. c:/tests", "docker exec -u 0 -w / c chmod +x -- /tests/test.sh", f"rm -rf -- {stage}",
+        f"mkdir -p {stage}", f"mkdir -p {stage}/lib", f"find {stage} -type f -iname '*.sh' -exec chmod +x -- {{}} +",
+        "docker exec -u 0 -w / c mkdir -p -- /tests", f"docker cp {stage}/. c:/tests", f"rm -rf -- {stage}",
         f"docker exec -u root {_env_flags(ctx, step)} c",
         f"docker exec -u 0 -w / c rm -f -- {REWARD_TXT}", "the tests"]
 
