@@ -70,6 +70,7 @@ from hermes_bridge import (
     ERROR_MESSAGE_LIMIT,
     HERMES_ROOT,
     CallCounts,
+    HermesTools,
     get_last_attribution_snapshot,
     kill_running_clis,
     profile_dir,
@@ -105,6 +106,8 @@ class HermesConfig(AgentConfig):
     task_id: str | None = None
     # False: Hermes' own web, search and browser tools are off; its MCP tools stay.
     web_tools: bool = True
+    # Which of Hermes' own tools the task keeps, by agent.disabled_toolsets; its MCP tools stay.
+    builtin_tools: HermesTools | None = None
     timeout_seconds: int = Field(default=1800, gt=0)
 
     @field_validator("output_format")
@@ -419,6 +422,7 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                         event_callback=record,
                         workspace=str(WORKSPACE_DIR),
                         record_media=request.trajectory.builds_atif,
+                        builtin_tools=request.config.builtin_tools,
                     )
                 except Exception:
                     logger.exception("Hermes invocation failed")

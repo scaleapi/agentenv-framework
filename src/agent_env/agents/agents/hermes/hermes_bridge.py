@@ -29,8 +29,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
+from agentenv_protocol.a2a_agent import BuiltinTools
+from pydantic import model_validator
 
 from agent_egress import clock_armed, egress_env
 from hermes_kit import in_thread_to_its_end
@@ -268,6 +271,7 @@ def build_config(
     *,
     web_tools: bool,
     armed: bool = False,
+    builtin_tools: HermesTools | None = None,
 ) -> dict:
     """The profile's config.yaml for one turn, as JSON (which YAML reads). Everything dynamic is rebuilt each turn, and
     a context's turns run one at a time, so no turn reads another's.
@@ -302,8 +306,8 @@ def build_config(
                 entry["headers"] = hdrs
             servers[name] = entry
         config["mcp_servers"] = servers
-    if not web_tools:
-        config["agent"] = {"disabled_toolsets": list(_WEB_TOOLSETS)}
+    if off := disabled_toolsets(builtin_tools, web_tools=web_tools):
+        config["agent"] = {"disabled_toolsets": off}
     return config
 
 
@@ -426,6 +430,7 @@ async def run_hermes(
     event_callback: Callable[[dict], None] | None = None,
     workspace: str = "/app",
     record_media: bool = False,
+    builtin_tools: HermesTools | None = None,
 ) -> HermesResult:
     """Run one Hermes turn in ``workspace``. ``event_callback`` gets each event as the plugin writes it: exactly the
     events of the returned trajectory, in order. ``record_media``, for a task that builds an atif/1 copy, has the plugin
@@ -444,7 +449,7 @@ async def run_hermes(
     # Read once as the turn starts: its command, environment and config all follow the clock as it is now.
     armed = clock_armed()
     config = build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, skills_dir, os.environ,
-                          web_tools=web_tools, armed=armed)
+                          web_tools=web_tools, armed=armed, builtin_tools=builtin_tools)
     # To its end even for a cancelled turn: a snapshot may archive the profile as soon as the turn lets go.
     home = await in_thread_to_its_end(prepare_profile, context_id, config, system_prompt)
 
@@ -655,3 +660,68 @@ _WEB_TOOLSETS = ("web", "search", "browser", "x_search")
 
 # The Hermes commit whose one-shot runner was checked to drop _WEB_TOOLSETS' tools named in agent.disabled_toolsets.
 WEB_TOOLSETS_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
+
+# Hermes' own tools a task's builtin_tools can select: every tool a one-shot turn gets (the `hermes-cli` toolset's
+# core tools) but the web's, which web_tools turns off, so another agent's web tool named in a selection still turns
+# Hermes' off through deploy_agent. Each goes by the toolset agent.disabled_toolsets turns off, with that toolset's
+# other tools: the shell's two, the file tools, the skills tools and the kanban tools only go together. The MCP tools
+# agent-env gives the agent stay with any selection.
+_TOOLSETS: dict[str, frozenset[str]] = {
+    "terminal": frozenset({"terminal", "process_manage"}),
+    "file": frozenset({"read_file", "write_file", "patch", "search_files"}),
+    "code_execution": frozenset({"execute_code"}),
+    "delegation": frozenset({"delegate_task"}),
+    "cronjob": frozenset({"cronjob_manage"}),
+    "memory": frozenset({"memory"}),
+    "session_search": frozenset({"session_search"}),
+    "skills": frozenset({"skills_list", "skill_view", "skill_manage"}),
+    "todo": frozenset({"todo_list"}),
+    "clarify": frozenset({"clarify"}),
+    "vision": frozenset({"vision_analyze"}),
+    "image_gen": frozenset({"image_generate"}),
+    "tts": frozenset({"text_to_speech"}),
+    "computer_use": frozenset({"computer_use"}),
+    "connections": frozenset({"manage_connections"}),
+    "kanban": frozenset({"kanban_show", "kanban_list", "kanban_complete", "kanban_block", "kanban_request_review",
+                         "kanban_request_changes", "kanban_heartbeat", "kanban_comment", "kanban_create", "kanban_link",
+                         "kanban_unblock", "kanban_attach", "kanban_attach_url", "kanban_attachments"}),
+}
+HermesTool = Literal[
+    "clarify", "computer_use", "cronjob_manage", "delegate_task", "execute_code", "image_generate", "kanban_attach",
+    "kanban_attach_url", "kanban_attachments", "kanban_block", "kanban_comment", "kanban_complete", "kanban_create",
+    "kanban_heartbeat", "kanban_link", "kanban_list", "kanban_request_changes", "kanban_request_review", "kanban_show",
+    "kanban_unblock", "manage_connections", "memory", "patch", "process_manage", "read_file", "search_files",
+    "session_search", "skill_manage", "skill_view", "skills_list", "terminal", "text_to_speech", "todo_list",
+    "vision_analyze", "write_file"]
+# The Hermes commit whose toolsets (toolsets.py) _TOOLSETS and HermesTool were read from.
+TOOLSETS_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
+
+
+class HermesTools(BuiltinTools[HermesTool]):
+    """The protocol's ``BuiltinTools[HermesTool]``, so the card's schema is the protocol's, with one more check: a list
+    names all the tools of a toolset or none of them."""
+
+    @model_validator(mode="after")
+    def _whole_toolsets(self) -> HermesTools:
+        named = set(self.only if self.only is not None else [] if self.disable == "*" else self.disable)
+        for tools in _TOOLSETS.values():
+            if named & tools and not tools <= named:
+                raise ValueError(f"hermes turns {', '.join(sorted(tools))} on and off together: name all or none")
+        return self
+
+
+def disabled_toolsets(builtin_tools: HermesTools | None, *, web_tools: bool) -> list[str]:
+    """The toolsets agent.disabled_toolsets names: those of the tools a selection doesn't keep, the web's too for
+    ``"*"`` and ``only`` (which keep no web tool) or when ``web_tools`` is False; none without either."""
+    off: list[str] = []
+    if builtin_tools is None:
+        pass
+    elif builtin_tools.only is not None:
+        off = [name for name, tools in _TOOLSETS.items() if not tools <= set(builtin_tools.only)]
+    elif builtin_tools.disable == "*":
+        off = list(_TOOLSETS)
+    else:
+        off = [name for name, tools in _TOOLSETS.items() if tools <= set(builtin_tools.disable)]
+    if not web_tools or (builtin_tools is not None and (builtin_tools.only is not None or builtin_tools.disable == "*")):
+        off += _WEB_TOOLSETS
+    return off

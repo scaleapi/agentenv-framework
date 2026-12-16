@@ -43,7 +43,7 @@ still theirs to read.
 
 | Extension | Implementation |
 |---|---|
-| `agent-config/v1` | `HermesConfig`: `model`, `effort` (Hermes' `--reasoning`), `system_prompt`, `output_format` (a JSON schema the answer is checked against), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `web_tools` (`false` turns off Hermes' `web`, `search`, `browser` and `x_search` toolsets with `agent.disabled_toolsets`) |
+| `agent-config/v1` | `HermesConfig`: `model`, `effort` (Hermes' `--reasoning`), `system_prompt`, `output_format` (a JSON schema the answer is checked against), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `builtin_tools` (below), `web_tools` (`false` turns off Hermes' `web`, `search`, `browser` and `x_search` toolsets with `agent.disabled_toolsets`) |
 | `mcp-config/v1` | SDK default; each server written to the turn's profile config |
 | `skill-config/v1` | inline and bundle skills installed under `$HERMES_ROOT/agentenv-skills/<name>/`, which every profile reads as `skills.external_dirs` |
 | `trajectory/v1` | the turn's Hermes plugin hook events (`on_session_start`, `pre_tool_call`, `post_tool_call` with the images its result names in Hermes' media cache (`MEDIA:<path>`, as Hermes hands a screenshot to a model whose route takes no images), `post_api_request` with each model call's start, usage and assistant message whole, `api_request_error`, `post_auxiliary_call` for each title, compression or vision call, `subagent_start`, `subagent_stop`, `post_compaction`, `post_llm_call`, `on_session_end`), live while it runs (format `hermes-hook-events/1`); `atif/1` too when the run prescribes it, built from them by `hermes_atif.py` with the turn's effort and Hermes' cost as `turn` aux records: a step per model call, auxiliary ones included, each `delegate_task` child a sub-agent. An auxiliary call's step is written before a response not yet written, so the turn's answer stays its last step, as the protocol reads the reply there, rather than repeated in a step the SDK adds: a first turn's title call, which Hermes makes after its last response began, comes before that response, its time later |
@@ -64,6 +64,17 @@ Modal too; started as another user, it runs the A2A server alone as that user. A
 stops supervisord and the container with it, as when the server was the container's process, so the run fails at
 once; the follower and the proxy restart in place. Hermes' runtime (its own Python, Node and ripgrep) and the profiles
 are under `/data/.hermes`, whatever the uid. It has no `install/v1`.
+
+A `deploy_agent` `builtin_tools` selection turns Hermes' own tools off by toolset, with the profile's
+`agent.disabled_toolsets`, which Hermes subtracts from a turn's tools last. A list to turn off names whole toolsets'
+tools: `cronjob_manage` (`cronjob`), `delegate_task` (`delegation`, its sub-agents), `terminal` and `process_manage`
+(`terminal`), the four file tools (`file`), the three skills tools and the kanban tools each go together, and a list
+that names part of a toolset is refused. `{"only": [...]}` turns off every toolset but those whose tools it names, and
+`{"disable": "*"}` all of them; both turn the web toolsets off as well. The names are `HermesTool`'s in
+`hermes_bridge.py`: the core tools of the Hermes commit the Dockerfile pins but the web's, which `web_tools` turns off, so
+a selection naming another agent's web tool turns them off through `deploy_agent`. The MCP tools agent-env gives the
+agent stay with any selection. A test fails when the Dockerfile's `HERMES_COMMIT` moves, until `TOOLSETS_COMMIT` moves
+with it.
 
 ## The env's clock
 
