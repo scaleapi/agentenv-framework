@@ -358,3 +358,11 @@ def test_an_otel_export_refuses_a_folder_that_holds_files_and_leaves_none_when_s
     with pytest.raises(OSError, match="stopped"):
         export_traces(copies, tmp_path / "out")
     assert sorted(path.name for path in tmp_path.iterdir()) == ["full", "store"]
+
+
+@pytest.mark.parametrize("otel", [False, True])
+def test_an_export_folder_has_the_permissions_any_folder_its_owner_makes_has(store, tmp_path, otel):
+    copies = _stored(store, {"solver": [_document("coding")]})
+    (tmp_path / "plain").mkdir()
+    (export_traces if otel else export_copies)(copies, tmp_path / "out")
+    assert (tmp_path / "out").stat().st_mode & 0o777 == (tmp_path / "plain").stat().st_mode & 0o777

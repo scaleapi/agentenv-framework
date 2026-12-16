@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import tempfile
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -98,8 +98,7 @@ def export_copies(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
         documents = _documents(store, folder)
         planned += [(agent, session_id, [documents[name] for name in chain], store, folder)
                     for session_id, chain in _chains(documents)]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
+    staging = _staging(out)
     try:
         trials, names = [], set()
         for agent, session_id, chain, store, folder in planned:
@@ -126,8 +125,7 @@ def export_traces(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
     context (``otel.trace``), from the documents ``export_copies`` writes, so they're redacted, ordered and checked
     alike. ``out`` must be empty or absent, and becomes ``out`` only once it's all there."""
     _refuse_full(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
+    staging = _staging(out)
     try:
         atif = export_copies(copies, staging / "atif", known_secrets=known_secrets, reasoning=reasoning)
         trials = []
@@ -145,6 +143,20 @@ def export_traces(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
         shutil.rmtree(staging, ignore_errors=True)
         raise
     return Export(out=out, trials=trials)
+
+
+def _staging(out: Path) -> Path:
+    """A new folder beside ``out`` to write into, which becomes ``out``: made as ``out`` itself would be, with the umask's
+    permissions rather than ``tempfile.mkdtemp``'s owner-only ones, so others can read the export as they could any
+    folder its owner makes."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        staging = out.parent / f".{out.name}.{uuid.uuid4().hex[:8]}"
+        try:
+            staging.mkdir()
+            return staging
+        except FileExistsError:
+            continue
 
 
 def _refuse_full(out: Path) -> None:
