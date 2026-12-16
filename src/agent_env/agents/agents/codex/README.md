@@ -60,7 +60,7 @@ change. On an armed clock the CLI's commands and MCP clients go out through the 
 relay directly, and the relay, on real time, reaches the endpoint directly. Without a `LITELLM_BASE_URL` the CLI has no
 provider of agent-env's and no relay, so nothing tells it the env's date.
 
-For a model in its catalog, such as `gpt-6-astra`, the CLI runs in code mode: the model calls its tools from JavaScript
+For a model in its catalog, such as `gpt-6.3-astra`, the CLI runs in code mode: the model calls its tools from JavaScript
 it hands the `exec` tool, which runs in `codex-code-mode-host`, another static binary. The tools it calls there follow
 the clock as above, but JavaScript's own `Date` in that code reads real time; the `clock` namespace's `sleep` only
 waits, so it's unaffected.
@@ -87,13 +87,16 @@ whatever `builtin_tools` selects.
 | `create_goal`, `get_goal`, `update_goal` | `features.goals=false` |
 | `web_search` | `web_search="disabled"` |
 
-No setting turns off `apply_patch`: a model's entry in Codex's model catalog offers it (every GPT model 0.172.0 ships
+No setting turns off `apply_patch`: a model's entry in Codex's model catalog offers it (every GPT model 0.177.4 ships
 with does). So a selection without it (`{"disable": "*"}`, a list naming it, or an `{"only": [...]}` that doesn't)
 writes a copy of the catalog the CLI would use, with `apply_patch_tool_type` null for every model, to
 `$CODEX_HOME/model_catalog_without_apply_patch.json`, and points the task's CLI at it with `-c model_catalog_json=...`.
 The copy is made from `codex debug models --bundled`, or from the file config.toml's own `model_catalog_json` names.
 
 The MCP tools agent-env gives the agent stay with any selection, and so do the tools Codex adds for them:
-`tool_search`, `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`. The names are `CodexTool`'s
+`tool_search`, `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`. The CLI also puts the goal
+tools and `request_user_input` behind `tool_search`, which a selection turning both off removes when no MCP server brings
+it. `list_agent_models`, which lists the models `spawn_agent` can take, comes and goes with the collaboration tools: its
+own setting, `features.model_catalog_lookup`, is one the CLI takes only from config.toml. The names are `CodexTool`'s
 in `codex_config.py`; a test fails when package.json's `@openai/codex` moves, until `CodexTool` and
 `TOOLS_CLI_VERSION` move with it.
