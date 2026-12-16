@@ -15,7 +15,8 @@ RUN sh /clock/build.sh /out
 FROM public.ecr.aws/docker/library/python:3.11-slim@sha256:c20888b6acdd1e63e1c433a185bf3ad162c0288fe484616ce062e0d28add2900
 # Hermes Agent at a pinned release, installed by its own installer, which the image checks against its checksum. The
 # installer brings Hermes' runtime (its Python, Node and ripgrep among them) under its home, /data/.hermes; git and xz
-# are what it needs to fetch them. poppler-utils renders a PDF attachment to the page images Hermes looks at.
+# are what it needs to fetch them. poppler-utils renders a PDF attachment to the page images Hermes looks at, and a
+# tuned turn's PDF from an MCP tool to its pages' text and images (patch_hermes.py).
 ARG HERMES_COMMIT=bf0203a794a07aac3ff764972ab9087baa4e4f4e
 ARG HERMES_INSTALLER_SHA256=99cb3691d55019c6973a7acb775a915648666cc24e483ca827a1cdbb3531a674
 RUN set -eu; \

@@ -9,10 +9,14 @@ against, and do nothing without the variable the bridge sets for a tuned turn.""
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
+import os
 import re
+import shutil
 import sys
+import threading
 import types
 from pathlib import Path
 from urllib.parse import urlparse
@@ -160,9 +164,10 @@ def test_each_tuned_setting_writes_its_own_part_of_the_config():
                     compaction_threshold=0.75)
 
     assert tuned["providers"]["litellm"]["transport"] == "codex_responses"
-    assert tuned["model"] == {**shipped["model"], "context_length": 400_000}
+    assert tuned["model"] == {**shipped["model"], "context_length": 400_000, "supports_vision": True}
+    assert tuned["agent"] == {**shipped["agent"], "image_input_mode": "native"}
     assert tuned["compression"] == {"threshold": 0.75}
-    changed = {"providers", "model", "compression"}
+    changed = {"providers", "model", "agent", "compression"}
     assert {k: v for k, v in tuned.items() if k not in changed} == {k: v for k, v in shipped.items() if k not in changed}
     shipped_provider = shipped["providers"]["litellm"]
     assert tuned["providers"]["litellm"] == {**shipped_provider, "transport": "codex_responses", "extra_headers": {
@@ -374,6 +379,39 @@ def test_claudes_thinking_is_bound_exactly_where_the_binding_beta_goes(model, on
     assert hermes_bridge.claude_passthrough(provider) is beta is (native and on_passthrough)
 
 
+@pytest.mark.parametrize("model, vision", [
+    ("claude-opus-5-5", True), ("gpt-6.1-terra", True), ("gemini-4-carbon", True), ("fireworks_ai/kimi-k3p1-pro", True),
+    ("bedrock/us.amazon.ergo-1.0", False), ("global.amazon.ergo-1.0", False)])
+def test_hermes_tuned_hands_images_to_every_model_but_a_text_only_one_and_shipped_leaves_it_to_hermes(model, vision):
+    tuned, shipped = _config(model, False, native_transports=True), _config(model, False)
+
+    assert (tuned["model"]["supports_vision"], tuned["agent"]["image_input_mode"]) == (
+        vision, "native" if vision else "text")
+    assert "supports_vision" not in shipped["model"] and "image_input_mode" not in shipped.get("agent", {})
+
+
+def test_a_tuned_turn_without_disabled_tools_still_gets_its_image_settings():
+    config = hermes_bridge.build_config("claude-opus-5-5", None, {}, None, Path("/skills"), ENVIRON, web_tools=True,
+                                        native_transports=True)
+
+    assert config["agent"] == {"image_input_mode": "native"}
+
+
+@pytest.mark.asyncio
+async def test_every_tuned_turn_and_no_other_has_hermes_send_mcp_files_as_tuned(monkeypatch, fake_hermes, folders):
+    monkeypatch.setenv("LITELLM_BASE_URL", PROXY)
+    monkeypatch.setenv(patch_hermes.MCP_FILES_ENV, "1")   # a stale value in the server's environment reaches no turn
+
+    seen = {}
+    for model in ("claude-opus-5-5", "fireworks_ai/kimi-k3p1-pro"):
+        for tuned in (False, True):
+            _, ran = await _turn(fake_hermes, folders, model, native_transports=tuned)
+            seen[model, tuned] = ran["env"][patch_hermes.MCP_FILES_ENV]
+
+    assert seen == {("claude-opus-5-5", False): None, ("claude-opus-5-5", True): "1",
+                    ("fireworks_ai/kimi-k3p1-pro", False): None, ("fireworks_ai/kimi-k3p1-pro", True): "1"}
+
+
 def _platform_check(environ_host: str | None, monkeypatch) -> types.ModuleType:
     """Hermes' endpoint module reduced to the edited check and stand-ins for what it calls, after the image's edit."""
     if environ_host is None:
@@ -569,6 +607,198 @@ def test_any_other_refusal_or_endpoint_raises_as_hermes_does(monkeypatch, base, 
 
     assert _gemini(monkeypatch, GEMINI_BASE)._agentenv_without_signatures(base, status, text, request) is None
     assert _gemini(monkeypatch, None)._agentenv_without_signatures(GEMINI_BASE, 400, "thought signature", request) is None
+
+
+def _pdf(pages: list[str]) -> bytes:
+    """A PDF of ``pages``, each page one line of text (an empty one has none), letter size."""
+    font = 3 + 2 * len(pages)
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>",
+            f"<< /Type /Pages /Kids [{' '.join(f'{3 + 2 * i} 0 R' for i in range(len(pages)))}] /Count {len(pages)} >>"]
+    for i, text in enumerate(pages):
+        stream = f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET" if text else ""
+        objs += [f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font} 0 R >> >> "
+                 f"/Contents {4 + 2 * i} 0 R >>", f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream"]
+    objs.append("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    out, offsets = b"%PDF-1.4\n", []
+    for n, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{n} 0 obj\n{body}\nendobj\n".encode()
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets)
+    return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+
+
+PDF_MIME, DOCX_MIME = "application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+GMAIL_URI = "gmail:///attachment/liam%40gmail.com/att_0001"   # gmail_get_attachment's URI: the attachment id last
+
+
+def _mcp_content(monkeypatch, tmp_path, files: bool, takes_images: bool = True) -> types.ModuleType:
+    """Hermes' MCP content renderer after the image's edits, reduced to what they touch: the file's name from the URI's
+    last segment (Hermes' own fallback for an empty one), the blob cached under it, and Hermes' line naming the file;
+    its cache writes files under ``tmp_path`` and its native-image gate says ``takes_images``."""
+    text = ("import logging\nimport mimetypes\nfrom pathlib import Path\nfrom typing import Optional\n"
+            "logger = logging.getLogger('mcp')\n_MCP_HARD_RESULT_CAP_CHARS = 2_000_000\nCACHE = Path(" + repr(str(tmp_path))
+            + ")\n\n\ndef _base_mime(mime_type):\n    return str(mime_type or '').split(';', 1)[0].strip().lower()\n\n\n"
+            "def _write_block_cache(writer, what, skip_label, data, name=None, ext='', unavailable='', failed=''):\n"
+            "    path = CACHE / (f'doc_{len(list(CACHE.iterdir()))}_{name}' if name else f'img_{len(list(CACHE.iterdir()))}{ext}')\n"
+            "    path.write_bytes(data)\n    return str(path), ''\n\n\n"
+            + patch_hermes._RESOURCE_NAME_DEF
+            + "    name = uri.rsplit('/', 1)[-1]\n"
+              "    return name or f\"resource{mimetypes.guess_extension(_base_mime(mime_type)) or '.bin'}\"\n\n\n"
+            + patch_hermes._RESOURCE_RENDER_DEF
+            + "    raw_bytes, uri, mime = block\n    kind = mime or 'unknown type'\n"
+              "    path, err = _write_block_cache(\n"
+              "        \"cache_document_from_bytes\", \"embedded resource\", \"resource\", "
+            + patch_hermes._RESOURCE_CACHE_NAME + "\n    )\n" + patch_hermes._RESOURCE_SAVED)
+    vision = types.ModuleType("tools.vision_tools")
+    vision._should_use_native_vision_fast_path = lambda: takes_images
+    monkeypatch.setitem(sys.modules, "tools", types.ModuleType("tools"))
+    monkeypatch.setitem(sys.modules, "tools.vision_tools", vision)
+    return _edited("tools/mcp_tool_content.py", text, monkeypatch, {patch_hermes.MCP_FILES_ENV: "1" if files else None})
+
+
+@pytest.mark.parametrize("uri, mime, raw, tuned_name", [
+    (GMAIL_URI, PDF_MIME, b"%PDF-1.4 x", "att_0001.pdf"),
+    (GMAIL_URI, "application/octet-stream", b"%PDF-1.4 x", "att_0001.pdf"),   # a PDF by its bytes, whatever its label
+    (GMAIL_URI, DOCX_MIME, b"PK\x03\x04", "att_0001.docx"),
+    (GMAIL_URI, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"PK", "att_0001.xlsx"),
+    (GMAIL_URI, "application/vnd.openxmlformats-officedocument.presentationml.presentation", b"PK", "att_0001.pptx"),
+    (GMAIL_URI, "text/csv", b"a,b", "att_0001.csv"),
+    ("file:///home/kennel.docx", "application/octet-stream", b"PK\x03\x04", "kennel.docx"),
+    ("file:///home/Report.PDF", PDF_MIME, b"%PDF-1.4 x", "Report.PDF"),
+    ("file:///home/photo.jpeg", "image/jpeg", b"\xff\xd8\xff", "photo.jpeg"),
+    ("file:///home/notes.txt", PDF_MIME, b"%PDF-1.4 x", "notes.txt.pdf"),
+    (GMAIL_URI, "application/x-agentenv-unknown", b"??", "att_0001"),
+    (GMAIL_URI, "", b"??", "att_0001"),
+])
+def test_a_tuned_turn_caches_an_mcp_file_under_its_types_extension_and_shipped_as_hermes_does(
+        monkeypatch, tmp_path, uri, mime, raw, tuned_name):
+    def cached(files: bool) -> str:
+        (tmp_path / str(files)).mkdir()
+        line = _mcp_content(monkeypatch, tmp_path / str(files), files)._render_mcp_resource_block((raw, uri, mime))
+        return re.search(r"saved to \S+/doc_\d+_(.+) \(", line).group(1)
+
+    assert (cached(False), cached(True)) == (uri.rsplit("/", 1)[-1], tuned_name)
+
+
+def _fake_poppler(monkeypatch, tmp_path, pages: list[str]) -> Path:
+    """pdftotext and pdftoppm stand-ins first on PATH: the text of ``pages`` as pdftotext writes it (a form feed after
+    each page), and a PNG a page asked for, of as many pages as there are; each logs its arguments."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "poppler.log"
+    text = "".join(f"{page}\f" for page in pages)
+    (bin_dir / "pdftotext").write_text(
+        f"#!{sys.executable}\nimport sys\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        f"open(sys.argv[-1], 'w').write({text!r})\n")
+    (bin_dir / "pdftoppm").write_text(
+        f"#!{sys.executable}\nimport sys\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        f"last = min(int(sys.argv[sys.argv.index('-l') + 1]), {len(pages)})\n"
+        "for i in range(1, last + 1):\n"
+        "    open(f'{sys.argv[-1]}-{i}.png', 'wb').write(b'\\x89PNG\\r\\n\\x1a\\n' + bytes([i]))\n")
+    for name in ("pdftotext", "pdftoppm"):
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return log
+
+
+def test_a_tuned_pdf_result_carries_each_pages_text_and_images_of_its_first_three_pages(monkeypatch, tmp_path):
+    log = _fake_poppler(monkeypatch, tmp_path, ["Kennel invoice  ", "", "Night | Price", "The code is HERON-4471.", "End"])
+    (tmp_path / "cache").mkdir()
+    content, images = _mcp_content(monkeypatch, tmp_path / "cache", files=True), []
+
+    line = content._render_mcp_resource_block((_pdf(["a"]), GMAIL_URI, PDF_MIME), "gmail", images)
+
+    assert [Path(p).read_bytes()[-1] for p in images] == [1, 2, 3]
+    saved, label, *blocks = line.split("\n", 2)[:2] + line.split("\n", 2)[2].split("\n\n")
+    assert saved.startswith("[MCP resource saved to ") and saved.endswith("att_0001.pdf (application/pdf, 576 bytes) — "
+                                                                           "read it with read_file or terminal tools]")
+    assert label == ("[PDF, 5 pages: the text of each page, and an image of pages 1 to 3, attached after this result in "
+                     "order; pages 4 to 5 are text only: Hermes tuned sends images of a PDF's first 3 pages, as the "
+                     "neutral harness does a tool's.]")
+    assert blocks == [f"[Page 1 of 5]\nKennel invoice\nMEDIA:{images[0]}",
+                      f"[Page 2 of 5]\n(no text on this page: likely a scanned image; its image follows)\nMEDIA:{images[1]}",
+                      f"[Page 3 of 5]\nNight | Price\nMEDIA:{images[2]}",
+                      "[Page 4 of 5]\nThe code is HERON-4471.", "[Page 5 of 5]\nEnd"]
+    totext, toppm = log.read_text().splitlines()
+    assert totext.startswith("-layout -enc UTF-8 -eol unix ") and totext.split()[-2].endswith("att_0001.pdf")
+    assert toppm.split()[:7] == ["-png", "-scale-to", "1568", "-f", "1", "-l", "3"]
+
+
+def test_a_tuned_pdf_result_for_a_model_that_takes_no_images_is_its_text(monkeypatch, tmp_path):
+    log = _fake_poppler(monkeypatch, tmp_path, ["One", "Two"])
+    (tmp_path / "cache").mkdir()
+    content, images = _mcp_content(monkeypatch, tmp_path / "cache", files=True, takes_images=False), []
+
+    line = content._render_mcp_resource_block((_pdf(["a"]), GMAIL_URI, PDF_MIME), "gmail", images)
+
+    assert line.split("\n", 1)[1] == ("[PDF, 2 pages: the text of each page (no page images: this model takes no images "
+                                      "in tool results).]\n[Page 1 of 2]\nOne\n\n[Page 2 of 2]\nTwo")
+    assert images == [] and "-png" not in log.read_text()
+
+
+def test_a_shipped_pdf_result_is_hermes_line_alone(monkeypatch, tmp_path):
+    log = _fake_poppler(monkeypatch, tmp_path, ["One"])
+    (tmp_path / "cache").mkdir()
+    content, images = _mcp_content(monkeypatch, tmp_path / "cache", files=False), []
+
+    line = content._render_mcp_resource_block((_pdf(["a"]), GMAIL_URI, PDF_MIME), "gmail", images)
+
+    assert re.fullmatch(r"\[MCP resource saved to \S+/doc_0_att_0001 \(application/pdf, 576 bytes\) — read it with "
+                        r"read_file or terminal tools\]", line)
+    assert images == [] and not log.exists()
+
+
+def test_a_tuned_pdf_result_says_why_it_has_no_text(monkeypatch, tmp_path):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    (tmp_path / "cache").mkdir()
+    content = _mcp_content(monkeypatch, tmp_path / "cache", files=True)
+
+    line = content._render_mcp_resource_block((_pdf(["a"]), GMAIL_URI, PDF_MIME), "gmail", [])
+
+    assert line.endswith("att_0001.pdf (application/pdf, 576 bytes) — read it with read_file or terminal tools]\n"
+                         "[Its text couldn't be extracted: there is no pdftotext here.]")
+
+
+@pytest.mark.skipif(not (shutil.which("pdftotext") and shutil.which("pdftoppm")), reason="needs poppler-utils")
+def test_a_tuned_pdf_result_on_poppler_itself(monkeypatch, tmp_path):
+    content, images = _mcp_content(monkeypatch, tmp_path, files=True), []
+
+    line = content._render_mcp_resource_block((_pdf(["Kennel invoice", "", "The code is HERON-4471."]), GMAIL_URI,
+                                               "application/octet-stream"), "gmail", images)
+
+    pages = line.split("\n", 2)[2].split("\n\n")
+    assert [page.split("\n")[:2] for page in pages] == [
+        ["[Page 1 of 3]", "Kennel invoice"], ["[Page 2 of 3]", "(no text on this page: likely a scanned image; its "
+                                              "image follows)"], ["[Page 3 of 3]", "The code is HERON-4471."]]
+    sizes = [(int.from_bytes(Path(p).read_bytes()[16:20], "big"), int.from_bytes(Path(p).read_bytes()[20:24], "big"))
+             for p in images]
+    assert sizes == [(1212, 1568)] * 3   # a letter page, 1568 px on its long edge
+
+
+def _handler(monkeypatch, files: bool) -> types.ModuleType:
+    """Hermes' MCP tool call after the image's edits, reduced to its render step: which thread renders the result."""
+    text = ("import asyncio\nimport threading\nfrom tools.mcp_tool_content import (\n"
+            + patch_hermes._HANDLER_IMPORT + "\n\ndef _render_call_tool_result(result, server_name, image_paths):\n"
+            "    return threading.current_thread().name\n\n\ndef _render_mcp_resource_block(*args):\n    return args\n\n\n"
+            "def render_block(block, server_name, image_paths):\n    return None " + patch_hermes._RENDER_BLOCK
+            + "\n\nasync def _call(result, server_name, image_paths):\n" + patch_hermes._RENDER_RESULT)
+    content = types.ModuleType("tools.mcp_tool_content")
+    content._truncate_mcp_text_result = None
+    content._agentenv_mcp_files = lambda: files
+    monkeypatch.setitem(sys.modules, "tools", types.ModuleType("tools"))
+    monkeypatch.setitem(sys.modules, "tools.mcp_tool_content", content)
+    return _edited("tools/mcp_tool_handlers.py", text, monkeypatch, {})
+
+
+@pytest.mark.parametrize("files", [False, True])
+def test_a_tuned_tool_result_is_rendered_off_the_mcp_loop_with_its_images_list(monkeypatch, files):
+    handler = _handler(monkeypatch, files)
+    images: list = []
+
+    assert handler.render_block("block", "gmail", images) == ("block", "gmail", images)
+    assert (asyncio.run(handler._call(None, "gmail", images)) == threading.main_thread().name) is not files
 
 
 @pytest.mark.parametrize("times", [0, 2])

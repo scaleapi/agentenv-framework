@@ -39,7 +39,8 @@ from pydantic import model_validator
 
 from agent_egress import clock_armed, egress_env
 from hermes_kit import in_thread_to_its_end
-from patch_hermes import CLAUDE_BINDING_BETA, CLAUDE_BINDING_ENV, CLAUDE_PROXY_HOST_ENV, GEMINI_PROXY_BASE_ENV
+from patch_hermes import (CLAUDE_BINDING_BETA, CLAUDE_BINDING_ENV, CLAUDE_PROXY_HOST_ENV, GEMINI_PROXY_BASE_ENV,
+                          MCP_FILES_ENV)
 
 logger = logging.getLogger(__name__)
 
@@ -172,21 +173,22 @@ def withheld(name: str) -> bool:
 def cli_env(environ: Mapping[str, str], home: Path, *, events_fd: int | None = None,
             mcp_servers: dict[str, dict] | None = None, record_media: bool = False,
             armed: bool = False, claude_proxy_host: str | None = None, claude_binding: bool = False,
-            gemini_proxy_base: str | None = None) -> dict[str, str]:
+            gemini_proxy_base: str | None = None, mcp_files: bool = False) -> dict[str, str]:
     """The turn's process's environment: this process's without its credentials (``withheld``), with the context's
     profile as Hermes' home, the event pipe's descriptor for the plugin, and whether it keeps a result's image bytes. On
     an armed clock (``armed``) it adds the real-time marker for Hermes (``cli_command``) and the egress proxy
     (``egress_env``) for the model endpoint, the turn's MCP servers and what Hermes' commands reach. With
     ``claude_proxy_host``, Hermes takes that host as a Claude platform, with ``claude_binding`` binds Claude's thinking
-    blocks to their conversation, and with ``gemini_proxy_base`` takes that endpoint as Gemini's own API
-    (patch_hermes.py); it does none of these otherwise.
+    blocks to their conversation, with ``gemini_proxy_base`` takes that endpoint as Gemini's own API, and with
+    ``mcp_files`` (Hermes tuned) names an MCP tool's file by its type and sends a PDF's pages (patch_hermes.py); it does
+    none of these otherwise.
 
     Every command Hermes runs gets its environment from this one, whichever of Hermes' own scrubs it goes through, and
     those go by name: none names LITELLM_API_KEY. A credential kept out of it reaches none of them."""
     env = {name: value for name, value in environ.items() if not withheld(name)}
     env["HERMES_HOME"] = str(home)
     for name, value in ((CLAUDE_PROXY_HOST_ENV, claude_proxy_host), (CLAUDE_BINDING_ENV, "1" if claude_binding else None),
-                        (GEMINI_PROXY_BASE_ENV, gemini_proxy_base)):
+                        (GEMINI_PROXY_BASE_ENV, gemini_proxy_base), (MCP_FILES_ENV, "1" if mcp_files else None)):
         env.pop(name, None)
         if value:
             env[name] = value
@@ -407,6 +409,15 @@ def turn_effort(model: str, effort: str | None, transport_name: str) -> str | No
 
 
 _SMIG_TAGS_HEADER = "x-smig-tags"
+# Models whose API takes no image, as the neutral harness lists them (PSI_TEXT_ONLY_MODELS, v20: Amazon Ergo, whose every
+# call carrying an image Bedrock refused), patterns on the lower-cased id; it takes every other model to read images.
+TEXT_ONLY_MODELS = ("*amazon.ergo-*",)
+
+
+def takes_images(model: str) -> bool:
+    """Whether Hermes tuned treats ``model`` as reading images (``TEXT_ONLY_MODELS``)."""
+    name = model.strip().lower()
+    return not any(fnmatch.fnmatchcase(name, pattern) for pattern in TEXT_ONLY_MODELS)
 
 
 def claude_passthrough(provider: Mapping[str, str]) -> bool:
@@ -448,8 +459,12 @@ def build_config(
     The endpoint's key goes in the provider's ``api_key``, not its ``key_env``, so it stays out of Hermes' environment
     (``cli_env``). Hermes tuned's settings, each unset for Hermes as shipped, add to it: ``native_transports`` picks the
     model's transport (``transport``) and its endpoint (``provider_api``) with the headers the neutral harness sends
-    there (``tuned_headers``), ``context_window`` is ``model.context_length`` in place of the window Hermes guesses, and
-    ``compaction_threshold`` is ``compression.threshold``, the share of the window Hermes compacts at."""
+    there (``tuned_headers``) and, for a model that reads images (``takes_images``), has Hermes hand it images in the
+    conversation (``model.supports_vision``, ``agent.image_input_mode: native``): a tool result's, a PDF's pages
+    (patch_hermes.py) and vision_analyze's. Hermes as shipped takes a model on its custom provider as text-only unless
+    its catalog knows the model: a tool result's images then stay file paths, and vision_analyze describes an image by
+    a separate auxiliary call. ``context_window`` is ``model.context_length`` in place of the window Hermes guesses,
+    and ``compaction_threshold`` is ``compression.threshold``, the share of the window Hermes compacts at."""
     transport_name = transport(model, native=native_transports)
     api = provider_api(model, transport_name, environ, native=native_transports)
     provider: dict = {"api": api, "transport": transport_name}
@@ -484,8 +499,15 @@ def build_config(
                 entry["headers"] = hdrs
             servers[name] = entry
         config["mcp_servers"] = servers
+    agent: dict = {}
     if off := disabled_toolsets(builtin_tools, web_tools=web_tools):
-        config["agent"] = {"disabled_toolsets": off}
+        agent["disabled_toolsets"] = off
+    if native_transports:
+        vision = takes_images(model)
+        config["model"]["supports_vision"] = vision
+        agent["image_input_mode"] = "native" if vision else "text"
+    if agent:
+        config["agent"] = agent
     if compaction_threshold is not None:
         config["compression"] = {"threshold": compaction_threshold}
     return config
@@ -672,7 +694,7 @@ async def run_hermes(
                 env=cli_env(os.environ, home, events_fd=write_end, mcp_servers=mcp_servers, record_media=record_media,
                             armed=armed, claude_proxy_host=claude_proxy_host,
                             claude_binding=claude_passthrough(provider),
-                            gemini_proxy_base=gemini_proxy_base),
+                            gemini_proxy_base=gemini_proxy_base, mcp_files=native_transports),
                 pass_fds=(write_end,),
                 start_new_session=True,
             ))
