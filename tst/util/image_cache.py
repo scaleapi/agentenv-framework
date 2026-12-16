@@ -36,12 +36,18 @@ Semantics:
 - **Reuse skips ``docker build`` entirely**, so the local docker tag is NOT
   created on the reuse path. Callers must consume the returned artifact (backed by
   the image and object stores), not the local tag.
+
+- **Each build has a local tag of its own** (``<tag>:<hash>-<random>``), removed once
+  the artifact is put. Parallel workers building the same ``tag`` used to share one
+  local name, so one worker's build could move or drop it between another's resolve
+  and its ``docker tag`` for the push ("failed to resolve image id ... No such image").
 """
 
 import hashlib
 import logging
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 from agent_env.artifact import DockerImageArtifact
@@ -151,9 +157,10 @@ def build_or_reuse(
         logger.info(f"Reusing {content_id} v{existing.version}")
         return existing
 
-    logger.info(f"Building {tag} for {content_id}...")
+    local = f"{tag}:{ctx_hash}-{uuid.uuid4().hex[:8]}"
+    logger.info(f"Building {local} for {content_id}...")
     result = subprocess.run(
-        ["docker", "build", "--platform", platform, "-f", str(dockerfile), "-t", tag, str(context)],
+        ["docker", "build", "--platform", platform, "-f", str(dockerfile), "-t", local, str(context)],
         capture_output=True,
         text=True,
     )
@@ -164,7 +171,9 @@ def build_or_reuse(
     # us to S3; since content_id encodes the bytes, whatever landed is identical
     # -> adopt it rather than fail on the immutable-S3 guard.
     try:
-        return DockerImageArtifact.put(id=content_id, description=description, image_name=tag)
+        return DockerImageArtifact.put(id=content_id, description=description, image_name=local)
     except ObjectAlreadyExistsError:
         logger.info(f"{content_id}: concurrent build won the race; adopting it")
         return _adopt_concurrent_build(content_id)
+    finally:
+        subprocess.run(["docker", "image", "rm", "--no-prune", local], capture_output=True, text=True)
