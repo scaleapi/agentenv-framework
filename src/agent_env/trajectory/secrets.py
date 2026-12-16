@@ -30,8 +30,9 @@ _MARKER = "[redacted:"
 _URL_TEXT = re.compile(r"[^\s\"'<>\\]+")
 #: Each place a URL starts in such a run, a URL inside another URL's text included, and its authority, which runs to
 #: the next ``/``, ``?`` or ``#`` (so no further than the next URL's ``//``) and ends in ``user:password@`` when it
-#: carries one.
-_AUTHORITY = re.compile(r"\b(?=[A-Za-z][A-Za-z0-9+.-]*://([^/?#]*))")
+#: carries one. A scheme is a letter and at most 15 letters, digits or ``+`` (https, postgres, git+ssh): one holding
+#: ``-`` or ``.``, which a scheme may but a token followed by ``.https://`` would too, isn't taken as a URL's start.
+_AUTHORITY = re.compile(r"\b(?=[A-Za-z][A-Za-z0-9+]{0,15}://([^/?#]*))")
 #: A ``name=value`` query pair in such a run.
 _QUERY_PAIR = re.compile(r"[?&]([^=&?#]*=[^&?#]*)")
 #: What a sentence or a list puts after a URL, which isn't part of a query value it ends.

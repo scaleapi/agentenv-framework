@@ -186,3 +186,9 @@ def test_many_distinct_url_credentials_are_redacted_in_one_pass():
     result = redactor.redact(urls)
     assert time.monotonic() - started < 10
     assert "-xxxxxx" not in result and redactor.counts == {URL_CREDENTIAL: 40_000}
+
+
+def test_a_token_right_before_another_urls_scheme_is_redacted_whole():
+    text = "goto('https://h.test/?next=https://x.test&token=t0KiMoLq-Une.VgWFMWT2xvPI.ttps://example.com')"
+    result = Redactor().redact(text)
+    assert "t0KiMoLq" not in result and "VgWFMWT2xvPI" not in result and "ttps://example.com')" in result
