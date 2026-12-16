@@ -39,7 +39,6 @@ instead of the agent's, keeps both out.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import math
@@ -617,8 +616,11 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             await sandbox.exec_script(f"docker exec -u 0 -w / {shlex.quote(container)} mkdir -p -- {shlex.quote(path)}")
             await sandbox.docker_cp(f"{stage}/.", f"{container}:{path}")
         finally:
-            with contextlib.suppress(Exception):  # the load's own error is the one to report
+            try:
                 await sandbox.exec_script(f"rm -rf -- {shlex.quote(stage)}")
+            except Exception as e:  # the load's own error is the one to report
+                logger.warning(f"[{self.verifier_id}] couldn't remove the hidden tests staged at {stage} on the "
+                               f"sandbox's host (ignored): {e}")
         return {"id": artifact.id, "version": artifact.version, "path": path, "files": files}
 
     async def _run_in_container(self, sandbox, merged_env: dict[str, str],

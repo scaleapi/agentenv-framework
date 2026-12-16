@@ -833,14 +833,17 @@ class _HiddenTestsSandbox(_ContainerSandbox):
     """A container as ``_ContainerSandbox``, with what its host stages and every command and copy it runs, in order. A
     staged file holds the object it came from; a copy of a staged folder puts its files in the container."""
 
-    def __init__(self, files, test_sh, copy_fails=False):
+    def __init__(self, files, test_sh, copy_fails=False, removal_fails=False):
         super().__init__(files, test_sh)
         self.calls: list[str] = []
         self.staged: dict[str, str] = {}
         self.copy_fails = copy_fails
+        self.removal_fails = removal_fails
 
     async def exec_script(self, script: str) -> str:
         self.calls.append(script)
+        if self.removal_fails and script.startswith("rm -rf -- /tmp/_hidden_tests_"):
+            raise RuntimeError("rm: Device or resource busy")
         return await super().exec_script(script)
 
     async def load_object_file(self, object_url: str, destination_path: str) -> None:
@@ -909,6 +912,20 @@ def test_hidden_tests_that_cant_load_fail_the_grade_run_no_tests_and_leave_nothi
     grade = ctx.metadata["grades"]["scrape"]
     assert (grade["verifier_status"], grade["score"]) == ("failed", None)
     assert "the tests" not in sandbox.calls and sandbox.calls[-1].startswith("rm -rf -- /tmp/_hidden_tests_")
+
+
+def test_hidden_tests_whose_stage_cant_be_removed_still_grade_and_say_where_it_was_left(local_stores, monkeypatch,
+                                                                                         tmp_path, caplog):
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there, removal_fails=True)
+    step = _step(command="bash /tests/test.sh", reward_paths=[REWARD_TXT], hidden_tests=_hidden_tests(tmp_path))
+
+    with caplog.at_level("WARNING"):
+        ctx = _executed(monkeypatch, sandbox, step)
+
+    assert ctx.metadata["grades"]["scrape"]["score"] == 1.0
+    [removal] = [call for call in sandbox.calls if call.startswith("rm -rf -- ")]
+    assert (f"couldn't remove the hidden tests staged at {removal.removeprefix('rm -rf -- ')}" in caplog.text
+            and "Device or resource busy" in caplog.text)
 
 
 def test_hidden_tests_naming_an_artifact_that_isnt_files_fail_the_grade(local_stores, monkeypatch):
