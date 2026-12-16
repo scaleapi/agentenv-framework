@@ -15,6 +15,7 @@ from agent_env.bundle.hub import SOURCE_KEY, HubSource
 from agent_env.bundle.installed import InstalledBundle, checked, installed_bundles, locate_bundle, run_name
 from agent_env.bundle.plan import NotInStore
 from agent_env.bundle.requires import UnmetRequirements
+from agent_env.task.result_line import describe, full_error, headline_of
 from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
 from agent_env.cli._install_prompt import offer_to_install
 from agent_env.cli.teardown_output import echo_finish_teardown, gone
@@ -27,8 +28,8 @@ from agent_env.task.teardown import TORN_DOWN_KEY, RecordedSandbox, TeardownRepo
 from agent_env.task.usage.summary import summarize
 from agent_env.task_step.context import TaskStepContext
 
-_COLORS = {Outcome.PASSED: "green", Outcome.BELOW_ONE: "yellow", Outcome.UNSCORED: "yellow", Outcome.FAILED: "red",
-           Outcome.CANCELLED: "yellow"}
+_COLORS = {Outcome.PASSED: "green", Outcome.BELOW_THRESHOLD: "yellow", Outcome.GRADED: "yellow",
+           Outcome.UNSCORED: "yellow", Outcome.FAILED: "red", Outcome.CANCELLED: "yellow"}
 _ENV_ENDPOINTS = (("mcp", "mcp_url"), ("gateway", "gateway_url"), ("pgweb", "db_web_gateway_url"), ("db-mcp", "db_mcp_gateway_url"),
                   ("vnc", "vnc_url"), ("expires", "expires_at_utc"))
 _DRY_RUN = "Dry run: nothing is written or run."
@@ -232,6 +233,7 @@ def _summarize(result: BundleRun, verbose: bool) -> None:
                    f"--task {shlex.quote(entry.name)}")
     if sources := sources_line(summarize(entry for run in result.runs for entry in run.usage)):
         click.echo(sources)
+    _print_cut_errors(result)
     if verbose:
         _print_tracebacks(result)
 
@@ -277,6 +279,15 @@ def _report_dry_run(dry: DryRun) -> None:
     click.echo(_DRY_RUN)
 
 
+def _print_cut_errors(result: BundleRun) -> None:
+    """The whole error behind each run whose line cut it to one line, such as a deploy's services' own output."""
+    for run in result.runs:
+        decision = run.decision if run.started else None
+        if decision is not None and (error := full_error(decision.cause_step, run.failed_steps)):
+            click.echo(f"\n{result.path(run.entry)} at step {decision.cause_step!r}:")
+            click.echo(error)
+
+
 def _print_tracebacks(result: BundleRun) -> None:
     for run in result.runs:
         if run.error is not None:
@@ -301,13 +312,9 @@ def _models(run: TaskRun) -> str:
 
 
 def _outcome(run: TaskRun) -> str:
-    if run.outcome is Outcome.FAILED:
-        if not run.failed_steps:
-            return f"failed: {type(run.error).__name__}: {run.error}"
-        return "failed at " + "; ".join(f"step {failure['step_id']!r}: {failure['error_type']}: {failure['error']}"
-                                        for failure in run.failed_steps)
-    scores = ", ".join(f"{step_id}: {score:g}" for step_id, score in run.scores.items())
-    return f"{run.outcome.value} ({scores})" if scores else run.outcome.value
+    decision = run.decision
+    return describe(str(decision.result), decision.cause, decision.cause_step, decision.flags, run.scores,
+                    run.context.metadata.get("grades") or {}, headline_of(run.task), run.failed_steps, run.error)
 
 
 def _hold(result: BundleRun, interrupts: Interrupts) -> BundleRun:

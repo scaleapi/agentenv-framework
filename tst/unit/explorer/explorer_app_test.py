@@ -21,12 +21,15 @@ from agent_env.config.errors import ConfigError
 from agent_env.runner import store as run_store
 from agent_env.runner.local_runner import LocalRunner
 from agent_env.runner.runner import RunRecord, RunStatus
+from agent_env.store import Filter, UpdateSpec
 from agent_env.store.object_store.local.store import LocalFilesystemObjectStore
 from agent_env.store.document_store.sqlite_document_store import LocalSqliteDocumentStore
 from agent_env.store.routing import LocalNamespaceDocumentStore, RoutingDocumentStore
 from agent_env.task import Task
 from agent_env.task.run_records import ReadRecord, RunIntent, RunLock, RunRuntime, Stage
+from agent_env.task_step.task_steps.verifiers.verify_sandbox import VerifySandboxTaskStep
 from agent_env.explorer.routers import objects as objects_router
+from agent_env.explorer.routers import runs as runs_router
 from agent_env.explorer.routers import triggers as triggers_router
 from tst.unit.store.fakes import FakeObjectStore
 
@@ -373,6 +376,75 @@ def test_an_instance_gives_its_run_records_as_stored_and_a_listing_leaves_them_o
 
     assert (single["runtimes"], single["run_locks"]) == ([runtime.to_dict()], [lock.to_dict()])
     assert listed["instance_id"] == instance_id and not {"runtimes", "run_locks"} & listed.keys()
+
+
+def test_an_instance_gives_its_stored_result_as_the_cli_prints_it(client):
+    task_id = "resulted"
+    task = Task.put(id=task_id, steps=[VerifySandboxTaskStep(id="check", version=None, criteria=[], sandbox_name="box")])
+    below = {"result_rules_version": 1, "result": "below_threshold", "cause": "none", "cause_step": None, "flags": [],
+             "scores": {"check": 0.0}, "grades": {}}
+    store = get_config().get_document_store()
+    for name, result in (("graded", [below]), ("bare", [])):
+        store.insert("task_instances", {
+            "instance_id": f"{task_id}-{name}", "task_id": task_id, "task_version": task.version, "status": "completed",
+            "total_steps": 1, "current_step": 1, "completed_steps": [], "result": result,
+            "context": {"metadata": {"grades": {"check": {"min_passing_score": 1.0}}}}})
+    base = f"/api/v1/tasks/{quote(task_id, safe='')}/instances"
+
+    listed = {i["instance_id"]: i["result_line"] for i in client.get(base).json()["items"]}
+    single = client.get(f"{base}/{quote(f'{task_id}-graded', safe='')}").json()["result_line"]
+
+    line = {"text": "below threshold (check: 0, needs 1)", "color": "yellow", "result": "below_threshold", "score": 0.0}
+    assert listed == {f"{task_id}-graded": line, f"{task_id}-bare": None} and single == line
+
+    run_store.insert_run(RunRecord(run_id="resulted-run", runner="local", task_id=task_id, task_version=task.version,
+                                   instance_id=f"{task_id}-graded", status=RunStatus.COMPLETED,
+                                   created_at_utc="2026-01-01T00:00:00Z"))
+    [group] = client.get(f"/api/v1/tasks/{task_id}/run-groups").json()["items"]
+    assert [i["result_line"] for i in group["instances"]] == [line]
+    assert [i["result_line"] for i in client.get(f"/api/v1/tasks/{task_id}/run-groups/resulted-run").json()["instances"]] \
+        == [line]
+
+
+def test_a_page_of_run_groups_reads_each_task_version_once(client, monkeypatch):
+    task = Task.put(id="grouped", steps=[VerifySandboxTaskStep(id="check", version=None, criteria=[], sandbox_name="box")])
+    store = get_config().get_document_store()
+    for i in range(3):
+        store.insert("task_instances", {
+            "instance_id": f"grouped-{i}", "task_id": "grouped", "task_version": task.version, "completed_steps": [],
+            "result": [{"result_rules_version": 1, "result": "passed", "cause": "none", "flags": [],
+                        "scores": {"check": 1.0}}]})
+        run_store.insert_run(RunRecord(run_id=f"grouped-run-{i}", runner="local", task_id="grouped",
+                                       task_version=task.version, instance_id=f"grouped-{i}", status=RunStatus.COMPLETED,
+                                       created_at_utc=f"2026-01-01T00:00:0{i}Z"))
+    reads, real = [], Task.get
+    monkeypatch.setattr(Task, "get", classmethod(lambda cls, *key: reads.append(key) or real(*key)))
+
+    groups = client.get("/api/v1/tasks/grouped/run-groups").json()["items"]
+
+    assert len(groups) == 3 and reads == [("grouped", task.version)]
+    assert {g["instances"][0]["result_line"]["text"] for g in groups} == {"passed (check: 1)"}
+
+
+def test_a_run_whose_task_version_cant_be_read_lists_without_its_result_line(client, caplog, monkeypatch):
+    monkeypatch.setattr(runs_router, "_UNREADABLE_TASKS", set())
+    task_id = "plugin-gone"
+    task = Task.put(id=task_id, steps=[VerifySandboxTaskStep(id="check", version=None, criteria=[], sandbox_name="box")])
+    store = get_config().get_document_store()
+    stored = store.find_one("tasks", Filter.of(id=task_id, version=task.version))
+    store.update("tasks", Filter.of(id=task_id, version=task.version),
+                 UpdateSpec(set={"steps": [{**stored["steps"][0], "type": "uninstalled_plugin_step"}]}))
+    store.insert("task_instances", {
+        "instance_id": f"{task_id}-1", "task_id": task_id, "task_version": task.version, "status": "completed",
+        "total_steps": 1, "current_step": 1, "completed_steps": [],
+        "result": [{"result_rules_version": 1, "result": "passed", "cause": "none", "flags": [], "scores": {}}]})
+
+    [listed] = client.get(f"/api/v1/tasks/{task_id}/instances").json()["items"]
+    [again] = client.get(f"/api/v1/tasks/{task_id}/instances").json()["items"]
+
+    assert listed["instance_id"] == f"{task_id}-1" and listed["result_line"] is None and again["result_line"] is None
+    said = [r for r in caplog.records if f"can't read task {task_id}" in r.getMessage()]
+    assert len(said) == 1 and said[0].exc_info is None and "UnknownStepTypeError" in said[0].getMessage()
 
 
 def test_the_instance_routes_page_newest_first_and_answer_404_for_an_unknown_run(client):

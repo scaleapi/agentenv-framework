@@ -69,5 +69,5 @@ def test_ctrl_c_cancels_the_running_runs_lets_a_finished_ones_teardown_finish_an
     assert result.exit_code == 130, result.output
     assert sorted(terminated) == ["sb-done", "sb-slow"]
     assert "Cancelling the runs (Ctrl-C again to stop waiting for them)" in result.output
-    assert "  [done] PASSED" in result.output
+    assert "  [done] completed" in result.output
     assert "  [slow] CANCELED" in result.output

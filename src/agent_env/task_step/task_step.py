@@ -47,6 +47,8 @@ class StepRole(StrEnum):
     GRADER = "grader"
     EVIDENCE = "evidence"
     AGENT = "agent"
+    ENVIRONMENT = "environment"  # deploys what the agent acts in
+    AGENT_SETUP = "agent_setup"  # deploys or installs an agent, or the user it talks to
     OTHER = "other"
 
 

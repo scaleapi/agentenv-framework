@@ -44,4 +44,4 @@ def test_the_image_installs_the_protocol_alone_at_the_adapters_floor():
     requirements = [line for line in (AGENT_DIR / "requirements.txt").read_text().splitlines()
                     if line and not line.startswith("#")]
 
-    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.670"]
+    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.709"]

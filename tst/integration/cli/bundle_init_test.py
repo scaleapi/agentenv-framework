@@ -103,7 +103,7 @@ def test_an_older_version_imports_as_it_was_stored(registry):
 
     assert (registry / "old" / "README.md").read_text().splitlines()[0] == "Imported from the store's task greet v1."
     assert "tasks/greet.json v1: passed (hello: 1)" in _cli("run", registry / "old")
-    assert "tasks/greet.json v1: scored below 1" in _cli("run", registry / "new")
+    assert "tasks/greet.json v1: below threshold" in _cli("run", registry / "new")
 
 
 def test_a_task_a_bundle_ran_imports_into_another_folder_and_runs_there(registry):

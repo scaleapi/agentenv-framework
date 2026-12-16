@@ -4,13 +4,17 @@ RunContainerUnitTestsVerifierTaskStep."""
 from __future__ import annotations
 
 import asyncio
+import re
 import shlex
 from types import SimpleNamespace
 
 import pytest
 
 import agent_env.providers.sandbox_providers.sandbox_provider as sandbox_provider
+from agent_env.artifact import FileArtifactUniverse
 from agent_env.config import configure, get_config
+from agent_env.entity.refs import ref_sites
+from agent_env.task.result import recorded_scores
 from agent_env.task_step.context import DeployedSandbox, TaskStepContext
 from agent_env.task_step.task_steps.verifiers import run_container_unit_tests_verifier as verifier_module
 from agent_env.task_step.task_steps.verifiers.run_container_unit_tests_verifier import (
@@ -307,23 +311,32 @@ def test_runs_and_retries_in_one_second_keep_their_outputs_apart(local_stores, m
 
 class _ContainerSandbox(_Sandbox):
     """The task container's files as a dict: `rm -f` and the in-container read act on it, and the
-    verifier command runs `test_sh`, which may or may not write the reward file."""
+    verifier command runs `test_sh`, which may or may not write the reward file. A path in `links` is
+    a link the read refuses."""
 
-    def __init__(self, files, test_sh):
+    def __init__(self, files, test_sh, links=()):
         self.files = dict(files)
         self.test_sh = test_sh
+        self.links = set(links)
+        self.cleared: list[list[str]] = []
 
     async def exec_script(self, script: str) -> str:
         words = shlex.split(script)
         if words[0] == "docker" and "rm" in words:
-            for path in words[words.index("--") + 1:]:
+            self.cleared.append(words[words.index("--") + 1:])
+            for path in self.cleared[-1]:
                 self.files.pop(path, None)
+                self.links.discard(path)
         return ""
 
     async def exec_with_output(self, *args) -> tuple[int, str, str]:
-        if verifier_module.READ_REGULAR_FILE in args:
+        if verifier_module.READ_REGULAR_FILE in args or verifier_module.READ_FILE_IF_THERE in args:
             path = args[-1]
-            return (0, self.files[path], "") if path in self.files else (3, "", "not a regular file")
+            if path in self.links:
+                return 3, "", "not a regular file"
+            if path in self.files:
+                return 0, self.files[path], ""
+            return (verifier_module.NOTHING_THERE if verifier_module.READ_FILE_IF_THERE in args else 3), "", ""
         return self.test_sh(self.files), "", ""
 
 
@@ -341,6 +354,12 @@ def _test_sh_writing_reward_only_on_pass(answer):
 
 def _recorded(monkeypatch, sandbox, step):
     """What ``step`` records after running against ``sandbox``."""
+    [recorded] = _executed(monkeypatch, sandbox, step).metadata["verifications"].values()
+    return recorded
+
+
+def _executed(monkeypatch, sandbox, step, raises=None):
+    """The context ``step`` leaves after running against ``sandbox``, having raised ``raises`` when given."""
     configure()
     provider = SimpleNamespace(get_sandbox=lambda sandbox_id: asyncio.sleep(0, result=sandbox))
     monkeypatch.setattr(sandbox_provider, "get_sandbox_provider", lambda: provider)
@@ -354,9 +373,12 @@ def _recorded(monkeypatch, sandbox, step):
     ctx = TaskStepContext()
     ctx.metadata["deployed_docker_containers"] = [{"container_name": "c", "sandbox_name": "h"}]
     ctx.deployed_sandboxes.append(DeployedSandbox(sandbox_name="h", sandbox_id="sb-1", sandbox_mode="vm"))
-    asyncio.run(step.execute(ctx))
-    [recorded] = ctx.metadata["verifications"].values()
-    return recorded
+    if raises is None:
+        asyncio.run(step.execute(ctx))
+    else:
+        with pytest.raises(raises[0], match=raises[1]):
+            asyncio.run(step.execute(ctx))
+    return ctx
 
 
 @pytest.mark.parametrize(
@@ -564,3 +586,396 @@ def test_the_executed_verifier_hands_the_runs_key_to_its_container(local_stores,
 
     sent = " ".join(commands)
     assert "LITELLM_API_KEY=sk-caller" in sent and "sk-platform" not in sent
+
+
+REWARD_JSON, REWARD_TXT = "/logs/verifier/reward.json", "/logs/verifier/reward.txt"
+
+
+def _harbor_tests(**fields):
+    return _step(command="bash /tests/test.sh", reward_paths=[REWARD_JSON, REWARD_TXT], **fields)
+
+
+def _writes(written, exit_code=0):
+    def run(files):
+        files.update(written)
+        return exit_code
+
+    return run
+
+
+def _graded(monkeypatch, written, *, exit_code=0, planted=None, links=(), raises=None, **fields):
+    """The grade and legacy entry a Harbor-style test run that writes ``written`` leaves, and the container."""
+    sandbox = _ContainerSandbox(planted or {}, _writes(written, exit_code), links=links)
+    step = _harbor_tests(**fields)
+    ctx = _executed(monkeypatch, sandbox, step, raises=raises)
+    return ctx.metadata["grades"]["scrape"], ctx.metadata["verifications"]["scrape"], sandbox, ctx, step
+
+
+def _rows(grade):
+    return [(row["id"], row["score"], row["passed"]) for row in grade["verifier_criteria"]]
+
+
+def test_a_reward_json_map_gives_a_row_per_key_and_grades_their_mean(local_stores, monkeypatch):
+    grade, entry, *_ = _graded(monkeypatch, {REWARD_JSON: '{"a": 1, "b": 0}'})
+
+    assert _rows(grade) == [("a", 1.0, True), ("b", 0.0, False)]
+    assert (grade["verifier_status"], grade["score"], grade["passed"]) == ("graded", 0.5, False)
+    assert entry["score"] == 0.5 and entry["extracted_files"] == {REWARD_JSON: {"a": 1, "b": 0}}
+
+
+@pytest.mark.parametrize(("written", "rows"), [
+    ({REWARD_JSON: '{"reward": 0.25}', REWARD_TXT: "1\n"}, [("reward", 0.25, False)]),
+    ({REWARD_TXT: "1\n"}, [("reward", 1.0, True)]),
+    ({REWARD_JSON: "0.75"}, [("reward", 0.75, False)]),
+    ({REWARD_TXT: " 0.5\n"}, [("reward", 0.5, False)]),
+], ids=["json-wins-over-txt", "txt-alone", "json-number", "txt-with-whitespace"])
+def test_the_first_reward_file_there_is_read_and_a_number_is_one_row_named_reward(local_stores, monkeypatch, written,
+                                                                                  rows):
+    grade, *_ = _graded(monkeypatch, written)
+
+    assert _rows(grade) == rows and grade["verifier_status"] == "graded"
+
+
+_UNUSABLE = {
+    "missing": ({}, "no reward file at /logs/verifier/reward.json or /logs/verifier/reward.txt"),
+    "empty": ({REWARD_TXT: ""}, "reward file '/logs/verifier/reward.txt' is empty"),
+    "abc": ({REWARD_TXT: "abc"}, "reward file '/logs/verifier/reward.txt' isn't a number: 'abc'"),
+    "nan": ({REWARD_TXT: "nan"}, "reward file '/logs/verifier/reward.txt' holds reward = nan, which isn't finite"),
+    "infinity": ({REWARD_TXT: "inf"}, "holds reward = inf, which isn't finite"),
+    "json-nan": ({REWARD_JSON: '{"a": 1, "b": NaN}'}, "holds b = nan, which isn't finite"),
+    "json-overflow": ({REWARD_JSON: '{"a": 1e309}'}, "holds a = inf, which isn't finite"),
+    "json-huge-int": ({REWARD_JSON: "1" + "0" * 400}, "holds reward = 1000000000"),
+    "json-text": ({REWARD_JSON: '{"a": "1"}'}, "holds a = '1', which isn't a number"),
+    "json-bool": ({REWARD_JSON: '{"a": true}'}, "holds a = True, which isn't a number"),
+    "json-list": ({REWARD_JSON: "[1]"}, "holds reward = [1], which isn't a number"),
+    "json-empty-map": ({REWARD_JSON: "{}"}, "reward file '/logs/verifier/reward.json' holds no rewards: '{}'"),
+    "not-json": ({REWARD_JSON: "1, 0"}, "reward file '/logs/verifier/reward.json' isn't JSON: '1, 0'"),
+    "json-nested-too-deep": ({REWARD_JSON: "[" * 100_000 + "]" * 100_000},
+                             "holds JSON nested too deep or a number too long to read: '[[[["),
+    "json-int-too-long": ({REWARD_JSON: '{"a": ' + "1" * 5000 + "}"},
+                          "holds JSON nested too deep or a number too long to read"),
+}
+
+
+@pytest.mark.parametrize(("written", "reason"), _UNUSABLE.values(), ids=_UNUSABLE)
+def test_under_fail_an_unusable_reward_fails_the_grade_naming_the_file_and_value_and_records_no_score(
+        local_stores, monkeypatch, written, reason):
+    grade, entry, _, ctx, step = _graded(monkeypatch, written, on_invalid_reward="fail")
+
+    assert (grade["verifier_status"], grade["score"], grade["passed"]) == ("failed", None, False)
+    assert reason in grade["verifier_error_reasoning"]
+    assert entry["score"] is None and entry["results"] == []
+    assert recorded_scores([step], ctx) == {}
+
+
+@pytest.mark.parametrize(("written", "reason"), _UNUSABLE.values(), ids=_UNUSABLE)
+def test_under_zero_an_unusable_reward_is_one_row_scoring_0(local_stores, monkeypatch, written, reason):
+    grade, entry, _, ctx, step = _graded(monkeypatch, written)
+
+    assert _rows(grade) == [("reward", 0.0, False)] and reason in grade["verifier_criteria"][0]["message"]
+    assert (grade["verifier_status"], grade["score"], entry["score"]) == ("graded", 0.0, 0.0)
+    assert recorded_scores([step], ctx) == {"scrape": 0.0}
+
+
+def test_a_reward_outside_0_to_1_fails_the_grade_under_fail_and_is_clamped_under_zero(local_stores, monkeypatch):
+    failed, *_ = _graded(monkeypatch, {REWARD_JSON: '{"a": 1.5, "b": 0.5}'}, on_invalid_reward="fail")
+    zero, *_ = _graded(monkeypatch, {REWARD_JSON: '{"a": 1.5, "b": -2}'})
+
+    assert failed["verifier_status"] == "failed"
+    assert "reward file '/logs/verifier/reward.json' holds a = 1.5, outside 0 to 1" in failed["verifier_error_reasoning"]
+    assert _rows(zero) == [("a", 1.0, True), ("b", 0.0, False)] and zero["score"] == 0.5
+    assert [row["message"].split(" in ")[0] for row in zero["verifier_criteria"]] == [
+        "a=1.5, clamped to 1.0", "b=-2.0, clamped to 0.0"]
+
+
+def test_a_timeout_fails_the_grade_without_raising_under_fail_and_raises_under_zero(local_stores, monkeypatch):
+    failed, entry, *_ = _graded(monkeypatch, {REWARD_TXT: "1"}, exit_code=124, on_invalid_reward="fail")
+    zero, *_ = _graded(monkeypatch, {REWARD_TXT: "1"}, exit_code=124,
+                       raises=(RuntimeError, "Verifier 'scrape' timed out after 300s"))
+
+    assert failed["verifier_status"] == "failed" and entry["score"] is None
+    assert failed["verifier_error_reasoning"] == "Verifier 'scrape' timed out after 300s (exit_code=124 timed_out=True)"
+    assert (zero["verifier_status"], zero["verifier_error_reasoning"]) == (
+        "failed", "Verifier 'scrape' timed out after 300s")
+
+
+def test_a_non_zero_exit_is_graded_by_the_reward_file_as_harbor_discards_it(local_stores, monkeypatch):
+    grade, *_ = _graded(monkeypatch, {REWARD_TXT: "1"}, exit_code=1, on_invalid_reward="fail")
+
+    assert (grade["verifier_status"], grade["score"]) == ("graded", 1.0)
+
+
+def test_a_refused_reward_file_stops_the_search_so_a_later_one_cant_stand_in(local_stores, monkeypatch):
+    """A link at reward.json, made after the files were cleared, is refused; reward.txt behind it isn't read."""
+    sandbox = _ContainerSandbox({}, lambda files: (files.update({REWARD_TXT: "1"}), sandbox.links.add(REWARD_JSON),
+                                                   0)[-1])
+    ctx = _executed(monkeypatch, sandbox, _harbor_tests(on_invalid_reward="fail"))
+
+    grade = ctx.metadata["grades"]["scrape"]
+    assert grade["verifier_status"] == "failed"
+    assert ("reward file '/logs/verifier/reward.json' couldn't be read: couldn't read '/logs/verifier/reward.json' "
+            "(exit 3): not a regular file") in grade["verifier_error_reasoning"]
+
+
+def test_every_reward_file_is_cleared_before_the_tests(local_stores, monkeypatch):
+    grade, _, sandbox, *_ = _graded(monkeypatch, {}, planted={REWARD_JSON: '{"reward": 1}', REWARD_TXT: "1"},
+                                    links={REWARD_JSON}, on_invalid_reward="fail")
+
+    assert sandbox.cleared == [[REWARD_JSON, REWARD_TXT]] and not sandbox.files and not sandbox.links
+    assert "no reward file at" in grade["verifier_error_reasoning"]
+
+
+def test_in_a_computer_every_reward_file_is_cleared_and_the_first_there_is_read(local_stores, monkeypatch, tmp_path):
+    computer = Computer(tmp_path).install(monkeypatch)
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "reward.json").write_text('{"reward": 1}')
+    (tmp_path / "logs" / "reward.txt").write_text("1")
+    monkeypatch.setattr(Step, "_upload_text_artifact", staticmethod(
+        lambda text, artifact_id, description, object_url: SimpleNamespace(id=artifact_id, version=1,
+                                                                           object_url=object_url)))
+    step = Step(id="scrape", version=None, env_id="desk", reward_paths=["logs/reward.json", "logs/reward.txt"],
+                on_invalid_reward="fail", command="echo 0.5 > logs/reward.txt")
+    ctx = TaskStepContext(deployed_envs=[computer.deployed()])
+
+    asyncio.run(step.execute(ctx))
+
+    grade = ctx.metadata["grades"]["scrape"]
+    assert _rows(grade) == [("reward", 0.5, False)] and not (tmp_path / "logs" / "reward.json").exists()
+    assert [call[1]["argv"] for call in computer.calls if call[0] == "run"][0] == [
+        "rm", "-f", "--", "logs/reward.json", "logs/reward.txt"]
+
+
+@pytest.mark.parametrize("plant", [
+    lambda first: first.symlink_to("nowhere"),
+    lambda first: first.mkdir(),
+    lambda first: (first.parent / "elsewhere.json").write_text('{"a": 1}') and first.symlink_to("elsewhere.json"),
+], ids=["dangling-link", "directory", "link-to-a-file"])
+def test_in_a_computer_a_reward_path_that_isnt_a_regular_file_stops_the_search_as_in_a_container(
+        local_stores, monkeypatch, tmp_path, plant):
+    computer = Computer(tmp_path).install(monkeypatch)
+    (tmp_path / "logs").mkdir()
+    monkeypatch.setattr(Step, "_upload_text_artifact", staticmethod(
+        lambda text, artifact_id, description, object_url: SimpleNamespace(id=artifact_id, version=1,
+                                                                           object_url=object_url)))
+    def tests_plant(params):
+        if params["argv"][-1] == "true":
+            plant(tmp_path / "logs" / "reward.json")
+            (tmp_path / "logs" / "reward.txt").write_text("1")
+        return Computer._run(computer, params)
+
+    monkeypatch.setattr(computer, "_run", tests_plant)
+    step = Step(id="scrape", version=None, env_id="desk", reward_paths=["logs/reward.json", "logs/reward.txt"],
+                on_invalid_reward="fail", command="true")
+    ctx = TaskStepContext(deployed_envs=[computer.deployed()])
+
+    asyncio.run(step.execute(ctx))
+
+    grade = ctx.metadata["grades"]["scrape"]
+    assert grade["verifier_status"] == "failed"
+    assert ("reward file 'logs/reward.json' couldn't be read: couldn't read 'logs/reward.json' (exit 3): not a regular "
+            "file") in grade["verifier_error_reasoning"]
+    assert ("data/get", ["logs/reward.json"]) not in computer.calls
+
+
+def test_a_computer_that_cant_clear_the_reward_files_names_them(local_stores, monkeypatch, tmp_path):
+    computer = Computer(tmp_path).install(monkeypatch)
+    denied = {"exit_code": 1, "stdout": "", "stderr": "Permission denied", "truncated": False, "timed_out": False}
+    monkeypatch.setattr(computer, "_run", lambda params: denied if params["argv"][0] == "rm" else Computer._run(
+        computer, params))
+    step = Step(id="scrape", version=None, env_id="desk", reward_paths=["a.json", "b.txt"], command="true")
+
+    with pytest.raises(RuntimeError, match="couldn't clear the reward files 'a.json' and 'b.txt' before the tests"):
+        asyncio.run(step.execute(TaskStepContext(deployed_envs=[computer.deployed()])))
+
+
+@pytest.mark.parametrize("fields, problem", [
+    ({"reward_path": "/r.txt", "reward_paths": ["/r.txt"]}, "set reward_path or reward_paths, not both"),
+    ({"reward_paths": []}, "reward_paths must name at least one file"),
+    ({"reward_paths": "/logs/verifier/reward.json"}, "reward_paths must name at least one file, each a path, not '/"),
+    ({"reward_paths": ["/r.txt", ""]}, "reward_paths must name at least one file, each a path"),
+    ({"on_invalid_reward": "fail"}, "on_invalid_reward applies to reward_paths"),
+    ({"reward_path": "/r.txt", "on_invalid_reward": "fail"}, "on_invalid_reward applies to reward_paths"),
+    ({"reward_paths": ["/r.txt"], "on_invalid_reward": "skip"}, "on_invalid_reward is one of zero, fail, not 'skip'"),
+], ids=["both", "none", "a-string", "an-empty-path", "without-reward-paths", "with-reward-path", "unknown"])
+def test_reward_settings_a_run_cant_use_are_refused(fields, problem):
+    with pytest.raises(ValueError, match=problem):
+        _step(**fields)
+
+
+def test_reward_paths_in_a_computer_are_relative_to_its_home():
+    with pytest.raises(ValueError, match="relative to its session user's home, not \\['/logs/reward.txt'\\]"):
+        Step(id="scrape", version=None, env_id="desk", command="true", reward_paths=["/logs/reward.txt"])
+
+
+def test_reward_paths_and_on_invalid_reward_are_stored_and_recorded_only_when_set():
+    harbor = _harbor_tests()
+
+    assert {"reward_paths", "on_invalid_reward"}.isdisjoint(_step(reward_path="/r.txt").to_dict())
+    assert Step.from_dict(harbor.to_dict()).to_dict() == harbor.to_dict()
+    assert (harbor.to_dict()["reward_paths"], harbor.to_dict()["on_invalid_reward"]) == ([REWARD_JSON, REWARD_TXT],
+                                                                                          "zero")
+    settings = _harbor_tests(on_invalid_reward="fail").recorded_settings(TaskStepContext())
+    assert (settings["reward_paths"], settings["on_invalid_reward"]) == ([REWARD_JSON, REWARD_TXT], "fail")
+    assert harbor.result_paths == [] and harbor.criterion_rows() is None
+    assert _step(command=" ", reward_paths=[REWARD_JSON]).config_warnings() == []
+
+
+def test_reward_path_reads_nan_and_infinity_as_a_pass_a_known_bug(local_stores, monkeypatch):
+    """reward_path clamps with max(0, min(1, value)), and min(1, nan) is 1, so NaN and infinity read as 1.0, a pass.
+    Kept as it is, since fixing it moves stored grades: the scoring rules' next version reads both as non-numeric, and
+    flips this test. reward_paths reads both as unusable already."""
+    for written in ("nan", "inf", "1e309"):
+        recorded = _recorded(monkeypatch, _ContainerSandbox({}, _writes({REWARD_TXT: written})),
+                             _step(command="bash /tests/test.sh", reward_path=REWARD_TXT))
+        assert (recorded["score"], recorded["results"][0]["result"]) == (1.0, True)
+
+
+class _HiddenTestsSandbox(_ContainerSandbox):
+    """A container as ``_ContainerSandbox``, with what its host stages and every command and copy it runs, in order. A
+    staged file holds the object it came from; a copy of a staged folder puts its files in the container."""
+
+    def __init__(self, files, test_sh, copy_fails=False, removal_fails=False):
+        super().__init__(files, test_sh)
+        self.calls: list[str] = []
+        self.staged: dict[str, str] = {}
+        self.copy_fails = copy_fails
+        self.removal_fails = removal_fails
+
+    async def exec_script(self, script: str) -> str:
+        self.calls.append(script)
+        if self.removal_fails and script.startswith("rm -rf -- /tmp/_hidden_tests_"):
+            raise RuntimeError("rm: Device or resource busy")
+        return await super().exec_script(script)
+
+    async def load_object_file(self, object_url: str, destination_path: str) -> None:
+        self.staged[destination_path] = object_url
+
+    async def docker_cp(self, source: str, destination: str, *, remove_source: bool = False) -> None:
+        self.calls.append(f"docker cp {source} {destination}")
+        if self.copy_fails:
+            raise RuntimeError("docker cp failed")
+        stage, (_, path) = source.removesuffix("/."), destination.split(":", 1)
+        self.files.update({path + staged[len(stage):]: url for staged, url in self.staged.items()
+                           if staged.startswith(f"{stage}/")})
+
+    async def exec_with_output(self, *args) -> tuple[int, str, str]:
+        if verifier_module.READ_REGULAR_FILE not in args and verifier_module.READ_FILE_IF_THERE not in args:
+            self.calls.append("the tests")
+        return await super().exec_with_output(*args)
+
+
+def _hidden_tests(tmp_path):
+    for name in ("test.sh", "lib/expected.txt"):
+        (tmp_path / "tests" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "tests" / name).write_text(name)
+    universe = FileArtifactUniverse.put_bundled("hidden", files={name: tmp_path / "tests" / name
+                                                                 for name in ("test.sh", "lib/expected.txt")})
+    return {"id": universe.id, "version": universe.version, "path": "/tests"}
+
+
+def _passes_with_the_tests_there(files):
+    if {"/tests/test.sh", "/tests/lib/expected.txt"} <= files.keys():
+        files[REWARD_TXT] = "1\n"
+    return 0
+
+
+def test_hidden_tests_load_into_the_container_as_it_grades_before_its_setup_commands(local_stores, monkeypatch,
+                                                                                       tmp_path):
+    hidden = _hidden_tests(tmp_path)
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there)
+    step = _step(command="bash /tests/test.sh", reward_paths=[REWARD_TXT], hidden_tests=hidden,
+                 setup_commands=["pip install -r /tests/requirements.txt"])
+
+    ctx = _executed(monkeypatch, sandbox, step)
+
+    assert ctx.metadata["grades"]["scrape"]["score"] == 1.0
+    assert ctx.metadata["verifications"]["scrape"]["hidden_tests"] == {**hidden, "files": ["test.sh",
+                                                                                           "lib/expected.txt"]}
+    [stage] = {path.removesuffix("/test.sh") for path in sandbox.staged if path.endswith("/test.sh")}
+    assert [call.split(" bash -c ")[0] if "pip install" in call else call for call in sandbox.calls] == [
+        f"mkdir -p {stage}", f"mkdir -p {stage}/lib", f"find {stage} -type f -iname '*.sh' -exec chmod +x -- {{}} +",
+        "docker exec -u 0 -w / c mkdir -p -- /tests", f"docker cp {stage}/. c:/tests", f"rm -rf -- {stage}",
+        f"docker exec -u root {_env_flags(ctx, step)} c",
+        f"docker exec -u 0 -w / c rm -f -- {REWARD_TXT}", "the tests"]
+
+
+def _env_flags(ctx, step):
+    env = step._merged_env(get_config(), None, {}, ctx.metadata.get("user_overrides"))
+    return " ".join(f"-e {k}={shlex.quote(v)}" for k, v in env.items())
+
+
+def test_hidden_tests_that_cant_load_fail_the_grade_run_no_tests_and_leave_nothing_staged(local_stores, monkeypatch,
+                                                                                          tmp_path):
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there, copy_fails=True)
+    hidden = _hidden_tests(tmp_path)
+    step = _step(command="bash /tests/test.sh", reward_paths=[REWARD_TXT], hidden_tests=hidden)
+
+    ctx = _executed(monkeypatch, sandbox, step, raises=(RuntimeError, re.escape(
+        f"hidden_tests '{hidden['id']}' v1 couldn't load into container 'c' at /tests: docker cp failed")))
+
+    grade = ctx.metadata["grades"]["scrape"]
+    assert (grade["verifier_status"], grade["score"]) == ("failed", None)
+    assert "the tests" not in sandbox.calls and sandbox.calls[-1].startswith("rm -rf -- /tmp/_hidden_tests_")
+
+
+def test_hidden_tests_that_cant_be_read_fail_the_grade_naming_them(local_stores, monkeypatch):
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there)
+    step = _step(command="bash /tests/test.sh", hidden_tests={"id": "no-such-tests", "path": "/tests"})
+
+    ctx = _executed(monkeypatch, sandbox, step, raises=(RuntimeError, "^hidden_tests 'no-such-tests' couldn't be read: "))
+
+    assert ctx.metadata["grades"]["scrape"]["verifier_status"] == "failed" and sandbox.calls == []
+
+
+def test_hidden_tests_whose_stage_cant_be_removed_still_grade_and_say_where_it_was_left(local_stores, monkeypatch,
+                                                                                         tmp_path, caplog):
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there, removal_fails=True)
+    step = _step(command="bash /tests/test.sh", reward_paths=[REWARD_TXT], hidden_tests=_hidden_tests(tmp_path))
+
+    with caplog.at_level("WARNING"):
+        ctx = _executed(monkeypatch, sandbox, step)
+
+    assert ctx.metadata["grades"]["scrape"]["score"] == 1.0
+    [removal] = [call for call in sandbox.calls if call.startswith("rm -rf -- ")]
+    assert (f"couldn't remove the hidden tests staged at {removal.removeprefix('rm -rf -- ')}" in caplog.text
+            and "Device or resource busy" in caplog.text)
+
+
+def test_hidden_tests_naming_an_artifact_that_isnt_files_fail_the_grade(local_stores, monkeypatch):
+    image = SimpleNamespace(type="docker_image", id="task-image", version=1)
+    monkeypatch.setattr(verifier_module.Artifact, "get", classmethod(lambda cls, id, version=None: image))
+    sandbox = _HiddenTestsSandbox({}, _passes_with_the_tests_there)
+    step = _step(command="bash /tests/test.sh", hidden_tests={"id": "task-image", "path": "/tests"})
+
+    _executed(monkeypatch, sandbox, step, raises=(RuntimeError, "hidden_tests names docker_image artifact 'task-image'; "
+                                                                "it takes a file or a file_artifact_universe"))
+
+    assert sandbox.calls == []
+
+
+@pytest.mark.parametrize("hidden_tests", [
+    "tests", {"id": "tests"}, {"id": "tests", "path": "tests"}, {"id": "", "path": "/tests"},
+    {"id": "tests", "path": "/tests", "version": 0}, {"id": "tests", "path": "/tests", "version": True},
+    {"id": "tests", "path": "/tests", "folder": "/tests"},
+], ids=["a-string", "no-path", "a-relative-path", "an-empty-id", "version-0", "version-true", "an-unknown-key"])
+def test_hidden_tests_a_run_cant_load_are_refused(hidden_tests):
+    with pytest.raises(ValueError, match="hidden_tests is {\"id\": <artifact id>, \"version\": <n>, \"path\": "
+                                         "<absolute folder>}, the version optional, not "):
+        _step(hidden_tests=hidden_tests)
+
+
+def test_hidden_tests_load_into_a_container_not_a_computer():
+    with pytest.raises(ValueError, match="hidden_tests load into a container; set sandbox_name and container_name"):
+        Step(id="scrape", version=None, env_id="desk", command="true", hidden_tests={"id": "t", "path": "/tests"})
+
+
+def test_hidden_tests_are_stored_and_recorded_only_when_set_and_a_bundle_pins_their_artifact():
+    hidden = _step(hidden_tests={"id": "tests", "path": "/tests"})
+
+    assert "hidden_tests" not in _step().to_dict()
+    assert Step.from_dict(hidden.to_dict()).to_dict() == hidden.to_dict()
+    assert hidden.recorded_settings(TaskStepContext())["hidden_tests"] == {"id": "tests", "path": "/tests"}
+    data = hidden.to_dict()
+    [site] = [site for site in ref_sites(Step.entity_refs, data) if site.path == "hidden_tests.id"]
+    site.rewrite("@local/b/artifacts/tests", 3)
+    assert data["hidden_tests"] == {"id": "@local/b/artifacts/tests", "path": "/tests", "version": 3}

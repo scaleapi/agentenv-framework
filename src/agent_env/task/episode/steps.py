@@ -9,7 +9,7 @@ from agent_env.bundle.installed import write_installed
 from agent_env.task.episode.run import _episode_of
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.registry import get_task_step_registry
-from agent_env.task_step.task_step import TaskStep, attach_base_fields
+from agent_env.task_step.task_step import StepRole, TaskStep, attach_base_fields
 from agent_env.task_step.task_steps.deploy_agent import bound_deployment, live_mcp_url
 from agent_env.task_step.task_steps.install_agent import PROXY_PARAM
 
@@ -23,6 +23,7 @@ class _EpisodeAgentStep(TaskStep):
     then plays the proxy, which the agent's ``prompt_agent`` steps message as they would the agent."""
 
     type: ClassVar[str] = "episode_agent"
+    step_role = StepRole.AGENT_SETUP
     entity_refs = ()
 
     def __init__(

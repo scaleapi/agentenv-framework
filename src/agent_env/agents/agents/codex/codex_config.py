@@ -12,7 +12,7 @@ import logging
 import os
 import stat
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -38,12 +38,14 @@ _PROVIDER = "litellm"
 _PROVIDER_PATH = "/openai/v1"
 
 # The CLI version CodexTool names the tools of; a test holds it to package.json's @openai/codex.
-TOOLS_CLI_VERSION = "0.172.0"
+TOOLS_CLI_VERSION = "0.177.4"
 # The CLI's own tools, by the names its model sees, that a selection can turn off. Some only go together, as one
 # setting turns them on: the shell's two, the six collaboration tools `multi_agent_v2` brings, and the three goal tools.
 # `apply_patch` is turned off through the model catalog (`catalog_overrides`), the others by `_TOOL_SWITCHES`. Left out:
 # the MCP tools (`tool_search`, `list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`) that come
-# with MCP servers.
+# with MCP servers, `tool_search` also coming with the goal tools and `request_user_input`, which the CLI defers behind
+# it; and `list_agent_models`, which comes and goes with the collaboration tools, since its own setting
+# (`features.model_catalog_lookup`) is one the CLI takes only from config.toml, not as a `-c` override.
 CodexTool = Literal["apply_patch", "create_goal", "exec_command", "followup_task", "get_goal", "interrupt_agent",
                     "list_agents", "request_user_input", "send_message", "spawn_agent", "update_goal", "update_plan",
                     "view_image", "wait_agent", "web_search", "write_stdin"]
@@ -99,7 +101,7 @@ def builtin_tools_overrides(builtin_tools: CodexTools | None, *, web_tools: bool
 
 
 # No setting turns off `apply_patch`: a model's entry in the CLI's model catalog offers it when its
-# `apply_patch_tool_type` is set, as it is for every GPT model 0.172.0 ships with. A selection without it points the CLI,
+# `apply_patch_tool_type` is set, as it is for every GPT model 0.177.4 ships with. A selection without it points the CLI,
 # with `model_catalog_json`, at a copy of the catalog it would use whose models all have the field null. The copy is
 # made from the installed CLI's own catalog each time, so it follows the pinned version.
 CATALOG_WITHOUT_APPLY_PATCH = "model_catalog_without_apply_patch.json"
@@ -300,11 +302,14 @@ def _server_entry(url: str, headers: dict[str, str] | None = None) -> dict[str, 
     }
 
 
-async def write_mcp_servers(servers: Mapping[str, Mapping[str, Any]]) -> None:
-    """Write every registered MCP server's entry, before each turn."""
+async def write_mcp_servers(servers: Mapping[str, Mapping[str, Any]], drop: Iterable[str] = ()) -> None:
+    """Write every registered MCP server's entry, before each turn, and take out the ``drop`` ones an earlier write
+    left (a ``peer_tools`` False turn's peer_agents server)."""
     async with _write_lock:
         cfg = _read()
         target = cfg.setdefault("mcp_servers", {})
+        for name in drop:
+            target.pop(name, None)
         for name, info in servers.items():
             target[name] = _server_entry(info["url"], info.get("headers"))
         if _write(cfg):

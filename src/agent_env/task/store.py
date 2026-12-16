@@ -367,6 +367,16 @@ def _owns_attempt(doc: dict, attempt_epoch: int | None) -> bool:
 
 _STEP_USAGE_PATH = f"context.metadata.{STEP_USAGE_KEY}"
 
+#: ``context.metadata[TORN_DOWN_KEY]``: the ids of the sandboxes a run has terminated, since its ``deployed_*``
+#: records stay (context list fields persist additions only). An undo keeps them: a sandbox stays terminated.
+TORN_DOWN_KEY = "torn_down_sandbox_ids"
+_TORN_DOWN_PATH = f"context.metadata.{TORN_DOWN_KEY}"
+
+
+def _torn_down(*contexts: dict | None) -> list[str]:
+    """The sandbox ids ``contexts`` record as torn down, once each, in order."""
+    return list(dict.fromkeys(i for c in contexts for i in ((c or {}).get("metadata") or {}).get(TORN_DOWN_KEY) or []))
+
 
 def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[dict]:
     """``step_id``'s ledger entries as its completion leaves them in the stored context, the document's step usage with
@@ -678,7 +688,8 @@ class TaskInstanceStore:
         undone. ``bump_epoch`` advances ``attempt_epoch`` in the same write, so a completion
         still in flight from the undone attempt is fenced (``record_step_complete_sync``).
         ``usage``, the rolled-back steps' entries from the live context, joins the ledger in the same write: the replay
-        drops them from the context, but they were spent.
+        drops them from the context, but they were spent. So do the sandboxes the run has torn down
+        (``TORN_DOWN_KEY``): a step's record of them may go with it, but they stay terminated.
         """
         step_ids = set(step_ids) - _RESERVED_STEP_IDS
         undone_seqs: dict[str, int] = {}
@@ -727,6 +738,8 @@ class TaskInstanceStore:
                 ops = extra_ops(copy.deepcopy(doc.get("context") or {}), copy.deepcopy(replayed["context"]))
                 _apply_forward(replayed, ops)
                 applied_extra.append(ops)
+            if torn_down := _torn_down(doc.get("context"), replayed["context"]):
+                replayed["context"].setdefault("metadata", {})[TORN_DOWN_KEY] = torn_down
             fields: dict = {
                 "context": replayed["context"],
                 "completed_steps": completed,
@@ -1000,6 +1013,17 @@ class TaskInstanceStore:
         compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
                          counter_field=_REV)
 
+    def record_torn_down_sync(self, instance_id: str, sandbox_ids: list[str]) -> None:
+        """Add ``sandbox_ids`` to the sandboxes ``instance_id``'s run has torn down (``TORN_DOWN_KEY``), whatever
+        attempt owns it, since they're gone either way: what a retry's rollback terminated, which no step records."""
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            kept = _torn_down(doc.get("context"))
+            added = [i for i in sandbox_ids if i not in kept]
+            return UpdateSpec(set={_TORN_DOWN_PATH: kept + added}) if added else None
+
+        compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
+                         counter_field=_REV)
+
     def _end_write(self, instance_id: str, usage: list[dict], fields: Callable[[dict], dict], *,
                    owns: Callable[[dict], bool], also: Callable[[dict], dict] | None = None) -> None:
         """A write that ends a run or an attempt, a CAS: ``fields`` of the document when ``owns`` it, ``also``'s whatever
@@ -1181,6 +1205,18 @@ async def record_usage(instance_id: str, entries: list[dict]) -> bool:
         return True
     except Exception:
         logger.warning("Failed to record usage for instance_id=%s", instance_id, exc_info=True)
+        return False
+
+
+async def record_torn_down(instance_id: str, sandbox_ids: list[str]) -> bool:
+    """Async ``TaskInstanceStore.record_torn_down_sync``; whether it was written. A store error is logged, not raised:
+    the live context still holds those sandboxes, and ``Task.run``'s next undo writes them."""
+    try:
+        await asyncio.to_thread(get_task_instance_store().record_torn_down_sync, instance_id, sandbox_ids)
+        return True
+    except Exception:
+        logger.warning("Failed to record torn-down sandboxes %s for instance_id=%s", sandbox_ids, instance_id,
+                       exc_info=True)
         return False
 
 
