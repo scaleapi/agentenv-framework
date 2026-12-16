@@ -28,7 +28,7 @@ from agent_env.task_step.preflight import pinned
 from agent_env.task.outcome import FailedStep
 from agent_env.task.result import record_cancelled_run, record_run_end
 from agent_env.task.run_lock import run_recorded, step_dispatched, step_ended
-from agent_env.task.teardown import env_record_ids
+from agent_env.task.teardown import TORN_DOWN_KEY, env_record_ids, tear_down_rolled_back
 from agent_env.task.usage.ledger import entries_of
 from agent_env.task.usage.running import running_usage
 from agent_env.task_step.context import (
@@ -234,9 +234,11 @@ async def _roll_back_span(
     (typed entries, custom metadata, an overwritten scalar), with no per-producer bookkeeping.
     The scheduler's own record rides in the same CAS: the recovered failures flagged
     ``retried`` (kept in ``failed_steps`` as audit, but a consumer reading that list must not
-    report a recovered run as failed) and a ``retry_resets`` marker naming the span and the
-    sandboxes the undo stripped, for the executor's cleanup to reclaim. The live context is
-    then rebuilt from the returned document.
+    report a recovered run as failed), a ``retry_resets`` marker naming the span and the
+    sandboxes the undo stripped, and the sandboxes the live context has torn down, so none is lost
+    when its own write failed. The live context is then rebuilt from the returned document, and
+    the sandboxes the marker names are terminated before the span runs again
+    (``tear_down_rolled_back``), the wait bounded; one that fails is left to the run's teardown.
 
     Abort cases: no task-instance record (nothing to undo through); the store refuses (a run
     that predates the journal, or a surviving step with no entry); the write fails; or a
@@ -290,9 +292,11 @@ async def _roll_back_span(
     def _audit(before: dict, after: dict) -> ContextUpdateOps:
         # Runs inside the store's CAS with the context as stored and as replayed.
         entry = {**marker, "rolled_back_sandboxes": _rolled_back_sandboxes(before, after, live)}
+        torn_down = [*(after.get("metadata") or {}).get(TORN_DOWN_KEY, []), *live["metadata"].get(TORN_DOWN_KEY, [])]
         return ContextUpdateOps(sets={
             "context.metadata.failed_steps": failed_steps,
             "context.metadata.retry_resets": resets + [entry],
+            **({f"context.metadata.{TORN_DOWN_KEY}": list(dict.fromkeys(torn_down))} if torn_down else {}),
         })
 
     persist = asyncio.ensure_future(_store.undo_steps(
@@ -324,6 +328,7 @@ async def _roll_back_span(
         return None
     _rebuild_context(context, doc["context"])
     state.epoch = doc.get("attempt_epoch", 0)
+    await tear_down_rolled_back(context)
     return rollback_ids
 
 
