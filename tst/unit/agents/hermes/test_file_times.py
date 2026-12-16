@@ -1,9 +1,10 @@
 """Hermes tuned's file times on the env's clock (file_times.py): the clock's offset as the image's libfaketime reads it,
-the workspace re-stamped when the offset changes so each file reads as it did (a link's own times, a file with several
+the workspace re-stamped when the clock is set so each file reads as it did (never for a frozen clock's offset moving
+on) (a link's own times, a file with several
 links once, an unreadable or too-deep folder's contents left alone, nothing moved when the workspace can't be opened),
 the first offset taken as the workspace's, a re-stamp a restart cut short finished once, a snapshot's times kept on the
-clock across a save and a load, the check run before a tuned turn's first command, and the turns it does this for:
-Hermes tuned's, never Hermes as shipped's. What the library itself does is proved in a container (agentenv_file_times.c,
+clock across a save and a load and one taken as a turn starts, the check run before a tuned turn's first command (on a
+fast clock too), and the turns it does this for: Hermes tuned's, never Hermes as shipped's. What the library itself does is proved in a container (agentenv_file_times.c,
 whose header says how)."""
 
 from __future__ import annotations
@@ -106,6 +107,17 @@ def test_a_running_clock_at_another_rate_follows_it(tmp_path):
     assert abs(file_times.offset_now(page) - (universe + 200 * NS - now)) <= NS
 
 
+def test_a_reading_has_the_clocks_setting_which_only_setting_the_clock_changes(tmp_path):
+    now, universe = time.time_ns(), 1_740_996_000 * NS
+    frozen = _page(tmp_path / "frozen", universe, now - 100 * NS, rate=0.0)
+
+    first, then = file_times.reading(frozen), file_times.reading(frozen)
+
+    assert first.setting == then.setting == [universe, now - 100 * NS, 0.0]
+    assert then.offset < first.offset   # a frozen clock's offset moves on with each read
+    assert abs(file_times.env_now_ns(frozen) - universe) == 0
+
+
 def test_no_page_an_unarmed_one_a_foreign_one_or_one_torn_through_every_read_has_no_offset(monkeypatch, tmp_path):
     """None, the library's 0: the times are real."""
     now = time.time_ns()
@@ -116,6 +128,8 @@ def test_no_page_an_unarmed_one_a_foreign_one_or_one_torn_through_every_read_has
              str(tmp_path / "foreign"), str(tmp_path / "short"), _page(tmp_path / "torn", now - DAY, now, seq=3)]
 
     assert [file_times.offset_now(page) for page in pages] == [None] * 5
+    assert [file_times.reading(page) for page in pages] == [None] * 5
+    assert all(abs(file_times.env_now_ns(page) - time.time_ns()) < NS for page in pages)
 
 
 # ---- the record ----------------------------------------------------------------------------------------------------------
@@ -177,6 +191,37 @@ def test_the_same_offset_again_moves_nothing(tree, record):
 
     assert file_times.restamp_to(tree, MON, record) == 0
     assert set(_times(tree).values()) == {T0}
+
+
+def test_a_restamp_records_the_clocks_setting_and_a_new_one_at_the_same_offset_moves_nothing(tree, record):
+    """A clock set again on the offset it had (its universe time and anchor moved together) leaves every file as it is,
+    and the record on the new setting."""
+    file_times.restamp_to(tree, MON, record, [REAL + MON, REAL, 1.0])
+    assert json.loads(record.read_text()) == {"offset": MON, "setting": [REAL + MON, REAL, 1.0]}
+
+    assert file_times.restamp_to(tree, MON, record, [REAL + MON + DAY, REAL + DAY, 1.0]) == 0
+
+    assert json.loads(record.read_text()) == {"offset": MON, "setting": [REAL + MON + DAY, REAL + DAY, 1.0]}
+    assert set(_times(tree).values()) == {T0}
+
+
+S_MON = [REAL + MON, REAL, 1.0]
+
+
+@pytest.mark.parametrize("state, now, expected", [
+    (None, None, False),                                                   # unarmed, never put on a clock
+    (None, file_times.Reading(MON, S_MON), True),                          # the first armed turn takes its offset
+    ({"offset": MON, "setting": S_MON}, file_times.Reading(MON, S_MON), False),
+    ({"offset": MON, "setting": S_MON}, file_times.Reading(MON - DAY, S_MON), False),   # frozen: the offset moved on
+    ({"offset": MON, "setting": S_MON}, file_times.Reading(THU, [REAL + THU, REAL, 1.0]), True),   # set
+    ({"offset": MON, "setting": S_MON}, file_times.Reading(MON, [REAL + MON, REAL, 0.0]), True),   # frozen now
+    ({"offset": 0}, file_times.Reading(MON, S_MON), True),                 # a snapshot's, saved or loaded
+    ({"offset": 0}, None, False),
+    ({"offset": MON, "setting": S_MON}, None, True),                       # unarmed: back to real time
+    ({"offset": MON, "setting": S_MON, "moving_to": THU, "mark_ns": 1}, file_times.Reading(MON, S_MON), True),
+])
+def test_a_turn_restamps_only_for_a_clock_set_since_the_workspace_was(state, now, expected):
+    assert file_times.stale(state, now) is expected
 
 
 def test_real_time_puts_a_reestamped_workspace_back_on_disk_as_it_read(tree, record):
@@ -288,60 +333,103 @@ def _script(monkeypatch, values: dict[str, int], exit_code: int = 0) -> None:
     monkeypatch.setattr(file_times, "_CHECK_SCRIPT", script)
 
 
+@pytest.fixture
+def env_clock(tmp_path):
+    """A page at Monday's offset, running at rate 1."""
+    now = time.time_ns()
+    return _page(tmp_path / "page", now + MON, now)
+
+
 def _expected(offset: int) -> int:
     return int(time.time() + offset / NS)
 
 
-def test_the_check_passes_when_every_reading_is_the_envs_time(monkeypatch):
+def test_the_check_passes_when_every_reading_is_the_envs_time(monkeypatch, env_clock):
     expected = _expected(MON)
     _script(monkeypatch, dict.fromkeys(file_times.CHECK_KEYS, expected))
 
-    checked = file_times.check(MON, ["python3", "hermes-python"], {})
+    checked = file_times.check(["python3", "hermes-python"], {}, env_clock)
 
     assert checked["ok"] and checked["wrong"] == []
     assert checked["values"]["python_stat"] == [expected, expected]
 
 
-def test_the_check_names_each_reading_off_the_envs_time_or_missing(monkeypatch):
+def test_the_check_names_each_reading_off_the_envs_time_or_missing(monkeypatch, env_clock):
     expected = _expected(MON)
     _script(monkeypatch, {**dict.fromkeys(("date", "python_time", "python_datetime"), expected),
                           "stat": expected - DAY // NS})
 
-    checked = file_times.check(MON, ["python3"], {})
+    checked = file_times.check(["python3"], {}, env_clock)
 
     assert not checked["ok"] and checked["wrong"] == ["stat", "python_stat"]
 
 
-def test_the_check_fails_on_its_scripts_failure_or_its_timeout(monkeypatch):
+def test_the_check_fails_on_its_scripts_failure_or_its_timeout(monkeypatch, env_clock):
     expected = _expected(MON)
     _script(monkeypatch, dict.fromkeys(file_times.CHECK_KEYS, expected), exit_code=1)
-    assert not file_times.check(MON, ["python3"], {})["ok"]
+    assert not file_times.check(["python3"], {}, env_clock)["ok"]
 
     monkeypatch.setattr(file_times, "CHECK_TIMEOUT_S", 0.2)
     monkeypatch.setattr(file_times, "_CHECK_SCRIPT", "sleep 5")
-    checked = file_times.check(MON, ["python3"], {})
+    checked = file_times.check(["python3"], {}, env_clock)
     assert not checked["ok"] and "TimeoutExpired" in checked["error"]
 
 
+def test_the_check_takes_the_envs_time_over_the_check_so_a_fast_clock_passes(monkeypatch):
+    """At the clock's top rate (a day each real second) it runs on by more than the slack in the milliseconds the check
+    takes: each reading is checked against the clock's time from the check's start to its end, not its start alone."""
+    start = 1_741_251_600
+    times = iter([start * NS, (start + 86_400) * NS])
+    monkeypatch.setattr(file_times, "env_now_ns", lambda page_path=None: next(times))
+    _script(monkeypatch, {**dict.fromkeys(file_times.CHECK_KEYS, start + 43_200), "date": start + 86_400 + 7})
+
+    checked = file_times.check(["python3"], {})
+
+    assert checked["expected"] == [start, start + 86_400]
+    assert checked["wrong"] == ["date"]   # past the clock's time as the check ended, by more than the slack
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the image's stat (GNU coreutils)")
-def test_the_check_reads_real_time_where_no_clock_is_set():
-    checked = file_times.check(0, [sys.executable], {"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+def test_the_check_reads_real_time_where_no_clock_is_set(tmp_path):
+    checked = file_times.check([sys.executable], {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                               str(tmp_path / "no-page"))
 
     assert checked["ok"], checked
 
 
 # ---- the turns it runs for -----------------------------------------------------------------------------------------------
 class Clock:
-    """The env's clock and the check as a turn finds them: ``offset`` None when unarmed."""
+    """The env's clock and the check as a turn finds them: ``offset`` None when unarmed. Setting ``offset`` sets the
+    clock (a new setting); ``drift`` moves its offset on, as a frozen clock's moves, on the setting it has."""
 
-    def __init__(self, monkeypatch, offset: int | None = None) -> None:
-        self.offset, self.checks, self.ok = offset, [], True
+    def __init__(self, monkeypatch, offset: int | None = None, rate: float = 1.0) -> None:
+        self.rate, self.checks, self.ok, self.on_check = rate, [], True, None
+        self.offset = offset
+        monkeypatch.setattr(file_times, "reading", self.reading)
         monkeypatch.setattr(file_times, "offset_now", lambda page_path=None: self.offset)
         monkeypatch.setattr(a2a_server, "clock_armed", lambda: self.offset is not None)
         monkeypatch.setattr(file_times, "check", self.check)
 
-    def check(self, offset, pythons, environ):
-        self.checks.append((offset, list(pythons), dict(environ)))
+    @property
+    def offset(self) -> int | None:
+        return self._offset
+
+    @offset.setter
+    def offset(self, offset: int | None) -> None:
+        self._offset = offset
+        self.setting = None if offset is None else [REAL + offset, REAL, self.rate]
+
+    def drift(self, ns: int) -> None:
+        self._offset += ns
+
+    def reading(self, page_path=None):
+        return None if self._offset is None else file_times.Reading(self._offset, self.setting)
+
+    def check(self, pythons, environ):
+        self.checks.append((self._offset, list(pythons), dict(environ)))
+        if self.on_check:
+            on_check, self.on_check = self.on_check, None
+            on_check()
         return {"ok": self.ok, "wrong": [] if self.ok else ["stat"]}
 
 
@@ -406,10 +494,62 @@ async def test_tuned_turns_keep_each_files_time_on_the_clock_as_it_jumps(monkeyp
 
     assert [first["status"]["state"], second["status"]["state"]] == ["completed", "completed"]
     assert on_monday == T0 + MON == _mtime(folders / "old.txt") + THU
-    assert _record() == {"offset": THU}
+    assert _record() == {"offset": THU, "setting": clock.setting}
     assert [offset for offset, _, _ in clock.checks] == [MON, THU]
     assert clock.checks[0][1][0] == "python3"
     assert "LITELLM_API_KEY" not in clock.checks[0][2]
+
+
+@pytest.mark.asyncio
+async def test_a_frozen_clocks_offset_moving_on_takes_the_workspace_from_no_turn(monkeypatch, hermes, turns, folders):
+    """Its offset moves on with the real time, its setting doesn't: no turn after the first re-stamps the workspace, or
+    takes it from the turns of other contexts to find out, and the files stay as the first turn put them."""
+    clock = Clock(monkeypatch, MON, rate=0.0)
+    restamps = []
+    restamp_to = file_times.restamp_to
+    monkeypatch.setattr(file_times, "restamp_to", lambda *args: restamps.append(args[1]) or restamp_to(*args))
+    (folders / "old.txt").write_text("old")
+    _stamp(folders / "old.txt")
+    async with hermes.client() as client:
+        first = await _tuned(client, hermes, "one", "ctx-a")
+        clock.drift(-90 * NS)
+        second = await hermes.send(client, "two", "ctx-b")
+        clock.drift(-3600 * NS)
+        third = await hermes.send(client, "three", "ctx-a")
+
+    assert [t["status"]["state"] for t in (first, second, third)] == ["completed"] * 3
+    assert restamps == [MON]   # the first turn's, which takes the offset as the workspace's
+    assert _record() == {"offset": MON, "setting": [REAL + MON, REAL, 0.0]}
+    assert _mtime(folders / "old.txt") == T0 and len(clock.checks) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_taken_as_a_turn_starts_has_the_turn_put_its_files_back_on_the_clock(
+        monkeypatch, hermes, folders):
+    """A snapshot's save puts the workspace back on real time. One taken after a turn re-stamped the workspace, before
+    the turn holds it (here, while its check runs), has the turn re-stamp it again before its commands run, rather
+    than start them on times saved for the snapshot, which would read a clock's offset further on."""
+    clock = Clock(monkeypatch, MON)
+    seen = []
+
+    async def stand_in(**kwargs):
+        seen.append(_mtime(folders / "old.txt") + clock.offset)
+        return result(session_id=kwargs["session_id"] or f"s-{kwargs['context_id']}")
+
+    monkeypatch.setattr(a2a_server, "run_hermes", stand_in)
+    (folders / "old.txt").write_text("old")
+    _stamp(folders / "old.txt")
+    async with hermes.client() as client:
+        await _tuned(client, hermes, "monday")
+        clock.offset = THU
+        # what save_snapshot does with the workspace, before it tars it
+        clock.on_check = lambda: file_times.restamp_to(a2a_server.WORKSPACE_DIR, None, a2a_server.FILE_TIMES_RECORD)
+        thursday = await hermes.send(client, "thursday")
+
+    assert thursday["status"]["state"] == "completed"
+    assert seen == [T0 + MON, T0 + MON]   # as on Monday, at both turns' commands
+    assert [offset for offset, _, _ in clock.checks] == [MON, THU, THU]   # re-stamped and checked again
+    assert _record() == {"offset": THU, "setting": clock.setting}
 
 
 @pytest.mark.asyncio
@@ -481,7 +621,7 @@ async def test_a_snapshots_files_keep_the_times_they_read_on_the_clock_through_a
     assert record_when_loaded == {"offset": 0}
     # the tar it is saved in keeps whole seconds
     assert (_mtime(folders / "old.txt") + THU + 2 * DAY) // NS == (T0 + MON) // NS
-    assert _record() == {"offset": THU + 2 * DAY}
+    assert _record() == {"offset": THU + 2 * DAY, "setting": clock.setting}
 
 
 # ---- what the bridge gives Hermes ----------------------------------------------------------------------------------------

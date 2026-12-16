@@ -267,6 +267,15 @@ def _with_attachments(prompt: str, paths: list[str]) -> str:
     return f"{prompt}\n\nAttached files (read them, or look at images with your vision tool):\n{listing}"
 
 
+def _file_times_stale() -> bool:
+    """Whether a tuned turn re-stamps the workspace before its commands run (file_times.stale); so does one whose
+    record can't be read, whose re-stamp says why."""
+    try:
+        return file_times.stale(file_times.applied(FILE_TIMES_RECORD), file_times.reading())
+    except (OSError, ValueError):
+        return True
+
+
 class _WorkspaceBarrier:
     """Turns share the workspace and snapshots take it alone, so a snapshot's session and files come from a point no
     turn is writing at, while turns of different contexts run at once. A waiting snapshot holds new turns back, so
@@ -435,18 +444,21 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
 
     async def _file_times(self) -> str:
         """Hermes tuned's file times on the env's clock (file_times.py): the workspace re-stamped to the clock's offset
-        when it isn't on it, alone (no turn or snapshot has the workspace meanwhile, and a cancel doesn't stop it), then,
-        on an armed clock, checked as Hermes' commands read it. '' when the turn can run, else why not: one whose files
-        can't follow the clock doesn't run."""
+        when the clock was set since it last was, alone (no turn or snapshot has the workspace meanwhile, and a cancel
+        doesn't stop it), then, on an armed clock, checked as Hermes' commands read it. '' when the turn can run, else
+        why not: one whose files can't follow the clock doesn't run."""
         try:
-            state = await asyncio.to_thread(file_times.applied, FILE_TIMES_RECORD)
-            offset = file_times.offset_now()
-            if (offset is not None if state is None else
-                    state["offset"] != (offset or 0) or state.get("moving_to") is not None):
+            if await asyncio.to_thread(_file_times_stale):
                 async with self._workspace.exclusive():
-                    offset = file_times.offset_now()   # as it is once the workspace is this re-stamp's alone
-                    moved = await in_thread_to_its_end(file_times.restamp_to, WORKSPACE_DIR, offset, FILE_TIMES_RECORD)
-                logger.info(f"Workspace file times on offset {offset}ns ({moved} entries re-stamped)")
+                    # as they are once the workspace is this re-stamp's alone: a turn that waited for it with this one
+                    # may have re-stamped it already
+                    state = await asyncio.to_thread(file_times.applied, FILE_TIMES_RECORD)
+                    now = file_times.reading()
+                    if file_times.stale(state, now):
+                        offset, setting = (now.offset, now.setting) if now else (None, None)
+                        moved = await in_thread_to_its_end(file_times.restamp_to, WORKSPACE_DIR, offset,
+                                                           FILE_TIMES_RECORD, setting)
+                        logger.info(f"Workspace file times on offset {offset}ns ({moved} entries re-stamped)")
         except (file_times.WorkspaceError, OSError, ValueError) as exc:
             return f"The workspace's file times couldn't follow the env's clock: {exc}"
         if not clock_armed():
@@ -455,12 +467,30 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
         with contextlib.suppress(OSError, ValueError):
             pythons.append(launcher_command()[0])   # Hermes' own, which runs execute_code's scripts
         env = {name: value for name, value in os.environ.items() if not withheld(name)}
-        result = await in_thread_to_its_end(file_times.check, file_times.offset_now() or 0, pythons, env)
+        result = await in_thread_to_its_end(file_times.check, pythons, env)
         if result["ok"]:
             return ""
         logger.warning(f"File times check failed: {result}")
         return ("File times couldn't be set to the env's clock (" +
                 (", ".join(result.get("wrong") or []) or result.get("error") or "the check failed") + " wrong)")
+
+    @asynccontextmanager
+    async def _turn_workspace(self, tuned: bool):
+        """The workspace, shared with the turns of other contexts (_WorkspaceBarrier), for a turn: '' once it holds it,
+        else why the turn can't run, holding nothing. A tuned turn's files are put on the env's clock first
+        (_file_times), before the turn saves its attachments there, and found still on it once the turn holds the
+        workspace: a snapshot taken in between (whose save puts the workspace back on real time, and whose load leaves
+        it at offset 0) or a clock set in between has them put on it again, so the turn never starts on times
+        converted for something else. While the turn holds the workspace, nothing re-stamps it."""
+        while True:
+            if tuned and (refused := await self._file_times()):
+                yield refused
+                return
+            async with self._workspace.shared():
+                if tuned and await asyncio.to_thread(_file_times_stale):
+                    continue
+                yield ""
+                return
 
     async def run(self, request: TaskRequest[HermesConfig]) -> TaskResult:
         # The plugin's hook events, appended as Hermes writes them, are the turn's trajectory: readable while it runs,
@@ -469,11 +499,10 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
         request.trajectory.set_format(TRAJECTORY_FORMAT)
         prompt = "\n".join(part.text for part in request.parts if isinstance(part, TextPart) and part.text)
         context_id = request.context_id
-        if request.config.native_transports:
-            # Before the turn takes the workspace, so the attachments it saves there are on the clock as it is now.
-            if refused := await self._file_times():
+        async with contextlib.AsyncExitStack() as held:
+            if refused := await held.enter_async_context(self._turn_workspace(request.config.native_transports)):
                 return TaskResult.failure("file_times_error", refused, error_type="infra_error")
-        async with self._workspace.shared(), self._turn_lock(context_id):
+            await held.enter_async_context(self._turn_lock(context_id))
             # Read under the lock rather than from the request: a snapshot load that held it may have just bound this
             # context to a restored session.
             session_id = self.session_ref_for_context(context_id)
