@@ -26,8 +26,9 @@ DEBS = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/"
 UBUNTU = "public.ecr.aws/docker/library/ubuntu:24.04@sha256:24737cef17f4e22b1977df7d9a05e77c4e28b7da5b8911f8d8ccda136bf3573c"
 UV = "ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336"
 PROTOCOL = Path(__file__).resolve().parents[3] / "packages" / "agentenv-protocol"
-#: Tries of each download; a 5xx or a dropped connection is tried again after 5, 10 and 20 s.
+#: Tries of each download; a 5xx or a dropped connection is tried again after the wait, doubling each time.
 DOWNLOAD_TRIES = 4
+DOWNLOAD_FIRST_WAIT_SECONDS = 5
 
 #: (url, sha256, where it unpacks under base/sdk).
 ZIPS = [
@@ -215,7 +216,7 @@ def _download(url: str, sha256: str, folder: Path) -> Path:
         except (OSError, http.client.HTTPException) as e:
             if attempt == DOWNLOAD_TRIES - 1 or isinstance(e, urllib.error.HTTPError) and e.code < 500:
                 raise
-            time.sleep(5 * 2 ** attempt)
+            time.sleep(DOWNLOAD_FIRST_WAIT_SECONDS * 2 ** attempt)
     if got != sha256:
         part.unlink()
         raise RuntimeError(f"{url} has sha256 {got}, not the pinned {sha256}")
