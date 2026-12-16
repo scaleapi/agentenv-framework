@@ -365,6 +365,14 @@ class SplitAdvice(StrEnum):
     ABOUT_EVEN = "about_even"
 
 
+class NoSplitReason(StrEnum):
+    """Why a variance split wasn't given."""
+
+    TOO_FEW_TASKS = "too_few_tasks"
+    NO_REPEATED_RUNS = "no_repeated_runs"
+    NO_VARIANCE = "no_variance"
+
+
 _TASK_SIDE = frozenset({SplitAdvice.TASK_TO_TASK, SplitAdvice.NEARLY_ALL_TASK_TO_TASK})
 _NEARLY_ALL = frozenset({SplitAdvice.NEARLY_ALL_TASK_TO_TASK, SplitAdvice.NEARLY_ALL_RUN_TO_RUN})
 
@@ -386,25 +394,53 @@ class VarianceSplit:
     def sentence(self) -> str:
         """The advice in one wording: the larger side and its share to the nearest 5%, or that it splits about evenly,
         and both levers' narrowing."""
-        side = "task to task" if self.advice in _TASK_SIDE else "run to run"
-        if self.advice is SplitAdvice.ABOUT_EVEN:
-            lead = "The uncertainty splits about evenly between task to task and run to run."
-        elif self.advice in _NEARLY_ALL:
-            lead = f"Nearly all of the uncertainty is {side}."
-        else:
-            lead = f"About {_nearest(max(self.task_share, self.run_share) * 100, 5)}% of the uncertainty is {side}."
-        return (f"{lead} Doubling the tasks would narrow the interval by {_nearest(self.more_tasks * 100, 1)}%, "
+        return (f"{self._lead}. Doubling the tasks would narrow the 95% interval by {_nearest(self.more_tasks * 100, 1)}%, "
                 f"doubling the runs per task by {_nearest(self.more_runs * 100, 1)}%.")
 
+    def sentence_for(self, estimate: Estimate) -> str:
+        """The advice for ``estimate``, the mean or pass rate the split is of, with the half-width its 95% interval would
+        have with twice the tasks or twice the runs per task, in percentage points; ``sentence`` for an estimate with no
+        interval."""
+        if estimate.lo is None or estimate.hi is None:
+            return self.sentence
+        half = (estimate.hi - estimate.lo) * 50
+        return (f"{estimate.value:.0%} ± {half:.1f} (95% interval). {self._lead}: twice the tasks would make it about "
+                f"± {half * (1 - self.more_tasks):.1f}, twice the runs per task about ± {half * (1 - self.more_runs):.1f}.")
 
-def variance_split(values: PerTaskValues, of: SplitOf = SplitOf.MEAN) -> Optional[VarianceSplit]:
+    @property
+    def _lead(self) -> str:
+        side = "task to task" if self.advice in _TASK_SIDE else "run to run"
+        if self.advice is SplitAdvice.ABOUT_EVEN:
+            return "The uncertainty splits about evenly between task to task and run to run"
+        if self.advice in _NEARLY_ALL:
+            return f"Nearly all of the uncertainty is {side}"
+        return f"About {_nearest(max(self.task_share, self.run_share) * 100, 5)}% of the uncertainty is {side}"
+
+
+@dataclass(frozen=True)
+class NoSplit:
+    """Why a variance split wasn't given, over how many graded tasks, with what would give one."""
+
+    reason: NoSplitReason
+    tasks: int
+
+    @property
+    def sentence(self) -> str:
+        if self.reason is NoSplitReason.TOO_FEW_TASKS:
+            return f"Too few tasks to split the uncertainty ({self.tasks}; it needs {SPLIT_MIN_TASKS})."
+        if self.reason is NoSplitReason.NO_REPEATED_RUNS:
+            return "Run each task at least twice to see how much of the uncertainty is run to run."
+        return "Every run scored the same, so there's no uncertainty to split."
+
+
+def variance_split(values: PerTaskValues, of: SplitOf = SplitOf.MEAN) -> Union[VarianceSplit, NoSplit]:
     """How the uncertainty of the mean or the pass rate over ``values``' tasks splits, by the one-way decomposition
     Var(m_i) ~ sigma_b^2 + sigma_w^2 / n_i (Miller, section 3) and its moment estimator. The run-to-run part W is the
     mean over tasks of s_i^2 / n_i, each task with its own run variance, and a task with one graded run takes the
     pooled within-task variance of those with two or more. The task-to-task part is max(s_m^2 - W, 0), s_m^2 being
-    the variance of the task means. The advice names the larger side only from SPLIT_SIDE_SHARE. None below
-    SPLIT_MIN_TASKS graded tasks, when no task has two graded runs, and when there's no variance to split. pass@k and
-    pass^k per task aren't means of runs, so they get none."""
+    the variance of the task means. The advice names the larger side only from SPLIT_SIDE_SHARE. A NoSplit, with its
+    reason, below SPLIT_MIN_TASKS graded tasks, when no task has two graded runs, and when there's no variance to
+    split. pass@k and pass^k per task aren't means of runs, so they get none."""
     samples = [task.scores if of is SplitOf.MEAN else tuple(1.0 if passed else 0.0 for passed in task.passes)
                for task in values.tasks]
     for sample in samples:
@@ -412,14 +448,16 @@ def variance_split(values: PerTaskValues, of: SplitOf = SplitOf.MEAN) -> Optiona
             if not isfinite(x) or not 0.0 <= x <= 1.0:
                 raise ValueError(f"values must be finite and in [0, 1], got {x!r}")
     repeated = [sample for sample in samples if len(sample) >= 2]
-    if len(samples) < SPLIT_MIN_TASKS or not repeated:
-        return None
+    if len(samples) < SPLIT_MIN_TASKS:
+        return NoSplit(NoSplitReason.TOO_FEW_TASKS, len(samples))
+    if not repeated:
+        return NoSplit(NoSplitReason.NO_REPEATED_RUNS, len(samples))
     pooled = fsum((len(sample) - 1) * _variance(sample) for sample in repeated) / fsum(len(s) - 1 for s in repeated)
     within = fsum((_variance(sample) if len(sample) >= 2 else pooled) / len(sample) for sample in samples) / len(samples)
     between = _variance([fsum(sample) / len(sample) for sample in samples]) - within
     task_part = max(between, 0.0)
     if task_part + within <= _NO_VARIANCE:
-        return None
+        return NoSplit(NoSplitReason.NO_VARIANCE, len(samples))
     task_share = task_part / (task_part + within)
     run_share = 1.0 - task_share
     clamped = between <= 0.0

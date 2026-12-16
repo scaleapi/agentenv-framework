@@ -28,11 +28,20 @@ def nearest(percent, step):
     return math.floor(Fraction(percent) / step + Fraction(1, 2)) * step
 
 
+def no_split(reason, tasks):
+    sentences = {"too_few_tasks": f"Too few tasks to split the uncertainty ({tasks}; it needs {MIN_TASKS}).",
+                 "no_repeated_runs": "Run each task at least twice to see how much of the uncertainty is run to run.",
+                 "no_variance": "Every run scored the same, so there's no uncertainty to split."}
+    return {"no_split": reason, "tasks": tasks, "sentence": sentences[reason]}
+
+
 def split(samples):
-    """The split by its definition, or None where the rule gives none."""
+    """The split by its definition, or why the rule gives none."""
     repeated = [s for s in samples if len(s) >= 2]
-    if len(samples) < MIN_TASKS or not repeated:
-        return None
+    if len(samples) < MIN_TASKS:
+        return no_split("too_few_tasks", len(samples))
+    if not repeated:
+        return no_split("no_repeated_runs", len(samples))
     pooled = sum(((len(s) - 1) * variance(s) for s in repeated), Fraction(0)) / sum(len(s) - 1 for s in repeated)
     within = sum(((variance(s) if len(s) >= 2 else pooled) / len(s) for s in samples), Fraction(0)) / len(samples)
     means = [sum(s, Fraction(0)) / len(s) for s in samples]
@@ -44,7 +53,7 @@ def split(samples):
         assert between == (ms_between - ms_within) / n, "the definition and ANOVA's moment estimator disagree"
     task_part = max(between, Fraction(0))
     if task_part + within == 0:
-        return None
+        return no_split("no_variance", len(samples))
     task_share = task_part / (task_part + within)
     run_share = 1 - task_share
     clamped = between <= 0
@@ -59,7 +68,7 @@ def split(samples):
     else:
         advice, lead = "about_even", "The uncertainty splits about evenly between task to task and run to run."
     more_runs = 1 - math.sqrt(1 - float(run_share) / 2)
-    sentence = (f"{lead} Doubling the tasks would narrow the interval by {nearest((1 - 1 / math.sqrt(2)) * 100, 1)}%, "
+    sentence = (f"{lead} Doubling the tasks would narrow the 95% interval by {nearest((1 - 1 / math.sqrt(2)) * 100, 1)}%, "
                 f"doubling the runs per task by {nearest(more_runs * 100, 1)}%.")
     return {"task_share": float(task_share), "clamped": clamped, "advice": advice, "sentence": sentence}
 
@@ -89,10 +98,12 @@ def main():
     cases += [case(rng, tasks, lambda: rng.randint(1, 6), 4, of="pass_rate") for tasks in (20, 30, 50)]
     cases += [case(rng, tasks, 4, 8, centre=10) for tasks in (20, 25, 30, 35, 40, 45, 50, 55)]
     cases += [case(rng, 19, 3, 3), case(rng, 30, 1, 3), {"of": "mean", "denominator": DENOMINATOR,
-                                                         "samples": [[20, 20]] * 25, "split": None}]
-    kinds = {c["split"]["advice"] if c["split"] else None for c in cases}
-    assert {None, "task_to_task", "run_to_run", "nearly_all_run_to_run", "about_even"} <= kinds, kinds
-    assert any(c["split"] and c["split"]["clamped"] for c in cases)
+                                                         "samples": [[20, 20]] * 25,
+                                                         "split": no_split("no_variance", 25)}]
+    kinds = {c["split"].get("advice") or c["split"]["no_split"] for c in cases}
+    assert {"too_few_tasks", "no_repeated_runs", "no_variance", "task_to_task", "run_to_run", "nearly_all_run_to_run",
+            "about_even"} <= kinds, kinds
+    assert any(c["split"].get("clamped") for c in cases)
     OUT.write_text(json.dumps({"cases": cases}, separators=(",", ":")) + "\n")
     print(f"wrote {len(cases)} cases to {OUT}: {sorted(map(str, kinds))}")
 
