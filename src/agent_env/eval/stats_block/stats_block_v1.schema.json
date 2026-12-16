@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "agent-env stats block, stats version 1",
-  "description": "An eval's results by stats version 1's rules (agent_env.eval.block.stats_block). Every interval is its bounds, lo and hi, never a half-width: Wilson intervals and t intervals cut at 0 or 1 aren't even about their value. An estimate with no graded task is null.",
+  "description": "An eval's results by stats version 1's rules (agent_env.eval.stats_block.block.stats_block). Every interval is its bounds, lo and hi, never a half-width: Wilson intervals and t intervals cut at 0 or 1 aren't even about their value. An estimate with no graded task is null.",
   "type": "object",
   "additionalProperties": false,
   "required": [

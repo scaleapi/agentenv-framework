@@ -1,4 +1,4 @@
-"""An eval's stats block (eval.block.stats_block), its schema and its text (eval.render.render_stats)."""
+"""An eval's stats block (eval.stats_block.block.stats_block), its schema and its text (eval.stats_block.render)."""
 import json
 import math
 import os
@@ -9,9 +9,9 @@ import sys
 import jsonschema
 import pytest
 
-from agent_env.eval import block as block_module
+from agent_env.eval.stats_block import block as block_module
 from agent_env.eval import stats as stats_module
-from agent_env.eval.block import (
+from agent_env.eval.stats_block.block import (
     DECIMALS,
     PER_TASK,
     SCHEMA,
@@ -20,7 +20,7 @@ from agent_env.eval.block import (
     stats_block,
 )
 from agent_env.eval.headline import HeadlineReason, TaskGrades
-from agent_env.eval.render import render_stats
+from agent_env.eval.stats_block.render import render_stats
 from agent_env.eval.stats import (
     STATS_VERSION,
     Basis,
@@ -36,7 +36,7 @@ from agent_env.eval.stats import (
     per_task_values,
 )
 from agent_env.utils.canonical import canonical_json
-from tst.unit.eval.golden.fixtures import NAMES, block_path, load, text_path
+from tst.unit.eval.stats_block.golden.fixtures import NAMES, block_path, load, text_path
 
 VALIDATOR = jsonschema.Draft202012Validator(json.loads(SCHEMA.read_text()))
 
@@ -85,8 +85,8 @@ def test_the_same_runs_in_any_order_give_the_same_bytes():
 
 def test_processes_with_different_string_hashing_give_the_same_bytes():
     """A stored block is rebuilt in another process, where sets of task ids iterate in another order."""
-    script = ("import sys\nfrom agent_env.eval.block import stats_block\n"
-              "from tst.unit.eval.golden.fixtures import NAMES, load\n"
+    script = ("import sys\nfrom agent_env.eval.stats_block.block import stats_block\n"
+              "from tst.unit.eval.stats_block.golden.fixtures import NAMES, load\n"
               "sys.stdout.buffer.write(b'\\n'.join(stats_block(*load(name)).to_json() for name in NAMES))\n")
     outputs = {subprocess.run([sys.executable, "-c", script], check=True, capture_output=True,
                               env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in ("1", "2", "3")}
@@ -178,9 +178,9 @@ def test_building_and_rendering_a_block_loads_no_judge_verifier_agent_or_environ
     """No such call can happen when none of their modules is even imported."""
     script = (
         "import json, sys\n"
-        "from agent_env.eval.block import stats_block\n"
-        "from agent_env.eval.render import render_stats\n"
-        "from tst.unit.eval.golden.fixtures import load\n"
+        "from agent_env.eval.stats_block.block import stats_block\n"
+        "from agent_env.eval.stats_block.render import render_stats\n"
+        "from tst.unit.eval.stats_block.golden.fixtures import load\n"
         "render_stats(stats_block(*load('instance_a')).to_dict())\n"
         "print(json.dumps(sorted(sys.modules)))\n")
     loaded = json.loads(subprocess.run([sys.executable, "-c", script], check=True, capture_output=True,

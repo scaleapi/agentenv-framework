@@ -2,9 +2,9 @@
 version rebuilds it from the stored runs with no judge, verifier or agent call. Its JSON is `stats_block_v1.schema.json`.
 Standard library only.
 
-The block is built by the stats modules as they are, and the golden fixtures under tst/unit/eval/golden pin version 1's
-output: a change that moves them is a new STATS_VERSION, which keeps a frozen copy of what version 1 read so a stored v1
-block can still be rebuilt as it was."""
+The block is built by the stats modules as they are, and the golden fixtures under tst/unit/eval/stats_block/golden pin
+version 1's output: a change that moves them is a new STATS_VERSION, which keeps a frozen copy of what version 1 read so
+a stored v1 block can still be rebuilt as it was."""
 
 from __future__ import annotations
 

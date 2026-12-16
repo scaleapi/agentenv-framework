@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from agent_env.eval.block import StatsOptions
+from agent_env.eval.stats_block.block import StatsOptions
 from agent_env.eval.headline import TaskGrades
 from agent_env.eval.stats import GradeStatus, GradeValue, RunState, RunValue
 

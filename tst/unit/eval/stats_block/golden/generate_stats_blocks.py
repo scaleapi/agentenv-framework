@@ -2,18 +2,18 @@
 them and its rendered text. Run this only to change a fixture, from the repository root, and review the diff: a block
 that changes without a new STATS_VERSION is a bug.
 
-    python -m tst.unit.eval.golden.generate_stats_blocks
+    python -m tst.unit.eval.stats_block.golden.generate_stats_blocks
 """
 
 import itertools
 import json
 import random
 
-from agent_env.eval.block import StatsOptions, stats_block
+from agent_env.eval.stats_block.block import StatsOptions, stats_block
 from agent_env.eval.headline import TaskGrades
-from agent_env.eval.render import render_stats
+from agent_env.eval.stats_block.render import render_stats
 from agent_env.eval.stats import GradeStatus, GradeValue, RunState, RunValue
-from tst.unit.eval.golden.fixtures import NAMES, block_path, dump, load, text_path
+from tst.unit.eval.stats_block.golden.fixtures import NAMES, block_path, dump, load, text_path
 
 SOLVER_AND_JUDGE = {"solver": "claude-opus-5-5", "judge": "claude-sonnet-5-5"}
 VERBS = ("reply", "forward", "archive", "schedule", "label", "summarize", "draft", "flag", "search", "merge")

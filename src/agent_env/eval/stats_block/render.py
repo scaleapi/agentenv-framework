@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from agent_env.eval.block import PER_TASK
+from agent_env.eval.stats_block.block import PER_TASK
 from agent_env.eval.headline import TaskHeadline
 from agent_env.eval.stats import Basis, NoSplit, NoSplitReason, SplitAdvice, SplitOf, VarianceSplit
 

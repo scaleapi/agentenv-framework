@@ -62,8 +62,9 @@ USED = (
     "agent_env.runner.store.list_runs", "agent_env.runner.store.count_runs", "agent_env.runner.store.active_runs",
     "agent_env.runner.store.set_running", "agent_env.runner.store.mark_terminal",
     # What a service that shows an eval's results builds, stores, checks and prints the stats block with.
-    "agent_env.eval.block.stats_block", "agent_env.eval.block.StatsBlock", "agent_env.eval.block.StatsOptions",
-    "agent_env.eval.block.is_current", "agent_env.eval.render.render_stats", "agent_env.eval.stats.STATS_VERSION",
+    "agent_env.eval.stats_block.block.stats_block", "agent_env.eval.stats_block.block.StatsBlock",
+    "agent_env.eval.stats_block.block.StatsOptions", "agent_env.eval.stats_block.block.is_current",
+    "agent_env.eval.stats_block.render.render_stats", "agent_env.eval.stats.STATS_VERSION",
     "agent_env.eval.stats.RunValue", "agent_env.eval.stats.RunState", "agent_env.eval.stats.GradeValue",
     "agent_env.eval.stats.GradeStatus", "agent_env.eval.headline.TaskGrades",
     # What a verifier step returns, scores its rows with and writes.
