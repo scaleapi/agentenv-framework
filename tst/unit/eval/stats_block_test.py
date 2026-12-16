@@ -239,3 +239,15 @@ def test_the_schema_is_a_valid_2020_12_schema_beside_the_module_and_the_label_na
     jsonschema.Draft202012Validator.check_schema(json.loads(SCHEMA.read_text()))
     assert SCHEMA.parent == block_module.SCHEMA.parent and SCHEMA.name == "stats_block_v1.schema.json"
     assert STATS_LABEL == "stats v1, tasks independent"
+
+
+def test_the_text_shows_as_many_of_the_lowest_tasks_as_asked_and_none_for_zero():
+    record = json.loads(block_path("budget_stopped").read_text())
+    title = "Tasks, lowest first"
+    assert not any(line.startswith(title) for line in render_stats(record, lowest=0))
+    lines = render_stats(record, lowest=2)
+    table = lines[next(i for i, line in enumerate(lines) if line.startswith(title)):]
+    assert [line.split()[0] for line in table[1:]] == ["b-07", "b-02", "..."] and table[-1].endswith("(8 more)")
+    assert render_stats(record, lowest=99)[-1].split()[0] == "b-10" and "more)" not in render_stats(record, lowest=99)[-1]
+    with pytest.raises(ValueError, match="lowest must be 0 or more, got -1"):
+        render_stats(record, lowest=-1)

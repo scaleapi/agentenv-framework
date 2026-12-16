@@ -9,7 +9,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from agent_env.eval.block import PER_TASK
 from agent_env.eval.headline import HEADLINE
-from agent_env.eval.stats import NoSplit, NoSplitReason, SplitAdvice, SplitOf, VarianceSplit
+from agent_env.eval.stats import Basis, NoSplit, NoSplitReason, SplitAdvice, SplitOf, VarianceSplit
 
 LOWEST = 5
 NAMED = 5
@@ -17,10 +17,12 @@ TASKS_TITLE = "Tasks, lowest first"
 
 
 def render_stats(block: Mapping[str, Any], *, lowest: int = LOWEST) -> list[str]:
-    """The block's lines, the `lowest` tasks by headline mean among them."""
+    """The block's lines, the `lowest` tasks by headline mean among them; 0 leaves the tasks out."""
+    if lowest < 0:
+        raise ValueError(f"lowest must be 0 or more, got {lowest!r}")
     lines = _headline(block) if block["headline"]["single"] else _grades(block)
     lines += ["", _runs(block["runs"]), _coverage(block), *_without(block["coverage"]["without_headline"])]
-    if block["per_task"]:
+    if block["per_task"] and lowest:
         lines += ["", *_tasks(block["per_task"], lowest)]
     return lines
 
@@ -108,7 +110,7 @@ def _estimate_line(label: str, estimate: Mapping[str, Any]) -> str:
         interval = "a single value, no interval"
     else:
         interval = f"95% CI {estimate['lo']:.2f}–{estimate['hi']:.2f}" + (
-            ", run to run" if estimate["basis"] == "runs" else "")
+            ", run to run" if estimate["basis"] == Basis.RUNS else "")
     return f"  {label:<11} {estimate['value']:.2f}   {interval}"
 
 
@@ -121,7 +123,7 @@ def _bounds(estimate: Optional[Mapping[str, Any]]) -> str:
         return "—"
     if estimate["lo"] is None:
         return "no interval"
-    return f"{estimate['lo']:.2f}–{estimate['hi']:.2f}" + (" over runs" if estimate["basis"] == "runs" else "")
+    return f"{estimate['lo']:.2f}–{estimate['hi']:.2f}" + (" over runs" if estimate["basis"] == Basis.RUNS else "")
 
 
 def _split(split: Mapping[str, Any]) -> VarianceSplit | NoSplit:
