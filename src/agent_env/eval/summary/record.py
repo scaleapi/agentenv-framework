@@ -17,7 +17,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from agent_env.eval.headline import TaskGrades
 from agent_env.eval.instance import EvalInstance, Slot, utc_timestamp
-from agent_env.eval.stats import TaskKey
+from agent_env.eval.stats import RunValue, TaskKey
 from agent_env.eval.stats_block.block import StatsBlock, StatsOptions, stats_block
 from agent_env.eval.summary.adapter import run_value
 from agent_env.task.usage.summary import UsageSummary, summarize as summarize_usage
@@ -31,13 +31,16 @@ _TIME_PLACES = 3
 @dataclass(frozen=True)
 class EvalSummary:
     """An eval instance's rollup when `computed_at` was: how many slots stood in each state, how many ended attempts
-    each result rules version decided, R5's stats block over the slots' last attempts, the time from the instance's
-    creation to its last result, and the usage of every attempt, retried ones included (E13's split)."""
+    each result rules version decided, who ran (`agents`, and `models` by role, over every slot's last attempt, with
+    or without a headline), R5's stats block over the slots' last attempts, the time from the instance's creation to
+    its last result, and the usage of every attempt, retried ones included (E13's split)."""
 
     computed_at: str
     status: str
     slots: Mapping[str, int]
     result_rules: Mapping[str, int]
+    agents: tuple[str, ...]
+    models: Mapping[str, tuple[str, ...]]
     stats: StatsBlock
     wall_time_s: Optional[float]
     usage: Optional[UsageSummary]
@@ -45,7 +48,9 @@ class EvalSummary:
     def to_dict(self) -> dict[str, Any]:
         """The whole summary, its per-task lists included: what `eval run` prints and `eval show` rebuilds."""
         return {"summary_version": SUMMARY_VERSION, "computed_at": self.computed_at, "status": self.status,
-                "slots": dict(self.slots), "result_rules": dict(self.result_rules), "stats": self.stats.to_dict(),
+                "slots": dict(self.slots), "result_rules": dict(self.result_rules),
+                "ran": {"agents": list(self.agents), "models": {role: list(names) for role, names in self.models.items()}},
+                "stats": self.stats.to_dict(),
                 "lists": LISTS_HERE, "wall_time_s": self.wall_time_s,
                 "usage": self.usage.to_dict(attempts=False) if self.usage else None}
 
@@ -83,10 +88,21 @@ def summarize(instance: EvalInstance, slots: Sequence[Slot], tasks: Sequence[Tas
         status=str(instance.status),
         slots=dict(sorted(Counter(str(slot.state) for slot in ordered).items())),
         result_rules=dict(sorted(Counter(str(result.get("result_rules_version")) for result in ended).items())),
+        agents=tuple(sorted({run.agent for run in runs if run.agent})),
+        models=_models(runs),
         stats=stats_block(runs, tasks, options),
         wall_time_s=_wall_time(instance.created_at, ended),
         usage=summarize_usage(usage),
     )
+
+
+def _models(runs: Sequence[RunValue]) -> dict[str, tuple[str, ...]]:
+    """Every model each role ran on across the runs, by role."""
+    by_role: dict[str, set[str]] = {}
+    for run in runs:
+        for role, names in run.models.items():
+            by_role.setdefault(role, set()).update(name for name in names.split(", ") if name)
+    return {role: tuple(sorted(names)) for role, names in sorted(by_role.items())}
 
 
 def _wall_time(created_at: str, results: Sequence[Mapping[str, Any]]) -> Optional[float]:

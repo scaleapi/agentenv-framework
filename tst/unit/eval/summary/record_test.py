@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import jsonschema
 import pytest
 
+from agent_env.cli.eval.summary_output import render_summary
 from agent_env.eval.headline import TaskGrades
 from agent_env.eval.instance import EvalInstanceStatus, SlotState
 from agent_env.eval.stats_block.block import SCHEMA, StatsOptions, stats_block
@@ -122,3 +123,19 @@ def test_the_stored_record_stays_bounded_however_many_tasks_the_eval_has():
     summary = summarize(instance(k=1), slots, plan, now=NOW)
     full, stored = json.dumps(summary.to_dict()), json.dumps(summary.stored())
     assert len(full) > 400_000 > 20 * len(stored)
+
+
+def test_who_ran_is_named_with_or_without_a_headline():
+    """The breakdowns follow the headline, so a multi-reward eval has none; the summary names who ran itself."""
+    plan = [TaskGrades("a", 1, {"check": True, "style": True}), TaskGrades("b", 1, {"check": True, "style": True})]
+    both = {"check": grade(1.0), "style": grade(0.5)}
+    slots = [slot("a", 1, 1, (SlotState.GRADED, result("graded", grades=both))),
+             slot("b", 1, 1, (SlotState.GRADED, result("graded", grades=both)))]
+    ledgers = {"inst-a-1-1": [usage("solver", "opus", 0.1), usage("judge", "sonnet", 0.01)],
+               "inst-b-1-1": [usage("solver", "gpt", 0.1)]}
+    record = summarize(instance(k=1), slots, plan, agents={("a", 1): "pi", ("b", 1): "codex"}, ledgers=ledgers,
+                       now=NOW).to_dict()
+    assert not record["stats"]["headline"]["single"] and record["stats"]["breakdowns"]["agent"] == []
+    assert record["ran"] == {"agents": ["codex", "pi"], "models": {"judge": ["sonnet"], "solver": ["gpt", "opus"]}}
+    assert render_summary(instance(k=1), record)[1] == (
+        "agent codex, pi on gpt, opus · judge sonnet · stats v1, tasks independent · result rules 1")

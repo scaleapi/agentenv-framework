@@ -49,10 +49,10 @@ def _standing(instance: EvalInstance, summary: Mapping[str, Any]) -> str:
 
 
 def _ran(summary: Mapping[str, Any]) -> str:
-    """Who and what ran, as the breakdowns name them, then the rules the numbers follow."""
-    breakdowns = summary["stats"]["breakdowns"]
-    agents = _named(breakdowns["agent"])
-    solver, judge = _named(breakdowns["model"]["solver"]), _named(breakdowns["model"]["judge"])
+    """Who and what ran, over every slot's last attempt, then the rules the numbers follow."""
+    ran = summary["ran"]
+    agents = _named(ran["agents"])
+    solver, judge = _named(ran["models"].get("solver", [])), _named(ran["models"].get("judge", []))
     parts = []
     if agents or solver:
         parts.append(" ".join(filter(None, [f"agent {agents}" if agents else "solver", f"on {solver}" if solver else ""])))
@@ -63,8 +63,7 @@ def _ran(summary: Mapping[str, Any]) -> str:
     return " · ".join(parts)
 
 
-def _named(groups: list[Mapping[str, Any]]) -> Optional[str]:
-    names = [group["value"] for group in groups if group["value"]]
+def _named(names: list[str]) -> Optional[str]:
     return ", ".join(names) if names else None
 
 
