@@ -20,7 +20,7 @@ from agent_env.providers.env_state import LocalPostgresStateProvider
 
 pytestmark = [pytest.mark.integration]
 
-_PG_IMAGE = "postgres:16-alpine"
+_PG_IMAGE = "mirror.gcr.io/library/postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea"
 _PG_PASSWORD = "test"
 
 
