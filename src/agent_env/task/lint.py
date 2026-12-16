@@ -16,13 +16,18 @@ from agent_env.store.ids import is_local_id
 from agent_env.task.task import Task, _ancestor_ids, _dependency_ids
 from agent_env.task_step.registry import get_task_step_registry
 from agent_env.task_step.task_step import StepRole, TaskStep, attach_base_fields
-from agent_env.task_step.task_steps.prompt_agent import solver_agents
+from agent_env.task_step.task_steps.install_agent import InstallAgentTaskStep
+from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
+from agent_env.task_step.task_steps.prompt_agent import agent_name_of, is_prompt_step, solver_agents
 from agent_env.task_step.task_steps.verifiers.aggregate_verifiers import (
     POOLED,
     AggregateVerifiersTaskStep,
     legacy_entry_writers,
 )
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep
+from agent_env.task_step.task_steps.verifiers.run_container_unit_tests_verifier import (
+    RunContainerUnitTestsVerifierTaskStep,
+)
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator
 from agent_env.task_step.task_steps.verifiers.verifier import VerifierTaskStep
 
@@ -63,6 +68,7 @@ def lint(task: Task, step_dicts: Sequence[Mapping[str, Any]] | None = None, *, c
         *_headlines(task),
         *_aggregate_sources(task.steps),
         *_judge_as_solver(task.steps),
+        *_visible_tests(task.steps),
         *_lopsided(task.steps),
         *(_unpinned(task.steps) if unpinned else ()),
         *_coverage(task),
@@ -300,6 +306,55 @@ def _judge_as_solver(steps: Sequence[TaskStep]) -> Iterator[Finding]:
                       f"its judge runs in {judge.agent_name!r}, the agent under test, so the solver grades its own work; "
                       "for a judge of its own, deploy a judge agent, load the files it grades into it (load_artifact "
                       "with artifact_from_step_id) and name it in agent_name", judge.id)
+
+
+def _visible_tests(steps: Sequence[TaskStep]) -> Iterator[Finding]:
+    """Warnings for a container verifier whose tests an agent can read or edit before it grades. An agent reaches the
+    container when ``install_agent`` put it there, or on the sandbox's host, which reaches every container there.
+    Without ``hidden_tests``, the tests are in the image or loaded early, unless a load into the container runs between
+    the agent's last turn and the verifier. With them, they load early when the verifier doesn't run after every turn,
+    or when a load of the same artifact puts it where the agent can read it before its last turn."""
+    deps = _dependency_ids(list(steps))
+    loads = [step for step in steps if isinstance(step, LoadArtifactTaskStep)]
+    for verifier in steps:
+        if not isinstance(verifier, RunContainerUnitTestsVerifierTaskStep) or verifier.container_name is None:
+            continue
+        sandbox, container = verifier.sandbox_name, verifier.container_name
+        before_grading = _ancestor_ids(verifier.id, deps)
+        reaching = {step.agent_name: step.container_name is not None for step in steps
+                    if isinstance(step, InstallAgentTaskStep) and step.sandbox_name == sandbox
+                    and step.container_name in (None, container)}
+        for agent, in_container in reaching.items():
+            turns = {step.id for step in steps if is_prompt_step(step) and agent_name_of(step) == agent}
+            after_turns = {load.id for load in loads if turns <= _ancestor_ids(load.id, deps)}
+            into = {load.id for load in loads
+                    if (load.sandbox_name, load.container_name) == (sandbox, container)
+                    or (in_container and load.agent_name == agent)}
+            where = (f"container {container!r}, which agent {agent!r} works in" if in_container else
+                     f"container {container!r}, which agent {agent!r} reaches from the host of sandbox {sandbox!r}")
+            if verifier.hidden_tests is None:
+                if not into & after_turns & before_grading:
+                    yield Finding(Severity.WARNING, "visible-tests",
+                                  f"its tests run in {where}, and it names no hidden_tests: unless its command needs no "
+                                  f"files, they're in the image or put there before the last turn of {agent!r}, which "
+                                  "can read or edit them before grading; name them in hidden_tests, which loads them "
+                                  "only when it grades", verifier.id)
+                continue
+            if not turns <= before_grading:
+                yield Finding(Severity.WARNING, "visible-tests",
+                              f"its hidden_tests load into {where}, but it doesn't run after the last turn of {agent!r}, "
+                              "which can read or edit them in a turn after they load; have it depend on that turn",
+                              verifier.id)
+            readable = into | {load.id for load in loads if load.agent_name == agent or (
+                not in_container and load.sandbox_name == sandbox and load.container_name is None)}
+            same_tests = {load.id for load in loads
+                          if any(ref.get("id") == verifier.hidden_tests["id"] for ref in load.artifacts)}
+            for load in loads:
+                if load.id in (readable & same_tests) - after_turns:
+                    yield Finding(Severity.WARNING, "visible-tests",
+                                  f"load_artifact {load.id!r} puts {verifier.hidden_tests['id']!r}, its hidden_tests, "
+                                  f"where agent {agent!r} can read or edit them before its last turn; leave that load "
+                                  "out, since hidden_tests loads them when it grades", verifier.id)
 
 
 def _lopsided(steps: Sequence[TaskStep]) -> Iterator[Finding]:

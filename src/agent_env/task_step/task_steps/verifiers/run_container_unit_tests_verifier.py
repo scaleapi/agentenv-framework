@@ -28,6 +28,12 @@ tests, a ``.json`` one a number or a map of numbers (a row per key, the grade th
 finite. With ``on_invalid_reward`` ``zero``, the default, an unusable reward grades 0 and one outside 0 to 1 is
 clamped, as ``reward_path`` does; with ``fail``, either, or a timeout, fails the grade, as Harbor's ``verifier_failed``
 does, without raising, since the failed grade decides the run.
+
+``hidden_tests`` names a file or folder artifact, ``{"id": ..., "version": ..., "path": ...}``, loaded into the container
+at ``path`` only when the verifier runs, after the agent's turns, before the setup commands: as root, over whatever is
+there, its ``.sh`` files made executable, as Harbor's upload of a task's tests does. The output records what it loaded.
+A process the agent left running, or a file it left at ``path``, can still meet the tests; a grading container of the
+task's own, which the verifier names instead of the agent's, keeps both out.
 """
 
 from __future__ import annotations
@@ -47,6 +53,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Optional
 
+from agent_env.artifact import Artifact, FileArtifact, FileArtifactUniverse
 from agent_env.config import ConfigError, get_config
 from agent_env.config.model import MODEL_HEADERS_ENV, api_root, no_key_for
 from agent_env.entity.refs import EntityRef
@@ -60,6 +67,7 @@ from agent_env.providers.sandbox_providers.sandbox_provider import (
 from agent_env.store.ids import derive_id, is_local_id, key_segment, validate_local_id
 from agent_env.task_step.context import StepContextError, TaskStepContext, dual_keyed
 from agent_env.task_step.task_step import TaskStepDependency
+from agent_env.task_step.task_steps.load_artifact import _load_universe_onto_vm
 from agent_env.task_step.task_steps.run_code import _DriverTarget
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator
 from agent_env.task_step.task_steps.verifiers.verifier import OVERRIDDEN_SETTING, Verification, VerifierTaskStep
@@ -121,7 +129,7 @@ class RewardFile:
 
 class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
     type: ClassVar[str] = "run_container_unit_tests_verifier"
-    entity_refs = (EntityRef.env("env_id"),)
+    entity_refs = (EntityRef.env("env_id"), EntityRef.artifact("hidden_tests.id", version_field="version"))
 
     def __init__(
         self,
@@ -141,6 +149,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         reward_path: Optional[str] = None,
         reward_paths: Optional[list[str]] = None,
         on_invalid_reward: Optional[str] = None,
+        hidden_tests: Optional[dict[str, Any]] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
         score_aggregator: Optional[ScoreAggregator | str] = None,
@@ -169,6 +178,14 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             if on_invalid_reward not in ON_INVALID_REWARD:
                 raise ValueError(f"run_container_unit_tests_verifier '{id}': on_invalid_reward is one of "
                                  f"{', '.join(ON_INVALID_REWARD)}, not {on_invalid_reward!r}")
+        if hidden_tests is not None:
+            if env_id is not None:
+                raise ValueError(f"run_container_unit_tests_verifier '{id}': hidden_tests load into a container; set "
+                                 "sandbox_name and container_name, not env_id")
+            if not _hidden_tests_ok(hidden_tests):
+                raise ValueError(f"run_container_unit_tests_verifier '{id}': hidden_tests is {{\"id\": <artifact id>, "
+                                 f"\"version\": <n>, \"path\": <absolute folder>}}, the version optional, not "
+                                 f"{hidden_tests!r}")
         self.sandbox_name = sandbox_name
         self.container_name = container_name
         self.env_id = env_id
@@ -192,6 +209,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             self.result_paths.append(reward_path)
         self.reward_paths = list(reward_paths) if reward_paths is not None else None
         self.on_invalid_reward = on_invalid_reward or "zero"
+        self.hidden_tests = dict(hidden_tests) if hidden_tests is not None else None
         if env_id is not None and (absolute := [path for path in [*self.result_paths, *(self.reward_paths or [])]
                                                 if posixpath.isabs(path)]):
             raise ValueError(f"run_container_unit_tests_verifier '{id}': result paths in env '{env_id}' are relative "
@@ -246,6 +264,8 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         if self.reward_paths is not None:  # only beside them, so a task without them keeps its document and settings
             base["reward_paths"] = self.reward_paths
             base["on_invalid_reward"] = self.on_invalid_reward
+        if self.hidden_tests is not None:
+            base["hidden_tests"] = self.hidden_tests
         return base
 
     @classmethod
@@ -264,6 +284,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             reward_path=data.get("reward_path"),
             reward_paths=data.get("reward_paths"),
             on_invalid_reward=data.get("on_invalid_reward"),
+            hidden_tests=data.get("hidden_tests"),
         )
 
     def verifier_settings(self, context: TaskStepContext) -> dict[str, Any]:
@@ -341,12 +362,14 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         config = get_config()
         command, extra_env = self._resolve_command(context)
         user_overrides = context.metadata.get("user_overrides") or {}
+        hidden_tests = None
         if self.env_id is not None:
             target = self._computer(context)
             target.env = self._merged_env(config, target.deployed.sandbox_type, extra_env, user_overrides)
             exit_code, stdout, stderr, extracted_files, reward_file = await self._run_in_computer(target, command)
         else:
             sandbox = await self._container_sandbox(context)
+            hidden_tests = await self._load_hidden_tests(sandbox) if self.hidden_tests is not None else None
             merged_env = self._merged_env(config, sandbox.type, extra_env, user_overrides)
             exit_code, stdout, stderr, extracted_files, reward_file = await self._run_in_container(
                 sandbox, merged_env, command)
@@ -403,6 +426,8 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             "stderr_head": stderr[:_OUTPUT_PREVIEW_CHARS],
             "extracted_files": extracted_files,
         }
+        if hidden_tests is not None:
+            output["hidden_tests"] = hidden_tests
         if reward_file is not None:
             return self._graded_by_reward_paths(reward_file, exit_code, timed_out, output)
 
@@ -574,6 +599,39 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             build_sandbox_provider(ds.sandbox_type) if ds.sandbox_type else get_sandbox_provider()
         )
         return await provider.get_sandbox(ds.sandbox_id)
+
+    async def _load_hidden_tests(self, sandbox) -> dict[str, Any]:
+        """``hidden_tests``' files loaded into the container at its path as root, over what is there, each ``.sh`` one
+        made executable as Harbor makes its test script, on the stage, so no command grows with the folder; the
+        artifact, the path and the files, as the output records them. A load that fails names the tests, container and
+        path."""
+        try:
+            artifact = await asyncio.to_thread(Artifact.get, self.hidden_tests["id"], self.hidden_tests.get("version"))
+        except Exception as e:
+            raise RuntimeError(f"hidden_tests '{self.hidden_tests['id']}' couldn't be read: {e}") from e
+        if not isinstance(artifact, (FileArtifact, FileArtifactUniverse)):
+            raise RuntimeError(f"hidden_tests names {artifact.type} artifact '{artifact.id}'; it takes a file or a "
+                               "file_artifact_universe, a folder of files")
+        path, container = self.hidden_tests["path"], sandbox.scoped_name(self.container_name)
+        in_container = f"docker exec -u 0 -w / {shlex.quote(container)}"
+        stage = f"/tmp/_hidden_tests_{uuid.uuid4().hex[:12]}"
+        logger.info(f"[{self.verifier_id}] loading hidden tests '{artifact.id}' v{artifact.version} into container "
+                    f"'{self.container_name}' at {path}")
+        try:
+            files = await _load_universe_onto_vm(sandbox, artifact, stage)
+            await sandbox.exec_script(f"find {shlex.quote(stage)} -type f -iname '*.sh' -exec chmod +x -- {{}} +")
+            await sandbox.exec_script(f"{in_container} mkdir -p -- {shlex.quote(path)}")
+            await sandbox.docker_cp(f"{stage}/.", f"{container}:{path}")
+        except Exception as e:
+            raise RuntimeError(f"hidden_tests '{artifact.id}' v{artifact.version} couldn't load into container "
+                               f"'{self.container_name}' at {path}: {e}") from e
+        finally:
+            try:
+                await sandbox.exec_script(f"rm -rf -- {shlex.quote(stage)}")
+            except Exception as e:  # the load's own error is the one to report
+                logger.warning(f"[{self.verifier_id}] couldn't remove the hidden tests staged at {stage} on the "
+                               f"sandbox's host (ignored): {e}")
+        return {"id": artifact.id, "version": artifact.version, "path": path, "files": files}
 
     async def _run_in_container(self, sandbox, merged_env: dict[str, str],
                                 command: str) -> tuple[int, str, str, dict[str, Any], Optional[RewardFile]]:
@@ -780,6 +838,16 @@ def _harbor_rewards(path: str, text: str) -> tuple[dict[str, float], Optional[st
             return {}, f"reward file {path!r} holds {key} = {_quoted(value)}, which isn't finite"
         numbers[key] = number
     return numbers, None
+
+
+def _hidden_tests_ok(value: Any) -> bool:
+    """Whether ``value`` is a ``hidden_tests`` a run can load: an artifact id, its version or none, and an absolute
+    path."""
+    if not isinstance(value, dict) or not value.keys() <= {"id", "version", "path"}:
+        return False
+    version, path = value.get("version"), value.get("path")
+    return (isinstance(value.get("id"), str) and bool(value["id"]) and isinstance(path, str) and posixpath.isabs(path)
+            and (version is None or (isinstance(version, int) and not isinstance(version, bool) and version >= 1)))
 
 
 def _quoted(value: Any) -> str:
