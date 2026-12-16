@@ -17,7 +17,8 @@ agent_default = "local"   # agents too
 # A Modal provider for envs that read restricted data (e.g. HealthVerity): a Modal Restricted Environment whose only
 # Contributor is a service user, a dedicated App name, Modal OIDC identity tokens for envs that ask
 # (AGENT_ENV_OIDC_IDENTITY_TOKEN=1) to assume a cloud role trusting exactly that environment and App, and an egress
-# allowlist enforced on every sandbox it makes:
+# egress ceiling on every sandbox it makes (a deploy may narrow it, never widen it; it is the whole list, so name every
+# destination the env needs, platform hosts included):
 # [sandbox.providers.modal-hv]
 # impl = "agent_env.providers.sandbox_providers.modal_sandbox:ModalSandboxProvider"
 # [sandbox.providers.modal-hv.config]

@@ -111,6 +111,36 @@ async def _terminate_by_id(client, sandbox_id: str) -> None:
         logger.info("Modal sandbox %s was already gone at terminate", sandbox_id)
 
 
+def _host_within(host: str, ceiling: str) -> bool:
+    """Whether every name ``host`` admits is also admitted by ``ceiling``: equal names, or a ``*.suffix`` ceiling and a
+    host (or ``*.`` pattern) under that suffix."""
+    host, ceiling = host.lower(), ceiling.lower()
+    if ceiling.startswith("*."):
+        return host.endswith(ceiling[1:])
+    return host == ceiling
+
+
+def _cidr_within(cidr: str, ceiling: str) -> bool:
+    import ipaddress
+
+    inner, outer = ipaddress.ip_network(cidr, strict=False), ipaddress.ip_network(ceiling, strict=False)
+    return inner.version == outer.version and inner.subnet_of(outer)
+
+
+def _within_ceiling(requested: NetworkPolicy, ceiling: NetworkPolicy) -> NetworkPolicy:
+    """The egress a sandbox gets under a provider's ceiling: the ceiling when the deploy asks for no limit, otherwise
+    the destinations the deploy asks for that the ceiling also allows. Never more than either; what the ceiling
+    forbids is dropped (and logged), so a narrower request stays narrow."""
+    if not requested.restricts_egress:
+        return ceiling
+    hosts = tuple(h for h in requested.allow_hosts if any(_host_within(h, c) for c in ceiling.allow_hosts))
+    cidrs = tuple(c for c in requested.allow_cidrs if any(_cidr_within(c, x) for x in ceiling.allow_cidrs))
+    dropped = [h for h in requested.allow_hosts if h not in hosts] + [c for c in requested.allow_cidrs if c not in cidrs]
+    if dropped:
+        logger.warning(f"egress outside the provider's network policy dropped: {dropped}")
+    return NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=hosts, allow_cidrs=cidrs)
+
+
 def _modal_network_kwargs(policy: NetworkPolicy) -> dict:
     """``policy`` as Modal sandbox creation kwargs.
 
@@ -328,7 +358,8 @@ class ModalSandboxProvider(SandboxProvider):
         let a second ``[sandbox.providers.<name>]`` table run sandboxes in another Modal workspace, e.g. one reserved
         for a restricted dataset, whose envs may request identity tokens. Without them the provider is the default
         ``modal`` one: the deployment's Modal credentials, and no identity tokens. ``network_policy`` (a NetworkPolicy
-        dict, e.g. ``{"mode": "allowlist", "allow_hosts": [...]}``) is enforced on every sandbox the provider makes."""
+        dict, e.g. ``{"mode": "allowlist", "allow_hosts": [...]}``) is a ceiling on every sandbox the provider makes: a
+        deploy gets its own narrower policy, or the ceiling when it asks for none."""
         self._app_name = _resolve_app_base_name(app_name)
         if sandbox_type and sandbox_type != self._sandbox_cls.type:
             # The registry requires a sandbox's .type to equal its provider's config key.
@@ -337,8 +368,8 @@ class ModalSandboxProvider(SandboxProvider):
             raise ValueError("set both token_id and token_secret, or neither")
         self._credential_refs = (token_id, token_secret) if token_id is not None else None
         self._oidc_identity_token = oidc_identity_token
-        # An egress policy every sandbox of this provider gets, whatever a deploy asks for: a provider whose sandboxes
-        # hold credentials to restricted data (oidc_identity_token) pins where they may connect.
+        # A ceiling on every sandbox's egress, whatever a deploy asks for: a provider whose sandboxes hold credentials
+        # to restricted data (oidc_identity_token) pins where they may connect. A narrower deploy policy stays narrower.
         self._enforced_policy = NetworkPolicy.from_dict(network_policy) if network_policy else None
         self._ecr_pull_secret_name = ecr_pull_secret_name
         self._environment_name = environment_name
@@ -435,7 +466,9 @@ class ModalSandboxProvider(SandboxProvider):
                 "i6pn is unavailable on GPU sandboxes: the GPU-capable factory "
                 "(modal.Sandbox.create) has no i6pn parameter."
             )
-        effective = self._enforced_policy or self.effective_network_policy(network_policy)
+        effective = self.effective_network_policy(network_policy)
+        if self._enforced_policy is not None:
+            effective = _within_ceiling(effective, self._enforced_policy)
         attribution = dict(attribution or {})
 
         # Modal bills by App tags, and the one shared App is tagged once, so it carries only the
