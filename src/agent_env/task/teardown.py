@@ -223,7 +223,7 @@ async def _take_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandb
 
     async def take_down(sandbox: RecordedSandbox) -> None:
         if sandbox not in pending:  # torn down already: only a local one's folder can be left
-            if why := await _remove_folder(sandbox):
+            if folders and (why := await _remove_folder(sandbox)):
                 failed.append((sandbox, why))
             return
         try:
