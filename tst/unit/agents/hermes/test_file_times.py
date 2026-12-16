@@ -81,6 +81,14 @@ def _times(ws) -> dict[str, int]:
     return {name: _mtime(ws / name) for name in ENTRIES}
 
 
+def _bare(state: dict | None) -> dict | None:
+    """A record without ``since_ns``, which one with a setting has (when the workspace was put on it)."""
+    if state is None:
+        return None
+    assert ("since_ns" in state) is ("setting" in state) and isinstance(state.get("since_ns", 0), int), state
+    return {key: value for key, value in state.items() if key != "since_ns"}
+
+
 # ---- the clock's offset ------------------------------------------------------------------------------------------------
 def test_the_offset_is_the_clocks_realtime_less_the_real_one_to_the_nanosecond(tmp_path):
     """As the library computes it (agentenv_file_times.c, ft_files_offset), so a new file reads the clock's time as it
@@ -197,11 +205,11 @@ def test_a_restamp_records_the_clocks_setting_and_a_new_one_at_the_same_offset_m
     """A clock set again on the offset it had (its universe time and anchor moved together) leaves every file as it is,
     and the record on the new setting."""
     file_times.restamp_to(tree, MON, record, [REAL + MON, REAL, 1.0])
-    assert json.loads(record.read_text()) == {"offset": MON, "setting": [REAL + MON, REAL, 1.0]}
+    assert _bare(json.loads(record.read_text())) == {"offset": MON, "setting": [REAL + MON, REAL, 1.0]}
 
     assert file_times.restamp_to(tree, MON, record, [REAL + MON + DAY, REAL + DAY, 1.0]) == 0
 
-    assert json.loads(record.read_text()) == {"offset": MON, "setting": [REAL + MON + DAY, REAL + DAY, 1.0]}
+    assert _bare(json.loads(record.read_text())) == {"offset": MON, "setting": [REAL + MON + DAY, REAL + DAY, 1.0]}
     assert set(_times(tree).values()) == {T0}
 
 
@@ -313,6 +321,72 @@ def test_a_restamp_cut_short_is_finished_before_a_clock_that_moved_on_is_followe
 
     assert _times(tree) == dict.fromkeys(ENTRIES, T0 + MON - THU - DAY)
     assert json.loads(record.read_text()) == {"offset": THU + DAY}
+
+
+def _changed_since(tree, record, setting: list) -> tuple[int, int, int]:
+    """The workspace put on ``setting`` at its offset now, then a.txt written: the offset recorded, which the rest show
+    their times at, the one the clock had as a.txt was written, which it shows its times at (another on a frozen clock
+    or one at another rate), and a.txt's time on disk, the real time it was written at."""
+    recorded = file_times._offset_at(setting, time.time_ns())
+    file_times._write(record, {"offset": recorded, "setting": setting, "since_ns": time.time_ns()})
+    time.sleep(0.05)   # past the kernel's coarse clock, which change times come from
+    (tree / "a.txt").write_text("written")
+    st = os.lstat(tree / "a.txt")
+    return recorded, file_times._offset_at(setting, st.st_ctime_ns), st.st_mtime_ns
+
+
+def test_a_file_changed_on_a_frozen_clock_keeps_the_time_it_read_then_when_the_clock_is_set(tree, record):
+    """Frozen at Monday 10:00: a file written a moment later read 10:00 as it was written. Set going again an hour later
+    at that same time, it still reads 10:00, and each file the workspace was put on the frozen clock with reads as it
+    did then: the clock's time didn't move, and no file moves past it or back by the real hour."""
+    monday = REAL + MON
+    recorded, then, written = _changed_since(tree, record, [monday, time.time_ns() - 10 * NS, 0.0])
+    later = time.time_ns() + 3600 * NS
+    resumed = monday - later
+
+    file_times.restamp_to(tree, resumed, record, [monday, later, 1.0])
+
+    assert _mtime(tree / "a.txt") + resumed == written + then
+    assert monday - NS < _mtime(tree / "a.txt") + resumed <= monday   # Monday 10:00, the time it was written at
+    assert {name: t + resumed for name, t in _times(tree).items() if name != "a.txt"} == \
+        dict.fromkeys((n for n in ENTRIES if n != "a.txt"), T0 + recorded)
+
+
+def test_a_file_changed_on_a_clock_at_another_rate_keeps_the_time_it_read_then(tree, record):
+    recorded, then, written = _changed_since(tree, record, [REAL + MON, time.time_ns() - 10 * NS, 60.0])
+
+    file_times.restamp_to(tree, THU, record, [REAL + THU, REAL, 1.0])
+
+    assert _mtime(tree / "a.txt") + THU == written + then
+    assert _mtime(tree / "sub" / "b.txt") + THU == T0 + recorded
+
+
+def test_a_restamp_cut_short_on_a_frozen_clock_finishes_each_entry_at_its_own_offset(monkeypatch, tree, record):
+    """The record a re-stamp writes as it starts keeps what each entry's offset is found from, so the restart moves
+    the rest as the re-stamp would have."""
+    recorded, then, written = _changed_since(tree, record, [REAL + MON, time.time_ns() - 10 * NS, 0.0])
+    utime, calls = os.utime, []
+
+    def dying(*args, **kwargs):
+        if len(calls) == 2:
+            raise Restart
+        calls.append(args)
+        utime(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_times.os, "utime", dying)
+        with pytest.raises(Restart):
+            file_times.restamp_to(tree, THU, record, [REAL + THU, REAL, 1.0])
+    journal = json.loads(record.read_text())
+    assert (journal["moving_to"], journal["moving_setting"], journal["offset"]) == (THU, [REAL + THU, REAL, 1.0],
+                                                                                  recorded)
+
+    file_times.restamp_to(tree, THU, record, [REAL + THU, REAL, 1.0])
+
+    assert _mtime(tree / "a.txt") + THU == written + then
+    assert {name: t + THU for name, t in _times(tree).items() if name != "a.txt"} == \
+        dict.fromkeys((n for n in ENTRIES if n != "a.txt"), T0 + recorded)
+    assert _bare(json.loads(record.read_text())) == {"offset": THU, "setting": [REAL + THU, REAL, 1.0]}
 
 
 def test_a_restored_workspace_is_at_offset_0_whatever_was_recorded(record):
@@ -451,7 +525,7 @@ async def _tuned(client, hermes, text="go", context_id="ctx-1") -> dict:
 
 
 def _record() -> dict | None:
-    return file_times.applied(a2a_server.FILE_TIMES_RECORD)
+    return _bare(file_times.applied(a2a_server.FILE_TIMES_RECORD))
 
 
 @pytest.mark.asyncio

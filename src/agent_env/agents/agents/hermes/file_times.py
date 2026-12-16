@@ -9,18 +9,22 @@ so it follows every change of the clock and a new file reads the clock's time as
 A file keeps the time it showed when the clock is set. As the neutral harness re-stamps its work folder when its
 wake's offset changes, a tuned turn on a clock set since the workspace was last re-stamped re-stamps it first
 (``restamp_to``): every file, folder and link in it (a link's own times, never its target's), the workspace's own
-included, moved by the offset it had less the new one, so each reads as it did. The workspace's offset and the clock's
-setting it was taken on (universe time, anchor, rate: ``reading``) are kept outside it, in Hermes' home
+included, moved by the offset it showed its times at less the new one, so each reads as it did. That is the offset
+the workspace was last put on for an entry unchanged since, and for one changed since, the offset the clock had as it
+was changed (by its change time, ctime, on the setting the workspace was put on), so a file made on a frozen clock, or
+one at another rate, keeps the time it read as it was made. The workspace's offset, the clock's setting it was taken on
+(universe time, anchor, rate: ``reading``) and when it was put on them are kept outside it, in Hermes' home
 (``RECORD_NAME``), replaced in one step. Only a new setting calls for a re-stamp (``stale``): a running clock at rate 1
 keeps its offset until it is set again, while a frozen one's, or one's at another rate, changes with every read, and
-re-stamping for that would take the workspace from every turn running for each turn that starts. With no record, the
+re-stamping for that would take the workspace from every turn running for each turn that starts; until the clock is set
+again a file reads its time on disk plus the offset as it is read, as the library computes it. With no record, the
 times on disk are real and nothing ever moved them: the first turn on an armed clock takes its offset as the
 workspace's and moves nothing, as the neutral harness's first wake does, so what is in the workspace then reads on the
 env's clock like every other file. An offset is recorded once a re-stamp ends, and a re-stamp says where it is going
 before it moves anything, so one a restart cut short is finished, never applied twice: a file it moved has a change
-time (ctime, which no one can set) after the mark it recorded as it started, and is left as it is. Then ``check`` runs
-what the neutral harness checks before a wake's first command: date, Python's time and datetime, and a new file's time
-by stat and by Python, against the env's time as it runs.
+time after the mark it recorded as it started (no one can set a change time), and is left as it is. Then ``check``
+runs what the neutral harness checks before a wake's first command: date, Python's time and datetime, and a new file's
+time by stat and by Python, against the env's time as it runs.
 
 A snapshot's workspace holds the times it showed, on disk (``restamp_to`` with ``None`` before it is saved), so a
 restored one is at offset 0 (``restored``) and keeps them on the clock its next turn reads.
@@ -112,15 +116,21 @@ def _read(page_path: str | None) -> tuple[int, int, list] | None:
         return None
     if not armed:
         return None
-    real = time.time_ns()
-    # agentenv_clock_waits.c's ft_page_rt, as the library computes it
+    real, setting = time.time_ns(), [universe, anchor, rate]
+    return real + _offset_at(setting, real), real, setting
+
+
+def _offset_at(setting: list, real: int) -> int:
+    """The offset a clock on ``setting`` has at the real time ``real``, in nanoseconds: agentenv_clock_waits.c's
+    ft_page_rt, as the library computes it, less the real time."""
+    universe, anchor, rate = setting
     if rate == 0 or real <= anchor:
         now = universe
     elif rate == 1.0:
         now = universe + (real - anchor)
     else:
         now = universe + int((real - anchor) * rate)
-    return now, real, [universe, anchor, rate]
+    return now - real
 
 
 def reading(page_path: str | None = None) -> Reading | None:
@@ -144,9 +154,10 @@ def env_now_ns(page_path: str | None = None) -> int:
 
 
 def applied(record: Path) -> dict | None:
-    """The workspace's state: ``offset`` (nanoseconds), the clock's ``setting`` it was taken on (none for real time, or
-    after a snapshot), and, while a re-stamp runs or after one a restart cut short, ``moving_to`` and ``mark_ns``. None
-    with no record: the times on disk are real, and nothing ever moved them."""
+    """The workspace's state: ``offset`` (nanoseconds), the clock's ``setting`` it was taken on and ``since_ns``, the
+    real time the workspace was put on them (neither for real time, or after a snapshot), and, while a re-stamp runs or
+    after one a restart cut short, ``moving_to``, ``moving_setting`` and ``mark_ns``. None with no record: the times on
+    disk are real, and nothing ever moved them."""
     try:
         state = json.loads(record.read_text())
     except FileNotFoundError:
@@ -192,12 +203,28 @@ def stale(state: dict | None, now: Reading | None) -> bool:
     return state.get("setting") != list(now.setting)
 
 
+def _put(state: dict) -> dict:
+    """``state`` as the workspace is put on it now: ``since_ns`` stamped when it has a setting."""
+    return {**state, "since_ns": time.time_ns()} if "setting" in state else state
+
+
+def _shown(state: dict):
+    """The offset an entry of a workspace in ``state`` shows its times at, by its change time: the recorded offset for
+    one unchanged since the workspace was put on it, else the offset the clock had on the recorded setting as the entry
+    was changed (a frozen clock's, or one's at another rate, has moved on from it). A record without a setting (real
+    time, a snapshot's) has every entry at its offset."""
+    offset, setting, since = state["offset"], state.get("setting"), state.get("since_ns")
+    if setting is None or since is None:
+        return lambda ctime: offset
+    return lambda ctime: offset if ctime <= since else _offset_at(setting, ctime)
+
+
 def restamp_to(workspace: str | os.PathLike, offset: int | None, record: Path, setting: list | None = None) -> int:
-    """The workspace re-stamped from its recorded offset to ``offset`` (nanoseconds; None: real time, an unarmed clock's),
-    finishing first one a restart cut short, and recorded with the clock's ``setting`` it was read on; the number of
-    entries moved. With no record, an offset is taken as the workspace's and nothing moves, and None leaves it
-    unrecorded. Raises WorkspaceError, having moved and recorded nothing, when the workspace can't be opened. One at a
-    time; call it while nothing else writes in the workspace."""
+    """The workspace re-stamped from the offsets its entries show their times at (``_shown``) to ``offset``
+    (nanoseconds; None: real time, an unarmed clock's), finishing first one a restart cut short, and recorded with the
+    clock's ``setting`` it was read on; the number of entries moved. With no record, an offset is taken as the
+    workspace's and nothing moves, and None leaves it unrecorded. Raises WorkspaceError, having moved and recorded
+    nothing, when the workspace can't be opened. One at a time; call it while nothing else writes in the workspace."""
     with _lock:
         state = applied(record)
         target: dict = {"offset": offset or 0}
@@ -205,24 +232,29 @@ def restamp_to(workspace: str | os.PathLike, offset: int | None, record: Path, s
             target["setting"] = list(setting)
         if state is None:
             if offset is not None:
-                _write(record, target)
+                _write(record, _put(target))
             return 0
         moved = 0
         if state.get("moving_to") is not None:
-            moved += _move(workspace, state["offset"] - state["moving_to"], state["mark_ns"])
-            state = {"offset": state["moving_to"]}
+            moved += _move(workspace, _shown(state), state["moving_to"], state["mark_ns"])
+            done = {"offset": state["moving_to"]}
+            if state.get("moving_setting") is not None:
+                done["setting"] = state["moving_setting"]
+            state = _put(done)
             _write(record, state)
-        if state["offset"] == target["offset"]:
-            if state != target:
-                _write(record, target)
+        if state["offset"] == target["offset"] and (state.get("setting") == target.get("setting") or
+                                                    "setting" not in state or "since_ns" not in state):
+            if {k: v for k, v in state.items() if k != "since_ns"} != target:
+                _write(record, _put(target))   # each entry shows its times at the offset already
             return moved
         top = _open_workspace(workspace)   # before anything is recorded: fails closed
         os.close(top)
         mark = time.time_ns()
-        _write(record, {"offset": state["offset"], "moving_to": target["offset"], "mark_ns": mark})
+        _write(record, {**state, "moving_to": target["offset"], "moving_setting": target.get("setting"),
+                        "mark_ns": mark})
         time.sleep(_MARK_SETTLE_S)
-        moved += _move(workspace, state["offset"] - target["offset"], mark)
-        _write(record, target)
+        moved += _move(workspace, _shown(state), target["offset"], mark)
+        _write(record, _put(target))
         return moved
 
 
@@ -241,16 +273,20 @@ def _open_workspace(workspace: str | os.PathLike) -> int:
                              "files' times can't follow the env's clock") from exc
 
 
-def _move(workspace: str | os.PathLike, delta: int, mark_ns: int) -> int:
-    """Every entry of the workspace, and the workspace itself, its access and modification times moved by ``delta``
-    nanoseconds, never through a link (a link's own times), unless its change time is past ``mark_ns``: this re-stamp
-    moved it already (a file with several links, met again) or the one a restart cut short did. A folder that can't be
-    read, or deeper than DEPTH_MAX, keeps its contents' times. Only the folders along the walk's path are open."""
+def _move(workspace: str | os.PathLike, shown, offset: int, mark_ns: int) -> int:
+    """Every entry of the workspace, and the workspace itself, its access and modification times moved by the offset it
+    shows them at (``shown``, by its change time) less ``offset``, in nanoseconds, never through a link (a link's own
+    times), unless its change time is past ``mark_ns``: this re-stamp moved it already (a file with several links, met
+    again) or the one a restart cut short did. A folder that can't be read, or deeper than DEPTH_MAX, keeps its
+    contents' times. Only the folders along the walk's path are open."""
     top = _open_workspace(workspace)
     moved = 0
 
     def shift(name: str | None, dir_fd: int, st: os.stat_result) -> int:
         if st.st_ctime_ns > mark_ns:
+            return 0
+        delta = shown(st.st_ctime_ns) - offset
+        if not delta:
             return 0
         try:
             times = (st.st_atime_ns + delta, st.st_mtime_ns + delta)
