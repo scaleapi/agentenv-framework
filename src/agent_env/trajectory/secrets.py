@@ -79,8 +79,11 @@ def run_secrets(user_overrides: Mapping[str, Any] | None) -> list[str]:
     found: list[str] = []
     try:
         found.append(config.get_litellm_api_key())
+    except ValueError:  # no model key configured here
+        pass
+    try:
         found += _header_values(config.get_model_headers(config.get_litellm_base_url()))
-    except ValueError:  # no model endpoint configured here, so no key or headers to know
+    except ValueError:  # no model endpoint configured here, so no headers
         pass
     for key, value in (user_overrides or {}).items():
         if not redacted_key(key):

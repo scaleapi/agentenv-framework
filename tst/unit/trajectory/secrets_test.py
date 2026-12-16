@@ -86,3 +86,8 @@ def test_run_secrets_are_the_configured_model_key_and_headers_and_the_runs_refer
 def test_run_secrets_need_no_model_endpoint(monkeypatch):
     install_model_config(monkeypatch, secrets={"per-run": "per-run-key-xyz"})
     assert run_secrets({"litellm_api_key": "secret:per-run"}) == ["per-run-key-xyz"]
+
+
+def test_the_configured_headers_are_known_with_no_configured_key(monkeypatch):
+    install_model_config(monkeypatch, base_url="https://models.test", headers={"X-Gateway-Token": "gw-token-123456"})
+    assert run_secrets({}) == ["gw-token-123456"]

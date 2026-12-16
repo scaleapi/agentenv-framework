@@ -256,3 +256,36 @@ def test_contexts_whose_names_differ_only_in_unsafe_characters_or_case_get_folde
     assert len({name.lower() for name in names}) == 4 and all(trial.folder.parent == tmp_path / "out"
                                                                  for trial in result.trials)
     assert "solver___" in names
+
+
+def test_a_suffix_another_context_already_has_is_skipped(store, tmp_path):
+    documents = [_document("coding", trajectory_id=name.lower() + str(index), session_id=name)
+                 for index, name in enumerate(["ctx", "ctx-3", "CTX", "ctx_3"])]
+    for index, document in enumerate(documents):
+        document["steps"][0]["timestamp"] = f"2026-01-0{index + 1}T00:00:00Z"
+    result = export_copies(_stored(store, {"solver": documents}), tmp_path / "out")
+    assert [trial.folder.name for trial in result.trials] == [
+        "solver__ctx", "solver__ctx-3", "solver__CTX-2", "solver__ctx_3"]
+
+
+def test_a_context_whose_loop_of_links_came_first_exports_it_before_a_later_unlinked_document(store, tmp_path):
+    first = _document("coding", trajectory_id="z-first", session_id="ctx-1")
+    second = _document("two_turns", trajectory_id="y-second", session_id="ctx-1")
+    later = _document("late_result", trajectory_id="a-later", session_id="ctx-1")
+    first["continued_trajectory_ref"], second["continued_trajectory_ref"] = "y-second.json", "z-first.json"
+    for document, day in ((first, 1), (second, 2), (later, 3)):
+        document["steps"][0]["timestamp"] = f"2026-01-0{day}T00:00:00Z"
+    [trial] = export_copies(_stored(store, {"solver": [later, first, second]}), tmp_path / "out").trials
+    assert [document["trajectory_id"] for document in _harbor_chain(trial.folder / "agent")] == [
+        "z-first", "y-second", "a-later"]
+
+
+@pytest.mark.parametrize("steps", [[None], "not steps", 7, [{"step_id": 1, "source": "user", "message": 3}]])
+def test_a_copy_shaped_as_no_atif_is_reported_and_the_rest_still_export(store, tmp_path, steps):
+    broken = {"schema_version": "ATIF-v1.8", "session_id": "ctx-broken", "trajectory_id": "broken", "steps": steps,
+              "agent": {"name": "x", "version": "1"}}
+    result = export_copies(_stored(store, {"solver": [broken, _document("computer_use", session_id="ctx-ok")]},
+                                   _fixture_media()), tmp_path / "out")
+    trials = {trial.session_id: trial for trial in result.trials}
+    assert trials["ctx-ok"].errors == [] and trials["ctx-ok"].media
+    assert trials["ctx-broken"].errors and trials["ctx-broken"].task_ids == frozenset()

@@ -20,6 +20,7 @@ from agentenv_protocol.atif import (
     PROFILE_KEY,
     AtifError,
     Finding,
+    MediaRef,
     check_media,
     errors_in,
     media_refs,
@@ -99,8 +100,10 @@ def export_copies(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
         trials, names = [], set()
         for agent, session_id, chain, store, folder in planned:
             name = base = f"{_safe(agent)}__{_safe(session_id)}"
+            suffix = 1
             while name.lower() in names:  # names apart only in their unsafe characters, or case, on a folding disk
-                name = f"{base}-{len(names) + 1}"
+                suffix += 1
+                name = f"{base}-{suffix}"
             names.add(name.lower())
             trials.append(_write(staging, name, agent, session_id, chain, store, folder,
                                  Redactor(known_secrets or ()), reasoning))
@@ -134,6 +137,7 @@ def _chains(documents: Mapping[str, Mapping[str, Any]]) -> list[tuple[str, list[
     named = {name for document in documents.values()
              if isinstance(name := document.get("continued_trajectory_ref"), str) and name in documents}
     by_time = sorted(documents, key=lambda name: (_first_time(documents[name]), name))
+    order = {name: index for index, name in enumerate(by_time)}
     seen: set[str] = set()
     by_session: dict[str, list[list[str]]] = {}
     # Heads first; a document left over is in a loop of links, which no head reaches, and starts a chain of its own.
@@ -148,7 +152,8 @@ def _chains(documents: Mapping[str, Mapping[str, Any]]) -> list[tuple[str, list[
             name = documents[name].get("continued_trajectory_ref")
         session_id = documents[head].get("session_id")
         by_session.setdefault(session_id if isinstance(session_id, str) else head.removesuffix(".json"), []).append(chain)
-    return [(session_id, [name for chain in chains for name in chain]) for session_id, chains in by_session.items()]
+    return [(session_id, [name for chain in sorted(chains, key=lambda chain: order[chain[0]]) for name in chain])
+            for session_id, chains in by_session.items()]
 
 
 def _first_time(document: Mapping[str, Any]) -> str:
@@ -179,7 +184,8 @@ def _write(staging: Path, name: str, agent: str, session_id: str, chain: list[di
 
 
 def _task_ids(document: Mapping[str, Any]) -> Iterable[str]:
-    for step in document.get("steps") or ():
+    steps = document.get("steps")
+    for step in steps if isinstance(steps, list) else ():
         task_id = profile_of(step).get("task_id") if isinstance(step, Mapping) else None
         if isinstance(task_id, str):
             yield task_id
@@ -189,7 +195,7 @@ def _copy_media(chain: list[dict[str, Any]], store: ObjectStore, folder: str, di
     """Copy each media file the chain names that the store holds as named, checked against its name. One it lacks,
     or holds other bytes for, isn't written, so checking the document reports it."""
     copied = []
-    for path in sorted({ref.path for document in chain for ref in media_refs(document) if MEDIA_PATH.match(ref.path)}):
+    for path in sorted({ref.path for document in chain for ref in _media_refs(document) if MEDIA_PATH.match(ref.path)}):
         key = f"{folder}{path}"
         if store.get_object_metadata(key) is None:
             continue
@@ -201,6 +207,15 @@ def _copy_media(chain: list[dict[str, Any]], store: ObjectStore, folder: str, di
         (directory / path).write_bytes(data)
         copied.append(path)
     return copied
+
+
+def _media_refs(document: Mapping[str, Any]) -> list[MediaRef]:
+    """The media a document names; none for one shaped as no ATIF is, as a copy the worker stored and found invalid
+    can be, which checking the document reports."""
+    try:
+        return media_refs(document)
+    except (AttributeError, TypeError):
+        return []
 
 
 def _without_opaque_reasoning(value: Any) -> Any:
