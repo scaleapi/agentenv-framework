@@ -3,7 +3,8 @@ eval's headline, `--grade`, `--fail-under` and an RL reward share. Standard libr
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
 from agent_env.eval.stats import TaskKey
@@ -39,14 +40,56 @@ class TaskGrades:
         return self.task_id, self.task_version
 
 
+class HeadlineReason(StrEnum):
+    """Why a task has no headline grade: what a stored record keeps, so a reworded sentence changes no record."""
+
+    SEVERAL_NAMED = "several_named"
+    NAMED_RECORDS_NO_SCORE = "named_records_no_score"
+    NAMED_CANNOT_BE_REWARD = "named_cannot_be_reward"
+    NO_REWARD_GRADE = "no_reward_grade"
+    SEVERAL_REWARD_GRADES = "several_reward_grades"
+    LACKS_PICKED_GRADE = "lacks_picked_grade"
+
+
 @dataclass(frozen=True)
 class TaskHeadline:
     """A task's headline grade, or None with why it has no single headline and how its author gives it one (`fix`),
-    which a caller may follow with its own way round, as `--grade`."""
+    which a caller may follow with its own way round, as `--grade`. `reason`, with the grades it names and those that
+    can be a reward (`eligible`), is the same answer as data; `worded` makes the sentences from it."""
 
     grade: Optional[str]
     why: Optional[str] = None
     fix: Optional[str] = None
+    reason: Optional[HeadlineReason] = field(default=None, compare=False)
+    grades: Tuple[str, ...] = field(default=(), compare=False)
+    eligible: Tuple[str, ...] = field(default=(), compare=False)
+
+    @classmethod
+    def worded(cls, reason: HeadlineReason, grades: Sequence[str], eligible: Sequence[str]) -> TaskHeadline:
+        """No headline for `reason`, with its sentences: `grades` are the ones it names (headline_verifiers' names,
+        the reward-capable grades, or the picked grade)."""
+        grades, eligible = tuple(grades), tuple(eligible)
+        reason = HeadlineReason(reason)
+        if reason is HeadlineReason.SEVERAL_NAMED:
+            why = f"names {len(grades)} headlines in headline_verifiers ({', '.join(grades)})"
+            fix: Optional[str] = "keep only one of them in headline_verifiers"
+        elif reason is HeadlineReason.NAMED_RECORDS_NO_SCORE:
+            why, fix = f"names {grades[0]!r} in headline_verifiers, which records no score", _instead(eligible)
+        elif reason is HeadlineReason.NAMED_CANNOT_BE_REWARD:
+            why = f"names {grades[0]!r} in headline_verifiers, a score that checks the run and can't be its reward"
+            fix = _instead(eligible)
+        elif reason is HeadlineReason.NO_REWARD_GRADE:
+            why, fix = "records no score that can be a reward", _ADD_A_VERIFIER
+        elif reason is HeadlineReason.SEVERAL_REWARD_GRADES:
+            why, fix = f"records a score at each of {', '.join(grades)}", "name its headline in headline_verifiers"
+        else:
+            why, fix = f"has no grade named {grades[0]!r}", None
+        return cls(None, why, fix, reason, grades, eligible)
+
+    @property
+    def sentence(self) -> Optional[str]:
+        """Why, then how to fix it where there's a fix."""
+        return None if self.why is None else self.why + (f"; {self.fix}" if self.fix else "")
 
 
 def task_headline(task: TaskGrades) -> TaskHeadline:
@@ -55,23 +98,18 @@ def task_headline(task: TaskGrades) -> TaskHeadline:
     eligible = [name for name, can_be_reward in task.grades.items() if can_be_reward]
     if task.headline_verifiers:
         if len(task.headline_verifiers) > 1:
-            return TaskHeadline(None, f"names {len(task.headline_verifiers)} headlines in headline_verifiers "
-                                      f"({', '.join(task.headline_verifiers)})",
-                                "keep only one of them in headline_verifiers")
+            return TaskHeadline.worded(HeadlineReason.SEVERAL_NAMED, task.headline_verifiers, eligible)
         (name,) = task.headline_verifiers
         if name not in task.grades:
-            return TaskHeadline(None, f"names {name!r} in headline_verifiers, which records no score",
-                                _instead(eligible))
+            return TaskHeadline.worded(HeadlineReason.NAMED_RECORDS_NO_SCORE, [name], eligible)
         if not task.grades[name]:
-            return TaskHeadline(None, f"names {name!r} in headline_verifiers, a score that checks the run and can't "
-                                      "be its reward", _instead(eligible))
+            return TaskHeadline.worded(HeadlineReason.NAMED_CANNOT_BE_REWARD, [name], eligible)
         return TaskHeadline(name)
     if len(eligible) == 1:
         return TaskHeadline(eligible[0])
     if not eligible:
-        return TaskHeadline(None, "records no score that can be a reward", _ADD_A_VERIFIER)
-    return TaskHeadline(None, f"records a score at each of {', '.join(eligible)}",
-                        "name its headline in headline_verifiers")
+        return TaskHeadline.worded(HeadlineReason.NO_REWARD_GRADE, [], eligible)
+    return TaskHeadline.worded(HeadlineReason.SEVERAL_REWARD_GRADES, eligible, eligible)
 
 
 _ADD_A_VERIFIER = "add a verifier that grades the agent"
@@ -88,14 +126,15 @@ def _instead(eligible: Sequence[str]) -> str:
 class EvalHeadline:
     """The grade each task leads with: its headline, or the grade `--grade` picked (`picked`). `label` names the row:
     the grade when every task's is the same, "headline" when they differ, None when some task has no single headline,
-    so the eval has none. `without` says why each other task has none, and how its author gives it one;
-    `len(grades)` of `total` have one."""
+    so the eval has none. `without` says why each other task has none, and how its author gives it one, and
+    `undecided` is the same as each task's `TaskHeadline`; `len(grades)` of `total` have one."""
 
     grades: Mapping[TaskKey, str]
     label: Optional[str]
     without: Mapping[TaskKey, str]
     total: int
     picked: Optional[str] = None
+    undecided: Mapping[TaskKey, TaskHeadline] = field(default_factory=dict)
 
 
 def resolve_headline(tasks: Sequence[TaskGrades], grade: Optional[str] = None, *, strict: bool = False) -> EvalHeadline:
@@ -105,10 +144,11 @@ def resolve_headline(tasks: Sequence[TaskGrades], grade: Optional[str] = None, *
     if grade is None:
         decided = {task.key: task_headline(task) for task in tasks}
         grades = {key: d.grade for key, d in decided.items() if d.grade is not None}
-        without = {key: f"{d.why}; {d.fix}" for key, d in decided.items() if d.grade is None}
+        undecided = {key: d for key, d in decided.items() if d.grade is None}
         names = set(grades.values())
-        label = None if without or not grades else names.pop() if len(names) == 1 else HEADLINE
-        return EvalHeadline(grades, label, without, total)
+        label = None if undecided or not grades else names.pop() if len(names) == 1 else HEADLINE
+        return EvalHeadline(grades, label, {key: d.sentence for key, d in undecided.items()}, total,
+                            undecided=undecided)
     names = sorted({name for task in tasks for name in task.grades})
     if grade not in names:
         raise ValueError(f"no task has a grade named {grade!r}; the grades are {names}")
@@ -117,4 +157,6 @@ def resolve_headline(tasks: Sequence[TaskGrades], grade: Optional[str] = None, *
         listed = ", ".join(f"{task_id} v{version}" for task_id, version in lacking)
         raise ValueError(f"{len(lacking)} of {total} tasks have no grade named {grade!r}: {listed}")
     grades = {task.key: grade for task in tasks if grade in task.grades}
-    return EvalHeadline(grades, grade, {key: f"has no grade named {grade!r}" for key in lacking}, total, grade)
+    eligible = {task.key: tuple(name for name, ok in task.grades.items() if ok) for task in tasks}
+    undecided = {key: TaskHeadline.worded(HeadlineReason.LACKS_PICKED_GRADE, [grade], eligible[key]) for key in lacking}
+    return EvalHeadline(grades, grade, {key: d.sentence for key, d in undecided.items()}, total, grade, undecided)

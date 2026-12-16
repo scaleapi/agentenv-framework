@@ -1,0 +1,386 @@
+{
+ "breakdowns": {
+  "agent": [
+   {
+    "mean": {
+     "basis": "tasks",
+     "hi": 0.80372971911,
+     "lo": 0.49827028089,
+     "method": "t",
+     "n": 5,
+     "value": 0.651
+    },
+    "pass_rate": {
+     "basis": "tasks",
+     "hi": 0.540043690329,
+     "lo": 0.0,
+     "method": "t",
+     "n": 5,
+     "value": 0.2
+    },
+    "tasks": 5,
+    "value": "codex"
+   },
+   {
+    "mean": {
+     "basis": "tasks",
+     "hi": 0.816964157837,
+     "lo": 0.395035842163,
+     "method": "t",
+     "n": 5,
+     "value": 0.606
+    },
+    "pass_rate": {
+     "basis": "tasks",
+     "hi": 0.640043690329,
+     "lo": 0.0,
+     "method": "t",
+     "n": 5,
+     "value": 0.3
+    },
+    "tasks": 5,
+    "value": "pi"
+   }
+  ],
+  "model": {
+   "judge": [
+    {
+     "mean": {
+      "basis": "tasks",
+      "hi": 0.72996208495,
+      "lo": 0.52703791505,
+      "method": "t",
+      "n": 10,
+      "value": 0.6285
+     },
+     "pass_rate": {
+      "basis": "tasks",
+      "hi": 0.4385130969,
+      "lo": 0.0614869031,
+      "method": "t",
+      "n": 10,
+      "value": 0.25
+     },
+     "tasks": 10,
+     "value": "claude-sonnet-5-5"
+    }
+   ],
+   "solver": [
+    {
+     "mean": {
+      "basis": "tasks",
+      "hi": 0.72996208495,
+      "lo": 0.52703791505,
+      "method": "t",
+      "n": 10,
+      "value": 0.6285
+     },
+     "pass_rate": {
+      "basis": "tasks",
+      "hi": 0.4385130969,
+      "lo": 0.0614869031,
+      "method": "t",
+      "n": 10,
+      "value": 0.25
+     },
+     "tasks": 10,
+     "value": "claude-opus-5-5"
+    }
+   ],
+   "user_simulator": [
+    {
+     "mean": {
+      "basis": "tasks",
+      "hi": 0.72996208495,
+      "lo": 0.52703791505,
+      "method": "t",
+      "n": 10,
+      "value": 0.6285
+     },
+     "pass_rate": {
+      "basis": "tasks",
+      "hi": 0.4385130969,
+      "lo": 0.0614869031,
+      "method": "t",
+      "n": 10,
+      "value": 0.25
+     },
+     "tasks": 10,
+     "value": null
+    }
+   ]
+  }
+ },
+ "coverage": {
+  "graded_tasks": 10,
+  "headline_tasks": 10,
+  "no_graded_run": [],
+  "total_tasks": 10,
+  "without_headline": []
+ },
+ "grades": [
+  {
+   "counts": {
+    "failed": 0,
+    "invalid_score": 0,
+    "runs_without_grade": 0,
+    "skipped": 0,
+    "values": 18,
+    "zero_after_agent_failure": 0
+   },
+   "grade": "check",
+   "mean": {
+    "basis": "tasks",
+    "hi": 0.72996208495,
+    "lo": 0.52703791505,
+    "method": "t",
+    "n": 10,
+    "value": 0.6285
+   },
+   "min_passing_score": 0.8,
+   "pass_at_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.4385130969,
+     "left_out": 0,
+     "lo": 0.0614869031,
+     "method": "t",
+     "n": 10,
+     "tasks": 10,
+     "value": 0.25
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 0.863155714176,
+     "left_out": 2,
+     "lo": 0.305742394603,
+     "method": "wilson",
+     "n": 8,
+     "tasks": 8,
+     "value": 0.625
+    }
+   },
+   "pass_hat_k": {
+    "1": {
+     "basis": "tasks",
+     "hi": 0.4385130969,
+     "left_out": 0,
+     "lo": 0.0614869031,
+     "method": "t",
+     "n": 10,
+     "tasks": 10,
+     "value": 0.25
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": 0.324407564884,
+     "left_out": 2,
+     "lo": 0.0,
+     "method": "wilson",
+     "n": 8,
+     "tasks": 8,
+     "value": 0.0
+    }
+   },
+   "pass_rate": {
+    "basis": "tasks",
+    "hi": 0.4385130969,
+    "lo": 0.0614869031,
+    "method": "t",
+    "n": 10,
+    "value": 0.25
+   },
+   "recorded_by": 10,
+   "tasks": 10
+  }
+ ],
+ "headline": {
+  "counts": {
+   "failed": 0,
+   "invalid_score": 0,
+   "runs_without_grade": 0,
+   "skipped": 0,
+   "values": 18,
+   "zero_after_agent_failure": 0
+  },
+  "grade": "check",
+  "mean": {
+   "basis": "tasks",
+   "hi": 0.72996208495,
+   "lo": 0.52703791505,
+   "method": "t",
+   "n": 10,
+   "value": 0.6285
+  },
+  "min_passing_score": 0.8,
+  "pass_at_k": {
+   "1": {
+    "basis": "tasks",
+    "hi": 0.4385130969,
+    "left_out": 0,
+    "lo": 0.0614869031,
+    "method": "t",
+    "n": 10,
+    "tasks": 10,
+    "value": 0.25
+   },
+   "2": {
+    "basis": "tasks",
+    "hi": 0.863155714176,
+    "left_out": 2,
+    "lo": 0.305742394603,
+    "method": "wilson",
+    "n": 8,
+    "tasks": 8,
+    "value": 0.625
+   }
+  },
+  "pass_hat_k": {
+   "1": {
+    "basis": "tasks",
+    "hi": 0.4385130969,
+    "left_out": 0,
+    "lo": 0.0614869031,
+    "method": "t",
+    "n": 10,
+    "tasks": 10,
+    "value": 0.25
+   },
+   "2": {
+    "basis": "tasks",
+    "hi": 0.324407564884,
+    "left_out": 2,
+    "lo": 0.0,
+    "method": "wilson",
+    "n": 8,
+    "tasks": 8,
+    "value": 0.0
+   }
+  },
+  "pass_rate": {
+   "basis": "tasks",
+   "hi": 0.4385130969,
+   "lo": 0.0614869031,
+   "method": "t",
+   "n": 10,
+   "value": 0.25
+  },
+  "picked": false,
+  "recorded_by": 10,
+  "single": true,
+  "tasks": 10
+ },
+ "partial": false,
+ "per_task": [
+  {
+   "grade": "check",
+   "graded": 2,
+   "mean": 0.595,
+   "passed": 1,
+   "task_id": "b-01",
+   "version": 2
+  },
+  {
+   "grade": "check",
+   "graded": 2,
+   "mean": 0.45,
+   "passed": 0,
+   "task_id": "b-02",
+   "version": 2
+  },
+  {
+   "grade": "check",
+   "graded": 2,
+   "mean": 0.615,
+   "passed": 0,
+   "task_id": "b-03",
+   "version": 2
+  },
+  {
+   "grade": "check",
+   "graded": 2,
+   "mean": 0.725,
+   "passed": 1,
+   "task_id": "b-04",
+   "version": 2
+  },
+  {
+   "grade": "check",
+   "graded": 2,
+   "mean": 0.76,
+   "passed": 1,
+   "task_id": "b-05",
+   "version": 2
+  },
+  {
+   "grade": "check",
+   "graded": 2,
+   "mean": 0.67,
+   "passed": 1,
+   "task_id": "b-06",
+   "version": 2
+  },
+  {
+   "grade": "check",
+   "graded": 2,
+   "mean": 0.33,
+   "passed": 0,
+   "task_id": "b-07",
+   "version": 2
+  },
+  {
+   "grade": "check",
+   "graded": 1,
+   "mean": 0.64,
+   "passed": 0,
+   "task_id": "b-08",
+   "version": 2
+  },
+  {
+   "grade": "check",
+   "graded": 2,
+   "mean": 0.73,
+   "passed": 1,
+   "task_id": "b-09",
+   "version": 2
+  },
+  {
+   "grade": "check",
+   "graded": 1,
+   "mean": 0.77,
+   "passed": 0,
+   "task_id": "b-10",
+   "version": 2
+  }
+ ],
+ "runs": {
+  "graded": 18,
+  "not_run_by_reason": {
+   "budget": 11
+  },
+  "pending": 0,
+  "slots": 30,
+  "ungraded_by_cause": {
+   "agent_error": 1
+  }
+ },
+ "settings": {
+  "grade": null,
+  "min_passing_score": 0.8
+ },
+ "stats_version": 1,
+ "tasks_independent": true,
+ "variance_split": {
+  "mean": {
+   "of": "mean",
+   "reason": "too_few_tasks",
+   "tasks": 10
+  },
+  "pass_rate": {
+   "of": "pass_rate",
+   "reason": "too_few_tasks",
+   "tasks": 10
+  }
+ },
+ "view": false
+}

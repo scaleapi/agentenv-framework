@@ -82,14 +82,19 @@ def test_services_start_once_android_has_booted_and_a_reset_cold_boots_it_with_t
 @skip_without_kvm()
 @AMD64
 @pytest.mark.parametrize(("stopped", "said"), [
-    ('kill "$(cat /var/lib/agentenv-vm/control/qemu.pid)"', "the emulator exited"),
+    # Killed outright: a SIGTERM has the emulator shut Android down first, which takes over a minute on a busy runner.
+    ('kill -KILL "$(cat /var/lib/agentenv-vm/control/qemu.pid)"', "the emulator exited"),
     (f'kill -KILL "$(cat /var/lib/agentenv-vm/{STAND_IN_PID})"', "a service beside the emulator exited"),
 ])
 def test_the_emulator_or_a_service_exiting_unasked_stops_the_computer_non_zero(computer, stopped, said):
     container, _ = computer
 
     subprocess.run(["docker", "exec", container, "sh", "-c", stopped], check=True)
-    status = int(subprocess.run(["docker", "wait", container], capture_output=True, text=True, timeout=60).stdout)
+    try:
+        status = int(subprocess.run(["docker", "wait", container], capture_output=True, text=True, timeout=60).stdout)
+    except subprocess.TimeoutExpired:
+        logs = subprocess.run(["docker", "logs", "--tail", "40", container], capture_output=True, text=True)
+        pytest.fail(f"the computer kept running 60 s after `{stopped}`; the launcher last wrote:\n{logs.stdout}{logs.stderr}")
 
     assert status != 0
     assert said in subprocess.run(["docker", "logs", container], capture_output=True, text=True).stderr

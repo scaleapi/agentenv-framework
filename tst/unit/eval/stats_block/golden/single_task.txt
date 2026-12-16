@@ -1,0 +1,12 @@
+Headline: tests (min passing score 1.0), 1 task
+  mean        0.86   95% CI 0.65–1.00, run to run
+  pass rate   0.40   95% CI 0.12–0.77, run to run
+  pass@5      1.00   a single value, no interval
+  pass^5      0.00   a single value, no interval
+  Too few tasks to split the uncertainty (1; it needs 20).
+
+Runs: 5 slots · 5 graded
+Coverage: 1 of 1 tasks graded
+
+Tasks, lowest first  mean   passed
+  fix-flaky-test     0.86   2 of 5
