@@ -389,3 +389,54 @@ def test_a_claude_model_whose_limit_a_refusal_named_asks_it_on_later_turns(monke
 def test_the_config_refuses_a_token_setting_that_is_not_positive(field, value):
     with pytest.raises(ValueError):
         a2a_server.OpenCodeConfig(**{field: value})
+
+
+def test_a_model_declares_text_and_image_input_by_default():
+    config = _build_config(MODEL, None, {}, None, environ={}, web_tools=True)
+
+    assert _model_entry(config)["modalities"] == {"input": ["text", "image"], "output": ["text"]}
+
+
+@pytest.mark.parametrize("model", ["bedrock/us.amazon.ergo-1.0", "bedrock/eu.amazon.ergo-1.0", "amazon.ergo-1.0"])
+def test_a_text_only_model_declares_text_input_alone(model):
+    config = _build_config(model, None, {}, None, environ={}, web_tools=True)
+
+    assert _model_entry(config, model)["modalities"] == {"input": ["text"], "output": ["text"]}
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("text", ["text"]),
+    (" Text , ", ["text"]),
+    ("image", ["text", "image"]),
+    ("text,image,pdf", ["text", "image", "pdf"]),
+    ("pdf,text,image", ["text", "image", "pdf"]),
+    ("text,hologram", ["text"]),
+])
+def test_the_input_modalities_env_sets_what_a_model_declares(raw, expected):
+    config = _build_config(MODEL, None, {}, None, environ={"OPENCODE_INPUT_MODALITIES": raw}, web_tools=True)
+
+    assert _model_entry(config)["modalities"] == {"input": expected, "output": ["text"]}
+
+
+def test_the_input_modalities_env_overrides_a_text_only_models_default():
+    model = "bedrock/us.amazon.ergo-1.0"
+    config = _build_config(model, None, {}, None, environ={"OPENCODE_INPUT_MODALITIES": "text,image"}, web_tools=True)
+
+    assert _model_entry(config, model)["modalities"]["input"] == ["text", "image"]
+
+
+@pytest.mark.parametrize("raw", ["", "   ", ","])
+def test_an_empty_input_modalities_env_keeps_the_default(raw):
+    config = _build_config(MODEL, None, {}, None, environ={"OPENCODE_INPUT_MODALITIES": raw}, web_tools=True)
+
+    assert _model_entry(config)["modalities"]["input"] == ["text", "image"]
+
+
+def test_a_turn_declares_the_input_modalities_its_environment_names(monkeypatch, spawned):
+    monkeypatch.setenv("OPENCODE_INPUT_MODALITIES", "text")
+
+    asyncio.run(opencode_bridge.run_opencode(prompt="go", context_id="ctx", model=MODEL, web_tools=True))
+
+    ((_argv, env),) = spawned
+    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+    assert _model_entry(config)["modalities"]["input"] == ["text"]
