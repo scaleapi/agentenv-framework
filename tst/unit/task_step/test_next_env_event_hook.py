@@ -325,7 +325,7 @@ async def test_work_a_server_has_under_way_ends_before_the_clock_jumps(hook, gat
                         "actions": _add("rug listed")})
     running = ["build: unit tests"]
 
-    async def read(_):
+    async def read(*_):
         return Activity(running=list(running))
 
     monkeypatch.setattr(gateway._server_activity, "read", read)

@@ -276,7 +276,7 @@ def _servers(gateway, monkeypatch) -> SimpleNamespace:
     which also keeps the virtual time of each read."""
     servers = SimpleNamespace(running=[], release_at=None, read_at=[])
 
-    async def read(_):
+    async def read(*_):
         servers.read_at.append(gateway._clock.read()["virtual_time"])
         return Activity(running=list(servers.running), release_at=servers.release_at)
 
@@ -325,6 +325,23 @@ async def test_work_under_way_with_nothing_scheduled_keeps_the_conversation_open
     gateway._notifications.notify("Build", "unit tests passed")  # what the build sends as it ends
     servers.running = []
     assert await ended == {"message": []}
+
+
+@pytest.mark.asyncio
+async def test_what_work_sends_as_it_ends_between_two_of_the_hook_s_reads_still_wakes_the_agent(hook, gateway, monkeypatch):
+    servers = _servers(gateway, monkeypatch)
+    servers.running = ["build: unit tests"]
+    real_due = hook._due
+
+    async def due_then_the_build_ends(envs, role, now):
+        found = await real_due(envs, role, now)
+        if servers.running:
+            gateway._notifications.notify("Build", "unit tests passed")
+            servers.running = []
+        return found
+
+    monkeypatch.setattr(hook, "_due", due_then_the_build_ends)
+    assert await hook.post_turn(_turn(hook, _context()), {}) == {"message": []}
 
 
 @pytest.mark.asyncio

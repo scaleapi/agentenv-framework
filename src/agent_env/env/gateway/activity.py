@@ -16,7 +16,7 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import httpx
 
@@ -48,9 +48,10 @@ class ServerActivity:
         self._endpoints: dict[str, Endpoint | None] = {}
         self._failed_reads: dict[str, int] = {}
 
-    async def read(self, servers: Sequence[tuple[str, str]]) -> Activity:
-        """The activity of ``servers``, (name, base URL) pairs. A server whose card can't be read yet says nothing
-        and is asked again next time, up to CARD_READ_TRIES times."""
+    async def read(self, servers: Sequence[tuple[str, str]], headers: Mapping[str, dict] | None = None) -> Activity:
+        """The activity of ``servers``, (name, base URL) pairs, each asked with its ``headers`` by name (the control
+        token of a server that takes one). A server whose card can't be read yet says nothing and is asked again
+        next time, up to CARD_READ_TRIES times."""
         async with httpx.AsyncClient() as client:
             unknown = [(name, base) for name, base in servers if name not in self._endpoints]
             for (name, _), found in zip(unknown, await asyncio.gather(
@@ -62,7 +63,8 @@ class ServerActivity:
                         self._endpoints[name] = None
                 else:
                     self._endpoints[name] = found
-            return await poll_activity(client, [e for name, _ in servers if (e := self._endpoints.get(name))])
+            return await poll_activity(client, [e for name, _ in servers if (e := self._endpoints.get(name))],
+                                       headers or {})
 
 
 def in_state(state: dict, activity: Activity, now: datetime | None) -> dict:
@@ -79,9 +81,10 @@ def in_state(state: dict, activity: Activity, now: datetime | None) -> dict:
     return {**state, "at_work": at_work, "next_event_at": _iso(upcoming) if upcoming is not None else None}
 
 
-async def poll_activity(client: httpx.AsyncClient, endpoints: Sequence[Endpoint]) -> Activity:
+async def poll_activity(client: httpx.AsyncClient, endpoints: Sequence[Endpoint],
+                        headers: Mapping[str, dict]) -> Activity:
     """Each server's activity now."""
-    results = await asyncio.gather(*(_poll_one(client, *endpoint) for endpoint in endpoints))
+    results = await asyncio.gather(*(_poll_one(client, *endpoint, headers.get(endpoint[0])) for endpoint in endpoints))
     return Activity(
         running=[label for running, _, _ in results for label in running],
         release_at=min((at for _, held, _ in results for at in held), default=None),
@@ -101,10 +104,11 @@ async def _endpoint(client: httpx.AsyncClient, name: str, base: str) -> Endpoint
     return name, verb, f"{base.rstrip('/')}{endpoint}"
 
 
-async def _poll_one(client: httpx.AsyncClient, name: str, verb: str, url: str) -> tuple[list[str], list[datetime], bool]:
+async def _poll_one(client: httpx.AsyncClient, name: str, verb: str, url: str,
+                    headers: dict | None) -> tuple[list[str], list[datetime], bool]:
     """One server's (running labels, release times, whether it didn't answer)."""
     try:
-        response = await client.request(verb, url, timeout=ACTIVITY_POLL_TIMEOUT_S)
+        response = await client.request(verb, url, headers=headers, timeout=ACTIVITY_POLL_TIMEOUT_S)
         response.raise_for_status()
         body = response.json()
         running = [f"{name}: {item['label']}" for item in body.get("running", [])]
