@@ -326,3 +326,53 @@ async def test_the_lease_is_renewed_while_the_driver_waits_for_its_cancelled_run
     with pytest.raises(asyncio.CancelledError):
         await running
     assert get_eval_instance(driver.instance_id).status == "interrupted"
+
+
+@pytest.mark.asyncio
+async def test_the_final_summary_waits_for_what_the_runs_write_after_they_end(stores):
+    runner = FakeRunner(usage=[usage("solver", "opus", 0.5)], teardown_usage=[usage("executor", "haiku", 0.25)])
+    run, _ = await drive(request(task("tasks/a"), task("tasks/b")), runner)
+    assert sorted(runner.settled) == ["fake-1", "fake-2"]
+    assert run.summary.usage.cost_usd == pytest.approx(2 * 0.75)
+    assert get_eval_instance(run.instance_id).final_summary["usage"]["cost_usd"] == pytest.approx(2 * 0.75)
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_the_runner_fails_still_follows_every_run_to_its_end(stores):
+    class FailsTheFirstCancel(FakeRunner):
+        async def cancel(self, run_id):
+            if run_id == "fake-1":
+                self.end(run_id, result("cancelled", cause="cancelled"), RunStatus.CANCELED)
+                raise ConnectionError("the cancel's answer was lost")
+            return await super().cancel(run_id)
+
+    runner = FailsTheFirstCancel(polls=None)
+    driver = EvalDriver(plan_eval(request(task("tasks/a"), task("tasks/b")), runner), runner)
+    running = asyncio.ensure_future(driver.run())
+    await until(lambda: len(runner.submitted) == 2)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert [str(s.state) for s in get_slots(driver.instance_id)] == ["cancelled", "cancelled"]
+    assert (runner.cancelled, get_eval_instance(driver.instance_id).status) == (["fake-2"], "interrupted")
+
+
+@pytest.mark.asyncio
+async def test_runs_the_runner_cant_say_the_end_of_leave_their_attempts_interrupted_and_the_instance_released(stores):
+    class StatusDown(FakeRunner):
+        async def status(self, run_id):
+            if self.cancelled:
+                raise ConnectionError("the runner's status read lost its connection")
+            return await super().status(run_id)
+
+    runner = StatusDown(polls=None, ignore_cancel=True)
+    driver = EvalDriver(plan_eval(request(task("tasks/a")), runner), runner)
+    running = asyncio.ensure_future(driver.run())
+    await until(lambda: runner.submitted)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    [slot] = get_slots(driver.instance_id)
+    assert (slot.state, slot.result) == (SlotState.INTERRUPTED, None)
+    stored = get_eval_instance(driver.instance_id)
+    assert (stored.status, stored.driver) == ("interrupted", None)

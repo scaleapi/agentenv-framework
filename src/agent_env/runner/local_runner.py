@@ -19,7 +19,7 @@ import os
 import socket
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Collection, Optional
 
 from agent_env.runner import store as run_store
 from agent_env.runner.runner import KEEP_KEY, RunHandle, RunRecord, Runner, RunStatus, run_outcome
@@ -156,6 +156,12 @@ class LocalRunner(Runner):
                                run_id, type(result).__name__, result)
 
     # --- Runner API --------------------------------------------------------
+
+    async def settle(self, run_ids: Collection[str]) -> None:
+        """Wait for each run's task, which ends with its teardown: a run is marked ended before its teardown runs."""
+        tasks = [task for run_id in run_ids if (task := self._inflight.get(run_id)) is not None]
+        if tasks:
+            await asyncio.wait(tasks)
 
     @property
     def workers_limit(self) -> Optional[int]:

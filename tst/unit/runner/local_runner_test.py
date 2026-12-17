@@ -208,6 +208,27 @@ async def test_with_no_workers_configured_it_runs_two_at_once_unless_a_caller_ad
     assert (gauge["max"], runner.workers) == (3, 3)
 
 
+@pytest.mark.asyncio
+async def test_settle_waits_for_the_teardown_of_a_run_already_marked_ended(docs, monkeypatch):
+    torn_down = asyncio.Event()
+
+    async def slow_teardown(run_id, context):
+        await asyncio.sleep(0.3)
+        torn_down.set()
+
+    _install_task(monkeypatch, _FakeTask())
+    monkeypatch.setattr(LocalRunner, "_tear_down", staticmethod(slow_teardown))
+    runner = LocalRunner(workers=1)
+    handle = await runner.submit("t1", 1)
+    try:
+        assert (await _drain(runner, handle.run_id)).status is RunStatus.COMPLETED
+        assert not torn_down.is_set()
+        await asyncio.wait_for(runner.settle([handle.run_id, "no-such-run"]), 5)
+        assert torn_down.is_set()
+    finally:
+        await runner.stop()
+
+
 def test_configured_workers_are_a_ceiling_a_caller_is_refused_above():
     runner = LocalRunner(workers=2)
     runner.admit(2)

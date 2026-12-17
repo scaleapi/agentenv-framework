@@ -10,7 +10,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, ClassVar, Optional
+from typing import Any, ClassVar, Collection, Optional
 
 KEEP_KEY = "keep"
 
@@ -136,6 +136,11 @@ class Runner(ABC):
     @abstractmethod
     async def cancel(self, run_id: str) -> bool:
         """Request cancellation; True if the run was queued/running and is now canceled."""
+
+    async def settle(self, run_ids: Collection[str]) -> None:
+        """Return once each of ``run_ids`` that has ended has also written what it writes after it ends, such as its
+        teardown's usage, so a caller summing its runs reads all of it. This default returns at once, for a runner that
+        marks a run ended only after that."""
 
     @property
     def workers_limit(self) -> Optional[int]:

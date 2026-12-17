@@ -7,7 +7,8 @@ metadata (``EVAL_SLOT_KEY``), from which a runner that honours idempotency keys 
 runner says a run ended, its slot takes the result the run's task instance recorded (``agent_env.task.result``), never
 a score from its metadata. A grader failure leaves the slot ungraded, flagged for the task's author, and nothing is run
 again here, an infrastructure failure included. The summary is written after every poll in which a slot got a result,
-and the final one as the lease is released, finished.
+and the final one as the lease is released, finished, once the runner says the runs have written what they write after
+they end (``Runner.settle``), their teardowns' usage among it.
 
 On a first Ctrl-C or SIGTERM (``drive``) the driver cancels the runs in flight and waits for each to end, its attempt
 ending as its run did, cancelled or as it finished first, and releases the instance interrupted; slots never submitted
@@ -109,6 +110,7 @@ class EvalDriver:
         self.result: Optional[EvalRun] = None
         self._ledgers: dict[str, list[Mapping[str, Any]]] = {}
         self._in_flight: dict[str, _InFlight] = {}
+        self._submitted: list[str] = []
         self._lease: Optional[DriverLease] = None
         self._renewed = time.monotonic()
 
@@ -131,6 +133,7 @@ class EvalDriver:
             self.start()
         try:
             await self._submit_and_follow()
+            await self._settle()
         except LeaseLostError:
             raise
         except (asyncio.CancelledError, Exception):
@@ -151,10 +154,25 @@ class EvalDriver:
 
     async def _wait(self) -> None:
         """One poll interval, the lease renewed first when it's due."""
+        self._renew_if_due()
+        await asyncio.sleep(self.POLL_SECONDS)
+
+    def _renew_if_due(self) -> None:
         if time.monotonic() - self._renewed >= self.RENEW_SECONDS:
             self._lease.renew()
             self._renewed = time.monotonic()
-        await asyncio.sleep(self.POLL_SECONDS)
+
+    async def _settle(self) -> None:
+        """Wait, renewing the lease, until the runs this driver submitted have written what they write after they end,
+        their teardowns' usage among it, so the final summary sums all of it."""
+        settling = asyncio.ensure_future(self.runner.settle(list(self._submitted)))
+        try:
+            while not settling.done():
+                await asyncio.wait({settling}, timeout=self.POLL_SECONDS)
+                self._renew_if_due()
+            settling.result()
+        finally:
+            settling.cancel()
 
     async def _submit(self, slot: Slot) -> None:
         request, task, n = self.plan.request, self.plan.task(slot), len(slot.attempts) + 1
@@ -174,6 +192,7 @@ class EvalDriver:
     def _record(self, slot: Slot, n: int, handle: RunHandle) -> None:
         self.slots[slot.id] = self._lease.append_attempt(slot.id, Attempt(handle.run_id, handle.instance_id), n=n)
         self._in_flight[handle.run_id] = _InFlight(slot.id, handle)
+        self._submitted.append(handle.run_id)
         self._event(EventKind.SUBMITTED, slot.id, handle.run_id)
 
     async def _poll(self) -> bool:
@@ -200,20 +219,38 @@ class EvalDriver:
                     task_bug=state is SlotState.UNGRADED and result.get("cause") == Cause.VERIFIER_FAILED)
 
     async def _interrupt(self) -> None:
+        """Cancel the runs in flight, follow each to its end and release the instance interrupted. A run whose cancel
+        fails is followed all the same; if the runner can't say how they ended, their attempts end interrupted. A
+        second cancel stops the wait, and the attempts still in flight end cancelled."""
         self._event(EventKind.CANCELLING)
         try:
-            await asyncio.gather(*(self.runner.cancel(run_id) for run_id in list(self._in_flight)))
+            runs = list(self._in_flight)
+            for run_id, cancelled in zip(runs, await asyncio.gather(*(self.runner.cancel(run_id) for run_id in runs),
+                                                                    return_exceptions=True)):
+                if isinstance(cancelled, Exception):
+                    logger.warning("Couldn't cancel run %s: %s: %s", run_id, type(cancelled).__name__, cancelled)
             while self._in_flight:
                 if not await self._poll():
                     await self._wait()
+            await self._settle()
         except asyncio.CancelledError:
             self._event(EventKind.STOPPED_WAITING)
-            for run_id, flight in list(self._in_flight.items()):
-                self.slots[flight.slot_id] = self._lease.end_attempt(flight.slot_id, run_id, SlotState.CANCELLED)
-                del self._in_flight[run_id]
+            self._abandon(SlotState.CANCELLED)
             self._release(EvalInstanceStatus.INTERRUPTED)
             raise
+        except LeaseLostError:
+            raise
+        except Exception as e:
+            logger.warning("Couldn't follow the runs to their end, so their attempts end interrupted: %s: %s",
+                           type(e).__name__, e)
+            self._abandon(SlotState.INTERRUPTED)
         self._release(EvalInstanceStatus.INTERRUPTED)
+
+    def _abandon(self, state: SlotState) -> None:
+        """End the attempts still in flight ``state``, with no result, their runs followed no further."""
+        for run_id, flight in list(self._in_flight.items()):
+            self.slots[flight.slot_id] = self._lease.end_attempt(flight.slot_id, run_id, state)
+            del self._in_flight[run_id]
 
     def _summary(self, status: EvalInstanceStatus) -> EvalSummary:
         """A progress summary from the slots this driver holds and the usage of the attempts that have ended."""

@@ -69,15 +69,17 @@ class FakeRun:
 class FakeRunner(Runner):
     """Each run lasts ``polls`` status reads (None: until cancelled), then records ``outcome(run)`` as its task
     instance's result, None recording none. A cancelled run records the cancelled result and is torn down, unless
-    ``ignore_cancel``. ``submit_gate``, when set, holds every submit until it is set."""
+    ``ignore_cancel``. ``submit_gate``, when set, holds every submit until it is set. ``settle`` records each ended
+    run's ``teardown_usage``, as a teardown that writes after the run is marked ended does."""
 
     type = "fake"
 
     def __init__(self, outcome: Callable[[FakeRun], Optional[dict]] = passed, *, polls: Optional[int] = 1,
                  limit: Optional[int] = None, ignore_cancel: bool = False, usage: Optional[list[dict]] = None,
-                 submit_gate: Optional[asyncio.Event] = None):
+                 submit_gate: Optional[asyncio.Event] = None, teardown_usage: Optional[list[dict]] = None):
         self.outcome, self.polls, self.limit, self.ignore_cancel = outcome, polls, limit, ignore_cancel
-        self.usage, self.submit_gate = usage or [], submit_gate
+        self.usage, self.submit_gate, self.teardown_usage = usage or [], submit_gate, teardown_usage or []
+        self.settled: list[str] = []
         self.runs: dict[str, FakeRun] = {}
         self.peak = 0
         self.cancelled: list[str] = []
@@ -129,6 +131,14 @@ class FakeRunner(Runner):
 
     async def stop(self) -> None:
         self.stopped = True
+
+    async def settle(self, run_ids) -> None:
+        for run_id in run_ids:
+            run = self.runs[run_id]
+            if run.status.is_terminal and run_id not in self.settled:
+                self.settled.append(run_id)
+                if self.teardown_usage:
+                    get_task_instance_store().record_usage_sync(run.instance_id, [dict(e) for e in self.teardown_usage])
 
     def end(self, run_id: str, outcome: Optional[dict], status: RunStatus = RunStatus.COMPLETED,
             error: Optional[str] = None) -> None:
