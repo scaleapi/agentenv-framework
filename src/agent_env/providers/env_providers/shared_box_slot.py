@@ -74,20 +74,24 @@ async def release_slot(slot: SharedBoxSlot) -> None:
         await provider.close()
 
 
-async def tear_down_slot_of_box(provider: SandboxProvider, sandbox_id: str, box_id: str, layout: StackLayout) -> None:
-    """Tear down slot ``layout`` of shared box ``box_id``, the sandbox ``sandbox_id``, reattached through ``provider``.
-    A box that is gone or has exited took the slot with it, so that is done; a sandbox that isn't that box raises."""
+async def tear_down_slot_of_box(provider: SandboxProvider, sandbox_id: str, box_id: str, layout: StackLayout,
+                                claim: str | None = None) -> None:
+    """Tear down slot ``layout`` of shared box ``box_id``, the sandbox ``sandbox_id``, reattached through ``provider``,
+    as ``tear_down_slot`` does. A box that is gone or has exited took the slot with it, so that is done; a sandbox that
+    isn't that box raises."""
     try:
         box = await provider.get_shared_box(sandbox_id, box_id)
     except SandboxNotFoundError:
         return
-    await tear_down_slot(box, layout)
+    await tear_down_slot(box, layout, claim)
 
 
-async def tear_down_slot(sandbox: Sandbox, layout: StackLayout) -> None:
+async def tear_down_slot(sandbox: Sandbox, layout: StackLayout, claim: str | None = None) -> None:
     """End one slot's stack on a VM other slots share, leaving the VM and every other slot running. Idempotent, so a
     retry after a dropped connection is safe. Raises for the default stack, or for a sandbox that is not a VM, since
-    only a VM holds slots; raises too if the script fails, so the caller never counts a slot gone that isn't.
+    only a VM holds slots; raises too if the script fails, so the caller never counts a slot gone that isn't. With the
+    ``claim`` of the deploy whose stack it ends, a slot another claim now holds is left as it is and counts as done
+    (``StackLayout.teardown_script_of``).
 
     The caller must first cancel or await the slot's own deploy: a ``compose up`` still running can create containers
     after the script has listed them, and the slot would be counted gone while it still holds its ports."""
@@ -95,7 +99,7 @@ async def tear_down_slot(sandbox: Sandbox, layout: StackLayout) -> None:
         raise ValueError("tear_down_slot ends one slot of a shared VM; the default stack ends with its VM")
     if sandbox.mode != SANDBOX_MODE_VM:
         raise ValueError(f"slot {layout.compose_project} can only be on a VM, not a {sandbox.mode} sandbox")
-    await sandbox.exec_script(layout.teardown_script, max_retries=TEARDOWN_RETRIES)
+    await sandbox.exec_script(layout.teardown_script_of(claim), max_retries=TEARDOWN_RETRIES)
 
 
 async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str) -> str:
@@ -118,9 +122,11 @@ async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str) -> str
         f"mkdir -p {claim_dir}",
         f"offer=$(mktemp {claim_dir}/.owner.XXXXXX)",
         f'printf %s {shlex.quote(owner)} > "$offer"',
-        f'ln "$offer" {claim_dir}/owner 2>/dev/null || true',
+        f'linked=$(ln "$offer" {claim_dir}/owner 2>&1) || [ -e {claim_dir}/owner ] || '
+        '{ rm -f "$offer"; echo "its owner could not be recorded:" $linked; exit 1; }',
         'rm -f "$offer"',
-        f'[ "$(cat {claim_dir}/owner)" = {shlex.quote(owner)} ] || {{ echo "another owner claimed it"; exit 1; }}',
+        f"current=$(cat {claim_dir}/owner)",
+        f'[ "$current" = {shlex.quote(owner)} ] || {{ echo "another owner claimed it"; exit 1; }}',
         f'mkdir {claim_dir}/lease 2>/dev/null || {{ echo "another deploy holds it"; exit 1; }}',
         f"printf %s {claim} > {claim_dir}/lease/claim",
     ])

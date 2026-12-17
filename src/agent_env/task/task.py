@@ -28,7 +28,8 @@ from agent_env.task_step.preflight import pinned
 from agent_env.task.outcome import FailedStep
 from agent_env.task.result import record_cancelled_run, record_run_end
 from agent_env.task.run_lock import run_recorded, step_dispatched, step_ended
-from agent_env.task.teardown import TORN_DOWN_KEY, env_record_ids, tear_down_rolled_back
+from agent_env.task.teardown import (TORN_DOWN_KEY, RecordedSandbox, env_record_ids, env_record_slot,
+                                     tear_down_rolled_back)
 from agent_env.task.usage.ledger import entries_of
 from agent_env.task.usage.running import running_usage
 from agent_env.task_step.context import (
@@ -55,6 +56,14 @@ def _sandbox_ids(key: str, record: dict) -> list[tuple[Optional[str], Optional[s
     return [(None, None, record["sandbox_id"])] if record.get("sandbox_id") else []
 
 
+def _identities(key: str, record: dict) -> list[tuple[Optional[str], Optional[str], str, str]]:
+    """Each ``_sandbox_ids`` entry with what names it in ``TORN_DOWN_KEY``: its id, or for an env's own sandbox that is
+    a slot of a shared box, that slot's ``RecordedSandbox.key``, so a slot is never taken for another on the same box."""
+    slot = env_record_slot(record) if key == "deployed_envs" else None
+    return [(k, service, i, RecordedSandbox(i, None, "env", slot).key if slot is not None and k is None else i)
+            for k, service, i in _sandbox_ids(key, record)]
+
+
 def _rolled_back_sandboxes(before: dict, after: dict, live: dict) -> dict:
     """The sandbox coordinates of every sandbox that a deployed env / agent / sandbox in the stored
     context ``before`` an undo names and no record ``after`` it names, shaped like the context's own
@@ -64,19 +73,20 @@ def _rolled_back_sandboxes(before: dict, after: dict, live: dict) -> dict:
     attempt is discoverable nowhere.
     """
     slices = ("deployed_envs", "deployed_agents", "deployed_sandboxes")
-    kept = {i for key in slices for e in after.get(key) or [] for _, _, i in _sandbox_ids(key, e)}
+    kept = {name for key in slices for e in after.get(key) or [] for *_, name in _identities(key, e)}
 
     def gone(key: str) -> list[tuple[dict, list]]:
         named, found = set(kept), []
         for e in [*(before.get(key) or []), *(live.get(key) or [])]:
-            if fresh := [entry for entry in _sandbox_ids(key, e) if entry[2] not in named]:
-                named.update(i for _, _, i in fresh)
+            if fresh := [entry for entry in _identities(key, e) if entry[3] not in named]:
+                named.update(name for *_, name in fresh)
                 found.append((e, fresh))
         return found
 
     def env(e: dict, fresh: list) -> dict:
-        record = {"sandbox_id": None, "sandbox_type": e.get("sandbox_type"), "sandbox_ids": {}}
-        for key, service, i in fresh:
+        record = {"sandbox_id": None, "sandbox_type": e.get("sandbox_type"), "sandbox_ids": {},
+                  "env_id": e.get("env_id"), "stack_layout": e.get("stack_layout"), "slot_claim": e.get("slot_claim")}
+        for key, service, i, _ in fresh:
             if key is None:
                 record["sandbox_id"] = i
             elif service is None:

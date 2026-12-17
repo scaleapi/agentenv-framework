@@ -162,21 +162,38 @@ class StackLayout:
 
     @property
     def teardown_script(self) -> str:
+        """``teardown_script_of`` with no claim to check: it tears the slot down whoever holds it now."""
+        return self.teardown_script_of(None)
+
+    def teardown_script_of(self, claim: str | None) -> str:
         """A root shell script that removes this slot's stack and nothing else on the VM: every container, volume and
         network its compose project labels, then the image tags its loads gave (``slot_image_prefix``), then its dir and
         scratch files, and last its claim's lease, so its owner may claim it again. An image another slot also loaded
         keeps that slot's tag. Idempotent, and it needs no compose file, so it also clears a slot whose deploy failed
         before writing one; a network or tag another teardown of the slot removed meanwhile counts as removed. Raises
         for the default stack, which has the VM to itself and goes with it, and for any layout not made by ``for_slot``:
-        a hand-built project such as ``s1-x`` would have its files caught by ``s1``'s glob."""
+        a hand-built project such as ``s1-x`` would have its files caught by ``s1``'s glob.
+
+        With ``claim``, it tears down only that deploy's stack: it takes the lease for the teardown when none is held,
+        so no deploy claims the slot partway through, and when another claim holds the lease it leaves the slot as it
+        is and succeeds, as that claim was only granted once ``claim``'s stack was gone."""
         if not self.is_slot:
             raise ValueError("only a slot's stack is torn down on its own; the default stack ends with its VM")
         if self.slot_index is None:
             raise ValueError(f"only a layout made by StackLayout.for_slot is torn down, so its dir and scratch glob "
                              f"can't reach another stack's files; got {self}")
         label = shlex.quote(f"label=com.docker.compose.project={self.compose_project}")
+        lease = shlex.quote(f"{self.claim_dir}/lease")
+        held = [] if claim is None else [
+            f"mkdir -p {shlex.quote(self.claim_dir)}",
+            f"if mkdir {lease} 2>/dev/null; then printf %s {shlex.quote(claim)} > {lease}/claim",
+            f'elif [ "$(cat {lease}/claim 2>/dev/null)" != {shlex.quote(claim)} ]; then '
+            f'echo "another deploy holds slot {self.compose_project}, so it is left as it is"; exit 0',
+            "fi",
+        ]
         return "\n".join([
             "set -eu",
+            *held,
             f"containers=$(docker ps -aq --filter {label})",
             '[ -z "$containers" ] || docker rm -f -v $containers >/dev/null',
             f"volumes=$(docker volume ls -q --filter {label})",
@@ -191,7 +208,7 @@ class StackLayout:
             '  if ! docker rmi "$tag" >/dev/null && docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi',
             'done',
             f"rm -rf {shlex.quote(self.app_dir)} {shlex.quote(self.scratch_prefix)}*",
-            f"rm -rf {shlex.quote(self.claim_dir)}/lease",
+            f"rm -rf {lease}",
         ])
 
     def scratch_path(self, name: str) -> str:

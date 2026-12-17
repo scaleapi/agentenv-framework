@@ -16,10 +16,11 @@ from agent_env.providers.env_providers import env_gateway_provider
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
 from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot, claim_slot, release_slot, tear_down_slot
 from agent_env.providers.env_providers.stack_layout import CLAIMED_SLOTS_DIR, StackLayout
-from agent_env.providers.sandbox_providers.modal_sandbox import SharedBoxMismatch
+from agent_env.providers.sandbox_providers.modal_sandbox import SharedBoxMismatch, SharedBoxTerminateRefused
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError
 from agent_env.providers.sandbox_providers.shared_box_walls import SLOT_COUNT
 from agent_env.task import teardown
+from agent_env.task.task import _rolled_back_sandboxes
 from agent_env.task.teardown import RecordedSandbox
 from agent_env.task_step.context import TaskStepContext
 from tst.unit.providers.env_providers.stack_layout_test import _deploy, _RecordingVm, _scripts, _walled_vm
@@ -34,8 +35,13 @@ def _box(*, walls_verified: bool = True) -> _RecordingVm:
     return vm
 
 
-def _torn_down(vm: _RecordingVm) -> int:
-    return _scripts(vm).count(SLOT_1.teardown_script)
+def _is_teardown(script: str, layout: StackLayout = SLOT_1) -> bool:
+    """Whether ``script`` tears down ``layout``, for whatever claim."""
+    return script.startswith("set -eu\n") and script.endswith(layout.teardown_script.removeprefix("set -eu"))
+
+
+def _torn_down(vm: _RecordingVm, layout: StackLayout = SLOT_1) -> int:
+    return sum(_is_teardown(script, layout) for script in _scripts(vm))
 
 
 def _answering(vm: _RecordingVm, answer, *, script_with: str = "", curl_without_header: bool = False) -> None:
@@ -162,7 +168,7 @@ async def test_a_failed_slot_deploy_raises_its_own_error_when_the_teardown_fails
     async def exec_script(script, **kwargs):
         if "compose -p s1 up" in script:
             raise RuntimeError("compose up failed")
-        if script == SLOT_1.teardown_script:
+        if _is_teardown(script):
             raise RuntimeError("teardown failed")
         return await up(script, **kwargs)
 
@@ -370,13 +376,22 @@ class _TeardownBackend:
         pass
 
 
-def _recorded(stack_layout, slot_claim=None) -> TaskStepContext:
-    context = TaskStepContext()
-    context.deployed_envs.append(DeployedGatewayEnv(
-        env_id="crm", env_version=1, env_provider_type="gateway", gateway_url="https://g", sandbox_id="sb-box",
+def _slot_env(stack_layout, slot_claim=None, env_id: str = "crm") -> DeployedGatewayEnv:
+    return DeployedGatewayEnv(
+        env_id=env_id, env_version=1, env_provider_type="gateway", gateway_url="https://g", sandbox_id="sb-box",
         sandbox_type="modal_vm", stack_layout=stack_layout,
-        slot_claim={"box_id": "box-1", "claim": "c1"} if slot_claim is None else slot_claim))
-    return context
+        slot_claim={"box_id": "box-1", "claim": "c1"} if slot_claim is None else slot_claim)
+
+
+def _recorded(stack_layout, slot_claim=None) -> TaskStepContext:
+    return TaskStepContext(deployed_envs=[_slot_env(stack_layout, slot_claim)])
+
+
+def _after_rollback(before: TaskStepContext, after: TaskStepContext) -> TaskStepContext:
+    """``after``, marked as a retry's undo marks it when it rolls ``before`` back to it."""
+    after.metadata["retry_resets"] = [{"rolled_back_sandboxes": _rolled_back_sandboxes(before.to_dict(),
+                                                                                       after.to_dict(), {})}]
+    return after
 
 
 def _rolled_back(context: TaskStepContext, layout: StackLayout, claim: str) -> None:
@@ -458,7 +473,7 @@ async def test_a_runs_teardown_releases_a_slot_redeployed_into_the_same_box_afte
     await teardown.tear_down_rolled_back(context)
     report = await teardown.tear_down(context, teardown.recorded_sandboxes(context), [], timeout=5)
 
-    assert (_torn_down(vm), _scripts(vm).count(slot_2.teardown_script)) == (1, 1)
+    assert (_torn_down(vm), _torn_down(vm, slot_2)) == (1, 1)
     assert [s.shared_box_slot.layout for s in report.terminated] == [slot_2]
     assert teardown.recorded_still_up(context) == ()
     vm.terminate.assert_not_awaited()
@@ -480,7 +495,27 @@ async def test_a_runs_teardown_releases_its_redeploy_into_the_slot_a_rollback_al
     assert teardown.recorded_still_up(context) == ()
 
 
+@pytest.mark.parametrize("survivors", [[], [_slot_env(StackLayout.for_slot(2).to_record(),
+                                                         {"box_id": "box-1", "claim": "c2"}, "erp")]],
+                         ids=["its only slot on the box", "another of its slots stays on the box"])
+@pytest.mark.asyncio
+async def test_a_retry_that_rolls_back_a_slot_deploy_releases_that_slot_and_never_ends_the_box(monkeypatch, survivors):
+    vm = _box()
+    backend = _TeardownBackend(vm)
+    backend.terminate_sandbox.side_effect = SharedBoxTerminateRefused("sb-box", "box-1")
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda sandbox_type: backend)
+    before = TaskStepContext(deployed_envs=[_slot_env(SLOT_1.to_record()), *survivors])
+    context = _after_rollback(before, TaskStepContext(deployed_envs=list(survivors)))
+
+    report = await teardown.tear_down_rolled_back(context)
+
+    assert ([s.key for s in report.terminated], report.still_up) == (["sb-box#s1#c1"], ())
+    assert (_torn_down(vm), _torn_down(vm, StackLayout.for_slot(2))) == (1, 0)
+    backend.terminate_sandbox.assert_not_awaited()
+
+
 _CLAIM_DOCKER = """#!/bin/sh
+echo "$*" >> "$DOCKER_LOG"
 [ "$1 $2" = "ps -aq" ] && [ -n "$LEFT" ] && echo "$LEFT"
 exit 0
 """
@@ -500,13 +535,18 @@ class _LocalBox:
         (bin_dir / "docker").write_text(_CLAIM_DOCKER)
         (bin_dir / "docker").chmod(0o755)
         self.path = f"{bin_dir}:{os.environ['PATH']}"
+        self.log = str(root / "docker.log")
+
+    def removed(self, container: str) -> bool:
+        return os.path.exists(self.log) and f"rm -f -v {container}" in open(self.log).read()
 
     async def exec_with_output(self, *args: str) -> tuple[int, str, str]:
         assert args[:2] == ("bash", "-c")
         script = (args[2].replace(CLAIMED_SLOTS_DIR, f"{self.root}/claimed")
                   .replace(" /app/", f" {self.root}/app/").replace(" /tmp/", f" {self.root}/tmp/"))
         assert not any(path in script for path in (" /app", " /tmp", "/var/lib")), script
-        ran = await asyncio.create_subprocess_exec("bash", "-c", script, env={"PATH": self.path, "LEFT": self.left},
+        ran = await asyncio.create_subprocess_exec("bash", "-c", script,
+                                                   env={"PATH": self.path, "LEFT": self.left, "DOCKER_LOG": self.log},
                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         stdout, stderr = await ran.communicate()
         return ran.returncode, stdout.decode(), stderr.decode()
@@ -554,4 +594,50 @@ async def test_a_slot_is_its_first_owners_for_the_boxs_life_who_may_claim_it_aga
     with pytest.raises(RuntimeError, match="another owner claimed it"):
         await claim_slot(box, SLOT_1, "booking-2")
     with pytest.raises(RuntimeError, match="another deploy holds it"):
+        await claim_slot(box, SLOT_1, "booking-1")
+
+
+@pytest.mark.asyncio
+async def test_a_slot_deploy_a_retry_rolled_back_leaves_the_slot_for_its_owners_rebuild(monkeypatch, tmp_path):
+    box = _LocalBox(tmp_path)
+    claim = await claim_slot(box, SLOT_1, "booking-1")
+    backend = _TeardownBackend(box)
+    backend.terminate_sandbox.side_effect = SharedBoxTerminateRefused("sb-box", "box-1")
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda sandbox_type: backend)
+    before = TaskStepContext(deployed_envs=[_slot_env(SLOT_1.to_record(), {"box_id": "box-1", "claim": claim})])
+    context = _after_rollback(before, TaskStepContext())
+
+    report = await teardown.tear_down_rolled_back(context)
+    again = await claim_slot(box, SLOT_1, "booking-1")
+
+    assert report.still_up == ()
+    assert again != claim
+
+
+@pytest.mark.asyncio
+async def test_a_stale_teardown_of_a_slot_its_owner_claimed_again_leaves_the_new_stack_running(tmp_path):
+    box = _LocalBox(tmp_path)
+    first = await claim_slot(box, SLOT_1, "booking-1")
+    await tear_down_slot(box, SLOT_1, first)
+    second = await claim_slot(box, SLOT_1, "booking-1")
+    box.left = "cid-second"
+
+    await tear_down_slot(box, SLOT_1, first)
+
+    assert not box.removed("cid-second")
+    box.left = ""
+    with pytest.raises(RuntimeError, match="another deploy holds it"):
+        await claim_slot(box, SLOT_1, "booking-1")
+    box.left = "cid-second"
+    await tear_down_slot(box, SLOT_1, second)
+    assert box.removed("cid-second")
+
+
+@pytest.mark.asyncio
+async def test_a_claim_whose_owner_cant_be_recorded_is_refused_as_that_not_as_another_owners(tmp_path):
+    box = _LocalBox(tmp_path)
+    (tmp_path / "claimed" / "s1").mkdir(parents=True)
+    os.symlink(tmp_path / "nowhere", tmp_path / "claimed" / "s1" / "owner")
+
+    with pytest.raises(RuntimeError, match="its owner could not be recorded"):
         await claim_slot(box, SLOT_1, "booking-1")

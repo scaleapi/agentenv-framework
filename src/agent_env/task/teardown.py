@@ -160,8 +160,7 @@ def _rolled_back(context: TaskStepContext) -> list[RecordedSandbox]:
         found += [RecordedSandbox(sandbox["sandbox_id"], sandbox["sandbox_type"], "sandbox")
                   for sandbox in gone.get("deployed_sandboxes") or []]
         found += [RecordedSandbox(sandbox_id, sandbox_type, "env",
-                                  _slot_of(env.get("env_id"), env.get("stack_layout"), env.get("slot_claim"))
-                                  if sandbox_id == env["sandbox_id"] else None)
+                                  env_record_slot(env) if sandbox_id == env["sandbox_id"] else None)
                   for env in gone.get("deployed_envs") or []
                   for sandbox_id, sandbox_type in _sandbox_ids_of(env["sandbox_id"], env["sandbox_type"],
                                                                   env["sandbox_ids"])]
@@ -176,6 +175,11 @@ def env_records(env: DeployedEnv) -> list[RecordedSandbox]:
     return [RecordedSandbox(sandbox_id, sandbox_type, "env",
                             slot if sandbox_id == env.sandbox_id else None)
             for sandbox_id, sandbox_type in env_sandbox_ids(env)]
+
+
+def env_record_slot(record: dict) -> Optional[RecordedSlot]:
+    """The slot of a shared box a stored env record, or a rollback's copy of one, kept (``_slot_of``)."""
+    return _slot_of(record.get("env_id"), record.get("stack_layout"), record.get("slot_claim"))
 
 
 def _slot_of(env_id: Optional[str], stack_layout: object, slot_claim: object) -> Optional[RecordedSlot]:
@@ -350,7 +354,7 @@ async def terminate(sandbox: RecordedSandbox) -> bool:
         provider = build_sandbox_provider(sandbox.sandbox_type)
         try:
             if (slot := sandbox.shared_box_slot) is not None:
-                await tear_down_slot_of_box(provider, sandbox.sandbox_id, slot.box_id, slot.layout)
+                await tear_down_slot_of_box(provider, sandbox.sandbox_id, slot.box_id, slot.layout, slot.claim)
             else:
                 await provider.terminate_sandbox(sandbox.sandbox_id)
             return provider.ON_THIS_MACHINE
@@ -362,7 +366,7 @@ async def terminate(sandbox: RecordedSandbox) -> bool:
                 logger.warning("Closing teardown provider %s failed: %s: %s", sandbox.sandbox_type, type(error).__name__, error)
     if (slot := sandbox.shared_box_slot) is not None:
         provider = _DEFAULT_PROVIDERS[sandbox.slot]()
-        await tear_down_slot_of_box(provider, sandbox.sandbox_id, slot.box_id, slot.layout)
+        await tear_down_slot_of_box(provider, sandbox.sandbox_id, slot.box_id, slot.layout, slot.claim)
         return provider.ON_THIS_MACHINE
     handle = await _DEFAULT_PROVIDERS[sandbox.slot]().get_sandbox(sandbox.sandbox_id)
     await handle.terminate()

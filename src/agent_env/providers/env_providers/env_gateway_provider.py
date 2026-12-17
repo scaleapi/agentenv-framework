@@ -329,7 +329,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         """End what this provider deployed. A slot's stack is torn down first, leaving its shared VM and the other slots
         running; a teardown that fails raises, so the caller keeps the provider for another close."""
         if self._stack_layout.is_slot and self._sandbox is not None:
-            await tear_down_slot(self._sandbox, self._stack_layout)
+            await tear_down_slot(self._sandbox, self._stack_layout, self._slot_claim)
             self._sandbox = None
         if self._state_provider is not None and self._state_instance is not None:
             try:
@@ -1717,7 +1717,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         except BaseException:
             if stack_layout.is_slot:
                 try:
-                    await tear_down_slot(existing_sandbox, stack_layout)
+                    await tear_down_slot(existing_sandbox, stack_layout, self._slot_claim)
                 except Exception as e:
                     logger.warning(f"Slot {stack_layout.compose_project} on {existing_sandbox.sandbox_id} wasn't torn "
                                    f"down after its deploy failed; the run's teardown tries again: {e}")
