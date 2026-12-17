@@ -684,7 +684,8 @@ class _AgentTarget:
 class _SlotTarget(_AgentTarget):
     """Runs the script in the gateway container of one slot of a shared VM (``layout``), where the gateway is on
     loopback. An address of the env under the gateway's tunnel comes back on loopback; any other the env's record
-    holds is published through the slot's door, which a container in the slot can't reach, so it comes back None.
+    holds is published through the slot's door on a host port, and the walls drop a slot container's traffic to the
+    box itself, so it comes back None.
 
     Files are written by a process in the container, not copied in from the host: gVisor caches what the container's
     root filesystem holds, so a file ``docker cp`` adds can stay unseen inside (gVisor's FAQ, "I can't see a file
