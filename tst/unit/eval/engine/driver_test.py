@@ -493,3 +493,23 @@ async def test_a_refused_plan_leaves_the_runner_as_it_was_and_an_unset_concurren
     assert plan_eval(request(task("tasks/a")), FakeRunner(limit=2)).instance.settings.max_concurrency == 2
     assert plan_eval(request(task("tasks/a")), FakeRunner()).instance.settings.max_concurrency == 4
     assert plan_eval(request(task("tasks/a")), runner).instance.settings.max_concurrency == 4 == runner.workers
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_whose_end_fails_to_write_is_ended_by_the_interrupt(stores, monkeypatch):
+    end, calls = DriverLease.end_attempt, []
+
+    def dropped_once(self, *args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise ConnectionError("the store dropped the write")
+        return end(self, *args, **kwargs)
+
+    monkeypatch.setattr(DriverLease, "end_attempt", dropped_once)
+    runner = FakeRunner()
+    driver = EvalDriver(plan_eval(request(task("tasks/a"), task("tasks/b"), max_concurrency=1), runner), runner)
+    with pytest.raises(ConnectionError):
+        await driver.run()
+    stored = get_eval_instance(driver.instance_id)
+    assert (stored.status, stored.driver) == ("interrupted", None)
+    assert [str(s.state) for s in get_slots(driver.instance_id)] == ["graded", "planned"]

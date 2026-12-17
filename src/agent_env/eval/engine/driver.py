@@ -228,13 +228,14 @@ class EvalDriver:
 
     def _end_attempt(self, run_id: str, flight: _InFlight, state: SlotState, result: Optional[dict] = None) -> bool:
         """End the run's attempt on its slot and stop following it; False for a run its slot never recorded, as when
-        the write that adds it failed."""
-        del self._in_flight[run_id]
+        the write that adds it failed. A write that fails otherwise leaves the run followed, for the interrupt to end."""
         try:
             self.slots[flight.slot_id] = self._lease.end_attempt(flight.slot_id, run_id, state, result)
         except StaleAttemptError:
             logger.warning("Run %s ended %s, but slot %s never recorded it", run_id, state, flight.slot_id)
+            del self._in_flight[run_id]
             return False
+        del self._in_flight[run_id]
         return True
 
     async def _interrupt(self) -> None:
