@@ -63,7 +63,7 @@ def device_platform() -> Platform:
     if len(out) != 2:
         raise DeviceUnavailable(f"getprop answered {out!r}, not a release and an ABI")
     release, abi = out
-    return Platform(os="android", version=release, arch=_ABI_ARCH.get(abi, abi), display="none")
+    return Platform(os="android", version=release, arch=_ABI_ARCH.get(abi, abi), display="surfaceflinger")
 
 
 class AndroidDriver(ComputerDriverEnvironment):

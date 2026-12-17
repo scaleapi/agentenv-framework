@@ -121,9 +121,9 @@ class EnvironmentComputerProvider(_SandboxEnvironmentProvider):
             raise DeployRefused(f"{env.id} has no ready build to deploy; its builds are "
                                 f"{env.build_statuses() or 'none yet'}{why}; compose it with: agent-env env build --id "
                                 f"{env.id}")
-        if params.site_routing and not (builds := [build for build in builds if build[0] != "disk"]):
-            raise DeployRefused(f"{env.id}: env_params.site_routing installs into the computer's container, and a disk "
-                                "computer runs inside a launcher container it can't reach; deploy a container form")
+        if params.site_routing and not (builds := [build for build in builds if build[0] not in ("disk", "emulator")]):
+            raise DeployRefused(f"{env.id}: env_params.site_routing installs into the computer's container, and a disk or "
+                                "emulator computer runs inside a launcher container it can't reach; deploy a container form")
         attempt = functools.partial(self._boot, env, builds, params, values, ttl_seconds=ttl_seconds,
                                     disk_size_gb=disk_size_gb, cpu=cpu, memory_mb=memory_mb, attribution=attribution,
                                     tool_prefix=tool_prefix, reach=reach, sites_later=sites_later,
@@ -239,7 +239,7 @@ class EnvironmentComputerProvider(_SandboxEnvironmentProvider):
                        **control_environment(deployed.control_token, deployed.environment_card),
                        **shm_environment(record.get("form", "container"), env.computer.os.type, shm_mb)}
         try:
-            if record.get("form") in ("disk", "vm_bundle"):
+            if record.get("form") in ("disk", "vm_bundle", "emulator"):
                 await sandbox_provider.reset_vm(sandbox, image=record["image"], env=environment)
             else:
                 await sandbox_provider.reset_container(sandbox, image_name=record["image"], port=env.driver.port,

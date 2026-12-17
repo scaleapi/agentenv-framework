@@ -23,7 +23,7 @@ from agentenv_protocol.computer.errors import DeliveryFailed, DeviceUnavailable,
 from agentenv_protocol.computer.frames import to_pil  # noqa: E402
 from agentenv_protocol.computer.platform import Platform  # noqa: E402
 
-ANDROID = Platform(os="android", version="13", arch="amd64", display="none")
+ANDROID = Platform(os="android", version="13", arch="amd64", display="surfaceflinger")
 SCREEN = (1080, 2400)
 TOKEN = "test-token"
 TOP, BOTTOM = (255, 0, 0), (0, 0, 255)
@@ -164,7 +164,7 @@ async def test_ready_needs_the_device_booted(emulator):
 @pytest.mark.parametrize("version, ok", [("13", False), ("10", False), ("9", True), ("8.1.0", True), (None, False)])
 async def test_an_avd_without_a_hardware_keyboard_fails_for_good_from_android_10(emulator, version, ok):
     emulator.keyboard = "false"
-    d = AndroidDriver(AndroidSettings(), platform=Platform(os="android", version=version, arch="amd64", display="none"))
+    d = AndroidDriver(AndroidSettings(), platform=Platform(os="android", version=version, arch="amd64", display="surfaceflinger"))
     [*_, check] = await d.ready_checks()
     assert (check.name, check.ok, check.final) == ("keyboard", ok, not ok)
 
