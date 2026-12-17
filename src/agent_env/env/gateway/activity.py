@@ -27,6 +27,7 @@ from .rest_proxy import operations, read_child_card
 logger = logging.getLogger(__name__)
 
 ACTIVITY_POLL_TIMEOUT_S = 2.0
+CARD_READ_TRIES = 5  # reads of a card that fails before its server counts as advertising nothing
 Endpoint = tuple[str, str, str]  # a server's name, and the verb and URL of its activity `state`
 
 
@@ -45,16 +46,20 @@ class ServerActivity:
 
     def __init__(self) -> None:
         self._endpoints: dict[str, Endpoint | None] = {}
+        self._failed_reads: dict[str, int] = {}
 
     async def read(self, servers: Sequence[tuple[str, str]]) -> Activity:
         """The activity of ``servers``, (name, base URL) pairs. A server whose card can't be read yet says nothing
-        and is asked again next time."""
+        and is asked again next time, up to CARD_READ_TRIES times."""
         async with httpx.AsyncClient() as client:
             unknown = [(name, base) for name, base in servers if name not in self._endpoints]
             for (name, _), found in zip(unknown, await asyncio.gather(
                     *(_endpoint(client, name, base) for name, base in unknown), return_exceptions=True)):
                 if isinstance(found, BaseException):  # a card that can't be read says nothing about its activity
                     logger.debug(f"activity: no card from {name} ({type(found).__name__}: {found})")
+                    self._failed_reads[name] = self._failed_reads.get(name, 0) + 1
+                    if self._failed_reads[name] >= CARD_READ_TRIES:  # it serves no card to read: stop asking
+                        self._endpoints[name] = None
                 else:
                     self._endpoints[name] = found
             return await poll_activity(client, [e for name, _ in servers if (e := self._endpoints.get(name))])
@@ -89,9 +94,10 @@ async def _endpoint(client: httpx.AsyncClient, name: str, base: str) -> Endpoint
     ext = next((e for e in ((card or {}).get("capabilities") or {}).get("extensions") or []
                 if isinstance(e, dict) and e.get("uri") == EXT_ACTIVITY_URI), None)
     ops = operations(ext["params"]) if ext is not None and isinstance(ext.get("params"), dict) else []
-    if not ops:
+    state = next((op for op in ops if op[0] == "state"), None)
+    if state is None:
         return None
-    _, _, _, verb, endpoint = next((op for op in ops if op[0] == "state"), ops[0])
+    _, _, _, verb, endpoint = state
     return name, verb, f"{base.rstrip('/')}{endpoint}"
 
 

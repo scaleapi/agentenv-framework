@@ -50,20 +50,20 @@ async def post_turn(turn, params):
                          **({"person_at": [_iso(m["at"]) for m in due_person]} if due_person else {})})
             # prompt_agent puts what came due on notifications/v1 ahead of this; [] sends only that
             return {"message": _person_message(due_person, zone) if due_person else []}
+        if (work := await _at_work(envs)) and time.monotonic() < hold_until:
+            # a jump would pass work that takes real time (a build), and ending now would lose what it sends when it
+            # ends, so real time passes instead: a running clock reaches what is due by itself, a frozen one waits
+            turn.heartbeat()
+            await asyncio.sleep(POLL_SECONDS)
+            continue
         if jumps == max_jumps:  # checked above: what the last jump made due still wakes the agent
             return _end(turn, "max_jumps_per_turn", at=_iso(now))
         nxt = await _next(envs, role, person, now, sent)
         if nxt is None:
-            return _end(turn, "nothing_can_wake_the_agent", at=_iso(now))
+            return _end(turn, "nothing_can_wake_the_agent", at=_iso(now), **({"still_at_work": work} if work else {}))
         if end is not None and nxt > end:
             return _end(turn, "end_time", next_at=_iso(nxt))
-        if (work := await _at_work(envs)):
-            # a jump would pass work that takes real time (a build), so real time passes instead: a running clock
-            # reaches what is due by itself, and a frozen one waits for the work to end
-            if time.monotonic() < hold_until:
-                turn.heartbeat()
-                await asyncio.sleep(POLL_SECONDS)
-                continue
+        if work:
             logger.warning(f"{work} still under way {work_timeout}s on; moving the clock anyway")
             turn.record({"jumped_past_work": work, "at": _iso(now)})
         for env in envs:
@@ -92,7 +92,7 @@ def _params(params):
     timeout = params.get("settle_timeout_seconds", 300)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ValueError(f"settle_timeout_seconds must be a positive number, got {timeout!r}")
-    work_timeout = params.get("work_timeout_seconds", 3600)
+    work_timeout = params.get("work_timeout_seconds", 600)
     if isinstance(work_timeout, bool) or not isinstance(work_timeout, (int, float)) or work_timeout <= 0:
         raise ValueError(f"work_timeout_seconds must be a positive number, got {work_timeout!r}")
     max_jumps = params.get("max_jumps_per_turn", 500)

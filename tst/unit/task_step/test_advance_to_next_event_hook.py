@@ -316,6 +316,27 @@ async def test_work_still_under_way_at_the_work_timeout_is_jumped_past_and_recor
 
 
 @pytest.mark.asyncio
+async def test_work_under_way_with_nothing_scheduled_keeps_the_conversation_open_until_it_ends(hook, gateway, monkeypatch):
+    servers = _servers(gateway, monkeypatch)
+    servers.running = ["build: unit tests"]
+    ended = asyncio.create_task(hook.post_turn(_turn(hook, _context()), {}))
+    await asyncio.sleep(0.1)
+    assert not ended.done()
+    gateway._notifications.notify("Build", "unit tests passed")  # what the build sends as it ends
+    servers.running = []
+    assert await ended == {"message": []}
+
+
+@pytest.mark.asyncio
+async def test_with_nothing_scheduled_the_conversation_ends_at_the_work_timeout_naming_the_work(hook, gateway, monkeypatch):
+    _servers(gateway, monkeypatch).running = ["build: unit tests"]
+    context = _context()
+    assert await hook.post_turn(_turn(hook, context), {"work_timeout_seconds": 0.05}) == {
+        "end": "nothing_can_wake_the_agent"}
+    assert context.metadata["post_turn_hooks"]["week"][-1]["still_at_work"] == ["build: unit tests"]
+
+
+@pytest.mark.asyncio
 async def test_a_held_release_on_the_way_is_a_stop_of_its_own(hook, gateway, monkeypatch):
     gateway._notifications.schedule("see if the build passed", at="2026-03-02T08:10:00Z")
     servers = _servers(gateway, monkeypatch)
