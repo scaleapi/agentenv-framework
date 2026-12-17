@@ -351,6 +351,41 @@ def _subagent_baselines(thread_id: str | None) -> dict[str, Rollout]:
     return {child: read_rollout(child) or Rollout() for child in subagent_threads(thread_id)}
 
 
+def sleep_left_s(thread_id: str | None) -> float:
+    """Seconds left on the model's own ``clock.sleep`` calls in the thread's rollout and its subagents' that haven't
+    returned, by each call's ``duration_ms`` from when it was made; 0 when none is running. The CLI prints nothing
+    while one runs, so the inactivity watchdog asks before it calls a quiet turn stalled."""
+    if not thread_id:
+        return 0.0
+    now_s, left = time.time(), 0.0
+    for thread in (thread_id, *subagent_threads(thread_id)):
+        path = find_rollout_path(thread)
+        try:
+            lines = path.read_text(errors="replace").splitlines() if path else []
+        except OSError:
+            continue
+        ends: dict[str, float] = {}
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            payload = record.get("payload") if isinstance(record, dict) else None
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("type") == "function_call" and payload.get("namespace") == "clock" \
+                    and payload.get("name") == "sleep":
+                try:
+                    duration_s = float(json.loads(payload.get("arguments") or "{}")["duration_ms"]) / 1000
+                    ends[payload["call_id"]] = datetime.fromisoformat(record["timestamp"]).timestamp() + duration_s
+                except (KeyError, TypeError, ValueError):
+                    continue
+            elif payload.get("type") in ("function_call_output", "custom_tool_call_output"):
+                ends.pop(payload.get("call_id"), None)
+        left = max([left, *(end - now_s for end in ends.values())])
+    return left
+
+
 def _add_subagent_calls(result: CodexResult, baselines: Mapping[str, Rollout]) -> None:
     """Adds what the turn's subagents used since the turn began to its own counts."""
     for child in subagent_threads(result.session_id):
@@ -393,12 +428,16 @@ async def _read_with_watchdog(
     event_callback: Callable[[dict], None] | None = None,
     inactivity_s: float | None = None,
     max_tool_calls: int | None = None,
+    thread_id: str | None = None,
 ) -> tuple[list[dict], bytes, bool, bool]:
     """Drain a subprocess under deadline and inactivity limits.
 
     `inactivity_s` defaults to the module-wide watchdog; callers that know the
     turn's effort pass `inactivity_timeout_s(effort)` instead. The CLI is
-    stopped once `max_tool_calls` tool calls have completed.
+    stopped once `max_tool_calls` tool calls have completed. A quiet spell
+    while the model waits out its own `clock.sleep` in the turn's thread
+    (`thread_id`, or the one its `thread.started` names) isn't a stall until
+    `inactivity_s` after the sleep ends (`sleep_left_s`).
     """
     if inactivity_s is None:
         inactivity_s = _INACTIVITY_TIMEOUT_S
@@ -438,9 +477,10 @@ async def _read_with_watchdog(
     timed_out = stalled = False
     terminal_seen = False
     tool_calls = 0
+    quiet_s = inactivity_s
 
     def emit_line(raw_line: bytes) -> None:
-        nonlocal terminal_seen, tool_calls
+        nonlocal terminal_seen, tool_calls, thread_id
         if not raw_line.strip():
             return
         try:
@@ -460,6 +500,8 @@ async def _read_with_watchdog(
             "turn.completed",
             "turn.failed",
         }
+        if event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
+            thread_id = event["thread_id"]
         if event.get("type") == "item.completed" and (event.get("item") or {}).get("type") in _TOOL_ITEM_TYPES:
             tool_calls += 1
         if event_callback is not None:
@@ -520,18 +562,23 @@ async def _read_with_watchdog(
             try:
                 chunk = await asyncio.wait_for(
                     proc.stdout.read(65536),
-                    timeout=min(inactivity_s, remaining),
+                    timeout=min(quiet_s, remaining),
                 )
             except asyncio.TimeoutError:
                 if loop.time() >= deadline:
                     await drain_terminal_fragment()
                     timed_out = not terminal_seen
+                elif (sleeping_s := await asyncio.to_thread(sleep_left_s, thread_id)) > 0:
+                    logger.info("codex CLI quiet while the model's clock.sleep runs, %.0fs left", sleeping_s)
+                    quiet_s = sleeping_s + inactivity_s
+                    continue
                 else:
                     await drain_terminal_fragment()
                     stalled = not terminal_seen
                 break
             if not chunk:
                 break
+            quiet_s = inactivity_s
             consume_chunk(chunk)
             if terminal_seen:
                 break
@@ -861,7 +908,7 @@ async def _run_codex_once(
         _RUNNING.add(proc)
         trajectory, stderr, timed_out, stalled = await _read_with_watchdog(
             proc, timeout_s, prompt.encode(), event_callback, inactivity_s,
-            None if max_turns is None else max_turns - prior_tool_calls,
+            None if max_turns is None else max_turns - prior_tool_calls, thread_id,
         )
 
         final_message = ""
