@@ -351,7 +351,7 @@ def _kept_up(context: TaskStepContext) -> list[str]:
     records = _records(context)
     lines = []
     for sandbox in recorded_sandboxes(context):
-        if sandbox.sandbox_id in torn_down:
+        if sandbox.key in torn_down:
             continue
         behind = [(label, record, endpoints) for label, record, endpoints in records
                   if sandbox.sandbox_id in sandbox_ids(record)]

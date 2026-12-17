@@ -367,8 +367,8 @@ def _owns_attempt(doc: dict, attempt_epoch: int | None) -> bool:
 
 _STEP_USAGE_PATH = f"context.metadata.{STEP_USAGE_KEY}"
 
-#: ``context.metadata[TORN_DOWN_KEY]``: the ids of the sandboxes a run has terminated, since its ``deployed_*``
-#: records stay (context list fields persist additions only). An undo keeps them: a sandbox stays terminated.
+#: ``context.metadata[TORN_DOWN_KEY]``: the sandboxes a run has terminated, by ``RecordedSandbox.key``, since its
+#: ``deployed_*`` records stay (context list fields persist additions only). An undo keeps them: a sandbox stays terminated.
 TORN_DOWN_KEY = "torn_down_sandbox_ids"
 _TORN_DOWN_PATH = f"context.metadata.{TORN_DOWN_KEY}"
 
