@@ -556,8 +556,9 @@ class PromptAgentTaskStep(TaskStep):
         return result
 
     def _turn_timeout_seconds(self, context: TaskStepContext) -> int:
-        """Each turn's time limit: ``timeout_seconds``, or, when it is null, no limit of the step's own, so the run's
-        TTL (its ``ttl_seconds`` override, else ``DEFAULT_TTL_SECONDS``)."""
+        """Each turn's time limit: ``timeout_seconds``, or, when it is null, the run's ``ttl_seconds`` override, else
+        ``DEFAULT_TTL_SECONDS``. A deploy step's own ``ttl_seconds`` isn't read, so a turn may outlast or undercut an
+        agent's sandbox deployed with a TTL of its own."""
         if self.timeout_seconds is not None:
             return self.timeout_seconds
         ttl = context.metadata.get("user_overrides", {}).get("ttl_seconds")

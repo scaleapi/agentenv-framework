@@ -68,10 +68,6 @@ class RunDockerContainerTaskStep(TaskStep):
         build_timeout_sec: Optional[float] = None,
     ):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
-        if build_timeout_sec is not None and (isinstance(build_timeout_sec, bool)
-                                              or not isinstance(build_timeout_sec, (int, float))
-                                              or not 0 < build_timeout_sec < float("inf")):
-            raise ValueError(f"build_timeout_sec must be a positive number of seconds, not {build_timeout_sec!r}")
         if sum(source is not None for source in (docker_context_artifact_id, docker_context_url, image_artifact_id)) > 1:
             raise ValueError("Pass one of `image_artifact_id`, `docker_context_artifact_id` and `docker_context_url`")
         if command_override and keep_alive_with_base_command:
@@ -164,16 +160,23 @@ class RunDockerContainerTaskStep(TaskStep):
         )
 
     def config_problems(self) -> list[str]:
-        """A step naming no image or build context to run, or build options beside an image it runs as it is."""
+        """A step naming no image or build context to run, build options beside an image it runs as it is, or a
+        ``build_timeout_sec`` that isn't a positive number of seconds."""
         if self.image_artifact_id is not None:
             build_only = [name for name in ("image_tag", "build_args", "build_timeout_sec") if getattr(self, name)]
             return [f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a build, and "
                     f"image_artifact_id names an image it runs as it is"] if build_only else []
+        problems = []
         if self.docker_context_artifact_id is None and self.docker_context_url is None:
-            return [f"run_docker_container '{self.id}': names no image or build context; set image_artifact_id, "
-                    "docker_context_artifact_id or docker_context_url (docker_context_url is user scope, so an import "
-                    "leaves it out)"]
-        return []
+            problems.append(f"run_docker_container '{self.id}': names no image or build context; set "
+                            "image_artifact_id, docker_context_artifact_id or docker_context_url (docker_context_url "
+                            "is user scope, so an import leaves it out)")
+        limit = self.build_timeout_sec
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float))
+                                  or not 0 < limit < float("inf")):
+            problems.append(f"run_docker_container '{self.id}': build_timeout_sec must be a positive number of "
+                            f"seconds, not {limit!r}")
+        return problems
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
         from agent_env.providers.sandbox_providers.sandbox_provider import (

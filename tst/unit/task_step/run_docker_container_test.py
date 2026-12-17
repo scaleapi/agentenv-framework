@@ -406,9 +406,11 @@ def test_a_build_timeout_roundtrips_and_a_step_without_one_writes_none():
 
 
 @pytest.mark.parametrize("value", [0, -1, True, "600", float("inf"), float("nan")])
-def test_a_build_timeout_that_isnt_a_positive_number_of_seconds_is_refused(value):
-    with pytest.raises(ValueError, match="build_timeout_sec must be a positive number of seconds"):
-        _step(build_timeout_sec=value)
+def test_a_build_timeout_that_isnt_a_positive_number_of_seconds_is_a_config_problem(value):
+    step = Step.from_dict(_step(build_timeout_sec=value).to_dict())
+
+    assert step.config_problems() == [
+        f"run_docker_container 's': build_timeout_sec must be a positive number of seconds, not {value!r}"]
 
 
 class _BuildSandbox(_RunSandbox):
@@ -455,6 +457,16 @@ async def test_a_build_past_its_timeout_is_cancelled_and_fails_the_step_naming_t
 
     assert sandbox.cancelled == 1
     assert not [s for s in sandbox.scripts if "docker run" in s] and "deployed_docker_containers" not in context.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_step_with_a_build_timeout_it_cant_use_is_refused_before_it_builds(monkeypatch):
+    sandbox = _BuildSandbox(0.01)
+
+    with pytest.raises(ValueError, match="build_timeout_sec must be a positive number of seconds, not -1$"):
+        await _step(build_timeout_sec=-1).execute(_on(monkeypatch, sandbox))
+
+    assert not sandbox.scripts
 
 
 @pytest.mark.asyncio
