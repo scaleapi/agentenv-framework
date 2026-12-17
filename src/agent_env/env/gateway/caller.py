@@ -20,6 +20,8 @@ from .constants import AGENT_ENV_ROLE_META_KEY, AGENT_ENV_SESSION_META_KEY, DEFA
 class Caller:
     role: str = DEFAULT_ROLE
     session: str = ""
+    # Services the caller reaches through CLIs (AgentEnv-CLI-Services), whose tools it doesn't get over MCP.
+    cli_services: frozenset[str] = frozenset()
 
     @staticmethod
     def current() -> "Caller":

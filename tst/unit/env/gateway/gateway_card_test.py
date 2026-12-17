@@ -202,12 +202,12 @@ def test_rewrite_child_card_drops_the_childs_interfaces():
     assert _gateway({"mcp-slack": "http://slack:18765"})._rewrite_child_card("mcp-slack", child)["additionalInterfaces"] == []
 
 
-def test_gateway_card_lists_its_ten_extensions():
+def test_gateway_card_lists_its_eleven_extensions():
     assert _gateway({})._gateway_extensions() is gateway_constants.GATEWAY_EXTENSIONS
     assert [e["uri"] for e in _gateway({})._gateway_extensions()] == [
         "urn:agentenv:disable-tool/v1", "urn:agentenv:enable-tool/v1", "urn:agentenv:triggers/v1",
         "urn:agentenv:clock/v1", "urn:agentenv:trajectory/v1", "urn:agentenv:step/v1", "urn:agentenv:state/v1",
-        "urn:agentenv:changes/v1", "urn:agentenv:notifications/v1", "urn:agentenv:user-chat/v1",
+        "urn:agentenv:cli-interface/v1", "urn:agentenv:changes/v1", "urn:agentenv:notifications/v1", "urn:agentenv:user-chat/v1",
     ]
 
 
@@ -244,7 +244,7 @@ def test_every_advertised_endpoint_is_a_served_route():
     card = {"capabilities": {"extensions": gw._gateway_extensions()}}
     advertised = set()
     for ext in card["capabilities"]["extensions"]:
-        for name in ext["params"]["methods"]:
+        for name in (ext.get("params") or {}).get("methods", {}):
             method = protocol_client.find_extension_method(card, ext["uri"], name)
             advertised.add((method["endpoint"], method["method"]))
     assert advertised <= served, advertised - served
