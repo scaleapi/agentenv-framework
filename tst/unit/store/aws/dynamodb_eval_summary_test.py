@@ -1,5 +1,5 @@
-"""An eval instance's stored summary fits one DynamoDB item however many tasks the eval has: written through the lease
-for 5,000 tasks and read back whole, where the summary with its per-task lists is refused."""
+"""An eval instance's stored summary fits one DynamoDB item however many tasks and grade names the eval has: written
+through the lease for 5,000 tasks, each naming its own grade, and read back whole, where the full summary is refused."""
 
 from datetime import datetime, timezone
 
@@ -26,10 +26,11 @@ def dynamodb(one_aws_call_at_a_time):
 
 
 def test_a_5000_task_evals_stored_summary_fits_one_item_and_its_full_one_would_not(dynamodb):
-    plan = [TaskGrades(f"evals/large/tasks/task-number-{i:05d}", 1, {"check": True}) for i in range(TASKS)]
+    plan = [TaskGrades(f"evals/large/tasks/task-number-{i:05d}", 1, {f"verify-{i:05d}": True}) for i in range(TASKS)]
     made = instance(status=EvalInstanceStatus.RUNNING, k=1, eval_id="evals/large")
     instance_store.create_eval_instance(made, planned_slots(made.id, [task.key for task in plan], k=1))
-    slots = [slot(task.task_id, 1, 1, graded(0.25 * (i % 5)), eval_instance_id=made.id) for i, task in enumerate(plan)]
+    slots = [slot(task.task_id, 1, 1, graded(0.25 * (i % 5), name=f"verify-{i:05d}"), eval_instance_id=made.id)
+             for i, task in enumerate(plan)]
     summary = summarize(made, slots, plan, now=datetime(2026, 12, 16, tzinfo=timezone.utc))
 
     lease = instance_store.take_driver(made.id, instance_store.new_driver_holder())

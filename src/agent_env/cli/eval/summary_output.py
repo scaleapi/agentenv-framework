@@ -11,7 +11,7 @@ from agent_env.cli.usage_output import cost_line, sources_line
 from agent_env.eval.instance import EvalInstance, EvalInstanceStatus, SourceKind
 from agent_env.eval.stats_block.block import STATS_LABEL
 from agent_env.eval.stats_block.render import LOWEST, render_stats
-from agent_env.eval.summary.record import LISTS_HERE
+from agent_env.eval.summary.record import FULL, SUMMARY_VERSION
 from agent_env.task.usage.summary import UsageSummary
 
 _ENDED_WORDS = {EvalInstanceStatus.FINISHED: "finished", EvalInstanceStatus.STOPPED_BUDGET: "stopped by its budget",
@@ -20,10 +20,13 @@ _MINUTE, _HOUR = 60, 3600
 
 
 def render_summary(instance: EvalInstance, summary: Mapping[str, Any], *, lowest: int = LOWEST) -> list[str]:
-    """`summary`'s lines for `instance`: final once no driver holds the instance, progress as of its time before. A
-    summary stored without its per-task lists is refused: rebuild it from the slots to print it."""
-    if summary.get("lists") != LISTS_HERE:
-        raise ValueError("this summary was stored without its per-task lists; rebuild it from the slots to print it")
+    """`summary`'s lines for `instance`: final once no driver holds the instance, progress as of its time before. The
+    compact view an instance stores is refused, since it has no rows to print: rebuild the summary from the slots."""
+    if summary.get("summary_version") != SUMMARY_VERSION:
+        raise ValueError(f"this agent-env prints summary version {SUMMARY_VERSION}, not "
+                         f"{summary.get('summary_version')!r}")
+    if summary.get("form") != FULL:
+        raise ValueError("this is the compact view an instance stores; rebuild the summary from the slots to print it")
     lines = [_title(instance, summary), _ran(summary), "", *render_stats(summary["stats"], lowest=lowest)]
     if summary.get("usage"):
         usage = UsageSummary.from_dict(summary["usage"])

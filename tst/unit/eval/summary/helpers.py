@@ -1,5 +1,6 @@
 """Eval instances, slots and stored results as the summary's tests build them."""
 
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from agent_env.eval.instance import (
@@ -14,6 +15,8 @@ from agent_env.eval.instance import (
     SlotState,
     SourceKind,
 )
+from agent_env.task.result import grade_version
+from agent_env.task_step.context import TaskStepContext
 
 CREATED = "2026-12-16T10:00:00+00:00"
 
@@ -42,6 +45,19 @@ def slot(task="t1", version=1, replica=1, *attempts: tuple, eval_instance_id="ev
     return Slot(eval_instance_id, task, version, replica,
                 attempts=[Attempt(f"run-{task}-{replica}-{n}", f"inst-{task}-{replica}-{n}", state, outcome)
                           for n, (state, outcome) in enumerate(attempts, 1)])
+
+
+def decided(grades: Optional[dict] = None, failed: Optional[list] = None, headline="check") -> dict[str, Any]:
+    """The result entry result rules v1 record for a run of one prompt step and one grade `headline`, with these
+    named grades and failed steps: what an attempt's result holds."""
+    steps = [SimpleNamespace(id="prompt", type="prompt_agent"),
+             SimpleNamespace(id=headline, verifier_id=headline, can_be_reward=True, type="rubrics_verifier")]
+    context = TaskStepContext(metadata={"grades": grades or {}, "failed_steps": failed or []})
+    return grade_version(steps, context, headlines=None)
+
+
+def agent_failure(fatal=True, error="RuntimeError") -> list[dict]:
+    return [{"step_id": "prompt", "step_role": "agent", "is_fatal": fatal, "error_type": error}]
 
 
 def graded(score: float, name="check", **kwargs) -> tuple:

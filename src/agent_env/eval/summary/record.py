@@ -1,15 +1,15 @@
 """An eval instance's summary: its slots rolled up with R5's stats block, the result rules its runs were decided
-under, its wall time and its spend, built from what the stores hold and nothing else, so it can always be rebuilt from
-the slots.
+under, who ran, its wall time and its spend, built from what the stores hold and nothing else, so it can always be
+rebuilt from the slots.
 
-The record its driver stores on the instance (`EvalSummary.stored`) leaves out the stats block's lists that grow with
-the tasks, `per_task` and coverage's `no_graded_run` and `without_headline`, keeping their counts: an instance document
-stays bounded (DynamoDB caps an item at 400 KB), and a reader that shows those lists rebuilds the block from the slots.
+The record its driver stores on the instance (`EvalSummary.stored`) is a compact view of it: the headline row, the
+variance split and the counts, never a row per grade or a list per task, whose number grows with the eval's grade
+names and tasks. An instance document stays bounded (DynamoDB caps an item at 400 KB), and a reader that shows
+those rows rebuilds the full summary from the slots.
 """
 
 from __future__ import annotations
 
-import copy
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -18,22 +18,23 @@ from typing import Any, Mapping, Optional, Sequence
 from agent_env.eval.headline import TaskGrades
 from agent_env.eval.instance import EvalInstance, Slot, utc_timestamp
 from agent_env.eval.stats import RunValue, TaskKey
-from agent_env.eval.stats_block.block import StatsBlock, StatsOptions, stats_block
+from agent_env.eval.stats_block.block import ROLES, StatsBlock, StatsOptions, stats_block
 from agent_env.eval.summary.adapter import run_value
 from agent_env.task.usage.summary import UsageSummary, summarize as summarize_usage
 
 SUMMARY_VERSION = 1
-# Where a summary's per-task lists are: in the record, or left to a rebuild from the slots.
-LISTS_HERE, LISTS_FROM_SLOTS = "here", "slots"
+# Which shape a summary's JSON has: the whole summary with its stats block, or the compact view an instance stores.
+FULL, STORED = "full", "stored"
 _TIME_PLACES = 3
+_ROLE_NAMES = {row_name: name for name, row_name in ROLES.items()}
 
 
 @dataclass(frozen=True)
 class EvalSummary:
-    """An eval instance's rollup when `computed_at` was: how many slots stood in each state, how many ended attempts
-    each result rules version decided, who ran (`agents`, and `models` by role, over every slot's last attempt, with
-    or without a headline), R5's stats block over the slots' last attempts, the time from the instance's creation to
-    its last result, and the usage of every attempt, retried ones included (E13's split)."""
+    """An eval instance's rollup when `computed_at` was, for the instance's `status` then: how many slots stood in
+    each state, how many ended attempts each result rules version decided, who ran (`agents`, and `models` by role,
+    over every slot's last attempt, with or without a headline), R5's stats block over the slots' last attempts, the
+    time from the instance's creation to its last result, and the usage of every attempt, retried ones included."""
 
     computed_at: str
     status: str
@@ -45,49 +46,54 @@ class EvalSummary:
     wall_time_s: Optional[float]
     usage: Optional[UsageSummary]
 
-    def to_dict(self) -> dict[str, Any]:
-        """The whole summary, its per-task lists included: what `eval run` prints and `eval show` rebuilds."""
-        return {"summary_version": SUMMARY_VERSION, "computed_at": self.computed_at, "status": self.status,
-                "slots": dict(self.slots), "result_rules": dict(self.result_rules),
+    def _common(self, form: str) -> dict[str, Any]:
+        return {"summary_version": SUMMARY_VERSION, "form": form, "computed_at": self.computed_at,
+                "status": self.status, "slots": dict(self.slots), "result_rules": dict(self.result_rules),
                 "ran": {"agents": list(self.agents), "models": {role: list(names) for role, names in self.models.items()}},
-                "stats": self.stats.to_dict(),
-                "lists": LISTS_HERE, "wall_time_s": self.wall_time_s,
-                "usage": self.usage.to_dict(attempts=False) if self.usage else None}
+                "wall_time_s": self.wall_time_s, "usage": self.usage.to_dict(attempts=False) if self.usage else None}
+
+    def to_dict(self) -> dict[str, Any]:
+        """The whole summary with its stats block: what `eval run` prints and `eval show` rebuilds."""
+        return {**self._common(FULL), "stats": self.stats.to_dict()}
 
     def stored(self) -> dict[str, Any]:
-        """The summary as an instance stores it: the per-task lists left out, their counts kept."""
-        return without_lists(self.to_dict())
-
-
-def without_lists(summary: Mapping[str, Any]) -> dict[str, Any]:
-    """A summary's JSON with the stats block's lists that grow with the tasks written empty, and marked so."""
-    record = copy.deepcopy(dict(summary))
-    record["stats"]["per_task"] = []
-    record["stats"]["coverage"]["no_graded_run"] = []
-    record["stats"]["coverage"]["without_headline"] = []
-    record["lists"] = LISTS_FROM_SLOTS
-    return record
+        """The compact view an instance stores: the stats block's version, settings, headline row, variance split, run
+        counts and coverage counts. A view built with a show-time override is refused: it is never the record."""
+        if self.stats.options.view:
+            raise ValueError("a summary built with a show-time override is a view, never an instance's record")
+        stats = self.stats.to_dict()
+        coverage = stats["coverage"]
+        return {**self._common(STORED), "stats_version": stats["stats_version"], "partial": stats["partial"],
+                "settings": stats["settings"], "headline": stats["headline"],
+                "variance_split": stats["variance_split"], "runs": stats["runs"],
+                "coverage": {name: coverage[name] for name in ("total_tasks", "graded_tasks", "headline_tasks")}}
 
 
 def summarize(instance: EvalInstance, slots: Sequence[Slot], tasks: Sequence[TaskGrades], *,
               agents: Optional[Mapping[TaskKey, Optional[str]]] = None,
               ledgers: Optional[Mapping[str, list[Mapping[str, Any]]]] = None,
-              options: StatsOptions = StatsOptions(), now: Optional[datetime] = None) -> EvalSummary:
+              options: StatsOptions = StatsOptions(), status: Optional[str] = None,
+              now: Optional[datetime] = None) -> EvalSummary:
     """`instance`'s summary from its `slots`, its `tasks` at the versions they were planned at, the solver agent of
-    each task (`agents`) and the usage ledger of each attempt's task instance, by instance id (`ledgers`). It reads
-    nothing else, so the same inputs give the same summary."""
-    agents, ledgers = agents or {}, ledgers or {}
+    each task (`agents`) and the usage ledger of each attempt's task instance, by instance id (`ledgers`). `status`,
+    by default the instance's, is the one the summary is for: a driver summarizing as it releases the instance passes
+    the status it releases it with. It reads nothing else, so the same inputs give the same summary."""
+    agents, ledgers, status = agents or {}, ledgers or {}, str(status or instance.status)
+    grades = {task.key: tuple(task.grades) for task in tasks}
     ordered = sorted(slots, key=lambda slot: (slot.task_id, slot.task_version, slot.replica))
-    runs = [run_value(slot, instance, agent=agents.get((slot.task_id, slot.task_version)),
-                      ledger=ledgers.get(slot.attempts[-1].instance_id, []) if slot.attempts else None)
+    runs = [run_value(slot, status, agent=agents.get((slot.task_id, slot.task_version)),
+                      ledger=ledgers.get(slot.attempts[-1].instance_id, []) if slot.attempts else None,
+                      grades=grades.get((slot.task_id, slot.task_version), ()))
             for slot in ordered]
     usage = [entry for slot in ordered for attempt in slot.attempts for entry in ledgers.get(attempt.instance_id, [])]
     ended = [attempt.result for slot in ordered for attempt in slot.attempts if attempt.result]
+    versions = Counter(str(result["result_rules_version"]) for result in ended
+                       if result.get("result_rules_version") is not None)
     return EvalSummary(
         computed_at=(now or datetime.now(timezone.utc)).isoformat(timespec="microseconds"),
-        status=str(instance.status),
+        status=status,
         slots=dict(sorted(Counter(str(slot.state) for slot in ordered).items())),
-        result_rules=dict(sorted(Counter(str(result.get("result_rules_version")) for result in ended).items())),
+        result_rules=dict(sorted(versions.items())),
         agents=tuple(sorted({run.agent for run in runs if run.agent})),
         models=_models(runs),
         stats=stats_block(runs, tasks, options),
@@ -97,11 +103,11 @@ def summarize(instance: EvalInstance, slots: Sequence[Slot], tasks: Sequence[Tas
 
 
 def _models(runs: Sequence[RunValue]) -> dict[str, tuple[str, ...]]:
-    """Every model each role ran on across the runs, by role."""
+    """Every model each role ran on across the runs, by the role names the stats block's breakdowns use."""
     by_role: dict[str, set[str]] = {}
     for run in runs:
         for role, names in run.models.items():
-            by_role.setdefault(role, set()).update(name for name in names.split(", ") if name)
+            by_role.setdefault(_ROLE_NAMES.get(role, role), set()).update(name for name in names.split(", ") if name)
     return {role: tuple(sorted(names)) for role, names in sorted(by_role.items())}
 
 

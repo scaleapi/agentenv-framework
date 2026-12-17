@@ -161,7 +161,7 @@ def summarize(ledger: Iterable[UsageEntry]) -> UsageSummary | None:
     sources: set[str] = set()
     for entry in entries:
         partial = bool(entry.get("partial") or entry.get("running"))
-        for model, part in _parts(entry):
+        for model, part in model_parts(entry):
             shares.setdefault((entry["role"], model), Share(entry["role"], model)).add(part, partial)
             if part.get("cost_usd") is not None and part.get("cost_source"):
                 sources.add(part["cost_source"])
@@ -171,7 +171,8 @@ def summarize(ledger: Iterable[UsageEntry]) -> UsageSummary | None:
                         sources=tuple(sorted(sources)))
 
 
-def _parts(entry: UsageEntry) -> list[tuple[str | None, UsageEntry | ModelEntry]]:
+def model_parts(entry: UsageEntry) -> list[tuple[str | None, UsageEntry | ModelEntry]]:
+    """An entry's usage by model: its per-model rows, each under its own model or the entry's, else the entry itself."""
     if rows := entry.get("models"):
         return [(row.get("model") or entry.get("model"), row) for row in rows]
     return [(entry.get("model"), entry)]

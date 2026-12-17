@@ -68,10 +68,6 @@ USED = (
     "agent_env.eval.stats_block.render.render_stats", "agent_env.eval.stats.STATS_VERSION",
     "agent_env.eval.stats.RunValue", "agent_env.eval.stats.RunState", "agent_env.eval.stats.GradeValue",
     "agent_env.eval.stats.GradeStatus", "agent_env.eval.headline.TaskGrades",
-    # What a service that stores or shows an eval instance's summary reads it from and builds it with.
-    "agent_env.eval.summary.load.read_summary_inputs", "agent_env.eval.summary.load.SummaryInputs",
-    "agent_env.eval.summary.record.summarize", "agent_env.eval.summary.record.EvalSummary",
-    "agent_env.eval.summary.adapter.run_value",
     # What a verifier step returns, scores its rows with and writes.
     "agent_env.task_step.task_steps.verifiers.Verification", "agent_env.task_step.task_steps.verifiers.Grade", "agent_env.task_step.task_steps.verifiers.VerifierStatus",
     "agent_env.task_step.task_steps.verifiers.ScoreAggregator", "agent_env.task_step.task_steps.verifiers.aggregate_score",
