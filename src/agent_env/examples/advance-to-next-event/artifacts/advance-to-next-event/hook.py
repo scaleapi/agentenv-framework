@@ -14,7 +14,8 @@ from agent_env.task_step.task_steps.notification_delivery import label_time
 CLOCK = "urn:agentenv:clock/v1"
 TRIGGERS = "urn:agentenv:triggers/v1"
 NOTIFICATIONS = "urn:agentenv:notifications/v1"
-PARAMS = ("end_time", "role", "person_messages", "settle_timeout_seconds", "max_jumps_per_turn")
+PARAMS = ("end_time", "role", "person_messages", "settle_timeout_seconds", "max_jumps_per_turn",
+          "work_timeout_seconds")
 POLL_SECONDS = 0.5
 
 logger = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ async def post_turn(turn, params):
     """A firing agent trigger answers first; else move the clock, silently, to the next thing due for the agent."""
     if turn.last:
         return None
-    end_time, role, person, settle_timeout, max_jumps = _params(params)
+    end_time, role, person, settle_timeout, max_jumps, work_timeout = _params(params)
     envs = await _armed(turn.envs)
     if not envs:
         return _end(turn, "no_armed_env_with_clock_and_notifications")
@@ -39,7 +40,8 @@ async def post_turn(turn, params):
     zone = zones.pop() if len(zones) == 1 else "UTC"  # as prompt_agent labels what it delivers
     end = _end_instant(end_time, t0)
     sent = _delivered_person(turn)
-    for jump in range(max_jumps + 1):
+    jumps, hold_until = 0, time.monotonic() + work_timeout
+    while True:
         now = await _now(envs)
         due = await _due(envs, role, now)
         due_person = [m for m in person if m["at"] <= now and _iso(m["at"]) not in sent]
@@ -48,18 +50,29 @@ async def post_turn(turn, params):
                          **({"person_at": [_iso(m["at"]) for m in due_person]} if due_person else {})})
             # prompt_agent puts what came due on notifications/v1 ahead of this; [] sends only that
             return {"message": _person_message(due_person, zone) if due_person else []}
-        if jump == max_jumps:  # checked above: what the last jump made due still wakes the agent
+        if jumps == max_jumps:  # checked above: what the last jump made due still wakes the agent
             return _end(turn, "max_jumps_per_turn", at=_iso(now))
         nxt = await _next(envs, role, person, now, sent)
         if nxt is None:
             return _end(turn, "nothing_can_wake_the_agent", at=_iso(now))
         if end is not None and nxt > end:
             return _end(turn, "end_time", next_at=_iso(nxt))
+        if (work := await _at_work(envs)):
+            # a jump would pass work that takes real time (a build), so real time passes instead: a running clock
+            # reaches what is due by itself, and a frozen one waits for the work to end
+            if time.monotonic() < hold_until:
+                turn.heartbeat()
+                await asyncio.sleep(POLL_SECONDS)
+                continue
+            logger.warning(f"{work} still under way {work_timeout}s on; moving the clock anyway")
+            turn.record({"jumped_past_work": work, "at": _iso(now)})
         for env in envs:
             await _advance(env, nxt)
+        jumps += 1
         if (stuck := await _settle(turn, envs, settle_timeout)):
             # ending here would read unfinished work as nothing left to happen, and lose what it sends
             return _end(turn, "triggers_still_firing", envs=stuck, at=_iso(nxt))
+
 
 def _params(params):
     unknown = sorted(set(params) - set(PARAMS))
@@ -79,10 +92,13 @@ def _params(params):
     timeout = params.get("settle_timeout_seconds", 300)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ValueError(f"settle_timeout_seconds must be a positive number, got {timeout!r}")
+    work_timeout = params.get("work_timeout_seconds", 3600)
+    if isinstance(work_timeout, bool) or not isinstance(work_timeout, (int, float)) or work_timeout <= 0:
+        raise ValueError(f"work_timeout_seconds must be a positive number, got {work_timeout!r}")
     max_jumps = params.get("max_jumps_per_turn", 500)
     if isinstance(max_jumps, bool) or not isinstance(max_jumps, int) or max_jumps < 1:
         raise ValueError(f"max_jumps_per_turn must be a positive integer, got {max_jumps!r}")
-    return end_time, role.strip(), sorted(person, key=lambda m: m["at"]), timeout, max_jumps
+    return end_time, role.strip(), sorted(person, key=lambda m: m["at"]), timeout, max_jumps, work_timeout
 
 
 async def _armed(envs):
@@ -126,6 +142,15 @@ async def _next(envs, role, person, now, sent):
                 candidates.append(_utc(world["next_event_at"]))
     later = [c for c in candidates if c > now]
     return min(later) if later else None
+
+
+async def _at_work(envs):
+    """What the envs' servers have under way that takes real time, as their triggers state lists it (`at_work`)."""
+    work = []
+    for env in envs:
+        if env.supports(TRIGGERS, "state"):
+            work += (await env.invoke(TRIGGERS, "state")).get("at_work", [])
+    return work
 
 
 def _delivered_person(turn):
