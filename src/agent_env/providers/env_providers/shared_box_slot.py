@@ -20,7 +20,14 @@ from agent_env.providers.sandbox_providers.shared_box_walls import slot_networks
 from agent_env.providers.sandbox_providers.slot_limits import slot_cgroup
 
 TEARDOWN_RETRIES = 2
+SLOT_DISK_SIZE_GB = 10
 _OWNER = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+class SlotRefused(ValueError):
+    """A deploy into a slot of a shared box, refused because the slot would not honour something the deploy asks for.
+    The same deploy may still run on a sandbox of its own. A slot has no disk of its own, so a deploy into one takes
+    only ``SLOT_DISK_SIZE_GB``, the deploy default."""
 
 
 @dataclass(frozen=True)

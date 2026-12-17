@@ -14,7 +14,13 @@ from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.providers.env_providers import env_gateway_provider
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
-from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot, claim_slot, release_slot, tear_down_slot
+from agent_env.providers.env_providers.shared_box_slot import (
+    SharedBoxSlot,
+    SlotRefused,
+    claim_slot,
+    release_slot,
+    tear_down_slot,
+)
 from agent_env.providers.env_providers.stack_layout import CLAIMED_SLOTS_DIR, StackLayout
 from agent_env.providers.sandbox_providers.modal_sandbox import SharedBoxMismatch, SharedBoxTerminateRefused
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError
@@ -65,7 +71,7 @@ def _answering(vm: _RecordingVm, answer, *, script_with: str = "", curl_without_
 async def test_an_env_that_asks_for_more_than_its_slots_caps_is_refused_before_the_slot_is_touched(asks, match):
     vm = _box()
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(SlotRefused, match=match):
         await _deploy(stack_layout=SLOT_1, existing_sandbox=vm, **asks)
 
     assert not [c for c in vm.calls if c[0].startswith("load")]
@@ -240,8 +246,22 @@ async def test_a_multi_env_whose_provider_cant_deploy_into_a_slot_refuses_one():
     env = _multi()
     env._env_provider = MagicMock()
 
-    with pytest.raises(ValueError, match="can't deploy into a slot"):
+    with pytest.raises(SlotRefused, match="can't deploy into a slot"):
         await env.deploy(slot=SLOT)
+
+
+@pytest.mark.parametrize("asks, match", [
+    ({"sandbox_type": "modal_vm"}, "asks for sandbox type 'modal_vm'"),
+    ({"disk_size_gb": 50}, "asks for a 50 GB disk"),
+], ids=["sandbox-type", "disk"])
+@pytest.mark.asyncio
+async def test_a_multi_env_refuses_a_slot_that_would_ignore_its_sandbox_type_or_disk(asks, match):
+    env = _multi()
+
+    with patch("agent_env.env.envs.multi_env.deploy_through_provider") as deploy, \
+            pytest.raises(SlotRefused, match=match):
+        await env.deploy(slot=SLOT, **asks)
+    deploy.assert_not_called()
 
 
 class _Backend:

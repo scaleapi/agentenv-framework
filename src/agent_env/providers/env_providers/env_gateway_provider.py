@@ -81,6 +81,7 @@ from agent_env.providers.env_providers.slot_compose import (
 )
 from agent_env.providers.env_providers.shared_box_slot import (
     SharedBoxSlot,
+    SlotRefused,
     check_slot_placement,
     claim_slot,
     tear_down_slot,
@@ -164,13 +165,13 @@ class MCPServerConfig:
 async def _claim_capped_slot(sandbox: VmSandbox, layout: StackLayout, *, owner: str, cpu: float | None,
                              memory_mb: int | None) -> str:
     """Claim slot ``layout`` for this deploy by ``owner`` once its cgroup's caps hold the env's own ``cpu`` and
-    ``memory_mb``, and return the claim's id. Caps below them raise ``ValueError``, leaving the slot as it is; a slot
+    ``memory_mb``, and return the claim's id. Caps below them raise ``SlotRefused``, leaving the slot as it is; a slot
     ``claim_slot`` refuses raises ``RuntimeError``."""
     limits = await read_slot_limits(sandbox, layout.slot_index)
     if (cpu is not None and cpu > limits.cpus) or (memory_mb is not None and memory_mb > limits.memory_mb):
-        raise ValueError(f"Can't deploy into slot {layout.compose_project} of {sandbox.sandbox_id}: the env asks for "
-                         f"{cpu} CPUs and {memory_mb} MiB, and the slot is capped at {limits.cpus} CPUs and "
-                         f"{limits.memory_mb} MiB")
+        raise SlotRefused(f"Can't deploy into slot {layout.compose_project} of {sandbox.sandbox_id}: the env asks for "
+                          f"{cpu} CPUs and {memory_mb} MiB, and the slot is capped at {limits.cpus} CPUs and "
+                          f"{limits.memory_mb} MiB")
     claim = await claim_slot(sandbox, layout, owner)
     logger.info(f"Slot {layout.compose_project} on {sandbox.sandbox_id} is claimed by {owner} ({claim}), capped at {limits}")
     return claim

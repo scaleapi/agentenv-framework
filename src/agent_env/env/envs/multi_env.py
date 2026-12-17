@@ -52,7 +52,7 @@ from agent_env.env.envs.computer.utils import sites
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.website import WebsiteEnv
 from agent_env.env.envs.service_db import DATABASE_SERVICE_NAME
-from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot
+from agent_env.providers.env_providers.shared_box_slot import SLOT_DISK_SIZE_GB, SharedBoxSlot, SlotRefused
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT
 from agent_env.providers.env_state.local_postgres import INIT_SCRIPT_MOUNT_PATH
 from agent_env.store.base import NotFoundError
@@ -303,8 +303,8 @@ class MultiEnv(Env):
                      child_envs: Optional[dict] = None, slot: Optional[SharedBoxSlot] = None) -> DeployedEnv:
         """Deploy the env and its children. ``slot`` puts the stack in that slot of a shared box instead of a sandbox of
         its own (``EnvironmentGatewayProvider.deploy``) unless ``slot_refusal`` refuses it."""
-        if slot is not None and (refusal := self.slot_refusal()):
-            raise ValueError(refusal)
+        if slot is not None and (refusal := self.slot_refusal(sandbox_type=sandbox_type, disk_size_gb=disk_size_gb)):
+            raise SlotRefused(refusal)
         browser = self.website_browser()
         if refusal := self._child_envs_refusal(child_envs, sandbox_type, browser):
             raise ValueError(refusal)
@@ -331,10 +331,12 @@ class MultiEnv(Env):
         _hand_record_to_child_envs(self, deployed_env)
         return deployed_env
 
-    def slot_refusal(self) -> str | None:
-        """Why a deploy into a slot of a shared box would be refused before anything is built, or None. Only the plain
-        gateway provider deploys into one: a provider built on it, such as one that hands out a warm env, may return an
-        env that is not in the slot. A computer runs on a sandbox of its own, which a slot's stack can't front."""
+    def slot_refusal(self, *, sandbox_type: str | None = None, disk_size_gb: float = SLOT_DISK_SIZE_GB) -> str | None:
+        """Why a deploy with ``sandbox_type`` and ``disk_size_gb`` into a slot of a shared box would be refused before
+        anything is built, or None. Only the plain gateway provider deploys into one: a provider built on it, such as
+        one that hands out a warm env, may return an env that is not in the slot. A computer runs on a sandbox of its
+        own, which a slot's stack can't front. The slot's box sets the backend and the disk, so a deploy that names a
+        sandbox type or a disk size other than ``SLOT_DISK_SIZE_GB`` would not get them."""
         from agent_env.providers import EnvironmentGatewayProvider
 
         provider = provider_or_class(self)
@@ -343,6 +345,12 @@ class MultiEnv(Env):
                     "of a shared box; only the gateway provider can")
         if self.computer_envs or self.website_browser().computer is not None:
             return f"env '{self.id}' has computers, which run on sandboxes of their own, so it can't deploy into a slot"
+        if sandbox_type is not None:
+            return (f"it asks for sandbox type '{sandbox_type}', and a slot runs on its shared box's backend, so it "
+                    "can't deploy into a slot")
+        if disk_size_gb != SLOT_DISK_SIZE_GB:
+            return (f"it asks for a {disk_size_gb} GB disk, and a slot shares its box's disk, so only a deploy with the "
+                    f"default {SLOT_DISK_SIZE_GB} GB goes into one")
         return None
 
     def _entries(self, child_envs: Optional[dict], browser: Optional[ComputerEnv]) -> Optional[dict]:

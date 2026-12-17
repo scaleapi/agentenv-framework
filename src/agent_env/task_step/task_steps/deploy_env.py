@@ -184,18 +184,24 @@ class DeployEnvTaskStep(TaskStep):
             return False
         return self._slot_refusal(env, context) is None
 
+    def run_sandbox_type(self, user_overrides: Mapping[str, Any]) -> Optional[str]:
+        """The sandbox type a run with ``user_overrides`` deploys on: its ``env_sandbox`` over this step's own."""
+        return user_overrides.get("env_sandbox") or self.sandbox_type
+
     def _slot_refusal(self, env: Env, context: TaskStepContext) -> Optional[str]:
         from agent_env.env.envs.multi_env import MultiEnv
 
         if not isinstance(env, MultiEnv):
             return f"{env.type} envs can't deploy into a slot of a shared box"
-        if self.run_state(context.metadata.get("user_overrides", {}))[1] is not None:
+        user_overrides = context.metadata.get("user_overrides", {})
+        if self.run_state(user_overrides)[1] is not None:
             return "it attaches to an existing env state instance, and a slot's stack starts a store of its own"
-        return env.slot_refusal()
+        return env.slot_refusal(sandbox_type=self.run_sandbox_type(user_overrides), disk_size_gb=self.disk_size_gb)
 
     async def execute(self, context: TaskStepContext, *, slot: SharedBoxSlot | None = None) -> TaskStepContext:
         """Deploy the env, into ``slot`` of a shared box when given one, which ``takes_slot`` says a run can."""
         from agent_env.env.env import Env
+        from agent_env.providers.env_providers.shared_box_slot import SlotRefused
 
         existing = next((d for d in context.deployed_envs if d.env_id == self.env_id), None)
         if existing is not None:
@@ -203,9 +209,9 @@ class DeployEnvTaskStep(TaskStep):
 
         env = Env.get(self.env_id, self.run_env_version(context))
         if slot is not None and (refusal := self._slot_refusal(env, context)):
-            raise ValueError(f"deploy_env '{self.id}': {refusal}")
+            raise SlotRefused(f"deploy_env '{self.id}': {refusal}")
         user_overrides = context.metadata.get("user_overrides", {})
-        resolved_sandbox_type = user_overrides.get("env_sandbox") or self.sandbox_type
+        resolved_sandbox_type = self.run_sandbox_type(user_overrides)
         resolved_env_state_type, resolved_env_state_instance_id = self.run_state(user_overrides)
         _ttl_override = user_overrides.get("ttl_seconds")
         resolved_ttl = _ttl_override if _ttl_override is not None else self.ttl_seconds
