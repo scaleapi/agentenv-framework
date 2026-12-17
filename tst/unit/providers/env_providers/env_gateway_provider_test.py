@@ -3461,16 +3461,24 @@ def test_a_server_that_names_what_it_reaches_shares_a_network_with_only_those_an
     networks = {name: service["networks"] for name, service in compose["services"].items()}
     assert networks == {
         "servicedb": ["env-network"], "pgweb": ["env-network"], "db-mcp": ["env-network"],
-        "slack": ["env-network"], "github": ["env-network", "shell-network"],
-        "shell": ["shell-network"], "lone": ["lone-network"],
-        GATEWAY_SERVICE_NAME: ["env-network", "shell-network", "lone-network"],
+        "slack": ["env-network"], "github": ["env-network", "shell-private-network"],
+        "shell": ["shell-private-network"], "lone": ["lone-private-network"],
+        GATEWAY_SERVICE_NAME: ["env-network", "shell-private-network", "lone-private-network"],
     }
-    assert list(compose["networks"]) == ["env-network", "shell-network", "lone-network"]
+    assert list(compose["networks"]) == ["env-network", "shell-private-network", "lone-private-network"]
     for name in ("shell", "lone"):
         service = compose["services"][name]
         assert "depends_on" not in service and not any(e.startswith("DATABASE_URL=") for e in service["environment"])
     gateway = dict(item.split("=", 1) for item in compose["services"][GATEWAY_SERVICE_NAME]["environment"])
     assert gateway["INTERNAL_MCP_SERVERS"] == "slack,github,shell,lone"
+
+
+@pytest.mark.parametrize("name", ["env", "website"])
+def test_a_private_servers_network_is_never_the_envs_or_the_sites(name):
+    from agent_env.providers.env_providers.env_gateway_provider import _server_configs
+
+    [config] = _server_configs([_server_env(name, reaches=[])])
+    assert config.networks == (f"{name}-private-network",) and not config.uses_database
 
 
 def test_servers_that_name_none_of_what_they_reach_are_all_on_the_envs_network():

@@ -1772,8 +1772,9 @@ def mcp_server_config(env: "MCPServerEnv", *, networks: tuple[str, ...] = (_ENV_
 
 
 def _private_network(environment_name: str) -> str:
-    """The network a server that names what it ``reaches`` is on, in place of the env's."""
-    return f"{environment_name}-network"
+    """The network a server that names what it ``reaches`` is on, in place of the env's: a name no server's can
+    make the env's network or the sites'."""
+    return f"{environment_name}-private-network"
 
 
 def reaches_problems(servers: list["MCPServerEnv"]) -> list[str]:
