@@ -302,14 +302,9 @@ class MultiEnv(Env):
     async def deploy(self, ttl_seconds: int = 10800, disk_size_gb: float = 10, gateway_mode: GatewayMode = GatewayMode.PERFORMANCE, cpu: float | None = None, memory_mb: int | None = None, sandbox_type: str | None = None, env_state_type: str | None = None, env_state_instance_id: str | None = None, artifact_id: str | None = None, artifact_version: int | None = None, *, attribution: Optional[Attribution] = None,
                      child_envs: Optional[dict] = None, slot: Optional[SharedBoxSlot] = None) -> DeployedEnv:
         """Deploy the env and its children. ``slot`` puts the stack in that slot of a shared box instead of a sandbox of
-        its own (``EnvironmentGatewayProvider.deploy``); any other provider refuses it."""
-        from agent_env.providers import EnvironmentGatewayProvider
-
-        provider = provider_or_class(self)
-        if slot is not None and not issubclass(provider if isinstance(provider, type) else type(provider),
-                                               EnvironmentGatewayProvider):
-            raise ValueError(f"env '{self.id}' has env_provider_type '{self.env_provider_type}', which can't deploy into "
-                             "a slot of a shared box; only the gateway provider can")
+        its own (``EnvironmentGatewayProvider.deploy``) unless ``slot_refusal`` refuses it."""
+        if slot is not None and (refusal := self.slot_refusal()):
+            raise ValueError(refusal)
         browser = self.website_browser()
         if refusal := self._child_envs_refusal(child_envs, sandbox_type, browser):
             raise ValueError(refusal)
@@ -335,6 +330,20 @@ class MultiEnv(Env):
         _hand_provider_to_child_envs(self)
         _hand_record_to_child_envs(self, deployed_env)
         return deployed_env
+
+    def slot_refusal(self) -> str | None:
+        """Why a deploy into a slot of a shared box would be refused before anything is built, or None. Only the plain
+        gateway provider deploys into one: a provider built on it, such as one that hands out a warm env, may return an
+        env that is not in the slot. A computer runs on a sandbox of its own, which a slot's stack can't front."""
+        from agent_env.providers import EnvironmentGatewayProvider
+
+        provider = provider_or_class(self)
+        if (provider if isinstance(provider, type) else type(provider)) is not EnvironmentGatewayProvider:
+            return (f"env '{self.id}' has env_provider_type '{self.env_provider_type}', which can't deploy into a slot "
+                    "of a shared box; only the gateway provider can")
+        if self.computer_envs or self.website_browser().computer is not None:
+            return f"env '{self.id}' has computers, which run on sandboxes of their own, so it can't deploy into a slot"
+        return None
 
     def _entries(self, child_envs: Optional[dict], browser: Optional[ComputerEnv]) -> Optional[dict]:
         """``child_envs``, with ``browser``, its website browser when that is a computer, routing all its synthetic
