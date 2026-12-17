@@ -3,6 +3,8 @@ leaves the box, and the other slots, running."""
 
 from __future__ import annotations
 
+import asyncio
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,8 +14,8 @@ from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.providers.env_providers import env_gateway_provider
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
-from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot, release_slot
-from agent_env.providers.env_providers.stack_layout import StackLayout
+from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot, claim_slot, release_slot, tear_down_slot
+from agent_env.providers.env_providers.stack_layout import CLAIMED_SLOTS_DIR, StackLayout
 from agent_env.providers.sandbox_providers.modal_sandbox import SharedBoxMismatch
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError
 from agent_env.providers.sandbox_providers.shared_box_walls import SLOT_COUNT
@@ -23,7 +25,7 @@ from agent_env.task_step.context import TaskStepContext
 from tst.unit.providers.env_providers.stack_layout_test import _deploy, _RecordingVm, _scripts, _walled_vm
 
 SLOT_1 = StackLayout.for_slot(1)
-SLOT = SharedBoxSlot(sandbox_type="modal_vm", sandbox_id="sb-box", box_id="box-1", index=1)
+SLOT = SharedBoxSlot(sandbox_type="modal_vm", sandbox_id="sb-box", box_id="box-1", index=1, owner="booking-1")
 
 
 def _box(*, walls_verified: bool = True) -> _RecordingVm:
@@ -103,10 +105,22 @@ async def test_a_slot_whose_stack_escapes_its_caps_or_door_fails_its_deploy_and_
 
 @pytest.mark.parametrize("fields", [
     {"index": -1}, {"index": SLOT_COUNT}, {"index": "1"}, {"sandbox_id": ""}, {"box_id": None}, {"sandbox_type": ""},
+    {"owner": ""}, {"owner": None}, {"owner": "run 1"}, {"owner": "x" * 129},
 ], ids=str)
 def test_a_slot_handle_refuses_an_index_the_box_has_no_walls_for_or_a_missing_id(fields):
     with pytest.raises((ValueError, TypeError)):
-        SharedBoxSlot(**{"sandbox_type": "modal_vm", "sandbox_id": "sb-box", "box_id": "box-1", "index": 1, **fields})
+        SharedBoxSlot(**{"sandbox_type": "modal_vm", "sandbox_id": "sb-box", "box_id": "box-1", "index": 1,
+                         "owner": "booking-1", **fields})
+
+
+@pytest.mark.asyncio
+async def test_a_slot_deploy_without_an_owner_is_refused_before_the_slot_is_touched():
+    vm = _box()
+
+    with pytest.raises(ValueError, match="owner must be"):
+        await _deploy(stack_layout=SLOT_1, existing_sandbox=vm, slot_owner=None)
+
+    assert not [c for c in vm.calls if c[0].startswith("load") or c[0] == "script"]
 
 
 @pytest.mark.asyncio
@@ -252,6 +266,7 @@ async def _deploy_into(slot: SharedBoxSlot, backend: _Backend, launched: dict | 
     async def launch(sandbox_provider, env_id, **gateway):
         launched.update(gateway, sandbox_provider=sandbox_provider)
         gp._sandbox, gp._stack_layout = gateway["existing_sandbox"], gateway["stack_layout"]
+        gp._slot_claim = "claim-1"
         return MagicMock(gateway_url="https://tunnel-20000")
 
     if launched is not None:
@@ -276,7 +291,9 @@ async def test_deploying_into_a_slot_puts_the_stack_on_the_box_reattached_by_id_
 
     assert backend.asked == [("sb-box", "box-1")]
     assert (launched["sandbox_provider"], launched["existing_sandbox"], launched["stack_layout"]) == (backend, vm, SLOT_1)
+    assert launched["slot_owner"] == "booking-1"
     assert StackLayout.from_record(deployed.stack_layout) == SLOT_1
+    assert deployed.slot_claim == {"box_id": "box-1", "claim": "claim-1"}
     assert backend.closed == 1
 
 
@@ -331,25 +348,42 @@ async def test_releasing_a_slot_of_a_sandbox_that_is_another_box_raises():
 
 
 class _TeardownBackend:
+    """The box's backend as a run's teardown reaches it: ``get_shared_box`` hands out ``box``, or raises ``fails``."""
+
     ON_THIS_MACHINE = False
 
-    def __init__(self, box: _RecordingVm):
-        self.box = box
+    def __init__(self, box: _RecordingVm, fails: Exception | None = None):
+        self.box, self.fails = box, fails
+        self.asked: list[tuple[str, str]] = []
         self.terminate_sandbox = AsyncMock()
 
     async def get_sandbox(self, sandbox_id: str):
+        return self.box
+
+    async def get_shared_box(self, sandbox_id: str, box_id: str):
+        self.asked.append((sandbox_id, box_id))
+        if self.fails is not None:
+            raise self.fails
         return self.box
 
     async def close(self) -> None:
         pass
 
 
-def _recorded(stack_layout) -> TaskStepContext:
+def _recorded(stack_layout, slot_claim=None) -> TaskStepContext:
     context = TaskStepContext()
     context.deployed_envs.append(DeployedGatewayEnv(
         env_id="crm", env_version=1, env_provider_type="gateway", gateway_url="https://g", sandbox_id="sb-box",
-        sandbox_type="modal_vm", stack_layout=stack_layout))
+        sandbox_type="modal_vm", stack_layout=stack_layout,
+        slot_claim={"box_id": "box-1", "claim": "c1"} if slot_claim is None else slot_claim))
     return context
+
+
+def _rolled_back(context: TaskStepContext, layout: StackLayout, claim: str) -> None:
+    """Have ``context`` record that a retry rolled back the deploy into ``layout`` that claimed it as ``claim``."""
+    context.metadata["retry_resets"] = [{"rolled_back_sandboxes": {"deployed_envs": [{
+        "env_id": "crm", "sandbox_id": "sb-box", "sandbox_type": "modal_vm", "sandbox_ids": {},
+        "stack_layout": layout.to_record(), "slot_claim": {"box_id": "box-1", "claim": claim}}]}}]
 
 
 @pytest.mark.asyncio
@@ -362,18 +396,55 @@ async def test_a_runs_teardown_releases_its_slot_of_a_shared_box_rather_than_end
     report = await teardown.tear_down(context, teardown._deployed(context), [], timeout=5)
 
     assert _torn_down(vm) == 1
+    assert backend.asked == [("sb-box", "box-1")]
     backend.terminate_sandbox.assert_not_awaited()
-    assert [s.shared_box_slot for s in report.terminated] == [SLOT_1]
+    assert [s.shared_box_slot.layout for s in report.terminated] == [SLOT_1]
+
+
+@pytest.mark.parametrize("why", ["is gone", "exited with 137"])
+@pytest.mark.asyncio
+async def test_a_runs_teardown_counts_a_slot_released_when_its_box_is_gone_or_has_exited(monkeypatch, why):
+    vm = _box()
+    vm.exec_script = AsyncMock(side_effect=RuntimeError("the sandbox has finished"))
+    backend = _TeardownBackend(vm, SandboxNotFoundError(f"shared box box-1 (Modal sandbox sb-box) {why}"))
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda sandbox_type: backend)
+    context = _recorded(SLOT_1.to_record())
+
+    report = await teardown.tear_down(context, teardown._deployed(context), [], timeout=5)
+
+    assert ([s.key for s in report.terminated], report.still_up) == (["sb-box#s1#c1"], ())
+    assert teardown.recorded_still_up(context) == ()
+    vm.exec_script.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_a_damaged_slot_record_is_never_read_as_a_box_to_end_by_slot(monkeypatch, caplog):
-    context = _recorded({"compose_project": "s1"})
+async def test_a_runs_teardown_never_releases_a_slot_on_a_sandbox_that_is_another_box(monkeypatch):
+    vm = _box()
+    backend = _TeardownBackend(vm, SharedBoxMismatch("sb-box", "box-2", "box-1"))
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda sandbox_type: backend)
+    context = _recorded(SLOT_1.to_record())
+
+    report = await teardown.tear_down(context, teardown._deployed(context), [], timeout=5)
+
+    assert [(s.key, "box-2" in why) for s, why in report.failed] == [("sb-box#s1#c1", True)]
+    assert _torn_down(vm) == 0
+    assert [s.key for s in teardown.recorded_still_up(context)] == ["sb-box#s1#c1"]
+
+
+@pytest.mark.parametrize("stack_layout, slot_claim, logged", [
+    ({"compose_project": "s1"}, {"box_id": "box-1", "claim": "c1"}, "stack layout can't be read"),
+    (SLOT_1.to_record(), {}, "names no shared box and claim"),
+    (SLOT_1.to_record(), {"box_id": "box-1", "claim": ""}, "names no shared box and claim"),
+], ids=["damaged layout", "no claim", "empty claim"])
+@pytest.mark.asyncio
+async def test_a_damaged_slot_record_is_never_read_as_a_box_to_end_by_slot(monkeypatch, caplog, stack_layout,
+                                                                          slot_claim, logged):
+    context = _recorded(stack_layout, slot_claim)
 
     (recorded,) = teardown._deployed(context)
 
     assert recorded == RecordedSandbox("sb-box", "modal_vm", "env")
-    assert "stack layout can't be read" in caplog.text
+    assert logged in caplog.text
 
 
 @pytest.mark.asyncio
@@ -381,15 +452,106 @@ async def test_a_runs_teardown_releases_a_slot_redeployed_into_the_same_box_afte
     slot_2 = StackLayout.for_slot(2)
     vm = _box()
     monkeypatch.setattr(teardown, "build_sandbox_provider", lambda sandbox_type: _TeardownBackend(vm))
-    context = _recorded(slot_2.to_record())
-    context.metadata["retry_resets"] = [{"rolled_back_sandboxes": {"deployed_envs": [{
-        "env_id": "crm", "sandbox_id": "sb-box", "sandbox_type": "modal_vm", "sandbox_ids": {},
-        "stack_layout": SLOT_1.to_record()}]}}]
+    context = _recorded(slot_2.to_record(), {"box_id": "box-1", "claim": "c2"})
+    _rolled_back(context, SLOT_1, "c1")
 
     await teardown.tear_down_rolled_back(context)
     report = await teardown.tear_down(context, teardown.recorded_sandboxes(context), [], timeout=5)
 
     assert (_torn_down(vm), _scripts(vm).count(slot_2.teardown_script)) == (1, 1)
-    assert [s.shared_box_slot for s in report.terminated] == [slot_2]
+    assert [s.shared_box_slot.layout for s in report.terminated] == [slot_2]
     assert teardown.recorded_still_up(context) == ()
     vm.terminate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_runs_teardown_releases_its_redeploy_into_the_slot_a_rollback_already_released(monkeypatch):
+    vm = _box()
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda sandbox_type: _TeardownBackend(vm))
+    context = _recorded(SLOT_1.to_record(), {"box_id": "box-1", "claim": "c2"})
+    _rolled_back(context, SLOT_1, "c1")
+
+    rolled_back = await teardown.tear_down_rolled_back(context)
+    report = await teardown.tear_down(context, teardown.recorded_sandboxes(context), [], timeout=5)
+
+    assert [s.key for s in rolled_back.terminated] == ["sb-box#s1#c1"]
+    assert [s.key for s in report.terminated] == ["sb-box#s1#c2"]
+    assert _torn_down(vm) == 2
+    assert teardown.recorded_still_up(context) == ()
+
+
+_CLAIM_DOCKER = """#!/bin/sh
+[ "$1 $2" = "ps -aq" ] && [ -n "$LEFT" ] && echo "$LEFT"
+exit 0
+"""
+
+
+class _LocalBox:
+    """A shared box whose claim and teardown scripts run in a local bash under ``root``, standing in for the box's
+    /var/lib, /app and /tmp, with a docker that lists ``left`` as the only thing carrying a slot's compose project."""
+
+    sandbox_id = "vm-1"
+    mode = "vm"
+
+    def __init__(self, root):
+        self.root, self.left = root, ""
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "docker").write_text(_CLAIM_DOCKER)
+        (bin_dir / "docker").chmod(0o755)
+        self.path = f"{bin_dir}:{os.environ['PATH']}"
+
+    async def exec_with_output(self, *args: str) -> tuple[int, str, str]:
+        assert args[:2] == ("bash", "-c")
+        script = (args[2].replace(CLAIMED_SLOTS_DIR, f"{self.root}/claimed")
+                  .replace(" /app/", f" {self.root}/app/").replace(" /tmp/", f" {self.root}/tmp/"))
+        assert not any(path in script for path in (" /app", " /tmp", "/var/lib")), script
+        ran = await asyncio.create_subprocess_exec("bash", "-c", script, env={"PATH": self.path, "LEFT": self.left},
+                                                   stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        stdout, stderr = await ran.communicate()
+        return ran.returncode, stdout.decode(), stderr.decode()
+
+    async def exec_script(self, script: str, *, max_retries: int = 0) -> str:
+        code, stdout, stderr = await self.exec_with_output("bash", "-c", script)
+        if code:
+            raise RuntimeError(f"script failed ({code}): {stderr}")
+        return stdout
+
+
+async def _claims(box: _LocalBox, *owners: str) -> list[str | None]:
+    """Each of ``owners``' claims on slot 1 of ``box``, made at once: its id, or None where it was refused."""
+    async def claim(owner: str) -> str | None:
+        try:
+            return await claim_slot(box, SLOT_1, owner)
+        except RuntimeError:
+            return None
+    return list(await asyncio.gather(*(claim(owner) for owner in owners)))
+
+
+@pytest.mark.parametrize("owners", [[f"booking-{i}" for i in range(8)], ["booking-1"] * 8],
+                         ids=["different owners", "one owner"])
+@pytest.mark.asyncio
+async def test_of_deploys_racing_for_a_slot_exactly_one_claims_it(tmp_path, owners):
+    claims = await _claims(_LocalBox(tmp_path), *owners)
+
+    assert len([claim for claim in claims if claim is not None]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_slot_is_its_first_owners_for_the_boxs_life_who_may_claim_it_again_once_torn_down(tmp_path):
+    box = _LocalBox(tmp_path)
+    (first,) = await _claims(box, "booking-1")
+
+    assert await _claims(box, "booking-1", "booking-2") == [None, None]
+    await tear_down_slot(box, SLOT_1)
+    box.left = "cid-postgres"
+    assert await _claims(box, "booking-1") == [None]
+    box.left = ""
+    other, again = await _claims(box, "booking-2"), await _claims(box, "booking-1")
+
+    assert other == [None]
+    assert again[0] is not None and again[0] != first
+    with pytest.raises(RuntimeError, match="another owner claimed it"):
+        await claim_slot(box, SLOT_1, "booking-2")
+    with pytest.raises(RuntimeError, match="another deploy holds it"):
+        await claim_slot(box, SLOT_1, "booking-1")

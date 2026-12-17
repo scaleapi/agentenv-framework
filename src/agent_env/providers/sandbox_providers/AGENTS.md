@@ -90,21 +90,26 @@ A shared box holds `SharedBoxSize.slots` runs' stacks (`slot_limits.py`). Each s
 `slot_cgroup(index)`, capped at `SlotLimits(memory_mb, cpus, pids)`, with no swap; the box's memory limit is every slot's
 memory plus `host_reserve_mb`, so the slots can't overcommit it, and its CPU limit is every slot's CPUs.
 
-- Deploy: `MultiEnv.deploy(..., slot=SharedBoxSlot(sandbox_type, sandbox_id, box_id, index))`, or
+- Deploy: `MultiEnv.deploy(..., slot=SharedBoxSlot(sandbox_type, sandbox_id, box_id, index, owner))`, or
   `EnvironmentGatewayProvider.deploy(..., slot=...)`. The box is reattached with `get_shared_box` on the slot's own
   backend, and the stack gets `StackLayout.for_slot(index)`. It's refused with `ValueError` unless the box's handle has
   `walls_verified` (read from the box, never passed in). Before any image loads it's refused, the slot left as it is,
   when the slot's cgroup is missing or uncapped (`RuntimeError`), when the env's `cpu` or `memory_mb` is above the
-  slot's caps (`ValueError`), and by `claim_slot` when anything still carries the slot's compose project or the index
-  was ever deployed into (`RuntimeError`): an index takes one deploy for the box's life. Once up, the deploy fails and
+  slot's caps (`ValueError`), and by `claim_slot` (`RuntimeError`) when anything still carries the slot's compose
+  project, when another owner claimed the index first, or when another deploy holds its lease. The first claim gives
+  the index to its owner for the box's life (`<claim_dir>/owner`); the owner may deploy into it again, as a retry
+  rebuilding its stack does, once the slot's teardown has removed the previous stack and with it the lease
+  (`<claim_dir>/lease`). Once up, the deploy fails and
   tears the slot down unless every container runs in the slot's cgroup (`check_slot_placement`) and the door answers
   401 without the token. A `SharedBoxSlot` whose index has no walls raises `ValueError`. Another env provider refuses
   `slot`.
 - Release: the env's `close()`, a run's teardown (its env record keeps the layout) and `release_slot(slot)` all run
-  `tear_down_slot`: it removes the slot's containers, volumes, networks, image tags (`agentenv-slot-image/s<index>-*`)
-  and files, and leaves the box and every other slot running. It's idempotent and raises if anything is left. A slot
-  deploy that fails tears its slot down too. `release_slot` of a box that is gone is done; a run's teardown records
-  a released slot as `<sandbox_id>#s<index>`.
+  `tear_down_slot`: it removes the slot's containers, volumes, networks, image tags (`agentenv-slot-image/s<index>-*`),
+  files and lease, and leaves the box and every other slot running. It's idempotent and raises if anything is left. A
+  slot deploy that fails tears its slot down too. `release_slot` and a run's teardown reattach the box with
+  `get_shared_box` (the env record keeps its box and claim as `slot_claim`): a box that is gone or has exited took the
+  slot with it, and a sandbox that is another box raises. A run's teardown records a released slot as
+  `<sandbox_id>#s<index>#<claim>`, so each deploy into a slot is released on its own.
 - On a shared box, `load_docker_images`, `pull_images` and `build_images` raise: a slot's images go on the box only
   through `load_slot_images`, under tags of its own. A slot snapshot, which builds an image on the box, raises
   `NotImplementedError`.

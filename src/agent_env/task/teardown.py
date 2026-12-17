@@ -24,7 +24,7 @@ from typing import NamedTuple, Optional
 from agent_env.a2a_agent.staging import drain_all, staged_changelogs
 from agent_env.env.env import DeployedEnv, DeployedSandboxEnv, Env
 from agent_env.env.envs._deployment import close_deployed
-from agent_env.providers.env_providers.shared_box_slot import tear_down_slot
+from agent_env.providers.env_providers.shared_box_slot import tear_down_slot_of_box
 from agent_env.providers.env_providers.stack_layout import StackLayout
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
 from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -60,19 +60,28 @@ _RECORD_ATTEMPTS, _RECORD_BACKOFF_SECONDS = 3, 0.5
 LEFT_UP_KEY = "left_up_sandbox_ids"
 
 
+class RecordedSlot(NamedTuple):
+    """The slot of shared box ``box_id`` one deploy claimed, as ``claim``."""
+
+    layout: StackLayout
+    box_id: str
+    claim: str
+
+
 class RecordedSandbox(NamedTuple):
     sandbox_id: str
     sandbox_type: Optional[str]  # the backend that made it; None leaves it to the slot's configured provider
     slot: str  # "sandbox", "env" or "agent"
-    shared_box_slot: Optional[StackLayout] = None
+    shared_box_slot: Optional[RecordedSlot] = None
 
     @property
     def key(self) -> str:
-        """What ``TORN_DOWN_KEY`` and ``LEFT_UP_KEY`` name it by: its sandbox id, or for a slot of a shared box the id and
-        the slot's compose project, as a run takes down the slot, never the box another of its slots may still be on."""
+        """What ``TORN_DOWN_KEY`` and ``LEFT_UP_KEY`` name it by: its sandbox id, or for a slot of a shared box the id,
+        the slot's compose project and the deploy's claim, as a run takes down the slot, never the box another of its
+        slots may still be on, and a deploy its run made into the slot again is another to take down."""
         if self.shared_box_slot is None:
             return self.sandbox_id
-        return f"{self.sandbox_id}#{self.shared_box_slot.compose_project}"
+        return f"{self.sandbox_id}#{self.shared_box_slot.layout.compose_project}#{self.shared_box_slot.claim}"
 
 
 @dataclass(frozen=True)
@@ -151,7 +160,7 @@ def _rolled_back(context: TaskStepContext) -> list[RecordedSandbox]:
         found += [RecordedSandbox(sandbox["sandbox_id"], sandbox["sandbox_type"], "sandbox")
                   for sandbox in gone.get("deployed_sandboxes") or []]
         found += [RecordedSandbox(sandbox_id, sandbox_type, "env",
-                                  _slot_of(env.get("env_id"), env.get("stack_layout"))
+                                  _slot_of(env.get("env_id"), env.get("stack_layout"), env.get("slot_claim"))
                                   if sandbox_id == env["sandbox_id"] else None)
                   for env in gone.get("deployed_envs") or []
                   for sandbox_id, sandbox_type in _sandbox_ids_of(env["sandbox_id"], env["sandbox_type"],
@@ -163,21 +172,29 @@ def _rolled_back(context: TaskStepContext) -> list[RecordedSandbox]:
 
 def env_records(env: DeployedEnv) -> list[RecordedSandbox]:
     """The sandboxes one deployed env record names, its own sandbox as the slot it holds when that is a shared box's."""
-    slot = _slot_of(env.env_id, getattr(env, "stack_layout", None))
+    slot = _slot_of(env.env_id, getattr(env, "stack_layout", None), getattr(env, "slot_claim", None))
     return [RecordedSandbox(sandbox_id, sandbox_type, "env",
                             slot if sandbox_id == env.sandbox_id else None)
             for sandbox_id, sandbox_type in env_sandbox_ids(env)]
 
 
-def _slot_of(env_id: Optional[str], stack_layout: object) -> Optional[StackLayout]:
-    """The slot of a shared box an env record kept, or None. A damaged one is logged and read as none, so the box's
-    terminate is refused and the sandbox reported still up rather than the teardown failing."""
+def _slot_of(env_id: Optional[str], stack_layout: object, slot_claim: object) -> Optional[RecordedSlot]:
+    """The slot of a shared box an env record kept, or None. A damaged one, or one without its box and claim, is logged
+    and read as none, so the box's terminate is refused and the sandbox reported still up rather than the teardown
+    failing."""
     try:
         layout = StackLayout.from_record(stack_layout)
     except ValueError as e:
         logger.warning("teardown: env %s's recorded stack layout can't be read, so its slot isn't released: %s", env_id, e)
         return None
-    return layout if layout.is_slot else None
+    if not layout.is_slot:
+        return None
+    box_id, claim = (slot_claim.get("box_id"), slot_claim.get("claim")) if isinstance(slot_claim, dict) else (None, None)
+    if not (isinstance(box_id, str) and box_id and isinstance(claim, str) and claim):
+        logger.warning("teardown: env %s's slot %s names no shared box and claim, so it isn't released: %r", env_id,
+                       layout.compose_project, slot_claim)
+        return None
+    return RecordedSlot(layout, box_id, claim)
 
 
 def sandbox_ids(record) -> list[str]:
@@ -328,12 +345,12 @@ async def terminate(sandbox: RecordedSandbox) -> bool:
     """Terminate ``sandbox`` and say whether it ran on this machine: by id through the backend that made it, or, for
     a record that doesn't name one, through a live handle, since "not found" from a provider that didn't make the
     sandbox doesn't mean it's gone. A shared box isn't the run's to end: its ``shared_box_slot`` is torn down instead,
-    which leaves the box and the other slots running."""
+    which leaves the box and the other slots running, and a box that is gone or has exited took the slot with it."""
     if sandbox.sandbox_type:
         provider = build_sandbox_provider(sandbox.sandbox_type)
         try:
-            if sandbox.shared_box_slot is not None:
-                await tear_down_slot(await provider.get_sandbox(sandbox.sandbox_id), sandbox.shared_box_slot)
+            if (slot := sandbox.shared_box_slot) is not None:
+                await tear_down_slot_of_box(provider, sandbox.sandbox_id, slot.box_id, slot.layout)
             else:
                 await provider.terminate_sandbox(sandbox.sandbox_id)
             return provider.ON_THIS_MACHINE
@@ -343,11 +360,12 @@ async def terminate(sandbox: RecordedSandbox) -> bool:
                     await provider.close()
             except Exception as error:
                 logger.warning("Closing teardown provider %s failed: %s: %s", sandbox.sandbox_type, type(error).__name__, error)
+    if (slot := sandbox.shared_box_slot) is not None:
+        provider = _DEFAULT_PROVIDERS[sandbox.slot]()
+        await tear_down_slot_of_box(provider, sandbox.sandbox_id, slot.box_id, slot.layout)
+        return provider.ON_THIS_MACHINE
     handle = await _DEFAULT_PROVIDERS[sandbox.slot]().get_sandbox(sandbox.sandbox_id)
-    if sandbox.shared_box_slot is not None:
-        await tear_down_slot(handle, sandbox.shared_box_slot)
-    else:
-        await handle.terminate()
+    await handle.terminate()
     return handle.ON_THIS_MACHINE
 
 

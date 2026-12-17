@@ -161,17 +161,19 @@ class MCPServerConfig:
         return _ENV_NETWORK in self.networks
 
 
-async def _claim_capped_slot(sandbox: VmSandbox, layout: StackLayout, *, cpu: float | None,
-                             memory_mb: int | None) -> None:
-    """Claim slot ``layout`` for this deploy once its cgroup's caps hold the env's own ``cpu`` and ``memory_mb``. Caps
-    below them raise ``ValueError``, leaving the slot as it is; a slot ``claim_slot`` refuses raises ``RuntimeError``."""
+async def _claim_capped_slot(sandbox: VmSandbox, layout: StackLayout, *, owner: str, cpu: float | None,
+                             memory_mb: int | None) -> str:
+    """Claim slot ``layout`` for this deploy by ``owner`` once its cgroup's caps hold the env's own ``cpu`` and
+    ``memory_mb``, and return the claim's id. Caps below them raise ``ValueError``, leaving the slot as it is; a slot
+    ``claim_slot`` refuses raises ``RuntimeError``."""
     limits = await read_slot_limits(sandbox, layout.slot_index)
     if (cpu is not None and cpu > limits.cpus) or (memory_mb is not None and memory_mb > limits.memory_mb):
         raise ValueError(f"Can't deploy into slot {layout.compose_project} of {sandbox.sandbox_id}: the env asks for "
                          f"{cpu} CPUs and {memory_mb} MiB, and the slot is capped at {limits.cpus} CPUs and "
                          f"{limits.memory_mb} MiB")
-    await claim_slot(sandbox, layout)
-    logger.info(f"Slot {layout.compose_project} on {sandbox.sandbox_id} is claimed, capped at {limits}")
+    claim = await claim_slot(sandbox, layout, owner)
+    logger.info(f"Slot {layout.compose_project} on {sandbox.sandbox_id} is claimed by {owner} ({claim}), capped at {limits}")
+    return claim
 
 
 async def _refuse_open_door(sandbox: VmSandbox, port: int) -> None:
@@ -317,6 +319,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         # Set by _deploy_gateway (external instance) or _build_local_store (local) on deploy, and by _reattach
         self._state_provider: "DatabaseStateProvider | None" = None
         self._state_instance: "EnvStateInstance | None" = None
+        self._slot_claim: str | None = None
 
     @property
     def sandbox(self) -> Sandbox | None:
@@ -771,7 +774,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             sandbox_provider = slot_provider = build_sandbox_provider(slot.sandbox_type)
         try:
             if slot is not None:
-                placement = {"existing_sandbox": await slot.box(sandbox_provider), "stack_layout": slot.layout}
+                placement = {"existing_sandbox": await slot.box(sandbox_provider), "stack_layout": slot.layout,
+                             "slot_owner": slot.owner}
             state_instance = await acquire_state_for_deploy(
                 env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id,
                 env_state_instance_id=env_state_instance_id,
@@ -807,6 +811,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             control_token=deployed.control_token,
             stack_layout=self._stack_layout.to_record(),
             door_token=deployed.door_token,
+            slot_claim={"box_id": slot.box_id, "claim": self._slot_claim} if slot is not None else None,
         )
 
     async def create_gateway(
@@ -1654,12 +1659,14 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         website_browser: "MCPServerEnv | None | object" = _THE_RUNS,
         stack_layout: StackLayout = DEFAULT_STACK_LAYOUT,
+        slot_owner: str | None = None,
     ) -> DeployedGateway:
         """One gateway deploy on one (unchained) sandbox provider: a VM on one that creates VMs, else a container per
         server on its private network. ``website_browser`` runs among its MCP servers, on the network it shares with
         the sites; by default the run's (``run_website_browser``) when there are websites, which only a VM runs.
 
         ``stack_layout`` places the stack in a VM; the provider keeps it for the commands it later runs on that stack.
+        A slot's is claimed for ``slot_owner``.
         """
         from agent_env.providers.env_state import LocalPostgresStateProvider, build_state_provider
 
@@ -1670,7 +1677,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             raise ValueError(f"Can't deploy into slot {stack_layout.compose_project}: a computer runs on a sandbox of "
                              "its own, and its clock follower and site routing would need the slot's door token there")
         if stack_layout.is_slot:
-            await _claim_capped_slot(existing_sandbox, stack_layout, cpu=cpu, memory_mb=memory_mb)
+            self._slot_claim = await _claim_capped_slot(existing_sandbox, stack_layout, owner=slot_owner, cpu=cpu,
+                                                        memory_mb=memory_mb)
         self._stack_layout = stack_layout
         # Every attempt starts from the caller's store: a failed attempt's close() cleared it.
         self._state_instance = state_instance

@@ -114,6 +114,8 @@ async def _deploy(running: set[str | None] = frozenset({None}), **layout) -> tup
     with patch("agent_env.env.env.Env.get", side_effect=lambda env_id, *a, **k: gateway_env if env_id == "gw-id" else db_env), \
          patch("agent_env.config.get_config", return_value=config), \
          patch("agent_env.providers.env_providers.env_gateway_provider.asyncio.sleep", AsyncMock()):
+        if layout.get("stack_layout", DEFAULT_STACK_LAYOUT).is_slot:
+            layout.setdefault("slot_owner", "booking-1")
         result = await gp._deploy_gateway(
             sandbox_provider,
             state_instance=None,
@@ -449,7 +451,7 @@ def test_a_slot_layout_not_made_by_for_slot_is_never_torn_down(layout):
 def test_a_slots_teardown_names_only_its_own_project_dir_and_scratch_files():
     script = StackLayout.for_slot(7).teardown_script
     assert script.count("label=com.docker.compose.project=s7") == 3
-    assert script.splitlines()[-1] == "rm -rf /app/s7 /tmp/s7-*"
+    assert script.splitlines()[-2:] == ["rm -rf /app/s7 /tmp/s7-*", "rm -rf /var/lib/agentenv-slots/claimed/s7/lease"]
 
 
 _TEARDOWN_DOCKER = """#!/bin/sh

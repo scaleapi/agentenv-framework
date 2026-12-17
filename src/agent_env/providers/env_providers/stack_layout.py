@@ -15,6 +15,8 @@ from agent_env.providers.env_providers.constants import GATEWAY_APP_DIR
 
 SLOT_HOST_PORT_STRIDE = 1000
 SLOT_IMAGE_REPOSITORY = "agentenv-slot-image"
+#: Where a box keeps one directory per slot ever claimed (``claim_dir``).
+CLAIMED_SLOTS_DIR = "/var/lib/agentenv-slots/claimed"
 MAX_PORT = 65535
 _COMPOSE_PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _SHELL_SAFE_PATH = re.compile(r"/[A-Za-z0-9/_.-]*")
@@ -100,6 +102,14 @@ class StackLayout:
         return f"{SLOT_IMAGE_REPOSITORY}/{self.compose_project}-"
 
     @property
+    def claim_dir(self) -> str:
+        """Where the box keeps this slot's claim: ``owner``, the one booking that may ever deploy into it, and ``lease``,
+        there from a deploy's claim until the slot's teardown has removed everything else (``claim_slot``)."""
+        if not self.is_slot:
+            raise ValueError("only a slot is claimed; the default stack has its VM to itself")
+        return f"{CLAIMED_SLOTS_DIR}/{self.compose_project}"
+
+    @property
     def compose_file(self) -> str:
         return f"{self.app_dir}/docker-compose.yml"
 
@@ -154,11 +164,11 @@ class StackLayout:
     def teardown_script(self) -> str:
         """A root shell script that removes this slot's stack and nothing else on the VM: every container, volume and
         network its compose project labels, then the image tags its loads gave (``slot_image_prefix``), then its dir and
-        scratch files. An image another slot also loaded keeps that slot's tag. Idempotent, and it needs no compose
-        file, so it also clears a slot whose deploy failed before writing one; a network or tag another teardown of the
-        slot removed meanwhile counts as removed. Raises for the default stack, which has the VM to itself and goes with
-        it, and for any layout not made by ``for_slot``: a hand-built project such as ``s1-x`` would have its files
-        caught by ``s1``'s glob."""
+        scratch files, and last its claim's lease, so its owner may claim it again. An image another slot also loaded
+        keeps that slot's tag. Idempotent, and it needs no compose file, so it also clears a slot whose deploy failed
+        before writing one; a network or tag another teardown of the slot removed meanwhile counts as removed. Raises
+        for the default stack, which has the VM to itself and goes with it, and for any layout not made by ``for_slot``:
+        a hand-built project such as ``s1-x`` would have its files caught by ``s1``'s glob."""
         if not self.is_slot:
             raise ValueError("only a slot's stack is torn down on its own; the default stack ends with its VM")
         if self.slot_index is None:
@@ -181,6 +191,7 @@ class StackLayout:
             '  if ! docker rmi "$tag" >/dev/null && docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi',
             'done',
             f"rm -rf {shlex.quote(self.app_dir)} {shlex.quote(self.scratch_prefix)}*",
+            f"rm -rf {shlex.quote(self.claim_dir)}/lease",
         ])
 
     def scratch_path(self, name: str) -> str:

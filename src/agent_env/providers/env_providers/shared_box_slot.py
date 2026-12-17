@@ -3,11 +3,13 @@
 A caller that booked slot ``index`` of a box made by ``create_shared_box`` deploys into it with
 ``MultiEnv.deploy(slot=SharedBoxSlot(...))`` and releases it with ``release_slot``. The framework reattaches the box by its
 id and refuses one whose walls it hasn't verified itself (``walls_verified``), one whose slot has no capped cgroup, and a
-slot that was ever deployed into before (``claim_slot``).
+slot that another owner claimed or that still holds a stack (``claim_slot``).
 """
 
 from __future__ import annotations
 
+import re
+import secrets
 import shlex
 from dataclasses import dataclass
 
@@ -18,27 +20,30 @@ from agent_env.providers.sandbox_providers.shared_box_walls import slot_networks
 from agent_env.providers.sandbox_providers.slot_limits import slot_cgroup
 
 TEARDOWN_RETRIES = 2
-#: Where a box keeps one directory per slot ever deployed into.
-CLAIMED_SLOTS_DIR = "/var/lib/agentenv-slots/claimed"
+_OWNER = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
 
 @dataclass(frozen=True)
 class SharedBoxSlot:
-    """Slot ``index`` of shared box ``box_id``, the sandbox ``sandbox_id`` that backend ``sandbox_type`` made.
+    """Slot ``index`` of shared box ``box_id``, the sandbox ``sandbox_id`` that backend ``sandbox_type`` made, booked
+    by ``owner``, an opaque id of the booking.
 
-    An index takes one deploy for the box's whole life, a failed one included: the next deploy, a retry's too, books
-    another (``claim_slot``)."""
+    The first claim of an index gives it to its owner for the box's whole life: no other owner ever deploys into it.
+    The owner may deploy into it again, a retry rebuilding its stack, once its previous stack there is torn down
+    (``claim_slot``)."""
 
     sandbox_type: str
     sandbox_id: str
     box_id: str
     index: int
+    owner: str
 
     def __post_init__(self) -> None:
         for field, value in (("sandbox_type", self.sandbox_type), ("sandbox_id", self.sandbox_id),
                              ("box_id", self.box_id)):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"a shared box slot's {field} must be a non-empty string, got {value!r}")
+        check_owner(self.owner)
         slot_networks(self.index)
 
     @property
@@ -51,6 +56,12 @@ class SharedBoxSlot:
         return await provider.get_shared_box(self.sandbox_id, self.box_id)
 
 
+def check_owner(owner: object) -> None:
+    """Raise unless ``owner`` is an id a slot's claim can keep: 1 to 128 letters, digits, '.', '_', ':' or '-'."""
+    if not isinstance(owner, str) or not _OWNER.fullmatch(owner):
+        raise ValueError(f"a shared box slot's owner must be 1 to 128 letters, digits, '.', '_', ':' or '-', got {owner!r}")
+
+
 async def release_slot(slot: SharedBoxSlot) -> None:
     """Tear down ``slot``'s stack, leaving its box and the other slots running. Idempotent: a box that is gone took
     the slot with it. A sandbox that isn't ``slot``'s box raises."""
@@ -58,13 +69,19 @@ async def release_slot(slot: SharedBoxSlot) -> None:
 
     provider = build_sandbox_provider(slot.sandbox_type)
     try:
-        try:
-            box = await slot.box(provider)
-        except SandboxNotFoundError:
-            return
-        await tear_down_slot(box, slot.layout)
+        await tear_down_slot_of_box(provider, slot.sandbox_id, slot.box_id, slot.layout)
     finally:
         await provider.close()
+
+
+async def tear_down_slot_of_box(provider: SandboxProvider, sandbox_id: str, box_id: str, layout: StackLayout) -> None:
+    """Tear down slot ``layout`` of shared box ``box_id``, the sandbox ``sandbox_id``, reattached through ``provider``.
+    A box that is gone or has exited took the slot with it, so that is done; a sandbox that isn't that box raises."""
+    try:
+        box = await provider.get_shared_box(sandbox_id, box_id)
+    except SandboxNotFoundError:
+        return
+    await tear_down_slot(box, layout)
 
 
 async def tear_down_slot(sandbox: Sandbox, layout: StackLayout) -> None:
@@ -81,26 +98,37 @@ async def tear_down_slot(sandbox: Sandbox, layout: StackLayout) -> None:
     await sandbox.exec_script(layout.teardown_script, max_retries=TEARDOWN_RETRIES)
 
 
-async def claim_slot(sandbox: VmSandbox, layout: StackLayout) -> None:
-    """Take slot ``layout`` of shared box ``sandbox`` for one deploy, or raise, leaving the slot as it is: when any
-    container, volume or network still carries its compose project, which a deploy would adopt (another run's database
-    volume, say), or when the slot was ever claimed before. The claim is a directory made at once, so of two deploys
-    racing for a slot only one gets it."""
+async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str) -> str:
+    """Take slot ``layout`` of shared box ``sandbox`` for one deploy by ``owner`` and return the claim's id, made up
+    for this deploy; or raise, leaving the slot as it is: when any container, volume or network still carries its
+    compose project, which a deploy would adopt (another run's database volume, say), when another owner claimed the
+    slot first, or when another deploy holds its lease. The owner is linked into place whole and only once, and the
+    lease is a directory made at once, so of deploys racing for a slot only one gets it, whoever owns them; the lease
+    goes only with the slot's teardown (``StackLayout.teardown_script``)."""
+    check_owner(owner)
     project = layout.compose_project
+    claim = secrets.token_hex(8)
     label = shlex.quote(f"label=com.docker.compose.project={project}")
-    claim = shlex.quote(f"{CLAIMED_SLOTS_DIR}/{project}")
+    claim_dir = shlex.quote(layout.claim_dir)
     script = "\n".join([
         "set -eu",
         f"left=$(docker ps -aq --filter {label}; docker volume ls -q --filter {label}; "
         f"docker network ls -q --filter {label})",
         '[ -z "$left" ] || { echo "it still holds" $left; exit 1; }',
-        f"mkdir -p {shlex.quote(CLAIMED_SLOTS_DIR)}",
-        f'mkdir {claim} 2>/dev/null || {{ echo "it was deployed into before"; exit 1; }}',
+        f"mkdir -p {claim_dir}",
+        f"offer=$(mktemp {claim_dir}/.owner.XXXXXX)",
+        f'printf %s {shlex.quote(owner)} > "$offer"',
+        f'ln "$offer" {claim_dir}/owner 2>/dev/null || true',
+        'rm -f "$offer"',
+        f'[ "$(cat {claim_dir}/owner)" = {shlex.quote(owner)} ] || {{ echo "another owner claimed it"; exit 1; }}',
+        f'mkdir {claim_dir}/lease 2>/dev/null || {{ echo "another deploy holds it"; exit 1; }}',
+        f"printf %s {claim} > {claim_dir}/lease/claim",
     ])
     code, stdout, stderr = await sandbox.exec_with_output("bash", "-c", script)
     if code:
         raise RuntimeError(f"Can't deploy into slot {project} of shared box {sandbox.sandbox_id}: "
                            f"{(stdout.strip() or stderr.strip())[-300:]}")
+    return claim
 
 
 async def check_slot_placement(sandbox: VmSandbox, layout: StackLayout) -> None:
