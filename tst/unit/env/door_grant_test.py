@@ -29,7 +29,7 @@ GATEWAY = "https://s1-gw.modal.host"
 PGWEB = f"{GATEWAY}/svc/pgweb/"
 DB_MCP = f"{GATEWAY}/svc/db-mcp/mcp"
 DOOR = {SLOT_TOKEN_HEADER: "door-tok"}
-CONTROL = {"Authorization": "Bearer ctl"}
+CONTROL = protocol_v1.control_headers("ctl")
 
 
 def _record(door_token: str | None) -> DeployedGatewayEnv:
@@ -92,7 +92,7 @@ async def _legacy_calls(base: str) -> None:
 async def test_legacy_calls_under_a_grant_send_the_grant_and_card_reads_the_door_header_alone(seen, door_token, door):
     with protocol_v1.authorized(_record(door_token).control_grants):
         await _legacy_calls(f"{GATEWAY}/svc/mcp-slack")
-    sent = [{k: v for k, v in request.headers.items() if k in (SLOT_TOKEN_HEADER.lower(), "authorization")}
+    sent = [{k: v for k, v in request.headers.items() if k in {h.lower() for h in (*DOOR, *CONTROL)}}
             for request in seen]
     assert sent == [*[{k.lower(): v for k, v in {**door, **CONTROL}.items()}] * 3,
                     *[{k.lower(): v for k, v in door.items()}] * 2]
