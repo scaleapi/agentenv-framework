@@ -634,3 +634,32 @@ async def test_a_step_params_env_version_the_store_lacks_fails_the_deploy():
         Env.get.side_effect = NotFoundError("Env art-1 v99 not found")
         await step.execute(_step_params_context({"t-1.deploy_env": {"env_version": 99}}))
     Env.get.assert_called_once_with("art-1", 99)
+
+
+def test_require_role_tokens_is_saved_only_when_set_and_refused_at_save_by_an_env_that_takes_none():
+    step = DeployEnvTaskStep(id="d", version=None, env_id="mcp-email", require_role_tokens=True)
+    assert DeployEnvTaskStep.from_dict(step.to_dict()).require_role_tokens is True
+    assert "require_role_tokens" not in DeployEnvTaskStep(id="d", version=None, env_id="mcp-email").to_dict()
+    assert _preflight(_mcp_env("gateway"), require_role_tokens=True) == []
+    assert _preflight(_mcp_env("server"), require_role_tokens=True) == [
+        "deploy_env 'd': env 'mcp-email' has env_provider_type 'server', which doesn't take require_role_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_role_tokens", [True, False])
+async def test_execute_asks_the_env_to_require_role_tokens_only_when_the_step_does(require_role_tokens):
+    env = _fake_env(_deployed_env(None))
+    step = DeployEnvTaskStep(id="t-1.deploy_env", version=None, env_id="art-1", require_role_tokens=require_role_tokens)
+    with patch("agent_env.env.env.Env") as Env:
+        Env.get.return_value = env
+        await step.execute(TaskStepContext())
+    assert env.deploy.await_args.kwargs.get("require_role_tokens") == (True if require_role_tokens else None)
+
+
+@pytest.mark.asyncio
+async def test_execute_refuses_require_role_tokens_for_an_env_whose_deploy_takes_none():
+    env = _env_with_fixed_deploy(_deployed_env(None))
+    step = DeployEnvTaskStep(id="d", version=None, env_id="art-1", require_role_tokens=True)
+    with patch("agent_env.env.env.Env") as Env, pytest.raises(ValueError, match="take no require_role_tokens"):
+        Env.get.return_value = env
+        await step.execute(TaskStepContext())

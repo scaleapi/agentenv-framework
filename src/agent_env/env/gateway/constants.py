@@ -201,6 +201,11 @@ GATEWAY_TRAJECTORY_FILE = os.environ.get(
 )
 
 AGENT_ENV_ROLE_HEADER = "AgentEnv-Role"
+# The header a request carries its role's token in (`role_tokens.role_token`). A gateway started with
+# REQUIRE_ROLE_TOKENS_ENV honors a role other than the default one when the request presents that role's token or the
+# env's control token.
+AGENT_ENV_ROLE_TOKEN_HEADER = "AgentEnv-Role-Token"
+REQUIRE_ROLE_TOKENS_ENV = "REQUIRE_ROLE_TOKENS"
 # Sent by a computer's site proxy: the computer whose browser made the request, which takes the role driving it now.
 AGENT_ENV_COMPUTER_HEADER = "AgentEnv-Computer"
 # Sent by a computer's site proxy, which serves a website's route at the root of the site's own name.
@@ -331,7 +336,7 @@ GATEWAY_EXTENSIONS = [
     },
     {
         "uri": EXT_STEP_URI,
-        "description": "Step (urn:agentenv:step/v1): list or call the env's tools over REST, filtered by the AgentEnv-Role header; a call a post-turn hook makes names it, and the trajectory records it as the hook's.",
+        "description": "Step (urn:agentenv:step/v1): list or call the env's tools over REST, filtered by the AgentEnv-Role header, which a gateway that requires role tokens honors for a role other than the default one when the request presents that role's token in AgentEnv-Role-Token or the env's control token; a call a post-turn hook makes names it, and the trajectory records it as the hook's.",
         "params": {"endpoint": "/step", "features": list(STEP_FEATURES), "methods": {
             "step": {"method": "POST", "endpoint": "/step", "request": _STEP_REQUEST}}},
         "required": False,

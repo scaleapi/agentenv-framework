@@ -46,6 +46,7 @@ from agent_env.env.gateway.constants import (
     CONTROL_TOKEN_ENV,
     DEFAULT_MCP_SERVER_NAME,
     GATEWAY_PROVIDER_HEADERS_ENV,
+    REQUIRE_ROLE_TOKENS_ENV,
     STATE_TOOL_NAME_CLASHES_KEY,
     WEBSITE_LISTED_BY_NAME_ENV,
     WEBSITE_NAMES_ENV,
@@ -364,6 +365,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         mcp_server_name: str | None = None,
         external_children: tuple[ExternalChild, ...] = (),
         control_token: str | None = None,
+        require_role_tokens: bool = False,
     ) -> str:
         """Generate docker-compose.yml content for a gateway deployment onto a VM/laptop/arbitrary machine.
 
@@ -583,6 +585,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         gateway_env.append(f"      - SERVICE_DB_URL={state_provider.base_url(state_instance)}")
         gateway_env.extend(f"      - {key}={value}" for key, value in consoles_environment(state_provider.console_urls()).items())
         gateway_env.extend(f"      - {key}={value}" for key, value in control_token_environment(control_token).items())
+        gateway_env.extend(f"      - {key}={value}" for key, value in role_tokens_environment(require_role_tokens).items())
         gateway_env.extend(f"      - {key}={value}" for key, value in clock_followers_environment(external_children).items())
         gateway_env.extend(f"      - {key}={value}"
                            for key, value in child_control_tokens_environment(external_children).items())
@@ -699,6 +702,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         artifact_id: str | None = None,
         artifact_version: int | None = None,
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
+        require_role_tokens: bool = False,
     ) -> DeployedGatewayEnv:
         """A gateway in front of the env, with the state store it acquires (local Postgres by default); returns the record.
 
@@ -706,6 +710,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         ``children`` starts the env's children that run on sandboxes of their own, given the gateway's address where it's
         known before the gateway starts and the gateway's control token, which their framework-only routes take and the
         gateway passes on to them alone, and returns them; the gateway starts once they have, fronting them too.
+        With ``require_role_tokens`` the gateway serves a role other than the default one only to a request that presents
+        the role's token, which the record gives (``role_headers``), or the control token.
         """
         from agent_env.config import get_config, service_db_env_id
         from agent_env.env.env import Env
@@ -725,7 +731,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             website_images=topology.website_images, mcp_server_name=topology.mcp_server_name, gateway_mode=gateway_mode,
             ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu, memory_mb=memory_mb, attribution=attribution,
             children=children, website_browser=topology.website_browser,
-            control_token=new_control_token(),
+            control_token=new_control_token(), require_role_tokens=require_role_tokens,
         )
         return DeployedGatewayEnv(
             env_id=env.id,
@@ -741,6 +747,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             environment_card_read_at_utc=deployed.environment_card_read_at_utc,
             website_frontend_urls=deployed.website_frontend_urls,
             gateway_mode=gateway_mode.value,
+            require_role_tokens=require_role_tokens,
             env_state_instance_ids=deployed.env_state_instance_ids,
             control_token=deployed.control_token,
             stack_layout=self._stack_layout.to_record(),
@@ -767,6 +774,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         *,
         attribution: Optional[Attribution] = None,
         control_token: str | None = None,
+        require_role_tokens: bool = False,
     ) -> DeployedGateway:
         """Create and start a gateway from explicit topology, for a caller that builds its own record rather than calling ``deploy()``.
 
@@ -782,14 +790,15 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         4 random digits when the env declares none; the record takes it from the gateway's card.
 
         ``control_token`` is the token the gateway's control routes take, which the caller's record must keep; without one
-        they stay open.
+        they stay open. With ``require_role_tokens`` the gateway serves a role other than the default one only to a request
+        that presents the role's token (``role_token``) or ``control_token``, which it then needs.
         """
         return await self._launch(
             sandbox_provider, env_id, state_instance=state_instance, mcp_servers=mcp_servers, mcp_server_images=mcp_server_images,
             gateway_port=gateway_port, website_configs=website_configs, website_images=website_images,
             gateway_mode=gateway_mode, ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu, memory_mb=memory_mb,
             existing_sandbox=existing_sandbox, sidecars=sidecars, mcp_server_name=mcp_server_name,
-            attribution=attribution, control_token=control_token,
+            attribution=attribution, control_token=control_token, require_role_tokens=require_role_tokens,
         )
 
     async def _launch(self, sandbox_provider: SandboxProvider, env_id: str | None, *, mcp_server_name: str | None = None, **gateway) -> DeployedGateway:
@@ -851,6 +860,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         website_browser: "MCPServerEnv | None | object" = _THE_RUNS,
         control_token: str | None = None,
+        require_role_tokens: bool = False,
     ) -> DeployedGateway:
         from agent_env.env.env import Env
         from agent_env.config import gateway_env_id, get_config
@@ -952,6 +962,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             extra_hosts=sandbox.extra_hosts,
             mcp_server_name=mcp_server_name,
             control_token=control_token,
+            require_role_tokens=require_role_tokens,
         )
         compose_content = compose()
         services = _compose_services(compose_content)
@@ -1071,6 +1082,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         mcp_server_name: str | None = None,
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         control_token: str | None = None,
+        require_role_tokens: bool = False,
     ) -> DeployedGateway:
         from agent_env.env.env import Env
         from agent_env.config import gateway_env_id, get_config
@@ -1175,6 +1187,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 **consoles_environment(consoles),
                 "MCP_SERVER_NAME": mcp_server_name or DEFAULT_MCP_SERVER_NAME,
                 **control_token_environment(control_token),
+                **role_tokens_environment(require_role_tokens),
                 **clock_followers_environment(external),
                 **child_control_tokens_environment(external),
                 **computers_environment(external),
@@ -1563,6 +1576,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         sidecars: list[SidecarConfig] | None = None,
         mcp_server_name: str | None = None,
         control_token: str | None = None,
+        require_role_tokens: bool = False,
         attribution: Optional[Attribution] = None,
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         website_browser: "MCPServerEnv | None | object" = _THE_RUNS,
@@ -1602,7 +1616,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 gateway_port=gateway_port, website_configs=website_configs, gateway_mode=gateway_mode,
                 ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb,
                 cpu=cpu, memory_mb=memory_mb, mcp_server_name=mcp_server_name, children=children,
-                control_token=control_token, **deploy_kwargs,
+                control_token=control_token, require_role_tokens=require_role_tokens, **deploy_kwargs,
             )
         earlier_sandbox = self._sandbox
         try:
@@ -1612,7 +1626,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 gateway_mode=gateway_mode, ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb,
                 cpu=cpu, memory_mb=memory_mb, existing_sandbox=existing_sandbox, sidecars=sidecars,
                 mcp_server_name=mcp_server_name, children=children, website_browser=website_browser,
-                control_token=control_token, **deploy_kwargs,
+                control_token=control_token, require_role_tokens=require_role_tokens, **deploy_kwargs,
             )
         except BaseException:
             await self._terminate_new_sandbox(earlier_sandbox=earlier_sandbox, existing_sandbox=existing_sandbox)
@@ -1901,6 +1915,11 @@ def clock_followers_environment(children: Iterable[ExternalChild]) -> dict[str, 
 def control_token_environment(control_token: str | None) -> dict[str, str]:
     """The gateway's own control token, which its control routes, data plane and consoles take."""
     return {CONTROL_TOKEN_ENV: control_token} if control_token else {}
+
+
+def role_tokens_environment(require_role_tokens: bool) -> dict[str, str]:
+    """Whether the gateway serves a role other than the default one only to a request that presents the role's token."""
+    return {REQUIRE_ROLE_TOKENS_ENV: "true"} if require_role_tokens else {}
 
 
 def child_control_tokens_environment(children: Iterable[ExternalChild]) -> dict[str, str]:
