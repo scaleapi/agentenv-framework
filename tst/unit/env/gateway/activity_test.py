@@ -5,6 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from agent_env.env.gateway.activity import CARD_READ_TRIES
 from agent_env.env.gateway.constants import EXT_ACTIVITY_URI, GATEWAY_EXTENSIONS, EXT_TRIGGERS_URI, WELL_KNOWN_PATH
 from agent_env.env.gateway.gateway import Gateway
 from tst.unit.env.gateway.deferred_calls_test import NOTE, _arm, _chat, _request
@@ -24,6 +25,7 @@ class _Build:
         self.status = 200
         self.card_status = 200
         self.advertise = advertise
+        self.method = "state"
         self.calls: list[str] = []
         self.path = "/agentenv/ext/state"  # where the @extension decorator's default route puts the operation
         gw.rest_proxy_urls["mcp-build"] = BUILD
@@ -38,7 +40,7 @@ class _Build:
             if not self.advertise:
                 return httpx.Response(404)
             return httpx.Response(200, json={"name": "build", "capabilities": {"extensions": [
-                {"uri": EXT_ACTIVITY_URI, "params": {"endpoint": self.path, "methods": {"state": {"method": "GET"}}}}]}})
+                {"uri": EXT_ACTIVITY_URI, "params": {"endpoint": self.path, "methods": {self.method: {"method": "GET"}}}}]}})
         assert request.method == "GET" and request.url.path == self.path
         if self.status != 200:
             return httpx.Response(self.status)
@@ -90,6 +92,26 @@ async def test_a_server_whose_card_cannot_be_read_yet_is_asked_again(tmp_path, m
         assert (await _state(gw))["at_work"] == []
         build.card_status = 200
         assert (await _state(gw))["at_work"] == ["build: unit tests"]
+
+
+@pytest.mark.asyncio
+async def test_a_server_whose_card_keeps_failing_stops_being_asked(tmp_path, monkeypatch):
+    async with _chat(tmp_path, monkeypatch) as (gw, _):
+        await _arm(gw, rate=0)
+        build = _Build(monkeypatch, gw)
+        build.card_status = 503
+        for _ in range(CARD_READ_TRIES + 2):
+            assert (await _state(gw))["at_work"] == []
+        assert build.calls == [WELL_KNOWN_PATH] * CARD_READ_TRIES
+
+
+@pytest.mark.asyncio
+async def test_an_activity_extension_with_no_state_operation_is_not_called(tmp_path, monkeypatch):
+    async with _chat(tmp_path, monkeypatch) as (gw, _):
+        await _arm(gw, rate=0)
+        build = _Build(monkeypatch, gw)
+        build.method = "report"
+        assert (await _state(gw))["at_work"] == [] and build.calls == [WELL_KNOWN_PATH]
 
 
 @pytest.mark.asyncio

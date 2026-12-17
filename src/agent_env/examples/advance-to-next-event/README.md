@@ -52,8 +52,8 @@ Its params, all optional:
 - `person_messages`: `[{"at": RFC 3339 instant, "text": "..."}]`, what the person writes and when.
 - `settle_timeout_seconds`: how long to wait for triggers to settle before ending the run, 300 by default.
 - `max_jumps_per_turn`: silent world events it may pass between two wakes, 500 by default.
-- `work_timeout_seconds`: how long, in real time, it lets work under way keep the clock from jumping in one turn
-  before it jumps anyway, 3600 by default.
+- `work_timeout_seconds`: how long, in real time, it lets work under way keep the clock from jumping, and the
+  conversation from ending, in one turn before it goes on anyway, 600 by default.
 
 `max_conversation_turns` caps the wakes. The env needs a gateway with clock/v1 `advance` and notifications/v1. A hook
 runs in the control-plane process with the trust of an `env_outcome_verifier` script.
