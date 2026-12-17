@@ -3435,3 +3435,69 @@ def test_a_gateway_record_keeps_its_slot_layout_through_storage_and_an_older_rec
     assert DeployedEnv.from_dict(dataclasses.asdict(record)).stack_layout == StackLayout.for_slot(4).to_record()
     older = {k: v for k, v in dataclasses.asdict(_multi_record([])).items() if k != "stack_layout"}
     assert DeployedEnv.from_dict(older).stack_layout is None
+
+
+def _server_env(name: str, reaches=None):
+    from agent_env.env.envs.mcp_server import MCPServerEnv
+
+    image = MagicMock(image_name=f"mcp-{name}")
+    return MCPServerEnv(id=name, version=1, docker_image_artifact=image, environment_name=name, reaches=reaches)
+
+
+def test_a_server_that_names_what_it_reaches_shares_a_network_with_only_those_and_the_gateway():
+    from agent_env.env.envs.service_db import ServiceDBConfig
+    from agent_env.providers.env_providers.env_gateway_provider import _server_configs
+
+    mcp_servers = _server_configs([_server_env("slack"), _server_env("github"), _server_env("shell", reaches=["github"]),
+                                   _server_env("lone", reaches=[])])
+    compose = yaml.safe_load(EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=mcp_servers,
+        gateway_image="agent-gateway",
+        gateway_port=18765,
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig(db_web_image="pgweb", db_mcp_image="db-mcp")),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+    ))
+
+    networks = {name: service["networks"] for name, service in compose["services"].items()}
+    assert networks == {
+        "servicedb": ["env-network"], "pgweb": ["env-network"], "db-mcp": ["env-network"],
+        "slack": ["env-network"], "github": ["env-network", "shell-network"],
+        "shell": ["shell-network"], "lone": ["lone-network"],
+        GATEWAY_SERVICE_NAME: ["env-network", "shell-network", "lone-network"],
+    }
+    assert list(compose["networks"]) == ["env-network", "shell-network", "lone-network"]
+    for name in ("shell", "lone"):
+        service = compose["services"][name]
+        assert "depends_on" not in service and not any(e.startswith("DATABASE_URL=") for e in service["environment"])
+    gateway = dict(item.split("=", 1) for item in compose["services"][GATEWAY_SERVICE_NAME]["environment"])
+    assert gateway["INTERNAL_MCP_SERVERS"] == "slack,github,shell,lone"
+
+
+def test_servers_that_name_none_of_what_they_reach_are_all_on_the_envs_network():
+    from agent_env.providers.env_providers.env_gateway_provider import _server_configs
+
+    assert [config.networks for config in _server_configs([_server_env("slack"), _server_env("github")])] == [
+        ("env-network",), ("env-network",)]
+
+
+@pytest.mark.parametrize("servers, problem", [
+    ([("shell", ["github"])], "'shell' reaches 'github', which is none of the gateway's servers (shell)"),
+    ([("shell", ["shell"])], "'shell' reaches itself"),
+    ([("shell", ["lone"]), ("lone", [])], "'shell' reaches 'lone', which names what it reaches itself"),
+], ids=["absent", "itself", "private"])
+def test_a_server_can_reach_only_another_server_of_its_gateway_that_is_on_the_envs_network(servers, problem):
+    from agent_env.providers.env_providers.env_gateway_provider import _server_configs
+
+    with pytest.raises(ValueError, match=re.escape(problem)):
+        _server_configs([_server_env(name, reaches) for name, reaches in servers])
+
+
+def test_what_a_server_reaches_is_kept_with_its_env_and_is_a_list_of_names():
+    from agent_env.env.envs.mcp_server import reaches_problem
+
+    assert _server_env("shell", reaches=["github"]).to_dict()["reaches"] == ["github"]
+    assert _server_env("lone", reaches=[]).to_dict()["reaches"] == []
+    assert "reaches" not in _server_env("slack").to_dict()
+    assert reaches_problem("github") and reaches_problem(["github", "github"]) and reaches_problem([""])
+    with pytest.raises(ValueError, match="reaches is a list"):
+        _server_env("shell", reaches="github")

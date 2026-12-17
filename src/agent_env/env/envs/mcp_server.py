@@ -50,11 +50,13 @@ class MCPServerEnv(Env):
     description = "An MCP server, deployed through the environment provider its env_provider_type names"
     toml_refs: ClassVar[tuple[EntityRef, ...]] = (EntityRef.artifact("image", artifact_type="docker_image"),)
     toml_keys: ClassVar[dict[str, type]] = {"image": object, "environment_name": str, "env_provider_type": str,
-                                            "settings": object, "secret_settings": object}
+                                            "settings": object, "secret_settings": object,
+                                            "reaches": object}
     _MCP_MAX_RETRIES: ClassVar[int] = 5
 
     def __init__(self, id: str, version: Optional[int], docker_image_artifact: DockerImageArtifact, environment_name: Optional[str] = None, *, metadata: Optional[dict[str, str]] = None, env_provider_type: str = "gateway",
-                 settings: Optional[dict[str, Any]] = None, secret_settings: Optional[list[str]] = None):
+                 settings: Optional[dict[str, Any]] = None, secret_settings: Optional[list[str]] = None,
+                 reaches: Optional[list[str]] = None):
         super().__init__(id, version, metadata=metadata)
         if not environment_name:
             raise ValueError("environment_name cannot be empty")
@@ -67,6 +69,11 @@ class MCPServerEnv(Env):
         self.env_provider_type = env_provider_type
         self.settings = dict(settings or {})
         self.secret_settings = list(secret_settings or [])
+        if problem := reaches_problem(reaches):
+            raise ValueError(f"MCP server env {id!r}: {problem}")
+        # The servers of its gateway this one shares a network with, in place of the env's network: None is the env's
+        # network, as every server is on unless it says; an empty list is the gateway alone.
+        self.reaches = None if reaches is None else list(reaches)
         self._sandbox = None
         # A built-in's provider is built with the env, as callers that wire an env up by hand rely on; a plugin's is built
         # when the env deploys, so reading a stored env needs no plugin installed. A MultiEnv hands its children its own.
@@ -89,6 +96,8 @@ class MCPServerEnv(Env):
             base["settings"] = dict(self.settings)
         if self.secret_settings:
             base["secret_settings"] = list(self.secret_settings)
+        if self.reaches is not None:
+            base["reaches"] = list(self.reaches)
         return base
 
     @classmethod
@@ -104,6 +113,7 @@ class MCPServerEnv(Env):
             env_provider_type=data.get("env_provider_type", "gateway"),
             settings=data.get("settings") or {},
             secret_settings=data.get("secret_settings") or [],
+            reaches=data.get("reaches"),
         )
 
     @classmethod
@@ -113,7 +123,8 @@ class MCPServerEnv(Env):
         fields = cls.accept_toml(data, ctx)
         return cls.put(id=ctx.id, docker_image_artifact=ctx.artifact(fields["image"], DockerImageArtifact),
                        environment_name=fields["environment_name"], env_provider_type=fields["env_provider_type"],
-                       settings=fields.get("settings") or {}, secret_settings=fields.get("secret_settings") or [])
+                       settings=fields.get("settings") or {}, secret_settings=fields.get("secret_settings") or [],
+                       reaches=fields.get("reaches"))
 
     def to_toml(self, out: ExportContext) -> dict:
         """The env.toml of a folder this env is built from, which ``from_toml`` reads back as it."""
@@ -122,6 +133,8 @@ class MCPServerEnv(Env):
             toml["settings"] = dict(self.settings)
         if self.secret_settings:
             toml["secret_settings"] = list(self.secret_settings)
+        if self.reaches is not None:
+            toml["reaches"] = list(self.reaches)
         return {**toml, **self.provider_toml(out, self.env_provider_type)}
 
     @classmethod
@@ -131,6 +144,8 @@ class MCPServerEnv(Env):
         fields = ctx.accept_env(data, cls, named_by="image")
         if problems := server_settings_problems(fields.get("settings", {}), fields.get("secret_settings", [])):
             ctx.refuse([ctx.config_problem(problem) for problem in problems])
+        if problem := reaches_problem(fields.get("reaches")):
+            ctx.refuse([ctx.config_problem(problem)])
         return fields
 
     async def deploy(self, ttl_seconds: int = 10800, disk_size_gb: float = 10, gateway_mode: GatewayMode = GatewayMode.PERFORMANCE, cpu: float | None = None, memory_mb: int | None = None, sandbox_type: str | None = None, env_state_type: str | None = None, env_state_instance_id: str | None = None, artifact_id: str | None = None, artifact_version: int | None = None, *, attribution: Optional[Attribution] = None, require_role_tokens: bool = False) -> DeployedEnv:
@@ -436,6 +451,7 @@ class MCPServerEnv(Env):
         env_provider_type: str = "gateway",
         settings: dict[str, Any] | None = None,
         secret_settings: list[str] | None = None,
+        reaches: list[str] | None = None,
     ) -> MCPServerEnv:
         """Build a Docker image from a GitHub repo on a temporary VM and create an MCPServerEnv.
 
@@ -477,7 +493,19 @@ class MCPServerEnv(Env):
             env_provider_type=env_provider_type,
             settings=settings,
             secret_settings=secret_settings,
+            reaches=reaches,
         )
+
+
+def reaches_problem(reaches: Any) -> str | None:
+    """Why ``reaches`` can't be the servers an MCP server env shares a network with, None when it can."""
+    if reaches is None:
+        return None
+    if not isinstance(reaches, list) or not all(isinstance(name, str) and name for name in reaches):
+        return "reaches is a list of the environment names of the servers it shares a network with"
+    if len(set(reaches)) != len(reaches):
+        return "reaches names a server twice"
+    return None
 
 
 def server_settings_problems(settings: Any, secret_settings: Any) -> list[str]:

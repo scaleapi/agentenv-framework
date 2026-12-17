@@ -18,7 +18,7 @@ from agent_env.cli.utils import (
 from agent_env.utils.card_naming import card_name_from_github, card_name_from_source
 from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM, build_image
 from agent_env.env import Env, MCPServerEnv
-from agent_env.env.envs.mcp_server import server_settings_problems
+from agent_env.env.envs.mcp_server import reaches_problem, server_settings_problems
 from agent_env.store.ids import derive_id, image_repository
 
 
@@ -124,12 +124,18 @@ def _gate_release(env, report_dirs, override: bool) -> None:
                    "is a secret:KEY or env:NAME reference, resolved only when the container is written")
 @click.option("--secret-setting", "secret_settings", multiple=True,
               help="The name of a --setting that is a secret (repeatable)")
+@click.option("--private-network", "private_network", is_flag=True, default=False,
+              help="Behind a gateway, put the server on a network of its own, which the gateway shares, in place of "
+                   "the env's network: it reaches the gateway and each --reaches server, and no database")
+@click.option("--reaches", "reaches", multiple=True, metavar="ENVIRONMENT_NAME",
+              help="Another server of its gateway that joins its private network (repeatable; implies "
+                   "--private-network)")
 @click.option("--validate", "run_validation", is_flag=True, default=False,
               help="Run the release gate after registering: validate the env and exit non-zero if it fails")
 @click.option("--override", "override", is_flag=True, default=False,
               help="Run the release gate but publish even if it fails (records an audited override); implies --validate")
 @build_platform_option
-def put(env_id: str, dockerfile: str | None, context_path: str | None, dockerfile_github_url: str | None, docker_context_github_url: str | None, image_ref: str | None, environment_name: str | None, env_provider_type: str, metadata_pairs: tuple[str, ...], setting_pairs: tuple[str, ...], secret_settings: tuple[str, ...], run_validation: bool, override: bool, build_platform: str):
+def put(env_id: str, dockerfile: str | None, context_path: str | None, dockerfile_github_url: str | None, docker_context_github_url: str | None, image_ref: str | None, environment_name: str | None, env_provider_type: str, metadata_pairs: tuple[str, ...], setting_pairs: tuple[str, ...], secret_settings: tuple[str, ...], private_network: bool, reaches: tuple[str, ...], run_validation: bool, override: bool, build_platform: str):
     """Build and upload an MCP server environment, or register one over an image already in a registry."""
 
     environment_name = resolve_environment_name(environment_name, allow_missing=True)
@@ -166,7 +172,11 @@ def put(env_id: str, dockerfile: str | None, context_path: str | None, dockerfil
     if problems := server_settings_problems(settings, list(secret_settings)):
         click.echo("Error: " + "; ".join(problems), err=True)
         sys.exit(1)
-    server_settings = {"settings": settings, "secret_settings": list(secret_settings)}
+    server_settings = {"settings": settings, "secret_settings": list(secret_settings),
+                       "reaches": list(reaches) if private_network or reaches else None}
+    if problem := reaches_problem(server_settings["reaches"]):
+        click.echo(f"Error: {problem}", err=True)
+        sys.exit(1)
 
     if dockerfile_github_url:
         if environment_name is None:

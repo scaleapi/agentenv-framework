@@ -486,6 +486,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         # Add internal server services
         website_configs = website_configs or []
         sites_network = [_SITES_NETWORK] if any(_SITES_NETWORK in s.networks for s in mcp_servers) else []
+        # A network a server names beyond those two is one it shares with the gateway and the servers it reaches.
+        private_networks = list(dict.fromkeys(network for s in mcp_servers for network in s.networks
+                                              if network not in (_ENV_NETWORK, _SITES_NETWORK)))
         website_backend_servers = {
             wc.environment_name: f"{wc.environment_name}-{AGENT_ENV_WEBSITE_BACKEND_SUFFIX}"
             for wc in website_configs
@@ -613,7 +616,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             "      timeout: 5s",
             "      retries: 10",
             "      start_period: 15s",
-            *_network_lines(_ENV_NETWORK, *sites_network),
+            *_network_lines(_ENV_NETWORK, *sites_network, *private_networks),
             "",
         ])
 
@@ -682,7 +685,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         # Add networks
         lines.extend([
             "networks:",
-            *(line for network in (_ENV_NETWORK, *sites_network) for line in (f"  {network}:", "    driver: bridge")),
+            *(line for network in (_ENV_NETWORK, *sites_network, *private_networks)
+              for line in (f"  {network}:", "    driver: bridge")),
         ])
         return "\n".join(lines)
 
@@ -1091,7 +1095,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         # Each image is checked, and prepared (one the provider can't pull, built from its build context), before
         # anything is created, so an image the provider can't run, or a failed build, leaves nothing.
         images = [gateway_env.docker_image_artifact, *mcp_server_images]
-        problems = []
+        problems = [f"{server.environment_name!r} names the servers it reaches, which only a gateway deployed with "
+                    "compose can keep it to"
+                    for server in mcp_servers if set(server.networks) - {_ENV_NETWORK, _SITES_NETWORK}]
         if self._needs_local_postgres:  # the servicedb and its sidecars, by the names the state provider picks
             stored = {image.image_name: image for image in self._state_provider.store_images_to_load()}
             for name in self._state_provider.container_images():
@@ -1765,6 +1771,44 @@ def mcp_server_config(env: "MCPServerEnv", *, networks: tuple[str, ...] = (_ENV_
                            networks=networks, settings=dict(env.settings), secret_settings=tuple(env.secret_settings))
 
 
+def _private_network(environment_name: str) -> str:
+    """The network a server that names what it ``reaches`` is on, in place of the env's."""
+    return f"{environment_name}-network"
+
+
+def reaches_problems(servers: list["MCPServerEnv"]) -> list[str]:
+    """Why the servers of one gateway can't be placed as their ``reaches`` say: each name is another of them, one
+    that is on the env's network itself."""
+    by_name = {s.environment_name: s for s in servers}
+    problems = []
+    for server in servers:
+        for name in server.reaches or []:
+            if name == server.environment_name:
+                problems.append(f"{name!r} reaches itself")
+            elif name not in by_name:
+                problems.append(f"{server.environment_name!r} reaches {name!r}, which is none of the gateway's servers "
+                                f"({', '.join(sorted(by_name))})")
+            elif by_name[name].reaches is not None:
+                problems.append(f"{server.environment_name!r} reaches {name!r}, which names what it reaches itself, "
+                                "so it isn't on the env's network")
+    return problems
+
+
+def _server_configs(servers: list["MCPServerEnv"]) -> list[MCPServerConfig]:
+    """Each server's config on the networks its gateway deploy gives it: the env's, unless it names what it
+    ``reaches``; that one is on a network of its own, which the gateway and each server it reaches join. It is off
+    the env's network, so it reaches no other server and no database."""
+    if problems := reaches_problems(servers):
+        raise ValueError(f"Can't place a gateway's servers on their networks: {'; '.join(problems)}")
+    reached_by: dict[str, list[str]] = {}
+    for server in servers:
+        for name in server.reaches or []:
+            reached_by.setdefault(name, []).append(_private_network(server.environment_name))
+    return [mcp_server_config(s, networks=(_private_network(s.environment_name),) if s.reaches is not None
+                              else (_ENV_NETWORK, *reached_by.get(s.environment_name, [])))
+            for s in servers]
+
+
 def _gateway_topology(env: Env) -> _GatewayTopology:
     """What a gateway fronts for env: a MultiEnv's MCP servers and websites (whatever their own env_provider_type) under its
     name and the website browser it names or the run's, its websites listed by name when that's a browser computer, a
@@ -1784,7 +1828,7 @@ def _gateway_topology(env: Env) -> _GatewayTopology:
     else:
         servers, websites, name, browser = [env], [], None, None
     return _GatewayTopology(
-        mcp_servers=[mcp_server_config(s) for s in servers],
+        mcp_servers=_server_configs(servers),
         mcp_server_images=[s.docker_image_artifact for s in servers],
         website_configs=[website_config(w, listed_by_name=by_name) for w in websites] or None,
         website_images=[image for w in websites
