@@ -31,6 +31,7 @@ from agent_env.store.query import QueryBuilder, to_document_query
 
 if TYPE_CHECKING:
     from agent_env.artifact.artifact import Artifact
+    from agent_env.store.object_store import ObjectStore
 
 _A = TypeVar("_A", bound="Artifact")
 
@@ -169,6 +170,14 @@ class ArtifactStore:
         """Write-once upload of a local file (multipart for large files); return its object URL."""
         key = self._object_key(artifact_type, id, version, object_name)
         return get_config().get_object_store_for(id).put_file(key, file_path, content_type)
+
+    def object_destination(
+        self, artifact_type: str, id: str, version: int, object_name: str
+    ) -> tuple[ObjectStore, str]:
+        """The object store ``put_object_file`` writes to and the object_url it would return,
+        for an upload that does not go through this process."""
+        store = get_config().get_object_store_for(id)
+        return store, store.object_url(self._object_key(artifact_type, id, version, object_name))
 
     @staticmethod
     def _object_key(artifact_type: str, id: str, version: int, object_name: str) -> str:
