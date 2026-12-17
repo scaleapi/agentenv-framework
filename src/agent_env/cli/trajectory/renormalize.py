@@ -23,8 +23,9 @@ def renormalize(instance_id: str, agent_version: int | None, sandbox_type: str |
 
     Each turn's context is rebuilt from what the run recorded, which holds no times, so a document has only the times
     its native records give. Each is redacted as an export is, checked, and stored beside the run's native copies under
-    `renormalized/<adapter version>/`; `agent-env trajectory export INSTANCE_ID --renormalized <adapter version>`
-    writes them out. Exits 1 when a context was refused, failed or didn't check."""
+    `renormalized/<attempt>/`, one folder per run of this command, with every context's outcome recorded beside it;
+    `agent-env trajectory export INSTANCE_ID --renormalized <attempt>`, which this prints, writes that attempt's
+    documents out. Exits 1 when a context was refused, failed or didn't check."""
     try:
         instance = get_task_instance_store().get(instance_id)
     except NotFoundError:

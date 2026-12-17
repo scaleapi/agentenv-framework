@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,6 +27,7 @@ import agent_env.trajectory.renormalize as renormalize_module
 from agent_env.a2a_agent.a2a_agent import DeployedA2AAgent
 from agent_env.a2a_agent.offline import OfflineAdapter
 from agent_env.config import configure, get_config
+from agent_env.store.base import ObjectAlreadyExistsError
 from agent_env.task_step.context import DeployedAgent, PromptResponse, TaskStepContext
 from agent_env.trajectory import (
     RENORMALIZED,
@@ -311,3 +313,17 @@ async def test_a_context_the_agent_never_answers_fails_alone_and_a_deploy_that_f
     assert status["ctx-slow"] == ("failed", "ReadTimeout: no answer in 600 s")
     assert [(entry.agent, entry.context_id) for entry in refused] == [("helper", "ctx-helper")]
     assert "the agent's deploy failed: RuntimeError: image pull failed" in refused[0].reason
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_never_writes_over_another_attempts_document(store, monkeypatch):
+    context = _context(_response(store, "ctx-1", {"t1": [_say("a", "first")]}))
+    monkeypatch.setattr(renormalize_module.secrets_module, "token_hex", lambda n: "same")
+    moment = datetime(2026, 12, 17, 3, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(renormalize_module, "datetime", type("Frozen", (), {"now": staticmethod(lambda tz=None: moment)}))
+    [first], _ = await renormalize_run("run-1", context)
+    stored = store.get(first.url)
+    _native(store, "t1", [_say("a", "second")])
+    with pytest.raises(ObjectAlreadyExistsError):
+        await renormalize_run("run-1", context)
+    assert store.get(first.url) == stored

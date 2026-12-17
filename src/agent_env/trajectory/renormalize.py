@@ -9,6 +9,7 @@ context's outcome, its adapter version among it, is recorded beside that folder 
 stored prompt responses are never changed."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -34,6 +35,12 @@ from agent_env.trajectory.secrets import Redactor, run_secrets
 
 #: The folder, in an agent's atif/1 folder, that holds its renormalized copies, one folder per adapter version.
 RENORMALIZED = "renormalized"
+#: A document's file name: at most this many characters of its context id made safe, then this many hex digits of the
+#: whole id's sha256, so ids alike once made safe or cut still name files of their own.
+DOCUMENT_ID_CHARS, DOCUMENT_ID_DIGEST_HEX = 100, 12
+#: The random bytes an attempt's id takes after its UTC time, so attempts begun in the same second never share one; a
+#: document is never written over, so one that somehow did would fail rather than overwrite another attempt's.
+ATTEMPT_RANDOM_BYTES = 8
 _TRAJECTORY_FILE = re.compile(r"trajectory-(.+)\.json")
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -136,26 +143,24 @@ async def renormalize_run(instance_id: str, context: TaskStepContext, *, agent_v
                *(agent.control_token for agent in context.deployed_agents if agent.control_token)]
     store = get_config().get_object_store()
     run = (context.metadata.get(ATIF_COPIES_KEY) or {}).get("run") or instance_id
-    attempt = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{secrets_module.token_hex(2)}"
+    attempt = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{secrets_module.token_hex(ATTEMPT_RANDOM_BYTES)}"
     done: list[Renormalized] = []
     for agent_name in dict.fromkeys(entry.agent for entry in found):
         mine = [entry for entry in found if entry.agent == agent_name]
-        converted: list[Renormalized] = []
-        agent: Any = None
-        try:
-            agent = _agent(context, agent_name, agent_version)
-            async with offline_adapter(agent, sandbox_type=sandbox_type) as adapter:
-                for entry in mine:
-                    converted.append(await _one(adapter, entry, attempt, _folder(store, run, agent_name, attempt),
-                                                store, Redactor(secrets)))
-        except (LookupError, AdapterUnavailable) as exc:
-            refused += [Refused(agent_name, entry.context_id, str(exc)) for entry in mine]
-        except Exception as exc:  # deploying or tearing the agent down failed: the contexts not converted go unrenormalized
-            reached = {entry.context_id for entry in converted}
-            refused += [Refused(agent_name, entry.context_id, f"the agent's deploy failed: {type(exc).__name__}: {exc}")
-                        for entry in mine if entry.context_id not in reached]
-        if converted:
-            _record(store, run, agent_name, agent, attempt, converted)
+        async with contextlib.AsyncExitStack() as deployed:
+            try:
+                agent = _agent(context, agent_name, agent_version)
+                adapter = await deployed.enter_async_context(offline_adapter(agent, sandbox_type=sandbox_type))
+            except (LookupError, AdapterUnavailable) as exc:
+                refused += [Refused(agent_name, entry.context_id, str(exc)) for entry in mine]
+                continue
+            except Exception as exc:  # the deploy alone: a failure converting or storing is its own error
+                refused += [Refused(agent_name, entry.context_id,
+                                    f"the agent's deploy failed: {type(exc).__name__}: {exc}") for entry in mine]
+                continue
+            converted = [await _one(adapter, entry, attempt, _folder(store, run, agent_name, attempt), store,
+                                    Redactor(secrets)) for entry in mine]
+            _record(store, run, agent_name, agent, attempt, converted)  # before teardown, which may fail
         done += converted
     return done, refused
 
@@ -215,8 +220,7 @@ async def _one(adapter: Any, entry: NativeContext, attempt: str, folder: str, st
     result.status = "invalid" if errors else "valid"
     result.rules = sorted({finding.rule for finding in errors})
     result.url = store.put(f"{folder}{document_name(document.get('trajectory_id') or _document_id(entry.context_id))}",
-                           json.dumps(document, ensure_ascii=False).encode(), content_type="application/json",
-                           allow_overwrite=True)
+                           json.dumps(document, ensure_ascii=False).encode(), content_type="application/json")
     return result
 
 
@@ -247,8 +251,8 @@ def _folder(store: ObjectStore, run: str, agent: str, attempt: str) -> str:
 def _document_id(context_id: str) -> str:
     """A document's id for a context: its id made a safe file name, with a digest of the whole id, so ids that differ
     only in what's unsafe, or past the cut, name documents of their own."""
-    safe = _UNSAFE.sub("_", context_id).strip("._-")[:100] or "context"
-    return f"{safe}-{hashlib.sha256(context_id.encode()).hexdigest()[:12]}"
+    safe = _UNSAFE.sub("_", context_id).strip("._-")[:DOCUMENT_ID_CHARS] or "context"
+    return f"{safe}-{hashlib.sha256(context_id.encode()).hexdigest()[:DOCUMENT_ID_DIGEST_HEX]}"
 
 
 def _texts(parts: Iterable[Mapping[str, Any]] | None) -> list[str]:
