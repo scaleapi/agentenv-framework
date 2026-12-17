@@ -2,7 +2,8 @@
 carries it: one document per agent and A2A context, a backfill for a run that didn't prescribe atif/1. A run that did
 keeps each turn's atif/1 copy in place of its native one, so a context with such a turn has nothing to replay and is
 refused. Each turn's context is rebuilt from what the run recorded of it, which holds no times, so the document has
-none the native records don't give, and the final response of the last turn of each prompt step alone. Each document is
+none the native records don't give, and the final response of the last turn of each prompt step alone; an always_on
+wake's prompt is kept as its step kept it, each text part cut to ``always_on.TURN_TEXT_CHARS``. Each document is
 redacted as an export is, checked, and stored beside the run's native copies, one folder per attempt,
 ``{prefix}atif/instance_id=<run>/<agent>/renormalized/<attempt>/<trajectory id>.json`` with its media, and every
 context's outcome, its adapter version among it, is recorded beside that folder as ``renormalized/<attempt>.json``;
@@ -15,7 +16,7 @@ import json
 import re
 import secrets as secrets_module
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -27,14 +28,23 @@ from agent_env.a2a_agent.offline import AdapterUnavailable, ConversionFailed, of
 from agent_env.a2a_agent.store import get_a2a_agent_instance_store
 from agent_env.config import get_config
 from agent_env.store.base import NotFoundError
+from agent_env.store.routing import run_scope
 from agent_env.store.object_store import ObjectStore
 from agent_env.task_step.context import AtifCopiesMetadata, TaskStepContext, turn_trajectories
 from agent_env.task_step.snapshot_utils.agent_state_capture import trajectory_prefix_key
-from agent_env.task_step.snapshot_utils.atif_copies import ATIF_COPIES_KEY, document_name
+from agent_env.task_step.snapshot_utils.atif_copies import (
+    ATIF_COPIES_KEY,
+    agent_folder_key,
+    document_name,
+    run_folder_key,
+)
 from agent_env.trajectory.secrets import Redactor, run_secrets
 
 #: The folder, in an agent's atif/1 folder, that holds its renormalized copies, one folder per adapter version.
 RENORMALIZED = "renormalized"
+#: What ``renormalized_copies`` takes for the newest attempt with a record: an attempt's id begins with the microsecond
+#: it began, so ids sort by when they began.
+LATEST = "latest"
 #: A document's file name: at most this many characters of its context id made safe, then this many hex digits of the
 #: whole id's sha256, so ids alike once made safe or cut still name files of their own.
 DOCUMENT_ID_CHARS, DOCUMENT_ID_DIGEST_HEX = 100, 12
@@ -138,12 +148,18 @@ async def renormalize_run(instance_id: str, context: TaskStepContext, *, agent_v
     """Renormalize every context ``native_contexts`` finds, each agent deployed once, offline, at ``agent_version`` of
     the agent its run deployed (its latest by default, where an adapter fix lands). An agent this can't tell, or
     whose image offers no adapter, is refused whole; a context its adapter refuses is recorded and the rest go on."""
+    with run_scope(instance_id):  # an @local run's copies go to the local stores its run wrote to
+        return await _renormalize(instance_id, context, agent_version, sandbox_type)
+
+
+async def _renormalize(instance_id: str, context: TaskStepContext, agent_version: int | None,
+                       sandbox_type: str | None) -> tuple[list[Renormalized], list[Refused]]:
     found, refused = native_contexts(context)
     secrets = [*run_secrets(context.metadata.get("user_overrides")),
                *(agent.control_token for agent in context.deployed_agents if agent.control_token)]
     store = get_config().get_object_store()
-    run = (context.metadata.get(ATIF_COPIES_KEY) or {}).get("run") or instance_id
-    attempt = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{secrets_module.token_hex(ATTEMPT_RANDOM_BYTES)}"
+    run = _run(instance_id, context)
+    attempt = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}-{secrets_module.token_hex(ATTEMPT_RANDOM_BYTES)}"
     done: list[Renormalized] = []
     for agent_name in dict.fromkeys(entry.agent for entry in found):
         mine = [entry for entry in found if entry.agent == agent_name]
@@ -158,28 +174,35 @@ async def renormalize_run(instance_id: str, context: TaskStepContext, *, agent_v
                 refused += [Refused(agent_name, entry.context_id,
                                     f"the agent's deploy failed: {type(exc).__name__}: {exc}") for entry in mine]
                 continue
-            converted = [await _one(adapter, entry, attempt, _folder(store, run, agent_name, attempt), store,
-                                    Redactor(secrets)) for entry in mine]
+            folder = trajectory_prefix_key(store, store.object_url(
+                f"{agent_folder_key(run, agent_name)}{RENORMALIZED}/{attempt}/"))
+            converted = [await _one(adapter, entry, attempt, folder, store, Redactor(secrets)) for entry in mine]
             _record(store, run, agent_name, agent, attempt, converted)  # before teardown, which may fail
         done += converted
     return done, refused
 
 
 def renormalized_copies(instance_id: str, context: TaskStepContext, attempt: str) -> AtifCopiesMetadata:
-    """The copies one renormalize ``attempt`` wrote, as ``export_copies`` reads a run's atif/1 copies: each agent with a
-    record of that attempt, its folder that attempt's, which holds the documents of that attempt alone."""
-    store = get_config().get_object_store()
-    run = (context.metadata.get(ATIF_COPIES_KEY) or {}).get("run") or instance_id
-    root = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/"
-    agents = {}
-    for key in store.list(root):
-        agent, _, rest = key[len(root):].partition("/")
-        if rest == f"{RENORMALIZED}/{attempt}.json":
-            folder = store.object_url(f"{root}{agent}/{RENORMALIZED}/{attempt}/")
-            agents[agent] = {"folder": folder if folder.endswith("/") else f"{folder}/", "sessions": {}}
-    if not agents:
-        raise ValueError(f"instance {instance_id} has no renormalize attempt {attempt}")
-    return AtifCopiesMetadata(run=run, agents=agents)
+    """The copies one renormalize ``attempt`` wrote (``latest``: the newest with a record), as ``export_copies`` reads
+    a run's atif/1 copies: each agent with a record of that attempt, its folder that attempt's, which holds the
+    documents of that attempt alone."""
+    with run_scope(instance_id):
+        store = get_config().get_object_store()
+        run = _run(instance_id, context)
+        root = run_folder_key(run)
+        records: dict[str, list[str]] = {}
+        for key in store.list(root):
+            agent, _, rest = key[len(root):].rpartition(f"/{RENORMALIZED}/")
+            if agent and rest.endswith(".json") and "/" not in rest:
+                records.setdefault(rest.removesuffix(".json"), []).append(agent)
+        if attempt == LATEST and records:
+            attempt = max(records)
+        if attempt not in records:
+            raise ValueError(f"instance {instance_id} has no renormalize attempt {attempt}")
+        folders = {agent: store.object_url(f"{agent_folder_key(run, agent)}{RENORMALIZED}/{attempt}/")
+                   for agent in records[attempt]}
+    return AtifCopiesMetadata(run=run, agents={agent: {"folder": folder if folder.endswith("/") else f"{folder}/",
+                                                       "sessions": {}} for agent, folder in folders.items()})
 
 
 def _agent(context: TaskStepContext, agent_name: str, version: int | None) -> A2AAgent:
@@ -236,16 +259,16 @@ def _record(store: ObjectStore, run: str, agent: str, a2a_agent: A2AAgent, attem
             entries: Iterable[Renormalized]) -> None:
     """What one attempt did for ``agent``, every context's outcome with its adapter version, beside the attempt's
     folder, so the folder holds documents alone."""
-    base = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/{agent}/{RENORMALIZED}/"
     body = {"agent": agent, "agent_id": a2a_agent.id, "agent_version": a2a_agent.version, "attempt": attempt,
             "renormalized_at": datetime.now(timezone.utc).isoformat(),
-            "contexts": [entry.__dict__ for entry in entries]}
-    store.put(f"{base}{attempt}.json", json.dumps(body).encode(), content_type="application/json")
+            "contexts": [asdict(entry) for entry in entries]}
+    store.put(f"{agent_folder_key(run, agent)}{RENORMALIZED}/{attempt}.json", json.dumps(body).encode(),
+              content_type="application/json")
 
 
-def _folder(store: ObjectStore, run: str, agent: str, attempt: str) -> str:
-    key = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/{agent}/{RENORMALIZED}/{attempt}/"
-    return trajectory_prefix_key(store, store.object_url(key))
+def _run(instance_id: str, context: TaskStepContext) -> str:
+    """The id a run's atif/1 folders are named by: its copies', else its instance's."""
+    return (context.metadata.get(ATIF_COPIES_KEY) or {}).get("run") or instance_id
 
 
 def _document_id(context_id: str) -> str:

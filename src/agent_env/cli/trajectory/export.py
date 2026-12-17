@@ -7,7 +7,6 @@ from agent_env.store.base import NotFoundError
 from agent_env.task.store import get_task_instance_store
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.snapshot_utils.atif_copies import ATIF_COPIES_KEY
-from agent_env.store.routing import run_scope
 from agent_env.trajectory import RUN_SECRET, export_copies, export_traces, renormalized_copies, run_secrets
 
 
@@ -18,7 +17,7 @@ from agent_env.trajectory import RUN_SECRET, export_copies, export_traces, renor
 @click.option("--format", "format_", type=click.Choice(["atif", "otel"]), default="atif", show_default=True,
               help="atif: Harbor's trial layout. otel: OpenTelemetry traces, `traces.jsonl`.")
 @click.option("--renormalized", "attempt", default=None, metavar="ATTEMPT",
-              help="Export the copies this `agent-env trajectory renormalize` attempt wrote instead.")
+              help="Export the copies this `agent-env trajectory renormalize` attempt wrote instead; `latest` names its newest.")
 @click.option("--reasoning", is_flag=True,
               help="Keep reasoning signatures and redacted reasoning data, which resume a session; left out by default.")
 def export(instance_id: str, out: Path | None, format_: str, attempt: str | None, reasoning: bool):
@@ -43,8 +42,7 @@ def export(instance_id: str, out: Path | None, format_: str, attempt: str | None
     context = TaskStepContext.from_dict(instance.context or {})
     metadata = context.metadata
     if attempt is not None:
-        with run_scope(instance_id):
-            copies = renormalized_copies(instance_id, context, attempt)
+        copies = renormalized_copies(instance_id, context, attempt)
     else:
         copies = metadata.get(ATIF_COPIES_KEY)
     if not copies or not copies.get("agents"):

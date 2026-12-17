@@ -327,3 +327,39 @@ async def test_an_attempt_never_writes_over_another_attempts_document(store, mon
     with pytest.raises(ObjectAlreadyExistsError):
         await renormalize_run("run-1", context)
     assert store.get(first.url) == stored
+
+
+@pytest.mark.asyncio
+async def test_latest_names_the_newest_attempt(store, tmp_path):
+    context = _context(_response(store, "ctx-1", {"t1": [_say("a", "first")]}))
+    [first], _ = await renormalize_run("run-1", context)
+    _native(store, "t1", [_say("a", "second")])
+    [second], _ = await renormalize_run("run-1", context)
+    assert first.attempt < second.attempt
+    latest = renormalized_copies("run-1", context, "latest")
+    assert latest == renormalized_copies("run-1", context, second.attempt)
+    [trial] = export_copies(latest, tmp_path / "out").trials
+    agent_steps = json.loads((trial.folder / "agent" / TRAJECTORY).read_text())["steps"]
+    assert "second" in [step.get("message") for step in agent_steps]
+
+
+@pytest.mark.asyncio
+async def test_the_run_scope_is_the_instances_and_an_agent_name_may_hold_a_slash(store, monkeypatch, tmp_path):
+    scoped = []
+    real = renormalize_module.run_scope
+
+    @contextlib.contextmanager
+    def recording(owner_id):
+        scoped.append(owner_id)
+        with real(owner_id):
+            yield
+
+    monkeypatch.setattr(renormalize_module, "run_scope", recording)
+    context = _context(_response(store, "ctx-1", {"t1": [_say("a", "hi")]}, agent="team/solver"))
+    context.deployed_agents.append(DeployedAgent(agent_name="team/solver", api_url=AGENT_URL, instance_id="team"))
+    [entry], _ = await renormalize_run("@local/x/run-1", context)
+    copies = renormalized_copies("@local/x/run-1", context, "latest")
+    assert scoped == ["@local/x/run-1", "@local/x/run-1"]
+    assert list(copies["agents"]) == ["team/solver"]
+    [trial] = export_copies(copies, tmp_path / "out").trials
+    assert trial.session_id == "ctx-1" and trial.errors == []

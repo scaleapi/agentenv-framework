@@ -4,7 +4,6 @@ import asyncio
 import click
 
 from agent_env.store.base import NotFoundError
-from agent_env.store.routing import run_scope
 from agent_env.task.store import get_task_instance_store
 from agent_env.task_step.context import TaskStepContext
 from agent_env.trajectory import renormalize_run
@@ -25,15 +24,15 @@ def renormalize(instance_id: str, agent_version: int | None, sandbox_type: str |
     its native records give. Each is redacted as an export is, checked, and stored beside the run's native copies under
     `renormalized/<attempt>/`, one folder per run of this command, with every context's outcome recorded beside it;
     `agent-env trajectory export INSTANCE_ID --renormalized <attempt>`, which this prints, writes that attempt's
-    documents out. Exits 1 when a context was refused, failed or didn't check."""
+    documents out, and `--renormalized latest` the newest attempt's. An always_on wake's prompt is kept as its step
+    kept it, each text part cut to 4,000 characters. Exits 1 when a context was refused, failed or didn't check."""
     try:
         instance = get_task_instance_store().get(instance_id)
     except NotFoundError:
         raise click.ClickException(f"no task instance {instance_id!r}") from None
     context = TaskStepContext.from_dict(instance.context or {})
-    with run_scope(instance_id):
-        done, refused = asyncio.run(renormalize_run(instance_id, context, agent_version=agent_version,
-                                                 sandbox_type=sandbox_type))
+    done, refused = asyncio.run(renormalize_run(instance_id, context, agent_version=agent_version,
+                                                sandbox_type=sandbox_type))
     for entry in done:
         redacted = ", ".join(f"{count} {rule}" for rule, count in sorted(entry.redacted.items()))
         detail = entry.reason or (f"{', '.join(entry.rules)}" if entry.rules else "")
