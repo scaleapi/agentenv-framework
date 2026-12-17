@@ -62,7 +62,6 @@ def modal_sb(tags=None, *, tag_reads=None, sandbox_id="sb-1", exit_code=None) ->
     sb.wait_until_ready.aio = AsyncMock()
     sb._get_task_id.aio = AsyncMock(return_value="ta-1")
     sb.exec.aio = AsyncMock(side_effect=RuntimeError("no exec here"))
-    sb.poll.aio = AsyncMock(return_value=None)
     return sb
 
 
