@@ -345,8 +345,11 @@ class RunDockerContainerTaskStep(TaskStep):
             f"(dockerfile={self.dockerfile_path})"
         )
         try:
-            await asyncio.wait_for(_build(sandbox, build_cmd), self.build_timeout_sec)
+            async with asyncio.timeout(self.build_timeout_sec) as limit:
+                await _build(sandbox, build_cmd)
         except TimeoutError:
+            if not limit.expired():
+                raise
             raise TimeoutError(f"run_docker_container '{self.id}': building '{image_tag}' from {self.dockerfile_path} "
                                f"ran past build_timeout_sec, {self.build_timeout_sec:g}s") from None
         await sandbox.exec_script(f"rm -rf {shlex.quote(work_dir)}")

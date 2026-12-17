@@ -465,3 +465,12 @@ async def test_a_build_within_its_timeout_or_with_none_runs_the_container(monkey
     await _step(build_timeout_sec=build_timeout_sec).execute(_on(monkeypatch, sandbox))
 
     assert [s for s in sandbox.scripts if "docker run -d" in s] and sandbox.cancelled == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("build_timeout_sec", [None, 60])
+async def test_a_timeout_the_build_raises_itself_is_not_reported_as_the_steps_limit(monkeypatch, build_timeout_sec):
+    sandbox = _BuildSandbox(TimeoutError("the provider's exec timed out"))
+
+    with pytest.raises(TimeoutError, match="^the provider's exec timed out$"):
+        await _step(build_timeout_sec=build_timeout_sec).execute(_on(monkeypatch, sandbox))
