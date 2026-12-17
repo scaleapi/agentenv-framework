@@ -763,7 +763,7 @@ async def _messages(turn, n: int, url: str) -> Optional[list]:
     return _MESSAGES[url]
 
 
-_CODEX_TOOL_ITEMS = ("mcp_tool_call", "function_call", "command_execution", "tool_call")
+_CODEX_TOOL_ITEMS = ("mcp_tool_call", "function_call", "command_execution", "tool_call", "file_change", "web_search")
 
 
 # ---- other harnesses' trajectories, as claude-code stream-json ------------------------------------------------------
@@ -804,12 +804,15 @@ def _other_harness(data: list) -> Optional[list]:
     if not dicts:
         return None
     # Recognised by their own markers; events of other types (opencode's "error", grok-build's "plan", ...) are skipped.
-    if any(m.get("type") == "ToolCall" or m.get("kind") == "tool_result" for m in dicts):
+    # A turn that only answers in text counts too: antigravity's Text entries carry step_index, grok-build's text
+    # chunks carry data (claude-code's own messages carry neither).
+    if any(m.get("type") == "ToolCall" or m.get("kind") == "tool_result"
+           or (m.get("type") == "Text" and "step_index" in m) for m in dicts):
         return _from_antigravity(dicts)
     if any(m.get("type") in _OPENCODE_TYPES and isinstance(m.get("part"), dict) and "sessionID" in m for m in dicts):
         return _from_opencode(dicts)
     if any(m.get("type") in ("tool_call", "tool_call_update") and m.get("toolCallId") for m in dicts) or \
-            any(m.get("type") == "thought" and "data" in m for m in dicts):
+            any(m.get("type") in ("thought", "text") and isinstance(m.get("data"), str) for m in dicts):
         return _from_acp(dicts)
     return None
 
@@ -933,7 +936,10 @@ def normalize_trajectory(raw) -> Optional[list]:
         it = m["item"]
         iid = str(it.get("id") or len(done))
         if it.get("type") in _CODEX_TOOL_ITEMS:
-            args = it.get("arguments") if "arguments" in it else it.get("command")
+            if it.get("type") in ("file_change", "web_search"):   # no arguments of their own: keep what they did
+                args = {k: v for k, v in it.items() if k not in ("id", "type", "status")}
+            else:
+                args = it.get("arguments") if "arguments" in it else it.get("command")
             if isinstance(args, str):
                 try:
                     args = json.loads(args)
@@ -944,9 +950,14 @@ def normalize_trajectory(raw) -> Optional[list]:
                 content = res.get("content") if res.get("content") is not None else res
             else:
                 content = res if res is not None else it.get("aggregated_output")
+            if content is None and it.get("type") in ("file_change", "web_search"):
+                content = it.get("status") or ""
             if it.get("error"):
                 content = f"error: {it['error']}" if not content else content
-            name = str(it.get("tool") or it.get("name") or it.get("type"))
+            # A file change is a write (edit_files), so it is rendered in full and trajectory rules see its paths;
+            # an MCP call keeps its server, as claude-code names it (mcp__<server>__<tool>).
+            name = "edit_files" if it.get("type") == "file_change" else \
+                _mcp_name(it.get("server"), str(it.get("tool") or it.get("name") or it.get("type")))
             out.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": iid, "name": name, "input": args or {}}]}})
             out.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": iid,
                                                                  "content": content if content is not None else "",

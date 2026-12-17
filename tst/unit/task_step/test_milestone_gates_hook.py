@@ -630,6 +630,43 @@ def test_codex_turns_render_and_claude_code_turns_pass_through_unchanged():
     assert mg.render_trajectory(mg.normalize_trajectory(json.dumps(claude))) == mg.render_trajectory(claude)
 
 
+
+def test_text_only_antigravity_and_grok_build_turns_still_render():
+    ag = json.dumps([{"type": "Text", "step_index": 0, "text": "Nothing to change; the sheet is right."}])
+    assert mg.render_trajectory(mg.normalize_trajectory(ag)) == "AGENT SAYS: Nothing to change; the sheet is right."
+    grok = json.dumps([{"type": "available_commands", "tools": [], "commands": []},
+                       {"type": "text", "data": "All "}, {"type": "text", "data": "done."},
+                       {"type": "usage", "usage": {}}, {"type": "end", "stopReason": "end_turn"}])
+    assert mg.render_trajectory(mg.normalize_trajectory(grok)) == "AGENT SAYS: All done."
+
+
+def test_codex_file_changes_are_writes_with_their_paths():
+    turn = "\n".join(json.dumps(e) for e in [
+        {"type": "item.started", "item": {"id": "i0", "type": "file_change", "status": "in_progress",
+                                          "changes": [{"path": "/app/hello.py", "kind": "add"}]}},
+        {"type": "item.completed", "item": {"id": "i0", "type": "file_change", "status": "completed",
+                                            "changes": [{"path": "/app/hello.py", "kind": "add"}]}},
+        {"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "Added it."}},
+    ])
+    text = mg.render_trajectory(mg.normalize_trajectory(turn))
+    assert 'WRITE edit_files({"changes": [{"path": "/app/hello.py", "kind": "add"}]})' in text
+    assert "-> completed" in text and "AGENT SAYS: Added it." in text
+
+
+@pytest.mark.asyncio
+async def test_a_no_call_rule_naming_the_full_tool_matches_a_codex_mcp_call():
+    mg._MESSAGES.clear()
+
+    class RawTurn(Turn):
+        async def read_trajectory(self, n):
+            return _codex_turn()
+
+    t = RawTurn(Env(world()), [], 1, trajectories={"s3://cx/1.jsonl": None})
+    for tool in ("mcp__env0__gsheets_create_spreadsheet", "gsheets_create_spreadsheet"):
+        passed, why = await mg._trajectory_check(t, {"milestones": []}, {"since": 1},
+                                                 {"no_call": [{"tool": tool}], "scope": "run"})
+        assert passed is False and "called gsheets_create_spreadsheet" in why
+
 @pytest.mark.asyncio
 async def test_a_trajectory_gate_judges_an_opencode_turn_instead_of_holding(monkeypatch):
     mg._RENDERED.clear()
