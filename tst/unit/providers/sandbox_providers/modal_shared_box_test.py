@@ -47,9 +47,10 @@ def _offline(monkeypatch):
     reset_config()
 
 
-def modal_sb(tags=None, *, tag_reads=None, sandbox_id="sb-1") -> MagicMock:
+def modal_sb(tags=None, *, tag_reads=None, sandbox_id="sb-1", exit_code=None) -> MagicMock:
     """A Modal sandbox whose tags are ``tags``, or whose reads go as ``tag_reads``, recording its terminate."""
     sb = MagicMock(object_id=sandbox_id)
+    sb.poll.aio = AsyncMock(return_value=exit_code)
     sb.get_tags.aio = AsyncMock(side_effect=tag_reads) if tag_reads else AsyncMock(return_value=dict(tags or {}))
     sb.terminate.aio = AsyncMock()
     sb.set_tags.aio = AsyncMock()
@@ -148,6 +149,30 @@ async def test_a_tag_read_that_keeps_failing_raises_terminates_nothing_and_says_
     modal_api.sb.terminate.aio.assert_not_called()
     [warning] = [r for r in caplog.records if getattr(r, "event", None) == SHARED_BOX_TAG_READ_FAILED_EVENT]
     assert warning.modal_sandbox_id == "sb-1"
+
+
+@PROVIDERS
+@pytest.mark.asyncio
+async def test_a_sandbox_whose_tags_cant_be_read_but_has_exited_counts_as_terminated(modal_api, cls, caplog):
+    modal_api.sb = modal_sb(tag_reads=modal.exception.ConnectionError("reset"), exit_code=0)
+
+    with caplog.at_level(logging.WARNING, logger="agent_env"):
+        await provider(cls).terminate_sandbox("sb-1")
+
+    modal_api.sb.terminate.aio.assert_not_called()
+    assert not [r for r in caplog.records if getattr(r, "event", None) == SHARED_BOX_TAG_READ_FAILED_EVENT]
+
+
+@PROVIDERS
+@pytest.mark.asyncio
+async def test_a_failed_poll_after_a_failed_tag_read_still_fails_closed(modal_api, cls):
+    modal_api.sb = modal_sb(tag_reads=modal.exception.ConnectionError("reset"))
+    modal_api.sb.poll.aio.side_effect = modal.exception.ConnectionError("reset")
+
+    with pytest.raises(modal.exception.ConnectionError):
+        await provider(cls).terminate_sandbox("sb-1")
+
+    modal_api.sb.terminate.aio.assert_not_called()
 
 
 @pytest.mark.asyncio
