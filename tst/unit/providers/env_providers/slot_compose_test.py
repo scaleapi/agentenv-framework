@@ -244,6 +244,15 @@ def test_a_slot_never_publishes_a_port_outside_its_own(host_port, problem):
         render(stack_layout=SLOT, door_token=TOKEN, host_port=host_port)
 
 
+def test_a_stack_whose_ports_would_land_on_each_other_in_two_slots_is_refused():
+    relay = SidecarConfig(environment_name="relay", image_artifact=_Image("ecr/relay:1.0.4"), container_port=8000,
+                          host_port=17768)
+    clashing = SidecarConfig(environment_name="mirror", image_artifact=_Image("ecr/relay:1.0.4"), container_port=8000,
+                             host_port=18768)
+    with pytest.raises(ValueError, match=r"\[\[21768, 22768\]\].*multiple of 1000"):
+        render(sidecars=[relay, clashing], stack_layout=SLOT, door_token=TOKEN, host_port=SLOT.host_port)
+
+
 def test_a_slot_mounts_the_boxs_ipv4_resolvers():
     assert slot_resolv_conf("search x\nnameserver 172.21.0.1\nnameserver fd00::1\n") == "nameserver 172.21.0.1\n"
     with pytest.raises(ValueError):
