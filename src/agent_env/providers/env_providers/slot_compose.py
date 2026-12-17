@@ -10,6 +10,7 @@ port the stack would have published and lets in only requests carrying the slot'
 from __future__ import annotations
 
 import posixpath
+import re
 from collections.abc import Mapping
 from ipaddress import IPv4Network
 
@@ -32,6 +33,8 @@ _ALLOWED_TOP_LEVEL_KEYS = frozenset({"services", "networks", "volumes"})
 _ALLOWED_SERVICE_KEYS = frozenset({"image", "command", "depends_on", "environment", "extra_hosts", "healthcheck",
                                    "networks", "ports", "restart", "shm_size", "volumes", "runtime"})
 _MOUNT_TYPES = frozenset({"bind", "volume", "tmpfs"})
+# A lone ``$``, which Compose would fill in from the box's environment, or ``$$``, Compose's escape for a literal ``$``.
+_DOLLAR = re.compile(r"\$\$?")
 
 
 def resolv_conf_path(layout: StackLayout) -> str:
@@ -77,7 +80,7 @@ def slot_compose(compose: str, layout: StackLayout, *, door_image: str, door_tok
     doc["networks"] = {network: config for network, config in _slot_networks(index).items() if network in used}
     if problems := slot_compose_problems(doc, layout):
         raise ValueError(f"slot {index}'s compose file breaks its walls: {'; '.join(problems)}")
-    return yaml.dump(doc, Dumper=_OneLineDumper, sort_keys=False, width=float("inf"))
+    return yaml.dump(_without_interpolation(doc), Dumper=_OneLineDumper, sort_keys=False, width=float("inf"))
 
 
 def pin_slot_images(compose: str, tags: Mapping[str, str]) -> str:
@@ -90,6 +93,16 @@ def pin_slot_images(compose: str, tags: Mapping[str, str]) -> str:
             raise ValueError(f"service {name!r} runs {service.get('image')!r}, which this slot didn't load")
         service["image"] = tag
     return yaml.dump(doc, Dumper=_OneLineDumper, sort_keys=False, width=float("inf"))
+
+
+def _without_interpolation(value: object) -> object:
+    if isinstance(value, str):
+        return _DOLLAR.sub("$$", value)
+    if isinstance(value, Mapping):
+        return {key: _without_interpolation(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_without_interpolation(item) for item in value]
+    return value
 
 
 class _OneLineDumper(yaml.SafeDumper):

@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from agent_env.env.gateway.constants import DOOR_ROUTES_ENV, DOOR_TOKEN_ENV
+from agent_env.providers.env_providers.env_gateway_provider import MCPServerConfig, SidecarConfig
 from agent_env.providers.env_providers.slot_compose import (
     DOOR_COMMAND,
     DOOR_SERVICE_NAME,
@@ -20,7 +21,7 @@ from agent_env.providers.env_providers.slot_compose import (
 )
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.providers.sandbox_providers.shared_box_walls import slot_bridges, slot_networks
-from tst.unit.providers.env_providers.compose_fixture import render
+from tst.unit.providers.env_providers.compose_fixture import _Image, render
 
 GOLDEN = Path(__file__).parent / "golden" / "default_stack_compose.yml"
 SLOT = StackLayout.for_slot(3)
@@ -247,3 +248,20 @@ def test_a_slot_mounts_the_boxs_ipv4_resolvers():
     assert slot_resolv_conf("search x\nnameserver 172.21.0.1\nnameserver fd00::1\n") == "nameserver 172.21.0.1\n"
     with pytest.raises(ValueError):
         slot_resolv_conf("nameserver fd00::1\n")
+
+
+def test_a_slot_reads_each_dollar_as_written_not_from_the_boxs_environment():
+    servers = [MCPServerConfig(image="mcp-slack", environment_name="slack",
+                               extra_env_vars={"HOME_DIR": "$HOME", "BRACED": "${SECRET}", "PRICE": "$$5"})]
+    sidecars = [SidecarConfig(environment_name="relay", image_artifact=_Image("ecr/relay:1.0.4"), container_port=8000,
+                              host_port=18768, env={"RELAY_URL": "http://x/$path"})]
+    default = yaml.safe_load(render(mcp_servers=servers, sidecars=sidecars))
+    slot = yaml.safe_load(render(mcp_servers=servers, sidecars=sidecars, stack_layout=SLOT, door_token=TOKEN,
+                                 host_port=SLOT.host_port))
+
+    assert {"HOME_DIR=$HOME", "BRACED=${SECRET}", "PRICE=$$5"} <= set(default["services"]["slack"]["environment"])
+    assert {"HOME_DIR=$$HOME", "BRACED=$${SECRET}", "PRICE=$$5"} <= set(slot["services"]["slack"]["environment"])
+    assert "RELAY_URL=http://x/$$path" in slot["services"]["relay"]["environment"]
+    probes = [(name, service["healthcheck"]["test"]) for name, service in default["services"].items()
+              if "$$1" in str(service.get("healthcheck"))]
+    assert probes and all(slot["services"][name]["healthcheck"]["test"] == test for name, test in probes)
