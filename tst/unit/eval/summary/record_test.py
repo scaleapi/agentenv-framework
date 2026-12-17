@@ -159,3 +159,10 @@ def test_who_ran_is_named_with_or_without_a_headline_by_the_stats_blocks_role_na
                                                                    "user_simulator": ["haiku"]}}
     assert render_summary(instance(k=1), record)[1] == (
         "agent codex, pi on gpt, opus · judge sonnet · stats v1, tasks independent · result rules 1")
+
+
+def test_who_ran_names_only_the_agents_of_slots_that_started():
+    slots = [slot("t0", 1, 1, graded(1.0)), slot("t1", 1, 1)]
+    record = summarize(instance(k=1, status=EvalInstanceStatus.STOPPED_BUDGET), slots, PLAN[:2],
+                       agents={("t0", 1): "pi", ("t1", 1): "codex"}, now=NOW).to_dict()
+    assert record["ran"]["agents"] == ["pi"] and record["stats"]["runs"]["not_run_by_reason"] == {"budget": 1}

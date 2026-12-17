@@ -33,7 +33,7 @@ _ROLE_NAMES = {row_name: name for name, row_name in ROLES.items()}
 class EvalSummary:
     """An eval instance's rollup when `computed_at` was, for the instance's `status` then: how many slots stood in
     each state, how many ended attempts each result rules version decided, who ran (`agents`, and `models` by role,
-    over every slot's last attempt, with or without a headline), R5's stats block over the slots' last attempts, the
+    over every started slot's last attempt, with or without a headline), R5's stats block over the slots' last attempts, the
     time from the instance's creation to its last result, and the usage of every attempt, retried ones included."""
 
     computed_at: str
@@ -94,7 +94,7 @@ def summarize(instance: EvalInstance, slots: Sequence[Slot], tasks: Sequence[Tas
         status=status,
         slots=dict(sorted(Counter(str(slot.state) for slot in ordered).items())),
         result_rules=dict(sorted(versions.items())),
-        agents=tuple(sorted({run.agent for run in runs if run.agent})),
+        agents=tuple(sorted({run.agent for slot, run in zip(ordered, runs) if run.agent and slot.attempts})),
         models=_models(runs),
         stats=stats_block(runs, tasks, options),
         wall_time_s=_wall_time(instance.created_at, ended),

@@ -117,7 +117,9 @@ def test_each_tasks_solver_agent_is_the_runs_override_for_its_step_or_for_all_el
     assert solver_agent(unset, {}, both) is None
 
 
-def test_a_driver_hands_back_its_plan_and_ledger_cache_so_each_ended_attempt_is_read_once(stored_eval, monkeypatch):
+def test_a_driver_hands_back_its_plan_and_ledger_cache_and_its_final_summary_reads_every_ledger_again(
+        stored_eval, monkeypatch):
+    """A run can add usage after its result, as its teardown's executor spend, so the final summary reads afresh."""
     lease = instance_store.take_driver(stored_eval.id, instance_store.new_driver_holder())
     _run(lease, "t0@1#1", 1, *graded(1.0))
     lease.append_attempt("t0@1#2", Attempt("run-running", "inst-running"), n=1)
@@ -127,6 +129,11 @@ def test_a_driver_hands_back_its_plan_and_ledger_cache_so_each_ended_attempt_is_
     read_summary_inputs(stored_eval.id, tasks=first.tasks, agents=first.agents, ledgers=cache)
     read_summary_inputs(stored_eval.id, tasks=first.tasks, agents=first.agents, ledgers=cache)
     assert stored_eval.read == ["inst-t0@1#1-1", "inst-running", "inst-running"] and list(cache) == ["inst-t0@1#1-1"]
+    stored_eval.read[:] = []
+    cache["inst-t0@1#1-1"] = []
+    final = read_summary_inputs(stored_eval.id, tasks=first.tasks, agents=first.agents, ledgers=cache, final=True)
+    assert stored_eval.read == ["inst-t0@1#1-1", "inst-running"] and cache["inst-t0@1#1-1"] == final.ledgers[
+        "inst-t0@1#1-1"] != []
 
 
 def test_a_task_the_store_lost_is_refused_naming_it(stored_eval, monkeypatch):

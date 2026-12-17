@@ -2,8 +2,9 @@
 was planned at, the agent each task ran as its solver, and the usage ledger of every attempt's task instance.
 
 A driver summarizes again as each slot gets a result, so it hands back what it already holds: the tasks and agents
-it planned with, and a ledger cache, which keeps each ended attempt's ledger once read, since an ended attempt's usage
-no longer changes."""
+it planned with, and a ledger cache, which keeps each ended attempt's ledger once read. A run can still add usage
+after its result, as its teardown's executor spend, so a cached ledger may fall short: a progress summary may lag
+that spend, and the final summary (`final=True`) reads every ledger again."""
 
 from __future__ import annotations
 
@@ -49,11 +50,12 @@ class SummaryInputs:
 
 def read_summary_inputs(eval_instance_id: str, *, tasks: Optional[Sequence[TaskGrades]] = None,
                         agents: Optional[Mapping[TaskKey, Optional[str]]] = None,
-                        ledgers: Optional[Ledgers] = None) -> SummaryInputs:
+                        ledgers: Optional[Ledgers] = None, final: bool = False) -> SummaryInputs:
     """The instance `eval_instance_id`, its slots, its tasks and every attempt's usage, from the configured stores.
     `tasks` and `agents`, when given, are taken as they are; `ledgers` is a cache: an ended attempt's ledger in it is
-    used, and one read is kept in it. A task a slot names that the store no longer has is refused, naming it; an
-    attempt whose task instance is gone gives no usage."""
+    used, and one read is kept in it, unless the summary is `final`, which reads every ledger again and refreshes the
+    cache. A task a slot names that the store no longer has is refused, naming it; an attempt whose task instance is
+    gone gives no usage."""
     instance = get_eval_instance(eval_instance_id)
     if instance is None:
         raise ValueError(f"no eval instance {eval_instance_id!r}")
@@ -65,7 +67,7 @@ def read_summary_inputs(eval_instance_id: str, *, tasks: Optional[Sequence[TaskG
     for slot in slots:
         for attempt in slot.attempts:
             ended = attempt.state is not None
-            if ended and attempt.instance_id in cache:
+            if ended and not final and attempt.instance_id in cache:
                 read[attempt.instance_id] = cache[attempt.instance_id]
                 continue
             run = find_task_instance(attempt.instance_id)
