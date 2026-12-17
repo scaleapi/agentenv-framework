@@ -91,7 +91,7 @@ def test_endpoints_and_verbs(codex):
         "urn:agentenv:agent-config/v1": ("/ext/agent-config", {"set": ("POST", None), "get": ("GET", None)}),
         "urn:agentenv:trajectory/v1": ("/ext/trajectory", {
             "get": ("POST", None), "prescribe": ("POST", "/ext/trajectory/prescribe"),
-            "media": ("POST", "/ext/trajectory/media")}),
+            "media": ("POST", "/ext/trajectory/media"), "convert": ("POST", "/ext/trajectory/convert")}),
         "urn:agentenv:attribution-probe/v1": ("/ext/attribution-probe", {"probe": ("POST", None)}),
         "urn:agentenv:mcp-config/v1": ("/ext/mcp-config", {"add": ("POST", None), "list": ("GET", None)}),
         "urn:agentenv:skill-config/v1": ("/ext/skill-config", {"add": ("POST", None), "list": ("GET", None)}),
@@ -109,8 +109,8 @@ def test_request_and_response_contracts(codex):
     methods = {uri: ext["params"].get("methods", {}) for uri, ext in _extensions(codex).items()}
     config = methods["urn:agentenv:agent-config/v1"]
     assert config["set"]["request"]["supported"] == [
-        "builtin_tools", "description", "effort", "max_turns", "model", "name", "output_format", "project_id",
-        "role", "system_prompt", "task_id", "timeout_seconds", "web_tools",
+        "builtin_tools", "description", "effort", "max_turns", "model", "name", "output_format", "peer_tools",
+        "project_id", "role", "system_prompt", "task_id", "timeout_seconds", "web_tools",
     ]
     assert set(config["set"]["request"]["schema"]["properties"]) == set(config["set"]["request"]["supported"])
     assert config["get"] == {"method": "GET", "response": {"required": ["config"]}}

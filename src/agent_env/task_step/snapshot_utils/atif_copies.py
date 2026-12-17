@@ -81,6 +81,18 @@ _REASON_CHARS = 300
 _VALIDATOR_VERSION = importlib.metadata.version("agentenv-framework-protocol")
 
 
+def document_name(trajectory_id: str) -> str:
+    """The file a document is stored as in its agent's folder, which an earlier document's
+    ``continued_trajectory_ref`` names."""
+    return f"{trajectory_id}.json"
+
+
+def is_document_name(name: str) -> bool:
+    """Whether ``name``, relative to an agent's folder, is one of its documents, not its ``media/``, its ``turns/`` or a
+    turn's live pages, which are folders."""
+    return name.endswith(".json") and _DOCUMENT_ID.fullmatch(name.removesuffix(".json")) is not None
+
+
 def atif_folder(context: TaskStepContext, agent_name: str) -> str:
     """The run's folder for ``agent_name``'s atif/1 copies, ``{prefix}atif/instance_id={id}/{agent_name}/``, recorded
     in ``metadata["atif_copies"]``; a run with no instance id gets one ``adhoc-<uuid12>`` for all its agents."""
@@ -230,7 +242,7 @@ class AtifCopies:
             raise _Unavailable("invalid_trajectory_id")
         store = get_config().get_object_store()
         folder = trajectory_prefix_key(store, atif_folder(self._context, self._agent.agent_name))
-        url = await _put(store, f"{folder}{trajectory_id}.json", document)
+        url = await _put(store, f"{folder}{document_name(trajectory_id)}", document)
         aux_url = None if body.get("aux") is None else await _put(store, f"{folder}turns/{name}/aux.json", body["aux"])
         turn_context_url = None if body.get("turn_context") is None else await _put(
             store, f"{folder}turns/{name}/turn_context.json", body["turn_context"])
@@ -272,10 +284,10 @@ class AtifCopies:
         sessions = _copies_of(self._context, self._agent.agent_name)["sessions"]
         earlier = sessions.get(session_id)
         if earlier is not None and earlier != trajectory_id:
-            key = f"{folder}{earlier}.json"
+            key = f"{folder}{document_name(earlier)}"
             try:
                 document = json.loads(await asyncio.to_thread(store.read, key))
-                document["continued_trajectory_ref"] = f"{trajectory_id}.json"
+                document["continued_trajectory_ref"] = document_name(trajectory_id)
                 await _put(store, key, document)
             except Exception as exc:
                 logger.warning(f"agent '{self._agent.agent_name}': linking {earlier} to {trajectory_id} failed, so a "

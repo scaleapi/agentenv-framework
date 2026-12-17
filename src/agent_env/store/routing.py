@@ -670,6 +670,18 @@ class LocalRunObjectStore(ObjectStore):
     def signed_put_url(self, object_url: str, expires_in: int = 3600) -> str | None:
         return self._writing(object_url).signed_put_url(object_url, expires_in)
 
+    def start_multipart_upload(self, object_url: str, content_type: str = DEFAULT_CONTENT_TYPE) -> str | None:
+        return self._writing(object_url).start_multipart_upload(object_url, content_type)
+
+    def signed_upload_part_url(self, object_url: str, upload_id: str, part_number: int, expires_in: int = 3600) -> str:
+        return self._writing(object_url).signed_upload_part_url(object_url, upload_id, part_number, expires_in)
+
+    def complete_multipart_upload(self, object_url: str, upload_id: str, etags: list[str]) -> str:
+        return self._writing(object_url).complete_multipart_upload(object_url, upload_id, etags)
+
+    def abort_multipart_upload(self, object_url: str, upload_id: str) -> None:
+        self._writing(object_url).abort_multipart_upload(object_url, upload_id)
+
     def shared_credentials_env(self) -> dict[str, str]:
         """None: a local run's objects reach its sandboxes through grants, staging or pushed bytes, so the
         configured store's credentials, the caller's own, stay with the caller."""

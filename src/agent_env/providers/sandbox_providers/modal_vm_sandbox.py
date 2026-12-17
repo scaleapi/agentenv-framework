@@ -31,6 +31,7 @@ import re
 import secrets
 import shlex
 import time
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, ClassVar, Optional
 
 import modal
@@ -167,6 +168,9 @@ _KEEPALIVE_CMD = ("sh", "-c", _MAIN_SCRIPT)
 #: launcher's image: where a disk's own image holds them, as the launcher reads the guest file beside the disk. It
 #: expands the disk and the base onto the sandbox's disk.
 _MOUNTED_DISK, _MOUNTED_BASE, _MOUNTED_GUEST = f"/{DISK_FILE}.zst", f"/{DISK_BASE_FILE}.zst", f"/{DISK_GUEST_FILE}"
+#: Where an android disk's layers are mounted, each as ``<name>.tar.zst``: beside its guest file, where launch-android
+#: expands them.
+_MOUNTED_FOLDER = str(PurePosixPath(_MOUNTED_GUEST).parent)
 #: The platform of a disk's image in the image store, a Windows disk's too: its guest file names the OS it boots.
 _DISK_IMAGE_PLATFORM = "linux/amd64"
 #: The memory a disk's sandbox has beyond its VM's: QEMU's own, and the sandbox's.
@@ -418,8 +422,8 @@ class ModalVmSandboxProvider(SandboxProvider):
     @classmethod
     def disk_image_platforms(cls) -> frozenset[str]:
         """Modal's VM sandboxes are amd64, and run QEMU with KVM under nested virtualization: a Linux disk, or a Windows
-        one, thin on its base."""
-        return frozenset({"linux/amd64", "windows/amd64"})
+        one, thin on its base; or the Android emulator, from an android disk's layers."""
+        return frozenset({"linux/amd64", "windows/amd64", "android/amd64"})
 
     def __init__(self, app_name: Optional[str] = None, environment_name: Optional[str] = None,
                  region: Optional[str] = None, idle_timeout: Optional[int] = None):
@@ -483,8 +487,13 @@ class ModalVmSandboxProvider(SandboxProvider):
                                        setup_for_gateway=setup_for_gateway, idle_timeout=self._idle_timeout,
                                        runtime="vm")
         exported = await asyncio.to_thread(exported_disk, image, _DISK_IMAGE_PLATFORM)
-        variables = {**launcher_variables(ports, env or {}, cpu, memory), "VM_DISK": _MOUNTED_DISK}
-        launcher = (await _launcher()).add_local_file(exported.disk, _MOUNTED_DISK, copy=False)
+        variables = launcher_variables(ports, env or {}, cpu, memory)
+        launcher = await _launcher()
+        if exported.disk is not None:
+            launcher = launcher.add_local_file(exported.disk, _MOUNTED_DISK, copy=False)
+            variables["VM_DISK"] = _MOUNTED_DISK
+        for name, layer in exported.layers.items():
+            launcher = launcher.add_local_file(layer, f"{_MOUNTED_FOLDER}/{name}.tar.zst", copy=False)
         if exported.base is not None:
             launcher = launcher.add_local_file(exported.base, _MOUNTED_BASE, copy=False)
             variables["VM_BASE"] = _MOUNTED_BASE

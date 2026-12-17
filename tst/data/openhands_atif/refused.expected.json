@@ -498,7 +498,12 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "failed"
+     "state": "failed",
+     "error": {
+      "kind": "infra_error",
+      "message": "OpenHands failed: litellm.BadRequestError: Litellm_proxyException - refused by the recording proxy",
+      "code": "openhands.LLMBadRequestError"
+     }
     }
    }
   }

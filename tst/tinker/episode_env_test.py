@@ -252,7 +252,7 @@ def test_tasks_that_cant_run_as_an_episode_are_left_out_and_the_rest_rewarded(ca
 
 @pytest.mark.parametrize(("tasks", "reward", "refusal"), [
     ([_task("unscored", ENV, AGENT, PLAY)], None, "records no score"),
-    ([_task("two", ENV, AGENT, PLAY, _verifier("records"), _verifier("db_match"))], None, "name the one"),
+    ([_task("two", ENV, AGENT, PLAY, _verifier("records"), _verifier("db_match"))], None, "name its headline"),
     ([_task("two-agents", ENV, AGENT, PLAY, BOB, ASK_BOB, _verifier("records"))], "records", "no task can be played"),
 ])
 def test_a_dataset_whose_tasks_make_no_reward_or_no_episode_is_refused(tasks, reward, refusal):

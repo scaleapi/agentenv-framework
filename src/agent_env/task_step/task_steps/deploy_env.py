@@ -14,7 +14,7 @@ from agent_env.env.store import update_env_instance_metadata
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 from agent_env.attribution import deploy_attribution
 
 logger = logging.getLogger(__name__)
@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 class DeployEnvTaskStep(TaskStep):
     type: ClassVar[str] = "deploy_env"
+    step_role = StepRole.ENVIRONMENT
     entity_refs = (
         EntityRef.env("env_id", version_field="env_version"),
         EntityRef.artifact("artifact_id", version_field="artifact_version"),

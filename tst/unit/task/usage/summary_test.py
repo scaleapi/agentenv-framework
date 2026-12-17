@@ -7,7 +7,7 @@ import json
 import pytest
 
 from agent_env.cli.usage_output import cost_line, sources_line
-from agent_env.task.usage.summary import Bound, Share, summarize
+from agent_env.task.usage.summary import Bound, Share, UsageSummary, summarize
 
 
 def _entry(role, model, input_tokens, output_tokens, cost, attempt=0, **more):
@@ -251,3 +251,16 @@ def test_the_closing_line_names_each_source_of_the_costs():
     assert sources_line(summarize([*priced, *reported])) == (
         "Costs priced from LiteLLM's price map, litellm@1.80.0; the endpoint's bills; agents' own figures.")
     assert sources_line(summarize([_entry("judge", "x", 1, 1, None)])) is None and sources_line(None) is None
+
+
+def test_a_summary_read_back_from_its_json_is_the_same_summary_and_prints_the_same():
+    """An eval's summary stores its usage as JSON; printing it later rebuilds the shares from that."""
+    summary = summarize([_entry("solver", "opus", 1200, 300, 0.5, attempt=1),
+                         _entry("judge", "sonnet", 400, 20, None, attempt=2, unpriced_reason="no price listed")])
+    for attempts in (True, False):
+        stored = json.loads(json.dumps(summary.to_dict(attempts=attempts)))
+        back = UsageSummary.from_dict(stored)
+        assert back.to_dict(attempts=attempts) == stored
+        assert cost_line(back, attempts=attempts) == cost_line(summary, attempts=attempts)
+    assert UsageSummary.from_dict(summary.to_dict(attempts=False)).attempts == 1
+    assert Share.from_dict(summary.shares[1].to_dict()).unpriced_reasons == {"no price listed"}

@@ -119,6 +119,7 @@ _ON_USE = {
     "_macos": ("MacOSDriver",),
     "_x11": ("X11Driver",),
     "_windows": ("WindowsDriver",),
+    "_android": ("AndroidDriver",),
 }
 
 
@@ -131,7 +132,7 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "ComputerDriverEnvironment", "computer_driver", "DEFAULT_IDENTITY", "DriverDeclaration", "MacOSDriver",
-    "X11Driver", "WindowsDriver",
+    "X11Driver", "WindowsDriver", "AndroidDriver",
     "ComputerAppEnvironment", "computer_app", "install", "linux", "windows", "install_step", "ready_check", "Linux",
     "Windows", "Service",
     "Launch", "Ready", "Packages", "AptSource", "Download", "RunScript",

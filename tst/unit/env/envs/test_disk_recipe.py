@@ -507,7 +507,7 @@ def test_a_reset_isnt_run_by_a_launcher_older_than_reset_in_place():
 def test_the_launcher_images_entrypoint_is_the_launch_script_its_providers_run():
     lines = (DISK / "launcher" / "Dockerfile").read_text().splitlines()
 
-    assert f'ENTRYPOINT ["{LAUNCH}"]' in lines and f"COPY launch seed {PurePosixPath(LAUNCH).parent}/" in lines
+    assert f'ENTRYPOINT ["{LAUNCH}"]' in lines and f"COPY launch launch-android seed {PurePosixPath(LAUNCH).parent}/" in lines
 
 
 def _seed(folder, env: dict[str, str]) -> None:
@@ -953,16 +953,21 @@ def test_a_docker_that_failed_to_say_is_asked_again_and_an_answer_is_kept(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("layers, dockerfile", [
-    ("1", "FROM launcher:1\nCOPY --from=disk:1 /disk/ /disk/\n"),
-    ("2", "FROM launcher:1\nCOPY --from=disk:1 /disk/base.img /disk/base.img\n"
-          "COPY --from=disk:1 /disk/disk.img /disk/guest /disk/\n")], ids=["one-layer", "thin-on-a-base"])
+@pytest.mark.parametrize("layers, guest, dockerfile", [
+    ("1", None, "FROM launcher:1\nCOPY --from=disk:1 /disk/ /disk/\n"),
+    ("2", "windows", "FROM launcher:1\nCOPY --from=disk:1 /disk/base.img /disk/base.img\n"
+                     "COPY --from=disk:1 /disk/disk.img /disk/guest /disk/\n"),
+    ("2", "android", "FROM launcher:1\nCOPY --from=disk:1 /disk/ /disk/\n")],
+    ids=["one-layer", "thin-on-a-base", "android-whatever-its-layers"])
 async def test_a_machine_copies_a_thin_disks_base_in_a_step_of_its_own_so_machines_on_one_base_share_it(
-        monkeypatch, layers, dockerfile):
+        monkeypatch, layers, guest, dockerfile):
+    """An android disk's folder holds its layers, not a thin disk's base, so it's copied whole however many layers its
+    image has."""
     built = []
     monkeypatch.setattr(local_disk, "launcher", lambda: "launcher:1")
     monkeypatch.setattr(local_disk, "present", lambda tag: False)
     monkeypatch.setattr(local_disk, "docker", lambda *args: f"sha256:1 {layers} sha256:first")
+    monkeypatch.setattr(local_disk, "_guest", lambda disk: guest)
     monkeypatch.setattr(local_disk, "_build", lambda text, tag: built.append(text))
 
     await local_disk.machine_image("disk:1")
@@ -1019,6 +1024,8 @@ def exporting(tmp_path, monkeypatch):
         fake.log.append(argv[1])
         if argv[:2] == ["docker", "run"]:
             stdout.write(b"zstd:" + stdin.read())
+        if argv[:2] == ["docker", "cp"] and argv[3:] == ["-"]:
+            stdout.write(f"tar of {argv[2].partition(':')[2]}".encode())
         return subprocess.CompletedProcess(argv, 0, b"", b"")
 
     monkeypatch.setattr(local_disk, "docker", docker)
@@ -1097,3 +1104,19 @@ def test_a_thin_disk_is_exported_with_its_guest_file_and_its_base_once_for_every
     assert copied == ["/disk/guest", "/disk/base.img", "/disk/disk.img", "/disk/guest", "/disk/disk.img"]
     assert local_disk.exported_disk(EXPORTED, "windows/amd64") == one
     assert len([args for args in exporting.ran if args[0] == "cp"]) == 5
+
+
+def test_an_android_disk_is_exported_as_a_compressed_tar_of_each_layer_with_its_guest_file_once(exporting):
+    """No disk image and no base however many layers its image has: each layer's folder, as the tar ``docker cp``
+    writes, compressed, the last written last, so an export that's there was made whole."""
+    exporting.layers, exporting.guest = 3, "android"
+
+    exported = local_disk.exported_disk(EXPORTED, "linux/amd64")
+
+    folders = [argv[2].partition(":")[2] for argv in exporting.runs if argv[:2] == ["docker", "cp"]]
+    assert exported.disk is exported.base is None and exported.guest.read_text() == "android"
+    assert {name: layer.read_bytes() for name, layer in exported.layers.items()} == {
+        "base": b"zstd:tar of /disk/base", "composed": b"zstd:tar of /disk/composed"}
+    assert folders == ["/disk/base", "/disk/composed"] and "image" not in exporting.log
+    assert local_disk.exported_disk(EXPORTED, "linux/amd64") == exported
+    assert len([args for args in exporting.ran if args[0] == "create"]) == 1

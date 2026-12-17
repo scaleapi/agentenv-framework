@@ -1,17 +1,17 @@
 {
  "scenario": "retried",
- "cli": "0.172.0",
+ "cli": "0.177.4",
  "turns": [
   {
    "turn": {
     "index": 0,
     "context_id": "ctx-codex-retried",
-    "task_id": "e66ea040-d3e6-4a39-a1c1-d50e585cb84c",
-    "message_id": "b5715d409bcd41de95871984997691e5",
+    "task_id": "23a2ac80-d419-4894-a0e0-0a532d413556",
+    "message_id": "f570e37ec00740268c3d3a65e14b26fd",
     "agent_name": "Codex",
     "agent_version": "1.0.0",
     "agent_model": "gpt-5.5",
-    "started_at": "2026-11-28T05:58:21.354325Z",
+    "started_at": "2026-12-16T16:38:22.946293Z",
     "inbound": [
      "Run `echo first` with your shell tool, then run `echo second` with it, then reply with both outputs on one line."
     ],
@@ -19,23 +19,23 @@
     "final": [
      "first second"
     ],
-    "ended_at": "2026-11-28T05:58:33.690569Z",
+    "ended_at": "2026-12-16T16:38:40.633232Z",
     "data": [
      {
       "data": {
        "tool_call_count": 2,
        "cli_attempts": 2,
        "token_usage": {
-        "input_tokens": 41064,
-        "cached_input_tokens": 40064,
+        "input_tokens": 36792,
+        "cached_input_tokens": 35456,
         "cache_write_input_tokens": 0,
-        "output_tokens": 55,
+        "output_tokens": 92,
         "reasoning_output_tokens": 0
        },
        "warnings": [
-        "{\"type\": \"error\", \"message\": \"Reconnecting... 1/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses)\", \"timestamp\": \"2026-11-28T05:58:23.773+00:00\"}",
-        "{\"type\": \"error\", \"message\": \"Reconnecting... 2/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses)\", \"timestamp\": \"2026-11-28T05:58:24.608+00:00\"}",
-        "{\"type\": \"error\", \"message\": \"unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses\", \"timestamp\": \"2026-11-28T05:58:25.607+00:00\"}"
+        "{\"type\": \"error\", \"message\": \"Reconnecting... 1/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses)\", \"timestamp\": \"2026-12-16T16:38:26.257+00:00\"}",
+        "{\"type\": \"error\", \"message\": \"Reconnecting... 2/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses)\", \"timestamp\": \"2026-12-16T16:38:27.042+00:00\"}",
+        "{\"type\": \"error\", \"message\": \"unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses\", \"timestamp\": \"2026-12-16T16:38:28.002+00:00\"}"
        ]
       }
      }
@@ -44,12 +44,12 @@
    "native": [
     {
      "type": "thread.started",
-     "thread_id": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
-     "timestamp": "2026-11-28T05:58:21.826+00:00"
+     "thread_id": "01a27fb8-20a7-7a92-a378-50729785c4af",
+     "timestamp": "2026-12-16T16:38:23.407+00:00"
     },
     {
      "type": "turn.started",
-     "timestamp": "2026-11-28T05:58:21.875+00:00"
+     "timestamp": "2026-12-16T16:38:23.443+00:00"
     },
     {
      "type": "item.started",
@@ -61,7 +61,7 @@
       "exit_code": null,
       "status": "in_progress"
      },
-     "timestamp": "2026-11-28T05:58:23.145+00:00"
+     "timestamp": "2026-12-16T16:38:25.660+00:00"
     },
     {
      "type": "item.completed",
@@ -73,38 +73,38 @@
       "exit_code": 0,
       "status": "completed"
      },
-     "timestamp": "2026-11-28T05:58:23.145+00:00"
+     "timestamp": "2026-12-16T16:38:25.661+00:00"
     },
     {
      "type": "error",
-     "message": "Reconnecting... 1/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses)",
-     "timestamp": "2026-11-28T05:58:23.773+00:00"
+     "message": "Reconnecting... 1/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses)",
+     "timestamp": "2026-12-16T16:38:26.257+00:00"
     },
     {
      "type": "error",
-     "message": "Reconnecting... 2/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses)",
-     "timestamp": "2026-11-28T05:58:24.608+00:00"
+     "message": "Reconnecting... 2/2 (unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses)",
+     "timestamp": "2026-12-16T16:38:27.042+00:00"
     },
     {
      "type": "error",
-     "message": "unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses",
-     "timestamp": "2026-11-28T05:58:25.607+00:00"
+     "message": "unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses",
+     "timestamp": "2026-12-16T16:38:28.002+00:00"
     },
     {
      "type": "turn.failed",
      "error": {
-      "message": "unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses"
+      "message": "unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses"
      },
-     "timestamp": "2026-11-28T05:58:25.614+00:00"
+     "timestamp": "2026-12-16T16:38:28.011+00:00"
     },
     {
      "type": "thread.started",
-     "thread_id": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
-     "timestamp": "2026-11-28T05:58:30.957+00:00"
+     "thread_id": "01a27fb8-20a7-7a92-a378-50729785c4af",
+     "timestamp": "2026-12-16T16:38:35.360+00:00"
     },
     {
      "type": "turn.started",
-     "timestamp": "2026-11-28T05:58:30.968+00:00"
+     "timestamp": "2026-12-16T16:38:35.373+00:00"
     },
     {
      "type": "item.started",
@@ -116,7 +116,7 @@
       "exit_code": null,
       "status": "in_progress"
      },
-     "timestamp": "2026-11-28T05:58:32.246+00:00"
+     "timestamp": "2026-12-16T16:38:36.927+00:00"
     },
     {
      "type": "item.completed",
@@ -128,39 +128,40 @@
       "exit_code": 0,
       "status": "completed"
      },
-     "timestamp": "2026-11-28T05:58:32.247+00:00"
+     "timestamp": "2026-12-16T16:38:36.931+00:00"
     },
     {
      "type": "item.completed",
      "item": {
       "id": "item_1",
       "type": "agent_message",
-      "text": "first second"
+      "text": "first second",
+      "phase": "final_answer"
      },
-     "timestamp": "2026-11-28T05:58:33.601+00:00"
+     "timestamp": "2026-12-16T16:38:38.513+00:00"
     },
     {
      "type": "turn.completed",
      "usage": {
-      "input_tokens": 41064,
-      "cached_input_tokens": 40064,
+      "input_tokens": 36792,
+      "cached_input_tokens": 35456,
       "cache_write_input_tokens": 0,
-      "output_tokens": 55,
+      "output_tokens": 92,
       "reasoning_output_tokens": 0
      },
-     "timestamp": "2026-11-28T05:58:33.609+00:00"
+     "timestamp": "2026-12-16T16:38:38.533+00:00"
     },
     {
      "type": "agentenv.usage",
      "usage": {
-      "input_tokens": 41064,
-      "cached_input_tokens": 40064,
+      "input_tokens": 36792,
+      "cached_input_tokens": 35456,
       "cache_write_input_tokens": 0,
-      "output_tokens": 55,
+      "output_tokens": 92,
       "reasoning_output_tokens": 0
      },
      "model_requests": 3,
-     "timestamp": "2026-11-28T05:58:33.690+00:00"
+     "timestamp": "2026-12-16T16:38:40.632+00:00"
     }
    ],
    "aux": [
@@ -168,33 +169,33 @@
      "name": "rollout",
      "record": {
       "type": "session_meta",
-      "timestamp": "2026-11-28T05:58:21.833Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:23.411Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
-       "id": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
-       "cli_version": "0.172.0"
+       "id": "01a27fb8-20a7-7a92-a378-50729785c4af",
+       "cli_version": "0.177.4"
       }
      },
-     "after": 1
+     "after": 2
     },
     {
      "name": "rollout",
      "record": {
       "type": "event_msg",
-      "timestamp": "2026-11-28T05:58:21.833Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:23.411Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "type": "task_started"
       }
      },
-     "after": 1
+     "after": 2
     },
     {
      "name": "rollout",
      "record": {
       "type": "turn_context",
-      "timestamp": "2026-11-28T05:58:21.878Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:23.448Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "model": "gpt-5.5"
       }
@@ -205,15 +206,15 @@
      "name": "rollout",
      "record": {
       "type": "response_item",
-      "timestamp": "2026-11-28T05:58:23.124Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:25.637Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "type": "function_call",
        "status": "completed",
-       "id": "fc_058c205e57ad0bde016b0a6d7ed868819581f74ac385dfc109",
+       "id": "fc_092abc72f2552b45016b22be814d0887d1928d23cb25d7f305",
        "name": "exec_command",
-       "arguments": "{\"cmd\": \"echo first\", \"shell\": \"sh\"}",
-       "call_id": "call_XZcY85hsCq0eSVc4ABxhh7Vu"
+       "arguments": "{\"cmd\":\"echo first\",\"workdir\":\"/app\",\"shell\":\"sh\",\"yield_time_ms\":10000,\"max_output_tokens\":2000}",
+       "call_id": "call_XhJTEk2oVURPRAHp6q4IwOCq"
       }
      },
      "after": 2
@@ -222,33 +223,33 @@
      "name": "rollout",
      "record": {
       "type": "token_usage_record",
-      "timestamp": "2026-11-28T05:58:23.125Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:25.640Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
-       "response_id": "resp_058c205e57ad0bde016b0a6d7e396c8195af79f2efbcb41b02",
+       "response_id": "resp_092abc72f2552b45016b22be7fb02887d187891ffaeb8d7c6b",
        "usage": {
-        "input_tokens": 13587,
-        "cached_input_tokens": 13184,
+        "input_tokens": 12143,
+        "cached_input_tokens": 11648,
         "cache_write_input_tokens": 0,
-        "output_tokens": 26,
+        "output_tokens": 43,
         "reasoning_output_tokens": 0,
-        "total_tokens": 13613
+        "total_tokens": 12186
        }
       }
      },
-     "after": 2
+     "after": 4
     },
     {
      "name": "rollout",
      "record": {
       "type": "response_item",
-      "timestamp": "2026-11-28T05:58:23.146Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:25.663Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "type": "function_call_output",
-       "id": "fco_01a220bb-b8aa-7da2-9883-b6905e217c06",
-       "call_id": "call_XZcY85hsCq0eSVc4ABxhh7Vu",
-       "output": "Chunk ID: 3413a0\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nfirst\n"
+       "id": "fco_01a27fb8-2a7f-7333-b144-eb84f966f260",
+       "call_id": "call_XhJTEk2oVURPRAHp6q4IwOCq",
+       "output": "Chunk ID: b981e2\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nfirst\n"
       }
      },
      "after": 4
@@ -257,12 +258,12 @@
      "name": "rollout",
      "record": {
       "type": "event_msg",
-      "timestamp": "2026-11-28T05:58:25.607Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:28.003Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "type": "task_complete",
        "error": {
-        "message": "unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:43029/a8e4bbe16f0849d2abd4f61293c3509f/openai/v1/responses",
+        "message": "unexpected status 503 Service Unavailable: service unavailable, url: http://127.0.0.1:33035/a3366144f7a0c081f4a6cea5390ce722/openai/v1/responses",
         "codex_error_info": {
          "http_connection_failed": {
           "http_status_code": 503
@@ -277,8 +278,8 @@
      "name": "rollout",
      "record": {
       "type": "event_msg",
-      "timestamp": "2026-11-28T05:58:30.964Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:35.365Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "type": "task_started"
       }
@@ -289,8 +290,8 @@
      "name": "rollout",
      "record": {
       "type": "turn_context",
-      "timestamp": "2026-11-28T05:58:30.969Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:35.373Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "model": "gpt-5.5"
       }
@@ -301,50 +302,50 @@
      "name": "rollout",
      "record": {
       "type": "response_item",
-      "timestamp": "2026-11-28T05:58:32.226Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:36.897Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "type": "function_call",
        "status": "completed",
-       "id": "fc_058c205e57ad0bde016b0a6d87ed9c8195b7c506acff1e19f7",
+       "id": "fc_07535c6ad600e4b2016b22be8c993887d1b9f54ba78cc64a6c",
        "name": "exec_command",
-       "arguments": "{\"cmd\":\"echo second\",\"shell\":\"sh\"}",
-       "call_id": "call_GjGxXWwJKCfxSwHS21NY3zyP"
+       "arguments": "{\"cmd\":\"echo second\",\"workdir\":\"/app\",\"shell\":\"sh\",\"yield_time_ms\":10000,\"max_output_tokens\":2000}",
+       "call_id": "call_c4qQgxo1EnqxKtLEpPezpSQZ"
       }
      },
-     "after": 12
+     "after": 10
     },
     {
      "name": "rollout",
      "record": {
       "type": "token_usage_record",
-      "timestamp": "2026-11-28T05:58:32.228Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:36.901Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
-       "response_id": "resp_058c205e57ad0bde016b0a6d8737708195b17c53597a43e044",
+       "response_id": "resp_07535c6ad600e4b2016b22be8b8f4887d1ad0cfeb442ec8d62",
        "usage": {
-        "input_tokens": 13704,
-        "cached_input_tokens": 13184,
+        "input_tokens": 12279,
+        "cached_input_tokens": 11648,
         "cache_write_input_tokens": 0,
-        "output_tokens": 23,
+        "output_tokens": 43,
         "reasoning_output_tokens": 0,
-        "total_tokens": 13727
+        "total_tokens": 12322
        }
       }
      },
-     "after": 12
+     "after": 10
     },
     {
      "name": "rollout",
      "record": {
       "type": "response_item",
-      "timestamp": "2026-11-28T05:58:32.248Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:36.934Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "type": "function_call_output",
-       "id": "fco_01a220bb-dc38-7a00-9fd9-9d9605cc312a",
-       "call_id": "call_GjGxXWwJKCfxSwHS21NY3zyP",
-       "output": "Chunk ID: 747777\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nsecond\n"
+       "id": "fco_01a27fb8-5686-77f0-b226-0bd989bb3f71",
+       "call_id": "call_c4qQgxo1EnqxKtLEpPezpSQZ",
+       "output": "Chunk ID: 5872e5\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nsecond\n"
       }
      },
      "after": 12
@@ -353,12 +354,12 @@
      "name": "rollout",
      "record": {
       "type": "response_item",
-      "timestamp": "2026-11-28T05:58:33.600Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:38.512Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "type": "message",
        "status": "completed",
-       "id": "msg_058c205e57ad0bde016b0a6d89672c81959e4d80749e11045d",
+       "id": "msg_021b8f560d98d748016b22be8e24a487d198753ba89ecf8877",
        "role": "assistant",
        "content": [
         {
@@ -377,17 +378,17 @@
      "name": "rollout",
      "record": {
       "type": "token_usage_record",
-      "timestamp": "2026-11-28T05:58:33.601Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:38.516Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
-       "response_id": "resp_058c205e57ad0bde016b0a6d88726481958bbd2d04177d8b28",
+       "response_id": "resp_021b8f560d98d748016b22be8d189c87d1971497f8d0653a68",
        "usage": {
-        "input_tokens": 13773,
-        "cached_input_tokens": 13696,
+        "input_tokens": 12370,
+        "cached_input_tokens": 12160,
         "cache_write_input_tokens": 0,
         "output_tokens": 6,
         "reasoning_output_tokens": 0,
-        "total_tokens": 13779
+        "total_tokens": 12376
        }
       }
      },
@@ -397,8 +398,8 @@
      "name": "rollout",
      "record": {
       "type": "event_msg",
-      "timestamp": "2026-11-28T05:58:33.605Z",
-      "thread": "01a220bb-b27b-7f63-a51f-27fd78ae18f3",
+      "timestamp": "2026-12-16T16:38:38.526Z",
+      "thread": "01a27fb8-20a7-7a92-a378-50729785c4af",
       "payload": {
        "type": "task_complete"
       }
@@ -408,19 +409,20 @@
    ],
    "usage": {
     "tool_call_count": 2,
-    "input_tokens": 41064,
-    "output_tokens": 55,
-    "total_tokens": 41119,
-    "cache_read_tokens": 40064,
+    "input_tokens": 36792,
+    "output_tokens": 92,
+    "total_tokens": 36884,
+    "cache_read_tokens": 35456,
     "cache_write_tokens": 0,
     "input_includes_cache": true,
+    "service_tier": "default",
     "models": [
      {
       "model": "gpt-5.5",
       "calls": 3,
-      "input_tokens": 41064,
-      "output_tokens": 55,
-      "cache_read_tokens": 40064,
+      "input_tokens": 36792,
+      "output_tokens": 92,
+      "cache_read_tokens": 35456,
       "cache_write_tokens": 0,
       "input_includes_cache": true
      }

@@ -15,7 +15,7 @@ from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.attribution import PIPELINE_STEP_KEY
 from agent_env.config import get_config, reset_config
 from agent_env.providers.sandbox_providers import modal_image_build, modal_vm_sandbox
-from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
+from agent_env.providers.sandbox_providers.modal_sandbox import OIDC_IDENTITY_TOKEN_ENV_VAR, ModalSandboxProvider
 from agent_env.providers.sandbox_providers.local_docker.disk import Exported
 from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandboxProvider
 from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
@@ -23,6 +23,8 @@ from tst.unit.store.fakes import FakeImageStore
 
 _ALLOWLIST = NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=("only-this.example.com",))
 _ATTRIBUTION = {PIPELINE_STEP_KEY: "t_s"}
+# An env that opts in to a Modal OIDC identity token, so its create calls carry include_oidc_identity_token.
+_OIDC_ENV = {"A": "1", OIDC_IDENTITY_TOKEN_ENV_VAR: "1"}
 
 
 class _Stop(Exception):
@@ -51,6 +53,13 @@ _CREATES = {
         image_name="img:latest", port=8000, env={"A": "1"}, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
     "gpu container": (ModalSandboxProvider, {"gpu": "H100"}, "create", lambda p: p.create_container(
         image_name="img:latest", port=8000, env={"A": "1"}, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
+    "private container with an identity token": (ModalSandboxProvider, {"oidc_identity_token": True}, "_experimental_create", lambda p: p.create_container(
+        image_name="img:latest", port=8000, env=_OIDC_ENV, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION,
+        private_network=True)),
+    "container with an identity token": (ModalSandboxProvider, {"oidc_identity_token": True, "network_policy": {"mode": "allowlist", "allow_hosts": ["sts.us-west-2.amazonaws.com"]}}, "create", lambda p: p.create_container(
+        image_name="img:latest", port=8000, env=_OIDC_ENV, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
+    "gpu container with an identity token": (ModalSandboxProvider, {"gpu": "H100", "oidc_identity_token": True}, "create", lambda p: p.create_container(
+        image_name="img:latest", port=8000, env=_OIDC_ENV, network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
     "vm": (ModalVmSandboxProvider, {}, "create", lambda p: p.create_vm(
         exposed_ports=[8000], network_policy=_ALLOWLIST, attribution=_ATTRIBUTION)),
     "vm in a region": (ModalVmSandboxProvider, {"region": "us-west", "idle_timeout": 600}, "create",
@@ -81,6 +90,8 @@ async def test_the_installed_modal_accepts_every_create_argument(name):
 
     call = fake.aio.call_args
     assert call is not None, f"{name} never reached modal.Sandbox.{method}"
+    if "identity token" in name:
+        assert call.kwargs.get("include_oidc_identity_token") is True, f"{name} did not request an identity token"
     signature.bind(*call.args, **call.kwargs)
 
 

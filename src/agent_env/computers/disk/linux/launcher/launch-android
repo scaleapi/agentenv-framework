@@ -1,0 +1,204 @@
+# launch-android: launch's boot of an android guest, sourced by launch once its port fronts and traps are up, so
+# launch reset and VM_PORTS work as for any guest. The disk's folder holds two layers rather than a disk image:
+#   base/      sdk/ (emulator/, platform-tools/, system-images/...), lib/ (libraries the emulator needs that this
+#              image lacks) and python/
+#   composed/  avd/ (config.ini and any data and snapshots, a clean snapshot booted when it has one) and beside/,
+#              whose services file names the programs run beside the emulator, one command per line, run without a
+#              shell in beside/
+# each as a folder or a .tar.zst holding it by its name, as docker cp writes one, expanded into VM_STATE. The emulator boots headless on KVM, cold or from
+# clean, saving no snapshot; once Android has booted each service starts with AGENTENV_ADB, ANDROID_SERIAL,
+# ADB_SERVER_SOCKET, AGENTENV_EMULATOR_GRPC and AGENTENV_EMULATOR_GRPC_TOKEN set, the computer's VM_ENV_<NAME>
+# variables decoded, and MCP_PORT the first of VM_PORTS plus 10000, where launch's front forwards it. Run as root, the
+# services and the adb server run as nobody. The emulator, a service or a front exiting stops the computer, non-zero
+# unless a reset asked for it; a reset starts the emulator afresh on new overlays, then the services again.
+
+if [ ! -w /dev/kvm ]; then
+    echo "launch: an android guest needs KVM ($([ -e /dev/kvm ] && echo "/dev/kvm isn't writable" || echo "there's no /dev/kvm"))" >&2
+    exit 3
+fi
+folder=$(dirname "$disk")
+android=$state/android
+ro=$android/ro
+mkdir -p "$ro"
+for layer in base composed; do
+    if [ -d "$folder/$layer" ]; then
+        ln -sfn "$folder/$layer" "$ro/$layer"
+    elif [ -e "$folder/$layer.tar.zst" ]; then
+        if [ ! -e "$ro/$layer/.expanded" ]; then
+            rm -rf "${ro:?}/$layer"
+            zstd -q -dc "$folder/$layer.tar.zst" | tar -x -C "$ro" "$layer"
+            touch "$ro/$layer/.expanded"
+        fi
+    else
+        echo "launch: an android guest's disk folder has no $layer layer: neither $folder/$layer nor $layer.tar.zst" >&2
+        exit 2
+    fi
+done
+sdk=$ro/base/sdk
+avd=$android/avd
+home=$android/home
+run=$android/run
+adb_socket=$run/adb.sock
+serial="emulator-5554"
+mcp_port=""
+for port in ${VM_PORTS:-}; do
+    mcp_port=$((port + 10000))
+    break
+done
+services=()
+if [ -s "$ro/composed/beside/services" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] || services+=("$line")
+    done < "$ro/composed/beside/services"
+fi
+as=()
+if [ "$(id -u)" = 0 ]; then
+    as=(setpriv --reuid=65534 --regid=65534 --clear-groups --)
+fi
+export HOME=$home ANDROID_SDK_ROOT=$sdk ANDROID_HOME=$sdk ANDROID_USER_HOME=$home ANDROID_EMULATOR_HOME=$home \
+    ANDROID_AVD_HOME=$android/avds XDG_RUNTIME_DIR=$run ADB_SERVER_SOCKET=localfilesystem:$adb_socket \
+    ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL=1 \
+    LD_LIBRARY_PATH=$ro/base/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+adb=$sdk/platform-tools/adb
+beside=()
+
+# stop_beside: the services and the adb server stopped, a service still running 5 s after SIGTERM killed, so a reset
+# never waits on one that ignores it.
+stop_beside() {
+    kill ${beside[@]+"${beside[@]}"} 2>/dev/null || true
+    for _ in $(seq 50); do
+        local alive=0
+        for pid in ${beside[@]+"${beside[@]}"}; do
+            kill -0 "$pid" 2>/dev/null && alive=1
+        done
+        [ "$alive" = 0 ] && break
+        sleep 0.1
+    done
+    kill -KILL ${beside[@]+"${beside[@]}"} 2>/dev/null || true
+    for pid in ${beside[@]+"${beside[@]}"}; do
+        wait "$pid" 2>/dev/null || true
+    done
+    beside=()
+    timeout -s KILL 5 "${as[@]}" "$adb" kill-server >/dev/null 2>&1 || true
+}
+trap 'kill ${fronts[@]+"${fronts[@]}"} 2>/dev/null || true; stop_beside' EXIT
+
+# booted: whether Android on the emulator pid $1 has finished booting; fails once that emulator has exited.
+booted() {
+    kill -0 "$1" 2>/dev/null || return 2
+    [ "$("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] &&
+        [ "$("$adb" -s "$serial" shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r')" = stopped ]
+}
+
+boot_android() {
+    stop_beside
+    rm -rf "$avd" "$run" "$android/avds"
+    mkdir -p "$avd" "$run" "$home" "$android/avds"
+    # A copy, not links: the emulator writes to the AVD's files, which must neither reach the read-only layer nor
+    # outlive this boot.
+    cp -a --sparse=always --reflink=auto "$(readlink -f "$ro/composed/avd")/." "$avd/"
+    chmod -R u+w "$avd"
+    printf 'avd.ini.encoding=UTF-8\npath=%s\n' "$avd" > "$android/avds/agentenv.ini"
+    find "$avd" -name '*.lock' -exec rm -rf {} +
+    if [ ${#as[@]} -gt 0 ]; then
+        # nobody passes through the state's folders to its own, which list nothing to it.
+        chmod o+x "$state" "$android"
+        chown -R 65534:65534 "$home" "$run"
+    fi
+    [ -s "$home/adbkey" ] || "${as[@]}" "$adb" keygen "$home/adbkey" >/dev/null
+    local snapshot=(-no-snapshot-load)
+    [ -d "$avd/snapshots/clean" ] && snapshot=(-snapshot clean)
+    "$sdk/emulator/emulator" -avd agentenv -no-window -no-audio -no-boot-anim -accel on -gpu swiftshader_indirect \
+        -cores "$cpus" -memory "$memory" -grpc 8554 -grpc-use-token -no-snapshot-save "${snapshot[@]}" &
+    local emulator=$!
+    echo "$emulator" > "$control/qemu.pid"
+    # adb finds a running emulator only as its server starts: an emulator started later announces itself on TCP port
+    # 5037, where this server, on a unix socket the guest can't reach, isn't listening.
+    until (exec 3<>/dev/tcp/127.0.0.1/5555) 2>/dev/null; do
+        kill -0 "$emulator" 2>/dev/null || return 0
+        sleep 0.2
+    done
+    "${as[@]}" "$adb" start-server >/dev/null
+    local status=0
+    for _ in $(seq 1800); do
+        status=0
+        booted "$emulator" && break || status=$?
+        [ "$status" = 2 ] && return 0
+        sleep 0.2
+    done
+    if [ "$status" != 0 ]; then
+        echo "launch: Android didn't finish booting within 6 minutes, so the computer is stopped" >&2
+        kill "$emulator" 2>/dev/null || true
+        exit 1
+    fi
+    local token=""
+    for discovery in "$run/avd/running/pid_$emulator.ini" "$home/avd/running/pid_$emulator.ini"; do
+        if [ -s "$discovery" ]; then
+            token=$(sed -n 's/^grpc\.token=//p' "$discovery")
+            break
+        fi
+    done
+    local environment=(AGENTENV_ADB="$adb" ANDROID_SERIAL="$serial" AGENTENV_EMULATOR_GRPC=127.0.0.1:8554
+                       AGENTENV_EMULATOR_GRPC_TOKEN="$token" ${mcp_port:+MCP_PORT=$mcp_port})
+    local decoded
+    for name in $(compgen -e); do
+        case "$name" in VM_ENV_*)
+            # The dot keeps the value's trailing newlines, which $(...) would strip.
+            decoded=$(printf '%s' "${!name}" | base64 -d; printf .)
+            environment+=("${name#VM_ENV_}=${decoded%.}") ;;
+        esac
+    done
+    local words
+    for line in ${services[@]+"${services[@]}"}; do
+        read -ra words <<< "$line"
+        (cd "$ro/composed/beside" && exec "${as[@]}" env "${environment[@]}" "${words[@]}") &
+        beside+=("$!")
+    done
+}
+
+while true; do
+    boot_android
+    emulator=$(cat "$control/qemu.pid")
+    asked=""
+    while kill -0 "$emulator" 2>/dev/null; do
+        if [ -e "$control/reset" ]; then
+            asked=${asked:-$SECONDS}
+            if [ $((SECONDS - asked)) -ge 10 ]; then
+                for child in $(cat /proc/"$emulator"/task/*/children 2>/dev/null); do
+                    kill -KILL "$child" 2>/dev/null || true
+                done
+                kill -KILL "$emulator" 2>/dev/null || true
+            fi
+        fi
+        for front in ${fronts[@]+"${fronts[@]}"}; do
+            if ! kill -0 "$front" 2>/dev/null; then
+                echo "launch: the proxy in front of a forwarded port exited, so the computer is stopped" >&2
+                kill "$emulator" 2>/dev/null || true
+                exit 1
+            fi
+        done
+        for service in ${beside[@]+"${beside[@]}"}; do
+            if ! kill -0 "$service" 2>/dev/null; then
+                status=0
+                wait "$service" || status=$?
+                echo "launch: a service beside the emulator exited ($status), so the computer is stopped" >&2
+                kill "$emulator" 2>/dev/null || true
+                exit 1
+            fi
+        done
+        sleep 0.2
+    done
+    status=0
+    wait "$emulator" || status=$?
+    if [ ! -e "$control/reset" ]; then
+        echo "launch: the emulator exited ($status) with no reset asked for" >&2
+        exit $(( status == 0 ? 1 : status ))
+    fi
+    for name in $(compgen -e); do
+        case "$name" in VM_ENV_*) unset "$name" ;; esac
+    done
+    while IFS= read -r line; do
+        export "$line"
+    done < "$control/next.env"
+    rm -f "$control/reset"
+done

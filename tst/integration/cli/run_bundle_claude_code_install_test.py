@@ -120,6 +120,25 @@ def test_install_agent_naming_no_agent_installs_claude_code_into_a_task_containe
     assert endpoint.tool_results() == [f"{NOTES}\n/workspace/task_repo\n{SKILL_BODY}"], seen
 
 
+def test_the_installed_agent_sends_its_steps_model_headers_with_every_model_call(state, endpoint):
+    """The step's ``model_headers``, in place of the configured ones, on every call the CLI makes."""
+    endpoint.respond = tool_then_answer("Bash", {"command": f"cat notes.txt; pwd; {READ_SKILL}"})
+    bundle = _bundle(state / "bundle", "debian")
+    task = bundle / "tasks/install.json"
+    steps = json.loads(task.read_text())
+    for step in steps:
+        if step["type"] == "install_agent":
+            step["model_headers"] = {"x-litellm-tags": "agentEnvInstanceId:run-1"}
+    task.write_text(json.dumps(steps))
+
+    result = CliRunner().invoke(cli, ["run", str(bundle)])
+
+    calls = [s for s in endpoint.seen if s.path.endswith("/messages")]
+    assert result.exit_code == 0 and "tasks/install.json v1: passed" in result.output, result.output
+    # The agent adds tags of its own after them, such as the turn's taskId.
+    assert calls and all("agentEnvInstanceId:run-1" in s.headers.get("x-litellm-tags", "").split(",") for s in calls)
+
+
 def test_two_agents_installed_into_one_container_each_keep_their_own_install(state, endpoint):
     """The second install leaves the first agent running: the first is asked after the second is installed."""
     endpoint.respond = tool_then_answer("Bash", {"command": f"cat notes.txt; pwd; {READ_SKILL}"})
@@ -127,7 +146,7 @@ def test_two_agents_installed_into_one_container_each_keep_their_own_install(sta
     result = CliRunner().invoke(cli, ["run", str(_bundle(state / "bundle", "debian", agents=("coder", "helper")))])
 
     seen = (result.output, endpoint.tool_results())
-    assert result.exit_code == 0 and "tasks/install.json v1: passed" in result.output, seen
+    assert result.exit_code == 0 and "tasks/install.json v1: graded, no single headline" in result.output, seen
     assert endpoint.tool_results() == [f"{NOTES}\n/workspace/task_repo\n{SKILL_BODY}"] * 2, seen
 
 

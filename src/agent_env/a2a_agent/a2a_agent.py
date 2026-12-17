@@ -36,7 +36,14 @@ from agent_env.a2a_agent.object_transfer import (
 )
 from agent_env.a2a_agent.staging import transfer_store
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
-from agent_env.providers.sandbox_providers.local_docker.provider import LOCAL_TRUST_ENV, local_grant_trust, start_trusting
+from agent_env.providers.sandbox_providers.deployed import deployed_on
+from agent_env.providers.sandbox_providers.images import note_image, of_artifact
+from agent_env.providers.sandbox_providers.local_docker.provider import (
+    LOCAL_TRUST_ENV,
+    local_grant_trust,
+    remove_local_work_dir,
+    start_trusting,
+)
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
     Accepts,
@@ -95,6 +102,42 @@ def _holds(store: A2AAgentStore, agent_id: str) -> bool:
     except NotFoundError:
         return False
     return True
+
+
+# How long a cancelled deploy or close still waits for its sandbox's creation or teardown before giving up on it.
+CANCELLED_WAIT_SECONDS = 120.0
+# The creations and teardowns a cancelled deploy or close gave up waiting for, held until they finish: the event loop
+# keeps only weak references to tasks.
+_LATE: set[asyncio.Future] = set()
+
+
+def _keep(task: asyncio.Future) -> asyncio.Future:
+    _LATE.add(task)
+    task.add_done_callback(_LATE.discard)
+    return task
+
+
+def _end_late(creating: asyncio.Future) -> None:
+    """Tear down the sandbox a creation a cancelled deploy gave up waiting for made, once it made one."""
+    if not creating.cancelled() and creating.exception() is None:
+        _keep(asyncio.ensure_future(A2AAgent._end(creating.result())))
+
+
+async def _through_cancels(task: asyncio.Future, *, cancelled: bool = False) -> bool:
+    """Wait for ``task`` to finish even as the caller is cancelled, as often as it is, but no longer than
+    ``CANCELLED_WAIT_SECONDS`` after the first cancel, so a hung creation or teardown can't make the caller uncancellable;
+    whether it was cancelled. ``cancelled``: it already was, so the wait is bounded from now. ``task`` goes on either
+    way."""
+    loop = asyncio.get_running_loop()
+    deadline: float | None = loop.time() + CANCELLED_WAIT_SECONDS if cancelled else None
+    while not task.done():
+        if deadline is not None and loop.time() >= deadline:
+            break
+        try:
+            await asyncio.wait([task], timeout=None if deadline is None else deadline - loop.time())
+        except asyncio.CancelledError:
+            deadline = deadline if deadline is not None else loop.time() + CANCELLED_WAIT_SECONDS
+    return deadline is not None
 
 
 @dataclass
@@ -566,7 +609,11 @@ class A2AAgent:
         network_policy: NetworkPolicy | None = None,
         *,
         attribution: Optional[Attribution] = None,
+        credentials: bool = True,
     ) -> DeployedA2AAgent:
+        """Deploy the agent on a sandbox of its own, or on ``sandbox``. ``credentials`` False gives it no model
+        endpoint, key or headers and no shared store credentials, whatever its metadata or env say, as a conversion
+        through its adapter needs (``offline``)."""
         from agent_env.providers.sandbox_providers.sandbox_provider import (
             build_sandbox_provider,
             get_agent_sandbox_provider,
@@ -580,11 +627,11 @@ class A2AAgent:
         provider = None if sandbox is not None else (
             build_sandbox_provider(sandbox_type) if sandbox_type else get_agent_sandbox_provider()
         )
-        resolved_env = self._with_model_credentials(env_vars or {}, config)
+        resolved_env = self._with_model_credentials(env_vars or {}, config, credentials=credentials)
         if "LITELLM_BASE_URL" in resolved_env:
             resolved_env["LITELLM_BASE_URL"] = (provider or sandbox).url_from_sandbox(resolved_env["LITELLM_BASE_URL"])
 
-        merged_env = await asyncio.to_thread(self._build_merged_env, resolved_env, a2a_port)
+        merged_env = await asyncio.to_thread(self._build_merged_env, resolved_env, a2a_port, credentials=credentials)
         # Last, so no caller's env var stands in for it: the agent's extension routes take it from here on.
         control_token = new_control_token()
         merged_env[CONTROL_TOKEN_ENV] = control_token
@@ -603,12 +650,26 @@ class A2AAgent:
             if provider is not None:
                 logger.info(f"Provisioning sandbox for A2A agent '{self.id}' via {type(provider).__name__}...")
                 await provider.prepare_image(self.docker_image_artifact, attribution=attribution)
-                self._sandbox = await provider.create_sandbox(
+                creating = asyncio.ensure_future(provider.create_sandbox(
                     image_name=image_name, port=a2a_port, env=merged_env,
                     cpu=cpu, memory=memory, disk_size_gb=disk_size_gb, timeout=ttl_seconds,
                     attribution=attribution,
                     network_policy=network_policy,
-                )
+                ))
+                try:
+                    self._sandbox = await asyncio.shield(creating)
+                except asyncio.CancelledError:
+                    # A container whose start is in flight outlives a cancel that doesn't wait for it, and its
+                    # sandbox's teardown can't find it yet: wait for it, so the close below ends what it made.
+                    await _through_cancels(creating, cancelled=True)
+                    if not creating.done():
+                        logger.warning(f"Agent {self.id!r}'s sandbox was still being created "
+                                       f"{CANCELLED_WAIT_SECONDS:g}s after the deploy was cancelled; it's torn down "
+                                       "once it's made, unless this process ends first")
+                        _keep(creating).add_done_callback(_end_late)
+                    elif not creating.cancelled() and creating.exception() is None:
+                        self._sandbox = creating.result()
+                    raise
                 self._owns_sandbox = True
                 logger.info(f"Sandbox created: {self._sandbox.sandbox_id} (mode={self._sandbox.mode})")
                 if problem := provider.sandbox_problem(self._sandbox, image):
@@ -641,6 +702,8 @@ class A2AAgent:
 
             logger.info("Waiting for agent card...")
             agent_card = await self._wait_for_agent_card(a2a_url)
+            # Before its instance is saved, so a cancel during the lookup closes the sandbox and saves nothing.
+            await note_image(self._sandbox, "agent", of_artifact(image))
 
             deployed = DeployedA2AAgent(
                 agent_id=self.id, agent_version=self.version,
@@ -652,6 +715,8 @@ class A2AAgent:
             from agent_env.a2a_agent.store import get_a2a_agent_instance_store
             deployed = get_a2a_agent_instance_store().create_instance(deployed, ttl_seconds)
             logger.info(f"A2A agent '{self.id}' deployed at {a2a_url} (instance={deployed.instance_id})")
+            if self._owns_sandbox:
+                deployed_on("agent", self.id, self._sandbox.sandbox_id, self._sandbox.type)
             return deployed
         except BaseException:  # a cancelled deploy closes its sandbox too
             await self.close()
@@ -679,12 +744,12 @@ class A2AAgent:
         except ConfigError:
             return None
 
-    def _with_model_credentials(self, env_vars: dict[str, str], config) -> dict[str, str]:
+    def _with_model_credentials(self, env_vars: dict[str, str], config, *, credentials: bool = True) -> dict[str, str]:
         """``env_vars`` with the model endpoint, key and headers each taken from config when neither they nor
         ``default_env_vars`` set it; for an agent that takes no credentials, with none of them, whatever set them. The
         configured key goes only with the configured endpoint: an agent sent elsewhere with no key of its own is
         refused before anything starts."""
-        if not self.metadata.get(TAKES_CREDENTIALS, True):
+        if not credentials or not self.metadata.get(TAKES_CREDENTIALS, True):
             return {name: value for name, value in env_vars.items() if name not in MODEL_CREDENTIALS_ENV}
         resolved_env = dict(env_vars)
         if "LITELLM_API_KEY" not in resolved_env and "LITELLM_API_KEY" not in self.default_env_vars:
@@ -701,12 +766,16 @@ class A2AAgent:
                 resolved_env[MODEL_HEADERS_ENV] = json.dumps(headers)
         return resolved_env
 
-    def _build_merged_env(self, resolved_env: dict[str, str], a2a_port: int) -> dict[str, str]:
+    def _build_merged_env(self, resolved_env: dict[str, str], a2a_port: int, *,
+                          credentials: bool = True) -> dict[str, str]:
         merged_env = dict(self.default_env_vars)
         merged_env.update(resolved_env)
         merged_env["A2A_PORT"] = str(a2a_port)
+        if not credentials:
+            # The agent's own defaults may name a model endpoint too.
+            merged_env = {name: value for name, value in merged_env.items() if name not in MODEL_CREDENTIALS_ENV}
         shared = get_config().get_object_store().shared_credentials_env()
-        if self.metadata.get(TAKES_CREDENTIALS, True) and shared.keys().isdisjoint(merged_env):
+        if credentials and self.metadata.get(TAKES_CREDENTIALS, True) and shared.keys().isdisjoint(merged_env):
             merged_env.update(shared)
 
         merged_env.update(all_sandbox_container_env())
@@ -716,12 +785,37 @@ class A2AAgent:
         return merged_env
 
     async def close(self) -> None:
-        if self._sandbox is not None and self._owns_sandbox:
-            try:
-                await self._sandbox.terminate()
-            except Exception as e:
-                logger.warning(f"Error terminating sandbox: {e}")
+        """Terminate the sandbox this agent deployed itself on, and remove its work folder when it ran on this machine:
+        no run's teardown records it. A sandbox that won't terminate keeps its folder, so its teardown can be retried.
+        A close that is cancelled finishes tearing down first, however often it's cancelled, for up to
+        ``CANCELLED_WAIT_SECONDS``, and is cancelled after: a teardown stopped halfway would leave the sandbox running
+        with nothing left to end it."""
+        sandbox = self._sandbox
         self._sandbox = None
+        if sandbox is None or not self._owns_sandbox:
+            return
+        ending = asyncio.ensure_future(self._end(sandbox))
+        if await _through_cancels(ending):
+            if not ending.done():
+                logger.warning(f"Sandbox {sandbox.sandbox_id} ({sandbox.type}) was still being torn down "
+                               f"{CANCELLED_WAIT_SECONDS:g}s after its close was cancelled; the teardown goes on, "
+                               "unless this process ends first")
+                _keep(ending)
+            raise asyncio.CancelledError
+        ending.result()
+
+    @staticmethod
+    async def _end(sandbox: "Sandbox") -> None:
+        try:
+            await sandbox.terminate()
+        except Exception as e:
+            logger.warning(f"Error terminating sandbox: {e}")
+            return
+        if sandbox.ON_THIS_MACHINE:
+            try:
+                await asyncio.to_thread(remove_local_work_dir, sandbox.sandbox_id)
+            except OSError as e:
+                logger.warning(f"Sandbox {sandbox.sandbox_id}'s work folder was not removed: {e}")
 
     async def _run_container(self, image_name: str, a2a_port: int, merged_env: dict[str, str], enable_docker: bool = False) -> None:
         # On a local VM sandbox the container runs on this host, so it is given the local CA as the provider's are.

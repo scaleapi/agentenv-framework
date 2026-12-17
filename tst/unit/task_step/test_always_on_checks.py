@@ -1,5 +1,5 @@
 """The always_on step lets the agent wake itself: scheduled checks are on by default when a run spans more than one
-day of the task's time, at least PT3H apart, and the agent is told it can schedule them."""
+day of the task's time, at least PT1H apart, and the agent is told it can schedule them."""
 
 from __future__ import annotations
 
@@ -23,12 +23,12 @@ async def test_a_multi_day_run_gives_the_agent_checks_through_a_deny_all_and_say
     ctx = await rig.run(rig.step(end_time="P5D"))
 
     during = rig.during[0]
-    assert during["check_roles"] == ("default",) and during["min_interval"] == "PT3H"
+    assert during["check_roles"] == ("default",) and during["min_interval"] == "PT1H"
     assert CHECK_TOOLS <= during["tools"]
     assert ao.CHECKS_RULE in rig.sent[0][0]
     assert rig.gw._notifications.roles == () and not CHECK_TOOLS & await rig.tools()  # off again after the run
     assert rig.record(ctx)["settings"]["scheduled_checks"] == {
-        "on": True, "envs": [{"env_id": "world", "set_by": "step", "min_interval": "PT3H", "max_active": 10}]}
+        "on": True, "envs": [{"env_id": "world", "set_by": "step", "min_interval": "PT1H", "max_active": 10}]}
 
 
 @pytest.mark.asyncio
@@ -38,10 +38,10 @@ async def test_checks_closer_than_the_minimum_gap_are_refused(monkeypatch, tmp_p
     def agent(n, texts, rig):
         if n == 1:
             try:
-                rig.gw._notifications.schedule("sync stock", every="PT1H", to="default")
+                rig.gw._notifications.schedule("sync stock", every="PT30M", to="default")
             except NotificationError as e:
                 refused.append(str(e))
-            rig.gw._notifications.schedule("sync stock", every="PT3H", to="default")
+            rig.gw._notifications.schedule("sync stock", every="PT1H", to="default")
         rig.quiet()
         return ""
 
@@ -50,7 +50,7 @@ async def test_checks_closer_than_the_minimum_gap_are_refused(monkeypatch, tmp_p
     await rig.run(rig.step(end_time="P1D"))
 
     [why] = refused
-    assert "at least PT3H" in why
+    assert "at least PT1H" in why
 
 
 @pytest.mark.asyncio

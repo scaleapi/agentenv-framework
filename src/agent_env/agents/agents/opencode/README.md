@@ -8,8 +8,9 @@ context: the protocol package comes from PyPI (`requirements.txt`), Node is pinn
 Each task runs `opencode run --format json` once in `/app`. A context's first task starts an OpenCode session, and each
 later task resumes it with `-s <session_id>`; each context keeps its sessions in a data directory of its own, under
 `$HOME/sessions/`. Text parts are the prompt, and file parts are written under `/app/inputs/<task>/` and attached with
-`--file`; a PDF goes as its pages' PNGs, rendered with `pdftoppm` where it is installed. Turns of different contexts run
-at once, as many as memory fits at about 900 MB each past the first 1 GB (`OPENCODE_MAX_CONCURRENT_TURNS` sets the
+`--file`; a PDF goes as its pages' PNGs, rendered with `pdftoppm` where it is installed. The task's answer is the text
+of the last model response that wrote any, as Codex and Claude Code answer, not what the steps before it said along
+the way. Turns of different contexts run at once, as many as memory fits at about 900 MB each past the first 1 GB (`OPENCODE_MAX_CONCURRENT_TURNS` sets the
 number), and a context's turns one at a time.
 
 The CLI retries a model request that fails, but not a stream the endpoint breaks after it started: an error chunk,
@@ -41,6 +42,10 @@ disk:
   `input_tokens` counting the cache; a call answered without usage is counted in `unreported_calls`, and a refused one
   counts nothing.
 - the model: the task's, else `OPENCODE_MODEL`, else `anthropic/claude-sonnet-5-5`;
+- the model's input: `OPENCODE_INPUT_MODALITIES` (comma-separated, from `text`, `image`, `pdf`, `audio`, `video`;
+  `text` always among them), else `text` alone for a text-only model (`amazon.ergo-*`), else `text,image`. The CLI
+  gives a model that doesn't declare `image` the text `ERROR: Cannot read image` in place of an image, from an
+  attachment or a tool result, so an endpoint that refuses image input never gets one;
 - every registered MCP server, the task's `peer_agents` tools included, as a remote server. Its `AgentEnv-Role` header
   is the role its registration names, unless the task has a role of its own. The CLI reaches them through a relay of
   the task's own on loopback, which passes every request and answer on as it is but for a tool result's embedded file

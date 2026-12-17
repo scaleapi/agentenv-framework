@@ -12,17 +12,20 @@ import pytest
 from agent_env.eval.lock import RoleModel
 from agent_env.task.drift import NOT_COMPARED, ROWS, Drift, Records, compare
 from agent_env.task.run_records import (
+    ImageRecord,
     InstalledPlugin,
     ReadRecord,
     RunIntent,
     RunLock,
     RunRuntime,
+    SandboxRecord,
     Stage,
     VerifierRecord,
 )
 from agent_env.task.store import TaskInstance
 
-RECORD_CLASSES = (RunRuntime, InstalledPlugin, RunLock, RunIntent, RoleModel, VerifierRecord, ReadRecord)
+RECORD_CLASSES = (RunRuntime, InstalledPlugin, RunLock, RunIntent, RoleModel, VerifierRecord, ReadRecord,
+                  SandboxRecord, ImageRecord)
 HARD, SOFT, NEVER = Drift.HARD, Drift.SOFT, Drift.NEVER
 
 
@@ -31,7 +34,9 @@ def _records(instance_id="first", epoch=0) -> Records:
     runtime = RunRuntime(attempt_epoch=epoch,
                          packages={"agentenv-framework": "1.0", "agentenv-framework-protocol": "1.0"},
                          python="3.12.4", plugins={"acme-steps": InstalledPlugin("1.2.0", "index")},
-                         config_selected_by="discovered", types={"task_steps": {"grade": "acme-steps"}},
+                         config_selected_by="discovered",
+                         types={"task_steps": {"grade": "acme-steps"},
+                                "sandbox_providers": {"local": "agentenv-framework"}},
                          stage=Stage.FINISHED)
     intent = RunIntent(task_id="t", task_version=1, content_hash="sha256:c", steps_hash="sha256:s",
                        trajectory_formats=["atif/1"], pins={"env": {"office": 1}},
@@ -39,7 +44,7 @@ def _records(instance_id="first", epoch=0) -> Records:
                               "judge": RoleModel("j", "config_role", "models.example")},
                        overrides={"judge_model": "j", "judge_samples": 1, "agent_sandbox": "local",
                                   "step_params": {"score": {"threshold": 0.5}}},
-                       result_rules_version=1)
+                       result_rules_version=1, sandbox_defaults={"default": "local", "agent_default": "local"})
     verifiers = {"score": VerifierRecord("grade", "acme-steps", "1.2.0",
                                          {"threshold": 0.5, "overridden": [], "judge_sandbox_type": "local"},
                                          {"threshold": 0.5, "model": "j", "overridden": [],
@@ -51,8 +56,13 @@ def _records(instance_id="first", epoch=0) -> Records:
              ReadRecord("agent", "solver", 2, "a2a_agent", latest=True),
              ReadRecord("artifact", "solver-image", 1, "docker_image", image_identity="registry:sha256:h1"),
              ReadRecord("artifact", "macos-15", 1, "computer")]
+    sandboxes = [SandboxRecord("env", "office", f"{instance_id}-1", "local",
+                               (ImageRecord("gateway", "gw:v1", "sha256:g", "docker", "source:sha256:gw"),
+                                ImageRecord("email", "mail:v1", "sha256:e", "docker", "source:sha256:x"))),
+                 SandboxRecord("agent", "solver", f"{instance_id}-2", "local",
+                               (ImageRecord("agent", "solver:v1", "sha256:s", "docker", "registry:sha256:h1"),))]
     return Records(instance_id, runtime, RunLock(epoch, intent, verifiers, reads, steps_run=["deploy", "score"],
-                                                 completed=True, stage=Stage.FINISHED))
+                                                 completed=True, sandboxes=sandboxes, stage=Stage.FINISHED))
 
 
 def _changed(change: Callable[[Records], None]) -> Records:
@@ -66,8 +76,9 @@ def _read(records: Records, entity_id: str, **fields) -> None:
 
 
 def _unfinished(records: Records) -> None:
-    """As a killed attempt leaves its records: started, its reads not recorded."""
+    """As a killed attempt leaves its records: started, its reads and sandboxes not recorded."""
     records.lock.reads, records.lock.steps_run, records.lock.completed = None, None, None
+    records.lock.sandboxes = None
     records.lock.stage = records.runtime.stage = Stage.STARTED
 
 
@@ -156,6 +167,12 @@ CASES = (
     Case("type's package", lambda r: r.runtime.types["task_steps"].update(grade="acme-grades"),
          ("task_steps", "grade"), SOFT),
     Case("config found by", _set("runtime.config_selected_by", "environment"), (), NEVER),
+    Case("sandbox default", _set("lock.intent.sandbox_defaults.default", "modal,local"), ("default",), SOFT),
+    Case("sandboxes ran on", lambda r: r.lock.sandboxes.__setitem__(1, replace(r.lock.sandboxes[1], type="modal")),
+         ("agent", "solver"), NEVER),
+    Case("images ran", lambda r: r.lock.sandboxes.__setitem__(1, replace(
+        r.lock.sandboxes[1], images=(ImageRecord("agent", "solver:v1", "sha256:rebuilt", "docker", "registry:sha256:h1"),))),
+         ("agent", "solver", "agent"), NEVER),
 )
 
 
@@ -439,7 +456,7 @@ def test_a_verifier_one_attempt_didnt_grade_is_compared_by_its_starting_settings
 def test_an_attempt_that_didnt_finish_is_compared_without_its_reads_and_the_types_beyond_its_steps():
     """As a killed run leaves it: started records, its step types alone and no reads."""
     def change(records):
-        records.lock.reads = None
+        records.lock.reads = records.lock.sandboxes = None
         records.lock.stage = records.runtime.stage = Stage.STARTED
         records.runtime.types = {"task_steps": dict(records.runtime.types["task_steps"])}
     first = _records()
@@ -448,8 +465,207 @@ def test_an_attempt_that_didnt_finish_is_compared_without_its_reads_and_the_type
     comparison = compare(first, _changed(change))
 
     assert comparison.differences == []
-    assert comparison.not_compared == ["attempt 0 of second didn't finish, so what it read and the types it used "
-                                       "beyond its steps' aren't recorded"]
+    assert comparison.not_compared == ["attempt 0 of second didn't finish, so what it read, the sandboxes it ran on "
+                                       "and the types it used beyond its steps' aren't recorded"]
+
+
+def test_a_fallback_that_served_on_another_link_is_where_it_ran_never_drift():
+    """Both attempts' config asks for modal,local; the second's agent deploy fell back to local: where it ran and the
+    provider only one used are listed, and they ran the same thing."""
+    def change(records):
+        records.lock.sandboxes[1] = replace(records.lock.sandboxes[1], type="modal")
+        records.runtime.types["sandbox_providers"]["modal"] = "agentenv-framework"
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.key, d.old, d.new, d.drift) for d in comparison.differences] == [
+        ("type's package", ("sandbox_providers", "modal"), None, "agentenv-framework", NEVER),
+        ("sandboxes ran on", ("agent", "solver"), ("local",), ("modal",), NEVER)]
+    assert comparison.like_for_like and comparison.not_compared == []
+
+
+def test_a_provider_the_config_asks_for_instead_warns_where_a_fallback_doesnt():
+    """The second attempt's config asks for modal, which served: what it asked for is soft, where it ran never."""
+    def change(records):
+        records.lock.intent.sandbox_defaults["default"] = "modal"
+        records.runtime.types["sandbox_providers"] = {"modal": "agentenv-framework"}
+        records.lock.sandboxes[:] = [replace(s, type="modal") for s in records.lock.sandboxes]
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.key, d.drift) for d in comparison.differences] == [
+        ("type's package", ("sandbox_providers", "local"), NEVER), ("type's package", ("sandbox_providers", "modal"), NEVER),
+        ("sandbox default", ("default",), SOFT), ("sandboxes ran on", ("agent", "solver"), NEVER),
+        ("sandboxes ran on", ("env", "office"), NEVER)]
+    assert comparison.like_for_like
+
+
+def test_against_an_attempt_recorded_before_the_config_asked_for_anything_a_provider_only_one_used_is_soft():
+    """The only sign left that the config asked for another provider, before and after an upgrade."""
+    def change(records):
+        records.runtime.types["sandbox_providers"] = {"modal": "agentenv-framework"}
+        records.lock.sandboxes[:] = [replace(s, type="modal") for s in records.lock.sandboxes]
+    older = _records()
+    older.lock.intent.sandbox_defaults, older.lock.sandboxes = None, None
+
+    comparison = compare(older, _changed(change))
+
+    assert [(d.key, d.drift) for d in comparison.differences] == [
+        (("sandbox_providers", "local"), SOFT), (("sandbox_providers", "modal"), SOFT)]
+    assert comparison.not_compared == ["attempt 0 of first was recorded before runs recorded the sandbox providers "
+                                       "their config asks for and the sandboxes they ran on"]
+
+
+def test_a_sandbox_providers_package_both_used_is_soft_and_one_only_one_used_is_never_whatever_steps_they_ran():
+    def change(records):
+        records.lock.completed = False
+        records.runtime.types["sandbox_providers"] = {"local": "acme-sandboxes", "e2b": "agentenv-framework"}
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.key, d.drift) for d in comparison.differences] == [
+        ("completed its steps", (), NEVER), ("type's package", ("sandbox_providers", "e2b"), NEVER),
+        ("type's package", ("sandbox_providers", "local"), SOFT)]
+    assert comparison.not_compared == []
+
+
+def test_a_type_only_one_attempt_used_is_a_difference_though_neither_can_name_its_package():
+    """A provider configuration registers comes from no installed package, which its records keep as None."""
+    def change(records):
+        records.runtime.types["sandbox_providers"]["kitflaky"] = None
+        records.runtime.types["envs"] = {"office": None}
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.key, d.old, d.new, d.drift) for d in comparison.differences] == [
+        (("envs", "office"), None, "unknown", SOFT), (("sandbox_providers", "kitflaky"), None, "unknown", NEVER)]
+
+
+def test_a_sandbox_a_retry_rolled_back_is_compared_by_its_kind_as_its_record_names_no_deployment():
+    def change(records):
+        records.lock.sandboxes.append(SandboxRecord("env", None, "gone", "modal"))
+
+    [difference] = compare(_records(), _changed(change)).differences
+
+    assert (difference.row, difference.key, difference.old, difference.new, difference.drift) == (
+        "sandboxes ran on", ("env", "rolled back"), None, ("modal",), NEVER)
+
+
+def test_an_image_built_again_from_an_unchanged_context_ran_the_same_thing():
+    """Its artifact's identity, the context's hash, holds, so the new digest is evidence only."""
+    def change(records):
+        records.lock.sandboxes[1] = replace(records.lock.sandboxes[1], images=(
+            ImageRecord("agent", "solver:v1", "sha256:rebuilt", "docker", "registry:sha256:h1"),))
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.key, d.old, d.new, d.drift) for d in comparison.differences] == [
+        ("images ran", ("agent", "solver", "agent"), ("sha256:s",), ("sha256:rebuilt",), NEVER)]
+    assert comparison.like_for_like
+
+
+def test_an_attempt_recorded_before_images_were_isnt_compared_on_them_and_says_so():
+    def change(records):
+        records.lock.sandboxes[:] = [replace(s, images=None) for s in records.lock.sandboxes]
+
+    comparison = compare(_records(), _changed(change))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == [
+        "attempt 0 of second was recorded before runs recorded the images their sandboxes ran"]
+
+
+def test_a_resume_isnt_compared_on_the_images_of_what_the_attempt_it_resumed_deployed():
+    """A resume lists the earlier attempt's sandboxes, but notes images only for what it deploys itself."""
+    def change(records):
+        records.lock.sandboxes[0] = replace(records.lock.sandboxes[0], images=())
+
+    comparison = compare(_records(), _changed(change))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == [
+        "images ran of env office email, env office gateway: attempt 0 of second noted no image on a sandbox of that "
+        "deployment, as a resume doesn't on what the attempt it resumed deployed, nor a deploy path that notes none"]
+
+
+def _ran(reference: str, digest: str, source: str = "docker", identity: str | None = None):
+    def change(records):
+        records.lock.sandboxes.append(SandboxRecord("sandbox", "box", f"{records.instance_id}-3", "local",
+                                                    (ImageRecord("box", reference, digest, source, identity),)))
+    return change
+
+
+@pytest.mark.parametrize("first, second, drift", [
+    (("python:3.12", "sha256:a"), ("python:3.12", "sha256:b"), SOFT),
+    (("box@sha256:p", "sha256:a"), ("box@sha256:p", "sha256:b"), NEVER),
+    (("box:v1", "sha256:a", "docker", "source:sha256:c"), ("box:v1", "sha256:b", "docker", "source:sha256:c"), NEVER),
+    (("box:v1", "sha256:a", "docker", "source:sha256:c"), ("box:v1", "sha256:b", "docker", "source:sha256:d"), SOFT),
+], ids=["a tag that moved", "a pinned reference", "the same identity", "another identity"])
+def test_a_digest_change_is_never_drift_only_where_an_identity_or_pin_fixes_what_ran_in_both(first, second, drift):
+    comparison = compare(_changed(_ran(*first)), _changed(_ran(*second)))
+
+    [difference] = comparison.differences
+    assert (difference.row, difference.key, difference.drift) == ("images ran", ("sandbox", "box", "box"), drift)
+
+
+@pytest.mark.parametrize("other", [("box:v1", "im-1", "modal"), ("box:v1", "sha256:b", "docker-containerd")],
+                         ids=["a provider's own id", "the containerd image store's"])
+def test_digests_from_different_sources_arent_compared(other):
+    """A Docker daemon's id, Modal's and a containerd store's name the same image differently; a failed lookup none."""
+    comparison = compare(_changed(_ran("box:v1", "sha256:a")), _changed(_ran(*other)))
+
+    assert comparison.differences == []
+    assert comparison.not_compared == [
+        "images ran of sandbox box box: the attempts name its digest from different sources (a Docker daemon's id from "
+        "one image store or the other, a pinned reference's digest, a container provider's id, or none), which don't "
+        "compare"]
+
+
+def test_how_many_sandboxes_ran_an_image_is_the_sandboxes_rows_to_report_and_a_rolled_back_ones_too():
+    """A judge's agent runs once a sample, and a retry rolls back as many deployments as failed."""
+    def more(records):
+        image = records.lock.sandboxes[1].images[0]
+        records.lock.sandboxes.append(SandboxRecord("agent", "solver", "again", "local", (image,)))
+        records.lock.sandboxes.append(SandboxRecord("agent", None, "rolled", "local", (replace(image, digest="sha256:x"),)))
+
+    comparison = compare(_records(), _changed(more))
+
+    assert [(d.row, d.key, d.drift) for d in comparison.differences] == [
+        ("sandboxes ran on", ("agent", "rolled back"), NEVER), ("sandboxes ran on", ("agent", "solver"), NEVER)]
+
+
+def test_a_container_only_one_attempt_ran_in_a_deployment_both_ran_is_never_drift():
+    """What added it, an env's version or the steps, is another row's to report."""
+    def more(records):
+        office = records.lock.sandboxes[0]
+        records.lock.sandboxes[0] = replace(office, images=(*office.images, ImageRecord("pgweb", "pgweb:v1", "sha256:p")))
+
+    [difference] = compare(_records(), _changed(more)).differences
+
+    assert (difference.row, difference.key, difference.old, difference.drift) == (
+        "images ran", ("env", "office", "pgweb"), None, NEVER)
+
+
+def test_sandboxes_are_compared_by_where_each_deployment_ran_not_by_their_ids_or_their_order():
+    """Each attempt deploys its sandboxes anew, and a gateway's containers come up in any order."""
+    def change(records):
+        records.lock.sandboxes.append(SandboxRecord("env", "office", "third", "modal_vm"))
+    first = _records()
+    first.lock.sandboxes.insert(0, SandboxRecord("env", "office", "zeroth", "modal_vm"))
+
+    assert compare(first, _changed(change)).differences == []
+
+
+def test_an_attempt_recorded_before_sandboxes_were_is_compared_without_them_and_says_so():
+    def change(records):
+        records.lock.sandboxes, records.lock.intent.sandbox_defaults = None, None
+        records.runtime.types.pop("sandbox_providers")
+
+    comparison = compare(_records(), _changed(change))
+
+    assert [(d.row, d.key, d.drift) for d in comparison.differences] == [
+        ("type's package", ("sandbox_providers", "local"), SOFT)]
+    assert comparison.like_for_like and len(comparison.not_compared) == 1
 
 
 @pytest.mark.parametrize("gap, change, row", [

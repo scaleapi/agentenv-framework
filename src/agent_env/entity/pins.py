@@ -140,6 +140,12 @@ def recording(pins: Optional[dict[str, dict[str, int]]] = None) -> Iterator[Read
         _RECORDING.reset(token)
 
 
+def reads_so_far() -> list[Read]:
+    """The reads the enclosing ``recording`` block has listed so far; [] outside one."""
+    record = _RECORDING.get()
+    return list(record.reads) if record is not None else []
+
+
 def note_read(kind: EntityKind, entity_id: str, asked: Optional[int], entity: Any, *, alias: bool = False) -> None:
     """Add the read of ``entity`` to the block ``recording`` is listing, if any, pinning it there when it was read at
     its latest."""
