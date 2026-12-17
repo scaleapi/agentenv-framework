@@ -63,8 +63,8 @@ def _read_once(body: dict) -> fake_openai.Text | fake_openai.ToolCall:
     has media with a user message carrying that media, so the tool result needn't be the last message."""
     if any(message.get("role") == "tool" for message in body.get("messages") or []):
         return fake_openai.Text("done")
-    names = [tool["function"]["name"] for tool in body.get("tools") or []]
-    return fake_openai.ToolCall(next(name for name in names if name.endswith("read_file")), {})
+    names = [tool["function"]["name"] for tool in body.get("tools") or [] if tool["function"]["name"].endswith("read_file")]
+    return fake_openai.ToolCall(names[0], {}) if names else fake_openai.Text("title")
 
 
 @pytest.mark.parametrize("model, modalities, text_only", [
