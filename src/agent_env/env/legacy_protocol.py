@@ -325,8 +325,7 @@ async def reset_via_mcp_tool(
             async with _mcp_session(mcp_url) as session:
                 reset_tool_name = f"{environment_name}_reset"
                 result = await session.call_tool(reset_tool_name, arguments)
-                result_text = "".join(c.text for c in result.content if hasattr(c, "text"))
-                logger.info(f"load_environment_artifact: {reset_tool_name} returned: {result_text}")
+                logger.info("load_environment_artifact: %s returned (isError=%s)", reset_tool_name, result.isError)
                 reset_done = True
         except BaseExceptionGroup as eg:
             if reset_done:

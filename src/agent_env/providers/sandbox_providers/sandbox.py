@@ -872,8 +872,9 @@ async def _pull_published(sandbox: VmSandbox, artifact, *, docker: str = "docker
 
 async def _pull_slot_image(sandbox: VmSandbox, artifact, docker: str, tag: str) -> None:
     """Pull ``artifact``'s image with ``docker`` and tag it ``tag`` from its digest, never from a tag another slot's
-    load could have moved meanwhile: the digest it records, or, for one that records none, the one the pull reports."""
-    if artifact.image_digest:
+    load could have moved meanwhile: the digest it records or its name pins, or, for one with neither, the one the pull
+    reports."""
+    if artifact.image_digest or "@" in artifact.image_name:
         await _pull_published(sandbox, artifact, docker=docker, tag=tag)
         return
     output = await _pull(sandbox, artifact.image_name, docker=docker)

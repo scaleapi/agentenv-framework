@@ -207,6 +207,18 @@ async def test_an_unpinned_image_is_tagged_from_the_digest_its_pull_reports(tmp_
                                 tags["public.ecr.aws/docker/library/postgres:16"]]
 
 
+@pytest.mark.asyncio
+async def test_an_image_whose_name_pins_its_digest_is_tagged_from_that_name(tmp_path, registry):
+    box = _BoxOnThisMachine(tmp_path)
+    pinned = f"registry.example/team/app:v1@sha256:{'0' * 64}"
+
+    tags = await box.load_slot_images([DockerImageArtifact(id="p", description="", image_name=pinned)])
+
+    pull, tag = box.docker_calls()[-2:]
+    assert pull.endswith(f"pull {pinned}")
+    assert tag.split()[-2:] == [pinned, tags[pinned]]
+
+
 def test_a_slots_compose_runs_each_image_from_its_loads_tag_and_refuses_one_it_didnt_load():
     compose = yaml.safe_dump({"services": {"gateway": {"image": "env-gateway"}, "slack": {"image": "mcp-slack"}}})
 
