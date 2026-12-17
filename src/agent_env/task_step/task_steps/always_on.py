@@ -204,7 +204,7 @@ MESSAGE_RULES = ("The user never sees your normal replies. The only way to reach
 QUIET_RULE = "If nothing is worth saying, call stay_quiet."
 CHECKS_RULE = ("You only run when something wakes you. To do something at a later time, schedule a check with "
                "schedule_check: you'll be woken then with your note.")
-CHECK_MIN_INTERVAL = "PT3H"
+CHECK_MIN_INTERVAL = "PT1H"  # the closest gap assistants with scheduled tasks allow; a task can set its own
 EMPTY_REPLIES = frozenset({"(The assistant's reply was empty.)"})  # a harness's stand-in for an empty final reply
 # The hub runs a step as one job of at most this long, retrying one that runs over; the step keeps this much of it spare.
 JOB_LIMIT_SECONDS = 8 * 3600
