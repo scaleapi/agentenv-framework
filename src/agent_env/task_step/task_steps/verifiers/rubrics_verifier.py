@@ -34,6 +34,7 @@ from agent_env.task_step.context import (
     TaskStepContext,
     VerifierNotPassingError,
     context_path_segments,
+    credential_key,
     dual_keyed,
 )
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import (
@@ -220,24 +221,46 @@ def _bulk_verdicts_correction(eval_prompt: str, bulk: dict) -> str:
         "turn. Do not assign verdicts with a script, a loop or a default for the criteria you did not check."
     )
 CONTEXT_FACT_MAX_CHARS = 600                    # longer rendered values are cut and end in "…"
-CONTEXT_FACT_NOT_AVAILABLE = "(not available)"  # rendered for a path that does not resolve
+CONTEXT_FACT_NOT_AVAILABLE = "(not available)"  # rendered for a path that does not resolve or that a judge isn't shown
+# Top-level metadata a judge isn't shown: the run's raw input, into which a runner may write the decrypted model key.
+_WITHHELD_METADATA = frozenset({"user_overrides"})
 _MISSING = object()
 
 
-def _lookup_dotted_path(metadata: dict, path: str) -> object:
-    node, segments = metadata, context_path_segments(path)
-    if segments is None:
-        return _MISSING
+def _withheld_segment(segments: list[str]) -> Optional[str]:
+    """The first segment of a path into metadata that a judge isn't shown, or None."""
+    if segments and segments[0] in _WITHHELD_METADATA:
+        return segments[0]
+    return next((segment for segment in segments if credential_key(segment)), None)
+
+
+def _lookup(metadata: dict, segments: list[str]) -> object:
+    node = metadata
     for segment in segments:
         if isinstance(node, dict):
             if segment not in node:
                 return _MISSING
             node = node[segment]
-        elif isinstance(node, list) and segment.isdigit() and int(segment) < len(node):
+        elif isinstance(node, list) and segment.isascii() and segment.isdigit() and int(segment) < len(node):
             node = node[int(segment)]
         else:
             return _MISSING
     return node
+
+
+def _without_credentials(value: object, dropped: set[str]) -> object:
+    """``value`` without the entries ``credential_key`` names, at any depth; their names go into ``dropped``."""
+    if isinstance(value, dict):
+        kept = {}
+        for key, item in value.items():
+            if credential_key(key):
+                dropped.add(str(key))
+            else:
+                kept[key] = _without_credentials(item, dropped)
+        return kept
+    if isinstance(value, list):
+        return [_without_credentials(item, dropped) for item in value]
+    return value
 
 
 def _render_fact(value: object) -> str:
@@ -254,16 +277,27 @@ def _render_fact(value: object) -> str:
 
 def resolve_context_facts(facts: dict[str, str], metadata: dict) -> list[tuple[str, str]]:
     """Resolve ``{label: dotted path}`` against ``metadata`` into ``[(label, rendered value)]``, in order.
-    A path walks dicts by key and lists by index; one that does not resolve renders as
-    ``CONTEXT_FACT_NOT_AVAILABLE`` so the judge sees the fact was requested. Never raises.
+    A path walks dicts by key and lists by ASCII index; one that does not resolve renders as
+    ``CONTEXT_FACT_NOT_AVAILABLE`` so the judge sees the fact was requested. A judge sees no credential: a path through
+    one (``credential_key``, or the run's ``user_overrides``) renders as ``CONTEXT_FACT_NOT_AVAILABLE`` and a value
+    holding one renders without it, each with a warning. Never raises.
     A bundle rewrites an id a path names to the one it gives that entity (``TaskStep.context_paths``)."""
     rendered: list[tuple[str, str]] = []
     for label, path in facts.items():
-        value = _lookup_dotted_path(metadata, path)
+        segments = context_path_segments(path)
+        withheld = _withheld_segment(segments) if segments is not None else None
+        if withheld:
+            logger.warning("context_facts_for_judge %r: %s goes through %s, which a judge isn't shown; it renders %s",
+                           label, path, withheld, CONTEXT_FACT_NOT_AVAILABLE)
+        value = _MISSING if segments is None or withheld else _lookup(metadata, segments)
         if value is _MISSING:
             text = CONTEXT_FACT_NOT_AVAILABLE
         else:
-            text = _render_fact(value)
+            dropped: set[str] = set()
+            text = _render_fact(_without_credentials(value, dropped))
+            if dropped:
+                logger.warning("context_facts_for_judge %r: %s holds %s, which a judge isn't shown; it renders without "
+                               "them", label, path, ", ".join(sorted(dropped)))
             if len(text) > CONTEXT_FACT_MAX_CHARS:
                 text = text[:CONTEXT_FACT_MAX_CHARS] + "…"
         rendered.append((label, text))
@@ -931,6 +965,15 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             judge_max_turns=data.get("judge_max_turns"),
             fail_task_when_not_passing=data.get("fail_task_when_not_passing", False),
         )
+
+    def config_warnings(self) -> list[str]:
+        """A context fact whose path goes through an entry a judge isn't shown, so it always renders as unavailable."""
+        warnings = super().config_warnings()
+        for label, path in (self.context_facts_for_judge or {}).items():
+            if withheld := _withheld_segment(context_path_segments(path) or []):
+                warnings.append(f"context_facts_for_judge {label!r}: {path} goes through {withheld}, which a judge "
+                                f"isn't shown, so the judge always sees {CONTEXT_FACT_NOT_AVAILABLE}")
+        return warnings
 
     async def judge_prompt_sections(self, context: TaskStepContext, prompt_response: PromptResponse) -> list[str]:
         """Sections a subclass adds to this run's judge prompt, after the run context: an override point, called once
