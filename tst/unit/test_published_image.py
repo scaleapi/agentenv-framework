@@ -26,7 +26,7 @@ def docker(monkeypatch):
         failed = state["fails"].get(argv[1], "")
         return subprocess.CompletedProcess(argv, 1 if argv[1] in state["fails"] else 0, failed, failed)
 
-    monkeypatch.setattr(published_image.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(published_image, "published_pinned", lambda image: state["served"])
     monkeypatch.setattr(published_image, "read_manifest", lambda ref, auth: {"manifests": [
         {"digest": f"sha256:{'b' * 64}", "platform": {"os": "linux", "architecture": "arm64"}},
@@ -100,14 +100,14 @@ def test_a_build_a_registry_refused_once_is_built_again_after_a_pause(docker, mo
     pauses = []
     monkeypatch.setattr(published_image.time, "sleep", pauses.append)
     docker["served"] = None
-    run = published_image.subprocess.run
+    run = subprocess.run
 
     def refused_once(argv, **kwargs):
         if argv[1] == "build" and not pauses:
             return subprocess.CompletedProcess(argv, 1, "429 Too Many Requests", "")
         return run(argv, **kwargs)
 
-    monkeypatch.setattr(published_image.subprocess, "run", refused_once)
+    monkeypatch.setattr(subprocess, "run", refused_once)
 
     _make()
 
