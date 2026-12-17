@@ -19,7 +19,7 @@ from agent_env.runner.local_runner import LocalRunner
 from agent_env.task.task import Task
 from agent_env.task_step.task_step import TaskStep
 from tst.runner.conformance import child_env
-from tst.unit.eval.engine.helpers import Check, request
+from tst.unit.eval.engine.helpers import Check, FakeRunner, request, task
 
 STARTED_WITHIN_S = 60
 OVERLAP = {"now": 0, "peak": 0}
@@ -114,3 +114,19 @@ def test_a_configured_local_runner_refuses_more_than_its_workers_before_anything
     with pytest.raises(ValueError, match="at most 2 runs at once"):
         drive(request(Task.put(id="tasks/one", steps=[]), max_concurrency=3), LocalRunner(workers=2))
     assert list_eval_instances() == []
+
+
+def test_drive_raises_what_stopped_the_driver_after_releasing_the_instance_interrupted(local_stores, monkeypatch):
+    class RefusesTheSecond(FakeRunner):
+        async def submit(self, task_id, task_version=None, **kwargs):
+            if self.runs:
+                raise RuntimeError("the runner is down")
+            return await super().submit(task_id, task_version, **kwargs)
+
+    monkeypatch.setattr(EvalDriver, "POLL_SECONDS", 0.01)
+    runner = RefusesTheSecond(polls=None)
+    with pytest.raises(RuntimeError, match="the runner is down"):
+        drive(request(task("tasks/a"), task("tasks/b")), runner)
+    [instance] = list_eval_instances()
+    assert (instance.status, instance.driver, runner.cancelled, runner.stopped) == (
+        EvalInstanceStatus.INTERRUPTED, None, ["fake-1"], True)

@@ -48,9 +48,19 @@ def test_a_transient_failure_that_outlasts_every_pause_is_returned_or_raised_wit
     assert any("toomanyrequests" in note for note in raised.value.__notes__)
 
 
-@pytest.mark.parametrize(("args", "stderr"), [(("build", "."), BROKEN), (("logs", "box"), RATE_LIMITED)])
-def test_a_real_failure_or_a_command_that_reaches_no_registry_fails_the_first_time(docker, args, stderr):
+@pytest.mark.parametrize(("args", "stderr"), [(("build", "."), BROKEN), (("logs", "box"), RATE_LIMITED),
+                                             (("run", "--rm", "python", "post.py"), "ConnectionResetError: [Errno 104] "
+                                              "Connection reset by peer")])
+def test_a_real_failure_a_command_that_reaches_no_registry_or_a_containers_own_failure_fails_the_first_time(
+        docker, args, stderr):
     answers, calls, slept = docker
     answers += [(1, stderr)]
     assert docker_cli(*args).returncode == 1
     assert (len(calls), slept) == (1, [])
+
+
+def test_a_run_whose_pull_docker_failed_runs_again(docker):
+    answers, calls, slept = docker
+    answers += [(125, NO_ADDRESS), (0, "")]
+    assert docker_cli("run", "-d", "--name", "box", "registry:2").returncode == 0
+    assert (len(calls), slept) == (2, [RETRY_PAUSES_S[0]])

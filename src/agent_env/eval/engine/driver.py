@@ -31,8 +31,8 @@ from typing import Any, Callable, Mapping, Optional
 from agent_env.config import get_runner
 from agent_env.eval.engine.plan import EvalPlan, EvalRequest, plan_eval
 from agent_env.eval.instance import Attempt, EvalInstanceStatus, Slot, SlotState
-from agent_env.eval.instance_store import (DRIVER_LEASE_SECONDS, DriverLease, LeaseLostError, create_eval_instance,
-                                           new_driver_holder, take_driver)
+from agent_env.eval.instance_store import (DRIVER_LEASE_SECONDS, DriverLease, LeaseLostError, StaleAttemptError,
+                                           create_eval_instance, new_driver_holder, take_driver)
 from agent_env.eval.summary.load import read_summary_inputs
 from agent_env.eval.summary.record import EvalSummary, summarize
 from agent_env.runner.runner import RunHandle, Runner, RunRecord, RunStatus
@@ -98,7 +98,8 @@ def slot_state(result: Optional[Mapping[str, Any]], record: RunRecord) -> SlotSt
 
 class EvalDriver:
     """Drives one planned instance through ``runner``: ``start`` records it and takes its lease, ``run`` submits and
-    follows its attempts to the end and releases it. ``result`` is how it ended, once it has."""
+    follows its attempts to the end and releases it. ``result`` is how it ended, once it has, and ``failure`` what
+    stopped it, when something other than a cancel did."""
 
     POLL_SECONDS = 2.0
     RENEW_SECONDS = DRIVER_LEASE_SECONDS / 4
@@ -108,6 +109,7 @@ class EvalDriver:
         self.on_event = on_event or _log
         self.slots = {slot.id: slot for slot in plan.slots}
         self.result: Optional[EvalRun] = None
+        self.failure: Optional[BaseException] = None
         self._ledgers: dict[str, list[Mapping[str, Any]]] = {}
         self._in_flight: dict[str, _InFlight] = {}
         self._submitted: list[str] = []
@@ -134,12 +136,15 @@ class EvalDriver:
         try:
             await self._submit_and_follow()
             await self._settle()
-        except LeaseLostError:
+            return self._release(EvalInstanceStatus.FINISHED)
+        except LeaseLostError as e:
+            self.failure = e
             raise
-        except (asyncio.CancelledError, Exception):
+        except (asyncio.CancelledError, Exception) as e:
+            if not isinstance(e, asyncio.CancelledError):
+                self.failure = e
             await self._interrupt()
             raise
-        return self._release(EvalInstanceStatus.FINISHED)
 
     async def _submit_and_follow(self) -> None:
         queue, limit = deque(self.plan.slots), self.plan.instance.settings.max_concurrency
@@ -175,6 +180,7 @@ class EvalDriver:
             settling.cancel()
 
     async def _submit(self, slot: Slot) -> None:
+        self._renew_if_due()
         request, task, n = self.plan.request, self.plan.task(slot), len(slot.attempts) + 1
         metadata = {**copy.deepcopy(dict(request.metadata)),
                     "user_overrides": self.plan.resolution.run_overrides(task, request.user_overrides),
@@ -185,20 +191,23 @@ class EvalDriver:
         try:
             handle = await asyncio.shield(submitting)
         except asyncio.CancelledError:
-            self._record(slot, n, await submitting)  # a run submitted as the cancel came is recorded, so it's cancelled
+            # A run submitted as the cancel came is recorded, so the interrupt cancels it; a second cancel stops that.
+            self._record(slot, n, await asyncio.shield(submitting))
             raise
         self._record(slot, n, handle)
 
     def _record(self, slot: Slot, n: int, handle: RunHandle) -> None:
-        self.slots[slot.id] = self._lease.append_attempt(slot.id, Attempt(handle.run_id, handle.instance_id), n=n)
+        """Follow the run, then add it to its slot: a run whose slot write fails is still cancelled and followed."""
         self._in_flight[handle.run_id] = _InFlight(slot.id, handle)
         self._submitted.append(handle.run_id)
+        self.slots[slot.id] = self._lease.append_attempt(slot.id, Attempt(handle.run_id, handle.instance_id), n=n)
         self._event(EventKind.SUBMITTED, slot.id, handle.run_id)
 
     async def _poll(self) -> bool:
         """End the attempt of every run in flight the runner says ended; whether any did."""
         ended = False
         for run_id, flight in list(self._in_flight.items()):
+            self._renew_if_due()
             record = await self.runner.status(run_id)
             if record is not None and record.status.is_terminal:
                 self._end(run_id, flight, record)
@@ -213,10 +222,20 @@ class EvalDriver:
         state = slot_state(result, record)
         if result is None and state is SlotState.UNGRADED:
             result = {"result": str(RunResult.UNGRADED), "cause": UNCLASSIFIED, "error": record.error}
-        self.slots[flight.slot_id] = self._lease.end_attempt(flight.slot_id, run_id, state, result)
+        if self._end_attempt(run_id, flight, state, result):
+            self._event(EventKind.ENDED, flight.slot_id, run_id,
+                        task_bug=state is SlotState.UNGRADED and result.get("cause") == Cause.VERIFIER_FAILED)
+
+    def _end_attempt(self, run_id: str, flight: _InFlight, state: SlotState, result: Optional[dict] = None) -> bool:
+        """End the run's attempt on its slot and stop following it; False for a run its slot never recorded, as when
+        the write that adds it failed."""
         del self._in_flight[run_id]
-        self._event(EventKind.ENDED, flight.slot_id, run_id,
-                    task_bug=state is SlotState.UNGRADED and result.get("cause") == Cause.VERIFIER_FAILED)
+        try:
+            self.slots[flight.slot_id] = self._lease.end_attempt(flight.slot_id, run_id, state, result)
+        except StaleAttemptError:
+            logger.warning("Run %s ended %s, but slot %s never recorded it", run_id, state, flight.slot_id)
+            return False
+        return True
 
     async def _interrupt(self) -> None:
         """Cancel the runs in flight, follow each to its end and release the instance interrupted. A run whose cancel
@@ -229,6 +248,8 @@ class EvalDriver:
                                                                     return_exceptions=True)):
                 if isinstance(cancelled, Exception):
                     logger.warning("Couldn't cancel run %s: %s: %s", run_id, type(cancelled).__name__, cancelled)
+            if asyncio.current_task().cancelling() > 1:
+                raise asyncio.CancelledError  # two cancels came before the driver woke: the second stops the wait
             while self._in_flight:
                 if not await self._poll():
                     await self._wait()
@@ -249,8 +270,7 @@ class EvalDriver:
     def _abandon(self, state: SlotState) -> None:
         """End the attempts still in flight ``state``, with no result, their runs followed no further."""
         for run_id, flight in list(self._in_flight.items()):
-            self.slots[flight.slot_id] = self._lease.end_attempt(flight.slot_id, run_id, state)
-            del self._in_flight[run_id]
+            self._end_attempt(run_id, flight, state)
 
     def _summary(self, status: EvalInstanceStatus) -> EvalSummary:
         """A progress summary from the slots this driver holds and the usage of the attempts that have ended."""
@@ -267,8 +287,12 @@ class EvalDriver:
         return self.result
 
     def _event(self, kind: EventKind, slot_id: Optional[str] = None, run_id: Optional[str] = None, **fields) -> None:
-        self.on_event(EvalEvent(kind, self.instance_id, self.slots.get(slot_id) if slot_id else None, run_id,
-                                **fields))
+        """Hand the caller an event; a caller that fails on it, as one writing to a closed pipe does, stops nothing."""
+        try:
+            self.on_event(EvalEvent(kind, self.instance_id, self.slots.get(slot_id) if slot_id else None, run_id,
+                                    **fields))
+        except Exception as e:
+            logger.warning("Showing the eval's %s event failed: %s: %s", kind, type(e).__name__, e)
 
 
 def drive(request: EvalRequest, runner: Optional[Runner] = None, *,
@@ -282,6 +306,8 @@ def drive(request: EvalRequest, runner: Optional[Runner] = None, *,
     with Interrupts() as interrupts:
         driver.start()
         [outcome] = interrupts.run(interrupts.gather([_owning(driver)], lambda count: None))
+    if driver.failure is not None:
+        raise driver.failure
     if not outcome.cancelled() and outcome.exception() is not None:
         raise outcome.exception()
     return dataclasses.replace(driver.result, signum=interrupts.signum)

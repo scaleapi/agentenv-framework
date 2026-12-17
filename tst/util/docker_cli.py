@@ -1,7 +1,8 @@
 """``docker`` as the integration tests run it: a build, pull, run or create, whose image comes from a registry, is run
 again when the registry fails it the way registries now and then do, with a rate limit (429), a server error, a
 timeout or a lookup or connection that failed. Anything else, a Dockerfile that doesn't build or a container that
-doesn't start, fails the first time. Without this, a registry's bad minute on one shard turns main red."""
+doesn't start, fails the first time. A run or create is run again only when docker itself failed (exit 125), never for
+what its container printed. Without this, a registry's bad minute on one shard turns main red."""
 
 from __future__ import annotations
 
@@ -17,6 +18,8 @@ logger = logging.getLogger(__name__)
 RETRY_PAUSES_S = (30, 60)
 ERROR_CHARS = 2000
 REGISTRY_COMMANDS = frozenset({"build", "pull", "run", "create"})
+CONTAINER_COMMANDS = frozenset({"run", "create"})
+DOCKER_FAILED = 125  # what docker run and create exit with when docker itself failed, as on a pull
 TRANSIENT = re.compile(
     r"toomanyrequests|too many requests|too many failed login attempts"
     r"|\b50[0234] (?:internal server error|bad gateway|service unavailable|gateway time-?out)"
@@ -39,7 +42,8 @@ def docker_cli(*args: str, check: bool = False, text: bool = True, **kwargs: Any
     for pause in (*pauses, None):
         result = subprocess.run(command, capture_output=True, text=text, **kwargs)
         output = result.stderr if text else (result.stderr or b"").decode(errors="replace")
-        if result.returncode == 0 or pause is None or not transient(output):
+        own = args[0] not in CONTAINER_COMMANDS or result.returncode == DOCKER_FAILED
+        if result.returncode == 0 or pause is None or not own or not transient(output):
             break
         logger.warning("%s failed as a registry does now and then, so it runs again in %s s: %s",
                        shlex.join(command), pause, output.strip()[-ERROR_CHARS:])

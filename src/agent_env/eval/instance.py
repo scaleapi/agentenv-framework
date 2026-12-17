@@ -135,18 +135,18 @@ DEFAULT_MAX_CONCURRENCY = 4
 @dataclass
 class EvalSettings:
     """What the eval instance was asked to do, kept so a resume does it again: ``k`` runs of each task, at most
-    ``max_concurrency`` at once; and how its summary scores them: by ``grade`` in place of each task's headline, and
-    with ``min_passing_score`` re-deriving each pass, when set."""
+    ``max_concurrency`` at once (None until planning fills in its default); and how its summary scores them: by
+    ``grade`` in place of each task's headline, and with ``min_passing_score`` re-deriving each pass, when set."""
 
     k: int = 1
-    max_concurrency: int = DEFAULT_MAX_CONCURRENCY
+    max_concurrency: Optional[int] = None
     grade: Optional[str] = None
     min_passing_score: Optional[float] = None
 
     def validate(self) -> None:
         if self.k < 1:
             raise ValueError(f"k counts the runs of each task and must be at least 1, got {self.k}")
-        if self.max_concurrency < 1:
+        if self.max_concurrency is not None and self.max_concurrency < 1:
             raise ValueError(f"max_concurrency must be at least 1, got {self.max_concurrency}")
         if self.min_passing_score is not None and not 0.0 < self.min_passing_score <= 1.0:
             raise ValueError(f"min_passing_score must be above 0 and at most 1, got {self.min_passing_score!r}")
@@ -157,7 +157,7 @@ class EvalSettings:
 
     @classmethod
     def from_dict(cls, data: dict) -> EvalSettings:
-        return cls(k=data.get("k", 1), max_concurrency=data.get("max_concurrency", DEFAULT_MAX_CONCURRENCY),
+        return cls(k=data.get("k", 1), max_concurrency=data.get("max_concurrency"),
                    grade=data.get("grade"), min_passing_score=data.get("min_passing_score"))
 
 

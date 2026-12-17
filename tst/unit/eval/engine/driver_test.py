@@ -9,10 +9,12 @@ import pytest
 
 from agent_env.entity.pins import PINS_KEY
 from agent_env.eval.engine import EvalDriver, EventKind, plan_eval
+from agent_env.eval.engine import driver as driver_module
 from agent_env.eval.instance import Attempt, EvalInstanceStatus, SlotState
-from agent_env.eval.instance_store import (EVAL_INSTANCES_COLLECTION, LeaseLostError, get_eval_instance, get_slots,
+from agent_env.eval.instance_store import (EVAL_INSTANCES_COLLECTION, DriverLease, LeaseLostError, get_eval_instance, get_slots,
                                            list_eval_instances)
 from agent_env.eval.summary.load import read_summary_inputs
+from agent_env.runner.local_runner import LocalRunner
 from agent_env.runner.runner import RunStatus
 from agent_env.store import Filter, UpdateSpec
 from agent_env.task.store import EVAL_SLOT_KEY, find_task_instance
@@ -376,3 +378,118 @@ async def test_runs_the_runner_cant_say_the_end_of_leave_their_attempts_interrup
     assert (slot.state, slot.result) == (SlotState.INTERRUPTED, None)
     stored = get_eval_instance(driver.instance_id)
     assert (stored.status, stored.driver) == ("interrupted", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("landed", [False, True], ids=["write-lost", "answer-lost"])
+async def test_a_run_whose_slot_write_fails_is_still_cancelled_and_no_attempt_stays_live(stores, monkeypatch, landed):
+    append, calls = DriverLease.append_attempt, []
+
+    def flaky_append(self, *args, **kwargs):
+        calls.append(args)
+        if len(calls) == 2:
+            if landed:
+                append(self, *args, **kwargs)
+            raise ConnectionError("the store dropped the answer")
+        return append(self, *args, **kwargs)
+
+    monkeypatch.setattr(DriverLease, "append_attempt", flaky_append)
+    runner = FakeRunner(polls=None)
+    driver = EvalDriver(plan_eval(request(task("tasks/a"), task("tasks/b")), runner), runner)
+    with pytest.raises(ConnectionError):
+        await driver.run()
+    assert sorted(runner.cancelled) == ["fake-1", "fake-2"]
+    stored = get_eval_instance(driver.instance_id)
+    assert (stored.status, stored.driver) == ("interrupted", None)
+    states = {s.task_id: str(s.state) for s in get_slots(driver.instance_id)}
+    assert states == {"tasks/a": "cancelled", "tasks/b": "cancelled" if landed else "planned"}
+
+
+@pytest.mark.asyncio
+async def test_an_event_callback_that_fails_stops_nothing(stores):
+    def broken_pipe(event):
+        raise BrokenPipeError("the output was closed")
+
+    run, _ = await drive(request(task("tasks/a"), task("tasks/b")), FakeRunner(), broken_pipe)
+    assert run.status is EvalInstanceStatus.FINISHED
+    assert [s.state for s in get_slots(run.instance_id)] == [SlotState.GRADED, SlotState.GRADED]
+
+
+@pytest.mark.asyncio
+async def test_a_final_release_that_fails_once_releases_the_instance_interrupted(stores, monkeypatch):
+    read, reads = driver_module.read_summary_inputs, []
+
+    def flaky_read(*args, **kwargs):
+        reads.append(kwargs)
+        if len(reads) == 1:
+            raise ConnectionError("the store timed out")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(driver_module, "read_summary_inputs", flaky_read)
+    runner = FakeRunner()
+    driver = EvalDriver(plan_eval(request(task("tasks/a")), runner), runner)
+    with pytest.raises(ConnectionError):
+        await driver.run()
+    stored = get_eval_instance(driver.instance_id)
+    assert (stored.status, stored.driver, str(driver.failure)) == ("interrupted", None, "the store timed out")
+
+
+@pytest.mark.asyncio
+async def test_the_lease_is_renewed_within_a_burst_of_submits(stores, monkeypatch):
+    monkeypatch.setattr(EvalDriver, "RENEW_SECONDS", 0)
+    renew, renewals, at_last_submit = DriverLease.renew, [], []
+    monkeypatch.setattr(DriverLease, "renew", lambda self, **kw: (renewals.append(1), renew(self, **kw)))
+    runner = FakeRunner(polls=None)
+
+    def watch(event):
+        if event.kind is EventKind.SUBMITTED and len(runner.submitted) == 8:
+            at_last_submit.append(len(renewals))
+            for run_id in list(runner.runs):
+                runner.end(run_id, passed(runner.runs[run_id]))
+
+    await drive(request(*(task(f"tasks/{i}") for i in range(8)), max_concurrency=8), runner, watch)
+    assert at_last_submit[0] >= 8
+
+
+@pytest.mark.asyncio
+async def test_two_cancels_before_the_driver_wakes_stop_the_wait(stores):
+    runner = FakeRunner(polls=None, ignore_cancel=True)
+    driver = EvalDriver(plan_eval(request(task("tasks/a")), runner), runner)
+    running = asyncio.ensure_future(driver.run())
+    await until(lambda: runner.submitted)
+    running.cancel()
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 5)
+    [slot] = get_slots(driver.instance_id)
+    assert (slot.state, runner.cancelled, get_eval_instance(driver.instance_id).status) == (
+        SlotState.CANCELLED, ["fake-1"], "interrupted")
+
+
+@pytest.mark.asyncio
+async def test_a_second_cancel_during_a_submit_the_first_cut_short_stops_the_wait_and_spares_the_submit(stores):
+    gate = asyncio.Event()
+    runner = FakeRunner(polls=None, submit_gate=gate)
+    driver = EvalDriver(plan_eval(request(task("tasks/a")), runner), runner)
+    running = asyncio.ensure_future(driver.run())
+    await asyncio.sleep(0.01)
+    running.cancel()
+    await asyncio.sleep(0.01)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 5)
+    gate.set()
+    await until(lambda: runner.submitted)
+    assert get_eval_instance(driver.instance_id).status == "interrupted"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_plan_leaves_the_runner_as_it_was_and_an_unset_concurrency_fits_the_configured_workers(
+        stores):
+    runner = LocalRunner()
+    with pytest.raises(ValueError, match="no task has a grade named 'speed'"):
+        plan_eval(request(task("tasks/a"), grade="speed", max_concurrency=50), runner)
+    assert runner.workers == 2
+    assert plan_eval(request(task("tasks/a")), FakeRunner(limit=2)).instance.settings.max_concurrency == 2
+    assert plan_eval(request(task("tasks/a")), FakeRunner()).instance.settings.max_concurrency == 4
+    assert plan_eval(request(task("tasks/a")), runner).instance.settings.max_concurrency == 4 == runner.workers

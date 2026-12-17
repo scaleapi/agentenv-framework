@@ -1,16 +1,18 @@
-"""An eval instance planned before anything is written or submitted: the runner admits the concurrency asked for, a
-picked grade is checked against every task, each task's refs are resolved into the intent lock and its slots' locks
-(``agent_env.eval.resolve``), and the slots are laid out replica by replica. A refusal here leaves no record."""
+"""An eval instance planned before anything is written or submitted: a picked grade is checked against every task,
+each task's refs are resolved into the intent lock and its slots' locks (``agent_env.eval.resolve``), the slots are laid
+out replica by replica, and last the runner admits the concurrency. A refusal here leaves no record and the runner as
+it was."""
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional, Sequence
 
 from agent_env.eval.headline import TaskGrades, resolve_headline
-from agent_env.eval.instance import (EvalInstance, EvalSettings, EvalSource, RunnerDeclarations, Slot,
-                                     new_eval_instance_id, planned_slots)
+from agent_env.eval.instance import (DEFAULT_MAX_CONCURRENCY, EvalInstance, EvalSettings, EvalSource,
+                                     RunnerDeclarations, Slot, new_eval_instance_id, planned_slots)
 from agent_env.eval.resolve import Resolution, resolve
 from agent_env.eval.stats import TaskKey
 from agent_env.eval.summary.load import solver_agent
@@ -52,10 +54,14 @@ class EvalPlan:
 
 def plan_eval(request: EvalRequest, runner: Runner, *, now: Optional[datetime] = None) -> EvalPlan:
     """Plan ``request`` to run through ``runner``, writing nothing. Refused with ValueError for settings out of range,
-    a ``max_concurrency`` above the runner's configured workers, or a picked ``grade`` some task lacks, naming them."""
+    a picked ``grade`` some task lacks, naming them, or a ``max_concurrency`` above the runner's configured workers;
+    left unset, it is ``DEFAULT_MAX_CONCURRENCY``, or the configured workers when fewer. The runner admits it last."""
     settings = request.settings
+    if settings.max_concurrency is None:
+        limit = runner.workers_limit
+        settings = dataclasses.replace(settings, max_concurrency=min(DEFAULT_MAX_CONCURRENCY, limit or
+                                                                     DEFAULT_MAX_CONCURRENCY))
     settings.validate()
-    runner.admit(settings.max_concurrency)
     grades = [TaskGrades.of(task) for task, _ in request.tasks]
     if settings.grade is not None:
         resolve_headline(grades, settings.grade, strict=True)
@@ -72,4 +78,5 @@ def plan_eval(request: EvalRequest, runner: Runner, *, now: Optional[datetime] =
     agents = {(task.id, task.version): solver_agent(task.steps, resolution.intent_lock.overrides,
                                                     resolution.task_locks[(task.id, task.version)])
               for task, _ in request.tasks}
+    runner.admit(settings.max_concurrency)
     return EvalPlan(request, instance, slots, resolution, grades, agents)
