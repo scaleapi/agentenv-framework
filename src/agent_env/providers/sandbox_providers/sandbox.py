@@ -73,9 +73,10 @@ _RATE_LIMIT_WAITS_SECONDS = (10, 30)
 _SLOT_IMAGE_REPOSITORY = "agentenv-slot-image"
 _PULLED_DIGEST = re.compile(r"^Digest: (sha256:[0-9a-f]{64})$", re.MULTILINE)
 # A docker-save tarball on stdin, written to stdout with its one image's RepoTags replaced by argv[1] and the other files
-# that can name images, the legacy repositories file and the OCI index.json, dropped, so docker load tags it with that
-# tag alone. A tarball listing other than one image, or
-# writing a member through a link, which could put another manifest.json where docker load reads it, is refused.
+# that can name images, the legacy repositories file and the OCI layout (index.json and oci-layout), dropped, so docker
+# load tags it with that tag alone. Docker's containerd image store refuses an oci-layout file without its index.json.
+# A tarball listing other than one image, or writing a member through a link, which could put another manifest.json
+# where docker load reads it, is refused.
 _RETAG_IMAGE_TARBALL = r"""
 import io, json, posixpath, sys, tarfile
 tag = sys.argv[1]
@@ -89,7 +90,7 @@ for member in source:
         sys.exit(f"{member.name} is written through a link")
     if member.issym() or member.islnk():
         links.add(name)
-    if name in ("repositories", "index.json"):
+    if name in ("repositories", "index.json", "oci-layout"):
         continue
     if name == "manifest.json":
         if not member.isreg():

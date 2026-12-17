@@ -103,7 +103,8 @@ async def test_a_slots_tarball_loads_under_a_tag_of_its_own_whatever_names_its_m
     tarball = _tarball(tmp_path / "evil.tar.gz",
                        [("config.json", b"{}"), ("layer/layer.tar", b"layer"),
                         ("repositories", b'{"env-gateway": {"latest": "x"}}'),
-                        ("index.json", b'{"manifests": [{"annotations": {"io.containerd.image.name": "env-gateway"}}]}')],
+                        ("index.json", b'{"manifests": [{"annotations": {"io.containerd.image.name": "env-gateway"}}]}'),
+                        ("oci-layout", b'{"imageLayoutVersion": "1.0.0"}')],
                        ["env-gateway:latest", "public.ecr.aws/docker/library/postgres:16-alpine"])
 
     tags = await box.load_slot_images([_tarball_image(tarball)])
@@ -112,7 +113,7 @@ async def test_a_slots_tarball_loads_under_a_tag_of_its_own_whatever_names_its_m
     assert tag.startswith("agentenv-slot-image/") and tag != "mcp-slack:latest"
     members = _loaded_members(box)
     assert json.loads(members["manifest.json"])[0]["RepoTags"] == [tag]
-    assert "repositories" not in members and "index.json" not in members
+    assert not {"repositories", "index.json", "oci-layout"} & members.keys()
     assert members["config.json"] == b"{}" and members["layer/layer.tar"] == b"layer"
 
 
