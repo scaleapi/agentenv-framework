@@ -1,0 +1,49 @@
+"""Renormalize a stored run's native trajectories through each agent's atif/1 adapter, offline."""
+import asyncio
+
+import click
+
+from agent_env.store.base import NotFoundError
+from agent_env.store.routing import run_scope
+from agent_env.task.store import get_task_instance_store
+from agent_env.task_step.context import TaskStepContext
+from agent_env.trajectory import renormalize_run
+
+
+@click.command("renormalize")
+@click.argument("instance_id")
+@click.option("--agent-version", type=int, default=None,
+              help="The version of each agent to convert with; by default its latest, where an adapter fix lands.")
+@click.option("--sandbox", "sandbox_type", default=None, help="The sandbox provider each agent is deployed on.")
+def renormalize(instance_id: str, agent_version: int | None, sandbox_type: str | None):
+    """Run the native trajectories a run stored (INSTANCE_ID, as `agent-env run` names it) through each agent's atif/1
+    adapter again: the agent's image is deployed with no credentials, and each A2A context becomes one atif/1 document,
+    however often its agent restarted. A backfill for a run that didn't prescribe atif/1: one that did keeps each
+    turn's atif/1 copy instead of its native trajectory, so such a context has nothing to replay and is refused.
+
+    Each turn's context is rebuilt from what the run recorded, which holds no times, so a document has only the times
+    its native records give. Each is redacted as an export is, checked, and stored beside the run's native copies under
+    `renormalized/<adapter version>/`; `agent-env trajectory export INSTANCE_ID --renormalized <adapter version>`
+    writes them out. Exits 1 when a context was refused, failed or didn't check."""
+    try:
+        instance = get_task_instance_store().get(instance_id)
+    except NotFoundError:
+        raise click.ClickException(f"no task instance {instance_id!r}") from None
+    context = TaskStepContext.from_dict(instance.context or {})
+    with run_scope(instance_id):
+        done, refused = asyncio.run(renormalize_run(instance_id, context, agent_version=agent_version,
+                                                 sandbox_type=sandbox_type))
+    for entry in done:
+        redacted = ", ".join(f"{count} {rule}" for rule, count in sorted(entry.redacted.items()))
+        detail = entry.reason or (f"{', '.join(entry.rules)}" if entry.rules else "")
+        click.echo(f"{entry.agent}, context {entry.context_id}: {entry.turns} turn{'s' if entry.turns != 1 else ''}, "
+                   f"{entry.status}{f' ({detail})' if detail else ''}"
+                   f"{f', adapter {entry.adapter_version}' if entry.adapter_version else ''}"
+                   f"{f', redacted {redacted}' if redacted else ''}")
+    for entry in refused:
+        click.echo(f"{entry.agent}{f', context {entry.context_id}' if entry.context_id else ''}: refused: "
+                   f"{entry.reason}", err=True)
+    for version in dict.fromkeys(entry.adapter_version for entry in done if entry.adapter_version):
+        click.echo(f"agent-env trajectory export {instance_id} --renormalized {version}")
+    if refused or any(entry.status != "valid" for entry in done) or not done:
+        raise SystemExit(1)

@@ -14,6 +14,7 @@ from agent_env.config import configure
 from agent_env.store import LocalSecretStore
 from agent_env.store.base import NotFoundError
 from agent_env.task.store import TaskInstance
+from agent_env.trajectory.renormalize import Refused, Renormalized
 from tst.util.granting_object_store import GrantingObjectStore
 
 export_module = importlib.import_module("agent_env.cli.trajectory.export")
@@ -116,3 +117,25 @@ def test_format_otel_writes_traces_naming_each_trials_spans(store, monkeypatch, 
     [line] = result.output.strip().splitlines()
     assert line.startswith(f"{out}/traces.jsonl: solver, context ctx-1: 1 document, ") and line.endswith(" spans")
     assert [path.name for path in out.iterdir()] == ["traces.jsonl"]
+
+
+renormalize_module = importlib.import_module("agent_env.cli.trajectory.renormalize")
+
+
+def test_renormalize_names_each_context_and_the_export_that_writes_them_out(store, monkeypatch):
+    _instance(monkeypatch, {})
+    monkeypatch.setattr(renormalize_module, "get_task_instance_store", export_module.get_task_instance_store)
+    asked = {}
+
+    async def renormalized(instance_id, context, *, agent_version, sandbox_type):
+        asked.update(agent_version=agent_version, sandbox_type=sandbox_type)
+        return ([Renormalized("solver", "ctx-1", 2, url="u", adapter_version="3.4.0", redacted={"run-secret": 1})],
+                [Refused("solver", "ctx-2", "turn 1 was stored as its atif/1 copy")])
+
+    monkeypatch.setattr(renormalize_module, "renormalize_run", renormalized)
+    result = CliRunner().invoke(cli, ["trajectory", "renormalize", INSTANCE, "--agent-version", "4"])
+    assert result.exit_code == 1
+    assert asked == {"agent_version": 4, "sandbox_type": None}
+    assert "solver, context ctx-1: 2 turns, valid, adapter 3.4.0, redacted 1 run-secret" in result.stdout
+    assert f"agent-env trajectory export {INSTANCE} --renormalized 3.4.0" in result.stdout
+    assert "solver, context ctx-2: refused: turn 1 was stored as its atif/1 copy" in result.stderr

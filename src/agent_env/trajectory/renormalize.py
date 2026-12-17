@@ -1,0 +1,249 @@
+"""A stored run's native trajectories run again through each agent's atif/1 adapter, offline, at the agent version that
+carries it: one document per agent and A2A context, a backfill for a run that didn't prescribe atif/1. A run that did
+keeps each turn's atif/1 copy in place of its native one, so a context with such a turn has nothing to replay and is
+refused. Each turn's context is rebuilt from what the run recorded of it, which holds no times, so the document has
+none the native records don't give, and the final response of the last turn of each prompt step alone. Each document is
+redacted as an export is, checked, and stored beside the run's native copies,
+``{prefix}atif/instance_id=<run>/<agent>/renormalized/<adapter version>/<trajectory id>.json`` with its media, and
+what was done is recorded beside that folder as ``renormalized/<adapter version>.json``; stored prompt responses are
+never changed."""
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+from agentenv_protocol.atif import FORMAT as ATIF, ServedTurn, errors_in, validate
+
+from agent_env.a2a_agent.a2a_agent import A2AAgent
+from agent_env.a2a_agent.offline import AdapterUnavailable, ConversionFailed, offline_adapter
+from agent_env.a2a_agent.store import get_a2a_agent_instance_store
+from agent_env.config import get_config
+from agent_env.store.base import NotFoundError
+from agent_env.store.object_store import ObjectStore
+from agent_env.task_step.context import AtifCopiesMetadata, TaskStepContext, turn_trajectories
+from agent_env.task_step.snapshot_utils.agent_state_capture import trajectory_prefix_key
+from agent_env.task_step.snapshot_utils.atif_copies import ATIF_COPIES_KEY, document_name
+from agent_env.trajectory.secrets import Redactor, run_secrets
+
+#: The folder, in an agent's atif/1 folder, that holds its renormalized copies, one folder per adapter version.
+RENORMALIZED = "renormalized"
+_TRAJECTORY_FILE = re.compile(r"trajectory-(.+)\.json")
+_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+@dataclass(frozen=True)
+class NativeTurn:
+    """One turn as the run recorded it: its stored native trajectory and what its prompt step kept of it."""
+
+    url: str
+    task_id: str
+    inbound: list[str]
+    final: list[str] | None
+    error: dict[str, str] | None
+
+
+@dataclass(frozen=True)
+class NativeContext:
+    """One agent's A2A context in the run, its turns in order, every one with its native trajectory stored."""
+
+    agent: str
+    context_id: str
+    turns: list[NativeTurn]
+
+
+@dataclass(frozen=True)
+class Refused:
+    """A context, or an agent's every context, that can't be renormalized, and why."""
+
+    agent: str
+    context_id: str | None
+    reason: str
+
+
+@dataclass
+class Renormalized:
+    """One context's new document: where it's stored, how it checked, and what was redacted from it; or why there's
+    none (``reason``)."""
+
+    agent: str
+    context_id: str
+    turns: int
+    url: str | None = None
+    adapter_version: str | None = None
+    status: str = "valid"
+    rules: list[str] = field(default_factory=list)
+    reason: str | None = None
+    redacted: dict[str, int] = field(default_factory=dict)
+
+
+def native_contexts(context: TaskStepContext) -> tuple[list[NativeContext], list[Refused]]:
+    """Each agent's A2A contexts in the run, in the order their prompt steps ran, their turns in order: a context only
+    when every turn of it stored its native trajectory, since a replay starts at a context's first task, else refused
+    naming the first turn that didn't."""
+    turns: dict[tuple[str, str], list[NativeTurn]] = {}
+    refused: dict[tuple[str, str], str] = {}
+    unkeyed: list[Refused] = []
+    for response in context.prompt_responses:
+        agent = response.agent_name or "agent"
+        urls = response.target_agent_per_turn_trajectory_object_urls or (
+            [response.agent_trajectory_object_url] if response.agent_trajectory_object_url else [])
+        if not response.a2a_context_id:
+            if urls:
+                unkeyed.append(Refused(agent, None, f"prompt {response.prompt_id!r} recorded no A2A context id"))
+            continue
+        key = (agent, response.a2a_context_id)
+        records = turn_trajectories(response.target_agent_per_turn_trajectories) or []
+        parts = response.source_agent_per_turn_prompt_parts or []
+        for index, url in enumerate(urls):
+            number = len(turns.get(key, [])) + 1
+            stored_as = records[index].get("format") if index < len(records) else None
+            named = _TRAJECTORY_FILE.fullmatch(url.rsplit("/", 1)[-1]) if url else None
+            if stored_as == ATIF:
+                refused.setdefault(key, f"turn {number} was stored as its atif/1 copy, so the run keeps no native "
+                                        "trajectory of it to replay")
+            elif url is None or named is None:
+                refused.setdefault(key, f"turn {number} stored no native trajectory")
+            last = index == len(urls) - 1
+            prompt = parts[index] if index < len(parts) else None
+            inbound = _texts(prompt) if prompt is not None else (
+                [response.prompt_text] if index == 0 and response.prompt_text else [])
+            error = {"kind": "agent_error", "message": response.error_message or response.error_type} if (
+                last and response.error_type) else None
+            turns.setdefault(key, []).append(NativeTurn(
+                url=url or "", task_id=named.group(1) if named else f"turn-{number}", inbound=inbound,
+                final=[response.response] if last and response.response and not error else None, error=error))
+    found = [NativeContext(agent, context_id, recorded) for (agent, context_id), recorded in turns.items()
+             if (agent, context_id) not in refused]
+    return found, unkeyed + [Refused(agent, context_id, reason) for (agent, context_id), reason in refused.items()]
+
+
+async def renormalize_run(instance_id: str, context: TaskStepContext, *, agent_version: int | None = None,
+                      sandbox_type: str | None = None) -> tuple[list[Renormalized], list[Refused]]:
+    """Renormalize every context ``native_contexts`` finds, each agent deployed once, offline, at ``agent_version`` of
+    the agent its run deployed (its latest by default, where an adapter fix lands). An agent this can't tell, or
+    whose image offers no adapter, is refused whole; a context its adapter refuses is recorded and the rest go on."""
+    found, refused = native_contexts(context)
+    secrets = [*run_secrets(context.metadata.get("user_overrides")),
+               *(agent.control_token for agent in context.deployed_agents if agent.control_token)]
+    store = get_config().get_object_store()
+    run = (context.metadata.get(ATIF_COPIES_KEY) or {}).get("run") or instance_id
+    done: list[Renormalized] = []
+    for agent_name in dict.fromkeys(entry.agent for entry in found):
+        mine = [entry for entry in found if entry.agent == agent_name]
+        try:
+            agent = _agent(context, agent_name, agent_version)
+            async with offline_adapter(agent, sandbox_type=sandbox_type) as adapter:
+                converted = [await _one(adapter, entry, store, run, Redactor(secrets)) for entry in mine]
+        except (LookupError, AdapterUnavailable) as exc:
+            refused += [Refused(agent_name, entry.context_id, str(exc)) for entry in mine]
+            continue
+        for version in dict.fromkeys(entry.adapter_version for entry in converted if entry.adapter_version):
+            _record(store, run, agent_name, agent, version, [entry for entry in converted
+                                                             if entry.adapter_version == version])
+        done += converted
+    return done, refused
+
+
+def renormalized_copies(instance_id: str, context: TaskStepContext, adapter_version: str) -> AtifCopiesMetadata:
+    """A run's copies renormalized by ``adapter_version``, as ``export_copies`` reads a run's atif/1 copies: each agent
+    with a record of that version, its folder that version's."""
+    store = get_config().get_object_store()
+    run = (context.metadata.get(ATIF_COPIES_KEY) or {}).get("run") or instance_id
+    root = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/"
+    agents = {}
+    for key in store.list(root):
+        agent, _, rest = key[len(root):].partition("/")
+        if rest == f"{RENORMALIZED}/{adapter_version}.json":
+            folder = store.object_url(f"{root}{agent}/{RENORMALIZED}/{adapter_version}/")
+            agents[agent] = {"folder": folder if folder.endswith("/") else f"{folder}/", "sessions": {}}
+    if not agents:
+        raise ValueError(f"instance {instance_id} has no copies renormalized by adapter version {adapter_version}")
+    return AtifCopiesMetadata(run=run, agents=agents)
+
+
+def _agent(context: TaskStepContext, agent_name: str, version: int | None) -> A2AAgent:
+    """The agent the run deployed as ``agent_name``, at ``version`` or its latest."""
+    deployed = next((agent for agent in context.deployed_agents if agent.agent_name == agent_name and agent.instance_id),
+                    None)
+    if deployed is None:
+        raise LookupError(f"the run recorded no deployment of {agent_name!r} to tell which agent it was")
+    record = get_a2a_agent_instance_store().get(deployed.instance_id)
+    return A2AAgent.get(record.agent_id, version)
+
+
+async def _one(adapter: Any, entry: NativeContext, store: ObjectStore, run: str, redactor: Redactor) -> Renormalized:
+    result = Renormalized(agent=entry.agent, context_id=entry.context_id, turns=len(entry.turns))
+    try:
+        tasks = [{"turn": ServedTurn(index=index, context_id=entry.context_id, task_id=turn.task_id,
+                                     agent_name=entry.agent, inbound=turn.inbound,
+                                     state="failed" if turn.error else "completed", final=turn.final,
+                                     error=turn.error).model_dump(mode="json", exclude_none=True),
+                  "native": _records(turn.url), "aux": []}
+                 for index, turn in enumerate(entry.turns)]
+        conversion = await adapter.to_atif(tasks, trajectory_id=_document_id(entry.context_id))
+    except (ConversionFailed, ValueError, NotFoundError, OSError) as exc:  # refused, or a turn's records unread
+        result.status, result.reason = "failed", str(exc)
+        return result
+    result.adapter_version = conversion.adapter_version
+    if conversion.document is None:
+        result.status, result.reason = "empty", "its turns wrote no step"
+        return result
+    document = redactor.redact(conversion.document)
+    result.redacted = dict(redactor.counts)
+    folder = _folder(store, run, entry.agent, conversion.adapter_version)
+    for path, data in conversion.media.items():
+        store.put(f"{folder}{path}", data, allow_overwrite=True)
+    errors = errors_in(validate(document, media=dict(conversion.media)))
+    result.status = "invalid" if errors else "valid"
+    result.rules = sorted({finding.rule for finding in errors})
+    result.url = store.put(f"{folder}{document_name(document.get('trajectory_id') or _document_id(entry.context_id))}",
+                           json.dumps(document, ensure_ascii=False).encode(), content_type="application/json",
+                           allow_overwrite=True)
+    return result
+
+
+def _records(url: str) -> list[Any]:
+    """A turn's native records as its native read served them: the stored JSON array."""
+    records = json.loads(get_config().get_object_store_at(url).get(url))
+    if not isinstance(records, list):
+        raise ValueError(f"{url} holds no list of native records")
+    return records
+
+
+def _record(store: ObjectStore, run: str, agent: str, a2a_agent: A2AAgent, adapter_version: str,
+            entries: Iterable[Renormalized]) -> None:
+    """What renormalizing by ``adapter_version`` did, beside that version's folder, so the folder holds documents
+    alone."""
+    base = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/{agent}/{RENORMALIZED}/"
+    body = {"agent": agent, "agent_id": a2a_agent.id, "agent_version": a2a_agent.version,
+            "adapter_version": adapter_version, "renormalized_at": datetime.now(timezone.utc).isoformat(),
+            "contexts": [entry.__dict__ for entry in entries]}
+    store.put(f"{base}{adapter_version}.json", json.dumps(body).encode(), content_type="application/json",
+              allow_overwrite=True)
+
+
+def _folder(store: ObjectStore, run: str, agent: str, adapter_version: str) -> str:
+    key = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/{agent}/{RENORMALIZED}/{adapter_version}/"
+    return trajectory_prefix_key(store, store.object_url(key))
+
+
+def _document_id(context_id: str) -> str:
+    return (_UNSAFE.sub("_", context_id).strip("._-") or "context")[:120]
+
+
+def _texts(parts: Iterable[Mapping[str, Any]] | None) -> list[str]:
+    """A prompt's text parts, as a turn's inbound holds text; a file part is named by its file's name."""
+    found = []
+    for part in parts or ():
+        if not isinstance(part, Mapping):
+            continue
+        if part.get("kind") == "text" and isinstance(part.get("text"), str):
+            found.append(part["text"])
+        elif part.get("kind") == "file":
+            file = part.get("file") if isinstance(part.get("file"), Mapping) else {}
+            found.append(f"[file: {file.get('name') or file.get('uri') or 'unnamed'}]")
+    return found
