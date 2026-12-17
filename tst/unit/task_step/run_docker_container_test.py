@@ -405,12 +405,14 @@ def test_a_build_timeout_roundtrips_and_a_step_without_one_writes_none():
     assert Step.from_dict(_step().to_dict()).build_timeout_sec is None
 
 
-@pytest.mark.parametrize("value", [0, -1, True, "600", float("inf"), float("nan")])
-def test_a_build_timeout_that_isnt_a_positive_number_of_seconds_is_a_config_problem(value):
-    step = Step.from_dict(_step(build_timeout_sec=value).to_dict())
+@pytest.mark.parametrize("source", [{}, {"docker_context_artifact_id": None, "image_artifact_id": "img"}],
+                         ids=["build", "image-artifact"])
+@pytest.mark.parametrize("value", [0, -1, True, False, "", "600", float("inf"), float("nan")])
+def test_a_build_timeout_that_isnt_a_positive_number_of_seconds_is_a_config_problem(value, source):
+    step = Step.from_dict(_step(build_timeout_sec=value, **source).to_dict())
 
-    assert step.config_problems() == [
-        f"run_docker_container 's': build_timeout_sec must be a positive number of seconds, not {value!r}"]
+    assert (f"run_docker_container 's': build_timeout_sec must be a positive number of seconds, not {value!r}"
+            in step.config_problems())
 
 
 class _BuildSandbox(_RunSandbox):

@@ -162,20 +162,20 @@ class RunDockerContainerTaskStep(TaskStep):
     def config_problems(self) -> list[str]:
         """A step naming no image or build context to run, build options beside an image it runs as it is, or a
         ``build_timeout_sec`` that isn't a positive number of seconds."""
-        if self.image_artifact_id is not None:
-            build_only = [name for name in ("image_tag", "build_args", "build_timeout_sec") if getattr(self, name)]
-            return [f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a build, and "
-                    f"image_artifact_id names an image it runs as it is"] if build_only else []
         problems = []
-        if self.docker_context_artifact_id is None and self.docker_context_url is None:
-            problems.append(f"run_docker_container '{self.id}': names no image or build context; set "
-                            "image_artifact_id, docker_context_artifact_id or docker_context_url (docker_context_url "
-                            "is user scope, so an import leaves it out)")
         limit = self.build_timeout_sec
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float))
                                   or not 0 < limit < float("inf")):
             problems.append(f"run_docker_container '{self.id}': build_timeout_sec must be a positive number of "
                             f"seconds, not {limit!r}")
+        if self.image_artifact_id is not None:
+            if build_only := [name for name in ("image_tag", "build_args", "build_timeout_sec") if getattr(self, name)]:
+                problems.append(f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a "
+                                "build, and image_artifact_id names an image it runs as it is")
+        elif self.docker_context_artifact_id is None and self.docker_context_url is None:
+            problems.append(f"run_docker_container '{self.id}': names no image or build context; set "
+                            "image_artifact_id, docker_context_artifact_id or docker_context_url (docker_context_url "
+                            "is user scope, so an import leaves it out)")
         return problems
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
