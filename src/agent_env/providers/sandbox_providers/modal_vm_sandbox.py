@@ -100,10 +100,10 @@ _VM_IMAGE = (
 )
 
 # A shared box's image: the VM image, plus gVisor's runsc from a pinned release, its tarball checked against a SHA-512
-# pinned here, the one gVisor publishes beside it, and a dockerd config that runs every container under runsc, in a user namespace,
-# with no-new-privileges. The userland proxy is off, so a published port is reached only by DNAT through FORWARD, where
-# the walls see it. Docker's own address pools include 172.16/12, where Modal's VM resolver is, so its networks come
-# from 10.251/16 instead, outside the slot range.
+# pinned here, the one gVisor publishes beside it, and a dockerd config that runs every container under runsc, in a
+# user namespace, with no-new-privileges. The userland proxy is off, so a published port is reached only by DNAT
+# through FORWARD, where the walls see it. Docker's own address pools include 172.16/12, where Modal's VM resolver is,
+# so its networks come from 10.251/16 instead, outside the slot range.
 _GVISOR_RELEASE = "20261116.0"
 _GVISOR_TARBALL_SHA512 = ("c87d792d5842efb70c38ee822124cfe0821a547715e7abcf3f2b14997cd02784"
                           "edaa0b91e238ec5c27a25a1b9e00bf98113398eb62a0778d8d20d4e222f8b0e0")

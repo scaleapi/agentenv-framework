@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -13,6 +14,7 @@ import pytest
 from agentenv_protocol import client as protocol_v1
 
 from agent_env.a2a_agent.a2a_agent import A2AAgent
+from agent_env.artifact.artifacts.cli import GATEWAY_ENV_FILE, SLOT_TOKEN_ENV_VAR
 from agent_env.env import legacy_protocol
 from agent_env.env.env import DeployedEnv, DeployedGatewayEnv
 from agent_env.env.gateway.constants import SLOT_TOKEN_HEADER
@@ -117,14 +119,19 @@ async def test_the_explorer_reads_live_trigger_state_with_the_records_door_token
 
 
 @pytest.mark.parametrize(("token", "sent"), [(None, None), ("door-tok", "door-tok")])
-def test_a_generated_cli_sends_the_slot_token_it_was_installed_with(monkeypatch, token, sent):
-    namespace: dict = {"__name__": "generated_cli", "__file__": "/nonexistent/bin/crm"}
+def test_a_generated_cli_sends_the_slot_token_it_was_installed_with(monkeypatch, tmp_path, token, sent):
+    (tmp_path / GATEWAY_ENV_FILE).write_text(f"AGENT_ENV_GATEWAY_URL={GATEWAY}\n"
+                                             + (f"{SLOT_TOKEN_ENV_VAR}={token}\n" if token else ""))
+    monkeypatch.setattr(os, "environ", {k: v for k, v in os.environ.items()
+                                        if k not in (SLOT_TOKEN_ENV_VAR, "AGENT_ENV_GATEWAY_URL")})
+    posted: list[dict] = []
+    monkeypatch.setattr(httpx, "post", lambda url, **kwargs: posted.append(kwargs["headers"]) or httpx.Response(
+        200, json={}, request=httpx.Request("POST", url)))
+    namespace: dict = {"__name__": "generated_cli", "__file__": str(tmp_path / "crm")}
     exec(compile(generate_cli_script("crm"), "cli", "exec"), namespace)
-    monkeypatch.delenv(namespace["SLOT_TOKEN_ENV"], raising=False)
-    if token:
-        monkeypatch.setenv(namespace["SLOT_TOKEN_ENV"], token)
-    assert namespace["_headers"]().get(SLOT_TOKEN_HEADER) == sent
-    assert namespace["ROLE_HEADER"] in namespace["_headers"]()
+    namespace["_post_step"]({})
+    assert posted[0].get(SLOT_TOKEN_HEADER) == sent
+    assert namespace["ROLE_HEADER"] in posted[0]
 
 
 def _mcp_answer(request: httpx.Request) -> httpx.Response:
