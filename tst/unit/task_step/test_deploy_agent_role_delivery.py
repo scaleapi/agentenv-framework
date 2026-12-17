@@ -3,6 +3,7 @@ records a role the agent did not get. Its selection of the agent's own tools goe
 request by an agent whose agent-config doesn't take it or names no such tool."""
 
 import ast
+import dataclasses
 import json
 import logging
 from pathlib import Path
@@ -16,7 +17,7 @@ from agentenv_protocol.a2a_agent import AgentConfig, BuiltinTools
 
 from agent_env.a2a_agent.a2a_agent import A2AAgent, DeployedA2AAgent
 from agent_env.env.env import DeployedGatewayEnv
-from agent_env.env.gateway import AGENT_ENV_ROLE_HEADER
+from agent_env.env.gateway import AGENT_ENV_ROLE_HEADER, AGENT_ENV_ROLE_TOKEN_HEADER, role_token
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps import deploy_agent
 from agent_env.task_step.task_steps.deploy_agent import DeployAgentTaskStep
@@ -463,6 +464,41 @@ def _gateway_env() -> DeployedGatewayEnv:
         env_id="crm", env_version=1, gateway_url="https://gw.example", mcp_url=_GATEWAY_MCP_URL, sandbox_id="sb-1", environment_card_url="https://gw.example/.well-known/agent-env.json",
         environment_card={"name": "crm"},
     )
+
+
+@pytest.mark.asyncio
+async def test_an_env_that_requires_role_tokens_gets_the_roles_token_on_the_registration_beside_the_role(wiring):
+    wiring.context.deployed_envs[0].control_token = "env-tok"
+    wiring.context.deployed_envs[0].require_role_tokens = True
+
+    await wiring.deploy(_card(HEADERS_MCP, ROLE_CONFIG), role="executor")
+
+    assert wiring.bodies("/ext/mcp-config")[0]["headers"] == {
+        AGENT_ENV_ROLE_HEADER: "executor", AGENT_ENV_ROLE_TOKEN_HEADER: role_token("env-tok", "executor")}
+    assert "env-tok" not in json.dumps(wiring.bodies("/ext/mcp-config") + wiring.bodies("/ext/agent-config"))
+
+
+@pytest.mark.asyncio
+async def test_a_role_is_refused_before_any_request_when_its_token_cannot_reach_an_env_that_requires_it(wiring):
+    wiring.context.deployed_envs[0].control_token = "env-tok"
+    wiring.context.deployed_envs[0].require_role_tokens = True
+
+    with pytest.raises(RuntimeError, match="requires role tokens"):
+        await wiring.deploy(_card(LEGACY_MCP, ROLE_CONFIG), role="executor")
+
+    assert wiring.requests == []
+
+
+def test_a_deployed_gateway_env_gives_a_roles_token_only_when_it_requires_role_tokens():
+    record = _gateway_env()
+    record.control_token = "env-tok"
+    assert record.role_headers("executor") == {AGENT_ENV_ROLE_HEADER: "executor"}
+    assert DeployedGatewayEnv.from_dict(dataclasses.asdict(record)).require_role_tokens is False
+
+    record.require_role_tokens = True
+    restored = DeployedGatewayEnv.from_dict(dataclasses.asdict(record))
+    assert restored.role_headers("executor") == {
+        AGENT_ENV_ROLE_HEADER: "executor", AGENT_ENV_ROLE_TOKEN_HEADER: role_token("env-tok", "executor")}
 
 
 def test_the_rewrite_takes_exactly_the_web_tools_the_agents_name_as_their_own():

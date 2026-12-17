@@ -22,6 +22,7 @@ from agentenv_protocol.a2a_agent import (
 
 from agent_env.a2a_agent import protocol
 from agent_env.a2a_agent.a2a_agent import A2AAgent
+from agent_env.env.gateway import AGENT_ENV_ROLE_HEADER
 from agent_env.providers.sandbox_providers.sandbox_provider import sandbox_request_headers_for_url
 from agent_env.runner import store as run_store
 from agent_env.runner.runner import RunRecord, RunStatus, run_outcome
@@ -346,7 +347,8 @@ class Episode:
             card = response.json()
             mcp_config = A2AAgent.find_extension(card, A2AAgent.EXT_MCP_CONFIG)
             for env_id, mcp_url in mcp_urls.items():
-                body = _mcp_add_body(mcp_config, mcp_url, sandbox_request_headers_for_url(mcp_url), env_id, role)
+                body = _mcp_add_body(mcp_config, mcp_url, sandbox_request_headers_for_url(mcp_url), env_id,
+                                     {AGENT_ENV_ROLE_HEADER: role} if role else None)
                 (await client.post(url + mcp_config["params"]["endpoint"], json=body)).raise_for_status()
         deployed = DeployedAgent(agent_name=agent, api_url=url, a2a_url=url, a2a_card=card, role=role)
         await self._attach(agent, deployed)

@@ -44,7 +44,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from agent_env.env.env import Env, EnvCapabilityUnsupported, gateway_url_of
 from agent_env.env.envs.computer.utils.site_proxy import is_local, matches
-from agent_env.env.gateway.constants import AGENT_ENV_COMPUTER_HEADER
+from agent_env.env.gateway.constants import AGENT_ENV_COMPUTER_HEADER, AGENT_ENV_ROLE_TOKEN_HEADER
 from agent_env.env.gateway.rest_proxy import fallback_name, served_names
 from agent_env.providers.sandbox_providers.local_docker.provider import LOCAL_TRUST_ENV
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, VmSandbox
@@ -447,11 +447,13 @@ class RootChannel:
 
 
 async def route(sandbox: Sandbox, sites: list[Site], *, user: Optional[str], network: Optional[dict],
-                label: str, os_type: str, display: str, live_hosts: Iterable[str] = ()) -> dict:
+                label: str, os_type: str, display: str, live_hosts: Iterable[str] = (),
+                token: Optional[str] = None) -> dict:
     """Have the ``os_type`` computer on ``sandbox`` reach each of ``sites`` by its names: the table made, the CA and
     certificates issued, the proxy installed and started as root, with its forward port on a computer with no
     ``display``, a browser alone's, which also takes the run's ``live_hosts`` straight to them, and each name checked
-    as ``user``; what the deploy record keeps of it. Raises naming a name that didn't load."""
+    as ``user``; what the deploy record keeps of it. Its requests to a site that asks for it (``presents_token``) carry
+    ``token``, the computer's own control token. Raises naming a name that didn't load."""
     requested = NetworkPolicy.from_dict(network) if network else None
     table = site_table(sites, requested.allow_hosts if requested else ())
     table.routes = [Route(r.site, sandbox.url_from_sandbox(r.url), r.domains) for r in table.routes]
@@ -464,8 +466,11 @@ async def route(sandbox: Sandbox, sites: list[Site], *, user: Optional[str], net
     from agent_env.providers.sandbox_providers.sandbox_provider import sandbox_request_headers_for_url
 
     issued = issue(table.routes, label=label)
-    # Each request names the computer it came from, so the gateway gives it the role driving that computer now.
-    upstream_headers = {r.site: {**sandbox_request_headers_for_url(r.url), AGENT_ENV_COMPUTER_HEADER: label}
+    # Each request names the computer it came from, so the gateway gives it the role driving that computer now, and
+    # one to a site that asks for it (``presents_token``) carries the computer's own control token, ``token``.
+    presenting = {site.name for site in sites if site.presents_token and token}
+    upstream_headers = {r.site: {**sandbox_request_headers_for_url(r.url), AGENT_ENV_COMPUTER_HEADER: label,
+                                 **({AGENT_ENV_ROLE_TOKEN_HEADER: token} if r.site in presenting else {})}
                         for r in table.routes}
     channel = RootChannel(sandbox)
     await channel.private_folder(FOLDER)

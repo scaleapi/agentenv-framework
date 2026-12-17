@@ -263,7 +263,8 @@ async def _finish_boot(env: ComputerEnv, record: DeployedSandboxEnv, sandbox: Sa
     await computer_clock.reconfigure(sandbox, record)
     routed = None
     if params.site_routing:
-        routed = await _route_sites(env, sandbox, params, tuple(record.metadata["computer"].get("live_hosts") or ()))
+        routed = await _route_sites(env, sandbox, params, tuple(record.metadata["computer"].get("live_hosts") or ()),
+                                    record.control_token)
         await _launch_held_apps(env, record, record.environment_url, params.sites)
     await _require_display(record, resolution)
     if start_tabs := await _start_tabs(record):
@@ -273,12 +274,13 @@ async def _finish_boot(env: ComputerEnv, record: DeployedSandboxEnv, sandbox: Sa
 
 
 async def _route_sites(env: ComputerEnv, sandbox: Sandbox, params: computer_params.ComputerParams,
-                       live_hosts: tuple[str, ...] = ()) -> dict:
+                       live_hosts: tuple[str, ...] = (), token: Optional[str] = None) -> dict:
     """The computer on ``sandbox`` routed to ``params.sites`` under a CA of its own, a browser alone's forward port
-    taking ``live_hosts`` straight to them; what its record keeps of it."""
+    taking ``live_hosts`` straight to them, and ``token``, its control token, presented to each site that asks for
+    it; what its record keeps of it."""
     return await sites.route(sandbox, params.sites, user=env.computer.session.user, network=env.network,
                              label=env.environment_name, os_type=env.computer.os.type,
-                             display=env.computer.os.display, live_hosts=live_hosts)
+                             display=env.computer.os.display, live_hosts=live_hosts, token=token)
 
 
 async def _launch_held_apps(env: ComputerEnv, record: DeployedSandboxEnv, url: str,

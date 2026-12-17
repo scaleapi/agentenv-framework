@@ -297,7 +297,8 @@ def gateway(monkeypatch, local_stores):
             raise made.fails
         return DeployedGatewayEnv(env_id=env.id, env_version=env.version, gateway_url=GATEWAY, sandbox_id="gw",
                                   sandbox_type="modal_vm", sandbox_ids={"gateway_server": "gw"},
-                                  environment_card_url=f"{GATEWAY}{WELL_KNOWN_PATH}", mcp_url=f"{GATEWAY}/mcp")
+                                  environment_card_url=f"{GATEWAY}{WELL_KNOWN_PATH}", mcp_url=f"{GATEWAY}/mcp",
+                                  require_role_tokens=bool(options.get("require_role_tokens")))
 
     async def close(self):
         made.log.append(("close", "gateway"))
@@ -687,6 +688,20 @@ async def test_a_computer_routing_sites_boots_held_and_routes_the_multi_envs_web
     assert [r.env_id for r in ready.await_args.args[0]] == ["office"]
     assert sorted(log[5:]) == [("routed", "desktop", ["shop", "blog"]), ("routed", "laptop", ["blog"])]
     assert set(deployed.child_envs) == {"desktop", "laptop", "kiosk"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_role_tokens", [True, False])
+async def test_a_computer_presents_its_token_to_the_sites_of_a_gateway_that_requires_role_tokens(
+        gateway, providers, routes, require_role_tokens):
+    desktop = FakeComputer("desktop")
+    desktop.route_sites = AsyncMock()
+
+    await _multi(desktop, websites=["shop"]).deploy(child_envs={"desktop": {"env_params": {"site_routing": True}}},
+                                                    require_role_tokens=require_role_tokens)
+
+    [site] = desktop.route_sites.await_args.args[0]
+    assert site.get("presents_token", False) is require_role_tokens
 
 
 @pytest.mark.asyncio
