@@ -19,6 +19,7 @@ from typing import NamedTuple
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
+from tst.util.docker_cli import docker_cli
 
 # Each test deploys a real GatewayEnv + MCP servers on sandbox VMs
 # (~5-15 min per test). Mark the entire module as slow.
@@ -318,11 +319,7 @@ def agentenv_items_env() -> MCPServerEnv:
         shutil.copy(server_dir / "Dockerfile", bd / "Dockerfile")
         shutil.copy(server_dir / "seed.json", bd / "seed.json")
         logger.info("Building agentenv items Docker image...")
-        result = subprocess.run(
-            ["docker", "build", "--platform", "linux/amd64", "-t", "mcp-items", str(bd)],
-            capture_output=True,
-            text=True,
-        )
+        result = docker_cli("build", "--platform", "linux/amd64", "-t", "mcp-items", str(bd))
         if result.returncode != 0:
             raise RuntimeError(f"items build failed: {result.stderr}")
 
@@ -355,11 +352,7 @@ def agentenv_website_env() -> WebsiteEnv:
         shutil.copy(server_dir / "server.py", bd / "server.py")
         shutil.copy(server_dir / "Dockerfile", bd / "Dockerfile")
         logger.info("Building agentenv website backend Docker image...")
-        result = subprocess.run(
-            ["docker", "build", "--platform", "linux/amd64", "-t", "agentenv-website-backend", str(bd)],
-            capture_output=True,
-            text=True,
-        )
+        result = docker_cli("build", "--platform", "linux/amd64", "-t", "agentenv-website-backend", str(bd))
         if result.returncode != 0:
             raise RuntimeError(f"website backend build failed: {result.stderr}")
     backend_artifact = DockerImageArtifact.put(
@@ -2142,11 +2135,7 @@ def cardless_probe_env() -> MCPServerEnv:
         shutil.copy(server_dir / "server.py", bd / "server.py")
         shutil.copy(server_dir / "Dockerfile", bd / "Dockerfile")
         logger.info("Building cardless probe Docker image...")
-        result = subprocess.run(
-            ["docker", "build", "--platform", "linux/amd64", "-t", "mcp-cardless-probe", str(bd)],
-            capture_output=True,
-            text=True,
-        )
+        result = docker_cli("build", "--platform", "linux/amd64", "-t", "mcp-cardless-probe", str(bd))
         if result.returncode != 0:
             raise RuntimeError(f"cardless probe build failed: {result.stderr}")
 
@@ -3845,12 +3834,9 @@ def reminder_env() -> MCPServerEnv:
     """Build the real `reminder` server, which carries the clock/v1 ClockConsumerMixin."""
     build_ctx = _mcp_server_build_ctx("reminder")
     logger.info("Building reminder Docker image...")
-    build = subprocess.run(
-        ["docker", "build", "--platform", "linux/amd64",
+    build = docker_cli("build", "--platform", "linux/amd64",
          "-f", str(build_ctx / "reminder" / "Dockerfile"),
-         "-t", "mcp-reminder-clock", str(build_ctx)],
-        capture_output=True, text=True,
-    )
+         "-t", "mcp-reminder-clock", str(build_ctx))
     if build.returncode != 0:
         raise RuntimeError(f"reminder build failed: {build.stderr[-2000:]}")
     rid = _secrets.token_hex(3)
@@ -3965,12 +3951,9 @@ def _build_clock_mcp_env(spec: "_ClockServerSpec") -> MCPServerEnv:
     build_ctx = _mcp_server_build_ctx(spec.server)
     tag = f"mcp-{spec.env_name}-clock"
     logger.info(f"Building {spec.server} Docker image...")
-    build = subprocess.run(
-        ["docker", "build", "--platform", "linux/amd64",
+    build = docker_cli("build", "--platform", "linux/amd64",
          "-f", str(build_ctx / spec.server / "Dockerfile"),
-         "-t", tag, str(build_ctx)],
-        capture_output=True, text=True,
-    )
+         "-t", tag, str(build_ctx))
     if build.returncode != 0:
         raise RuntimeError(f"{spec.server} build failed: {build.stderr[-2000:]}")
     rid = _secrets.token_hex(3)
@@ -5996,8 +5979,8 @@ SLOW_BOOT_S = 100
 @pytest.fixture(scope="module")
 def slow_boot_site_image() -> DockerImageArtifact:
     """The image of a site that answers nothing until it has booted, from ``tst/data/slow_boot_website``."""
-    result = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-t", "agentenv-slow-boot-website",
-                             str(TST_DATA_DIR / "slow_boot_website")], capture_output=True, text=True)
+    result = docker_cli("build", "--platform", "linux/amd64", "-t", "agentenv-slow-boot-website",
+                             str(TST_DATA_DIR / "slow_boot_website"))
     if result.returncode != 0:
         raise RuntimeError(f"slow boot website build failed: {result.stderr}")
     return DockerImageArtifact.put(id="integ-test-slow-boot-website", description="A site slow to boot",

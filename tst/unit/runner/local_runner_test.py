@@ -185,6 +185,38 @@ async def test_workers_bound_concurrency(docs, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_with_no_workers_configured_it_runs_two_at_once_unless_a_caller_admits_more(docs, monkeypatch):
+    gauge = {"cur": 0, "max": 0}
+
+    async def track(_kw):
+        gauge["cur"] += 1
+        gauge["max"] = max(gauge["max"], gauge["cur"])
+        await asyncio.sleep(0.15)
+        gauge["cur"] -= 1
+
+    _install_task(monkeypatch, _FakeTask(on_run=track))
+    runner = LocalRunner()
+    assert (runner.workers, runner.workers_limit) == (2, None)
+    runner.admit(3)
+    runner.admit(1)
+    handles = [await runner.submit("t1", 1) for _ in range(5)]
+    try:
+        for h in handles:
+            await _drain(runner, h.run_id)
+    finally:
+        await runner.stop()
+    assert (gauge["max"], runner.workers) == (3, 3)
+
+
+def test_configured_workers_are_a_ceiling_a_caller_is_refused_above():
+    runner = LocalRunner(workers=2)
+    runner.admit(2)
+    with pytest.raises(ValueError, match="runs at most 2 runs at once"):
+        runner.admit(3)
+    assert (runner.workers, runner.workers_limit) == (2, 2)
+
+
+@pytest.mark.asyncio
 async def test_cancel_preempts_a_running_task(docs, monkeypatch):
     """Cancel actually stops the work — Task.run() is preempted at its current await, so a
     later step never runs (not just a relabel to CANCELED)."""

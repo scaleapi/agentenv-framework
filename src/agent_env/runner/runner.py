@@ -137,6 +137,19 @@ class Runner(ABC):
     async def cancel(self, run_id: str) -> bool:
         """Request cancellation; True if the run was queued/running and is now canceled."""
 
+    @property
+    def workers_limit(self) -> Optional[int]:
+        """The most runs this runner runs at once when its configuration sets that; None when nothing configured it,
+        though it may apply a default of its own."""
+        return None
+
+    def admit(self, concurrency: int) -> None:
+        """Get ready for a caller that keeps up to ``concurrency`` runs in flight, before its first submit: refused with
+        ValueError above the configured ``workers_limit``. A runner with only a default of its own raises it."""
+        if (limit := self.workers_limit) is not None and concurrency > limit:
+            raise ValueError(f"the configured [runner] runs at most {limit} runs at once (its workers), so "
+                             f"{concurrency} can't be in flight: ask for at most {limit}, or configure more workers")
+
     async def start(self) -> None:
         """Begin processing work. No-op for runners backed by an external service."""
 

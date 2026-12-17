@@ -18,6 +18,7 @@ from agentenv_protocol import CONTROL_TOKEN_ENV
 from agentenv_protocol.client import control_token_headers
 
 import agent_env
+from tst.util.docker_cli import docker_cli
 
 pytestmark = [pytest.mark.integration]
 
@@ -33,8 +34,8 @@ CONTROL_TOKEN = "c" * 32
 def container(request):
     image, shell = request.param
     name = f"proxy-{shell}-{uuid.uuid4().hex[:8]}"
-    started = subprocess.run(["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1::{PORT}",
-                              f"mirror.gcr.io/library/{image}", "sleep", "infinity"], capture_output=True, text=True)
+    started = docker_cli("run", "-d", "--name", name, "-p", f"127.0.0.1::{PORT}",
+                              f"mirror.gcr.io/library/{image}", "sleep", "infinity")
     assert started.returncode == 0, started.stderr
     try:
         yield name, shell

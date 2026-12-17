@@ -52,6 +52,7 @@ from pathlib import Path
 
 from agent_env.artifact import DockerImageArtifact
 from agent_env.store.base import NotFoundError, ObjectAlreadyExistsError
+from tst.util.docker_cli import docker_cli
 
 logger = logging.getLogger(__name__)
 
@@ -161,11 +162,7 @@ def build_or_reuse(
 
     local = f"{tag}:{ctx_hash}-{uuid.uuid4().hex[:_LOCAL_TAG_RANDOM_CHARS]}"
     logger.info(f"Building {local} for {content_id}...")
-    result = subprocess.run(
-        ["docker", "build", "--platform", platform, "-f", str(dockerfile), "-t", local, str(context)],
-        capture_output=True,
-        text=True,
-    )
+    result = docker_cli("build", "--platform", platform, "-f", str(dockerfile), "-t", local, str(context))
     if result.returncode != 0:
         raise RuntimeError(f"{tag} build failed: {result.stderr}")
 

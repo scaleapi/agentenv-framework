@@ -9,7 +9,6 @@ import json
 import re
 import shutil
 import socket
-import subprocess
 import threading
 import time
 import uuid
@@ -29,6 +28,7 @@ from agent_env.task_step.task_steps.deploy_human_agent import DeployHumanAgentTa
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from tst.integration.utils.registry import REGISTRY_IMAGE
 from tst.util.a2a_test_agent import AGENT_DIR, put_test_agent
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -37,7 +37,7 @@ PEER_READY_SECONDS = 15
 
 
 def _docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True)
+    return docker_cli(*args)
 
 
 def _free_port() -> int:

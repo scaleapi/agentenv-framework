@@ -48,10 +48,14 @@ class LocalRunner(Runner):
     # How long after it last marked a run seen an owner still counts as alive, whatever its pid looks like.
     OWNER_LEASE_SECONDS = run_store.OWNER_LEASE_SECONDS
 
-    def __init__(self, workers: int = 2) -> None:
-        if workers < 1:
+    # How many runs it runs at once when its configuration sets no workers, unless a caller admits more.
+    DEFAULT_WORKERS = 2
+
+    def __init__(self, workers: Optional[int] = None) -> None:
+        if workers is not None and workers < 1:
             raise ValueError(f"workers must be >= 1, got {workers}")
-        self.workers = int(workers)
+        self._configured = None if workers is None else int(workers)
+        self.workers = self._configured or self.DEFAULT_WORKERS
         self._sem = asyncio.Semaphore(self.workers)
         self._inflight: dict[str, asyncio.Task] = {}
         self._tearing_down: set[str] = set()  # runs past their task, removing what it deployed
@@ -152,6 +156,17 @@ class LocalRunner(Runner):
                                run_id, type(result).__name__, result)
 
     # --- Runner API --------------------------------------------------------
+
+    @property
+    def workers_limit(self) -> Optional[int]:
+        return self._configured
+
+    def admit(self, concurrency: int) -> None:
+        """Refused above configured workers; with none configured, its default grows to ``concurrency``."""
+        super().admit(concurrency)
+        for _ in range(concurrency - self.workers):
+            self._sem.release()
+        self.workers = max(self.workers, concurrency)
 
     async def submit(
         self,

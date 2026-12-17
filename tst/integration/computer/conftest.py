@@ -44,6 +44,7 @@ from tst.integration.env.envs.server_env_local_test import _put_items_image
 from tst.integration.store.local_parallel_deploy_test import _seed_bootstrap_envs
 from tst.util import package_cache
 from tst.util.published_image import pull_published_else_build
+from tst.util.docker_cli import docker_cli
 
 BASE = Path(agent_env.__file__).parent / "computers" / "artifacts" / "ubuntu-24.04"
 CUA_DRIVER = Path(__file__).parent / "cua-driver"
@@ -219,17 +220,9 @@ def _no_app_alone_but(target: str | None):
     return composing
 
 
-#: How many characters of docker's stderr a failed call's error carries: the last, where docker says what failed.
-DOCKER_ERROR_CHARS = 2000
-
-
 def docker(*args: str) -> subprocess.CompletedProcess:
     """``docker`` with ``args``; a failure carries docker's own error, which the exception alone doesn't show."""
-    try:
-        return subprocess.run(["docker", *args], check=True, capture_output=True)
-    except subprocess.CalledProcessError as e:
-        e.add_note(f"docker's stderr: {e.stderr.decode(errors='replace')[-DOCKER_ERROR_CHARS:]}")
-        raise
+    return docker_cli(*args, check=True, text=False)
 
 
 @pytest.fixture

@@ -4,19 +4,26 @@ with a Pixel-6-sized AVD and a stand-in service beside it, which writes its envi
 
 import fcntl
 import hashlib
+import http.client
 import json
+import logging
 import os
 import shutil
 import stat
 import subprocess
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
 
 from agent_env.config.paths import cache_root
 from agent_env.providers.sandbox_providers.host_images import SOURCES_LABEL
+from tst.util.docker_cli import RETRY_PAUSES_S, docker_cli
+
+logger = logging.getLogger(__name__)
 
 SDK = "https://dl.google.com/android/repository/"
 DEBS = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/"
@@ -174,9 +181,8 @@ def _as_root(member: tarfile.TarInfo) -> tarfile.TarInfo:
 
 def _image(tag: str, dockerfile: str, context: Path, *args: str) -> str:
     if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
-        built = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag, "--label",
-                                f"{SOURCES_LABEL}={tag}", *args, "-f", "-", str(context)],
-                               input=dockerfile, text=True, capture_output=True)
+        built = docker_cli("build", "--platform", "linux/amd64", "-q", "-t", tag, "--label",
+                                f"{SOURCES_LABEL}={tag}", *args, "-f", "-", str(context), input=dockerfile)
         if built.returncode:
             raise RuntimeError(f"building {tag} failed:\n{built.stderr}")
     return tag
@@ -198,10 +204,23 @@ def _protocol_digest() -> str:
 
 
 def _download(url: str, sha256: str, folder: Path) -> Path:
+    """``url``'s file, checked against its pinned ``sha256``, kept in ``folder``; fetched again after each pause in
+    ``RETRY_PAUSES_S`` when the network fails it, as a lookup that found no address once did on a runner."""
     path = folder / f"{sha256[:16]}-{url.rsplit('/', 1)[1]}"
     if path.exists():
         return path
     folder.mkdir(parents=True, exist_ok=True)
+    for pause in (*RETRY_PAUSES_S, None):
+        try:
+            return _fetch(url, sha256, path)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
+            if pause is None or isinstance(e, urllib.error.HTTPError) and e.code < 500 and e.code != 429:
+                raise
+            logger.warning("Fetching %s failed (%s), so it's fetched again in %s s", url, e, pause)
+            time.sleep(pause)
+
+
+def _fetch(url: str, sha256: str, path: Path) -> Path:
     part, digest = path.with_name(f"{path.name}.part"), hashlib.sha256()
     with urllib.request.urlopen(url, timeout=60) as response, part.open("wb") as out:
         while chunk := response.read(1 << 20):
@@ -234,7 +253,6 @@ def _unzip(archive: Path, into: Path) -> None:
 def _unpack_deb(deb: Path, lib: Path, launcher: str) -> None:
     """``deb``'s shared libraries, in its usr/lib/x86_64-linux-gnu, copied into ``lib``."""
     lib.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+    docker_cli("run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
                     "-v", f"{deb.parent}:/debs:ro", "-v", f"{lib}:/lib-out", "--entrypoint", "sh", launcher, "-c",
-                    f'd=$(mktemp -d) && dpkg-deb -x "/debs/{deb.name}" "$d" && cp -a "$d"/usr/lib/x86_64-linux-gnu/. /lib-out/'],
-                   check=True, capture_output=True, text=True)
+                    f'd=$(mktemp -d) && dpkg-deb -x "/debs/{deb.name}" "$d" && cp -a "$d"/usr/lib/x86_64-linux-gnu/. /lib-out/', check=True)

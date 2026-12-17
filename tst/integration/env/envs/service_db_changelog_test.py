@@ -17,6 +17,7 @@ import psycopg2
 import pytest
 
 from agent_env.providers.env_state import LocalPostgresStateProvider
+from tst.util.docker_cli import docker_cli
 
 pytestmark = [pytest.mark.integration]
 
@@ -28,14 +29,8 @@ _PG_PASSWORD = "test"
 def pg_conn():
     """A ready psycopg2 connection to a throwaway Postgres container."""
     name = f"agentenv-changelog-it-{uuid.uuid4().hex[:8]}"
-    subprocess.run(
-        [
-            "docker", "run", "-d", "--rm", "--name", name,
-            "-e", f"POSTGRES_PASSWORD={_PG_PASSWORD}",
-            "-P", _PG_IMAGE,
-        ],
-        check=True, capture_output=True, text=True,
-    )
+    docker_cli("run", "-d", "--rm", "--name", name, "-e", f"POSTGRES_PASSWORD={_PG_PASSWORD}", "-P", _PG_IMAGE,
+               check=True)
     try:
         host_port = (
             subprocess.run(

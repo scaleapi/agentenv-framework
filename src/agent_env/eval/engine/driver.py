@@ -1,0 +1,267 @@
+"""An eval instance's runs driven to their end through the Runner seam, by the instance's one driver.
+
+The driver records the instance, planning, before the first submit, takes its lease and marks it running. It then
+submits each slot's attempt in the plan's order, replica i of every task before replica i+1 of any, with at most
+``max_concurrency`` in flight. Each attempt is a run of its own, on a task instance of its own, naming its slot in its
+metadata (``EVAL_SLOT_KEY``), from which a runner that honours idempotency keys derives ``attempt_key``. When the
+runner says a run ended, its slot takes the result the run's task instance recorded (``agent_env.task.result``), never
+a score from its metadata. A grader failure leaves the slot ungraded, flagged for the task's author, and nothing is run
+again here, an infrastructure failure included. The summary is written after every poll in which a slot got a result,
+and the final one as the lease is released, finished.
+
+On a first Ctrl-C or SIGTERM (``drive``) the driver cancels the runs in flight and waits for each to end, its attempt
+ending as its run did, cancelled or as it finished first, and releases the instance interrupted; slots never submitted
+stay planned. A second stops the waiting: the attempts still in flight end cancelled at once. A driver that fails does
+the same before it raises, unless its lease moved on, when the instance is its new driver's.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import dataclasses
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Callable, Mapping, Optional
+
+from agent_env.config import get_runner
+from agent_env.eval.engine.plan import EvalPlan, EvalRequest, plan_eval
+from agent_env.eval.instance import Attempt, EvalInstanceStatus, Slot, SlotState
+from agent_env.eval.instance_store import (DRIVER_LEASE_SECONDS, DriverLease, LeaseLostError, create_eval_instance,
+                                           new_driver_holder, take_driver)
+from agent_env.eval.summary.load import read_summary_inputs
+from agent_env.eval.summary.record import EvalSummary, summarize
+from agent_env.runner.runner import RunHandle, Runner, RunRecord, RunStatus
+from agent_env.task.interrupts import Interrupts, tearing_down
+from agent_env.task.result import UNCLASSIFIED, Cause, RunResult
+from agent_env.task.store import EVAL_SLOT_KEY, find_task_instance
+
+logger = logging.getLogger(__name__)
+
+_STATES = {RunResult.PASSED: SlotState.GRADED, RunResult.BELOW_THRESHOLD: SlotState.GRADED,
+           RunResult.GRADED: SlotState.GRADED, RunResult.UNGRADED: SlotState.UNGRADED,
+           RunResult.CANCELLED: SlotState.CANCELLED}
+
+
+class EventKind(StrEnum):
+    CREATED = "created"
+    SUBMITTED = "submitted"
+    ENDED = "ended"
+    CANCELLING = "cancelling"
+    STOPPED_WAITING = "stopped_waiting"
+    RELEASED = "released"
+
+
+@dataclass(frozen=True)
+class EvalEvent:
+    """What a driver did, for its caller to show: ``slot`` as it stands after it, the attempt's ``run_id``, and, for
+    an attempt that ended in a grader failure, ``task_bug``."""
+
+    kind: EventKind
+    instance_id: str
+    slot: Optional[Slot] = None
+    run_id: Optional[str] = None
+    task_bug: bool = False
+
+
+@dataclass(frozen=True)
+class EvalRun:
+    """How a driven instance ended: its status, its final summary and, under ``drive``, the first signal it got."""
+
+    instance_id: str
+    status: EvalInstanceStatus
+    summary: EvalSummary
+    signum: Optional[int] = None
+
+
+@dataclass
+class _InFlight:
+    slot_id: str
+    handle: RunHandle
+
+
+def slot_state(result: Optional[Mapping[str, Any]], record: RunRecord) -> SlotState:
+    """The state an attempt ends in, from the result its task instance recorded: graded, ungraded (interrupted when
+    that is the cause), or cancelled. A run that recorded none ended before its steps did: cancelled when its runner
+    cancelled it, else ungraded."""
+    if result is None:
+        return SlotState.CANCELLED if record.status is RunStatus.CANCELED else SlotState.UNGRADED
+    state = _STATES.get(result.get("result"), SlotState.UNGRADED)
+    if state is SlotState.UNGRADED and result.get("cause") == Cause.INTERRUPTED:
+        return SlotState.INTERRUPTED
+    return state
+
+
+class EvalDriver:
+    """Drives one planned instance through ``runner``: ``start`` records it and takes its lease, ``run`` submits and
+    follows its attempts to the end and releases it. ``result`` is how it ended, once it has."""
+
+    POLL_SECONDS = 2.0
+    RENEW_SECONDS = DRIVER_LEASE_SECONDS / 4
+
+    def __init__(self, plan: EvalPlan, runner: Runner, on_event: Optional[Callable[[EvalEvent], None]] = None):
+        self.plan, self.runner = plan, runner
+        self.on_event = on_event or _log
+        self.slots = {slot.id: slot for slot in plan.slots}
+        self.result: Optional[EvalRun] = None
+        self._ledgers: dict[str, list[Mapping[str, Any]]] = {}
+        self._in_flight: dict[str, _InFlight] = {}
+        self._lease: Optional[DriverLease] = None
+        self._renewed = time.monotonic()
+
+    @property
+    def instance_id(self) -> str:
+        return self.plan.instance.id
+
+    def start(self) -> None:
+        """Record the instance and its slots, planning, take its lease and mark it running."""
+        create_eval_instance(self.plan.instance, self.plan.slots)
+        self._event(EventKind.CREATED)
+        self._lease = take_driver(self.instance_id, new_driver_holder())
+        self._lease.update(status=EvalInstanceStatus.RUNNING)
+        self._renewed = time.monotonic()
+
+    async def run(self) -> EvalRun:
+        """Every slot's attempt to its end, then the instance released finished. Cancelled, or failed but for a lease
+        that moved on, it cancels the runs in flight and releases the instance interrupted before it raises."""
+        if self._lease is None:
+            self.start()
+        try:
+            await self._submit_and_follow()
+        except LeaseLostError:
+            raise
+        except (asyncio.CancelledError, Exception):
+            await self._interrupt()
+            raise
+        return self._release(EvalInstanceStatus.FINISHED)
+
+    async def _submit_and_follow(self) -> None:
+        queue, limit = deque(self.plan.slots), self.plan.instance.settings.max_concurrency
+        while True:
+            if await self._poll():
+                self._lease.update(summary=self._summary(EvalInstanceStatus.RUNNING).stored())
+            while queue and len(self._in_flight) < limit:
+                await self._submit(queue.popleft())
+            if not queue and not self._in_flight:
+                return
+            await self._wait()
+
+    async def _wait(self) -> None:
+        """One poll interval, the lease renewed first when it's due."""
+        if time.monotonic() - self._renewed >= self.RENEW_SECONDS:
+            self._lease.renew()
+            self._renewed = time.monotonic()
+        await asyncio.sleep(self.POLL_SECONDS)
+
+    async def _submit(self, slot: Slot) -> None:
+        request, task, n = self.plan.request, self.plan.task(slot), len(slot.attempts) + 1
+        metadata = {**copy.deepcopy(dict(request.metadata)),
+                    "user_overrides": self.plan.resolution.run_overrides(task, request.user_overrides),
+                    EVAL_SLOT_KEY: {"eval_instance_id": self.instance_id, "slot": slot.id, "attempt": n}}
+        submitting = asyncio.ensure_future(self.runner.submit(
+            task.id, task.version, agent_model=request.agent_model, agent_artifact_id=request.agent_artifact_id,
+            metadata=metadata))
+        try:
+            handle = await asyncio.shield(submitting)
+        except asyncio.CancelledError:
+            self._record(slot, n, await submitting)  # a run submitted as the cancel came is recorded, so it's cancelled
+            raise
+        self._record(slot, n, handle)
+
+    def _record(self, slot: Slot, n: int, handle: RunHandle) -> None:
+        self.slots[slot.id] = self._lease.append_attempt(slot.id, Attempt(handle.run_id, handle.instance_id), n=n)
+        self._in_flight[handle.run_id] = _InFlight(slot.id, handle)
+        self._event(EventKind.SUBMITTED, slot.id, handle.run_id)
+
+    async def _poll(self) -> bool:
+        """End the attempt of every run in flight the runner says ended; whether any did."""
+        ended = False
+        for run_id, flight in list(self._in_flight.items()):
+            record = await self.runner.status(run_id)
+            if record is not None and record.status.is_terminal:
+                self._end(run_id, flight, record)
+                ended = True
+        return ended
+
+    def _end(self, run_id: str, flight: _InFlight, record: RunRecord) -> None:
+        run = find_task_instance(flight.handle.instance_id)
+        result = run.result[-1] if run is not None and run.result else None
+        if run is not None:
+            self._ledgers[run.instance_id] = list(run.usage)
+        state = slot_state(result, record)
+        if result is None and state is SlotState.UNGRADED:
+            result = {"result": str(RunResult.UNGRADED), "cause": UNCLASSIFIED, "error": record.error}
+        self.slots[flight.slot_id] = self._lease.end_attempt(flight.slot_id, run_id, state, result)
+        del self._in_flight[run_id]
+        self._event(EventKind.ENDED, flight.slot_id, run_id,
+                    task_bug=state is SlotState.UNGRADED and result.get("cause") == Cause.VERIFIER_FAILED)
+
+    async def _interrupt(self) -> None:
+        self._event(EventKind.CANCELLING)
+        try:
+            await asyncio.gather(*(self.runner.cancel(run_id) for run_id in list(self._in_flight)))
+            while self._in_flight:
+                if not await self._poll():
+                    await self._wait()
+        except asyncio.CancelledError:
+            self._event(EventKind.STOPPED_WAITING)
+            for run_id, flight in list(self._in_flight.items()):
+                self.slots[flight.slot_id] = self._lease.end_attempt(flight.slot_id, run_id, SlotState.CANCELLED)
+                del self._in_flight[run_id]
+            self._release(EvalInstanceStatus.INTERRUPTED)
+            raise
+        self._release(EvalInstanceStatus.INTERRUPTED)
+
+    def _summary(self, status: EvalInstanceStatus) -> EvalSummary:
+        """A progress summary from the slots this driver holds and the usage of the attempts that have ended."""
+        return summarize(dataclasses.replace(self.plan.instance, status=status), list(self.slots.values()),
+                         self.plan.grades, agents=self.plan.agents, ledgers=self._ledgers)
+
+    def _release(self, status: EvalInstanceStatus) -> EvalRun:
+        """Release the lease with ``status`` and the final summary, every slot and ledger read again."""
+        summary = read_summary_inputs(self.instance_id, tasks=self.plan.grades, agents=self.plan.agents,
+                                      ledgers=dict(self._ledgers), final=True).summarize(status=status)
+        self._lease.release(status=status, summary=summary.stored())
+        self.result = EvalRun(self.instance_id, status, summary)
+        self._event(EventKind.RELEASED)
+        return self.result
+
+    def _event(self, kind: EventKind, slot_id: Optional[str] = None, run_id: Optional[str] = None, **fields) -> None:
+        self.on_event(EvalEvent(kind, self.instance_id, self.slots.get(slot_id) if slot_id else None, run_id,
+                                **fields))
+
+
+def drive(request: EvalRequest, runner: Optional[Runner] = None, *,
+          on_event: Optional[Callable[[EvalEvent], None]] = None) -> EvalRun:
+    """Plan ``request`` and drive it to its end in this process, through ``runner`` (the configured one by default):
+    the blocking entry point a command calls. It takes over Ctrl-C and SIGTERM while it runs, and stops the runner at
+    the end, so a runner that runs in this process tears its runs down; a process that serves its runner to others
+    awaits ``EvalDriver.run`` instead. A refusal while planning raises before anything is written."""
+    runner = runner or get_runner()
+    driver = EvalDriver(plan_eval(request, runner), runner, on_event)
+    with Interrupts() as interrupts:
+        driver.start()
+        [outcome] = interrupts.run(interrupts.gather([_owning(driver)], lambda count: None))
+    if not outcome.cancelled() and outcome.exception() is not None:
+        raise outcome.exception()
+    return dataclasses.replace(driver.result, signum=interrupts.signum)
+
+
+async def _owning(driver: EvalDriver) -> EvalRun:
+    """``driver.run()``, then the runner stopped, spared from a first signal so its runs finish tearing down, short of
+    a second. Never ``start()``: that is a serving process's."""
+    try:
+        return await driver.run()
+    finally:
+        if asyncio.current_task().cancelling() < 2:
+            tearing_down()
+            await driver.runner.stop()
+
+
+def _log(event: EvalEvent) -> None:
+    slot = event.slot
+    logger.info("Eval instance %s: %s%s%s", event.instance_id, event.kind,
+                f" {slot.id} ({slot.state})" if slot else "", f" run {event.run_id}" if event.run_id else "")

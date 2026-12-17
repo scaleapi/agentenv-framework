@@ -24,6 +24,7 @@ from agentenv_protocol.types import WELL_KNOWN_PATH
 from agent_env.env.envs import playwright_mcp
 from agent_env.providers.sandbox_providers.host_images import host_platform
 from tst.util.published_image import pull_published_else_build
+from tst.util.docker_cli import docker_cli
 
 pytestmark = [pytest.mark.integration, pytest.mark.int_test_slow]
 
@@ -80,7 +81,7 @@ print(json.dumps({"card_first": card_at is not None and mcp_at is not None and c
 
 
 def _docker(*args: str) -> str:
-    return subprocess.run(["docker", *args], check=True, capture_output=True, text=True).stdout
+    return docker_cli(*args, check=True).stdout
 
 
 def _processes(container: str, pattern: str, signal: int | None = None) -> list[str]:

@@ -43,7 +43,7 @@ class SummaryInputs:
     agents: Mapping[TaskKey, Optional[str]]
     ledgers: Mapping[str, list[Mapping[str, Any]]]
 
-    def summarize(self, options: StatsOptions = StatsOptions(), status: Optional[str] = None) -> EvalSummary:
+    def summarize(self, options: Optional[StatsOptions] = None, status: Optional[str] = None) -> EvalSummary:
         return summarize(self.instance, self.slots, self.tasks, agents=self.agents, ledgers=self.ledgers,
                          options=options, status=status)
 

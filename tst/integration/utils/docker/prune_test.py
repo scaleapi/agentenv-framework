@@ -5,7 +5,6 @@ import io
 import shutil
 import subprocess
 import tarfile
-import time
 import uuid
 from pathlib import Path
 
@@ -13,12 +12,12 @@ import pytest
 
 from agent_env.utils.docker.prune import write_pruned
 from tst.util.capabilities import missing_capability_reason
+from tst.util.docker_cli import docker_cli
 
 pytestmark = [pytest.mark.integration, pytest.mark.int_test_slow]
 
 BASE = "mirror.gcr.io/library/python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf"
 #: How long to wait before pulling the base again, after each failed pull.
-PULL_WAITS_S = (10, 20)
 DOCKERFILE = f"""FROM {BASE} AS build
 COPY tools/gen.sh /gen.sh
 RUN sh /gen.sh > /built.txt
@@ -72,8 +71,8 @@ def _stored_context(path: Path) -> Path:
 
 
 def _build(context: Path, tag: str) -> None:
-    result = subprocess.run(["docker", "build", "-q", "-f", str(context / "server" / "Dockerfile"), "-t", tag,
-                             str(context)], capture_output=True, text=True)
+    result = docker_cli("build", "-q", "-f", str(context / "server" / "Dockerfile"), "-t", tag,
+                             str(context))
     assert result.returncode == 0, result.stderr
 
 
@@ -100,10 +99,7 @@ def docker():
     takes it from here rather than ask the registry for it again mid-build, which failed a build on main."""
     if shutil.which("docker") is None or subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
         pytest.skip(missing_capability_reason("docker_daemon"))
-    for wait in (*PULL_WAITS_S, None):
-        if subprocess.run(["docker", "pull", "--quiet", BASE], capture_output=True).returncode == 0 or wait is None:
-            break
-        time.sleep(wait)
+    docker_cli("pull", "--quiet", BASE)
     tags = []
     yield tags
     for tag in tags:
@@ -150,10 +146,8 @@ def test_folders_of_one_name_written_from_two_stored_contexts_each_build_their_o
         folder = tmp_path / f"bundle-v{version}" / "envs" / name
         write_pruned(archive, {folder: "Dockerfile"})
         docker.append(f"prune-{name}-v{version}")
-        result = subprocess.run(["docker", "build", "-q", "--no-cache", "-t", docker[-1], str(folder)],
-                                capture_output=True, text=True)
+        result = docker_cli("build", "-q", "--no-cache", "-t", docker[-1], str(folder))
         assert result.returncode == 0, result.stderr
-        built.append(subprocess.run(["docker", "run", "--rm", docker[-1], "cat", "/version.txt"], capture_output=True,
-                                    text=True, check=True).stdout)
+        built.append(docker_cli("run", "--rm", docker[-1], "cat", "/version.txt", check=True).stdout)
 
     assert built == ["version 1\n", "version 2\n"]
