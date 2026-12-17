@@ -80,6 +80,7 @@ from .constants import (
     SITE_LEGACY_STATE_ROUTES,
     tool_name_clashes_text,
 )
+from .activity import ServerActivity, in_state as activity_in_state
 from .browser_proxy import PING_INTERVAL_S, BrowserRoutes, TokenRedaction
 from .caller import Caller
 from .changes import ChangeAttribution
@@ -286,6 +287,7 @@ class Gateway:
         self._mcp.settings.transport_security.enable_dns_rebinding_protection = False
         self._trigger_engine = TriggerEngine(self)
         self._deferred = DeferredCalls(self)
+        self._server_activity = ServerActivity()
         if self.website_urls:
             @self._mcp.tool(name="list_website_urls", description="List available website URLs that can be browsed.")
             async def list_website_urls() -> list[str]:
@@ -408,7 +410,10 @@ class Gateway:
 
         @self._mcp.custom_route("/triggers/state", methods=["GET"])
         async def triggers_state(request: Request) -> Response:
-            return self._json_response(self._deferred.in_state(self._trigger_engine.state()), 200)
+            activity = await self._server_activity.read(
+                [(self._environment_name(key), url) for key, url in self.rest_proxy_urls.items()])
+            state = self._deferred.in_state(self._trigger_engine.state())
+            return self._json_response(activity_in_state(state, activity, self._clock.now()), 200)
 
         @self._mcp.custom_route("/triggers/usage", methods=["GET"])
         async def triggers_usage(request: Request) -> Response:
