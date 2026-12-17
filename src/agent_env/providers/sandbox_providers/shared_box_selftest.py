@@ -28,7 +28,7 @@ import yaml
 from agent_env.env import gateway as gateway_package
 from agent_env.env.gateway.constants import SLOT_TOKEN_HEADER
 from agent_env.providers.env_providers.constants import ENV_NETWORK
-from agent_env.providers.env_providers.env_gateway_provider import tear_down_slot
+from agent_env.providers.env_providers.shared_box_slot import tear_down_slot
 from agent_env.providers.env_providers.slot_compose import (
     DOOR_SERVICE_NAME,
     SLOT_RUNTIME,

@@ -24,6 +24,8 @@ from typing import NamedTuple, Optional
 from agent_env.a2a_agent.staging import drain_all, staged_changelogs
 from agent_env.env.env import DeployedEnv, DeployedSandboxEnv, Env
 from agent_env.env.envs._deployment import close_deployed
+from agent_env.providers.env_providers.shared_box_slot import tear_down_slot
+from agent_env.providers.env_providers.stack_layout import StackLayout
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     build_sandbox_provider,
@@ -62,6 +64,7 @@ class RecordedSandbox(NamedTuple):
     sandbox_id: str
     sandbox_type: Optional[str]  # the backend that made it; None leaves it to the slot's configured provider
     slot: str  # "sandbox", "env" or "agent"
+    shared_box_slot: Optional[StackLayout] = None
 
 
 @dataclass(frozen=True)
@@ -124,7 +127,8 @@ def _deployed(context: TaskStepContext) -> list[RecordedSandbox]:
     """The sandboxes ``context``'s deployed sandbox, env and agent records name."""
     found = [RecordedSandbox(sandbox.sandbox_id, sandbox.sandbox_type, "sandbox")
              for sandbox in context.deployed_sandboxes]
-    found += [RecordedSandbox(sandbox_id, sandbox_type, "env")
+    found += [RecordedSandbox(sandbox_id, sandbox_type, "env",
+                              _slot_of(env.env_id, getattr(env, "stack_layout", None)) if sandbox_id == env.sandbox_id else None)
               for env in context.deployed_envs for sandbox_id, sandbox_type in env_sandbox_ids(env)]
     found += [RecordedSandbox(agent.sandbox_id, agent.sandbox_type, "agent")
               for agent in context.deployed_agents if agent.sandbox_id]
@@ -138,12 +142,26 @@ def _rolled_back(context: TaskStepContext) -> list[RecordedSandbox]:
         gone = reset.get("rolled_back_sandboxes") or {}
         found += [RecordedSandbox(sandbox["sandbox_id"], sandbox["sandbox_type"], "sandbox")
                   for sandbox in gone.get("deployed_sandboxes") or []]
-        found += [RecordedSandbox(sandbox_id, sandbox_type, "env") for env in gone.get("deployed_envs") or []
+        found += [RecordedSandbox(sandbox_id, sandbox_type, "env",
+                                  _slot_of(env.get("env_id"), env.get("stack_layout"))
+                                  if sandbox_id == env["sandbox_id"] else None)
+                  for env in gone.get("deployed_envs") or []
                   for sandbox_id, sandbox_type in _sandbox_ids_of(env["sandbox_id"], env["sandbox_type"],
                                                                   env["sandbox_ids"])]
         found += [RecordedSandbox(agent["sandbox_id"], agent["sandbox_type"], "agent")
                   for agent in gone.get("deployed_agents") or []]
     return found
+
+
+def _slot_of(env_id: Optional[str], stack_layout: object) -> Optional[StackLayout]:
+    """The slot of a shared box an env record kept, or None. A damaged one is logged and read as none, so the box's
+    terminate is refused and the sandbox reported still up rather than the teardown failing."""
+    try:
+        layout = StackLayout.from_record(stack_layout)
+    except ValueError as e:
+        logger.warning("teardown: env %s's recorded stack layout can't be read, so its slot isn't released: %s", env_id, e)
+        return None
+    return layout if layout.is_slot else None
 
 
 def sandbox_ids(record) -> list[str]:
@@ -293,11 +311,15 @@ def env_sandbox_ids(env: DeployedEnv) -> list[tuple[str, Optional[str]]]:
 async def terminate(sandbox: RecordedSandbox) -> bool:
     """Terminate ``sandbox`` and say whether it ran on this machine: by id through the backend that made it, or, for
     a record that doesn't name one, through a live handle, since "not found" from a provider that didn't make the
-    sandbox doesn't mean it's gone."""
+    sandbox doesn't mean it's gone. A shared box isn't the run's to end: its ``shared_box_slot`` is torn down instead,
+    which leaves the box and the other slots running."""
     if sandbox.sandbox_type:
         provider = build_sandbox_provider(sandbox.sandbox_type)
         try:
-            await provider.terminate_sandbox(sandbox.sandbox_id)
+            if sandbox.shared_box_slot is not None:
+                await tear_down_slot(await provider.get_sandbox(sandbox.sandbox_id), sandbox.shared_box_slot)
+            else:
+                await provider.terminate_sandbox(sandbox.sandbox_id)
             return provider.ON_THIS_MACHINE
         finally:
             try:
@@ -306,7 +328,10 @@ async def terminate(sandbox: RecordedSandbox) -> bool:
             except Exception as error:
                 logger.warning("Closing teardown provider %s failed: %s: %s", sandbox.sandbox_type, type(error).__name__, error)
     handle = await _DEFAULT_PROVIDERS[sandbox.slot]().get_sandbox(sandbox.sandbox_id)
-    await handle.terminate()
+    if sandbox.shared_box_slot is not None:
+        await tear_down_slot(handle, sandbox.shared_box_slot)
+    else:
+        await handle.terminate()
     return handle.ON_THIS_MACHINE
 
 

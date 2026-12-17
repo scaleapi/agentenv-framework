@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from agent_env.providers.env_providers.constants import GATEWAY_APP_DIR
 
 SLOT_HOST_PORT_STRIDE = 1000
+SLOT_IMAGE_REPOSITORY = "agentenv-slot-image"
 MAX_PORT = 65535
 _COMPOSE_PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _SHELL_SAFE_PATH = re.compile(r"/[A-Za-z0-9/_.-]*")
@@ -92,6 +93,13 @@ class StackLayout:
         )
 
     @property
+    def slot_image_prefix(self) -> str:
+        """What every image tag this slot's loads give begins with, so its teardown finds them and no other slot's."""
+        if not self.is_slot:
+            raise ValueError("only a slot's images are tagged for it")
+        return f"{SLOT_IMAGE_REPOSITORY}/{self.compose_project}-"
+
+    @property
     def compose_file(self) -> str:
         return f"{self.app_dir}/docker-compose.yml"
 
@@ -145,9 +153,9 @@ class StackLayout:
     @property
     def teardown_script(self) -> str:
         """A root shell script that removes this slot's stack and nothing else on the VM: every container, volume and
-        network its compose project labels, then its dir and scratch files. Images stay, since every stack on the VM
-        shares them. Idempotent, and it needs no compose file, so it also clears a slot whose deploy failed before
-        writing one; a network another teardown of the slot removed meanwhile counts as removed. Raises for the
+        network its compose project labels, then the image tags its loads gave (``slot_image_prefix``), then its dir and
+        scratch files. An image another slot also loaded keeps that slot's tag. Idempotent, and it needs no compose file, so it also clears a slot whose deploy failed before
+        writing one; a network or tag another teardown of the slot removed meanwhile counts as removed. Raises for the
         default stack, which has the VM to itself and goes with it, and for any layout not made by ``for_slot``: a
         hand-built project such as ``s1-x`` would have its files caught by ``s1``'s glob."""
         if not self.is_slot:
@@ -165,6 +173,11 @@ class StackLayout:
             f"networks=$(docker network ls -q --filter {label})",
             'for network in $networks; do',
             '  if ! docker network rm "$network" >/dev/null && docker network inspect "$network" >/dev/null 2>&1; then exit 1; fi',
+            'done',
+            f"tags=$(docker images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' "
+            f"--filter {shlex.quote(f'reference={self.slot_image_prefix}*')})",
+            'for tag in $tags; do',
+            '  if ! docker rmi "$tag" >/dev/null && docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi',
             'done',
             f"rm -rf {shlex.quote(self.app_dir)} {shlex.quote(self.scratch_prefix)}*",
         ])

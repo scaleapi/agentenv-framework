@@ -52,6 +52,7 @@ from agent_env.env.envs.computer.utils import sites
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.website import WebsiteEnv
 from agent_env.env.envs.service_db import DATABASE_SERVICE_NAME
+from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT
 from agent_env.providers.env_state.local_postgres import INIT_SCRIPT_MOUNT_PATH
 from agent_env.store.base import NotFoundError
@@ -299,7 +300,16 @@ class MultiEnv(Env):
         return fields
 
     async def deploy(self, ttl_seconds: int = 10800, disk_size_gb: float = 10, gateway_mode: GatewayMode = GatewayMode.PERFORMANCE, cpu: float | None = None, memory_mb: int | None = None, sandbox_type: str | None = None, env_state_type: str | None = None, env_state_instance_id: str | None = None, artifact_id: str | None = None, artifact_version: int | None = None, *, attribution: Optional[Attribution] = None,
-                     child_envs: Optional[dict] = None) -> DeployedEnv:
+                     child_envs: Optional[dict] = None, slot: Optional[SharedBoxSlot] = None) -> DeployedEnv:
+        """Deploy the env and its children. ``slot`` puts the stack in that slot of a shared box instead of a sandbox of
+        its own (``EnvironmentGatewayProvider.deploy``); any other provider refuses it."""
+        from agent_env.providers import EnvironmentGatewayProvider
+
+        provider = provider_or_class(self)
+        if slot is not None and not issubclass(provider if isinstance(provider, type) else type(provider),
+                                               EnvironmentGatewayProvider):
+            raise ValueError(f"env '{self.id}' has env_provider_type '{self.env_provider_type}', which can't deploy into "
+                             "a slot of a shared box; only the gateway provider can")
         browser = self.website_browser()
         if refusal := self._child_envs_refusal(child_envs, sandbox_type, browser):
             raise ValueError(refusal)
@@ -314,6 +324,7 @@ class MultiEnv(Env):
                 disk_size_gb=disk_size_gb, gateway_mode=gateway_mode, cpu=cpu, memory_mb=memory_mb,
                 env_state_type=env_state_type, env_state_instance_id=env_state_instance_id, attribution=attribution,
                 artifact_id=artifact_id, artifact_version=artifact_version, **computers,
+                **({"slot": slot} if slot is not None else {}),
             )
         except BaseException:
             self._computers.rollback()
@@ -897,7 +908,7 @@ class MultiEnv(Env):
             raise RuntimeError(f"Snapshot artifact {snapshot.db_image_artifact_id} is not a DockerImageArtifact")
         logger.info(f"Loading snapshot image {db_image.image_name} into sandbox...")
         if layout.is_slot:
-            db_image_ref = (await self._sandbox.load_slot_images([db_image]))[db_image.image_name]
+            db_image_ref = (await self._sandbox.load_slot_images([db_image], layout))[db_image.image_name]
         else:
             await self._sandbox.load_docker_images([db_image])
             db_image_ref = db_image.image_name
@@ -1089,14 +1100,21 @@ class MultiEnv(Env):
                 logger.info(f"multi env '{self.id}': {child} serves no reset and takes no load, so it stays as it is")
 
     async def close(self) -> None:
+        """End the deployment. In a slot of a shared box, the provider's close tears the slot down and the box stays up
+        for the other slots."""
         await self._computers.close()
         await close_replaced(self)
+        in_slot = stack_layout_of(self._env_provider).is_slot
         if self._env_provider is not None:
             try:
                 await self._env_provider.close()
                 self._env_provider = None
             except Exception as e:
                 logger.warning(f"Failed to close env provider, kept for the next close(): {e}")
+        if in_slot:
+            if self._env_provider is None:
+                self._sandbox = None
+            return
         if self._sandbox is not None:
             try:
                 await self._sandbox.terminate()

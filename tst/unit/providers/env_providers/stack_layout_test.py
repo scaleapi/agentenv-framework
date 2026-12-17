@@ -13,12 +13,11 @@ from agent_env.env.envs.service_db import DB_MCP_PORT, DB_WEB_PORT, ServiceDBCon
 from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT
 from agent_env.env.gateway.constants import SLOT_TOKEN_HEADER
 from agent_env.providers.env_providers.env_gateway_provider import (
-    TEARDOWN_RETRIES,
     EnvironmentGatewayProvider,
     MCPServerConfig,
     SidecarConfig,
-    tear_down_slot,
 )
+from agent_env.providers.env_providers.shared_box_slot import TEARDOWN_RETRIES, tear_down_slot
 from agent_env.providers.env_providers.slot_compose import DOOR_SERVICE_NAME
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 
@@ -42,6 +41,7 @@ class _RecordingVm:
     def __init__(self, exposed_ports: list[int], running: set[str | None], walls_verified: bool = False):
         self.exposed_ports = exposed_ports
         self.walls_verified = walls_verified
+        self.capped = True
         self.tunnel_urls = {port: f"https://tunnel-{port}" for port in exposed_ports}
         self.running = running
         self.calls: list[tuple] = []
@@ -52,9 +52,9 @@ class _RecordingVm:
     async def load_docker_images(self, images) -> None:
         self.calls.append(("load", tuple(i.image_name for i in images)))
 
-    async def load_slot_images(self, images) -> dict[str, str]:
+    async def load_slot_images(self, images, layout) -> dict[str, str]:
         self.calls.append(("load slot", tuple(i.image_name for i in images)))
-        return {image.image_name: f"agentenv-slot-image/{n}:latest" for n, image in enumerate(images)}
+        return {image.image_name: f"{layout.slot_image_prefix}{n}:latest" for n, image in enumerate(images)}
 
     async def exec_script(self, script: str, *, max_retries: int = 0) -> str:
         self.calls.append(("script", script))
@@ -67,6 +67,8 @@ class _RecordingVm:
         self.calls.append(("exec", args))
         if args[0] == "curl":
             return 0, "200", ""
+        if args[0] == "cat" and args[1].endswith("/memory.max"):
+            return (0, "1073741824\n50000 100000\n512\n", "") if self.capped else (1, "", "No such file or directory")
         if args == ("cat", "/etc/resolv.conf"):
             return 0, "nameserver 172.21.0.1\nnameserver fd00::1\n", ""
         if args == ("sudo", "docker", "ps"):
@@ -215,7 +217,7 @@ async def test_a_slot_runs_every_service_from_the_tags_its_own_load_gave_its_ima
 
     (_, loaded), = [c for c in vm.calls if c[0].startswith("load")]
     assert [c[0] for c in vm.calls if c[0].startswith("load")] == ["load slot"]
-    tags = {name: f"agentenv-slot-image/{n}:latest" for n, name in enumerate(loaded)}
+    tags = {name: f"agentenv-slot-image/s1-{n}:latest" for n, name in enumerate(loaded)}
     services = yaml.safe_load(_written(vm)[-1][1])["services"]
     assert {service["image"] for service in services.values()} <= set(tags.values())
     assert services[DOOR_SERVICE_NAME]["image"] == services["gateway"]["image"] == tags["agent-gateway"]
@@ -295,19 +297,13 @@ async def test_slot_commands_after_deploy_stay_in_the_slot():
 
 
 @pytest.mark.asyncio
-async def test_slot_snapshot_uses_its_own_compose_and_scratch_files():
+async def test_a_slot_snapshot_is_refused_before_anything_runs_on_the_box():
     vm = _RecordingVm([], set())
-    object_store = MagicMock()
-    object_store.signed_put_url.return_value = "https://put"
-    config = MagicMock(get_object_store_for=lambda _env_id: object_store, get_artifact_key_prefix=lambda: "")
-    with patch.object(snapshot_store, "get_config", return_value=config):
+
+    with pytest.raises(NotImplementedError, match="slot s0 of a shared box"):
         await snapshot_store._snapshot_servicedb(vm, "env1", "uni1", lambda *a: None, layout=StackLayout.for_slot(0))
 
-    scripts = _scripts(vm)
-    assert scripts[0] == "docker compose -f /app/s0/docker-compose.yml -p s0 ps -a -q servicedb"
-    assert all("/tmp/pgdata" not in s and "/tmp/snapshot-" not in s for s in scripts)
-    assert "/tmp/s0-pgdata" in scripts[1] and "/tmp/s0-snapshot-build" in scripts[2]
-    assert scripts[-1].startswith("rm -rf /tmp/s0-snapshot-build /tmp/s0-snapshot-image.tar.gz")
+    assert vm.calls == []
 
 
 async def _snapshot_image_commands(layout: StackLayout) -> list[str]:
@@ -326,14 +322,6 @@ async def test_default_snapshot_image_tag_is_unchanged():
     assert build == "docker build --platform linux/amd64 -t env-snapshot-env1-uni1 /tmp/snapshot-build"
     assert save.startswith("docker save env-snapshot-env1-uni1 |")
     assert rmi.endswith("docker rmi env-snapshot-env1-uni1")
-
-
-@pytest.mark.asyncio
-async def test_two_slots_snapshotting_one_env_and_universe_build_different_images():
-    s0 = await _snapshot_image_commands(StackLayout.for_slot(0))
-    s1 = await _snapshot_image_commands(StackLayout.for_slot(1))
-    assert all("env-snapshot-env1-uni1-s0" in c for c in s0)
-    assert all("env-snapshot-env1-uni1-s1" in c for c in s1)
 
 
 def test_default_layout_is_the_single_stack_paths_and_ports():
@@ -469,6 +457,9 @@ case "$1 $2" in
   "network ls") echo "gone-net live-net" ;;
   "network rm") [ "$3" = live-net ] && [ "$KEEPS" != 1 ] ;;
   "network inspect") [ "$3" = live-net ] ;;
+  "images --format") [ "$5" = "reference=agentenv-slot-image/s7-*" ] && echo "$SLOT_TAGS" ;;
+  "rmi "*) echo "$2" >> "$UNTAGGED"; [ "$2" != "$GONE_TAG" ] && [ "$KEEPS_TAG" != 1 ] ;;
+  "image inspect") [ "$3" != "$GONE_TAG" ] ;;
 esac
 """
 
@@ -480,11 +471,45 @@ def test_a_slot_teardown_counts_a_network_already_gone_as_removed_but_not_one_st
     for name, body in (("docker", _TEARDOWN_DOCKER), ("rm", "#!/bin/sh\n")):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "KEEPS": "1" if keeps else "0"}
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "KEEPS": "1" if keeps else "0", "UNTAGGED": str(tmp_path / "untagged")}
 
     ran = subprocess.run(["bash", "-c", StackLayout.for_slot(7).teardown_script], env=env, capture_output=True)
 
     assert (ran.returncode == 0) is ok
+
+
+def _untag(tmp_path, **env) -> tuple[int, list[str]]:
+    """Run slot 7's teardown against a fake docker whose ``images`` lists ``SLOT_TAGS`` for slot 7's prefix only."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (("docker", _TEARDOWN_DOCKER), ("rm", "#!/bin/sh\n")):
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    untagged = tmp_path / "untagged"
+    ran = subprocess.run(["bash", "-c", StackLayout.for_slot(7).teardown_script], capture_output=True,
+                         env={"PATH": f"{bin_dir}:/usr/bin:/bin", "UNTAGGED": str(untagged), **env})
+    return ran.returncode, untagged.read_text().split() if untagged.exists() else []
+
+
+SLOT_7_TAGS = "agentenv-slot-image/s7-aa:latest agentenv-slot-image/s7-bb:latest"
+
+
+def test_a_slot_teardown_removes_the_tags_its_loads_gave_its_images(tmp_path):
+    assert _untag(tmp_path, SLOT_TAGS=SLOT_7_TAGS) == (0, SLOT_7_TAGS.split())
+
+
+def test_a_slot_teardown_counts_a_tag_already_gone_as_removed_but_not_one_still_there(tmp_path):
+    (tmp_path / "gone").mkdir()
+    (tmp_path / "kept").mkdir()
+    assert _untag(tmp_path / "gone", SLOT_TAGS=SLOT_7_TAGS, GONE_TAG="agentenv-slot-image/s7-aa:latest")[0] == 0
+    assert _untag(tmp_path / "kept", SLOT_TAGS=SLOT_7_TAGS, KEEPS_TAG="1")[0] != 0
+
+
+def test_a_slots_teardown_untags_only_images_under_its_own_prefix():
+    assert StackLayout.for_slot(4).slot_image_prefix == "agentenv-slot-image/s4-"
+    assert "reference=agentenv-slot-image/s4-*" in StackLayout.for_slot(4).teardown_script
+    with pytest.raises(ValueError):
+        DEFAULT_STACK_LAYOUT.slot_image_prefix
 
 
 @pytest.mark.asyncio

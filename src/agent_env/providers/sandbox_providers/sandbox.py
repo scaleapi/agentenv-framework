@@ -29,6 +29,7 @@ from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM
 from agent_env.utils.paths import validate_relative_filename
 
 if TYPE_CHECKING:
+    from agent_env.providers.env_providers.stack_layout import StackLayout
     from agent_env.store.object_store import ObjectStore
 
 logger = logging.getLogger(__name__)
@@ -68,9 +69,6 @@ _RUN_FAILED = ("returned a non-zero code", "did not complete successfully")
 _RATE_LIMITED = ("toomanyrequests", "429 too many requests")
 _RATE_LIMIT_WAITS_SECONDS = (10, 30)
 
-# The repository of the tag each image a slot of a shared box runs takes on the box: a name of its own per image, which
-# nothing a slot supplies can name, so no slot's image can take the tag another slot's or the platform's compose runs.
-_SLOT_IMAGE_REPOSITORY = "agentenv-slot-image"
 _PULLED_DIGEST = re.compile(r"^Digest: (sha256:[0-9a-f]{64})$", re.MULTILINE)
 # A docker-save tarball on stdin, written to stdout with its one image's RepoTags replaced by argv[1] and the other files
 # that can name images, the legacy repositories file and the OCI index.json, dropped, so docker load tags it with that
@@ -444,6 +442,7 @@ class VmSandbox(Sandbox):
         from its context instead. One the VM can't get or run (``load_problems``) is refused before anything loads."""
         if not artifacts:
             return
+        await self._refuse_on_shared_box("load images under their own names")
         if problems := self.load_problems(artifacts):
             raise RuntimeError(f"Can't load images: {'; '.join(problems)}")
         built = [artifact for artifact in artifacts if artifact.context_only or artifact.rebuilt_for(self.platform)]
@@ -458,12 +457,20 @@ class VmSandbox(Sandbox):
         if published := [artifact for artifact in artifacts if artifact.image_digest]:
             await self._pull_or_build(published)
 
-    async def load_slot_images(self, artifacts: list) -> dict[str, str]:
+    async def _refuse_on_shared_box(self, what: str) -> None:
+        """Raise if this is a shared box: only a slot's stack runs there, from images its own load tagged for it
+        (``load_slot_images``), inside its walls and cgroup, never a container started beside the slots."""
+        if await self.is_shared_box():
+            raise RuntimeError(f"Can't {what} on shared box {self.sandbox_id}: only a slot's own stack runs there, "
+                               "from the images load_slot_images tags for it")
+
+    async def load_slot_images(self, artifacts: list, layout: StackLayout) -> dict[str, str]:
         """Put each image a slot of a shared box runs on the box, as ``load_docker_images`` does, and return each
-        ``image_name``'s tag: a new one under ``_SLOT_IMAGE_REPOSITORY``, given to it alone. A tar.gz loads under that
-        tag only, never the names its manifest lists; a pulled image is tagged from its digest. Registry logins go to a
-        Docker config of this load's own, removed with it, so no other slot pulls with them. An image the box would
-        build is refused, since a build's RUN commands needn't run under gVisor or inside the walls."""
+        ``image_name``'s tag: a new one under ``layout``'s ``slot_image_prefix``, given to it alone, which nothing a
+        slot supplies can name and the slot's teardown removes. A tar.gz loads under that tag only, never the names its
+        manifest lists; a pulled image is tagged from its digest. Registry logins go to a Docker config of this load's
+        own, removed with it, so no other slot pulls with them. An image the box would build is refused, since a
+        build's RUN commands needn't run under gVisor or inside the walls."""
         if not artifacts:
             return {}
         if problems := self.load_problems(artifacts):
@@ -480,7 +487,7 @@ class VmSandbox(Sandbox):
                 raise RuntimeError(f"Two images to load on shared box {self.sandbox_id} are both named "
                                    f"{artifact.image_name}")
         unique = {artifact.image_name: artifact for artifact in artifacts}
-        tags = {name: f"{_SLOT_IMAGE_REPOSITORY}/{uuid.uuid4().hex}:latest" for name in unique}
+        tags = {name: f"{layout.slot_image_prefix}{uuid.uuid4().hex}:latest" for name in unique}
         async with self.secret_dir() as docker_config:
             docker = f"docker --config {shlex.quote(docker_config)}"
             registry = [artifact for artifact in unique.values() if not artifact.tar_gz_object_url]
@@ -551,6 +558,7 @@ class VmSandbox(Sandbox):
         images with the same ``source_digest`` share a build. The build pulls its base images and packages itself, so
         a network policy restricting egress must allow them; only the context's download is let through. A build that
         fails other than in a RUN command runs once more."""
+        await self._refuse_on_shared_box("build images")
         builds: dict[str, list] = {}
         for artifact in artifacts:
             builds.setdefault(artifact.source_digest or artifact.build_context_object_url, []).append(artifact)
@@ -600,6 +608,7 @@ class VmSandbox(Sandbox):
         once more if it fails, and the first to fail again cancels the rest, since one that stalls would otherwise hold
         the failure back; the command a cancelled exec started keeps running on the VM until it ends or the VM does. A
         network policy restricting egress isn't widened for them: it must allow the registries itself."""
+        await self._refuse_on_shared_box("pull images under their own names")
         image_names = list(dict.fromkeys(image_names))
         await self._log_in(image_names)
         pulls = [asyncio.ensure_future(_pull(self, image_name)) for image_name in image_names]

@@ -26,7 +26,7 @@ from agent_env.providers.sandbox_providers import modal_vm_sandbox, shared_box_s
 from agent_env.providers.sandbox_providers.modal_sandbox import WALLS_TAG, WALLS_VERSION
 from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandbox, ModalVmSandboxProvider
 from agent_env.providers.sandbox_providers.shared_box_selftest import PROBE_MARKER, PROBES, WallsNotVerified
-from tst.unit.providers.sandbox_providers.modal_shared_box_test import BOX, _offline, modal_api, modal_sb, provider
+from tst.unit.providers.sandbox_providers.modal_shared_box_test import BOX, SIZE, _offline, modal_api, modal_sb, provider
 
 __all__ = ["_offline", "modal_api"]
 
@@ -106,7 +106,7 @@ def spied_provider():
 async def test_a_box_whose_probes_all_pass_is_tagged_verified_once_after_its_probe_slots_are_gone(box_api):
     p = spied_provider()
 
-    box = await p.create_shared_box("box-1")
+    box = await p.create_shared_box("box-1", SIZE)
 
     assert box.walls_verified is True
     box_api.sb.set_tags.aio.assert_awaited_once_with({**BOX, WALLS_TAG: WALLS_VERSION})
@@ -129,7 +129,7 @@ async def test_a_box_whose_probe_answers_otherwise_is_ended_untagged_and_the_err
     p = spied_provider()
 
     with pytest.raises(WallsNotVerified, match=rf"probe {probe}:") as raised:
-        await p.create_shared_box("box-1")
+        await p.create_shared_box("box-1", SIZE)
 
     box_api.sb.set_tags.aio.assert_not_called()
     p.terminate_shared_box.assert_awaited_once_with("sb-1", "box-1")
@@ -152,7 +152,7 @@ async def test_a_probe_that_doesnt_answer_in_time_leaves_the_box_untagged_and_en
     p = spied_provider()
 
     with pytest.raises(WallsNotVerified, match=rf"probe {probe}: .*no answer within"):
-        await p.create_shared_box("box-1")
+        await p.create_shared_box("box-1", SIZE)
 
     box_api.sb.set_tags.aio.assert_not_called()
     p.terminate_shared_box.assert_awaited_once_with("sb-1", "box-1")
@@ -162,7 +162,7 @@ async def test_a_probe_that_doesnt_answer_in_time_leaves_the_box_untagged_and_en
 async def test_a_box_not_set_up_for_a_gateway_runs_no_probe_and_stays_unverified_even_if_tagged_verified(box_api):
     box_api.sb.get_tags.aio.return_value = {**BOX, WALLS_TAG: WALLS_VERSION}
 
-    box = await spied_provider().create_shared_box("box-1", setup_for_gateway=False)
+    box = await spied_provider().create_shared_box("box-1", SIZE, setup_for_gateway=False)
 
     assert box.walls_verified is False
     assert box_api.box.events == []

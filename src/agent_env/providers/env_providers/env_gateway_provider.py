@@ -72,12 +72,14 @@ from agent_env.providers.env_providers.constants import (
     GATEWAY_SERVICE_NAMES,
     SITES_NETWORK as _SITES_NETWORK,
 )
+from agent_env.providers.sandbox_providers.slot_limits import read_slot_limits
 from agent_env.providers.env_providers.slot_compose import (
     pin_slot_images,
     resolv_conf_path,
     slot_compose,
     slot_resolv_conf,
 )
+from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot, tear_down_slot
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.providers.env_providers.env_provider import (
     DeployRefused,
@@ -152,23 +154,6 @@ class MCPServerConfig:
     def uses_database(self) -> bool:
         """Only the env's network reaches its database, so a server off it gets no schema and no DATABASE_URL."""
         return _ENV_NETWORK in self.networks
-
-
-TEARDOWN_RETRIES = 2
-
-
-async def tear_down_slot(sandbox: Sandbox, layout: StackLayout) -> None:
-    """End one slot's stack on a VM other slots share, leaving the VM and every other slot running. Idempotent, so a
-    retry after a dropped connection is safe. Raises for the default stack, or for a sandbox that is not a VM, since
-    only a VM holds slots; raises too if the script fails, so the caller never counts a slot gone that isn't.
-
-    The caller must first cancel or await the slot's own deploy: a ``compose up`` still running can create containers
-    after the script has listed them, and the slot would be counted gone while it still holds its ports."""
-    if not layout.is_slot:
-        raise ValueError("tear_down_slot ends one slot of a shared VM; the default stack ends with its VM")
-    if sandbox.mode != SANDBOX_MODE_VM:
-        raise ValueError(f"slot {layout.compose_project} can only be on a VM, not a {sandbox.mode} sandbox")
-    await sandbox.exec_script(layout.teardown_script, max_retries=TEARDOWN_RETRIES)
 
 
 @dataclass
@@ -311,6 +296,11 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         return self._sandbox
 
     async def close(self) -> None:
+        """End what this provider deployed. A slot's stack is torn down first, leaving its shared VM and the other slots
+        running; a teardown that fails raises, so the caller keeps the provider for another close."""
+        if self._stack_layout.is_slot and self._sandbox is not None:
+            await tear_down_slot(self._sandbox, self._stack_layout)
+            self._sandbox = None
         if self._state_provider is not None and self._state_instance is not None:
             try:
                 await self._state_provider.teardown(self._state_instance)
@@ -728,8 +718,12 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         artifact_id: str | None = None,
         artifact_version: int | None = None,
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
+        slot: SharedBoxSlot | None = None,
     ) -> DeployedGatewayEnv:
         """A gateway in front of the env, with the state store it acquires (local Postgres by default); returns the record.
+
+        With ``slot``, the stack goes into that slot of a shared box, reattached by its id, on that box's backend. It is
+        refused unless the box's walls are verified and the slot has its capped cgroup (``shared_box_slot``).
 
         A MultiEnv's gateway fronts its MCP servers and websites, a WebsiteEnv's its website, and any other env's its one MCP server.
         ``children`` starts the env's children that run on sandboxes of their own, given the gateway's address where it's
@@ -738,11 +732,16 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         """
         from agent_env.config import get_config, service_db_env_id
         from agent_env.env.env import Env
+        from agent_env.providers import build_sandbox_provider
         from agent_env.providers.env_state import LOCAL_POSTGRES_STATE_TYPE, acquire_state_for_deploy
 
         topology = _gateway_topology(env)
         if problems := _compose_name_problems(topology.mcp_servers, topology.website_configs):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
+        placement = {}
+        if slot is not None:
+            sandbox_provider = build_sandbox_provider(slot.sandbox_type)
+            placement = {"existing_sandbox": await slot.box(sandbox_provider), "stack_layout": slot.layout}
         state_instance = await acquire_state_for_deploy(
             env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id, env_state_instance_id=env_state_instance_id,
         )
@@ -754,7 +753,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             website_images=topology.website_images, mcp_server_name=topology.mcp_server_name, gateway_mode=gateway_mode,
             ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu, memory_mb=memory_mb, attribution=attribution,
             children=children, website_browser=topology.website_browser,
-            control_token=new_control_token(),
+            control_token=new_control_token(), **placement,
         )
         return DeployedGatewayEnv(
             env_id=env.id,
@@ -947,7 +946,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 )
             return url
         if layout.is_slot:
-            slot_image_tags = await sandbox.load_slot_images(all_images)
+            limits = await read_slot_limits(sandbox, layout.slot_index)
+            logger.info(f"Slot {layout.compose_project} on {sandbox.sandbox_id} is capped at {limits}")
+            slot_image_tags = await sandbox.load_slot_images(all_images, layout)
         else:
             await sandbox.load_docker_images(all_images)
 
@@ -1669,6 +1670,12 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 control_token=control_token, **deploy_kwargs,
             )
         except BaseException:
+            if stack_layout.is_slot:
+                try:
+                    await tear_down_slot(existing_sandbox, stack_layout)
+                except Exception as e:
+                    logger.warning(f"Slot {stack_layout.compose_project} on {existing_sandbox.sandbox_id} wasn't torn "
+                                   f"down after its deploy failed; the run's teardown tries again: {e}")
             await self._terminate_new_sandbox(earlier_sandbox=earlier_sandbox, existing_sandbox=existing_sandbox)
             raise
 

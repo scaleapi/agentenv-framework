@@ -18,6 +18,7 @@ import yaml
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.config import get_config, reset_config
 from agent_env.providers.env_providers.slot_compose import pin_slot_images
+from agent_env.providers.env_providers.stack_layout import StackLayout
 from agent_env.providers.sandbox_providers.sandbox import VmSandbox
 from agent_env.store import ImageStore, RegistryAuth
 
@@ -26,11 +27,14 @@ printf '%s\\n' "$*" >> "$DOCKER_LOG"
 case "$1 $2" in
   "load "*) cat > "$LOADED" ;;
   "image inspect") [ -s "$LOADED" ] ;;
+  "images "*) echo "${IMAGES:-}" ;;
 esac
 case "$*" in
   *" pull "*) echo "Digest: sha256:$(printf 'a%.0s' $(seq 64))" ;;
 esac
 """
+
+SLOT = StackLayout.for_slot(0)
 
 
 def _tarball(path: Path, members: list[tuple[str, bytes | str]], repo_tags: list[str]) -> Path:
@@ -106,10 +110,10 @@ async def test_a_slots_tarball_loads_under_a_tag_of_its_own_whatever_names_its_m
                         ("index.json", b'{"manifests": [{"annotations": {"io.containerd.image.name": "env-gateway"}}]}')],
                        ["env-gateway:latest", "public.ecr.aws/docker/library/postgres:16-alpine"])
 
-    tags = await box.load_slot_images([_tarball_image(tarball)])
+    tags = await box.load_slot_images([_tarball_image(tarball)], SLOT)
 
     tag = tags["mcp-slack:latest"]
-    assert tag.startswith("agentenv-slot-image/") and tag != "mcp-slack:latest"
+    assert tag.startswith("agentenv-slot-image/s0-") and tag != "mcp-slack:latest"
     members = _loaded_members(box)
     assert json.loads(members["manifest.json"])[0]["RepoTags"] == [tag]
     assert "repositories" not in members and "index.json" not in members
@@ -121,8 +125,8 @@ async def test_each_load_tags_its_images_afresh_so_two_slots_never_share_a_tag(t
     box = _BoxOnThisMachine(tmp_path)
     tarball = _tarball(tmp_path / "a.tar.gz", [("config.json", b"{}")], ["mcp-slack:latest"])
 
-    first = await box.load_slot_images([_tarball_image(tarball)])
-    second = await box.load_slot_images([_tarball_image(tarball)])
+    first = await box.load_slot_images([_tarball_image(tarball)], SLOT)
+    second = await box.load_slot_images([_tarball_image(tarball)], SLOT)
 
     assert first["mcp-slack:latest"] != second["mcp-slack:latest"]
 
@@ -148,7 +152,7 @@ async def test_a_tarball_that_could_slip_docker_load_another_manifest_is_refused
     tarball.write_bytes(gzip.compress(buffer.getvalue()))
 
     with pytest.raises(RuntimeError, match="link|regular file"):
-        await box.load_slot_images([_tarball_image(tarball)])
+        await box.load_slot_images([_tarball_image(tarball)], SLOT)
 
 
 @pytest.mark.asyncio
@@ -159,7 +163,7 @@ async def test_an_image_a_shared_box_would_build_is_refused_before_anything_runs
                                 source_digest="sha256:" + "1" * 64)
 
     with pytest.raises(RuntimeError, match="Can't build local/app-1:abc on shared box"):
-        await box.load_slot_images([built])
+        await box.load_slot_images([built], SLOT)
     assert box.docker_calls() == []
 
 
@@ -184,7 +188,7 @@ async def test_a_slots_registry_login_is_kept_in_a_docker_config_of_its_own_that
     private = DockerImageArtifact(id="p", description="", image_name="registry.example/team/app:v1",
                                   image_digest="sha256:" + "0" * 64)
 
-    tags = await box.load_slot_images([private])
+    tags = await box.load_slot_images([private], SLOT)
 
     login, pull, tag = box.docker_calls()
     config = login.split()[1]
@@ -199,7 +203,8 @@ async def test_an_unpinned_image_is_tagged_from_the_digest_its_pull_reports(tmp_
     box = _BoxOnThisMachine(tmp_path)
 
     tags = await box.load_slot_images([DockerImageArtifact(id="pg", description="",
-                                                           image_name="public.ecr.aws/docker/library/postgres:16")])
+                                                           image_name="public.ecr.aws/docker/library/postgres:16")],
+                                      SLOT)
 
     pull, tag = box.docker_calls()
     digest = "sha256:" + "a" * 64
@@ -212,7 +217,7 @@ async def test_an_image_whose_name_pins_its_digest_is_tagged_from_that_name(tmp_
     box = _BoxOnThisMachine(tmp_path)
     pinned = f"registry.example/team/app:v1@sha256:{'0' * 64}"
 
-    tags = await box.load_slot_images([DockerImageArtifact(id="p", description="", image_name=pinned)])
+    tags = await box.load_slot_images([DockerImageArtifact(id="p", description="", image_name=pinned)], SLOT)
 
     pull, tag = box.docker_calls()[-2:]
     assert pull.endswith(f"pull {pinned}")
@@ -229,3 +234,33 @@ def test_a_slots_compose_runs_each_image_from_its_loads_tag_and_refuses_one_it_d
         "gateway": "agentenv-slot-image/a:latest", "slack": "agentenv-slot-image/b:latest"}
     with pytest.raises(ValueError, match="didn't load"):
         pin_slot_images(compose, {"env-gateway": "agentenv-slot-image/a:latest"})
+
+
+class _SharedBox(_BoxOnThisMachine):
+    async def is_shared_box(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize("load", [
+    lambda box, image: box.load_docker_images([image]),
+    lambda box, image: box.pull_images([image.image_name]),
+    lambda box, image: box.build_images([image]),
+], ids=["load", "pull", "build"])
+@pytest.mark.asyncio
+async def test_a_shared_box_runs_nothing_that_puts_an_image_on_it_outside_a_slots_own_load(tmp_path, load):
+    box = _SharedBox(tmp_path)
+
+    with pytest.raises(RuntimeError, match="on shared box box: only a slot's own stack runs there"):
+        await load(box, _tarball_image(tmp_path / "missing.tar.gz"))
+    assert box.docker_calls() == []
+
+
+@pytest.mark.asyncio
+async def test_a_vm_of_its_own_still_loads_images_under_their_own_names(tmp_path):
+    box = _BoxOnThisMachine(tmp_path)
+    box.env["IMAGES"] = "mcp-slack"
+    path = _tarball(tmp_path / "image.tar.gz", [("layer.tar", b"layer")], ["mcp-slack:latest"])
+
+    await box.load_docker_images([_tarball_image(path)])
+
+    assert any(call.startswith("load") for call in box.docker_calls())
