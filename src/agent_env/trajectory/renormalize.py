@@ -3,19 +3,22 @@ carries it: one document per agent and A2A context, a backfill for a run that di
 keeps each turn's atif/1 copy in place of its native one, so a context with such a turn has nothing to replay and is
 refused. Each turn's context is rebuilt from what the run recorded of it, which holds no times, so the document has
 none the native records don't give, and the final response of the last turn of each prompt step alone. Each document is
-redacted as an export is, checked, and stored beside the run's native copies,
-``{prefix}atif/instance_id=<run>/<agent>/renormalized/<adapter version>/<trajectory id>.json`` with its media, and
-what was done is recorded beside that folder as ``renormalized/<adapter version>.json``; stored prompt responses are
-never changed."""
+redacted as an export is, checked, and stored beside the run's native copies, one folder per attempt,
+``{prefix}atif/instance_id=<run>/<agent>/renormalized/<attempt>/<trajectory id>.json`` with its media, and every
+context's outcome, its adapter version among it, is recorded beside that folder as ``renormalized/<attempt>.json``;
+stored prompt responses are never changed."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import secrets as secrets_module
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
 from agentenv_protocol.atif import FORMAT as ATIF, ServedTurn, errors_in, validate
 
 from agent_env.a2a_agent.a2a_agent import A2AAgent
@@ -74,6 +77,8 @@ class Renormalized:
     turns: int
     url: str | None = None
     adapter_version: str | None = None
+    #: The renormalize attempt it's part of, which ``export --renormalized`` names.
+    attempt: str | None = None
     status: str = "valid"
     rules: list[str] = field(default_factory=list)
     reason: str | None = None
@@ -131,37 +136,44 @@ async def renormalize_run(instance_id: str, context: TaskStepContext, *, agent_v
                *(agent.control_token for agent in context.deployed_agents if agent.control_token)]
     store = get_config().get_object_store()
     run = (context.metadata.get(ATIF_COPIES_KEY) or {}).get("run") or instance_id
+    attempt = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{secrets_module.token_hex(2)}"
     done: list[Renormalized] = []
     for agent_name in dict.fromkeys(entry.agent for entry in found):
         mine = [entry for entry in found if entry.agent == agent_name]
+        converted: list[Renormalized] = []
+        agent: Any = None
         try:
             agent = _agent(context, agent_name, agent_version)
             async with offline_adapter(agent, sandbox_type=sandbox_type) as adapter:
-                converted = [await _one(adapter, entry, store, run, Redactor(secrets)) for entry in mine]
+                for entry in mine:
+                    converted.append(await _one(adapter, entry, attempt, _folder(store, run, agent_name, attempt),
+                                                store, Redactor(secrets)))
         except (LookupError, AdapterUnavailable) as exc:
             refused += [Refused(agent_name, entry.context_id, str(exc)) for entry in mine]
-            continue
-        for version in dict.fromkeys(entry.adapter_version for entry in converted if entry.adapter_version):
-            _record(store, run, agent_name, agent, version, [entry for entry in converted
-                                                             if entry.adapter_version == version])
+        except Exception as exc:  # deploying or tearing the agent down failed: the contexts not converted go unrenormalized
+            reached = {entry.context_id for entry in converted}
+            refused += [Refused(agent_name, entry.context_id, f"the agent's deploy failed: {type(exc).__name__}: {exc}")
+                        for entry in mine if entry.context_id not in reached]
+        if converted:
+            _record(store, run, agent_name, agent, attempt, converted)
         done += converted
     return done, refused
 
 
-def renormalized_copies(instance_id: str, context: TaskStepContext, adapter_version: str) -> AtifCopiesMetadata:
-    """A run's copies renormalized by ``adapter_version``, as ``export_copies`` reads a run's atif/1 copies: each agent
-    with a record of that version, its folder that version's."""
+def renormalized_copies(instance_id: str, context: TaskStepContext, attempt: str) -> AtifCopiesMetadata:
+    """The copies one renormalize ``attempt`` wrote, as ``export_copies`` reads a run's atif/1 copies: each agent with a
+    record of that attempt, its folder that attempt's, which holds the documents of that attempt alone."""
     store = get_config().get_object_store()
     run = (context.metadata.get(ATIF_COPIES_KEY) or {}).get("run") or instance_id
     root = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/"
     agents = {}
     for key in store.list(root):
         agent, _, rest = key[len(root):].partition("/")
-        if rest == f"{RENORMALIZED}/{adapter_version}.json":
-            folder = store.object_url(f"{root}{agent}/{RENORMALIZED}/{adapter_version}/")
+        if rest == f"{RENORMALIZED}/{attempt}.json":
+            folder = store.object_url(f"{root}{agent}/{RENORMALIZED}/{attempt}/")
             agents[agent] = {"folder": folder if folder.endswith("/") else f"{folder}/", "sessions": {}}
     if not agents:
-        raise ValueError(f"instance {instance_id} has no copies renormalized by adapter version {adapter_version}")
+        raise ValueError(f"instance {instance_id} has no renormalize attempt {attempt}")
     return AtifCopiesMetadata(run=run, agents=agents)
 
 
@@ -175,8 +187,9 @@ def _agent(context: TaskStepContext, agent_name: str, version: int | None) -> A2
     return A2AAgent.get(record.agent_id, version)
 
 
-async def _one(adapter: Any, entry: NativeContext, store: ObjectStore, run: str, redactor: Redactor) -> Renormalized:
-    result = Renormalized(agent=entry.agent, context_id=entry.context_id, turns=len(entry.turns))
+async def _one(adapter: Any, entry: NativeContext, attempt: str, folder: str, store: ObjectStore,
+               redactor: Redactor) -> Renormalized:
+    result = Renormalized(agent=entry.agent, context_id=entry.context_id, turns=len(entry.turns), attempt=attempt)
     try:
         tasks = [{"turn": ServedTurn(index=index, context_id=entry.context_id, task_id=turn.task_id,
                                      agent_name=entry.agent, inbound=turn.inbound,
@@ -185,8 +198,10 @@ async def _one(adapter: Any, entry: NativeContext, store: ObjectStore, run: str,
                   "native": _records(turn.url), "aux": []}
                  for index, turn in enumerate(entry.turns)]
         conversion = await adapter.to_atif(tasks, trajectory_id=_document_id(entry.context_id))
-    except (ConversionFailed, ValueError, NotFoundError, OSError) as exc:  # refused, or a turn's records unread
-        result.status, result.reason = "failed", str(exc)
+    except (ConversionFailed, ValueError, NotFoundError, OSError, httpx.HTTPError) as exc:
+        # The adapter refused it, a turn's records don't read, or the agent didn't answer: the rest go on.
+        result.status = "failed"
+        result.reason = f"{type(exc).__name__}: {exc}" if isinstance(exc, httpx.HTTPError) else str(exc)
         return result
     result.adapter_version = conversion.adapter_version
     if conversion.document is None:
@@ -194,7 +209,6 @@ async def _one(adapter: Any, entry: NativeContext, store: ObjectStore, run: str,
         return result
     document = redactor.redact(conversion.document)
     result.redacted = dict(redactor.counts)
-    folder = _folder(store, run, entry.agent, conversion.adapter_version)
     for path, data in conversion.media.items():
         store.put(f"{folder}{path}", data, allow_overwrite=True)
     errors = errors_in(validate(document, media=dict(conversion.media)))
@@ -214,25 +228,27 @@ def _records(url: str) -> list[Any]:
     return records
 
 
-def _record(store: ObjectStore, run: str, agent: str, a2a_agent: A2AAgent, adapter_version: str,
+def _record(store: ObjectStore, run: str, agent: str, a2a_agent: A2AAgent, attempt: str,
             entries: Iterable[Renormalized]) -> None:
-    """What renormalizing by ``adapter_version`` did, beside that version's folder, so the folder holds documents
-    alone."""
+    """What one attempt did for ``agent``, every context's outcome with its adapter version, beside the attempt's
+    folder, so the folder holds documents alone."""
     base = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/{agent}/{RENORMALIZED}/"
-    body = {"agent": agent, "agent_id": a2a_agent.id, "agent_version": a2a_agent.version,
-            "adapter_version": adapter_version, "renormalized_at": datetime.now(timezone.utc).isoformat(),
+    body = {"agent": agent, "agent_id": a2a_agent.id, "agent_version": a2a_agent.version, "attempt": attempt,
+            "renormalized_at": datetime.now(timezone.utc).isoformat(),
             "contexts": [entry.__dict__ for entry in entries]}
-    store.put(f"{base}{adapter_version}.json", json.dumps(body).encode(), content_type="application/json",
-              allow_overwrite=True)
+    store.put(f"{base}{attempt}.json", json.dumps(body).encode(), content_type="application/json")
 
 
-def _folder(store: ObjectStore, run: str, agent: str, adapter_version: str) -> str:
-    key = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/{agent}/{RENORMALIZED}/{adapter_version}/"
+def _folder(store: ObjectStore, run: str, agent: str, attempt: str) -> str:
+    key = f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/{agent}/{RENORMALIZED}/{attempt}/"
     return trajectory_prefix_key(store, store.object_url(key))
 
 
 def _document_id(context_id: str) -> str:
-    return (_UNSAFE.sub("_", context_id).strip("._-") or "context")[:120]
+    """A document's id for a context: its id made a safe file name, with a digest of the whole id, so ids that differ
+    only in what's unsafe, or past the cut, name documents of their own."""
+    safe = _UNSAFE.sub("_", context_id).strip("._-")[:100] or "context"
+    return f"{safe}-{hashlib.sha256(context_id.encode()).hexdigest()[:12]}"
 
 
 def _texts(parts: Iterable[Mapping[str, Any]] | None) -> list[str]:

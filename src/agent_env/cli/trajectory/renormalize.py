@@ -43,7 +43,7 @@ def renormalize(instance_id: str, agent_version: int | None, sandbox_type: str |
     for entry in refused:
         click.echo(f"{entry.agent}{f', context {entry.context_id}' if entry.context_id else ''}: refused: "
                    f"{entry.reason}", err=True)
-    for version in dict.fromkeys(entry.adapter_version for entry in done if entry.adapter_version):
-        click.echo(f"agent-env trajectory export {instance_id} --renormalized {version}")
+    if done:
+        click.echo(f"agent-env trajectory export {instance_id} --renormalized {done[0].attempt}")
     if refused or any(entry.status != "valid" for entry in done) or not done:
         raise SystemExit(1)

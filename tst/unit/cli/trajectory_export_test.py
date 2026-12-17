@@ -129,7 +129,8 @@ def test_renormalize_names_each_context_and_the_export_that_writes_them_out(stor
 
     async def renormalized(instance_id, context, *, agent_version, sandbox_type):
         asked.update(agent_version=agent_version, sandbox_type=sandbox_type)
-        return ([Renormalized("solver", "ctx-1", 2, url="u", adapter_version="3.4.0", redacted={"run-secret": 1})],
+        return ([Renormalized("solver", "ctx-1", 2, url="u", adapter_version="3.4.0", attempt="20261217T000000Z-ab12",
+                              redacted={"run-secret": 1})],
                 [Refused("solver", "ctx-2", "turn 1 was stored as its atif/1 copy")])
 
     monkeypatch.setattr(renormalize_module, "renormalize_run", renormalized)
@@ -137,5 +138,5 @@ def test_renormalize_names_each_context_and_the_export_that_writes_them_out(stor
     assert result.exit_code == 1
     assert asked == {"agent_version": 4, "sandbox_type": None}
     assert "solver, context ctx-1: 2 turns, valid, adapter 3.4.0, redacted 1 run-secret" in result.stdout
-    assert f"agent-env trajectory export {INSTANCE} --renormalized 3.4.0" in result.stdout
+    assert f"agent-env trajectory export {INSTANCE} --renormalized 20261217T000000Z-ab12" in result.stdout
     assert "solver, context ctx-2: refused: turn 1 was stored as its atif/1 copy" in result.stderr
