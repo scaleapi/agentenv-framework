@@ -8,13 +8,12 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
-from agent_env.env.gateway.constants import due_deferred_calls
+from agent_env.env.gateway.constants import due_deferred_calls, trigger_in_flight
 from agent_env.task_step.task_steps.notification_delivery import label_time
 
 CLOCK = "urn:agentenv:clock/v1"
 TRIGGERS = "urn:agentenv:triggers/v1"
 NOTIFICATIONS = "urn:agentenv:notifications/v1"
-IN_FLIGHT = ("firing", "queued")
 PARAMS = ("end_time", "role", "person_messages", "settle_timeout_seconds", "max_jumps_per_turn")
 POLL_SECONDS = 0.5
 
@@ -165,7 +164,7 @@ async def _settle(turn, envs, timeout):
             now = _utc(clock["virtual_time"])
             if state.get("next_event_at") is not None and _utc(state["next_event_at"]) <= now:
                 await _advance(env, now)
-            elif not any(_busy(row, now) for row in state["triggers"]) and not due_deferred_calls(state):
+            elif not any(trigger_in_flight(row, now) for row in state["triggers"]) and not due_deferred_calls(state):
                 waiting.discard(i)
         if waiting:
             turn.heartbeat()
@@ -174,14 +173,6 @@ async def _settle(turn, envs, timeout):
     if stuck:
         logger.warning(f"env(s) {stuck} still had triggers firing {timeout}s on")
     return stuck
-
-
-def _busy(row, now):
-    if row.get("evaluating"):  # a state check the agent's turn set off is still running
-        return True
-    if row["status"] not in IN_FLIGHT and not row.get("pending"):
-        return False
-    return not (row.get("waiting") and row.get("resumes_at") and _utc(row["resumes_at"]) > now)
 
 
 def _end_spec(end_time):

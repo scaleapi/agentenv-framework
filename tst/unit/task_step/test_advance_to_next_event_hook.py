@@ -262,7 +262,7 @@ async def test_what_the_last_allowed_jump_makes_due_still_wakes_the_agent(hook, 
 async def test_triggers_still_firing_at_the_settle_timeout_end_the_run_saying_so(hook, gateway, monkeypatch):
     _register(gateway, {"id": "w-1", "when": {"type": "time", "at": "2026-03-03T09:00:00Z"},
                         "actions": [{"type": "notify", "channel": "Gmail", "text": "late"}]})
-    monkeypatch.setattr(hook, "_busy", lambda row, now: True)
+    monkeypatch.setattr(hook, "trigger_in_flight", lambda row, now: True)
     context = _context()
     sent = await _turns(hook, context, params={"settle_timeout_seconds": 0.05})
     assert sent == [{"end": "triggers_still_firing"}]
