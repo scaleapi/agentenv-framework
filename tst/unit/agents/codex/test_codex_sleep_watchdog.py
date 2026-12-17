@@ -21,8 +21,9 @@ def _sleep(call: str, duration_ms, seconds_ago: float = 0.0, timestamp: str | No
                         "arguments": json.dumps({"duration_ms": duration_ms})}}
 
 
-def _output(call: str, kind: str = "function_call_output") -> dict:
-    return {"timestamp": _at(0), "type": "response_item", "payload": {"type": kind, "call_id": call, "output": "ok"}}
+def _output(call: str, seconds_ago: float = 0.0, kind: str = "function_call_output") -> dict:
+    return {"timestamp": _at(seconds_ago), "type": "response_item",
+            "payload": {"type": kind, "call_id": call, "output": "ok"}}
 
 
 @pytest.fixture
@@ -40,33 +41,38 @@ def _rollout(sessions, thread: str, records: list, parent: str | None = None, ex
     (day / f"rollout-2026-12-17T07-00-00-{thread}.jsonl").write_text("\n".join(lines) + "\n")
 
 
-def test_a_running_sleep_counts_the_time_it_has_left(sessions):
+def _from_now(thread: str) -> float:
+    return codex_bridge.last_sleep_end(thread) - time.time()
+
+
+def test_a_running_sleep_ends_its_duration_after_it_was_made(sessions):
     _rollout(sessions, "t1", [_sleep("c1", 90_000, seconds_ago=30)])
-    assert 58 < codex_bridge.sleep_left_s("t1") <= 60
+    assert 58 < _from_now("t1") <= 60
 
 
 @pytest.mark.parametrize("kind", ["function_call_output", "custom_tool_call_output"])
-def test_a_sleep_that_returned_holds_nothing(sessions, kind):
-    _rollout(sessions, "t1", [_sleep("c1", 90_000), _output("c1", kind)])
-    assert codex_bridge.sleep_left_s("t1") == 0
+def test_a_returned_sleep_ended_at_its_output(sessions, kind):
+    _rollout(sessions, "t1", [_sleep("c1", 90_000, seconds_ago=50), _output("c1", seconds_ago=20, kind=kind)])
+    assert -21 < _from_now("t1") <= -19
 
 
-def test_an_overdue_sleep_holds_nothing(sessions):
+def test_a_sleep_still_running_past_its_duration_ended_by_it(sessions):
     _rollout(sessions, "t1", [_sleep("c1", 10_000, seconds_ago=60)])
-    assert codex_bridge.sleep_left_s("t1") == 0
+    assert -51 < _from_now("t1") <= -49
 
 
-def test_the_longest_running_sleep_decides(sessions):
-    _rollout(sessions, "t1", [_sleep("c1", 20_000), _sleep("c2", 200_000), _sleep("c3", 900_000), _output("c3")])
-    assert 198 < codex_bridge.sleep_left_s("t1") <= 200
+def test_the_latest_sleep_decides(sessions):
+    _rollout(sessions, "t1", [_sleep("c1", 20_000), _sleep("c2", 200_000), _sleep("c3", 900_000),
+                              _output("c3", seconds_ago=0), _output("unknown", seconds_ago=0)])
+    assert 198 < _from_now("t1") <= 200
 
 
 def test_a_subagents_sleep_counts_and_another_threads_does_not(sessions):
     _rollout(sessions, "t1", [])
     _rollout(sessions, "t9", [_sleep("c9", 500_000)])
-    assert codex_bridge.sleep_left_s("t1") == 0
+    assert codex_bridge.last_sleep_end("t1") is None
     _rollout(sessions, "child", [_sleep("c2", 100_000)], parent="t1")
-    assert 98 < codex_bridge.sleep_left_s("t1") <= 100
+    assert 98 < _from_now("t1") <= 100
 
 
 def test_records_it_cannot_read_are_skipped(sessions):
@@ -77,15 +83,19 @@ def test_records_it_cannot_read_are_skipped(sessions):
            {"type": "response_item", "payload": {"type": "function_call", "namespace": "shell", "name": "sleep",
                                                  "call_id": "other", "arguments": '{"duration_ms": 900000}'},
             "timestamp": _at(0)}]
-    _rollout(sessions, "t1", [*bad, _sleep("good", 40_000)], extra_lines=["not json at all", "{\"half\": "])
-    assert 38 < codex_bridge.sleep_left_s("t1") <= 40
+    badout = {"type": "response_item", "timestamp": "never",
+              "payload": {"type": "function_call_output", "call_id": "good", "output": "ok"}}
+    _rollout(sessions, "t1", [*bad, _sleep("good", 40_000), badout], extra_lines=["not json at all", "{\"half\": "])
+    assert 38 < _from_now("t1") <= 40
 
 
-def test_no_thread_or_rollout_means_no_sleep(sessions):
-    assert codex_bridge.sleep_left_s(None) == 0
-    assert codex_bridge.sleep_left_s("unknown") == 0
+def test_no_thread_rollout_or_sleep_means_none(sessions):
+    assert codex_bridge.last_sleep_end(None) is None
+    assert codex_bridge.last_sleep_end("unknown") is None
     sessions.mkdir(parents=True)
-    assert codex_bridge.sleep_left_s("unknown") == 0
+    assert codex_bridge.last_sleep_end("unknown") is None
+    _rollout(sessions, "t1", [_output("c1")])
+    assert codex_bridge.last_sleep_end("t1") is None
 
 
 # --- the watchdog waits a sleep out --------------------------------------------------------------------------------
@@ -140,16 +150,18 @@ DONE = [{"type": "item.completed", "item": {"type": "agent_message", "text": "DO
         {"type": "turn.completed", "usage": {}}]
 
 
-def _sleeping_until(monkeypatch, end: float, asked: list) -> None:
+def _sleep_ends(monkeypatch, in_s: float, asked: list) -> None:
+    end = time.time() + in_s
+
     def fake(thread_id):
         asked.append(thread_id)
-        return end - time.monotonic()
-    monkeypatch.setattr(codex_bridge, "sleep_left_s", fake)
+        return end
+    monkeypatch.setattr(codex_bridge, "last_sleep_end", fake)
 
 
 def test_a_turn_waiting_out_its_sleep_is_not_stalled(monkeypatch):
     asked: list = []
-    _sleeping_until(monkeypatch, time.monotonic() + 0.6, asked)
+    _sleep_ends(monkeypatch, 0.6, asked)
     events, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([(0, STARTED), (0.7, DONE[0]), (0.7, DONE[1])]), 30, b"prompt", inactivity_s=0.2))
     assert not stalled and not timed_out
@@ -157,58 +169,87 @@ def test_a_turn_waiting_out_its_sleep_is_not_stalled(monkeypatch):
     assert asked and set(asked) == {"t-new"}
 
 
-def test_the_watchdog_still_stalls_once_the_sleep_is_over(monkeypatch):
+def test_a_sleep_that_ended_before_the_first_check_still_gets_the_window_after_it(monkeypatch):
     asked: list = []
+    _sleep_ends(monkeypatch, 0.3, asked)
+    events, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
+        _Proc([(0, STARTED), (0.6, DONE[0]), (0.6, DONE[1])]), 30, b"prompt", inactivity_s=0.4))
+    assert not stalled and not timed_out
+    assert events[-1]["type"] == "turn.completed"
+
+
+def test_the_watchdog_still_stalls_once_the_window_after_the_sleep_is_over(monkeypatch):
     began = time.monotonic()
-    _sleeping_until(monkeypatch, began + 0.2, asked)
+    _sleep_ends(monkeypatch, 0.2, [])
     _, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([(0, STARTED)]), 30, b"prompt", inactivity_s=0.1))
     assert stalled and not timed_out
     assert 0.28 <= time.monotonic() - began < 5
 
 
+def test_a_sleep_long_over_holds_nothing(monkeypatch):
+    began = time.monotonic()
+    _sleep_ends(monkeypatch, -60, [])
+    _, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
+        _Proc([(0, STARTED)]), 30, b"prompt", inactivity_s=0.1))
+    assert stalled and not timed_out
+    assert time.monotonic() - began < 1
+
+
 def test_a_sleep_does_not_outlast_the_turns_deadline(monkeypatch):
-    monkeypatch.setattr(codex_bridge, "sleep_left_s", lambda thread_id: 3600.0)
+    _sleep_ends(monkeypatch, 3600, [])
     _, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([(0, STARTED)]), 0.3, b"prompt", inactivity_s=0.1))
     assert timed_out and not stalled
 
 
+def test_a_slow_read_gives_way_to_the_deadline(monkeypatch):
+    def slow(thread_id):
+        time.sleep(2)
+        return time.time() + 3600
+    monkeypatch.setattr(codex_bridge, "last_sleep_end", slow)
+
+    async def watched():
+        began = time.monotonic()
+        verdict = await codex_bridge._read_with_watchdog(_Proc([(0, STARTED)]), 0.5, b"prompt", inactivity_s=0.1)
+        return verdict, time.monotonic() - began
+
+    (_, _, timed_out, stalled), took = asyncio.run(watched())
+    assert timed_out and not stalled
+    assert took < 1.5
+
+
 def test_a_resumed_turn_asks_about_its_own_thread(monkeypatch):
     asked: list = []
-    _sleeping_until(monkeypatch, time.monotonic() - 1, asked)
+    _sleep_ends(monkeypatch, -1, asked)
     _, _, _, stalled = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([]), 30, b"prompt", inactivity_s=0.05, thread_id="t-resumed"))
     assert stalled and asked == ["t-resumed"]
 
 
-def test_a_run_through_the_cli_waits_out_the_sleep_its_rollout_shows(monkeypatch, sessions, tmp_path):
-    """Through _run_codex_once, with the thread the CLI announces and the rollout it writes."""
+def _run_once(monkeypatch, tmp_path, script):
     monkeypatch.delenv("AGENT_CLI_INACTIVITY_TIMEOUT_S", raising=False)
     monkeypatch.delenv("LITELLM_BASE_URL", raising=False)
-    monkeypatch.setattr(codex_bridge, "_INACTIVITY_TIMEOUT_S", 0.3)
-    _rollout(sessions, "t-new", [_sleep("c1", 1000)])
 
     async def fake_exec(*cmd, **kwargs):
-        return _Proc([(0, STARTED), (1.1, DONE[0]), (1.1, DONE[1])])
+        return _Proc(script)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.chdir(tmp_path)
-    result = asyncio.run(codex_bridge._run_codex_once("wait for Kai", None, model="gpt-6.3-astra", timeout_s=30))
+    return asyncio.run(codex_bridge._run_codex_once("wait for Kai", None, model="gpt-6.3-astra", timeout_s=30))
+
+
+def test_a_run_through_the_cli_waits_out_the_sleep_its_rollout_shows(monkeypatch, sessions, tmp_path):
+    """Through _run_codex_once, with the thread the CLI announces and the rollout it writes."""
+    monkeypatch.setattr(codex_bridge, "_INACTIVITY_TIMEOUT_S", 0.3)
+    _rollout(sessions, "t-new", [_sleep("c1", 1000)])
+    result = _run_once(monkeypatch, tmp_path, [(0, STARTED), (1.1, DONE[0]), (1.1, DONE[1])])
     assert result.error is None, result.error
     assert result.response == "DONE" and result.session_id == "t-new"
 
 
-def test_a_run_whose_sleep_returned_is_still_caught_when_it_hangs(monkeypatch, sessions, tmp_path):
-    monkeypatch.delenv("AGENT_CLI_INACTIVITY_TIMEOUT_S", raising=False)
-    monkeypatch.delenv("LITELLM_BASE_URL", raising=False)
+def test_a_run_whose_sleep_is_long_over_is_still_caught_when_it_hangs(monkeypatch, sessions, tmp_path):
     monkeypatch.setattr(codex_bridge, "_INACTIVITY_TIMEOUT_S", 0.1)
-    _rollout(sessions, "t-new", [_sleep("c1", 60_000), _output("c1")])
-
-    async def fake_exec(*cmd, **kwargs):
-        return _Proc([(0, STARTED)])
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.chdir(tmp_path)
-    result = asyncio.run(codex_bridge._run_codex_once("wait for Kai", None, model="gpt-6.3-astra", timeout_s=30))
+    _rollout(sessions, "t-new", [_sleep("c1", 60_000, seconds_ago=120), _output("c1", seconds_ago=60)])
+    result = _run_once(monkeypatch, tmp_path, [(0, STARTED)])
     assert result.error and "no output for 0.1s" in result.error

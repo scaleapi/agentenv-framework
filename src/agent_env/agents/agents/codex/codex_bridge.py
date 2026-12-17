@@ -351,13 +351,14 @@ def _subagent_baselines(thread_id: str | None) -> dict[str, Rollout]:
     return {child: read_rollout(child) or Rollout() for child in subagent_threads(thread_id)}
 
 
-def sleep_left_s(thread_id: str | None) -> float:
-    """Seconds left on the model's own ``clock.sleep`` calls in the thread's rollout and its subagents' that haven't
-    returned, by each call's ``duration_ms`` from when it was made; 0 when none is running. The CLI prints nothing
-    while one runs, so the inactivity watchdog asks before it calls a quiet turn stalled."""
+def last_sleep_end(thread_id: str | None) -> float | None:
+    """When the latest of the model's own ``clock.sleep`` calls in the thread's rollout and its subagents' ended or will
+    end, in epoch seconds: a returned one at its output, a running one at its ``duration_ms`` from when it was made; None
+    when there's none. The CLI prints nothing while one runs, so the inactivity watchdog asks before it calls a quiet
+    turn stalled. The CLI and this server both run on real time, as the rollout's timestamps do."""
     if not thread_id:
-        return 0.0
-    now_s, left = time.time(), 0.0
+        return None
+    found: list[float] = []
     for thread in (thread_id, *subagent_threads(thread_id)):
         path = find_rollout_path(thread)
         try:
@@ -373,17 +374,28 @@ def sleep_left_s(thread_id: str | None) -> float:
             payload = record.get("payload") if isinstance(record, dict) else None
             if not isinstance(payload, dict):
                 continue
-            if payload.get("type") == "function_call" and payload.get("namespace") == "clock" \
-                    and payload.get("name") == "sleep":
-                try:
+            try:
+                if payload.get("type") == "function_call" and payload.get("namespace") == "clock" \
+                        and payload.get("name") == "sleep":
                     duration_s = float(json.loads(payload.get("arguments") or "{}")["duration_ms"]) / 1000
                     ends[payload["call_id"]] = datetime.fromisoformat(record["timestamp"]).timestamp() + duration_s
-                except (KeyError, TypeError, ValueError):
-                    continue
-            elif payload.get("type") in ("function_call_output", "custom_tool_call_output"):
-                ends.pop(payload.get("call_id"), None)
-        left = max([left, *(end - now_s for end in ends.values())])
-    return left
+                elif payload.get("type") in ("function_call_output", "custom_tool_call_output") \
+                        and payload.get("call_id") in ends:
+                    ends[payload["call_id"]] = datetime.fromisoformat(record["timestamp"]).timestamp()
+            except (KeyError, TypeError, ValueError):
+                continue
+        found += ends.values()
+    return max(found, default=None)
+
+
+async def _sleep_hold_s(thread_id: str | None, inactivity_s: float, within_s: float) -> float:
+    """How much longer a quiet turn is held for the model's own ``clock.sleep``: until ``inactivity_s`` after the
+    latest one ends (``last_sleep_end``). 0 when nothing holds it, or when the read outlasts ``within_s``."""
+    try:
+        end = await asyncio.wait_for(asyncio.to_thread(last_sleep_end, thread_id), timeout=max(0.001, within_s))
+    except asyncio.TimeoutError:
+        return 0.0
+    return 0.0 if end is None else end + inactivity_s - time.time()
 
 
 def _add_subagent_calls(result: CodexResult, baselines: Mapping[str, Rollout]) -> None:
@@ -437,7 +449,7 @@ async def _read_with_watchdog(
     stopped once `max_tool_calls` tool calls have completed. A quiet spell
     while the model waits out its own `clock.sleep` in the turn's thread
     (`thread_id`, or the one its `thread.started` names) isn't a stall until
-    `inactivity_s` after the sleep ends (`sleep_left_s`).
+    `inactivity_s` after the sleep ends (`last_sleep_end`).
     """
     if inactivity_s is None:
         inactivity_s = _INACTIVITY_TIMEOUT_S
@@ -565,15 +577,15 @@ async def _read_with_watchdog(
                     timeout=min(quiet_s, remaining),
                 )
             except asyncio.TimeoutError:
-                if loop.time() >= deadline:
-                    await drain_terminal_fragment()
-                    timed_out = not terminal_seen
-                elif (sleeping_s := await asyncio.to_thread(sleep_left_s, thread_id)) > 0:
-                    logger.info("codex CLI quiet while the model's clock.sleep runs, %.0fs left", sleeping_s)
-                    quiet_s = sleeping_s + inactivity_s
+                if loop.time() < deadline and (
+                        held_s := await _sleep_hold_s(thread_id, inactivity_s, deadline - loop.time())) > 0:
+                    logger.info("codex CLI quiet through the model's clock.sleep; held %.0fs more", held_s)
+                    quiet_s = held_s
                     continue
+                await drain_terminal_fragment()
+                if loop.time() >= deadline:
+                    timed_out = not terminal_seen
                 else:
-                    await drain_terminal_fragment()
                     stalled = not terminal_seen
                 break
             if not chunk:

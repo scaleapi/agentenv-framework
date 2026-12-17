@@ -11,8 +11,8 @@ with `codex exec resume <thread_id>`. A turn that fails on a transient model err
 in the same thread, up to `CODEX_API_ERROR_RETRIES` times (2 by default) while the turn's deadline allows. A turn the
 CLI stays silent through for 300 s, or 900 s at `xhigh` or `max` effort, is stopped as stalled;
 `AGENT_CLI_INACTIVITY_TIMEOUT_S` sets another bound. The CLI prints nothing while the model waits out its own
-`clock.sleep`, so a turn with one running, in its rollout or a subagent's, is held until that bound has passed after the
-sleep's `duration_ms` ends; the turn's own time limit still applies.
+`clock.sleep`, so a turn quiet through one, in its rollout or a subagent's, is held until that bound has passed after
+the sleep ends; the turn's own time limit still applies.
 
 Codex reads its settings from `$CODEX_HOME/config.toml`, which the agent writes:
 
