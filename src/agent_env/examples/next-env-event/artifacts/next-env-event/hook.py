@@ -94,8 +94,9 @@ async def _advance(env, target):
 
 
 async def _settle(turn, envs, timeout):
-    """Wait until no trigger on each env still fires, bar one waiting for later, and no deferred call the env's clock
-    has reached is still to make; whether each settled in time."""
+    """Wait until no trigger on each env still fires, bar one waiting for later, no deferred call the env's clock
+    has reached is still to make, and no server has work under way that takes real time (a build); whether each
+    settled in time."""
     deadline = time.monotonic() + timeout
     waiting = set(range(len(envs)))
     while True:
@@ -105,7 +106,8 @@ async def _settle(turn, envs, timeout):
             now = _utc(clock["virtual_time"])
             if state["next_event_at"] is not None and _utc(state["next_event_at"]) <= now:
                 await _advance(env, now)  # an event already reached waits for the time check, so run it now
-            elif not any(trigger_in_flight(row, now) for row in state["triggers"]) and not due_deferred_calls(state):
+            elif not (any(trigger_in_flight(row, now) for row in state["triggers"]) or due_deferred_calls(state)
+                      or state.get("at_work")):
                 waiting.discard(i)
         if not waiting or time.monotonic() >= deadline:
             break
