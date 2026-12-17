@@ -8,9 +8,12 @@ proxy >= actual load time.
 """
 
 import os
+from datetime import datetime
 from enum import Enum
 from uuid import uuid4
 import secrets
+
+from .clock import _parse_rfc3339
 
 # Max end-to-end time for a single service's data load (seconds).
 #
@@ -155,6 +158,18 @@ TRIGGER_STATUSES = ("armed", "firing", "queued", "fired", "failed", "cancelled")
 
 # A fire is in flight; `queued` also has further provoking calls already waiting to be drained.
 TRIGGER_IN_FLIGHT_STATUSES = ("firing", "queued")
+
+
+
+def trigger_in_flight(row: dict, now: datetime) -> bool:
+    """Whether a trigger's row in a GET /triggers/state shows it at work at ``now``: checking its state, or with a fire in
+    flight that isn't just waiting for a later time."""
+    if row.get("evaluating"):
+        return True
+    if row["status"] not in TRIGGER_IN_FLIGHT_STATUSES and not row.get("pending"):
+        return False
+    return not (row.get("waiting") and row.get("resumes_at") and _parse_rfc3339(row["resumes_at"]) > now)
+
 
 # Deferred-call status vocabulary, part of the GET /triggers/state contract (each of `deferred_calls`).
 DEFERRED_CALL_PENDING = "pending"

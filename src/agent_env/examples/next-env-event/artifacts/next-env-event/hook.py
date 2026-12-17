@@ -5,11 +5,10 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
-from agent_env.env.gateway.constants import due_deferred_calls
+from agent_env.env.gateway.constants import due_deferred_calls, trigger_in_flight
 
 CLOCK = "urn:agentenv:clock/v1"
 TRIGGERS = "urn:agentenv:triggers/v1"
-IN_FLIGHT = ("firing", "queued")
 NUDGE = "[{virtual_time}] Time has passed. Check for anything new and handle it."
 PARAMS = ("end_time", "nudge", "settle_timeout_seconds")
 POLL_SECONDS = 0.5
@@ -106,7 +105,7 @@ async def _settle(turn, envs, timeout):
             now = _utc(clock["virtual_time"])
             if state["next_event_at"] is not None and _utc(state["next_event_at"]) <= now:
                 await _advance(env, now)  # an event already reached waits for the time check, so run it now
-            elif not any(_busy(row, now) for row in state["triggers"]) and not due_deferred_calls(state):
+            elif not any(trigger_in_flight(row, now) for row in state["triggers"]) and not due_deferred_calls(state):
                 waiting.discard(i)
         if not waiting or time.monotonic() >= deadline:
             break
@@ -116,15 +115,6 @@ async def _settle(turn, envs, timeout):
         logger.warning(f"env(s) {sorted(envs[i][0].env_id for i in waiting)} still had triggers firing {timeout}s "
                        "on; waking the agent anyway")
     return [i not in waiting for i in range(len(envs))]
-
-
-def _busy(row, now):
-    """A trigger is still firing or checking its state, and not just waiting for a later time."""
-    if row.get("evaluating"):
-        return True
-    if row["status"] not in IN_FLIGHT and not row.get("pending"):
-        return False
-    return not (row.get("waiting") and row.get("resumes_at") and _utc(row["resumes_at"]) > now)
 
 
 def _end_spec(end_time):
