@@ -115,7 +115,8 @@ def rules_v0(steps: Sequence[TaskStep], context: TaskStepContext, error: Optiona
 _ROLES_BY_TYPE = {"deploy_env": StepRole.ENVIRONMENT, "deploy_sandbox": StepRole.ENVIRONMENT,
                   **dict.fromkeys(("deploy_agent", "install_agent", "deploy_human_agent", "deploy_user_sim_agent",
                                    "episode_agent"), StepRole.AGENT_SETUP)}
-_AGENT_CAUSES = (Cause.AGENT_TIMEOUT, Cause.AGENT_ERROR, Cause.AGENT_STOPPED)
+# The causes of a run its agent failed: its result stands, and a grade skipped for it counts 0 in the statistics.
+AGENT_CAUSES = (Cause.AGENT_TIMEOUT, Cause.AGENT_ERROR, Cause.AGENT_STOPPED)
 # A failure the run's grade can't speak past: the agent never had its environment, its setup or its model.
 _UNGRADING_CAUSES = (Cause.INFRA_ENVIRONMENT, Cause.INFRA_AGENT_SETUP, Cause.INFRA_MODEL_PROVIDER)
 _ALWAYS_ON_ENDS = {"agent_turn_timeout": Cause.AGENT_TIMEOUT, "agent_turn_failed": Cause.AGENT_ERROR}
@@ -172,9 +173,9 @@ def rules_v1(steps: Sequence[TaskStep], context: TaskStepContext, error: Optiona
         return decided_as(RunResult.UNGRADED, blocking.cause, blocking)
     if void := next((entry for entry in verdicts if task.grades.get(_step_of(entry)) is False), None):
         return decided_as(RunResult.UNGRADED, Cause.INFRA_TASK_STEP, step=_step_of(void))
-    if fatal := next((failure for failure in failures if failure.fatal and failure.cause not in _AGENT_CAUSES), None):
+    if fatal := next((failure for failure in failures if failure.fatal and failure.cause not in AGENT_CAUSES), None):
         return decided_as(RunResult.UNGRADED, fatal.cause, fatal)
-    agent = next((failure for failure in failures if failure.cause in _AGENT_CAUSES), None)
+    agent = next((failure for failure in failures if failure.cause in AGENT_CAUSES), None)
     agent_cause, agent_step = (agent.cause, agent.step) if agent else _always_on_agent_end(context)
     scores = recorded_scores(steps, context)
     if decided.grade is not None:

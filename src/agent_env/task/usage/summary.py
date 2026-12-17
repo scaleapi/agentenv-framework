@@ -6,8 +6,8 @@ $0, and makes the cost a lower bound, as a partial or a still running entry does
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass, field, fields
 from enum import StrEnum
 from functools import reduce
 from typing import TYPE_CHECKING, Any
@@ -74,6 +74,14 @@ class Share:
         return {**asdict(self), "bound": self.bound.value, "unpriced_reasons": sorted(self.unpriced_reasons),
                 "cost_assumed": sorted(self.cost_assumed)}
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Share:
+        """A share from its JSON, as a stored summary keeps it; ``bound`` is derived, so it isn't read."""
+        names = {f.name for f in fields(cls)}
+        share = cls(**{key: value for key, value in data.items() if key in names})
+        share.unpriced_reasons, share.cost_assumed = set(share.unpriced_reasons), set(share.cost_assumed)
+        return share
+
     def add(self, part: UsageEntry | ModelEntry, partial: bool) -> None:
         self.input_tokens = _plus(self.input_tokens, part.get("input_tokens"))
         self.output_tokens = _plus(self.output_tokens, part.get("output_tokens"))
@@ -136,6 +144,12 @@ class UsageSummary:
                 "output_tokens": self.output_tokens, "attempts": self.attempts if attempts else None,
                 "sources": list(self.sources), "shares": [share.to_dict() for share in self.shares]}
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> UsageSummary:
+        """A summary from its JSON; a total over several runs, whose ``attempts`` is null, counts one."""
+        return cls(shares=tuple(Share.from_dict(share) for share in data["shares"]), attempts=data.get("attempts") or 1,
+                   sources=tuple(data.get("sources") or ()))
+
 
 def summarize(ledger: Iterable[UsageEntry]) -> UsageSummary | None:
     """``ledger``'s entries summed by role and model; None when it has none. A task instance's ``usage`` gives a run's;
@@ -147,7 +161,7 @@ def summarize(ledger: Iterable[UsageEntry]) -> UsageSummary | None:
     sources: set[str] = set()
     for entry in entries:
         partial = bool(entry.get("partial") or entry.get("running"))
-        for model, part in _parts(entry):
+        for model, part in model_parts(entry):
             shares.setdefault((entry["role"], model), Share(entry["role"], model)).add(part, partial)
             if part.get("cost_usd") is not None and part.get("cost_source"):
                 sources.add(part["cost_source"])
@@ -157,7 +171,8 @@ def summarize(ledger: Iterable[UsageEntry]) -> UsageSummary | None:
                         sources=tuple(sorted(sources)))
 
 
-def _parts(entry: UsageEntry) -> list[tuple[str | None, UsageEntry | ModelEntry]]:
+def model_parts(entry: UsageEntry) -> list[tuple[str | None, UsageEntry | ModelEntry]]:
+    """An entry's usage by model: its per-model rows, each under its own model or the entry's, else the entry itself."""
     if rows := entry.get("models"):
         return [(row.get("model") or entry.get("model"), row) for row in rows]
     return [(entry.get("model"), entry)]

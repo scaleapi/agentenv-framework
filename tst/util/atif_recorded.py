@@ -4,6 +4,7 @@ context, replayed through its adapter as the SDK ran it live; and the checks eve
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import subprocess
@@ -129,7 +130,37 @@ json.dump([{"scenario": scenario, "document": recordings.expected(scenario), "ta
 def served(agent: str) -> list[Served]:
     """The agent's recorded scenarios (``tst/data/<agent>_atif``), read in a process of their own: its recorded tests
     import the agent's modules by the bare names its image uses, which collide with another agent's in one process."""
+    return [Served(**item) for item in _in_own_process(_SERVED, agent)]
+
+
+@dataclass(frozen=True)
+class Replayed:
+    """One recorded scenario replayed through its agent's adapter: the document a run stores, and its media by path."""
+
+    scenario: str
+    document: dict[str, Any]
+    media: dict[str, bytes]
+
+
+_REPLAYED = """
+import base64, json, sys
+recordings = __import__(sys.argv[1], fromlist=["RECORDINGS"]).RECORDINGS
+replays = {scenario: recordings.replay(scenario) for scenario in recordings.scenarios}
+json.dump([{"scenario": scenario, "document": run.document,
+            "media": {path: base64.b64encode(data).decode() for path, data in run.media.items()}}
+           for scenario, run in replays.items()], sys.stdout)
+"""
+
+
+def replayed(agent: str) -> list[Replayed]:
+    """The agent's recorded scenarios replayed as ``served`` reads them, in a process of their own, with their media."""
+    return [Replayed(scenario=item["scenario"], document=item["document"],
+                     media={path: base64.b64decode(data) for path, data in item["media"].items()})
+            for item in _in_own_process(_REPLAYED, agent)]
+
+
+def _in_own_process(script: str, agent: str) -> Any:
     package = agent.replace("-", "_")
-    done = subprocess.run([sys.executable, "-c", _SERVED, f"tst.unit.agents.{package}.test_{package}_atif_recorded"],
+    done = subprocess.run([sys.executable, "-c", script, f"tst.unit.agents.{package}.test_{package}_atif_recorded"],
                           cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=True)
-    return [Served(**item) for item in json.loads(done.stdout)]
+    return json.loads(done.stdout)
