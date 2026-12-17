@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import tempfile
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -33,9 +33,12 @@ from agent_env.store.object_store import ObjectStore
 from agent_env.task_step.context import AtifCopiesMetadata
 from agent_env.task_step.snapshot_utils.agent_state_capture import trajectory_prefix_key
 from agent_env.task_step.snapshot_utils.atif_copies import is_document_name
+from agent_env.trajectory.otel import trace
 from agent_env.trajectory.secrets import Redactor
 
 TRAJECTORY = "trajectory.json"
+#: The file an OTel export writes: a line of OTLP JSON per trial, as an OTel Collector's otlpjsonfile receiver reads.
+TRACES = "traces.jsonl"
 #: A later document's name, as Harbor's own agents name a continuation: ``n`` counts from 1.
 CONTINUATION = "trajectory.cont-{n}.json"
 #: The fields of a profile reasoning block that are opaque to a reader: a provider's signature and a redacted block's
@@ -58,6 +61,8 @@ class Trial:
     findings: list[Finding]
     #: The A2A tasks whose turns the documents hold, by the task ids the profile records on each task's user step.
     task_ids: frozenset[str] = frozenset()
+    #: The spans an OTel export wrote for the trial (``export_traces``); 0 for an ATIF export.
+    spans: int = 0
 
     @property
     def errors(self) -> list[Finding]:
@@ -85,8 +90,7 @@ def export_copies(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
     Harbor's trial layout. ``known_secrets`` are redacted wherever they occur, as credential-shaped strings always are;
     ``reasoning`` keeps the opaque reasoning fields (``OPAQUE_REASONING``). Everything is written into a folder beside
     ``out`` that becomes ``out`` only once it's all there, so an export stopped partway leaves no ``out``."""
-    if out.exists() and (not out.is_dir() or any(out.iterdir())):
-        raise ValueError(f"{out} already holds files: export into an empty or new folder")
+    _refuse_full(out)
     planned = []
     for agent, agent_copies in sorted(copies["agents"].items()):
         store = get_config().get_object_store_at(agent_copies["folder"])
@@ -94,8 +98,7 @@ def export_copies(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
         documents = _documents(store, folder)
         planned += [(agent, session_id, [documents[name] for name in chain], store, folder)
                     for session_id, chain in _chains(documents)]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
+    staging = _staging(out)
     try:
         trials, names = [], set()
         for agent, session_id, chain, store, folder in planned:
@@ -114,6 +117,52 @@ def export_copies(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[
         shutil.rmtree(staging, ignore_errors=True)
         raise
     return Export(out=out, trials=[replace(trial, folder=out / trial.folder.name) for trial in trials])
+
+
+def export_traces(copies: AtifCopiesMetadata, out: Path, *, known_secrets: list[str] | None = None,
+                  reasoning: bool = False) -> Export:
+    """Write a run's atif/1 copies as OpenTelemetry traces, ``out/traces.jsonl``: a line of OTLP JSON per agent and A2A
+    context (``otel.trace``), from the documents ``export_copies`` writes, so they're redacted, ordered and checked
+    alike. ``out`` must be empty or absent, and becomes ``out`` only once it's all there."""
+    _refuse_full(out)
+    staging = _staging(out)
+    try:
+        atif = export_copies(copies, staging / "atif", known_secrets=known_secrets, reasoning=reasoning)
+        trials = []
+        with (staging / TRACES).open("w", encoding="utf-8") as lines:
+            for trial in atif.trials:
+                traced = trace([json.loads((trial.folder / "agent" / name).read_text()) for name in trial.documents],
+                               seed=f"{copies['run']}:{trial.agent}:{trial.session_id}")
+                lines.write(json.dumps(traced, ensure_ascii=False, separators=(",", ":")) + "\n")
+                spans = sum(len(scope["spans"]) for resource in traced["resourceSpans"] for scope in resource["scopeSpans"])
+                trials.append(replace(trial, folder=out / TRACES, media=[], spans=spans))
+        shutil.rmtree(staging / "atif")
+        if out.exists():
+            out.rmdir()
+        staging.rename(out)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return Export(out=out, trials=trials)
+
+
+def _staging(out: Path) -> Path:
+    """A new folder beside ``out`` to write into, which becomes ``out``: made as ``out`` itself would be, with the umask's
+    permissions rather than ``tempfile.mkdtemp``'s owner-only ones, so others can read the export as they could any
+    folder its owner makes."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        staging = out.parent / f".{out.name}.{uuid.uuid4().hex[:8]}"
+        try:
+            staging.mkdir()
+            return staging
+        except FileExistsError:
+            continue
+
+
+def _refuse_full(out: Path) -> None:
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ValueError(f"{out} already holds files: export into an empty or new folder")
 
 
 def _documents(store: ObjectStore, folder: str) -> dict[str, dict[str, Any]]:

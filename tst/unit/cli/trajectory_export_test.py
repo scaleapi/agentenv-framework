@@ -106,3 +106,13 @@ def test_a_turn_missing_from_the_export_is_named(store, monkeypatch, tmp_path):
     result = CliRunner().invoke(cli, ["trajectory", "export", INSTANCE, "--out", str(tmp_path / "o")])
     assert result.exit_code == 0, result.output
     assert "task task-lost's turn isn't in the export: its atif/1 copy was never stored (timeout)" in result.stderr
+
+
+def test_format_otel_writes_traces_naming_each_trials_spans(store, monkeypatch, tmp_path):
+    _instance(monkeypatch, {"atif_copies": _copies(store, _coding())})
+    out = tmp_path / "out"
+    result = CliRunner().invoke(cli, ["trajectory", "export", INSTANCE, "--out", str(out), "--format", "otel"])
+    assert result.exit_code == 0, result.output
+    [line] = result.output.strip().splitlines()
+    assert line.startswith(f"{out}/traces.jsonl: solver, context ctx-1: 1 document, ") and line.endswith(" spans")
+    assert [path.name for path in out.iterdir()] == ["traces.jsonl"]

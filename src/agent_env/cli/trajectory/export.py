@@ -1,4 +1,4 @@
-"""Export a stored run's atif/1 copies in Harbor's trial layout."""
+"""Export a stored run's atif/1 copies in Harbor's trial layout, or as OpenTelemetry traces."""
 from pathlib import Path
 
 import click
@@ -7,23 +7,32 @@ from agent_env.store.base import NotFoundError
 from agent_env.task.store import get_task_instance_store
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.snapshot_utils.atif_copies import ATIF_COPIES_KEY
-from agent_env.trajectory import RUN_SECRET, export_copies, run_secrets
+from agent_env.trajectory import RUN_SECRET, export_copies, export_traces, run_secrets
 
 
 @click.command("export")
 @click.argument("instance_id")
 @click.option("--out", type=click.Path(file_okay=False, path_type=Path), default=None,
               help="An empty or new folder to write into; by default one named after the instance, here.")
+@click.option("--format", "format_", type=click.Choice(["atif", "otel"]), default="atif", show_default=True,
+              help="atif: Harbor's trial layout. otel: OpenTelemetry traces, `traces.jsonl`.")
 @click.option("--reasoning", is_flag=True,
               help="Keep reasoning signatures and redacted reasoning data, which resume a session; left out by default.")
-def export(instance_id: str, out: Path | None, reasoning: bool):
+def export(instance_id: str, out: Path | None, format_: str, reasoning: bool):
     """Write the atif/1 copies a run stored (INSTANCE_ID, as `agent-env run` names it) in Harbor's trial layout: a
     folder per agent and A2A context, `<agent>__<context>/agent/trajectory.json`, its later documents after a restart
     as `trajectory.cont-<n>.json`, and the media they name in `media/`. Harbor's trajectory readers read a trial
     folder: its SFT conversion, which refuses a trajectory with images by its own rule, and Claude Code resume
-    (`--load-trajectory`). `harbor traces export` also wants the job and trial files around it. The run's secrets this
-    machine's config resolves, and credential-shaped strings, are redacted first; media files aren't scanned. Native
-    trajectories are never exported. Exits 1 when a document written doesn't check as ATIF."""
+    (`--load-trajectory`). `harbor traces export` also wants the job and trial files around it.
+
+    With `--format otel`, it writes `traces.jsonl` instead, a line of OTLP JSON per agent and A2A context with
+    OpenInference's attributes, as an OTel Collector's otlpjsonfile receiver reads or an OTLP/HTTP endpoint takes. ATIF
+    records when each step happened, not how long it took, so a model step's and a call's spans are instants, a call
+    lasting until its result arrived only when the run recorded that, and an agent's span runs from its first step to
+    its last.
+
+    The run's secrets this machine's config resolves, and credential-shaped strings, are redacted first; media files
+    aren't scanned. Native trajectories are never exported. Exits 1 when a document written doesn't check as ATIF."""
     try:
         instance = get_task_instance_store().get(instance_id)
     except NotFoundError:
@@ -36,13 +45,15 @@ def export(instance_id: str, out: Path | None, reasoning: bool):
             f"instance {instance_id} stored no atif/1 copies: a run stores them for each agent that offers atif/1 "
             "when it prescribes it ([trajectories] formats in config.toml, or the run's trajectory_formats override)")
     out = out or Path(instance_id.rsplit("/", 1)[-1])
-    result = export_copies(copies, out, known_secrets=run_secrets(metadata.get("user_overrides")), reasoning=reasoning)
+    exported = export_traces if format_ == "otel" else export_copies
+    result = exported(copies, out, known_secrets=run_secrets(metadata.get("user_overrides")), reasoning=reasoning)
     failed = False
     for trial in result.trials:
         redacted = ", ".join(f"{count} {rule}" for rule, count in sorted(trial.redacted.items(),
                                                                          key=lambda item: item[0] != RUN_SECRET))
+        written = f"{trial.spans} spans" if format_ == "otel" else f"{len(trial.media)} media"
         click.echo(f"{trial.folder}: {trial.agent}, context {trial.session_id}: {len(trial.documents)} "
-                   f"document{'s' if len(trial.documents) != 1 else ''}, {len(trial.media)} media"
+                   f"document{'s' if len(trial.documents) != 1 else ''}, {written}"
                    f"{f', redacted {redacted}' if redacted else ''}")
         for finding in trial.errors:
             click.echo(f"  {finding}", err=True)
