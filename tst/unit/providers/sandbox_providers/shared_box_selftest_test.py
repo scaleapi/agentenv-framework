@@ -49,6 +49,7 @@ PASSING = {
     "dns": "answers",
     "internet": "204",
     "door": "401 401 200 400",
+    "memory_cap": "slot 0 killed, slot 1 alive",
 }
 EVERY_PROBE = ["box_facts", *(probe.name for probe in PROBES)]
 
@@ -84,10 +85,11 @@ class FakeBox:
 
 @pytest.fixture
 def box_api(modal_api, monkeypatch):
-    """A Modal VM whose dockerd starts, whose walls apply, and whose execs ``box_api.box`` answers; its set_tags is
+    """A Modal VM whose dockerd starts, whose walls and caps apply, and whose execs ``box_api.box`` answers; its set_tags is
     recorded among that box's events."""
     monkeypatch.setattr(ModalVmSandbox, "_ensure_dockerd_running", AsyncMock())
     monkeypatch.setattr(modal_vm_sandbox, "apply_walls_firewall", AsyncMock())
+    monkeypatch.setattr(modal_vm_sandbox, "check_box_caps", AsyncMock())
     modal_api.sb = modal_sb(BOX)
     modal_api.box = FakeBox()
     monkeypatch.setattr(ModalVmSandbox, "exec_with_output",

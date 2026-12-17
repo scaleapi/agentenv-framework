@@ -39,6 +39,7 @@ from agent_env.providers.env_providers.slot_compose import (
 from agent_env.providers.env_providers.stack_layout import StackLayout
 from agent_env.providers.sandbox_providers.sandbox import VmSandbox
 from agent_env.providers.sandbox_providers.shared_box_walls import PRIVATE_RANGES, upstream_resolvers, walls_check_script
+from agent_env.providers.sandbox_providers.slot_limits import slot_cgroup
 
 logger = logging.getLogger(__name__)
 
@@ -405,6 +406,29 @@ async def _door_takes_only_its_token(box: VmSandbox, plan: ProbePlan) -> str:
     return await _answer(box, "door", shlex.join(argv))
 
 
+#: How far past slot 0's memory cap its prober allocates, in bytes.
+_PAST_CAP_BYTES = 256 * 2**20
+_ALLOCATE = "import sys; data = bytearray(b'\\x01') * (int(sys.argv[1]) + int(sys.argv[2]))"
+
+
+async def _a_slot_past_its_memory_is_killed_alone(box: VmSandbox, plan: ProbePlan) -> str:
+    """Slot 0's prober allocates past its slot's memory cap: the kernel kills it inside slot 0's cgroup, and slot 1's
+    prober is still running."""
+    inside, other = plan.inside, plan.other
+    events = f"/sys/fs/cgroup{slot_cgroup(inside.layout.slot_index)}/memory.events"
+    kills = f"awk '$1 == \"oom_kill\" {{print $2}}' {events}"
+    cap = f"/sys/fs/cgroup{slot_cgroup(inside.layout.slot_index)}/memory.max"
+    allocate = f'{inside.exec_in_prober("python", "-c", _ALLOCATE)} "$cap" {_PAST_CAP_BYTES}'
+    return await _answer(box, "memory_cap", "\n".join([
+        "set -u", f"cap=$(cat {cap})", f"before=$({kills})",
+        f"{allocate} >/dev/null 2>&1 || true",
+        f"after=$({kills})",
+        f"alive=$({other.exec_in_prober('echo', 'alive')} 2>/dev/null || echo dead)",
+        'if [ "$after" -gt "$before" ] && [ "$alive" = alive ]; then echo "slot 0 killed, slot 1 alive"',
+        'else echo "slot 0 oom_kill $before -> $after under cap $cap, slot 1 $alive"; fi',
+    ]))
+
+
 async def _probe_slots_tear_down(box: VmSandbox, plan: ProbePlan) -> str:
     for slot in plan.slots:
         await tear_down_slot(box, slot.layout)
@@ -427,5 +451,6 @@ PROBES: tuple[Probe, ...] = (
     Probe("dns", frozenset({"answers"}), ONE_COMMAND_S, _dns_answers_through_the_mounted_resolv_conf),
     Probe("internet", frozenset({"204"}), CONNECTIONS_S, _internet_is_reachable),
     Probe("door", frozenset({"401 401 200 400"}), CONNECTIONS_S, _door_takes_only_its_token),
+    Probe("memory_cap", frozenset({"slot 0 killed, slot 1 alive"}), BOX_STATE_S, _a_slot_past_its_memory_is_killed_alone),
     Probe("probe_slots_torn_down", frozenset({"torn down"}), BOX_STATE_S, _probe_slots_tear_down),
 )

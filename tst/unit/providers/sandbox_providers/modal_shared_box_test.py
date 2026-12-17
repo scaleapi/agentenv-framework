@@ -34,6 +34,7 @@ from agent_env.providers.sandbox_providers.modal_vm_sandbox import (
     _mark_walls_verified,
 )
 from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
+from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError
 from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize, SlotLimits
 from tst.unit.store.fakes import FakeImageStore
 
@@ -60,6 +61,7 @@ def modal_sb(tags=None, *, tag_reads=None, sandbox_id="sb-1") -> MagicMock:
     sb.wait_until_ready.aio = AsyncMock()
     sb._get_task_id.aio = AsyncMock(return_value="ta-1")
     sb.exec.aio = AsyncMock(side_effect=RuntimeError("no exec here"))
+    sb.poll.aio = AsyncMock(return_value=None)
     return sb
 
 
@@ -258,8 +260,9 @@ async def test_a_vm_of_its_own_asks_modal_for_one_fixed_size(modal_api):
     assert (kwargs["cpu"], kwargs["memory"]) == (2, 4096)
 
 
-def _box_set_up(monkeypatch, p, *, caps_fail: bool) -> list[str]:
-    """Stand in for the box ``p`` creates and the walls self-test, recording in order what runs on the box."""
+def _box_set_up(monkeypatch, p, *, caps_fail: bool, short_of_cpus: bool = False) -> list[str]:
+    """Stand in for the box ``p`` creates, the check of its caps and the walls self-test, recording in order what runs
+    on the box."""
     steps: list[str] = []
     box = MagicMock(sandbox_id="sb-1")
 
@@ -271,6 +274,13 @@ def _box_set_up(monkeypatch, p, *, caps_fail: bool) -> list[str]:
     box.exec_script = exec_script
     p._created = AsyncMock(return_value=box)
     p.terminate_shared_box = AsyncMock(side_effect=lambda *a: steps.append("ended"))
+
+    async def check_box_caps(b, size):
+        steps.append("checked")
+        if short_of_cpus:
+            raise RuntimeError("shared box sb-1 has 1 CPUs online, fewer than its slots' 2")
+
+    monkeypatch.setattr(modal_vm_sandbox, "check_box_caps", check_box_caps)
     monkeypatch.setattr(modal_vm_sandbox, "verify_walls", AsyncMock(side_effect=lambda b: steps.append("walls")))
     return steps
 
@@ -282,7 +292,18 @@ async def test_a_shared_box_caps_its_slots_before_its_walls_are_verified(monkeyp
 
     await p.create_shared_box("box-1", SIZE)
 
-    assert steps == ["caps", "walls"]
+    assert steps == ["caps", "checked", "walls"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_box_whose_caps_dont_check_out_is_ended_unverified(monkeypatch):
+    p = provider(ModalVmSandboxProvider)
+    steps = _box_set_up(monkeypatch, p, caps_fail=False, short_of_cpus=True)
+
+    with pytest.raises(RuntimeError, match="CPUs online"):
+        await p.create_shared_box("box-1", SIZE)
+
+    assert steps == ["caps", "checked", "ended"]
 
 
 @pytest.mark.asyncio
@@ -447,6 +468,22 @@ async def test_get_shared_box_refuses_a_sandbox_that_isnt_that_box(modal_api, ta
         await provider(ModalVmSandboxProvider).get_shared_box("sb-1", "box-1")
 
     assert (mismatch.value.box_id, mismatch.value.expected) == (found, "box-1")
+
+
+@pytest.mark.parametrize("gone_at", ["from_id", "get_tags", "exited"])
+@pytest.mark.asyncio
+async def test_get_shared_box_of_a_box_that_exited_or_modal_no_longer_has_raises_not_found(modal_api, gone_at):
+    modal_api.sb = modal_sb(WALLED)
+    gone = modal.exception.NotFoundError("no such sandbox")
+    if gone_at == "from_id":
+        modal_api.from_id.side_effect = gone
+    elif gone_at == "get_tags":
+        modal_api.sb.get_tags.aio.side_effect = gone
+    else:
+        modal_api.sb.poll.aio.return_value = 137
+
+    with pytest.raises(SandboxNotFoundError, match="shared box box-1"):
+        await provider(ModalVmSandboxProvider).get_shared_box("sb-1", "box-1")
 
 
 @pytest.mark.asyncio

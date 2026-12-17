@@ -12,6 +12,7 @@ from agent_env.providers.sandbox_providers.shared_box_walls import SLOT_COUNT
 from agent_env.providers.sandbox_providers.slot_limits import (
     SharedBoxSize,
     SlotLimits,
+    check_box_caps,
     parse_slot_limits,
     read_slot_limits,
     slot_cgroup,
@@ -135,3 +136,37 @@ async def test_reading_a_slots_caps_reads_its_own_cgroup():
 async def test_a_slot_with_no_capped_cgroup_reads_as_an_error(answer):
     with pytest.raises(RuntimeError, match="slot 5"):
         await read_slot_limits(_Box(answer), 5)
+
+
+class _CappedBox:
+    """A box with ``online`` CPUs whose slots' parent and slots hold ``parent`` and ``slot`` as their caps."""
+
+    sandbox_id = "box"
+
+    def __init__(self, online: str = "2", parent: str = str(2 * 1024 * 2**20), slot: str = "1073741824\n50000 100000\n512\n"):
+        self.online, self.parent, self.slot = online, parent, slot
+
+    async def exec_with_output(self, *args):
+        if args[0] == "cat":
+            return 0, self.slot, ""
+        return 0, f"{self.online}\n{self.parent}\n", ""
+
+
+BOX_SIZE = SharedBoxSize(slots=2, slot_limits=LIMITS, host_reserve_mb=512, memory_request_mb=512)
+
+
+@pytest.mark.asyncio
+async def test_a_box_with_its_caps_and_enough_cpus_online_checks_out():
+    await check_box_caps(_CappedBox(online="1"), BOX_SIZE)
+
+
+@pytest.mark.parametrize("box, match", [
+    (_CappedBox(online="0"), "0 CPUs online"),
+    (_CappedBox(parent="max"), "slots together are capped at 'max'"),
+    (_CappedBox(slot="2147483648\n50000 100000\n512\n"), "slot 0 of shared box box is capped at"),
+    (_CappedBox(online="getconf: error"), "couldn't be read"),
+], ids=["too few cpus", "parent uncapped", "slot cap differs", "unreadable"])
+@pytest.mark.asyncio
+async def test_a_box_whose_caps_or_cpus_fall_short_of_its_size_raises(box, match):
+    with pytest.raises(RuntimeError, match=match):
+        await check_box_caps(box, BOX_SIZE)

@@ -79,7 +79,12 @@ from agent_env.providers.env_providers.slot_compose import (
     slot_compose,
     slot_resolv_conf,
 )
-from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot, tear_down_slot
+from agent_env.providers.env_providers.shared_box_slot import (
+    SharedBoxSlot,
+    check_slot_placement,
+    claim_slot,
+    tear_down_slot,
+)
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.providers.env_providers.env_provider import (
     DeployRefused,
@@ -154,6 +159,28 @@ class MCPServerConfig:
     def uses_database(self) -> bool:
         """Only the env's network reaches its database, so a server off it gets no schema and no DATABASE_URL."""
         return _ENV_NETWORK in self.networks
+
+
+async def _claim_capped_slot(sandbox: VmSandbox, layout: StackLayout, *, cpu: float | None,
+                             memory_mb: int | None) -> None:
+    """Claim slot ``layout`` for this deploy once its cgroup's caps hold the env's own ``cpu`` and ``memory_mb``. Caps
+    below them raise ``ValueError``, leaving the slot as it is; a slot ``claim_slot`` refuses raises ``RuntimeError``."""
+    limits = await read_slot_limits(sandbox, layout.slot_index)
+    if (cpu is not None and cpu > limits.cpus) or (memory_mb is not None and memory_mb > limits.memory_mb):
+        raise ValueError(f"Can't deploy into slot {layout.compose_project} of {sandbox.sandbox_id}: the env asks for "
+                         f"{cpu} CPUs and {memory_mb} MiB, and the slot is capped at {limits.cpus} CPUs and "
+                         f"{limits.memory_mb} MiB")
+    await claim_slot(sandbox, layout)
+    logger.info(f"Slot {layout.compose_project} on {sandbox.sandbox_id} is claimed, capped at {limits}")
+
+
+async def _refuse_open_door(sandbox: VmSandbox, port: int) -> None:
+    """Raise unless the door on ``port`` answers a request without the slot's token with 401."""
+    _, status, stderr = await sandbox.exec_with_output(
+        "curl", "-s", "--max-time", "5", "-o", "/dev/null", "-w", "%{http_code}", f"http://localhost:{port}{WELL_KNOWN_PATH}")
+    if status.strip() != "401":
+        raise RuntimeError(f"The door of {sandbox.sandbox_id} on port {port} answered a request without its token with "
+                           f"{status.strip() or stderr.strip()!r}, not 401")
 
 
 @dataclass
@@ -739,22 +766,29 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         if problems := _compose_name_problems(topology.mcp_servers, topology.website_configs):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
         placement = {}
+        slot_provider = None
         if slot is not None:
-            sandbox_provider = build_sandbox_provider(slot.sandbox_type)
-            placement = {"existing_sandbox": await slot.box(sandbox_provider), "stack_layout": slot.layout}
-        state_instance = await acquire_state_for_deploy(
-            env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id, env_state_instance_id=env_state_instance_id,
-        )
-        if state_instance is None or state_instance.state_type == LOCAL_POSTGRES_STATE_TYPE:
-            Env.get(service_db_env_id(get_config()))  # the local store runs from it: check it before any sandbox
-        deployed = await self._launch(
-            sandbox_provider, env.id, state_instance=state_instance, mcp_servers=topology.mcp_servers,
-            mcp_server_images=topology.mcp_server_images, website_configs=topology.website_configs,
-            website_images=topology.website_images, mcp_server_name=topology.mcp_server_name, gateway_mode=gateway_mode,
-            ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu, memory_mb=memory_mb, attribution=attribution,
-            children=children, website_browser=topology.website_browser,
-            control_token=new_control_token(), **placement,
-        )
+            sandbox_provider = slot_provider = build_sandbox_provider(slot.sandbox_type)
+        try:
+            if slot is not None:
+                placement = {"existing_sandbox": await slot.box(sandbox_provider), "stack_layout": slot.layout}
+            state_instance = await acquire_state_for_deploy(
+                env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id,
+                env_state_instance_id=env_state_instance_id,
+            )
+            if state_instance is None or state_instance.state_type == LOCAL_POSTGRES_STATE_TYPE:
+                Env.get(service_db_env_id(get_config()))  # the local store runs from it: check it before any sandbox
+            deployed = await self._launch(
+                sandbox_provider, env.id, state_instance=state_instance, mcp_servers=topology.mcp_servers,
+                mcp_server_images=topology.mcp_server_images, website_configs=topology.website_configs,
+                website_images=topology.website_images, mcp_server_name=topology.mcp_server_name,
+                gateway_mode=gateway_mode, ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu,
+                memory_mb=memory_mb, attribution=attribution, children=children,
+                website_browser=topology.website_browser, control_token=new_control_token(), **placement,
+            )
+        finally:
+            if slot_provider is not None:
+                await slot_provider.close()
         return DeployedGatewayEnv(
             env_id=env.id,
             env_version=env.version,
@@ -946,8 +980,6 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 )
             return url
         if layout.is_slot:
-            limits = await read_slot_limits(sandbox, layout.slot_index)
-            logger.info(f"Slot {layout.compose_project} on {sandbox.sandbox_id} is capped at {limits}")
             slot_image_tags = await sandbox.load_slot_images(all_images, layout)
         else:
             await sandbox.load_docker_images(all_images)
@@ -1060,6 +1092,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         if not gateway_ready:
             down = await self._down_services(sandbox)
             raise RuntimeError("Gateway did not become ready in time" + (f":\n{down}" if down else ""))
+        if layout.is_slot:
+            await check_slot_placement(sandbox, layout)
+            await _refuse_open_door(sandbox, publish(gateway_port))
 
         # Check container status only on the sidecars the provider actually rendered
         sidecar_names = (
@@ -1634,6 +1669,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         if stack_layout.is_slot and children is not None:
             raise ValueError(f"Can't deploy into slot {stack_layout.compose_project}: a computer runs on a sandbox of "
                              "its own, and its clock follower and site routing would need the slot's door token there")
+        if stack_layout.is_slot:
+            await _claim_capped_slot(existing_sandbox, stack_layout, cpu=cpu, memory_mb=memory_mb)
         self._stack_layout = stack_layout
         # Every attempt starts from the caller's store: a failed attempt's close() cleared it.
         self._state_instance = state_instance

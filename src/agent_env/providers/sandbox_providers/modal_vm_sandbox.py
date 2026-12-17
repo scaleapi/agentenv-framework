@@ -68,10 +68,11 @@ from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
     SHARED_BOX_DEFAULT_TIMEOUT_S,
+    SandboxNotFoundError,
     SandboxProvider,
 )
 from agent_env.providers.sandbox_providers.shared_box_walls import apply_walls_firewall
-from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize, slot_limits_script
+from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize, check_box_caps, slot_limits_script
 
 if TYPE_CHECKING:
     from agent_env.providers.sandbox_providers.shared_box_selftest import ProbeResult
@@ -539,6 +540,7 @@ class ModalVmSandboxProvider(SandboxProvider):
         if setup_for_gateway:
             try:
                 await box.exec_script(slot_limits_script(size))
+                await check_box_caps(box, size)
                 await verify_walls(box)
             except BaseException:
                 try:
@@ -661,9 +663,14 @@ class ModalVmSandboxProvider(SandboxProvider):
     async def get_shared_box(self, sandbox_id: str, box_id: str) -> ModalVmSandbox:
         """The handle of shared box ``box_id``, the sandbox ``sandbox_id``, which knows from one read of its tags that it
         is that box and whether its walls are verified. One tagged as another box, or as none, raises SharedBoxMismatch;
-        tags that can't be read raise."""
-        sb = await modal.Sandbox.from_id.aio(sandbox_id, client=await self._get_client())
-        tags = await _read_tags(sb)
+        one that has exited, or that Modal no longer has, raises SandboxNotFoundError; tags that can't be read raise."""
+        try:
+            sb = await modal.Sandbox.from_id.aio(sandbox_id, client=await self._get_client())
+            tags = await _read_tags(sb)
+        except modal.exception.NotFoundError as e:
+            raise SandboxNotFoundError(f"shared box {box_id} (Modal sandbox {sandbox_id}) is gone") from e
+        if (exit_code := await sb.poll.aio()) is not None:
+            raise SandboxNotFoundError(f"shared box {box_id} (Modal sandbox {sandbox_id}) exited with {exit_code}")
         if tags.get(SHARED_BOX_TAG) != box_id:
             raise SharedBoxMismatch(sandbox_id, tags.get(SHARED_BOX_TAG), box_id)
         return ModalVmSandbox(sb, await _tunnel_urls(sb), shared_box_id=box_id, walls=tags.get(WALLS_TAG))

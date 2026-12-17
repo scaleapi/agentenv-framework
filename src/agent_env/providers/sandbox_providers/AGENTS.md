@@ -93,13 +93,18 @@ memory plus `host_reserve_mb`, so the slots can't overcommit it, and its CPU lim
 - Deploy: `MultiEnv.deploy(..., slot=SharedBoxSlot(sandbox_type, sandbox_id, box_id, index))`, or
   `EnvironmentGatewayProvider.deploy(..., slot=...)`. The box is reattached with `get_shared_box` on the slot's own
   backend, and the stack gets `StackLayout.for_slot(index)`. It's refused with `ValueError` unless the box's handle has
-  `walls_verified` (read from the box, never passed in), and with `RuntimeError` before any image loads when the
-  slot's cgroup is missing or uncapped. A `SharedBoxSlot` whose index has no walls raises `ValueError`. Another env
-  provider refuses `slot`.
+  `walls_verified` (read from the box, never passed in). Before any image loads it's refused, the slot left as it is,
+  when the slot's cgroup is missing or uncapped (`RuntimeError`), when the env's `cpu` or `memory_mb` is above the
+  slot's caps (`ValueError`), and by `claim_slot` when anything still carries the slot's compose project or the index
+  was ever deployed into (`RuntimeError`): an index takes one deploy for the box's life. Once up, the deploy fails and
+  tears the slot down unless every container runs in the slot's cgroup (`check_slot_placement`) and the door answers
+  401 without the token. A `SharedBoxSlot` whose index has no walls raises `ValueError`. Another env provider refuses
+  `slot`.
 - Release: the env's `close()`, a run's teardown (its env record keeps the layout) and `release_slot(slot)` all run
   `tear_down_slot`: it removes the slot's containers, volumes, networks, image tags (`agentenv-slot-image/s<index>-*`)
   and files, and leaves the box and every other slot running. It's idempotent and raises if anything is left. A slot
-  deploy that fails tears its slot down too.
+  deploy that fails tears its slot down too. `release_slot` of a box that is gone is done; a run's teardown records
+  a released slot as `<sandbox_id>#s<index>`.
 - On a shared box, `load_docker_images`, `pull_images` and `build_images` raise: a slot's images go on the box only
   through `load_slot_images`, under tags of its own. A slot snapshot, which builds an image on the box, raises
   `NotImplementedError`.

@@ -2,8 +2,10 @@
 
 A box holds ``SharedBoxSize.slots`` slots. Every container of slot ``n`` runs in the cgroup ``slot_cgroup(n)``, which
 caps the slot as a whole at the box's ``SlotLimits``: a slot past its memory is OOM-killed inside its own cgroup, and
-one past its pids or CPUs is held there, so no slot starves the others. The box asks Modal for little and may grow to
-its limit, every slot's memory plus a host reserve for dockerd and the kernel, so the slots can never overcommit it.
+one past its pids or CPUs is held there, so no slot takes another's memory, CPU or processes. Disk space and disk I/O
+are not capped: one slot can still fill the box's disk or slow the others' reads and writes. The box asks Modal for
+little and may grow to its limit, every slot's memory plus a host reserve for dockerd and the kernel, so the slots can
+never overcommit it.
 """
 
 from __future__ import annotations
@@ -152,3 +154,23 @@ async def read_slot_limits(sandbox: VmSandbox, index: int) -> SlotLimits:
         return parse_slot_limits(*lines)
     except ValueError as e:
         raise RuntimeError(f"slot {index} on {sandbox.sandbox_id}: {e}") from e
+
+
+async def check_box_caps(box: VmSandbox, size: SharedBoxSize) -> None:
+    """Raise unless ``box`` has ``size``'s caps as ``slot_limits_script`` wrote them, every slot's and their parent's
+    memory, and has at least the CPUs the slots' caps add up to online. Its memory isn't checked against the box's
+    limit: a Modal VM's guest starts below it and grows toward it as it's used."""
+    code, stdout, stderr = await box.exec_with_output("bash", "-c", f"getconf _NPROCESSORS_ONLN; cat {_SLOTS_DIR}/memory.max")
+    online, _, parent_memory = stdout.strip().partition("\n")
+    if code or not online.isdigit():
+        raise RuntimeError(f"shared box {box.sandbox_id}'s CPUs and caps couldn't be read: {stderr.strip() or stdout!r}")
+    if int(online) < math.ceil(size.cpu_limit):
+        raise RuntimeError(f"shared box {box.sandbox_id} has {online} CPUs online, fewer than its slots' {size.cpu_limit}")
+    if parent_memory.strip() != str(size.slots * size.slot_limits.memory_mb * 2**20):
+        raise RuntimeError(f"shared box {box.sandbox_id}'s slots together are capped at {parent_memory.strip()!r} bytes "
+                           f"of memory, not {size.slots} x {size.slot_limits.memory_mb} MiB")
+    want = size.slot_limits
+    for index in range(size.slots):
+        have = await read_slot_limits(box, index)
+        if (have.memory_mb, have.cpu_quota_us, have.pids) != (want.memory_mb, want.cpu_quota_us, want.pids):
+            raise RuntimeError(f"slot {index} of shared box {box.sandbox_id} is capped at {have}, not {want}")

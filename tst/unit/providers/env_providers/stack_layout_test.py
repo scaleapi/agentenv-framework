@@ -66,7 +66,7 @@ class _RecordingVm:
     async def exec_with_output(self, *args: str) -> tuple[int, str, str]:
         self.calls.append(("exec", args))
         if args[0] == "curl":
-            return 0, "200", ""
+            return 0, "401" if self.walls_verified and "-H" not in args else "200", ""
         if args[0] == "cat" and args[1].endswith("/memory.max"):
             return (0, "1073741824\n50000 100000\n512\n", "") if self.capped else (1, "", "No such file or directory")
         if args == ("cat", "/etc/resolv.conf"):
