@@ -42,6 +42,10 @@ disk:
   `input_tokens` counting the cache; a call answered without usage is counted in `unreported_calls`, and a refused one
   counts nothing.
 - the model: the task's, else `OPENCODE_MODEL`, else `anthropic/claude-sonnet-5-5`;
+- the model's input: `OPENCODE_INPUT_MODALITIES` (comma-separated, from `text`, `image`, `pdf`, `audio`, `video`;
+  `text` always among them), else `text` alone for a text-only model (`amazon.ergo-*`), else `text,image`. The CLI
+  gives a model that doesn't declare `image` the text `ERROR: Cannot read image` in place of an image, from an
+  attachment or a tool result, so an endpoint that refuses image input never gets one;
 - every registered MCP server, the task's `peer_agents` tools included, as a remote server. Its `AgentEnv-Role` header
   is the role its registration names, unless the task has a role of its own. The CLI reaches them through a relay of
   the task's own on loopback, which passes every request and answer on as it is but for a tool result's embedded file
