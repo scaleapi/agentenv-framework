@@ -42,6 +42,7 @@ class _Build:
             return httpx.Response(200, json={"name": "build", "capabilities": {"extensions": [
                 {"uri": EXT_ACTIVITY_URI, "params": {"endpoint": self.path, "methods": {self.method: {"method": "GET"}}}}]}})
         assert request.method == "GET" and request.url.path == self.path
+        self.authorization = request.headers.get("authorization")
         if self.status != 200:
             return httpx.Response(self.status)
         return httpx.Response(200, json={"running": [{"id": r, "label": r} for r in self.running],
@@ -71,6 +72,18 @@ async def test_running_work_is_listed_at_work_under_its_server_s_name(tmp_path, 
         assert (await _state(gw))["at_work"] == ["build: unit tests"]
         build.running = []
         assert (await _state(gw))["at_work"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_takes_a_control_token_is_asked_with_it(tmp_path, monkeypatch):
+    async with _chat(tmp_path, monkeypatch) as (gw, _):
+        await _arm(gw, rate=0)
+        build = _Build(monkeypatch, gw)
+        await _state(gw)
+        assert build.authorization is None
+        gw._child_bearers["mcp-build"] = b"Bearer its-token"
+        await _state(gw)
+        assert build.authorization == "Bearer its-token"
 
 
 @pytest.mark.asyncio

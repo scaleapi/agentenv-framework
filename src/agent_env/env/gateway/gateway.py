@@ -410,8 +410,10 @@ class Gateway:
 
         @self._mcp.custom_route("/triggers/state", methods=["GET"])
         async def triggers_state(request: Request) -> Response:
+            names = {key: self._environment_name(key) for key in self.rest_proxy_urls}
             activity = await self._server_activity.read(
-                [(self._environment_name(key), url) for key, url in self.rest_proxy_urls.items()])
+                [(names[key], url) for key, url in self.rest_proxy_urls.items()],
+                {names[key]: headers for key in names if (headers := self._child_control_headers(key))})
             state = self._deferred.in_state(self._trigger_engine.state())
             return self._json_response(activity_in_state(state, activity, self._clock.now()), 200)
 
@@ -657,6 +659,14 @@ class Gateway:
         if owner is None:
             return value
         return value if path == CLOCK_WATCH_PATH or child == owner else None
+
+    def _child_control_headers(self, child: str) -> dict[str, str] | None:
+        """The headers that carry the control token the backing server ``child`` takes, for a call the gateway makes to
+        it itself: the child's own token, or the gateway's for a child that takes that; None for one that takes none."""
+        bearer = self._child_bearers.get(child) or (self._control_bearer if child in self._control_token_children else None)
+        if bearer is None:
+            return None
+        return {"Authorization": bearer.decode(), CONTROL_TOKEN_HEADER: bearer.decode().removeprefix("Bearer ")}
 
     def _with_token_header(self, path: str, headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
         """``headers`` going on to ``path``, with the token they carry to a child's /svc route in ``CONTROL_TOKEN_HEADER``

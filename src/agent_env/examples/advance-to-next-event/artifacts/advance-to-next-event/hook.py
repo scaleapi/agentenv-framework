@@ -42,6 +42,9 @@ async def post_turn(turn, params):
     sent = _delivered_person(turn)
     jumps, hold_until = 0, time.monotonic() + work_timeout
     while True:
+        # read before what is due: work that ends says so (a notification) before its server stops listing it, so
+        # work read as over has already sent what the reads below then find
+        work = await _at_work(envs)
         now = await _now(envs)
         due = await _due(envs, role, now)
         due_person = [m for m in person if m["at"] <= now and _iso(m["at"]) not in sent]
@@ -50,7 +53,7 @@ async def post_turn(turn, params):
                          **({"person_at": [_iso(m["at"]) for m in due_person]} if due_person else {})})
             # prompt_agent puts what came due on notifications/v1 ahead of this; [] sends only that
             return {"message": _person_message(due_person, zone) if due_person else []}
-        if (work := await _at_work(envs)) and time.monotonic() < hold_until:
+        if work and time.monotonic() < hold_until:
             # a jump would pass work that takes real time (a build), and ending now would lose what it sends when it
             # ends, so real time passes instead: a running clock reaches what is due by itself, a frozen one waits
             turn.heartbeat()
