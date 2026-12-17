@@ -203,7 +203,8 @@ GATEWAY_TRAJECTORY_FILE = os.environ.get(
 AGENT_ENV_ROLE_HEADER = "AgentEnv-Role"
 # The header a request carries its role's token in (`role_tokens.role_token`). A gateway started with
 # REQUIRE_ROLE_TOKENS_ENV honors a role other than the default one when the request presents that role's token or the
-# env's control token.
+# env's control token. A computer's site proxy sends the computer's own control token in it, and such a gateway then
+# gives the request the role driving that computer.
 AGENT_ENV_ROLE_TOKEN_HEADER = "AgentEnv-Role-Token"
 REQUIRE_ROLE_TOKENS_ENV = "REQUIRE_ROLE_TOKENS"
 # Sent by a computer's site proxy: the computer whose browser made the request, which takes the role driving it now.

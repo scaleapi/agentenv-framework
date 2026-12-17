@@ -215,7 +215,8 @@ class Gateway:
         only with the control token or, on pgweb, a session minted from it, and not at all without one;
         `console_frame_ancestors` are the origins besides its own that may show pgweb in a frame. With
         `require_role_tokens`, a request is served as a role other than the default one when it presents that role's
-        token (``role_token``) or the control token, which the gateway then needs."""
+        token (``role_token``) or the control token, which the gateway then needs, and takes the role driving a
+        computer when it presents that computer's own control token or the gateway's."""
         if require_role_tokens and not control_token:
             raise ValueError("require_role_tokens needs a control token: a role's token is derived from it")
         self.host = host
@@ -678,7 +679,9 @@ class Gateway:
             if self._role_token_key and scope["type"] in ("http", "websocket"):
                 served = self._with_role_honored(scope)
                 if served is None:
-                    logger.warning("refused %s: it names a role without the role's token", scope["path"])
+                    # Its route alone: the rest of a path can hold a token of its own.
+                    logger.warning("refused a request to /%s: it names a role without the role's token",
+                                   scope["path"].lstrip("/").split("/", 1)[0])
                     refusal = self._json_response({"ok": False, "error": _ROLE_TOKEN_REFUSAL}, 403)
                     if scope["type"] == "websocket":
                         await refuse_websocket(WebSocket(scope, receive, send), refusal)
@@ -729,18 +732,24 @@ class Gateway:
     def _with_role_honored(self, scope: dict) -> dict | None:
         """``scope`` as a gateway that requires role tokens serves it, None for a request it refuses: a request that
         names a role other than the default one is served as that role when it presents the role's token or the env's
-        control token. The role goes on as it was read here, so every route attributes the request to the role that
-        was honored, and the role token goes no further."""
+        control token, and one that names a computer takes the role driving it (``_request_role``) when it presents
+        that computer's own control token, as the computer's site proxy does, or the env's; any other goes on without
+        the computer's name, as the default role. The role and the computer go on as they were read here, so every
+        route attributes the request to what was honored, and the token presented for either goes no further."""
         headers = scope.get("headers", ())
         sent = dict(headers)
-        named = next((value for name, value in headers if name == ROLE_HEADER_BYTES), b"")
-        role = named.decode(errors="ignore").strip()
-        if role and role != DEFAULT_ROLE and not (
-                hmac.compare_digest(sent.get(b"authorization", b""), self._control_bearer)
-                or is_role_token(self._role_token_key, role, sent.get(_ROLE_TOKEN_HEADER, b""))):
+        role, computer = (next((value for name, value in headers if name == header), b"").decode(errors="ignore").strip()
+                          for header in (ROLE_HEADER_BYTES, _COMPUTER_HEADER))
+        control = hmac.compare_digest(sent.get(b"authorization", b""), self._control_bearer)
+        token = sent.get(_ROLE_TOKEN_HEADER, b"").strip()
+        if role and role != DEFAULT_ROLE and not (control or is_role_token(self._role_token_key, role, token)):
             return None
-        kept = [(name, value) for name, value in headers if name not in (ROLE_HEADER_BYTES, _ROLE_TOKEN_HEADER)]
-        return {**scope, "headers": [*kept, *([(ROLE_HEADER_BYTES, role.encode())] if role else [])]}
+        if not (control or hmac.compare_digest(b"Bearer " + token, self._child_bearers.get(computer, b""))):
+            computer = ""
+        kept = [(name, value) for name, value in headers
+                if name not in (ROLE_HEADER_BYTES, _COMPUTER_HEADER, _ROLE_TOKEN_HEADER)]
+        return {**scope, "headers": [*kept, *((header, value.encode()) for header, value in (
+            (ROLE_HEADER_BYTES, role), (_COMPUTER_HEADER, computer)) if value)]}
 
     def _console_opened(self, scope: dict) -> Response:
         """The answer to a link that opened the pgweb console: its session cookie, and the console's index without the
@@ -2193,6 +2202,7 @@ def reserved_site_request(request: HTTPConnection, reserved: frozenset[str] = fr
 
 _CONTROL_TOKEN_HEADER = CONTROL_TOKEN_HEADER.lower().encode()
 _ROLE_TOKEN_HEADER = AGENT_ENV_ROLE_TOKEN_HEADER.lower().encode()
+_COMPUTER_HEADER = AGENT_ENV_COMPUTER_HEADER.lower().encode()
 _ROLE_TOKEN_REFUSAL = (f"this env serves a role other than the default one to a request that carries the role's token "
                        f"in {AGENT_ENV_ROLE_TOKEN_HEADER}, or the env's control token")
 
