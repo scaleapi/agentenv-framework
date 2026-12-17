@@ -176,6 +176,7 @@ def _door(services: dict[str, dict], image: str, token: str, layout: StackLayout
     """The door service: every port the stack's services publish, taken off them, on the same host port, forwarded
     to the service's container port. Its own container listens on the host port's number."""
     routes, ports = [], []
+    published: dict[int, set[int]] = {}
     for name, service in services.items():
         for spec in service.pop("ports", None) or []:
             *host_ip, host_port, container_port = str(spec).split(":")
@@ -185,6 +186,12 @@ def _door(services: dict[str, dict], image: str, token: str, layout: StackLayout
                 raise ValueError(f"service {name!r} publishes {spec} but isn't on {ENV_NETWORK}, where the door is")
             routes.append(f"{host_port}={name}:{container_port}")
             ports.append(":".join([*host_ip, host_port, host_port]))
+            published.setdefault(int(host_port) % SLOT_HOST_PORT_STRIDE, set()).add(int(host_port))
+    if clashes := [sorted(same) for same in published.values() if len(same) > 1]:
+        raise ValueError(f"the stack publishes host ports {clashes}, which differ by a multiple of "
+                         f"{SLOT_HOST_PORT_STRIDE}; each slot shifts a stack's ports by that stride, so two slots "
+                         f"running this stack would publish the same port. Give each published port its own "
+                         f"remainder mod {SLOT_HOST_PORT_STRIDE}")
     return {
         "image": image,
         "command": list(DOOR_COMMAND),

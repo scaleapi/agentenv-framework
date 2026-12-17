@@ -161,18 +161,10 @@ async def _read_tags(sb: modal.Sandbox) -> dict[str, str]:
         attempt += 1
 
 
-async def _read_shared_box(sb: modal.Sandbox) -> Optional[str]:
-    """The shared box ``sb`` is tagged as, if any. A read that keeps failing raises, so a terminate fails closed;
-    NotFoundError raises at once."""
-    try:
-        return (await _read_tags(sb)).get(SHARED_BOX_TAG)
-    except modal.exception.NotFoundError:
-        raise
-    except Exception as e:
-        logger.warning(f"Modal sandbox {sb.object_id} was not terminated: its tags, which say whether it's a "
-                       f"shared box, couldn't be read: {fmt_exc(e)}",
-                       extra={"event": SHARED_BOX_TAG_READ_FAILED_EVENT, "modal_sandbox_id": sb.object_id})
-        raise
+async def _has_exited(sb: modal.Sandbox) -> bool:
+    with contextlib.suppress(Exception):
+        return await sb.poll.aio() is not None
+    return False
 
 
 async def _is_shared_box(handle: ModalSandbox | ModalVmSandbox) -> bool:
@@ -186,13 +178,22 @@ async def _terminate(sb: modal.Sandbox, box: SharedBox, *, ending_box: Optional[
     """Terminate ``sb`` when it is the shared box ``ending_box``, or, with none, when it is no shared box; else raise
     SharedBoxTerminateRefused. Every Modal terminate goes through here but the cleanup of a create that failed, whose
     sandbox holds no slots yet. ``box`` is what the caller knows of ``sb``; UNREAD reads its tags, and one gone already
-    counts as terminated."""
+    counts as terminated, as does one whose tags can't be read but which has exited. Tags that can't be read on a
+    sandbox still running leave it running and raise."""
     if box is UNREAD:
         try:
-            box = await _read_shared_box(sb)
+            box = (await _read_tags(sb)).get(SHARED_BOX_TAG)
         except modal.exception.NotFoundError:
             logger.info("Modal sandbox %s was already gone at terminate", sb.object_id)
             return
+        except Exception as e:
+            if await _has_exited(sb):
+                logger.info("Modal sandbox %s had already exited at terminate", sb.object_id)
+                return
+            logger.warning(f"Modal sandbox {sb.object_id} was not terminated: its tags, which say whether it's a "
+                           f"shared box, couldn't be read: {fmt_exc(e)}",
+                           extra={"event": SHARED_BOX_TAG_READ_FAILED_EVENT, "modal_sandbox_id": sb.object_id})
+            raise
     if box != ending_box:
         raise SharedBoxTerminateRefused(sb.object_id, box, ending_box)
     await sb.terminate.aio()

@@ -20,7 +20,6 @@ from agentenv_protocol import METHOD_GET, DataPart, client as protocol_v1
 from mcp import ClientSession
 from mcp.types import CallToolResult
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared._httpx_utils import create_mcp_http_client
 
 from agent_env.env.door_headers import granted_door_headers
 
@@ -289,9 +288,10 @@ async def service_state(deployed: Optional[DeployedEnv], gateway_url: Optional[s
 
 @contextlib.asynccontextmanager
 async def _mcp_session(mcp_url: str) -> AsyncIterator[ClientSession]:
-    """An initialized MCP session with ``mcp_url``, on mcp's own client, sending the slot door's header the running
-    step's grant gives it (``granted_door_headers``)."""
-    async with create_mcp_http_client(headers=granted_door_headers(mcp_url) or None) as http_client, \
+    """An initialized MCP session with ``mcp_url``, on a client with mcp's own defaults, sending the slot door's header
+    the running step's grant gives it (``granted_door_headers``)."""
+    async with httpx.AsyncClient(headers=granted_door_headers(mcp_url) or None, follow_redirects=True,
+                                 timeout=httpx.Timeout(30.0, read=300.0)) as http_client, \
             streamable_http_client(mcp_url, http_client=http_client) as (read_stream, write_stream, _), \
             ClientSession(read_stream, write_stream) as session:
         await session.initialize()

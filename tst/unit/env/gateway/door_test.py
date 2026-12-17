@@ -41,6 +41,20 @@ async def _stream(_: Request) -> StreamingResponse:
     return StreamingResponse(chunks(), media_type="text/event-stream")
 
 
+_endless_closed = asyncio.Event()
+
+
+async def _endless(_: Request) -> StreamingResponse:
+    async def chunks():
+        try:
+            while True:
+                yield b"data: tick\n\n"
+                await asyncio.sleep(0.05)
+        finally:
+            _endless_closed.set()
+    return StreamingResponse(chunks(), media_type="text/event-stream")
+
+
 async def _ws(websocket: WebSocket) -> None:
     await websocket.accept(subprotocol=(websocket.scope.get("subprotocols") or [None])[0])
     await websocket.send_json({"headers": dict(websocket.headers)})
@@ -55,6 +69,7 @@ async def _sign_in(_: Request) -> JSONResponse:
 
 
 _UPSTREAM = Starlette(routes=[Route("/echo", _echo, methods=["GET", "POST"]), Route("/stream", _stream),
+                              Route("/endless", _endless),
                               Route("/sign-in", _sign_in),
                               WebSocketRoute("/ws", _ws)])
 
@@ -62,7 +77,7 @@ _UPSTREAM = Starlette(routes=[Route("/echo", _echo, methods=["GET", "POST"]), Ro
 async def _serve(app) -> tuple[uvicorn.Server, int]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
-    config = uvicorn.Config(app, log_level="critical", access_log=False, lifespan="off")
+    config = uvicorn.Config(app, log_level="critical", access_log=False, lifespan="off", timeout_graceful_shutdown=1)
     config.load()
     server = uvicorn.Server(config)
     server.lifespan = config.lifespan_class(config)
@@ -137,6 +152,16 @@ async def test_a_stream_passes_as_it_comes(door_port):
                 chunks.append((chunk, time.monotonic() - started))
     assert "".join(chunk for chunk, _ in chunks) == "data: first\n\ndata: second\n\n"
     assert chunks[0][1] < STREAM_GAP_S / 2
+
+
+@pytest.mark.asyncio
+async def test_a_caller_leaving_a_stream_closes_the_upstream_stream(door_port):
+    _endless_closed.clear()
+    async with httpx.AsyncClient() as client:
+        async with client.stream("GET", f"http://127.0.0.1:{door_port}/endless", headers=_token()) as response:
+            async for _ in response.aiter_raw():
+                break
+    await asyncio.wait_for(_endless_closed.wait(), 5)
 
 
 @pytest.mark.asyncio

@@ -108,14 +108,26 @@ class Door:
             logger.warning("door: upstream %s unreachable: %r", self._upstream, e)
             await _respond(send, 502, b"502: the slot's service isn't answering\n")
             return
-        try:
+        async def relay():
             await send({"type": "http.response.start", "status": response.status_code,
                         "headers": [(k, v) for k, v in response.headers.raw if k.lower() not in _HOP_BY_HOP]})
             async for chunk in response.aiter_raw():
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
             await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+        # The server's send() returns quietly once the caller is gone, so only receive() tells the door to stop reading
+        # an upstream stream that may never end, which would otherwise hold its pooled connection for good.
+        relaying = asyncio.ensure_future(relay())
+        caller_gone = asyncio.ensure_future(_until_disconnect(receive))
+        try:
+            await asyncio.wait([relaying, caller_gone], return_when=asyncio.FIRST_COMPLETED)
         finally:
+            for task in (relaying, caller_gone):
+                task.cancel()
+            await asyncio.gather(relaying, caller_gone, return_exceptions=True)
             await response.aclose()
+        if not relaying.cancelled():
+            relaying.result()
 
     async def _websocket(self, scope, receive, send, headers, admitted: bool, target: bytes | None) -> None:
         if (await receive())["type"] != "websocket.connect":
@@ -165,6 +177,11 @@ def _path_target(scope) -> bytes | None:
     if not path.startswith(b"/") or path.startswith(b"//"):
         return None
     return path + b"?" + scope["query_string"] if scope.get("query_string") else path
+
+
+async def _until_disconnect(receive) -> None:
+    while (await receive())["type"] != "http.disconnect":
+        pass
 
 
 async def _respond(send, status: int, body: bytes) -> None:
