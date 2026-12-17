@@ -5,6 +5,7 @@ import os
 import random
 import subprocess
 import sys
+from pathlib import Path
 
 import jsonschema
 import pytest
@@ -39,6 +40,9 @@ from agent_env.utils.canonical import canonical_json
 from tst.unit.eval.stats_block.golden.fixtures import NAMES, block_path, load, text_path
 
 VALIDATOR = jsonschema.Draft202012Validator(json.loads(SCHEMA.read_text()))
+
+#: The repository root, where a child process given ``-c`` imports ``tst`` from, wherever pytest was started.
+REPO = Path(__file__).resolve().parents[4]
 
 
 def graded(score, minimum=1.0):
@@ -88,7 +92,7 @@ def test_processes_with_different_string_hashing_give_the_same_bytes():
     script = ("import sys\nfrom agent_env.eval.stats_block.block import stats_block\n"
               "from tst.unit.eval.stats_block.golden.fixtures import NAMES, load\n"
               "sys.stdout.buffer.write(b'\\n'.join(stats_block(*load(name)).to_json() for name in NAMES))\n")
-    outputs = {subprocess.run([sys.executable, "-c", script], check=True, capture_output=True,
+    outputs = {subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, cwd=REPO,
                               env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in ("1", "2", "3")}
     assert outputs == {b"\n".join(canonical_json(json.loads(block_path(name).read_text())) for name in NAMES)}
 
@@ -184,7 +188,7 @@ def test_building_and_rendering_a_block_loads_no_judge_verifier_agent_or_environ
         "render_stats(stats_block(*load('instance_a')).to_dict())\n"
         "print(json.dumps(sorted(sys.modules)))\n")
     loaded = json.loads(subprocess.run([sys.executable, "-c", script], check=True, capture_output=True,
-                                       text=True).stdout)
+                                       text=True, cwd=REPO).stdout)
     forbidden = ("agent_env.task", "agent_env.task_step", "agent_env.a2a_agent", "agent_env.config.model_call",
                  "agent_env.env", "agent_env.providers", "agent_env.verifiers", "litellm", "a2a", "mcp")
     assert [name for name in loaded if name.split(".")[0] in forbidden or name.startswith(
