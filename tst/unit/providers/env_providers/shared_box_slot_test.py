@@ -562,9 +562,10 @@ class _LocalBox:
 
     async def exec_with_output(self, *args: str) -> tuple[int, str, str]:
         assert args[:2] == ("bash", "-c")
-        script = (args[2].replace(CLAIMED_SLOTS_DIR, f"{self.root}/claimed")
-                  .replace(" /app/", f" {self.root}/app/").replace(" /tmp/", f" {self.root}/tmp/"))
-        assert not any(path in script for path in (" /app", " /tmp", "/var/lib")), script
+        rooted = (args[2].replace(CLAIMED_SLOTS_DIR, "{root}/claimed")
+                  .replace(" /app/", " {root}/app/").replace(" /tmp/", " {root}/tmp/"))
+        assert not any(path in rooted for path in (" /app", " /tmp", "/var/lib")), rooted
+        script = rooted.replace("{root}", str(self.root))
         ran = await asyncio.create_subprocess_exec("bash", "-c", script,
                                                    env={"PATH": self.path, "LEFT": self.left, "DOCKER_LOG": self.log},
                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
