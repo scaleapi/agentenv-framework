@@ -4,8 +4,9 @@ Runs when the resolved config can build the ``coreweave`` sandbox provider (the 
 ``[sandbox.providers.coreweave.config]`` with ``api_key = "secret:cwsandbox_api_key"`` or a ``wandb_api_key``), the
 ``remote_sandbox`` capability, and skips with the declared reason otherwise. The allowlist test needs a runner whose
 policy allows hostname egress rules; on one that allows CIDR rules only, its create fails with the runner's refusal.
-The container tests run public nginx images as the sandbox itself, so their runner must be able to pull them. The tests
-never read or print the API key.
+The container tests run public nginx and postgres images as the sandbox itself, so their runner must be able to pull
+them. The GPU tests run only on the GPUs ``agent_gpu`` and ``container_gpu`` in that section ask for, with NVIDIA's public
+CUDA images. The tests never read or print the API key.
 """
 
 from __future__ import annotations
@@ -20,13 +21,19 @@ import pytest_asyncio
 
 from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError, build_sandbox_provider
-from tst.util.capabilities import skip_without_remote_sandbox
+from tst.util.capabilities import skip_without_coreweave_gpu, skip_without_remote_sandbox
 
 _PORT = 8080
 # Serves on port 80 from its own entrypoint, and has the sh, mkdir, head and tar the Sandbox API's file write needs.
 _SERVING_IMAGE = "public.ecr.aws/nginx/nginx:stable-alpine"
 # The same, run as uid 101 and serving on 8080.
 _NON_ROOT_IMAGE = "public.ecr.aws/nginx/nginx-unprivileged:stable-alpine"
+# Exits 1 at once without POSTGRES_PASSWORD, saying so.
+_EXITING_IMAGE = "public.ecr.aws/docker/library/postgres:16-alpine"
+# Runs bash, so it stays up for commands; the GPU's driver and nvidia-smi come from the runtime.
+_CUDA_IMAGE = "nvcr.io/nvidia/cuda:12.5.0-base-ubuntu22.04"
+# Runs CUDA's vectorAdd on its GPU and exits, 0 only when the sums came back right.
+_CUDA_SAMPLE_IMAGE = "nvcr.io/nvidia/k8s/cuda-sample:vectoradd-cuda12.5.0"
 _MACHINES = {"linux/amd64": "x86_64", "linux/arm64": "aarch64"}
 
 pytestmark = [
@@ -173,6 +180,24 @@ async def test_coreweave_allowlisted_container_reaches_what_it_is_allowed_and_no
         await sandbox.terminate()
 
 
+async def test_coreweave_container_whose_image_exits_reports_its_exit_code_and_last_lines(coreweave_provider):
+    """The platform restarts an image that exits non-zero, so the sandbox runs on, yet its exit code and what it wrote
+    are reported; its console name says what made it."""
+    sandbox = await coreweave_provider.create_container(image_name=_EXITING_IMAGE, port=5432, env={}, cpu=1,
+                                                        memory=1024, timeout=600,
+                                                        attribution={"pipeline_step": "smoke_exits"})
+    try:
+        assert sandbox._sandbox.display_name.startswith("agentenv-container-smoke_exits-")
+        for _ in range(45):
+            if (status := await sandbox.exit_status()) is not None:
+                break
+            await asyncio.sleep(2)
+        assert status == 1
+        assert any("POSTGRES_PASSWORD" in line for line in await sandbox.output_tail(20))
+    finally:
+        await sandbox.terminate()
+
+
 async def test_coreweave_container_of_a_non_root_image_takes_files_its_user_can_change(coreweave_provider):
     """Commands run as the image's own user, files written over the Sandbox API are that user's to change, and a write
     where that user can't write fails rather than appearing to succeed."""
@@ -215,3 +240,38 @@ async def test_coreweave_sandboxes_run_the_platform_and_runtime_they_report(core
     )
     assert (exit_code, architecture.strip()) == (0, machine), stderr
     assert coreweave_sandbox._sandbox.effective_runtime_class == coreweave_provider._runtime_class
+
+
+@skip_without_coreweave_gpu("agent_gpu")
+async def test_coreweave_agent_sandbox_has_the_gpus_agent_gpu_asks_for(coreweave_provider):
+    sandbox = await coreweave_provider.create_sandbox(image_name=_CUDA_IMAGE, port=8080, env={}, cpu=2, memory=8192,
+                                                      timeout=600)
+    try:
+        count = coreweave_provider._agent_gpu["count"]
+        assert sandbox._sandbox.resource_gpu["count"] == count
+        exit_code, gpus, stderr = await sandbox.exec_with_output("nvidia-smi", "-L")
+        assert exit_code == 0, stderr
+        assert len(gpus.splitlines()) == count
+    finally:
+        await sandbox.terminate()
+
+
+@skip_without_coreweave_gpu("container_gpu")
+async def test_coreweave_container_computes_on_the_gpu_container_gpu_asks_for(coreweave_provider):
+    sandbox = await coreweave_provider.create_container(image_name=_CUDA_SAMPLE_IMAGE, port=8080, env={}, cpu=2,
+                                                        memory=8192, timeout=600)
+    try:
+        assert sandbox._sandbox.resource_gpu["count"] == coreweave_provider._container_gpu["count"]
+        for _ in range(60):
+            if (status := await sandbox.exit_status()) is not None:
+                break
+            await asyncio.sleep(1)
+        assert status == 0
+    finally:
+        await sandbox.terminate()
+
+
+@skip_without_coreweave_gpu("agent_gpu", "container_gpu")
+async def test_coreweave_vm_gets_no_gpu_though_its_containers_do(coreweave_sandbox):
+    assert coreweave_sandbox._sandbox.resource_gpu is None
+    assert (await coreweave_sandbox.exec_with_output("sh", "-c", "ls /dev/nvidia*"))[0] != 0
