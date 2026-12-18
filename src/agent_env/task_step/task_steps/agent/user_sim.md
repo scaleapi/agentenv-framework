@@ -105,10 +105,13 @@ the last one reaches the agent and the conversation ends after its answer; the u
 post-turn hook. A user sim that fails or times out ends the conversation and sets the response's `error_type` to
 `user_sim_error`, so verifiers skip the run. Each read leaves a summary in `metadata["user_sim_reads"][<step id>]`
 (`outcome`, `message`, `used`, `score`, `schema_errors`, `retried`, `user_sim_error`, `user_sim_turns`,
-`user_sim_trajectory_urls`); the whole read, with what the user sim was shown and its raw answer, is in the object
-store at the summary's `object_url`. Set `multi_day: false` here, and no `schedule` or `response_times` in the persona,
-since one sitting reads each reply at once. On the `prompt_agent` step set no `user_output_format`, and no
-`user_model` on the step or in its `step_params`, since the prompt, answer format and model were set here.
+`user_sim_trajectory_urls`, with each call's record beside it in `user_sim_trajectories`); the whole read, with what
+the user sim was shown and its raw answer, is in the object store at the summary's `object_url`. When the run
+prescribes atif/1 to a user sim that offers it, each call's trajectory is its conversation's atif/1 copy, stored in the
+run's folder for the user sim and read off the path to the agent's next message, so its url and record are filled in,
+and the read stored again, when the step ends. Set `multi_day: false` here, and no `schedule` or `response_times` in
+the persona, since one sitting reads each reply at once. On the `prompt_agent` step set no `user_output_format`, and
+no `user_model` on the step or in its `step_params`, since the prompt, answer format and model were set here.
 Scripted user lines (agent triggers registered for this user) are refused for now: the user sim would never see
 them (FD-5702).
 

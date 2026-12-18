@@ -662,6 +662,7 @@ class PromptAgentTaskStep(TaskStep):
         is_user_sim = user_sim is not None and self.user_a2a_url is None
         if built_in is not None:  # deploy_user_sim_agent set its model and answer format
             await resend_tool_settings(user_sim, user_url)
+            await prescribe_formats(context, user_sim_key(self.id), user_sim, user_url)
             context.record_model(ModelRole.USER_SIMULATOR.record_key, self.id, built_in[0].get("model"))
             conversation_models["user_sim"] = {"agent": self.user_agent_name, "model": built_in[0].get("model")}
             usage.start(ModelRole.USER_SIMULATOR, built_in[0].get("model"), user_sim)
@@ -741,7 +742,10 @@ class PromptAgentTaskStep(TaskStep):
         # What the target has been sent: of the files its replies name, the only ones a user-sim is made able
         # to read, so a reply naming any other object a store owns can't read it out through the user-sim.
         sent_to_target: set[str] = set()
-        sim = await _BuiltInUserSim.start(self, context, *built_in, initial_parts, clock_envs) if built_in else None
+        sim = await _BuiltInUserSim.start(
+            self, context, *built_in, initial_parts, clock_envs,
+            UserSimTrajectories(context, user_sim, user_url, trajectory_output_prefix + "user_sim/"),
+        ) if built_in else None
         user_side = _UserSide(
             self, context, url=user_url, user_sim=user_sim, is_user_sim=is_user_sim, conversation_id=conversation_id,
             decide_url=decide_url, shareable=sent_to_target,
@@ -846,6 +850,12 @@ class PromptAgentTaskStep(TaskStep):
             resumed_entry = context.metadata[checkpoints.RESUMED_KEY][self.id][-1]
             for restored, saved in zip(resumed_entry["envs"], (resumed.get("envs") or {}).values()):
                 await checkpoints.start_clock(context, saved, restored.get("clock"))
+
+        def stop_copies() -> None:
+            atif_copies.cancel()
+            if sim is not None:
+                sim.trajectories.cancel()
+
         try:
             for turn in range(start_turn, self.max_conversation_turns):
                 if checkpointer is not None and turn > start_turn and checkpointer.due():
@@ -1002,7 +1012,7 @@ class PromptAgentTaskStep(TaskStep):
                     conversation_store.mark_closed(conversation_id)
                     break
         except BaseException:
-            atif_copies.cancel()
+            stop_copies()
             raise
         finally:
             # Before any await, so a cancellation landing in this cleanup can't skip it.
@@ -1014,9 +1024,18 @@ class PromptAgentTaskStep(TaskStep):
                 logger.warning(f"Could not close conversation {conversation_id}", exc_info=True)
             # On failure too, so a reader of the last turn knows no other follows.
             if live_turns is not None:
-                await live_turns.end()
-        for index, url in (await atif_copies.join()).items():
-            per_turn_trajectory_urls[index] = url
+                try:
+                    await live_turns.end()
+                except BaseException:
+                    stop_copies()
+                    raise
+        try:
+            for index, url in (await atif_copies.join()).items():
+                per_turn_trajectory_urls[index] = url
+            if sim is not None:
+                await sim.settle()
+        finally:
+            stop_copies()
 
         await self._persist_env_trigger_state(context)
         await capture_server_fault_logs(context, self.id)
@@ -1545,7 +1564,7 @@ class _UserSide:
 
     async def _ask_built_in(self, text: str) -> dict:
         """One turn of the user sim deploy_user_sim_agent deployed, in this conversation's session: ``{"text",
-        "structured", "trajectory_url"}``, or ``{"text": None, "error"}``."""
+        "structured"}`` with its trajectory (``UserSimTrajectories.read``), or ``{"text": None, "error"}``."""
         step = self._step
         message_id = uuid.uuid4().hex
         try:
@@ -1567,24 +1586,7 @@ class _UserSide:
         term = turn.reply
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         return {"text": raw, "structured": term.structured_output if isinstance(term.structured_output, dict) else None,
-                "trajectory_url": await self._user_sim_trajectory(turn.task_id, message_id)}
-
-    async def _user_sim_trajectory(self, task_id: str, message_id: str) -> Optional[str]:
-        """The user sim's trajectory for one turn, stored where always_on stores it; None when its card offers none."""
-        card = self._user_sim.a2a_card or {}
-        ext = A2AAgent.find_extension(card, A2AAgent.EXT_TRAJECTORY)
-        if not ext:
-            return None
-        try:
-            stored = await asyncio.wait_for(
-                fetch_native_trajectory(self._url, ext, task_id, self._step._trajectory_prefix() + "user_sim/",
-                                        message_id, card=card, sandbox_type=self._user_sim.sandbox_type,
-                                        headers=self._user_sim.control_headers),
-                _USER_SIM_TRAJECTORY_FETCH_SECONDS)
-            return stored.url
-        except Exception as e:
-            logger.warning(f"user sim trajectory fetch failed (continuing): {e}")
-            return None
+                **await self._built_in.trajectories.read(turn.task_id, message_id, _USER_SIM_TRAJECTORY_FETCH_SECONDS)}
 
     async def triggers(self, number: int, solver_message: str) -> Optional[dict]:
         """Agent triggers alone: their answer, recorded as ``ask`` records it, or None, recording nothing."""
@@ -1737,10 +1739,11 @@ class _BuiltInUserSim:
     read, done ends the conversation, and there is no phone."""
 
     def __init__(self, step: PromptAgentTaskStep, context: TaskStepContext, person: dict, opening: Optional[dict],
-                 clock_envs: list) -> None:
+                 clock_envs: list, trajectories: UserSimTrajectories) -> None:
         self._step = step
         self._context = context
         self.person = person
+        self.trajectories = trajectories
         self._you_sent = [opening] if opening else []
         self._clock_envs = clock_envs
         self.history: list[dict] = []
@@ -1750,10 +1753,13 @@ class _BuiltInUserSim:
         self.instructions: Optional[str] = None  # its system prompt, as the user-sim gate's judge reads it
         # The last read stored whole: its object key and what was stored, so a rewrite can store what replaced it.
         self._stored: Optional[tuple[str, dict]] = None
+        # Each read's summary and what was stored of it, stored again once its user sim calls' copies are.
+        self._reads: list[tuple[dict, dict]] = []
 
     @classmethod
     async def start(cls, step: PromptAgentTaskStep, context: TaskStepContext, record: dict, zone: str,
-                    initial_parts: list[dict], clock_envs: list) -> _BuiltInUserSim:
+                    initial_parts: list[dict], clock_envs: list,
+                    trajectories: UserSimTrajectories) -> _BuiltInUserSim:
         """The user ``record`` describes, already checked by ``_built_in_user_sim``, in time zone ``zone``."""
         text = _joined_text(initial_parts)
         # What the user attached, as their prompt says: the opening's files, with their descriptions, which
@@ -1763,7 +1769,7 @@ class _BuiltInUserSim:
                    if text else None)
         person = {**person_of(record), "max_replies": record.get("max_replies"), "time_zone": zone,
                   "opening": opening, "done_ends_run": True}
-        sim = cls(step, context, person, opening, clock_envs)
+        sim = cls(step, context, person, opening, clock_envs, trajectories)
         if step.user_sim_gate is not None and step.user_sim_gate.judge_model:
             from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import recorded_instructions
             sim.instructions = recorded_instructions(record, context.metadata.get("seed") or {})
@@ -1844,7 +1850,8 @@ class _BuiltInUserSim:
                 got["structured"] if isinstance(got.get("structured"), dict) else got.get("text")))
         error = got.get("error")
         rewrite = {k: ans.get(k) for k in ("outcome", "message", "used", "schema_errors")}
-        rewrite.update(user_sim_error=error, user_sim_trajectory_url=got.get("trajectory_url"))
+        rewrite.update(user_sim_error=error, user_sim_trajectory_url=self.trajectories.url(
+            got, rewrite, "user_sim_trajectory_url"), user_sim_trajectory=got.get("trajectory"))
         reads = self._context.metadata.get("user_sim_reads", {}).get(self._step.id) or []
         if reads:
             reads[-1].setdefault("first_message", reads[-1].get("message"))
@@ -1903,7 +1910,8 @@ class _BuiltInUserSim:
                 **{k: ans.get(k) for k in ("outcome", "message", "used", "score", "schema_errors", "raw", "input",
                                            "retried", "first_answer")},
                 "user_sim_turns": ans.get("turns", len(calls)),
-                "user_sim_trajectory_urls": [c.get("trajectory_url") for c in calls]}
+                "user_sim_trajectory_urls": self.trajectories.urls(calls),
+                "user_sim_trajectories": [c.get("trajectory") for c in calls]}
         summary = {k: v for k, v in full.items() if k not in ("read", "raw", "input", "first_answer")}
         if ans.get("first_answer"):  # its raw answer is in the stored read
             summary["first_answer"] = {"schema_errors": ans["first_answer"].get("schema_errors")}
@@ -1916,7 +1924,25 @@ class _BuiltInUserSim:
         except Exception as e:
             logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {number}: {e}")
             summary["store_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+        self._reads.append((summary, full))
         self._context.metadata.setdefault("user_sim_reads", {}).setdefault(self._step.id, []).append(summary)
+
+    async def settle(self) -> None:
+        """Once the user sim calls' copies are stored, each read stored again with their urls and records, which its
+        summary has now; the store is write-once, so the read as first stored stays at its own key."""
+        if not await self.trajectories.settle(_USER_SIM_TRAJECTORY_FETCH_SECONDS):
+            return
+        for summary, full in self._reads:
+            if "object_url" not in summary:
+                continue
+            try:
+                summary["object_url"] = await asyncio.to_thread(
+                    get_config().get_object_store().put, self._read_key(full["turn"]),
+                    json.dumps(full, indent=1, default=str).encode(), content_type="application/json")
+            except Exception as e:
+                logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {full['turn']} with its "
+                               f"trajectories: {e}")
+                summary["store_error"] = f"{type(e).__name__}: {str(e)[:300]}"
 
 
 # How long one user sim trajectory fetch may take, as in always_on.
@@ -1928,6 +1954,12 @@ _PRESCRIBE_ATTEMPTS = 3
 _PRESCRIBE_RETRY_SECONDS = 1.0
 #: Where each step records the trajectory formats it prescribed and what its agent said it builds.
 TRAJECTORY_FORMATS_KEY = "trajectory_formats"
+
+
+def user_sim_key(step_id: str) -> str:
+    """The key, in ``metadata["trajectory_formats"]``, of what step ``step_id`` prescribed to its user sim, beside its
+    agent's under ``step_id``."""
+    return f"{step_id}/user_sim"
 
 
 def prescribed_formats(context: TaskStepContext) -> tuple[str, ...]:
@@ -2029,6 +2061,69 @@ async def fetch_native_trajectory(
                                      headers=headers, format=TrajectoryFormats.of(traj_ext).native)
     url = await asyncio.to_thread(store_trajectory, fetched, trajectory_output_prefix, name=target_a2a_task_id)
     return StoredTrajectory(url, fetched.format)
+
+
+class UserSimTrajectories:
+    """A step's user sim trajectories, one per call to the user sim, each with its record (``TurnTrajectory``). When the
+    run prescribes atif/1 to a user sim that offers it, a call's trajectory is its conversation's atif/1 copy, read off
+    the path to the agent's next message into the run's folder for the user sim (``AtifCopies``), its url put where
+    the step recorded it by ``settle``; otherwise its native one is read once the call ends, under ``prefix``."""
+
+    def __init__(self, context: TaskStepContext, agent: DeployedAgent, a2a_url: str, prefix: Optional[str]) -> None:
+        self._agent, self._a2a_url, self._prefix = agent, a2a_url, prefix
+        self._extension = A2AAgent.find_extension(agent.a2a_card or {}, A2AAgent.EXT_TRAJECTORY)
+        self._copies = AtifCopies(context, agent, a2a_url, self._extension,
+                                  prescribed=ATIF_FORMAT in prescribed_formats(context))
+        self._calls = 0
+        self._fills: list[tuple[int, Any, Any]] = []
+
+    async def read(self, task_id: str, message_id: str, fetch_seconds: float) -> dict:
+        """The trajectory of a call, its ended A2A task ``task_id``, stored under ``message_id``: the call's
+        ``trajectory_url`` and ``trajectory`` record, and for a copied call, whose url ``settle`` fills in, its
+        ``trajectory_call``. A native read gets ``fetch_seconds``."""
+        index, self._calls = self._calls, self._calls + 1
+        record = TurnTrajectory(format=None, atif=None)
+        self._copies.turn(index, task_id, message_id, record, native=functools.partial(self._native, task_id,
+                                                                                       message_id))
+        if self._copies.replaces_native:
+            return {"trajectory_url": None, "trajectory": record, "trajectory_call": index}
+        url = None
+        try:
+            url, record["format"] = await asyncio.wait_for(self._native(task_id, message_id), max(0.0, fetch_seconds))
+        except Exception as e:
+            logger.warning(f"user sim '{self._agent.agent_name}': trajectory fetch failed (continuing): {e}")
+        return {"trajectory_url": url, "trajectory": record}
+
+    def url(self, call: dict, into: Any, at: Any) -> Optional[str]:
+        """``call``'s url, for ``into[at]``, where ``settle`` puts a copied call's."""
+        if "trajectory_call" in call:
+            self._fills.append((call["trajectory_call"], into, at))
+        return call.get("trajectory_url")
+
+    def urls(self, calls: list[dict]) -> list[Optional[str]]:
+        """The calls' urls, in a list ``settle`` fills in for the copied ones."""
+        urls: list[Optional[str]] = [None] * len(calls)
+        for at, call in enumerate(calls):
+            urls[at] = self.url(call, urls, at)
+        return urls
+
+    async def settle(self, timeout: float) -> bool:
+        """Put each copied call's url where its step recorded it, once its copy is stored: the copies still going get
+        ``timeout`` more, and one still going then has none. Whether any url was put."""
+        urls = await self._copies.join(timeout=max(0.0, timeout))
+        for index, into, at in self._fills:
+            into[at] = urls.get(index)
+        return bool(self._fills)
+
+    def cancel(self) -> None:
+        self._copies.cancel()
+
+    async def _native(self, task_id: str, message_id: str) -> StoredTrajectory:
+        if not self._extension or not self._prefix:
+            return StoredTrajectory()
+        return await fetch_native_trajectory(
+            self._a2a_url, self._extension, task_id, self._prefix, message_id, card=self._agent.a2a_card or {},
+            sandbox_type=self._agent.sandbox_type, headers=self._agent.control_headers)
 
 
 def _agent_text(solver_message: str, agent_parts: Optional[list[dict]]) -> str:
