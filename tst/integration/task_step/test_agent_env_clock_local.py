@@ -153,6 +153,26 @@ async def _muse_turn(context: TaskStepContext, endpoint: fake_responses.FakeResp
     assert not [body for body in bodies if str(today) in body or today.strftime("%Y/%m/%d") in body]
 
 
+async def _hermes_turn(context: TaskStepContext, endpoint: fake_openai.FakeOpenAI) -> None:
+    """One turn of the real Hermes, its proxy variables set: Hermes stays on real time and calls the plain-HTTP stub
+    directly; the date line it gives the model and a terminal `date` the model runs are the env's; and the terminal's
+    environment holds no credential, the model key reaching Hermes in its profile's config."""
+    endpoint.respond = fake_openai.tool_then_answer("terminal", {"command": "date -u +%FT%TZ; env"},
+                                                    prefix="the shell said: ")
+    await PromptAgentTaskStep(id="ask", version=None, prompt="What's the date? Run date.", agent_name="solver",
+                              model="provider/stub-model", max_conversation_turns=1).execute(context)
+    bodies = [json.dumps(call.body) for call in endpoint.completions()]
+    dated = {m for body in bodies for m in re.findall(r"Conversation started: ([A-Za-z]+, [A-Za-z]+ [0-9]{2}, [0-9]{4})",
+                                                      body)}
+    print("the date line:", dated, "terminal:", endpoint.tool_results())
+    assert dated == {"Tuesday, March 04, 2031"}, dated
+    assert any(VIRTUAL in result for result in endpoint.tool_results()), endpoint.tool_results()
+    assert not [result for result in endpoint.tool_results()
+                if "LITELLM_API_KEY=" in result or "AGENTENV_CONTROL_TOKEN=" in result]
+    today = datetime.now(timezone.utc).date()
+    assert not [body for body in bodies if today.strftime("%B %d, %Y") in body]
+
+
 def _muse_pinned() -> str:
     """The Muse Code build the agent's Dockerfile pins, which its CLI's --version names."""
     dockerfile = Path(agent_env.__file__).parent / "agents" / "agents" / "muse-code" / "Dockerfile"
@@ -191,6 +211,8 @@ AGENTS = {
                    turn=_codex_turn, endpoint=fake_responses.FakeResponses),
     "grok-build": Agent(bridge="grok_bridge", version=("grok", "--version"), shows=f"grok {_grok_pinned()} ",
                         turn=_grok_turn, endpoint=fake_responses.FakeResponses),
+    "hermes": Agent(bridge="hermes_bridge", version=("hermes", "--version"), shows="Hermes Agent v", turn=_hermes_turn,
+                    endpoint=fake_openai.FakeOpenAI),
     "letta-code": Agent(bridge="letta_code_bridge", version=("letta", "--version"), shows="(Letta Code)",
                         turn=_letta_turn, endpoint=fake_openai.FakeOpenAI),
     "muse-code": Agent(bridge="muse_bridge", version=("muse", "--version"), shows=f"({_muse_pinned()})",

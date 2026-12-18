@@ -4,6 +4,9 @@
 gateway: so the turn ends with this process, and a timeout or cancel that kills it stops the turn. Hermes' plugin
 hooks write the turn's events, each as one JSON line, to the pipe AGENTENV_EVENTS_FD names, as they happen; the bridge
 reads them as the turn's trajectory. Each event is a hook's name as ``type`` and the hook's fields the bridge keeps.
+
+On an armed env clock the bridge runs this process on real time and passes ``--env-clock``: everything the process
+starts follows the env's clock, and the dates Hermes shows the model are read from one of those (``_EnvDatetime``).
 """
 
 from __future__ import annotations
@@ -13,8 +16,12 @@ import json
 import mimetypes
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
+import types
+from datetime import datetime
 from pathlib import Path
 
 _EVENTS_FD = "AGENTENV_EVENTS_FD"
@@ -22,6 +29,15 @@ _EVENTS_FD = "AGENTENV_EVENTS_FD"
 _RECORD_MEDIA = "AGENTENV_RECORD_MEDIA"
 _write_lock = threading.Lock()
 _MEDIA_TAG = re.compile(r"MEDIA:(/[^\s\"'\\]+)")
+# The Hermes release whose names --env-clock replaces (hermes_time.datetime, hermes_state_ids.new_session_id and the
+# copies its modules bind by import); a test holds it to the Dockerfile's HERMES_COMMIT, so a bump checks them again.
+ENV_CLOCK_HERMES_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
+# The env's time, in whole seconds since the epoch, as a command the model runs reads it: whole seconds, as %N beside a
+# negative %s reads a second off before 1970.
+ENV_TIME_COMMAND = ("date", "+%s")
+# How long that command may take, as long as the other clocked agents give the date they read (codex_date.py and its
+# like); one that takes longer fails the turn rather than show the model the machine's date.
+_ENV_TIME_TIMEOUT_S = 5
 
 
 def _message(message) -> dict:
@@ -96,6 +112,40 @@ _ADDED = {
 }
 
 
+class _EnvDatetime(datetime):
+    """``datetime`` whose ``now`` is the env's time, read from a command this process starts: this process stays on
+    real time, and what it starts follows the env's clock."""
+
+    @classmethod
+    def now(cls, tz=None) -> datetime:
+        out = subprocess.run(ENV_TIME_COMMAND, capture_output=True, text=True, check=True,
+                             timeout=_ENV_TIME_TIMEOUT_S).stdout
+        return datetime.fromtimestamp(int(out), tz)
+
+
+def _show_the_envs_date() -> None:
+    """Hermes' dates on the env's clock: the date it shows (``hermes_time.now``: the ``Conversation started`` line,
+    ``Today's date`` after a rebuild, and a compaction summary's date) and the session ids it mints, whose stamp its
+    start date is read from: ``new_session_id`` and every copy a loaded module bound by import, as ``agent.agent_init``
+    and ``agent.conversation_compression`` (a compaction's new session) do. A module loaded later binds the
+    replacement, and none is imported here, so Hermes loads its modules in its own order. Hermes' own modules, which only
+    its process has, are imported here, as an unarmed turn needs neither."""
+    import hermes_state_ids
+    import hermes_time
+
+    hermes_time.datetime = _EnvDatetime
+    minted = hermes_state_ids.new_session_id
+
+    def new_session_id(now: datetime | None = None, **kwargs) -> str:
+        return minted(_EnvDatetime.now(), **kwargs)
+
+    for module in list(sys.modules.values()):
+        if isinstance(module, types.ModuleType):
+            for name, value in list(vars(module).items()):
+                if value is minted:
+                    setattr(module, name, new_session_id)
+
+
 def _write(event: dict) -> None:
     descriptor = os.environ.get(_EVENTS_FD)
     if not descriptor:
@@ -132,12 +182,16 @@ def _setup(parser) -> None:
     turn.add_argument("--resume", help="The session the turn continues")
     turn.add_argument("--reasoning", help="The reasoning effort")
     turn.add_argument("--usage-file", help="Where to write the turn's usage report")
+    turn.add_argument("--env-clock", action="store_true",
+                      help="This process is on real time while the env's clock is armed: show the model the env's date")
 
 
 def _handle(args) -> None:
     # The one-shot runner: the turn in this process, then Hermes' own cleanup and a hard exit.
     from hermes_cli.main import _run_and_exit_oneshot
 
+    if args.env_clock:
+        _show_the_envs_date()
     with open(args.prompt_file, encoding="utf-8") as prompt:
         message = prompt.read()
     _run_and_exit_oneshot(message, model=args.model, provider=args.provider, resume=args.resume,

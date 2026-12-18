@@ -2548,8 +2548,8 @@ Platform-specific native binaries that npm installs for the machine running the 
 ## libfaketime
 
 `src/agent_env/utils/faketime_clock/` holds agent-env's changes to [libfaketime](https://github.com/wolfcw/libfaketime)
-0.9.12: `libfaketime.patch`, `agentenv_clock_page.c` and `agentenv_clock_waits.c`. Being derived from libfaketime,
-those three files are licensed as it is, under the GNU General Public License version 2 (`GPL-2.0-only`); the folder's
+0.9.12: `libfaketime.patch`, `agentenv_clock_page.c`, `agentenv_clock_waits.c` and `agentenv_file_times.c`. Being
+derived from libfaketime, those four files are licensed as it is, under the GNU General Public License version 2 (`GPL-2.0-only`); the folder's
 `COPYING` is that license's text. libfaketime's own source is not in the repository: the folder's `build.sh` downloads
 upstream's v0.9.12 tarball, checks its sha256 and applies the changes, and the library it builds runs inside computers.
 The folder's other files, like the rest of the repository, are licensed under the Apache License, Version 2.0.

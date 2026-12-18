@@ -65,16 +65,24 @@ from pydantic import Field, field_validator
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 
+import file_times
+from agent_egress import clock_armed
 from hermes_atif import AUX, HermesAtif
 from hermes_bridge import (
+    DEFAULT_MODEL,
     ERROR_MESSAGE_LIMIT,
     HERMES_ROOT,
     CallCounts,
+    HermesTools,
     get_last_attribution_snapshot,
     kill_running_clis,
+    launcher_command,
     profile_dir,
     run_hermes,
+    transport,
+    turn_effort,
     validate_output_format,
+    withheld,
 )
 from hermes_kit import DurableSessionRefs, in_thread_to_its_end, install_skill, json_error_bodies, to_its_end
 
@@ -84,6 +92,8 @@ logger = logging.getLogger(__name__)
 # Skills agent-env installs, which every context's profile reads as an external skills folder.
 SKILLS_DIR = Path(os.environ.get("HERMES_AGENTENV_SKILLS_DIR") or HERMES_ROOT / "agentenv-skills")
 WORKSPACE_DIR = Path(os.environ.get("HERMES_WORKSPACE_DIR", "/app"))
+# The workspace's offset from the env's clock (file_times.py), in Hermes' home, outside the workspace and its snapshots.
+FILE_TIMES_RECORD = HERMES_ROOT / file_times.RECORD_NAME
 INPUTS_DIR = WORKSPACE_DIR / "inputs"
 _FILE_DOWNLOAD_TIMEOUT_S = 60
 _PDF_RENDER_TIMEOUT_S = 60
@@ -96,6 +106,40 @@ _SNAPSHOT_EXCLUDED = frozenset({"cache", "logs", "plugins", "skills", "config.ya
 _SNAPSHOT_SESSION = "agentenv-session.json"
 
 
+# Hermes tuned's settings, as a registration of the image turns them on for every task it runs (its default_env_vars);
+# Hermes as shipped is the image without them. Each is also an agent-config field. A registration is for one model, so
+# its window is one of them.
+NATIVE_TRANSPORTS_ENV = "AGENTENV_HERMES_NATIVE_TRANSPORTS"
+CONTEXT_WINDOW_ENV = "AGENTENV_HERMES_CONTEXT_WINDOW"
+COMPACTION_THRESHOLD_ENV = "AGENTENV_HERMES_COMPACTION_THRESHOLD"
+_TRUE, _FALSE = frozenset({"1", "true", "yes", "on"}), frozenset({"", "0", "false", "no", "off"})
+
+
+def _env_flag(name: str) -> bool:
+    """A yes/no setting from this process's environment, off when unset; a value that's neither fails the config."""
+    value = os.environ.get(name, "").strip().lower()
+    if value not in _TRUE | _FALSE:
+        raise ValueError(f"{name}={value!r} is neither on (1, true, yes, on) nor off (0, false, no, off)")
+    return value in _TRUE
+
+
+def _env_window(name: str) -> int | None:
+    """A number of tokens from this process's environment, None when unset; one that isn't a positive whole number fails
+    the config."""
+    value = os.environ.get(name, "").strip().replace("_", "")
+    if not value:
+        return None
+    if not value.isdigit() or int(value) <= 0:
+        raise ValueError(f"{name}={value!r} isn't a positive whole number of tokens")
+    return int(value)
+
+
+def _env_float(name: str) -> float | None:
+    """A number from this process's environment, None when unset."""
+    value = os.environ.get(name, "").strip()
+    return float(value) if value else None
+
+
 class HermesConfig(AgentConfig):
     model: str | None = None
     effort: str | None = None
@@ -105,7 +149,26 @@ class HermesConfig(AgentConfig):
     task_id: str | None = None
     # False: Hermes' own web, search and browser tools are off; its MCP tools stay.
     web_tools: bool = True
+    # Which of Hermes' own tools the task keeps, by agent.disabled_toolsets; its MCP tools stay.
+    builtin_tools: HermesTools | None = None
     timeout_seconds: int = Field(default=1800, gt=0)
+    # Hermes tuned, each off for Hermes as shipped. Claude through Anthropic's Messages API and GPT, Grok and Muse
+    # through OpenAI's Responses API, so their reasoning carries between calls, and Claude's signed thinking replayed
+    # through the proxy; other models stay on chat completions (hermes_bridge.transport). And each model is sent its
+    # family's level of the run's effort, as the neutral harness sends it (hermes_bridge.EFFORTS).
+    native_transports: bool = Field(default_factory=lambda: _env_flag(NATIVE_TRANSPORTS_ENV))
+    # The model's window, in place of the one Hermes guesses: a step's context_window, else the registration's. A step
+    # that sets none sends null, so null takes the registration's too.
+    context_window: int | None = Field(default=None, gt=0, validate_default=True)
+    # The share of the window Hermes compacts at, in place of its own (compression.threshold: 0.50, which Hermes raises
+    # to 0.75 for a window under 512K).
+    compaction_threshold: float | None = Field(default_factory=lambda: _env_float(COMPACTION_THRESHOLD_ENV), gt=0, le=1,
+                                               validate_default=True)
+
+    @field_validator("context_window")
+    @classmethod
+    def registration_window(cls, value: int | None) -> int | None:
+        return value if value is not None else _env_window(CONTEXT_WINDOW_ENV)
 
     @field_validator("output_format")
     @classmethod
@@ -202,6 +265,15 @@ def _with_attachments(prompt: str, paths: list[str]) -> str:
         return prompt
     listing = "\n".join(f"- {path}" for path in paths)
     return f"{prompt}\n\nAttached files (read them, or look at images with your vision tool):\n{listing}"
+
+
+def _file_times_stale() -> bool:
+    """Whether a tuned turn re-stamps the workspace before its commands run (file_times.stale); so does one whose
+    record can't be read, whose re-stamp says why."""
+    try:
+        return file_times.stale(file_times.applied(FILE_TIMES_RECORD), file_times.reading())
+    except (OSError, ValueError):
+        return True
 
 
 class _WorkspaceBarrier:
@@ -370,6 +442,56 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
     def _turn_lock(self, context_id: str) -> asyncio.Lock:
         return self._turn_locks.setdefault(context_id, asyncio.Lock())
 
+    async def _file_times(self) -> str:
+        """Hermes tuned's file times on the env's clock (file_times.py): the workspace re-stamped to the clock's offset
+        when the clock was set since it last was, alone (no turn or snapshot has the workspace meanwhile, and a cancel
+        doesn't stop it), then, on an armed clock, checked as Hermes' commands read it. '' when the turn can run, else
+        why not: one whose files can't follow the clock doesn't run."""
+        try:
+            if await asyncio.to_thread(_file_times_stale):
+                async with self._workspace.exclusive():
+                    # as they are once the workspace is this re-stamp's alone: a turn that waited for it with this one
+                    # may have re-stamped it already
+                    state = await asyncio.to_thread(file_times.applied, FILE_TIMES_RECORD)
+                    now = file_times.reading()
+                    if file_times.stale(state, now):
+                        offset, setting = (now.offset, now.setting) if now else (None, None)
+                        moved = await in_thread_to_its_end(file_times.restamp_to, WORKSPACE_DIR, offset,
+                                                           FILE_TIMES_RECORD, setting)
+                        logger.info(f"Workspace file times on offset {offset}ns ({moved} entries re-stamped)")
+        except (file_times.WorkspaceError, OSError, ValueError) as exc:
+            return f"The workspace's file times couldn't follow the env's clock: {exc}"
+        if not clock_armed():
+            return ""
+        pythons = ["python3"]
+        with contextlib.suppress(OSError, ValueError):
+            pythons.append(launcher_command()[0])   # Hermes' own, which runs execute_code's scripts
+        env = {name: value for name, value in os.environ.items() if not withheld(name)}
+        result = await in_thread_to_its_end(file_times.check, pythons, env)
+        if result["ok"]:
+            return ""
+        logger.warning(f"File times check failed: {result}")
+        return ("File times couldn't be set to the env's clock (" +
+                (", ".join(result.get("wrong") or []) or result.get("error") or "the check failed") + " wrong)")
+
+    @asynccontextmanager
+    async def _turn_workspace(self, tuned: bool):
+        """The workspace, shared with the turns of other contexts (_WorkspaceBarrier), for a turn: '' once it holds it,
+        else why the turn can't run, holding nothing. A tuned turn's files are put on the env's clock first
+        (_file_times), before the turn saves its attachments there, and found still on it once the turn holds the
+        workspace: a snapshot taken in between (whose save puts the workspace back on real time, and whose load leaves
+        it at offset 0) or a clock set in between has them put on it again, so the turn never starts on times
+        converted for something else. While the turn holds the workspace, nothing re-stamps it."""
+        while True:
+            if tuned and (refused := await self._file_times()):
+                yield refused
+                return
+            async with self._workspace.shared():
+                if tuned and await asyncio.to_thread(_file_times_stale):
+                    continue
+                yield ""
+                return
+
     async def run(self, request: TaskRequest[HermesConfig]) -> TaskResult:
         # The plugin's hook events, appended as Hermes writes them, are the turn's trajectory: readable while it runs,
         # and its final record once it ends. They feed the atif/1 copy too, with the effort and cost only this server
@@ -377,7 +499,10 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
         request.trajectory.set_format(TRAJECTORY_FORMAT)
         prompt = "\n".join(part.text for part in request.parts if isinstance(part, TextPart) and part.text)
         context_id = request.context_id
-        async with self._workspace.shared(), self._turn_lock(context_id):
+        async with contextlib.AsyncExitStack() as held:
+            if refused := await held.enter_async_context(self._turn_workspace(request.config.native_transports)):
+                return TaskResult.failure("file_times_error", refused, error_type="infra_error")
+            await held.enter_async_context(self._turn_lock(context_id))
             # Read under the lock rather than from the request: a snapshot load that held it may have just bound this
             # context to a restored session.
             session_id = self.session_ref_for_context(context_id)
@@ -399,7 +524,11 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                 except FilePartMaterializeError as exc:
                     return TaskResult.failure("filepart_error", str(exc), error_type="infra_error")
                 if request.trajectory.builds_atif:
-                    request.trajectory.aux(AUX, {"type": "start", "effort": request.config.effort})
+                    # The level the turn sends, which Hermes tuned picks for the model's family (run_hermes).
+                    effort, model = request.config.effort, request.config.model or DEFAULT_MODEL
+                    if request.config.native_transports:
+                        effort = turn_effort(model, effort, transport(model, native=True))
+                    request.trajectory.aux(AUX, {"type": "start", "effort": effort})
                 try:
                     result = await run_hermes(
                         prompt=_with_attachments(prompt, attachments),
@@ -419,6 +548,10 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                         event_callback=record,
                         workspace=str(WORKSPACE_DIR),
                         record_media=request.trajectory.builds_atif,
+                        builtin_tools=request.config.builtin_tools,
+                        native_transports=request.config.native_transports,
+                        context_window=request.config.context_window,
+                        compaction_threshold=request.config.compaction_threshold,
                     )
                 except Exception:
                     logger.exception("Hermes invocation failed")
@@ -487,6 +620,9 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                 # Each to its end even for a cancelled save, so neither writes past the exclusive hold.
                 await in_thread_to_its_end(_archive_profile, profile_dir(request.context_id), session_id, conversation)
                 if request.objects.workspace is not None:
+                    # A snapshot's workspace holds on disk the times it showed: one Hermes tuned re-stamped is put
+                    # back on real time first (file_times.py; nothing to do for any other).
+                    await in_thread_to_its_end(file_times.restamp_to, WORKSPACE_DIR, None, FILE_TIMES_RECORD)
                     await in_thread_to_its_end(_tar, "-czf", str(workspace), "-C", str(WORKSPACE_DIR), ".")
             objects = {"trajectory": (await upload(request.objects.trajectory, conversation)).model_dump(mode="json")}
             if request.objects.workspace is not None:
@@ -523,6 +659,8 @@ class HermesAgent(DurableSessionRefs, AgentEnvAgent):
                     try:
                         if staged is not None:
                             await asyncio.to_thread(_replace_workspace, staged, commit)
+                            # its times on disk are the ones it showed (save_snapshot): offset 0
+                            await asyncio.to_thread(file_times.restored, FILE_TIMES_RECORD)
                         else:
                             await asyncio.to_thread(commit)
                     finally:

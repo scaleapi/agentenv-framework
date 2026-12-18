@@ -7,15 +7,21 @@
     enabled. The system prompt is the profile's SOUL.md, Hermes' identity slot.
   - The turn runs in the plugin's process, not in a Hermes gateway, so killing that process stops the turn. The
     plugin writes each hook event as a JSON line to a pipe this module reads as it goes: the turn's trajectory.
+  - On an armed env clock, Hermes itself stays on real time and everything it starts follows the env's clock
+    (``cli_command``, ``cli_env``); the plugin shows the model the env's date.
+  - Hermes' environment holds no credential (``withheld``), so neither do the commands it runs: the model key and
+    headers reach it in the profile's config.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import fnmatch
 import hashlib
 import json
 import logging
 import os
+import shlex
 import shutil
 import signal
 import tempfile
@@ -24,10 +30,18 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlparse
 
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
+from agentenv_protocol.a2a_agent import BuiltinTools
+from pydantic import model_validator
 
+from agent_egress import clock_armed, egress_env
+from file_times import FILE_TIMES_ENV
 from hermes_kit import in_thread_to_its_end
+from patch_hermes import (CLAUDE_BINDING_BETA, CLAUDE_BINDING_ENV, CLAUDE_PROXY_HOST_ENV, GEMINI_PROXY_BASE_ENV,
+                          MCP_FILES_ENV)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +62,18 @@ _PLUGIN_NAME = "agentenv"
 _SOUL_MARKER = ".agentenv-soul"
 _EVENTS_FD_ENV = "AGENTENV_EVENTS_FD"
 _RECORD_MEDIA_ENV = "AGENTENV_RECORD_MEDIA"
+# Keeps the process it's given to on real time under the image's libfaketime, which takes it out of that process's
+# environment, so everything the process starts follows the env's clock.
+REAL_TIME_ENV = "AGENTENV_REAL_TIME"
+# Where root.conf points the server's TLS trust: agent-env's bundles, which hold the egress proxy's CA.
+_CA_ENV = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS")
+# The credentials agent-env gives the agent that ``withheld``'s words don't name: the endpoint's [model.headers], which
+# can carry one. The profile's config hands Hermes those and the key.
+_WITHHELD_ENV = frozenset({MODEL_HEADERS_ENV})
+# A variable named with any of these, in any case, is a credential: the patterns of Codex's default excludes
+# (codex-rs/protocol/src/shell_environment.rs). They cover the model key (LITELLM_API_KEY), the agent's control token
+# (AGENTENV_CONTROL_TOKEN), the object store's shared AWS credentials, and those a sandbox provider or a task adds.
+_CREDENTIAL_WORDS = ("KEY", "SECRET", "TOKEN")
 # How long the event pipe may stay open after the turn's process exits, held by something it left behind.
 _EVENTS_DRAIN_S = 2
 
@@ -56,6 +82,11 @@ def _base_url(environ: Mapping[str, str]) -> str:
     """The endpoint's chat-completions root: LITELLM_BASE_URL may end in /v1 or not."""
     base = (environ.get("LITELLM_BASE_URL") or "").rstrip("/")
     return base if base.endswith("/v1") else f"{base}/v1"
+
+
+def _proxy_root(environ: Mapping[str, str]) -> str:
+    """The endpoint's root, the proxy's own passthroughs (/anthropic, /gemini) under it: LITELLM_BASE_URL without /v1."""
+    return _base_url(environ).removesuffix("/v1")
 
 
 def profile_dir(context_id: str) -> Path:
@@ -135,6 +166,67 @@ def get_last_attribution_snapshot() -> dict[str, str | None]:
         return dict(_last_attribution)
 
 
+def withheld(name: str) -> bool:
+    """Whether the variable ``name`` is a credential, which the turn's process doesn't get."""
+    return name in _WITHHELD_ENV or any(word in name.upper() for word in _CREDENTIAL_WORDS)
+
+
+def cli_env(environ: Mapping[str, str], home: Path, *, events_fd: int | None = None,
+            mcp_servers: dict[str, dict] | None = None, record_media: bool = False,
+            armed: bool = False, claude_proxy_host: str | None = None, claude_binding: bool = False,
+            gemini_proxy_base: str | None = None, mcp_files: bool = False, file_times: bool = False) -> dict[str, str]:
+    """The turn's process's environment: this process's without its credentials (``withheld``), with the context's
+    profile as Hermes' home, the event pipe's descriptor for the plugin, and whether it keeps a result's image bytes. On
+    an armed clock (``armed``) it adds the real-time marker for Hermes (``cli_command``) and the egress proxy
+    (``egress_env``) for the model endpoint, the turn's MCP servers and what Hermes' commands reach. With
+    ``claude_proxy_host``, Hermes takes that host as a Claude platform, with ``claude_binding`` binds Claude's thinking
+    blocks to their conversation, with ``gemini_proxy_base`` takes that endpoint as Gemini's own API, and with
+    ``mcp_files`` (Hermes tuned) names an MCP tool's file by its type and sends a PDF's pages (patch_hermes.py), and with
+    ``file_times`` (Hermes tuned on an armed clock) its commands read and set file times on the env's clock
+    (file_times.py); it does none of these otherwise.
+
+    Every command Hermes runs gets its environment from this one, whichever of Hermes' own scrubs it goes through, and
+    those go by name: none names LITELLM_API_KEY. A credential kept out of it reaches none of them."""
+    env = {name: value for name, value in environ.items() if not withheld(name)}
+    env["HERMES_HOME"] = str(home)
+    for name, value in ((CLAUDE_PROXY_HOST_ENV, claude_proxy_host), (CLAUDE_BINDING_ENV, "1" if claude_binding else None),
+                        (GEMINI_PROXY_BASE_ENV, gemini_proxy_base), (MCP_FILES_ENV, "1" if mcp_files else None),
+                        (FILE_TIMES_ENV, "1" if file_times else None)):
+        env.pop(name, None)
+        if value:
+            env[name] = value
+    if events_fd is not None:
+        env[_EVENTS_FD_ENV] = str(events_fd)
+    if record_media:
+        env[_RECORD_MEDIA_ENV] = "1"
+    if armed:
+        env[REAL_TIME_ENV] = "1"
+    urls = [environ.get("LITELLM_BASE_URL", ""), *(str(info.get("url") or "") for info in (mcp_servers or {}).values())]
+    env.update(egress_env(environ, urls, armed=armed))
+    return env
+
+
+def cli_command(args: list[str], *, armed: bool = False) -> list[str]:
+    """``hermes`` with ``args``; on an armed clock, the command its launcher runs, without the shell that would take the
+    marker, and ``--env-clock`` for the env's date. Hermes stays on real time: its session records, turn lease, stall
+    check and the age cutoffs of its temp files, spills and checkpoints are set against real file and elapsed times."""
+    if not armed:
+        return [HERMES_BIN, *args]
+    return [*launcher_command(), *args, "--env-clock"]
+
+
+def launcher_command(launcher: str | None = None) -> list[str]:
+    """The command Hermes' launcher runs: the launcher is ``#!/bin/sh`` and ``exec <Hermes' Python> -I -c <bootstrap>
+    "$@"``, as Hermes' installer writes it (``shlex.join``). Any other ``exec``, such as Hermes' forwarder to another
+    launcher or ``env``, would take the marker in Hermes' place."""
+    name = launcher or HERMES_BIN
+    path = Path(shutil.which(name) or name).resolve()
+    words = shlex.split(path.read_text(), comments=True)
+    if len(words) != 6 or words[0] != "exec" or words[2:4] != ["-I", "-c"] or words[5] != "$@":
+        raise ValueError(f"{path} doesn't exec Hermes' interpreter as Hermes' launcher does")
+    return words[1:5]
+
+
 def _attribution_headers(project_id: str | None, task_id: str | None) -> dict[str, str]:
     """LiteLLM cost-attribution headers, x-litellm-customer-id + x-litellm-tags; {} when nothing to attribute."""
     headers: dict[str, str] = {}
@@ -191,6 +283,164 @@ def _mcp_headers(headers: Mapping[str, str] | None, role: str | None) -> dict[st
     return merged
 
 
+def _on_route(model: str, routes: tuple[str, ...]) -> bool:
+    """Whether a model id is served on one of ``routes``, each the id's first part with its ``/`` ("": a bare id)."""
+    name = model.strip().lower()
+    return any(name.startswith(route) for route in routes if route) or ("" in routes and "/" not in name)
+
+
+def _base_name(model: str) -> str:
+    return model.strip().lower().rsplit("/", 1)[-1]
+
+
+# Grok and Muse on their makers' own APIs (xai/, meta_ai/, or a bare id), as the neutral harness tells them apart
+# (neutral_patch.py, _psi_family): a Grok or Muse id another host serves is another model to the proxy.
+_GROK_ROUTES = ("xai/", "")
+_MUSE_ROUTES = ("meta_ai/", "")
+# Claude and Gemini on their makers' own APIs, which the proxy's passthroughs serve, as the neutral harness routes them
+# (PSI_CLAUDE_MESSAGES_MODELS claude-*, anthropic/claude-*; PSI_GEMINI_NATIVE_MODELS gemini/*, gemini-*).
+_CLAUDE_ROUTES = ("anthropic/", "")
+_GEMINI_ROUTES = ("gemini/", "")
+
+
+def transport(model: str, *, native: bool) -> str:
+    """The provider transport a turn sends ``model`` through: ``chat_completions``, as Hermes does for a custom endpoint,
+    unless ``native`` (Hermes tuned's ``native_transports``). Then a Claude model goes through Anthropic's Messages API,
+    which carries its signed thinking from one call to the next, and GPT, Grok (xAI's) and Muse (Meta's) through
+    OpenAI's Responses API, which carries their encrypted reasoning: chat completions returns none of it for these
+    three, so nothing of it reached a later call. The proxy serves all of them. Hermes replays the reasoning items
+    without their ids, with store false, and on a refusal of a replayed item (Muse's "not issued to this caller", when
+    the proxy's router serves a later call from another gateway) drops it and calls again. gpt-oss, open weights other
+    hosts serve, keeps the default."""
+    if native:
+        name = _base_name(model)
+        if "claude" in name:
+            return "anthropic_messages"
+        if "gpt-" in name and "gpt-oss" not in name:
+            return "codex_responses"
+        if (name.startswith("grok") and _on_route(model, _GROK_ROUTES)) or (
+                name.startswith("muse") and _on_route(model, _MUSE_ROUTES)):
+            return "codex_responses"
+    return "chat_completions"
+
+
+def provider_api(model: str, transport_name: str, environ: Mapping[str, str], *, native: bool) -> str:
+    """The endpoint a turn sends ``model`` to on ``transport_name``: the proxy's OpenAI-compatible root (``/v1``), as
+    Hermes takes a custom endpoint, unless ``native`` (Hermes tuned). Then Claude on its maker's own API
+    (``_CLAUDE_ROUTES``) goes to the proxy's Anthropic passthrough, ``<proxy>/anthropic``, under which Hermes'
+    Anthropic client calls ``/v1/messages``: the proxy relays the request to Anthropic as it is, where its ``/v1/messages``
+    reshapes it as LiteLLM's. Gemini on Google's own API (``_GEMINI_ROUTES``) goes to the proxy's Gemini passthrough,
+    ``<proxy>/gemini/v1beta``, where Hermes' native Gemini client calls ``streamGenerateContent`` and carries Gemini's
+    thought signatures, which chat completions drops (patch_hermes.py has the client serve it). Both are the endpoints
+    the neutral harness sends these models to."""
+    if native:
+        name = _base_name(model)
+        if transport_name == "anthropic_messages" and name.startswith("claude") and _on_route(model, _CLAUDE_ROUTES):
+            return f"{_proxy_root(environ)}/anthropic"
+        if name.startswith("gemini") and _on_route(model, _GEMINI_ROUTES):
+            return f"{_proxy_root(environ)}/gemini/v1beta"
+    return _base_url(environ)
+
+
+_EFFORT_LADDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+_TO_XHIGH = ("low", "medium", "high", "xhigh")
+_TO_MAX = ("low", "medium", "high", "xhigh", "max")
+# Hermes tuned's reasoning effort, by model family (Hermes as shipped sends the run's effort as given): the levels each
+# family takes, as the neutral harness v24 (psi-neutral-harness, neutral_patch.py, its FD-5372 and v24 sections), the
+# comparison's baseline, sends them. A turn's effort goes as given when the family takes it, else as the nearest level
+# below it that the family takes (its lowest when none is below), as Hermes clamps to a wire's levels
+# (agent/reasoning_effort.py, clamp_effort). PSI runs ask for max: Claude, GPT-6 (on Responses, where tuned sends it),
+# Muse and the open-weight models get max, Gemini 4 neon xhigh, other Gemini high, Grok xhigh. Hermes itself would send
+# every one of them max: a custom endpoint gets the run's level as is (plugins/model-providers/custom,
+# OPENAI_COMPAT_WIRE_EFFORTS). A model no row matches, an unset effort and none go as given. Rows by the base name of
+# the model id (after its last "/"), first match first; routes as _on_route reads them, and transports the ones the row
+# holds on, None for any.
+#   (patterns, routes, transports, levels)
+EFFORTS: tuple[tuple[tuple[str, ...], tuple[str, ...] | None, tuple[str, ...] | None, tuple[str, ...]], ...] = (
+    # Claude 4.7 and later take low to max (output_config.effort, which LiteLLM sets from chat completions'
+    # reasoning_effort too); none takes minimal.
+    (("*claude*",), None, None, _TO_MAX),
+    # GPT-6 takes max on Responses only, and refuses minimal: OpenAI's model pages for gpt-6.3-astra and gpt-6.1-terra
+    # (low to max, no minimal); through the proxy max served and echoed on Responses and a 400 on chat completions
+    # ("'reasoning_effort' does not support 'max' with this model"), for openai/gpt-6.3-astra and gpt-6.1-terra
+    # (neutral v24's probes, Dec 15). LiteLLM's map says no max for gpt-6-cyber, nor for gpt-6-astra and gpt-6.2-astra
+    # on Azure: xhigh there, as neutral v24 sends them.
+    (("gpt-6-cyber*",), None, None, _TO_XHIGH),
+    (("gpt-6-astra*", "gpt-6.2-astra*"), ("azure/", "azure_ai/"), None, _TO_XHIGH),
+    (("gpt-6-*", "gpt-6.*"), None, ("codex_responses",), _TO_MAX),
+    (("gpt-6-*", "gpt-6.*"), None, None, _TO_XHIGH),
+    # Earlier GPT and gpt-oss: xhigh at most, as neutral sends every GPT but GPT-6.
+    (("gpt-*",), None, None, ("minimal", "low", "medium", "high", "xhigh")),
+    # Gemini: never max, which Gemini takes with a 200 and doesn't think more at. Google's thinking guide: Gemini 4
+    # neon and hydrogen take low to xhigh, argon and carbon low to high, and Gemini 4 refuses minimal. Neutral v24 sends
+    # neon and hydrogen xhigh only where its calls stream on Gemini's own API, and high on chat completions: its
+    # unstreamed calls get 32,768 tokens of output, thoughts included, and every neon xhigh call it made unstreamed
+    # stopped there with no answer. Hermes streams its chat-completions calls and sets no max_tokens, so tuned sends
+    # xhigh there.
+    (("gemini-4-neon*", "gemini-4-hydrogen*"), None, None, _TO_XHIGH),
+    (("gemini-4-*",), None, None, ("low", "medium", "high")),
+    (("gemini-*",), None, None, ("minimal", "low", "medium", "high")),
+    # Grok on xAI: low, medium, high and xhigh (xAI's docs for grok-4.7).
+    (("grok-*",), _GROK_ROUTES, None, _TO_XHIGH),
+    # Muse on Meta's API and the open-weight models neutral sends an effort take every level, max included (neutral's
+    # live checks through the proxy, Nov 24): as given.
+    (("muse-*",), _MUSE_ROUTES, None, _EFFORT_LADDER),
+    (("kimi-k3*", "deepseek-v4*", "inkling*"), None, None, _EFFORT_LADDER),
+)
+
+
+def effort_levels(model: str, transport_name: str) -> tuple[str, ...] | None:
+    """The levels ``model`` is sent on ``transport_name`` (``EFFORTS``), None for a model no row matches."""
+    name = _base_name(model)
+    for patterns, routes, transports, levels in EFFORTS:
+        if (any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+                and (routes is None or _on_route(model, routes))
+                and (transports is None or transport_name in transports)):
+            return levels
+    return None
+
+
+def turn_effort(model: str, effort: str | None, transport_name: str) -> str | None:
+    """The reasoning effort a turn gives Hermes for the run's ``effort``: the level ``EFFORTS`` sends ``model`` on
+    ``transport_name``."""
+    levels = effort_levels(model, transport_name)
+    requested = (effort or "").strip().lower()
+    if levels is None or requested not in _EFFORT_LADDER or requested in levels:
+        return effort
+    below = [level for level in levels if _EFFORT_LADDER.index(level) < _EFFORT_LADDER.index(requested)]
+    return below[-1] if below else levels[0]
+
+
+_SMIG_TAGS_HEADER = "x-smig-tags"
+# Models whose API takes no image, as the neutral harness lists them (PSI_TEXT_ONLY_MODELS, v20: Amazon Ergo, whose every
+# call carrying an image Bedrock refused), patterns on the lower-cased id; it takes every other model to read images.
+TEXT_ONLY_MODELS = ("*amazon.ergo-*",)
+
+
+def takes_images(model: str) -> bool:
+    """Whether Hermes tuned treats ``model`` as reading images (``TEXT_ONLY_MODELS``)."""
+    name = model.strip().lower()
+    return not any(fnmatch.fnmatchcase(name, pattern) for pattern in TEXT_ONLY_MODELS)
+
+
+def claude_passthrough(provider: Mapping[str, str]) -> bool:
+    """Whether a turn's provider sends Claude to the proxy's Anthropic passthrough (``provider_api``): the one route the
+    turn gets the thinking-binding beta on (``tuned_headers``), and so the one whose thinking blocks Hermes binds."""
+    return provider.get("transport") == "anthropic_messages" and str(provider.get("api", "")).endswith("/anthropic")
+
+
+def tuned_headers(headers: Mapping[str, str], *, claude_passthrough: bool) -> dict[str, str]:
+    """A Hermes tuned turn's provider headers: ``headers``, with the run's tags (x-litellm-tags) in x-smig-tags too,
+    which the model gateway behind the proxy reads, and on Claude's passthrough (``provider_api``) Anthropic's
+    thinking-binding beta, the one beta the neutral harness sends Claude, in place of the two Hermes sends."""
+    out = dict(headers)
+    if out.get(_TAGS_HEADER) and _SMIG_TAGS_HEADER not in out:
+        out[_SMIG_TAGS_HEADER] = out[_TAGS_HEADER]
+    if claude_passthrough:
+        out["anthropic-beta"] = CLAUDE_BINDING_BETA
+    return out
+
+
 def build_config(
     model: str,
     mcp_servers: dict[str, dict] | None,
@@ -200,10 +450,32 @@ def build_config(
     environ: Mapping[str, str] = os.environ,
     *,
     web_tools: bool,
+    armed: bool = False,
+    builtin_tools: HermesTools | None = None,
+    native_transports: bool = False,
+    context_window: int | None = None,
+    compaction_threshold: float | None = None,
 ) -> dict:
     """The profile's config.yaml for one turn, as JSON (which YAML reads). Everything dynamic is rebuilt each turn, and
-    a context's turns run one at a time, so no turn reads another's."""
-    provider: dict = {"api": _base_url(environ), "key_env": "LITELLM_API_KEY", "transport": "chat_completions"}
+    a context's turns run one at a time, so no turn reads another's.
+
+    The endpoint's key goes in the provider's ``api_key``, not its ``key_env``, so it stays out of Hermes' environment
+    (``cli_env``). Hermes tuned's settings, each unset for Hermes as shipped, add to it: ``native_transports`` picks the
+    model's transport (``transport``) and its endpoint (``provider_api``) with the headers the neutral harness sends
+    there (``tuned_headers``) and, for a model that reads images (``takes_images``), has Hermes hand it images in the
+    conversation (``model.supports_vision``, ``agent.image_input_mode: native``): a tool result's, a PDF's pages
+    (patch_hermes.py) and vision_analyze's; on an armed clock, it also names the file-times marker for execute_code's
+    scripts, as the terminal's commands get it (file_times.py). Hermes as shipped takes a model on its custom provider
+    as text-only unless its catalog knows the model: a tool result's images then stay file paths, and vision_analyze
+    describes an image by a separate auxiliary call. ``context_window`` is ``model.context_length`` in place of the window Hermes guesses,
+    and ``compaction_threshold`` is ``compression.threshold``, the share of the window Hermes compacts at."""
+    transport_name = transport(model, native=native_transports)
+    api = provider_api(model, transport_name, environ, native=native_transports)
+    provider: dict = {"api": api, "transport": transport_name}
+    if environ.get("LITELLM_API_KEY"):
+        provider["api_key"] = environ["LITELLM_API_KEY"]
+    if native_transports:
+        headers = tuned_headers(headers, claude_passthrough=claude_passthrough(provider))
     if headers:
         provider["extra_headers"] = dict(headers)
     config: dict = {
@@ -215,6 +487,16 @@ def build_config(
         # its calls, which the proxy bills anyway, as Hermes turns it off for its own one-shot turns.
         "auxiliary": {"background_review": {"enabled": False}},
     }
+    if context_window is not None:
+        config["model"]["context_length"] = context_window
+    if armed:
+        # Hermes' execute_code hands its scripts a fixed few variables and those this names: the egress proxy's, its
+        # CA's and the task's zone, which the terminal's commands get anyway, so scripts on the env's clock reach TLS
+        # hosts through it and read the time in the zone the terminal does.
+        names = {*egress_env(environ, armed=True), *(name for name in (*_CA_ENV, "TZ") if name in environ)}
+        if native_transports:   # Hermes tuned's file times on the env's clock, which cli_env gives Hermes
+            names.add(FILE_TIMES_ENV)
+        config["terminal"] = {"env_passthrough": sorted(names)}
     if mcp_servers:
         servers: dict[str, dict] = {}
         for name, info in mcp_servers.items():
@@ -223,8 +505,17 @@ def build_config(
                 entry["headers"] = hdrs
             servers[name] = entry
         config["mcp_servers"] = servers
-    if not web_tools:
-        config["agent"] = {"disabled_toolsets": list(_WEB_TOOLSETS)}
+    agent: dict = {}
+    if off := disabled_toolsets(builtin_tools, web_tools=web_tools):
+        agent["disabled_toolsets"] = off
+    if native_transports:
+        vision = takes_images(model)
+        config["model"]["supports_vision"] = vision
+        agent["image_input_mode"] = "native" if vision else "text"
+    if agent:
+        config["agent"] = agent
+    if compaction_threshold is not None:
+        config["compression"] = {"threshold": compaction_threshold}
     return config
 
 
@@ -233,7 +524,7 @@ def prepare_profile(context_id: str, config: dict, system_prompt: str | None) ->
     home = profile_dir(context_id)
     plugins = home / "plugins"
     plugins.mkdir(parents=True, exist_ok=True)
-    (home / "config.yaml").write_text(json.dumps(config, indent=2))
+    _write_private(home / "config.yaml", json.dumps(config, indent=2))
     plugin = plugins / _PLUGIN_NAME
     if not plugin.is_symlink():
         shutil.rmtree(plugin, ignore_errors=True)
@@ -247,6 +538,14 @@ def prepare_profile(context_id: str, config: dict, system_prompt: str | None) ->
         soul.unlink(missing_ok=True)
         marker.unlink()
     return home
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write ``text`` to ``path``, readable by its owner alone: the profile's config holds the endpoint's key."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(text)
 
 
 _PROCESS_CLEANUP_TIMEOUT_S = 5
@@ -339,10 +638,15 @@ async def run_hermes(
     event_callback: Callable[[dict], None] | None = None,
     workspace: str = "/app",
     record_media: bool = False,
+    builtin_tools: HermesTools | None = None,
+    native_transports: bool = False,
+    context_window: int | None = None,
+    compaction_threshold: float | None = None,
 ) -> HermesResult:
     """Run one Hermes turn in ``workspace``. ``event_callback`` gets each event as the plugin writes it: exactly the
     events of the returned trajectory, in order. ``record_media``, for a task that builds an atif/1 copy, has the plugin
-    keep the bytes of the images a tool's result names."""
+    keep the bytes of the images a tool's result names. Hermes tuned (``native_transports``) sends ``model`` its
+    family's level of ``effort`` on its transport (``turn_effort``); Hermes as shipped sends ``effort`` as given."""
     model = model or DEFAULT_MODEL
     attribution = _attribution_headers(project_id, task_id)
     if attribution:
@@ -354,22 +658,34 @@ async def run_hermes(
             "\n\nReturn only a JSON object matching this schema, with no Markdown or surrounding text: "
             + json.dumps(schema, separators=(",", ":"))
         )
-    config = build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, skills_dir,
-                          web_tools=web_tools)
+    # Read once as the turn starts: its command, environment and config all follow the clock as it is now.
+    armed = clock_armed()
+    config = build_config(model, mcp_servers, provider_headers(os.environ, attribution), role, skills_dir, os.environ,
+                          web_tools=web_tools, armed=armed, builtin_tools=builtin_tools,
+                          native_transports=native_transports, context_window=context_window,
+                          compaction_threshold=compaction_threshold)
+    if native_transports:
+        effort = turn_effort(model, effort, config["providers"][PROVIDER]["transport"])
+    # Claude through Anthropic's Messages API keeps its signed thinking only on a host Hermes takes as a Claude platform;
+    # Hermes' native Gemini client serves only an endpoint it takes as Gemini's own API.
+    provider = config["providers"][PROVIDER]
+    claude_proxy_host = urlparse(provider["api"]).hostname if provider["transport"] == "anthropic_messages" else None
+    gemini_proxy_base = provider["api"] if provider["api"].endswith("/gemini/v1beta") else None
     # To its end even for a cancelled turn: a snapshot may archive the profile as soon as the turn lets go.
     home = await in_thread_to_its_end(prepare_profile, context_id, config, system_prompt)
 
     with tempfile.TemporaryDirectory(prefix="hermes-turn-") as scratch:
         prompt_file, usage_file = Path(scratch) / "prompt.txt", Path(scratch) / "usage.json"
         prompt_file.write_text(prompt)
-        cmd = [HERMES_BIN, "agentenv", "turn", "--prompt-file", str(prompt_file), "--provider", PROVIDER,
-               "--model", model, "--usage-file", str(usage_file)]
+        args = ["agentenv", "turn", "--prompt-file", str(prompt_file), "--provider", PROVIDER,
+                "--model", model, "--usage-file", str(usage_file)]
         if session_id:
-            cmd += ["--resume", session_id]
+            args += ["--resume", session_id]
         if effort:
-            cmd += ["--reasoning", effort]
+            args += ["--reasoning", effort]
+        cmd = cli_command(args, armed=armed)
         logger.info(f"Running hermes (session={session_id}, model={model}, effort={effort}, ctx={context_id[:12]}, "
-                    f"mcp={list((mcp_servers or {}).keys())})")
+                    f"mcp={list((mcp_servers or {}).keys())}, env_clock={armed})")
         if attribution:
             logger.info(f"hermes attribution headers: {attribution}")
 
@@ -381,8 +697,11 @@ async def run_hermes(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=workspace,
-                env={**os.environ, "HERMES_HOME": str(home), _EVENTS_FD_ENV: str(write_end),
-                     **({_RECORD_MEDIA_ENV: "1"} if record_media else {})},
+                env=cli_env(os.environ, home, events_fd=write_end, mcp_servers=mcp_servers, record_media=record_media,
+                            armed=armed, claude_proxy_host=claude_proxy_host,
+                            claude_binding=claude_passthrough(provider),
+                            gemini_proxy_base=gemini_proxy_base, mcp_files=native_transports,
+                            file_times=armed and native_transports),
                 pass_fds=(write_end,),
                 start_new_session=True,
             ))
@@ -554,9 +873,79 @@ class _EventParser:
         )
 
 
+# The Hermes commit checked to take a providers entry's ``api_key`` (build_config), which stands in for the ``key_env``
+# that would put the key in Hermes' environment.
+API_KEY_CONFIG_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
+
+
 # The toolsets that reach the web, which agent.disabled_toolsets turns off.
 _WEB_TOOLSETS = ("web", "search", "browser", "x_search")
 
 
 # The Hermes commit whose one-shot runner was checked to drop _WEB_TOOLSETS' tools named in agent.disabled_toolsets.
 WEB_TOOLSETS_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
+
+# Hermes' own tools a task's builtin_tools can select: every tool a one-shot turn gets (the `hermes-cli` toolset's
+# core tools) but the web's, which web_tools turns off, so another agent's web tool named in a selection still turns
+# Hermes' off through deploy_agent. Each goes by the toolset agent.disabled_toolsets turns off, with that toolset's
+# other tools: the shell's two, the file tools, the skills tools and the kanban tools only go together. The MCP tools
+# agent-env gives the agent stay with any selection.
+_TOOLSETS: dict[str, frozenset[str]] = {
+    "terminal": frozenset({"terminal", "process_manage"}),
+    "file": frozenset({"read_file", "write_file", "patch", "search_files"}),
+    "code_execution": frozenset({"execute_code"}),
+    "delegation": frozenset({"delegate_task"}),
+    "cronjob": frozenset({"cronjob_manage"}),
+    "memory": frozenset({"memory"}),
+    "session_search": frozenset({"session_search"}),
+    "skills": frozenset({"skills_list", "skill_view", "skill_manage"}),
+    "todo": frozenset({"todo_list"}),
+    "clarify": frozenset({"clarify"}),
+    "vision": frozenset({"vision_analyze"}),
+    "image_gen": frozenset({"image_generate"}),
+    "tts": frozenset({"text_to_speech"}),
+    "computer_use": frozenset({"computer_use"}),
+    "connections": frozenset({"manage_connections"}),
+    "kanban": frozenset({"kanban_show", "kanban_list", "kanban_complete", "kanban_block", "kanban_request_review",
+                         "kanban_request_changes", "kanban_heartbeat", "kanban_comment", "kanban_create", "kanban_link",
+                         "kanban_unblock", "kanban_attach", "kanban_attach_url", "kanban_attachments"}),
+}
+HermesTool = Literal[
+    "clarify", "computer_use", "cronjob_manage", "delegate_task", "execute_code", "image_generate", "kanban_attach",
+    "kanban_attach_url", "kanban_attachments", "kanban_block", "kanban_comment", "kanban_complete", "kanban_create",
+    "kanban_heartbeat", "kanban_link", "kanban_list", "kanban_request_changes", "kanban_request_review", "kanban_show",
+    "kanban_unblock", "manage_connections", "memory", "patch", "process_manage", "read_file", "search_files",
+    "session_search", "skill_manage", "skill_view", "skills_list", "terminal", "text_to_speech", "todo_list",
+    "vision_analyze", "write_file"]
+# The Hermes commit whose toolsets (toolsets.py) _TOOLSETS and HermesTool were read from.
+TOOLSETS_COMMIT = "bf0203a794a07aac3ff764972ab9087baa4e4f4e"
+
+
+class HermesTools(BuiltinTools[HermesTool]):
+    """The protocol's ``BuiltinTools[HermesTool]``, so the card's schema is the protocol's, with one more check: a list
+    names all the tools of a toolset or none of them."""
+
+    @model_validator(mode="after")
+    def _whole_toolsets(self) -> HermesTools:
+        named = set(self.only if self.only is not None else [] if self.disable == "*" else self.disable)
+        for tools in _TOOLSETS.values():
+            if named & tools and not tools <= named:
+                raise ValueError(f"hermes turns {', '.join(sorted(tools))} on and off together: name all or none")
+        return self
+
+
+def disabled_toolsets(builtin_tools: HermesTools | None, *, web_tools: bool) -> list[str]:
+    """The toolsets agent.disabled_toolsets names: those of the tools a selection doesn't keep, the web's too for
+    ``"*"`` and ``only`` (which keep no web tool) or when ``web_tools`` is False; none without either."""
+    off: list[str] = []
+    if builtin_tools is None:
+        pass
+    elif builtin_tools.only is not None:
+        off = [name for name, tools in _TOOLSETS.items() if not tools <= set(builtin_tools.only)]
+    elif builtin_tools.disable == "*":
+        off = list(_TOOLSETS)
+    else:
+        off = [name for name, tools in _TOOLSETS.items() if tools <= set(builtin_tools.disable)]
+    if not web_tools or (builtin_tools is not None and (builtin_tools.only is not None or builtin_tools.disable == "*")):
+        off += _WEB_TOOLSETS
+    return off

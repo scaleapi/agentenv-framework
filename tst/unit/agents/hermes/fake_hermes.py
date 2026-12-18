@@ -1,6 +1,7 @@
 """A scripted `hermes agentenv turn` for the bridge tests, run as the real one is: a process of its own. It writes the
 events, usage report and stdout a turn would, as FAKE_HERMES_MODE says: ``ok`` answers, ``fail`` fails the model call,
-``hang`` starts a tool and never finishes. Its arguments, environment and cwd go to FAKE_HERMES_RECORD."""
+``hang`` starts a tool and never finishes. Its arguments, Hermes home, cwd, prompt, the variables the env clock sets and the names of its whole
+environment go to FAKE_HERMES_RECORD."""
 import json
 import os
 import subprocess
@@ -15,7 +16,14 @@ session = option.get("--resume") or "20260101_000000_abcdef"
 with open(os.environ["FAKE_HERMES_RECORD"], "w") as record:
     json.dump({"args": args, "cwd": os.getcwd(), "home": os.environ.get("HERMES_HOME"),
                "record_media": os.environ.get("AGENTENV_RECORD_MEDIA"),
-               "prompt": open(option["--prompt-file"]).read()}, record)
+               "prompt": open(option["--prompt-file"]).read(),
+               "env": {name: os.environ.get(name) for name in ("AGENTENV_REAL_TIME", "HTTPS_PROXY", "NO_PROXY",
+                                                          "AGENTENV_HERMES_CLAUDE_PROXY_HOST",
+                                                          "AGENTENV_HERMES_CLAUDE_BLOCK_BINDING",
+                                                          "AGENTENV_HERMES_GEMINI_PROXY_BASE",
+                                                          "AGENTENV_HERMES_MCP_FILES")},
+               "names": sorted(os.environ)},
+              record)
 
 
 def emit(kind, **fields):

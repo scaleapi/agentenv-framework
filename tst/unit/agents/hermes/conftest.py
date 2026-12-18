@@ -4,6 +4,7 @@ under the test's own folder."""
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 import sys
 import uuid
@@ -12,9 +13,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tst.unit.agents.hermes.agent import a2a_server, hermes_bridge
+from tst.unit.agents.hermes.agent import a2a_server, file_times, hermes_bridge
 
 FAKE_HERMES = os.path.join(os.path.dirname(__file__), "fake_hermes.py")
+# What the fake launcher's Python runs with -I -c, as Hermes' runs its bootstrap: fake_hermes.py, with the launcher's
+# arguments.
+FAKE_HERMES_BOOTSTRAP = f"import runpy\nrunpy.run_path({FAKE_HERMES!r}, run_name='__main__')\n"
 
 
 class Harness:
@@ -64,15 +68,17 @@ def folders(monkeypatch, tmp_path):
     monkeypatch.setattr(a2a_server, "INPUTS_DIR", workspace / "inputs")
     monkeypatch.setattr(a2a_server, "SKILLS_DIR", tmp_path / "skills")
     monkeypatch.setattr(hermes_bridge, "HERMES_ROOT", tmp_path / "hermes")
+    monkeypatch.setattr(a2a_server, "FILE_TIMES_RECORD", tmp_path / "hermes" / file_times.RECORD_NAME)
     return workspace
 
 
 @pytest.fixture
 def fake_hermes(monkeypatch, tmp_path):
-    """A `hermes` that runs fake_hermes.py; what it was run with is in the returned record file."""
+    """A `hermes` that runs fake_hermes.py, a launcher as Hermes' installer writes one; what it was run with is in the
+    returned record file."""
     launcher = tmp_path / "bin" / "hermes"
     launcher.parent.mkdir()
-    launcher.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE_HERMES} \"$@\"\n")
+    launcher.write_text(f"#!/bin/sh\nexec {shlex.join([sys.executable, '-I', '-c', FAKE_HERMES_BOOTSTRAP])} \"$@\"\n")
     launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR)
     record = tmp_path / "record.json"
     monkeypatch.setattr(hermes_bridge, "HERMES_BIN", str(launcher))
