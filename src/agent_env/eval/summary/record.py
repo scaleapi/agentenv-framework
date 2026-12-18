@@ -72,13 +72,16 @@ class EvalSummary:
 def summarize(instance: EvalInstance, slots: Sequence[Slot], tasks: Sequence[TaskGrades], *,
               agents: Optional[Mapping[TaskKey, Optional[str]]] = None,
               ledgers: Optional[Mapping[str, list[Mapping[str, Any]]]] = None,
-              options: StatsOptions = StatsOptions(), status: Optional[str] = None,
+              options: Optional[StatsOptions] = None, status: Optional[str] = None,
               now: Optional[datetime] = None) -> EvalSummary:
     """`instance`'s summary from its `slots`, its `tasks` at the versions they were planned at, the solver agent of
     each task (`agents`) and the usage ledger of each attempt's task instance, by instance id (`ledgers`). `status`,
     by default the instance's, is the one the summary is for: a driver summarizing as it releases the instance passes
-    the status it releases it with. It reads nothing else, so the same inputs give the same summary."""
+    the status it releases it with. `options` are by default the instance's own scoring settings, so a rebuild scores
+    as its driver did. It reads nothing else, so the same inputs give the same summary."""
     agents, ledgers, status = agents or {}, ledgers or {}, str(status or instance.status)
+    if options is None:
+        options = StatsOptions(grade=instance.settings.grade, min_passing_score=instance.settings.min_passing_score)
     grades = {task.key: tuple(task.grades) for task in tasks}
     ordered = sorted(slots, key=lambda slot: (slot.task_id, slot.task_version, slot.replica))
     runs = [run_value(slot, status, agent=agents.get((slot.task_id, slot.task_version)),

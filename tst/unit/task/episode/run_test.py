@@ -29,6 +29,8 @@ from agent_env.runner import store as run_store
 from agent_env.runner.runner import RunStatus
 from agent_env.config import get_config
 from agent_env.config.runtime import Config
+from agent_env.eval.instance_store import EVAL_INSTANCES_COLLECTION, EVAL_SLOTS_COLLECTION
+from agent_env.store import Filter
 from agent_env.env.env import DeployedEnv
 from agent_env.task import EpisodeError, EpisodeSpec, Task
 from agent_env.task.teardown import TeardownReport
@@ -225,6 +227,17 @@ async def test_the_run_waits_at_an_outside_turn_and_carries_on_as_soon_as_it_end
         ("turn", "Add a crate.", "Added a crate.")]
     assert [(agent["agent_name"], agent["sandbox_id"]) for agent in record.context["deployed_agents"]] == [
         ("alice", None)]
+
+
+@pytest.mark.asyncio
+async def test_an_episode_as_training_plays_it_creates_no_eval_instance(teardowns):
+    """An episode is played for training, never as an eval: it records its run, and no eval instance or slot."""
+    episode = await _spec(ITEMS, ALICE, TURN, REPLIES).start()
+    await (await episode.next_turn()).end("Added a crate.")
+    assert await episode.result() == {"replies": 1.0}
+    docs = get_config().get_document_store()
+    assert Task.get_instance(episode.id).status == "completed"
+    assert (docs.count(EVAL_INSTANCES_COLLECTION, Filter()), docs.count(EVAL_SLOTS_COLLECTION, Filter())) == (0, 0)
 
 
 ITEMS_MCP, PANTRY_MCP = "http://127.0.0.1:20031/items/mcp", "http://127.0.0.1:20031/pantry/mcp"

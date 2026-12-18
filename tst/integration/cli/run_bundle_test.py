@@ -40,6 +40,7 @@ from agent_env.store.routing import namespace_routing
 from agent_env.task import Task
 from tst.integration.utils.registry import REGISTRY_IMAGE
 from tst.util.capabilities import skip_without_gnu_stat
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -329,7 +330,7 @@ def held_image():
     its digest, so a local sandbox starts a container of it pulling nothing: a pull from a public registry at the test's
     time failed whenever ECR Public refused the runner's anonymous pulls."""
     if not present(REGISTRY_IMAGE):
-        subprocess.run(["docker", "pull", "--quiet", REGISTRY_IMAGE], check=True, capture_output=True)
+        docker_cli("pull", "--quiet", REGISTRY_IMAGE, check=True, text=False)
     inspected = subprocess.run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", REGISTRY_IMAGE],
                                check=True, capture_output=True, text=True)
     return json.loads(inspected.stdout)[0]
