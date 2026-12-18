@@ -733,7 +733,7 @@ class PromptAgentTaskStep(TaskStep):
             if atif_copies.replaces_native else None
         live_turns = (
             LiveTurns(*live, poll_interval_seconds=self.poll_interval_seconds, headers=agent.control_headers,
-                      format=formats.native, atif=live_atif)
+                      secrets=context.scrub_registry, format=formats.native, atif=live_atif)
             if live is not None else None
         )
         final_state: str = TaskState.completed.value

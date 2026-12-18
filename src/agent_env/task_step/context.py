@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple, NotRequired, Optional, TypedDict
+from typing import Any, Literal, NamedTuple, NotRequired, Optional, TypedDict, TypeVar
 
 from agentenv_protocol import client as protocol_v1
 
@@ -16,7 +16,9 @@ from agent_env.config.loader import ENV_REF_PREFIX, SECRET_REF_PREFIX
 from agent_env.env.env import DeployedEnv
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox, host_url_for
 from agent_env.providers.sandbox_providers.sandbox_provider import reachable_url
+from agent_env.task_step.scrub import ScrubRegistry
 
+_T = TypeVar("_T")
 HEARTBEAT_KEY = "_heartbeat_fn"
 # The attempt epoch the step running in this task was dispatched under, which ``Task.run`` sets for it; None for a
 # step run outside it.
@@ -439,6 +441,18 @@ class TaskStepContext:
     agent_harness: str | None = None
     instance_id: str | None = None
 
+    def __post_init__(self) -> None:
+        self._scrub_registry = ScrubRegistry()
+
+    @property
+    def scrub_registry(self) -> ScrubRegistry:
+        """The values this run keeps out of what it records, which no field holds, so nothing stores them."""
+        return self._scrub_registry
+
+    def scrub(self, value: _T) -> _T:
+        """``value`` with the run's scrubbed values redacted (``ScrubRegistry``)."""
+        return self._scrub_registry.scrub(value)
+
     def to_dict(self) -> dict[str, Any]:
         """The stored form: ``asdict``, with each prompt response's legacy keys (``PromptResponse.to_dict``)."""
         d = dataclasses.asdict(dataclasses.replace(self, prompt_responses=[]))
@@ -464,10 +478,13 @@ class TaskStepContext:
             "model": model, "endpoint_host": endpoint_host}
 
     def to_safe_dict(self) -> dict[str, Any]:
-        """Return a dict representation with sensitive keys recursively removed."""
+        """Return a dict representation with sensitive keys recursively removed, and the run's scrubbed values redacted
+        from its metadata and prompt responses. Deployed envs, agents and sandboxes, which teardown and resume read
+        back, are kept as they are."""
         d = self.to_dict()
         if "metadata" in d:
-            d["metadata"] = strip_redacted_keys(d["metadata"])
+            d["metadata"] = self.scrub(strip_redacted_keys(d["metadata"]))
+        d["prompt_responses"] = self.scrub(d["prompt_responses"])
         return d
 
     @classmethod

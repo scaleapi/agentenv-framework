@@ -207,10 +207,11 @@ class TaskStep(ABC):
     async def resolve_templates(self, context: TaskStepContext) -> dict[str, Any]:
         """This run's fields (``run_fields``) with every template in a declared field resolved, for the step to use
         before its first side effect: a copy, never kept on the step, in the context or in ``to_dict``.
-        Records what each reference read, never its value, under ``metadata["templates"][<step id>]``. Raises one
-        ``TemplateError`` naming every reference that can't resolve."""
+        Records what each reference read, never its value, under ``metadata["templates"][<step id>]``, and gives the
+        context's scrub registry each env value. Raises one ``TemplateError`` naming every reference that can't
+        resolve."""
         resolved = copy.deepcopy(self.run_fields(context))
-        if read := resolve_fields(self, resolved, os.environ):
+        if read := resolve_fields(self, resolved, os.environ, context.scrub_registry):
             context.metadata.setdefault("templates", {})[self.id] = read
         return resolved
 

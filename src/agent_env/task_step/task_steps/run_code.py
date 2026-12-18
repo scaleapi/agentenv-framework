@@ -193,7 +193,7 @@ class RunCodeTaskStep(TaskStep):
             if isinstance(target, _DriverTarget):
                 await self._remove(target, run_dir)
 
-        context.metadata.setdefault("script_results", {})[self.result_id] = result
+        context.metadata.setdefault("script_results", {})[self.result_id] = context.scrub(result)
         logger.info(
             "run_code '%s' completed (result_id=%s, target=%s)",
             self.id, self.result_id, self._target_kind(),

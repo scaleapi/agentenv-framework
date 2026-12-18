@@ -108,6 +108,9 @@ def _origin_kind(tp: Any) -> Any:
 
 
 _FIELDS = _classify_context_fields()
+# What a diff scrubs: the deployed envs, agents and sandboxes, which teardown and resume read back, are written as they
+# are.
+_SCRUBBED = ("context.metadata", "context.prompt_responses")
 
 
 def build_context_update_ops(
@@ -123,7 +126,8 @@ def build_context_update_ops(
       parent don't overwrite each other. Lists inside dicts use `$addToSet`
       for prefix-extending writes (so concurrent appenders don't double-add);
       non-prefix mutations (reorder, pop, replacement) emit wholesale `$set`.
-    - Redaction (`_REDACTED_KEYS`) applied at every emission point.
+    - Redaction (`_REDACTED_KEYS`) applied at every emission point, and the run's scrubbed values
+      (`post.scrub`) redacted from what it writes to the metadata and the prompt responses.
 
     Dict keys containing ``.`` or starting with ``$`` fall back to a
     wholesale ``$set`` of the nearest enclosing subtree (see ``_diff_dict``).
@@ -153,7 +157,16 @@ def build_context_update_ops(
     for name in _FIELDS.dicts:
         _diff_dict(f"context.{name}", getattr(pre_ctx, name), getattr(post, name), ops)
 
+    ops.sets = dict(_scrubbed(post, path, value) for path, value in ops.sets.items())
+    ops.add_to_sets = dict(_scrubbed(post, path, items) for path, items in ops.add_to_sets.items())
+    ops.unsets = {_scrubbed(post, path, None)[0] for path in ops.unsets}
     return ops
+
+
+def _scrubbed(context: TaskStepContext, path: str, value: Any) -> tuple[str, Any]:
+    """A write's path and value with ``context``'s scrubbed values redacted, the path too, since a mapping key that
+    holds one is a segment of it; a key holding ``.`` never is, as its parent is set whole."""
+    return (context.scrub(path), context.scrub(value)) if path.startswith(_SCRUBBED) else (path, value)
 
 
 def _stored(item: Any) -> Any:

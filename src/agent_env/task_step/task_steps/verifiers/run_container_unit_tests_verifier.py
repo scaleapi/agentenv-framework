@@ -375,6 +375,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
                 sandbox, merged_env, command)
         if reward_file is not None and reward_file.text is not None:
             extracted_files.setdefault(reward_file.path, _parsed(reward_file.text))
+        stdout, stderr, extracted_files = context.scrub(stdout), context.scrub(stderr), context.scrub(extracted_files)
         timed_out = exit_code in (124, 137)
         logger.info(
             f"[{self.verifier_id}] exit_code={exit_code} timed_out={timed_out} "

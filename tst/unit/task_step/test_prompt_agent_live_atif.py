@@ -16,6 +16,7 @@ from agentenv_protocol.atif import FORMAT as ATIF, media_paths, tasks
 
 from agent_env.a2a_agent.trajectory_follower import TrajectoryBatch, follow_trajectory, live_reads_take_cursors
 from agent_env.task_step.snapshot_utils import atif_copies
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.snapshot_utils.live_trajectory import LiveTrajectoryChunks
 from agent_env.task_step.task_steps import prompt_agent as pa
 from tst.unit.task_step.test_prompt_agent_atif_copies import _PREFIX, NATIVE, _atifs, _Run
@@ -143,7 +144,7 @@ def test_only_a_card_declaring_the_digest_and_cursors_takes_them(monkeypatch, tm
 async def test_a_follow_with_cursors_stores_a_running_sub_agents_steps_before_the_call_that_started_it_closes(tmp_path):
     """A read names what the follower holds; the agent sends what's new: a sub-agent's steps while the root has none."""
     store = GrantingObjectStore(str(tmp_path / "store"), reaches=True)
-    sink = LiveTrajectoryChunks(store, "p/", "turn-1")
+    sink = LiveTrajectoryChunks(store, "p/", "turn-1", secrets=ScrubRegistry())
     sub_head = {"trajectory_id": "toolu_1", "agent": {"name": "explorer"}}
     answers = [
         ({"header_digest": "", "subagent_cursors": {}}, "running", {
@@ -189,7 +190,7 @@ async def test_a_follow_with_cursors_stores_a_running_sub_agents_steps_before_th
 async def test_an_agent_whose_card_declares_cursors_but_whose_answers_dont_carry_them_is_followed_as_before(tmp_path):
     """Its own handler answers in today's shape, whole sub-agents and no digests: each sub-agent is still stored."""
     store = GrantingObjectStore(str(tmp_path / "store"), reaches=True)
-    sink = LiveTrajectoryChunks(store, "p/", "turn-1")
+    sink = LiveTrajectoryChunks(store, "p/", "turn-1", secrets=ScrubRegistry())
     sub = {"trajectory_id": "toolu_1", "agent": {"name": "explorer"}}
     answers = [("running", [_step(1, "r1")], 1, [_step(1, "s1")]), ("completed", [_step(2, "r2")], 2,
                                                                     [_step(1, "s1"), _step(2, "s2")])]
@@ -267,7 +268,7 @@ async def test_an_atif_follow_the_agent_refuses_after_its_pages_were_stored_ends
         httpx.Response(409, json={"error": {"code": "atif_unavailable", "message": "the adapter failed"}}),
     ])
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(reads)))
-    sink = LiveTrajectoryChunks(store, "p/", "turn-1")
+    sink = LiveTrajectoryChunks(store, "p/", "turn-1", secrets=ScrubRegistry())
 
     await follow_trajectory("http://agent.test/ext/trajectory", "t", sink, poll_interval_seconds=0,
                             stop=asyncio.Event(), client=client, format=ATIF, fallback_format=NATIVE)
@@ -283,7 +284,7 @@ async def test_an_atif_follow_the_agent_refuses_after_its_pages_were_stored_ends
 async def test_a_sub_agents_new_steps_and_changed_header_are_stored_under_its_folder_as_they_come(tmp_path):
     """A page carries each sub-agent as far as it's served; only what wasn't stored yet is written, a nested one too."""
     store = GrantingObjectStore(str(tmp_path / "store"), reaches=True)
-    sink = LiveTrajectoryChunks(store, "p/", "turn-1")
+    sink = LiveTrajectoryChunks(store, "p/", "turn-1", secrets=ScrubRegistry())
 
     def sub(n: int, *, nested: int = 0) -> dict:
         inner = [{"trajectory_id": "inner", "agent": {"name": "helper"},
@@ -324,7 +325,7 @@ async def test_an_atif_follow_read_again_until_its_copy_starts_stores_every_page
     store = GrantingObjectStore(str(tmp_path / "store"), reaches=True)
     reads = iter([httpx.Response(404), httpx.Response(404), _page(0, 2), _page(2, 1, state="completed")])
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(reads)))
-    sink = LiveTrajectoryChunks(store, "p/", "turn-1")
+    sink = LiveTrajectoryChunks(store, "p/", "turn-1", secrets=ScrubRegistry())
 
     await follow_trajectory("http://agent.test/ext/trajectory", "t", sink, poll_interval_seconds=0,
                             stop=asyncio.Event(), client=client, format=ATIF, fallback_format=NATIVE)
@@ -337,7 +338,7 @@ async def test_an_atif_follow_read_again_until_its_copy_starts_stores_every_page
 async def test_an_atif_follow_whose_copy_never_starts_ends_with_its_turn(tmp_path):
     store = GrantingObjectStore(str(tmp_path / "store"), reaches=True)
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
-    sink = LiveTrajectoryChunks(store, "p/", "turn-1")
+    sink = LiveTrajectoryChunks(store, "p/", "turn-1", secrets=ScrubRegistry())
     stop = asyncio.Event()
     follower = asyncio.create_task(follow_trajectory(
         "http://agent.test/ext/trajectory", "t", sink, poll_interval_seconds=0.01, stop=stop, client=client,

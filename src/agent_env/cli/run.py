@@ -292,7 +292,7 @@ def _print_tracebacks(result: BundleRun) -> None:
     for run in result.runs:
         if run.error is not None:
             click.echo(f"\n{result.path(run.entry)} raised:", err=True)
-            click.echo("".join(traceback.format_exception(run.error)).rstrip(), err=True)
+            click.echo(run.context.scrub("".join(traceback.format_exception(run.error)).rstrip()), err=True)
 
 
 def _described(result: BundleRun, run: TaskRun) -> str:

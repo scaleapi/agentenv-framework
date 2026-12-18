@@ -250,10 +250,12 @@ class AtifCopies:
             raise _Unavailable("invalid_trajectory_id")
         store = get_config().get_object_store()
         folder = trajectory_prefix_key(store, atif_folder(self._context, self._agent.agent_name))
-        url = await _put(store, f"{folder}{document_name(trajectory_id)}", document)
-        aux_url = None if body.get("aux") is None else await _put(store, f"{folder}turns/{name}/aux.json", body["aux"])
+        scrub = self._context.scrub
+        url = await _put(store, f"{folder}{document_name(trajectory_id)}", scrub(document))
+        aux_url = None if body.get("aux") is None else await _put(
+            store, f"{folder}turns/{name}/aux.json", scrub(body["aux"]))
         turn_context_url = None if body.get("turn_context") is None else await _put(
-            store, f"{folder}turns/{name}/turn_context.json", body["turn_context"])
+            store, f"{folder}turns/{name}/turn_context.json", scrub(body["turn_context"]))
         root = profile_of(document)
         newer = _newer(document.get("schema_version"), SCHEMA_VERSION) or _newer(root.get("version"), PROFILE_VERSION)
         try:

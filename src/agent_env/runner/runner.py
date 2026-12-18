@@ -147,11 +147,11 @@ class Runner(ABC):
 def run_outcome(context: Any, exc: Optional[BaseException] = None) -> tuple[RunStatus, Optional[str]]:
     """How a finished ``Task.run()`` ended, with its error: FAILED if it raised ``exc``, else FAILED if a failed step
     on the context was not retried (one with ``fail_task_on_error`` off fails without raising; a malformed entry
-    counts), else COMPLETED. Every runner records a run's end by this rule."""
+    counts), else COMPLETED, its error scrubbed (``context.scrub``). Every runner records a run's end by this rule."""
     if exc is not None:
-        return RunStatus.FAILED, f"{type(exc).__name__}: {exc}"
+        return RunStatus.FAILED, context.scrub(f"{type(exc).__name__}: {exc}")
     failed = [
         f for f in (context.metadata or {}).get("failed_steps") or []
         if not (isinstance(f, dict) and f.get("retried"))
     ]
-    return (RunStatus.FAILED, str(failed)) if failed else (RunStatus.COMPLETED, None)
+    return (RunStatus.FAILED, context.scrub(str(failed))) if failed else (RunStatus.COMPLETED, None)
