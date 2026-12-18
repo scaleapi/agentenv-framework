@@ -205,12 +205,20 @@ class MultiEnv(Env):
                                                                             if app is not env]  # an app deployed alone
                                                      for env in computer_envs}, [*servers, *computers])]
 
-    def topology_problems(self) -> list[str]:
+    def _topology_nodes(self) -> dict:
         browser = placed(self.browser_envs[0] if self.browser_envs else None).server
-        return env_topology.problems(self.topology,
-                                     servers=[env.environment_name for env in self.mcp_server_envs],
-                                     sites=[env.environment_name for env in self.website_envs],
-                                     browser=browser.environment_name if browser is not None else None)
+        return dict(servers=[env.environment_name for env in self.mcp_server_envs],
+                    sites=[env.environment_name for env in self.website_envs],
+                    browser=browser.environment_name if browser is not None else None)
+
+    def topology_problems(self) -> list[str]:
+        return env_topology.problems(self.topology, **self._topology_nodes())
+
+    def off_database(self) -> set[tuple[str, bool]]:
+        """Its MCP servers and websites that the topology keeps out of the state store, each by its environment_name
+        and whether it is an MCP server."""
+        servers, sites = env_topology.off_database(self.topology, **self._topology_nodes())
+        return {(name, True) for name in servers} | {(name, False) for name in sites}
 
     def website_browser(self) -> WebsiteBrowser:
         """The website browser a deploy adds, and where it runs: the one ``browser_envs`` names, none when it names
@@ -537,7 +545,8 @@ class MultiEnv(Env):
         # a remote-backed deploy has no local servicedb container to swap, so it falls through to
         # the normal load. So does a plugin's deployment, which has no state provider of ours.
         state_provider = _gateway_state_provider(self)
-        can_restore = state_provider is not None and state_provider.supports_restore_from_snapshot
+        can_restore = (state_provider is not None and state_provider.supports_restore_from_snapshot
+                       and not self.off_database())
         # Keyed on the service images rather than self.id, so re-registering the same
         # servers under a new env id still hits (and a rebuilt server correctly misses).
         env_fingerprint = compute_env_fingerprint(self) if can_restore else None
@@ -748,7 +757,7 @@ class MultiEnv(Env):
                     total,
                 )
                 return set()
-            return recorded
+            return recorded - {name for name, _ in self.off_database()}
         except Exception as e:  # noqa: BLE001 -- an optimisation, not a dependency
             logger.warning("Could not determine resumable services (%s); loading all of them", e)
             return set()

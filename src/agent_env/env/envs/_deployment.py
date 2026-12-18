@@ -353,17 +353,16 @@ def deploy_refusal(env: Env, provider: EnvironmentProvider | type[EnvironmentPro
     reason = provider_refusal(provider_class, type(env),
                               mcp_names=[child.environment_name for child in getattr(env, "mcp_server_envs", ())],
                               website_names=[child.environment_name for child in getattr(env, "website_envs", ())],
-                              computer_names=[child.environment_name for child in getattr(env, "computer_envs", ())])
-    if (reason is None and not env_topology.is_default(getattr(env, "topology", None))
-            and not getattr(provider_class, "supports_topology", False)):
-        reason = "doesn't support the segments the env's topology sets"
+                              computer_names=[child.environment_name for child in getattr(env, "computer_envs", ())],
+                              topology=getattr(env, "topology", None))
     if reason is not None:
         return f"env '{env.id}' has env_provider_type '{env.env_provider_type}', which {reason}"
     return option_refusal(env, provider, options)
 
 
 def provider_refusal(provider_class: type[EnvironmentProvider], env_class: type[Env], *, mcp_names: Iterable[str] = (),
-                     website_names: Iterable[str] = (), computer_names: Iterable[str] = ()) -> str | None:
+                     website_names: Iterable[str] = (), computer_names: Iterable[str] = (),
+                     topology: dict | None = None) -> str | None:
     """Why a provider of provider_class can't deploy an env of env_class, a multi's with children of these environment_names, worded
     to follow the provider's type, or None: the server provider deploys one MCP server, a plugin's provider gives a multi one
     env card, which can't tell an MCP server and a website of one name apart, and only a provider whose deploy() takes
@@ -382,6 +381,8 @@ def provider_refusal(provider_class: type[EnvironmentProvider], env_class: type[
         if shared := set(mcp_names) & set(website_names):
             return (f"gives a multi one env card, so it can't tell an MCP server and a website apart by name, and both are named "
                     f"{', '.join(map(repr, sorted(shared)))}")
+    if not env_topology.is_default(topology) and not getattr(provider_class, "supports_topology", False):
+        return "doesn't support the segments the env's topology sets"
     return None
 
 

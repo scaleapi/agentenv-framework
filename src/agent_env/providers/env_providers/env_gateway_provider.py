@@ -140,9 +140,20 @@ class MCPServerConfig:
     image: str
     environment_name: str
     extra_env_vars: dict[str, str] | None = None
+    networks: tuple[str, ...] = (_ENV_NETWORK,)
     settings: dict = field(default_factory=dict)
     secret_settings: tuple[str, ...] = ()
-    is_website_browser: bool = False
+
+    def __post_init__(self) -> None:
+        self.networks = tuple(self.networks)
+        if self.networks not in ((_ENV_NETWORK,), (_SITES_NETWORK,)):
+            raise ValueError(f"MCP server {self.environment_name!r}: networks is {(_ENV_NETWORK,)}, or "
+                             f"{(_SITES_NETWORK,)} for the website browser, not {self.networks!r}; the env's "
+                             "topology places a server in any other network")
+
+    @property
+    def is_website_browser(self) -> bool:
+        return self.networks == (_SITES_NETWORK,)
 
 
 @dataclass
@@ -364,7 +375,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         return env_topology.realize(self._topology, stack)
 
     def _placed_store(self, mcp_servers, website_configs, sidecars, state_provider, state_instance, *,
-                      host_port=None, host_ips=None) -> tuple[list[str], env_topology.Placement]:
+                      host_port, host_ips) -> tuple[list[str], env_topology.Placement]:
         """The state store's compose lines on the networks the deploy's topology gives it, and that placement. The
         store is handed ``networks`` only when they aren't the env's network alone, so one written before segments
         still renders for an env that sets none."""
@@ -1804,13 +1815,12 @@ def _with_browser(mcp_servers: list[MCPServerConfig], images: list[DockerImageAr
                   browser: "MCPServerEnv") -> tuple[list[MCPServerConfig], list[DockerImageArtifact]]:
     """``mcp_servers`` and their ``images`` with the website browser ``browser`` among them, on the network it shares
     with the gateway and the sites."""
-    return [*mcp_servers, mcp_server_config(browser, is_website_browser=True)], [*images, browser.docker_image_artifact]
+    return [*mcp_servers, mcp_server_config(browser, networks=(_SITES_NETWORK,))], [*images, browser.docker_image_artifact]
 
 
-def mcp_server_config(env: "MCPServerEnv", *, is_website_browser: bool = False) -> MCPServerConfig:
+def mcp_server_config(env: "MCPServerEnv", *, networks: tuple[str, ...] = (_ENV_NETWORK,)) -> MCPServerConfig:
     return MCPServerConfig(image=env.docker_image_artifact.image_name, environment_name=env.environment_name,
-                           settings=dict(env.settings), secret_settings=tuple(env.secret_settings),
-                           is_website_browser=is_website_browser)
+                           networks=networks, settings=dict(env.settings), secret_settings=tuple(env.secret_settings))
 
 
 def _gateway_topology(env: Env) -> _GatewayTopology:
