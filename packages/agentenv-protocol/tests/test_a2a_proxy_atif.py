@@ -350,7 +350,8 @@ def test_from_atif_gives_back_the_spans_a_replay_sends_the_provider_signatures_a
 def test_the_card_offers_atif_beside_the_proxys_own_spans_which_a_read_naming_no_format_still_gets(client):
     card = client.get("/.well-known/agent-card.json").json()
     [trajectory] = [ext for ext in card["capabilities"]["extensions"] if ext["uri"].endswith("trajectory/v1")]
-    assert (trajectory["params"]["native"], trajectory["params"]["default"]) == (NATIVE_FORMAT, NATIVE_FORMAT)
+    assert (trajectory["params"]["formats"], trajectory["params"]["native"], trajectory["params"]["default"]) == (
+        [NATIVE_FORMAT, FORMAT], NATIVE_FORMAT, NATIVE_FORMAT)
     task_id = _send(client, "go")
     _reply(client, task_id)
 

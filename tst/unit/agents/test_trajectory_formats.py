@@ -14,7 +14,7 @@ AGENTS_DIR = Path(agent_env.__file__).parent / "agents" / "agents"
 #: Each bundled agent's native format, and where its tests import the module holding its agent class.
 #: The agents with an ATIF adapter, whose cards offer atif/1 beside native.
 SERVES_ATIF = {"antigravity", "browser-use", "claude-code", "codex", "gemini", "grok-build", "hermes", "letta-code",
-               "muse-code", "opencode", "openhands", "pi", "pydantic-ai"}
+               "muse-code", "opencode", "openhands", "pi", "proxy", "pydantic-ai"}
 AGENTS = {
     "antigravity": ("antigravity-sdk/1", "tst.unit.agents.antigravity.agent", "a2a_server"),
     "browser-use": ("browser-use-messages/1", "tst.unit.agents.browser_use.agent", "a2a_server"),
