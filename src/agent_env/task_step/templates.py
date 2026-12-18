@@ -12,7 +12,7 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any
 
 from agent_env.entity.paths import PATH, field_sites
 
@@ -39,12 +39,12 @@ class TemplateError(Exception):
 
 
 ESCAPE = "${$}"
-SOURCES = ("env",)
-RESERVED = ("secret", "ctx")
-STARTS = tuple(f"${{{source}:" for source in (*SOURCES, *RESERVED))
+_SOURCES = ("env",)
+_RESERVED = ("secret", "ctx")
+_STARTS = tuple(f"${{{source}:" for source in (*_SOURCES, *_RESERVED))
 _UNRECORDED = frozenset({TemplateKind.ENV, TemplateKind.HEADER})
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_UNKNOWN = re.compile(r"\$\{([a-z][a-z0-9_]*):")
+_UNKNOWN = re.compile(r"\$\{([a-z][a-z0-9_]*):(?=[A-Za-z_])")
 _PLACEHOLDER = re.compile(r"<[^<>\s]+>")
 _SHOWN = 80
 _CONTROL = {**{code: f"\\x{code:02x}" for code in (*range(32), 127)}, 9: "\\t", 10: "\\n", 13: "\\r"}
@@ -78,7 +78,7 @@ class _Escape:
 
 
 ESCAPED = _Escape()
-Token = Union[str, Reference, _Escape]
+Token = str | Reference | _Escape
 
 
 def tokens(text: str) -> list[Token]:
@@ -90,7 +90,7 @@ def tokens(text: str) -> list[Token]:
     i = 0
     while (j := text.find("$", i)) != -1:
         literal.append(text[i:j])
-        start = next((start for start in STARTS if text.startswith(start, j)), None)
+        start = next((start for start in _STARTS if text.startswith(start, j)), None)
         if text.startswith(ESCAPE, j):
             token, i = ESCAPED, j + len(ESCAPE)
         elif start is not None:
@@ -120,7 +120,7 @@ def _reference(text: str, at: int, start: str) -> tuple[Reference, int]:
 
 
 def _problem(source: str, name: str, default: str, raw: str) -> str | None:
-    if source in RESERVED:
+    if source in _RESERVED:
         return f", but the source {source}: isn't in this release"
     if placeholder := _PLACEHOLDER.search(raw):
         return f", which holds {placeholder.group(0)}: a seed placeholder can't go inside a reference"
@@ -153,20 +153,21 @@ def _starts(text: str) -> Iterator[int]:
 
 
 def _starts_at(text: str, i: int) -> bool:
-    return text.startswith(ESCAPE, i) or any(text.startswith(start, i) for start in STARTS)
+    return text.startswith(ESCAPE, i) or any(text.startswith(start, i) for start in _STARTS)
 
 
-def first_start(text: str) -> str | None:
+def _first_start(text: str) -> str | None:
     """The first reference or escape start in ``text``, the only text a declared field doesn't take as written; None
     when it holds none."""
     i = next(_starts(text), None)
     if i is None:
         return None
-    return ESCAPE if text.startswith(ESCAPE, i) else next(start for start in STARTS if text.startswith(start, i))
+    return ESCAPE if text.startswith(ESCAPE, i) else next(start for start in _STARTS if text.startswith(start, i))
 
 
-def unknown_sources(text: str) -> list[str]:
-    """Each ``${word:`` in ``text``'s literal runs whose word isn't a source, which stays as written."""
+def _unknown_sources(text: str) -> list[str]:
+    """Each ``${word:`` in ``text``'s literal runs whose word isn't a source, which stays as written, when a name
+    follows it as one would follow a source: a shell expansion such as ``${name:-default}`` or ``${s:0:3}`` isn't one."""
     return [match.group(0) for run in tokens(text) if isinstance(run, str) for match in _UNKNOWN.finditer(run)]
 
 
@@ -234,18 +235,14 @@ def template_warnings(step: TaskStep) -> list[str]:
     declared = set()
     for where, _kind, holder, key in declared_strings(type(step), data):
         declared.add((id(holder), key))
-        for found in unknown_sources(holder[key]):
+        for found in _unknown_sources(holder[key]):
             warnings.append(f"{step.type} '{step.id}': {where} holds {found}, which isn't a template source, so it "
                             "stays as written")
-    commands = set(type(step).command_fields)
     for where, holder, key in _all_strings("", data):
-        if (id(holder), key) in declared or (found := first_start(holder[key])) is None:
+        if (id(holder), key) in declared or (found := _first_start(holder[key])) is None:
             continue
-        field = re.split(r"[.\[]", where, maxsplit=1)[0]
-        hint = (": a command never resolves templates; pass the value in the step's env map and read it as $NAME"
-                if field in commands else "")
         warnings.append(f"{step.type} '{step.id}': {where} holds {found}, which isn't resolved in this field, so it "
-                        f"stays as written{hint}")
+                        "stays as written")
     return warnings
 
 
@@ -340,3 +337,10 @@ def check_declarations(step_type: type[TaskStep]) -> None:
                 raise ValueError(f"{step_type.__name__}.template_fields: {other!r} and {path!r} overlap, so a string "
                                  "under both would resolve twice")
         keys[path] = key
+
+
+def step_problems(step: TaskStep) -> list[str]:
+    """What keeps ``step`` from running as written: its template problems and its own ``config_problems``. Every
+    collector of a step's problems reads them here, since a step that overrides ``config_problems`` needn't call the
+    base's."""
+    return [*template_problems(step), *step.config_problems()]

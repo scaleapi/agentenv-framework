@@ -31,7 +31,6 @@ from agent_env.task_step.templates import (
     TemplateError,
     TemplateKind,
     escape,
-    first_start,
     resolve_fields,
     seed_template,
     template_problems,
@@ -49,7 +48,6 @@ class _Templated(TaskStep):
         "prompt": TemplateKind.TEXT,
         "data": TemplateKind.JSON,
     }
-    command_fields = ("command",)
 
     def __init__(self, id: str, version: int | None = None, env: dict | None = None, headers: dict | None = None,
                  prompt: str | None = None, data: Any = None, command: str | None = None, note: str | None = None,
@@ -107,7 +105,7 @@ def test_an_escaped_string_resolves_to_itself(text):
 @settings(max_examples=500, deadline=None)
 @given(_TEXT)
 def test_a_string_with_no_reference_or_escape_start_resolves_to_itself(text):
-    assume(first_start(text) is None)
+    assume(escape(text) == text)
     assert _resolve(text) == text
     assert template_problems(_Templated("s", prompt=text, env={"V": text})) == []
 
@@ -322,7 +320,6 @@ async def test_resolve_templates_reads_the_runs_step_params(monkeypatch):
     step = _Templated("s", env={"V": "stored"})
     context = TaskStepContext(metadata={"user_overrides": {"step_params": {"s": {"env": {"V": "${env:TPL_A}"}}}}})
     assert (await step.resolve_templates(context))["env"] == {"V": "a"}
-    assert (await step.resolve_templates(context, {"env": {"V": "x"}}))["env"] == {"V": "x"}
 
 
 def test_a_declaration_must_be_a_field_path_with_a_kind():
@@ -349,7 +346,8 @@ def test_template_fields_are_never_inherited_or_serialized():
 # Lint and preflight                                                            #
 # --------------------------------------------------------------------------- #
 def test_lint_refuses_a_template_problem_even_with_skip_lint_and_warns_about_what_stays_literal():
-    step = _Templated("s", env={"V": "${secret:K}", "W": "${evn:X}"}, note="${env:A}", command="run ${env:A}")
+    step = _Templated("s", env={"V": "${secret:K}", "W": "${evn:X}"}, prompt="${name:-d} ${count:=0} ${s:0:3}",
+                      note="${env:A}", command="run ${env:A}")
     findings = lint(Task(id="t", version=1, steps=[step]), config=True, unpinned=False)
     errors = [finding for finding in findings if finding.severity is Severity.ERROR]
     assert [(finding.rule, finding.message) for finding in errors] == [
@@ -360,8 +358,7 @@ def test_lint_refuses_a_template_problem_even_with_skip_lint_and_warns_about_wha
     assert warnings == {
         "test_templated 's': env.W holds ${evn:, which isn't a template source, so it stays as written",
         "test_templated 's': note holds ${env:, which isn't resolved in this field, so it stays as written",
-        "test_templated 's': command holds ${env:, which isn't resolved in this field, so it stays as written: a "
-        "command never resolves templates; pass the value in the step's env map and read it as $NAME",
+        "test_templated 's': command holds ${env:, which isn't resolved in this field, so it stays as written",
     }
 
 
@@ -430,6 +427,9 @@ NEVER_TEMPLATED = {
     "deploy_env": ("env_params",),
     "register_env_triggers": ("triggers",),
     "register_agent_triggers": ("triggers",),
+    "computer_exec": ("command",),
+    "run_docker_container": ("command_override", "ready_command"),
+    "run_container_unit_tests_verifier": ("command", "setup_commands"),
 }
 
 
@@ -442,7 +442,3 @@ def test_no_registered_step_declares_a_field_that_never_takes_templates():
     for type_name, fields in NEVER_TEMPLATED.items():
         assert not _declared(registry[type_name]) & set(fields), type_name
     assert registry["install_agent"].template_fields == {}
-    for step_type in registry.values():
-        assert not _declared(step_type) & set(step_type.command_fields), step_type.type
-    assert {name for name, step_type in registry.items() if step_type.command_fields} >= {
-        "computer_exec", "run_container_unit_tests_verifier", "run_docker_container"}

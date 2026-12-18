@@ -116,7 +116,6 @@ class ComputerExecTaskStep(TaskStep):
 
     type: ClassVar[str] = "computer_exec"
     entity_refs = (EntityRef.env("env_id"),)
-    command_fields = ("command",)
 
     def __init__(self, id: str, version: Optional[int], env_id: str, command: Command,
                  computer_name: Optional[str] = None, cwd: Optional[str] = None, env: Optional[dict[str, str]] = None,

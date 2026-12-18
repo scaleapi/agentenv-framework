@@ -40,7 +40,7 @@ from agent_env.task_step.context import (
 )
 from agent_env.task_step.context_ops import ContextUpdateOps, build_context_update_ops
 from agent_env.task_step.task_step import RetryConfig, TaskStep, attach_base_fields
-from agent_env.task_step.templates import TemplateError, declared_strings, seed_template, template_problems
+from agent_env.task_step.templates import TemplateError, declared_strings, seed_template, step_problems
 from agent_env.task_step.usage import STEP_USAGE_KEY
 
 if TYPE_CHECKING:
@@ -517,8 +517,7 @@ class Task:
         problems: list[str] = []
         versions: dict[str, Optional[int]] = {}
         for step in self.steps:
-            problems.extend(template_problems(step))
-            problems.extend(step.config_problems())
+            problems.extend(step_problems(step))
             with pinned(versions):
                 problems.extend(step.preflight())
             if (deployed := step.deploys_env()) is not None:

@@ -36,7 +36,6 @@ class RunDockerContainerTaskStep(TaskStep):
         EntityRef.artifact("image_artifact_id", version_field="image_artifact_version", artifact_type="docker_image"),
     )
     field_scopes = {**TaskStep.field_scopes, "docker_context_url": FieldScope.USER}
-    command_fields = ("command_override", "ready_command")
 
     def __init__(
         self,

@@ -118,8 +118,6 @@ class TaskStep(ABC):
     # The fields whose templates resolve when the step runs (``resolve_templates``), by the path grammar context_paths
     # uses, each with what its value becomes; everywhere else ``${`` is literal. Never inherited, as entity_refs isn't.
     template_fields: ClassVar[Mapping[str, TemplateKind]] = {}
-    # The fields holding commands, which never take templates: lint points a template there at the env map instead.
-    command_fields: ClassVar[tuple[str, ...]] = ()
     # Each field of a scope other than the task's, by its path in the stored step; any other field is task-scoped. A
     # subclass merges its parent's. Such a field is optional, so a step written out without it still builds and runs.
     field_scopes: ClassVar[Mapping[str, FieldScope]] = {"metadata.attribution": FieldScope.USER}
@@ -206,13 +204,12 @@ class TaskStep(ABC):
         read."""
         return {**self.to_dict(), **self.step_param_overrides(context)}
 
-    async def resolve_templates(self, context: TaskStepContext, fields: Optional[Mapping[str, Any]] = None,
-                                ) -> dict[str, Any]:
-        """``fields``, by default this run's (``run_fields``), with every template in a declared field resolved, for the
-        step to use before its first side effect: a copy, never kept on the step, in the context or in ``to_dict``.
+    async def resolve_templates(self, context: TaskStepContext) -> dict[str, Any]:
+        """This run's fields (``run_fields``) with every template in a declared field resolved, for the step to use
+        before its first side effect: a copy, never kept on the step, in the context or in ``to_dict``.
         Records what each reference read, never its value, under ``metadata["templates"][<step id>]``. Raises one
         ``TemplateError`` naming every reference that can't resolve."""
-        resolved = copy.deepcopy(dict(self.run_fields(context) if fields is None else fields))
+        resolved = copy.deepcopy(self.run_fields(context))
         if read := resolve_fields(self, resolved, os.environ):
             context.metadata.setdefault("templates", {})[self.id] = read
         return resolved

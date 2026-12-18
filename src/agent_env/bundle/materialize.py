@@ -41,7 +41,7 @@ from agent_env.task.task import Task
 from agent_env.task_step.preflight import pinned
 from agent_env.task_step.registry import get_task_step_registry
 from agent_env.task_step.task_step import TaskStep
-from agent_env.task_step.templates import template_problems
+from agent_env.task_step.templates import step_problems
 from agent_env.utils.docker.build import DockerBuildError
 
 from ._fs import with_article
@@ -529,8 +529,7 @@ def _preflight(plan: Plan, write: Write, task: Task, unwritten: set[tuple[str, s
         if overrides:
             config = {**config, **overrides}
             step = build_step(config)
-        problems.extend(template_problems(step))
-        problems.extend(step.config_problems())
+        problems.extend(step_problems(step))
         reads = _reads(config)
         if any(id in outputs for _, id in reads):
             continue
