@@ -1198,7 +1198,7 @@ def test_the_website_browser_reaches_only_the_gateway_and_the_sites_and_no_datab
     sites = ["website-network"] if browsing else []
     mcp_servers = [MCPServerConfig(image="mcp-slack", environment_name="slack"),
                    MCPServerConfig(image="browser", environment_name="website-browser",
-                                   **({"networks": ("website-network",)} if browsing else {}))]
+                                   browser=browsing)]
     website_configs = [WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop"),
                        WebsiteConfig(backend_image="notes-be", frontend_image=None, environment_name="notes")]
     provider = EnvironmentGatewayProvider()
@@ -1528,7 +1528,7 @@ async def test_deploy_via_vm_adds_the_website_browser_and_prepares_schemas_witho
     assert set(names) == {"slack", "shop"}
     assert compose.call_args.kwargs["mcp_server_name"] == "crm"
     browser = next(s for s in compose.call_args.kwargs["mcp_servers"] if s.environment_name == browser_name)
-    assert browser == MCPServerConfig(image=browser.image, environment_name=browser_name, networks=("website-network",))
+    assert browser == MCPServerConfig(image=browser.image, environment_name=browser_name, browser=True)
 
 
 @pytest.mark.asyncio

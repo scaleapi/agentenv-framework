@@ -29,6 +29,7 @@ from agent_env.env.envs.service_db import (
     PGWEB_SERVICE_NAME,
     SERVICE_DB_PORT,
 )
+from agent_env.env.topology import ENV_NETWORK
 from agent_env.providers.env_state.env_state_provider import (
     DatabaseStateProvider,
     DEFAULT_STATE_TTL_SECONDS,
@@ -224,6 +225,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
         environment_names: list[str],
         *,
         instance: EnvStateInstance | None = None,
+        networks: tuple[str, ...] = (ENV_NETWORK,),
     ) -> list[str]:
         """The readiness service for local Postgres IS the servicedb container itself (its own
         ``pg_isready`` healthcheck). ``environment_names`` are the MCP services hosted here (one schema
@@ -244,7 +246,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
             "    volumes:",
             f"      - ./init-schemas.sql:{INIT_SCRIPT_MOUNT_PATH}",
             "    networks:",
-            "      - env-network",
+            *(f"      - {network}" for network in networks),
             "",
         ]
 
@@ -254,6 +256,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
         *,
         host_port: Optional[Callable[[int], int]] = None,
         host_ips: tuple[str, ...] = (),
+        networks: tuple[str, ...] = (ENV_NETWORK,),
     ) -> list[str]:
         """The pgweb + db-mcp direct-SQL browse UIs (VM/compose path), each gated on the
         servicedb's health. Beyond the mandatory readiness service. Neither publishes a port: only the gateway reaches
@@ -275,7 +278,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
                 # session and 500'd the changelog export on Save & Next).
                 "      - PGWEB_LOCK_SESSION=true",
                 "    networks:",
-                "      - env-network",
+                *(f"      - {network}" for network in networks),
                 "",
             ])
         if cfg.db_mcp_image:
@@ -290,7 +293,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
                 f"      - DATABASE_URI={self._pg_url(DATABASE_SERVICE_NAME, scheme='postgresql')}",
                 "    command: --transport=streamable-http --streamable-http-host=0.0.0.0 --access-mode=unrestricted",
                 "    networks:",
-                "      - env-network",
+                *(f"      - {network}" for network in networks),
                 "",
             ])
         return lines

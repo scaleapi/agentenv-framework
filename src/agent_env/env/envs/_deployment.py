@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Optional
 
 import httpx
 from agentenv_protocol import DATA_OBJECTS_EXTENSION_URI, METHOD_ADD, METHOD_RESET, RPC_PATH, FilePart, client as protocol_v1
-from agent_env.env import legacy_protocol
+from agent_env.env import legacy_protocol, topology as env_topology
 from agent_env.env.env import DeployedSandboxEnv, gateway_url_of
 from agent_env.env.gateway.constants import DATA_PLANE_LOAD_TIMEOUT_S
 from agent_env.env.store import register_env_instance
@@ -354,6 +354,9 @@ def deploy_refusal(env: Env, provider: EnvironmentProvider | type[EnvironmentPro
                               mcp_names=[child.environment_name for child in getattr(env, "mcp_server_envs", ())],
                               website_names=[child.environment_name for child in getattr(env, "website_envs", ())],
                               computer_names=[child.environment_name for child in getattr(env, "computer_envs", ())])
+    if (reason is None and not env_topology.is_default(getattr(env, "topology", None))
+            and not getattr(provider_class, "supports_topology", False)):
+        reason = "can't keep an env's containers to the segments its topology names"
     if reason is not None:
         return f"env '{env.id}' has env_provider_type '{env.env_provider_type}', which {reason}"
     return option_refusal(env, provider, options)
