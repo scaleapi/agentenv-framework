@@ -1,16 +1,18 @@
 """start_computer_recording and end_computer_recording against a deployed env standing in for a driver: the grant
 it's handed, the artifact its uploaded segments and manifest become, what's registered when the driver forgot the
-recording, and what a run left open registered at teardown from its namespace, with the manifest its env uploaded
-ending it."""
+recording, what a run left open registered at teardown from its namespace, with the manifest its env uploaded
+ending it, and a long recording registered off the event loop."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
 from agentenv_protocol.computer.card import COMPUTER_RECORDING
 
 from agent_env.artifact import Artifact
+from agent_env.artifact.store import get_artifact_store
 from agent_env.config import set_object_store
 from agent_env.store.base import GrantUnavailableError
 from agent_env.task_step.context import TaskStepContext
@@ -22,6 +24,7 @@ from agent_env.task_step.task_steps.computer_recording import (
 )
 from agent_env.task_step.task_steps.reset_env import ResetEnvTaskStep
 from tst.util.granting_object_store import GrantingObjectStore
+from tst.util.loop_turns import LoopTurns
 
 _CARD = {"name": "desktop", "capabilities": {"extensions": [{"uri": COMPUTER_RECORDING, "params": {
     "max_duration_s": 3600, "max_segment_s": 300, "max_concurrent": 2,
@@ -400,3 +403,53 @@ async def test_a_recordings_entry_says_whether_its_video_was_drawn_on_as_its_dri
     context = await _end().execute(await _start().execute(_context(computer)))
 
     assert context.metadata[RECORDINGS_KEY]["desk"]["annotated"] is annotated
+
+
+#: A long run's segments: registering 120 on the loop held every other step of a run for 11 s.
+_LONG = 120
+
+
+def _held_writes(monkeypatch) -> LoopTurns:
+    documents, turns = get_artifact_store(), LoopTurns()
+    monkeypatch.setattr(documents, "put_document", turns.hold(documents.put_document))
+    return turns
+
+
+def _ends_long(store, computer: _Computer) -> None:
+    """Have ``computer``'s recording end with ``_LONG`` segments, all uploaded; its start and end upload two."""
+    segments = [{"index": i, "path": f"rec-1/{i:04d}.mp4", "uploaded": True} for i in range(_LONG)]
+    for segment in segments[2:]:
+        store.put(f"{computer.root}/{segment['path']}", b"mp4", content_type="video/mp4")
+    computer.manifest = {"segments": segments}
+
+
+@pytest.mark.asyncio
+async def test_a_long_recording_is_registered_off_the_event_loop_so_the_runs_other_steps_go_on(store, monkeypatch):
+    turns, computer = _held_writes(monkeypatch), _Computer(store)
+    context = await _start().execute(_context(computer))
+    _ends_long(store, computer)
+
+    entry = (await turns.watch(_end().execute(context))).metadata[RECORDINGS_KEY]["desk"]
+
+    assert (turns.stalled, entry["state"], entry["segments"], entry["missing_segments"]) == (0, "ended", _LONG, 0)
+    assert len(Artifact.get(entry["artifact"]["id"]).file_artifact_ids) == _LONG + 1 and turns.writes > _LONG
+
+
+@pytest.mark.asyncio
+async def test_an_end_cancelled_while_it_registers_finishes_registering_first_so_teardown_wont_register_it_again(
+        store, monkeypatch):
+    turns, computer = _held_writes(monkeypatch), _Computer(store)
+    context = await _start().execute(_context(computer))
+    _ends_long(store, computer)
+
+    ending = asyncio.ensure_future(_end().execute(context))
+    turning = asyncio.ensure_future(turns.turning(ending))
+    assert await asyncio.to_thread(turns.writing.wait, 5)
+    ending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await ending
+    await turning
+    entry = context.metadata[RECORDINGS_KEY]["desk"]
+
+    assert (turns.stalled, entry["state"], entry["segments"]) == (0, "ended", _LONG)
+    assert len(Artifact.get(entry["artifact"]["id"]).file_artifact_ids) == _LONG + 1
