@@ -116,6 +116,8 @@ def _split(text: str, lengths: Any) -> Optional[list[str]]:
     if not isinstance(lengths, list) or not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0
                                                 for n in lengths):
         return None
+    if sum(lengths) + max(len(lengths) - 1, 0) != len(text):
+        return None
     texts, at = [], 0
     for length in lengths:
         texts.append(text[at:at + length])

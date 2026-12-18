@@ -87,7 +87,8 @@ def test_a_turn_the_timeline_doesn_t_give_stays_cut_with_the_reason():
         index: WholePrompt(reason="the run's timeline wasn't stored") for index in range(3)}
 
 
-@pytest.mark.parametrize("change", ["other_text", "lengths_off", "lengths_short", "lengths_not_ints", "no_lengths"])
+@pytest.mark.parametrize("change", ["other_text", "lengths_off", "lengths_short", "lengths_past_the_text",
+                                    "lengths_not_ints", "no_lengths"])
 def test_an_event_whose_text_doesn_t_match_what_the_step_kept_leaves_its_turn_cut(change):
     turn = [_text("a" * 5_000), _text("tail")]
     kept, timeline = _run([turn])
@@ -98,6 +99,8 @@ def test_an_event_whose_text_doesn_t_match_what_the_step_kept_leaves_its_turn_cu
         event["text_lengths"] = [4_999, 5]
     elif change == "lengths_short":
         event["text_lengths"] = [5_000]
+    elif change == "lengths_past_the_text":
+        event["text_lengths"] = [5_000, 99]
     elif change == "lengths_not_ints":
         event["text_lengths"] = "5000,4"
     else:
