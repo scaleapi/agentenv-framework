@@ -1,8 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   FlaskConical,
-  Download,
   ChevronDown,
 } from 'lucide-react';
 import {
@@ -10,8 +9,9 @@ import {
   apiFetch,
   MetadataTable,
   formatCellValue,
-  objectContentUrl,
 } from './shared';
+import { UniverseFilesView } from './universe-files-view';
+import { universeFiles } from '../lib/universe-files';
 import { isEnvironmentUniverseType } from '../lib/universe-types';
 import { safeHref } from '../lib/safe-url';
 
@@ -78,13 +78,10 @@ export function UniverseDetailPage({
     service_name: string;
     version?: number;
   }[];
-  const files = (artifact?.files ?? []) as {
-    filename: string;
-    artifact_id: string;
-    version?: number;
-    content_type?: string;
-    object_url?: string;
-  }[];
+  const universeFileList = useMemo(
+    () => (artifact ? universeFiles(artifact) : []),
+    [artifact],
+  );
   const metadataRefs = (artifact?.metadata_refs ?? null) as Record<
     string,
     { id: string; version: number }
@@ -218,42 +215,11 @@ export function UniverseDetailPage({
             </div>
           ) : null}
 
-          {files.length > 0 && (
-            <div className="mb-6">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">
-                Files ({files.length})
-              </h3>
-              <div className="flex flex-col gap-1.5 max-w-3xl">
-                {files.map(f => (
-                  <div
-                    key={f.filename}
-                    className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg bg-[var(--secondary)]"
-                  >
-                    <div className="flex flex-col min-w-0">
-                      <span className="font-mono text-sm text-[var(--foreground)] truncate">
-                        {f.filename}
-                      </span>
-                      <span className="text-[var(--muted-foreground)] font-mono text-xs truncate">
-                        {f.artifact_id}
-                        {f.version != null ? ` v${f.version}` : ''}
-                        {f.content_type ? ` · ${f.content_type}` : ''}
-                      </span>
-                    </div>
-                    {f.object_url && (
-                      <a
-                        href={objectContentUrl(f.object_url)}
-                        download={f.filename}
-                        className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--accent)] transition-colors"
-                        title={`Download ${f.filename}`}
-                      >
-                        <Download size={12} />
-                        Download
-                      </a>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
+          {universeFileList.length > 0 && (
+            <UniverseFilesView
+              key={`${universeId}@${String(currentVersion)}`}
+              files={universeFileList}
+            />
           )}
 
           {artifactType === 'coding_task_harbor' && (
