@@ -1,7 +1,3 @@
-"""A multi env declares which of its gateway's containers reach which, as named segments: it keeps the topology through
-a save and an env.toml, refuses one that names what it doesn't hold, and deploys it only through a provider that can
-keep it. An MCP server env and a website env take no topology."""
-
 from __future__ import annotations
 
 from unittest.mock import MagicMock, patch

@@ -927,7 +927,7 @@ def test_a_lone_website_with_a_browser_computer_as_the_runs_browser_is_refused_n
 def test_a_browser_mcp_server_joins_the_gateways_mcp_servers_on_the_sites_network():
     servers, images = env_gateway_provider._with_browser([], [], _playwright())
     assert servers == [MCPServerConfig(image="registry.example/playwright-image:v1", environment_name="playwright-mcp",
-                                       browser=True)]
+                                       is_website_browser=True)]
     assert [image.id for image in images] == ["playwright-image"]
 
 

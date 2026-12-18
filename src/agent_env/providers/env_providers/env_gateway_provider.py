@@ -110,8 +110,6 @@ logger = logging.getLogger(__name__)
 
 _TRAJECTORY_READ_ATTEMPTS = 3
 
-# The networks of the two built-in segments (``agent_env.env.topology``): the one the env's services share with its
-# database, and the one the website browser shares with the gateway and the sites.
 _ENV_NETWORK = env_topology.ENV_NETWORK
 _SITES_NETWORK = env_topology.SITES_NETWORK
 # A gateway deploy's website browser when its caller names none: the run's, for one with websites.
@@ -143,8 +141,7 @@ class MCPServerConfig:
     extra_env_vars: dict[str, str] | None = None
     settings: dict = field(default_factory=dict)
     secret_settings: tuple[str, ...] = ()
-    # The deploy's website browser, which its topology places as ``@browser`` rather than among ``@servers``.
-    browser: bool = False
+    is_website_browser: bool = False
 
 
 @dataclass
@@ -244,7 +241,6 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
     type = "gateway"
     record_class = DeployedGatewayEnv
     supports_topology = True
-    # The segments the env it deploys declares (``agent_env.env.topology``); None places it as the built-ins do.
     _topology: dict | None = None
 
     @staticmethod
@@ -344,16 +340,15 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         and the state provider's ``prepare``."""
         placement = self._placement(mcp_servers, website_configs)
         return list(dict.fromkeys(
-            [s.environment_name for s in mcp_servers if placement.server_database(s.environment_name)]
-            + [wc.environment_name for wc in (website_configs or []) if placement.site_database(wc.environment_name)]
+            [s.environment_name for s in mcp_servers if placement.server_gets_schema(s.environment_name)]
+            + [wc.environment_name for wc in (website_configs or []) if placement.site_gets_schema(wc.environment_name)]
         ))
 
     def _placement(self, mcp_servers: list[MCPServerConfig], website_configs: list[WebsiteConfig] | None = None,
                    sidecars: list[SidecarConfig] | None = None, *, db_containers: bool = True) -> env_topology.Placement:
-        """Where the deploy's topology puts these containers: the networks each joins, and which get a schema."""
-        browser = next((s.environment_name for s in mcp_servers if s.browser), None)
+        browser = next((s.environment_name for s in mcp_servers if s.is_website_browser), None)
         stack = env_topology.Stack(
-            servers=tuple(s.environment_name for s in mcp_servers if not s.browser),
+            servers=tuple(s.environment_name for s in mcp_servers if not s.is_website_browser),
             sites=tuple(env_topology.Site(
                 name=wc.environment_name, backend=f"{wc.environment_name}-{AGENT_ENV_WEBSITE_BACKEND_SUFFIX}",
                 frontend=f"{wc.environment_name}-{AGENT_ENV_WEBSITE_FRONTEND_SUFFIX}" if wc.frontend_image else None,
@@ -516,7 +511,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 f"  {server.environment_name}:",
                 f"    image: {server.image}",
             ])
-            uses_database = placement.server_database(server.environment_name)
+            uses_database = placement.server_gets_schema(server.environment_name)
             dep_lines = list(store_dep_lines) if uses_database else []
             if server.environment_name in website_backend_servers:
                 dep_lines += [
@@ -647,9 +642,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 f"  {backend_name}:",
                 f"    image: {wc.backend_image}",
             ])
-            # A site that shares a segment with the state store depends on its readiness service and gets its schema.
             database_lines = []
-            if placement.site_database(wc.environment_name):
+            if placement.site_gets_schema(wc.environment_name):
                 lines.append("    depends_on:")
                 lines.extend(store_dep_lines)
                 db_url = state_provider.url_for_environment(wc.environment_name, instance=state_instance)
@@ -1615,7 +1609,6 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         the sites; by default the run's (``run_website_browser``) when there are websites, which only a VM runs.
 
         ``stack_layout`` places the stack in a VM; the provider keeps it for the commands it later runs on that stack.
-        ``topology`` is the segments the env declares, which only a VM's compose stack can keep its containers to.
         """
         from agent_env.providers.env_state import LocalPostgresStateProvider, build_state_provider
 
@@ -1757,8 +1750,8 @@ class _GatewayTopology:
     mcp_server_name: str | None  # a MultiEnv's name; None draws one
     names_gateway_on_vm: bool  # a MultiEnv's record names its gateway sandbox even on a VM
     website_browser: "MCPServerEnv | None | object"  # the browser it runs among its MCP servers, or _THE_RUNS
-    segments: dict | None = None  # the topology a MultiEnv declares; None places the stack as the built-in segments do
-    browser_on_own_sandbox: bool = False  # its website browser is a computer, which no segment of the stack can hold
+    segments: dict | None = None
+    browser_on_own_sandbox: bool = False
 
 
 def website_config(env: WebsiteEnv, *, listed_by_name: bool = False) -> WebsiteConfig:
@@ -1793,12 +1786,13 @@ def _with_browser(mcp_servers: list[MCPServerConfig], images: list[DockerImageAr
                   browser: "MCPServerEnv") -> tuple[list[MCPServerConfig], list[DockerImageArtifact]]:
     """``mcp_servers`` and their ``images`` with the website browser ``browser`` among them, on the network it shares
     with the gateway and the sites."""
-    return [*mcp_servers, mcp_server_config(browser, browser=True)], [*images, browser.docker_image_artifact]
+    return [*mcp_servers, mcp_server_config(browser, is_website_browser=True)], [*images, browser.docker_image_artifact]
 
 
-def mcp_server_config(env: "MCPServerEnv", *, browser: bool = False) -> MCPServerConfig:
+def mcp_server_config(env: "MCPServerEnv", *, is_website_browser: bool = False) -> MCPServerConfig:
     return MCPServerConfig(image=env.docker_image_artifact.image_name, environment_name=env.environment_name,
-                           settings=dict(env.settings), secret_settings=tuple(env.secret_settings), browser=browser)
+                           settings=dict(env.settings), secret_settings=tuple(env.secret_settings),
+                           is_website_browser=is_website_browser)
 
 
 def _gateway_topology(env: Env) -> _GatewayTopology:
@@ -1834,9 +1828,6 @@ def _gateway_topology(env: Env) -> _GatewayTopology:
 
 
 def _segment_problems(topology: _GatewayTopology) -> list[str]:
-    """Why the segments a gateway deploy's env declares can't place the stack the deploy runs, checked before any
-    sandbox: a name that is none of its servers, its sites or its in-stack website browser, or ``@browser`` when the
-    browser runs on a sandbox of its own."""
     if env_topology.is_default(topology.segments):
         return []
     browser = topology.website_browser

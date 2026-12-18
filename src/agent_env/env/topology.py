@@ -1,9 +1,5 @@
-"""Which of a gateway stack's nodes reach which: the named segments an env declares, and the networks they become.
-
-A segment is a named group of the stack's nodes that all reach each other; the gateway is in every one. It becomes one
-Docker network, which is itself a symmetric group, so a segment says exactly what its network does. An env that declares
-none gets the two built-in segments, ``env`` and ``sites``, which place every container where it has always been.
-"""
+"""Named segments of a gateway stack: each is a group of nodes that all reach each other, with the gateway in every
+one, and becomes one Docker network. An env that names none gets the built-in ``env`` and ``sites`` segments."""
 
 from __future__ import annotations
 
@@ -13,7 +9,6 @@ from typing import Any
 
 ENV_SEGMENT = "env"
 SITES_SEGMENT = "sites"
-# The network the env's services share, and the one the website browser shares with the gateway and the sites.
 ENV_NETWORK = "env-network"
 SITES_NETWORK = "website-network"
 DB_LINK_NETWORK = "servicedb-link"
@@ -25,7 +20,6 @@ BROWSER = "@browser"
 SIDECARS = "@sidecars"
 GROUPS = (SERVERS, SITES, DB, BROWSER, SIDECARS)
 
-# What a segment an env doesn't name holds. The browser's exists only in a stack that runs one.
 DEFAULT_SEGMENTS: dict[str, tuple[str, ...]] = {ENV_SEGMENT: (SERVERS, SITES, DB, SIDECARS),
                                                 SITES_SEGMENT: (BROWSER, SITES)}
 _BUILTIN_NETWORKS = {ENV_SEGMENT: ENV_NETWORK, SITES_SEGMENT: SITES_NETWORK}
@@ -36,8 +30,7 @@ _BROWSER_ID, _DB_ID = "browser", "db"
 
 @dataclass(frozen=True)
 class Site:
-    """A website as the stack runs it: its backend's service, and its frontend's when it has one. A ``live`` site
-    serves no pages in the stack, so it has no front door."""
+    """A ``live`` site serves no pages in the stack, so it has no front door."""
 
     name: str
     backend: str
@@ -66,12 +59,9 @@ class Stack:
 
 @dataclass(frozen=True)
 class Network:
-    """One network of a placed stack: the services on it beside the gateway, and whether the state store is."""
-
     name: str
     services: tuple[str, ...]
     holds_db: bool = False
-    segment: str | None = None  # the segment it realizes; None for one the placement adds itself
 
 
 @dataclass(frozen=True)
@@ -85,36 +75,29 @@ class Placement:
 
     @property
     def names(self) -> tuple[str, ...]:
-        """Every network, all of which the gateway joins."""
         return tuple(network.name for network in self.networks)
 
     def of(self, service: str) -> tuple[str, ...]:
-        """The networks ``service`` joins."""
         return tuple(network.name for network in self.networks if service in network.services)
 
     @property
     def db_networks(self) -> tuple[str, ...]:
-        """The networks the state store's containers join."""
         return tuple(network.name for network in self.networks if network.holds_db)
 
-    def server_database(self, name: str) -> bool:
-        """Whether the MCP server ``name`` shares a segment with the state store, and so gets a schema there."""
+    def server_gets_schema(self, name: str) -> bool:
         return _SERVER + name in self.database
 
-    def site_database(self, name: str) -> bool:
-        """Whether the website ``name`` shares a segment with the state store, and so gets a schema there."""
+    def site_gets_schema(self, name: str) -> bool:
         return _SITE + name in self.database
 
 
 def is_default(topology: Any) -> bool:
-    """Whether ``topology`` names no segment, and so places a stack as one with none does."""
     if not topology:
         return True
     return isinstance(topology, dict) and set(topology) <= {"segments"} and not topology["segments"]
 
 
 def shape_problems(topology: Any) -> list[str]:
-    """Why ``topology`` can't be an env's: it is a table whose ``segments`` names each segment's entries."""
     if topology is None:
         return []
     if not isinstance(topology, dict):
@@ -141,8 +124,6 @@ def shape_problems(topology: Any) -> list[str]:
 
 
 def problems(topology: Any, *, servers: list[str], sites: list[str], browser: str | None = None) -> list[str]:
-    """Why ``topology`` can't place an env with these ``servers`` and ``sites``, and this in-stack ``browser`` when it
-    names one: its shape, and every name against them."""
     found = shape_problems(topology)
     if found or is_default(topology):
         return found
@@ -153,14 +134,9 @@ def problems(topology: Any, *, servers: list[str], sites: list[str], browser: st
 
 
 def realize(topology: Any, stack: Stack) -> Placement:
-    """``stack`` placed as ``topology`` says. A segment the topology names replaces the built-in of that name, a
-    built-in it doesn't name keeps its members, and any other name adds a segment.
-
-    A segment's network holds each server, sidecar and browser in it. A site in it puts its front door there, and its
-    backend too when the segment holds the state store, whose client the backend is. Two networks are added beyond the
-    segments: one for a site whose frontend would otherwise not reach its backend, and one for each container left on
-    none, which then reaches the gateway alone.
-    """
+    """``stack`` placed as ``topology`` says: a named segment replaces the built-in of that name, an unnamed built-in
+    keeps its members, and any other name adds a segment. A site's backend joins only a segment that holds the state
+    store; a frontend cut off from its backend, and a container in no segment, each get a network of their own."""
     if found := shape_problems(topology):
         raise ValueError(f"Can't place the stack: {'; '.join(found)}")
     named = {} if is_default(topology) else dict(topology["segments"])
@@ -181,7 +157,7 @@ def realize(topology: Any, stack: Stack) -> Placement:
             database |= {node for node in ids if node.startswith((_SERVER, _SITE))}
         if services or (holds_db and stack.db_containers):
             networks.append(Network(name=_BUILTIN_NETWORKS.get(segment, f"{segment}-segment"), services=services,
-                                    holds_db=holds_db, segment=segment))
+                                    holds_db=holds_db))
         elif segment in named:
             warnings.append(f"segment {segment} holds nothing the stack runs, so it makes no network")
     if found:
@@ -213,8 +189,6 @@ def realize(topology: Any, stack: Stack) -> Placement:
 
 
 def _resolve(segment: str, entries: list[str], stack: Stack) -> tuple[set[str], list[str]]:
-    """The nodes ``entries`` name in ``stack``, and why any of them can't. Every entry after a minus is left out,
-    wherever it stands in the list."""
     added: set[str] = set()
     removed: set[str] = set()
     found: list[str] = []
@@ -228,7 +202,6 @@ def _resolve(segment: str, entries: list[str], stack: Stack) -> tuple[set[str], 
 
 
 def _nodes(name: str, stack: Stack) -> tuple[set[str], str | None]:
-    """The nodes ``name`` is: a group's, or the server, site or browser of that name."""
     servers = {_SERVER + server for server in stack.servers}
     sites = {_SITE + site.name for site in stack.sites}
     if name in GROUPS:
@@ -249,7 +222,6 @@ def _nodes(name: str, stack: Stack) -> tuple[set[str], str | None]:
 
 
 def _services(ids: set[str], stack: Stack, holds_db: bool) -> tuple[str, ...]:
-    """The services of the nodes ``ids`` that join their segment's network, in the stack's order."""
     services = [server for server in stack.servers if _SERVER + server in ids]
     if _BROWSER_ID in ids and stack.browser:
         services.append(stack.browser)

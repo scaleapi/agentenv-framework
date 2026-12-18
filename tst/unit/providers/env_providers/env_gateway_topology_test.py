@@ -1,7 +1,3 @@
-"""A gateway deploy keeps its containers to the segments its env's topology names: the compose file puts each on its
-segments' networks and the gateway on them all, hands the database only to what shares a segment with it, and a deploy
-that runs each container on a sandbox of its own refuses a topology it can't keep."""
-
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +27,7 @@ def _compose(topology: dict | None, *, sites: bool = False, browser: bool = Fals
     provider._topology = topology
     servers = [MCPServerConfig(image=f"mcp-{name}", environment_name=name) for name in ("slack", "github", "shell")]
     if browser:
-        servers.append(MCPServerConfig(image="browser", environment_name="playwright-mcp", browser=True))
+        servers.append(MCPServerConfig(image="browser", environment_name="playwright-mcp", is_website_browser=True))
     websites = [WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop")] if sites else None
     return yaml.safe_load(provider.create_docker_compose(
         mcp_servers=servers, website_configs=websites,
@@ -59,7 +55,7 @@ def test_a_server_off_the_databases_segment_gets_no_database():
     services = _compose(ISOLATED)["services"]
     assert "DATABASE_URL" not in _environment(services["shell"]) and "depends_on" not in services["shell"]
     assert "DATABASE_URL" in _environment(services["github"])
-    assert "shell" in services["gateway"]["depends_on"]  # the gateway still fronts it
+    assert "shell" in services["gateway"]["depends_on"]
 
 
 def test_the_database_joins_every_segment_that_names_it():

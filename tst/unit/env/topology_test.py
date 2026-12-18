@@ -1,6 +1,3 @@
-"""An env's topology names segments of its gateway's containers, and each becomes one network: with none named, every
-container sits where it always has; a named one isolates what it holds, and decides who gets the database."""
-
 from __future__ import annotations
 
 import pytest
@@ -32,8 +29,8 @@ def test_no_topology_places_a_stack_on_the_env_network_and_the_browsers():
     }
     assert placement.db_networks == ("env-network",)
     assert placement.of("shop-website-frontend") == ("env-network", "website-network")
-    assert all(placement.server_database(name) for name in STACK.servers)
-    assert all(placement.site_database(site.name) for site in STACK.sites)
+    assert all(placement.server_gets_schema(name) for name in STACK.servers)
+    assert all(placement.site_gets_schema(site.name) for site in STACK.sites)
     assert not placement.warnings
 
 
@@ -52,7 +49,7 @@ def test_a_segment_isolates_a_server_with_the_one_it_names():
     assert placement.of("shell") == ("dev-segment",)
     assert placement.of("github") == ("env-network", "dev-segment")
     assert placement.of("slack") == ("env-network",)
-    assert not placement.server_database("shell") and placement.server_database("github")
+    assert not placement.server_gets_schema("shell") and placement.server_gets_schema("github")
     assert placement.names == ("env-network", "website-network", "dev-segment")
 
 
@@ -78,19 +75,19 @@ def test_a_site_off_the_databases_segment_keeps_its_frontend_reaching_its_backen
     placement = realize(_segments(env=["@servers", "@db"]), Stack(servers=("slack",), sites=(SHOP,)))
     assert _members(placement) == {"env-network": ("slack",),
                                    "shop-site": ("shop-website-frontend", "shop-website-backend")}
-    assert not placement.site_database("shop")
+    assert not placement.site_gets_schema("shop")
     assert "site shop shares no segment with @db, so its backend gets no database" in placement.warnings
 
 
 def test_a_database_in_no_segment_keeps_a_network_with_the_gateway():
     placement = realize(_segments(env=["@servers"]), Stack(servers=("slack",)))
-    assert placement.db_networks == ("servicedb-link",) and not placement.server_database("slack")
+    assert placement.db_networks == ("servicedb-link",) and not placement.server_gets_schema("slack")
     assert realize(_segments(env=["@servers"]), Stack(servers=("slack",), db_containers=False)).db_networks == ()
 
 
 def test_an_external_store_still_serves_only_the_nodes_that_share_a_segment_with_it():
     placement = realize(_segments(env=["@servers", "-shell", "@db"]), Stack(servers=("slack", "shell"), db_containers=False))
-    assert placement.server_database("slack") and not placement.server_database("shell")
+    assert placement.server_gets_schema("slack") and not placement.server_gets_schema("shell")
 
 
 def test_a_browser_that_shares_no_segment_with_a_site_is_warned_of():
