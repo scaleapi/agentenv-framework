@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import inspect
 import json
 import math
 import logging
@@ -363,6 +362,19 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         )
         return env_topology.realize(self._topology, stack)
 
+    def _placed_store(self, mcp_servers, website_configs, sidecars, state_provider, state_instance, *,
+                      host_port=None, host_ips=None) -> tuple[list[str], env_topology.Placement]:
+        """The state store's compose lines on the networks the deploy's topology gives it, and that placement. The
+        store is handed ``networks`` only when they aren't the env's network alone, so one written before segments
+        still renders for an env that sets none."""
+        names = self._all_environments(mcp_servers, website_configs)
+        lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port, host_ips=host_ips)
+        placement = self._placement(mcp_servers, website_configs, sidecars, db_containers=bool(lines))
+        if placement.db_networks != (_ENV_NETWORK,) and lines:
+            lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port,
+                                                             host_ips=host_ips, networks=placement.db_networks)
+        return lines, placement
+
     def create_docker_compose(
         self,
         mcp_servers: list[MCPServerConfig],
@@ -490,20 +502,10 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             raise ValueError(f"Can't render the gateway's docker-compose.yml: {'; '.join(problems)}")
         lines = ["services:"]
 
-        # MCP servers and website backends are both DB clients (one schema each).
-        environment_names = self._all_environments(mcp_servers, website_configs)
-
-        store_lines = state_provider.render_compose_containers(
-            environment_names, instance=state_instance, host_port=host_port, host_ips=host_ips
-        )
-        placement = self._placement(mcp_servers, website_configs, sidecars, db_containers=bool(store_lines))
+        store_lines, placement = self._placed_store(mcp_servers, website_configs, sidecars, state_provider,
+                                                    state_instance, host_port=host_port, host_ips=host_ips)
         for warning in placement.warnings:
             logger.warning("topology: %s", warning)
-        if placement.db_networks != (_ENV_NETWORK,) and store_lines:
-            store_lines = state_provider.render_compose_containers(
-                environment_names, instance=state_instance, host_port=host_port, host_ips=host_ips,
-                networks=placement.db_networks,
-            )
         lines.extend(store_lines)
         store_dep_lines = state_provider.docker_service_dependency()
 
@@ -748,9 +750,12 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                         or _segment_problems(topology)):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
         segments = not env_topology.is_default(topology.segments)
-        if segments and (problem := self.sandbox_problem(sandbox_provider, websites=bool(topology.website_configs),
-                                                         segments=True)):
-            raise ValueError(f"Can't deploy a gateway on {type(sandbox_provider).__name__}, which {problem}")
+        if segments:
+            refused = [(link, problem) for link in sandbox_provider.links
+                       if (problem := self.sandbox_problem(link, websites=bool(topology.website_configs), segments=True))]
+            if len(refused) == len(sandbox_provider.links):
+                link, problem = refused[0]
+                raise ValueError(f"Can't deploy a gateway on {type(link).__name__}, which {problem}")
         state_instance = await acquire_state_for_deploy(
             env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id, env_state_instance_id=env_state_instance_id,
         )
@@ -1621,7 +1626,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
         ``stack_layout`` places the stack in a VM; the provider keeps it for the commands it later runs on that stack.
         """
-        from agent_env.providers.env_state import LocalPostgresStateProvider, build_state_provider
+        from agent_env.providers.env_state import LOCAL_POSTGRES_STATE_TYPE, LocalPostgresStateProvider, build_state_provider
 
         if stack_layout.is_slot and (existing_sandbox is None or not existing_sandbox.walls_verified):
             raise ValueError(f"Can't deploy into slot {stack_layout.compose_project}: a slot needs an existing sandbox "
@@ -1635,8 +1640,14 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             if state_instance is not None
             else LocalPostgresStateProvider()
         )
-        if not env_topology.is_default(topology) and (problem := _store_segment_problem(self._state_provider)):
-            raise ValueError(f"Can't deploy a gateway: {problem}")
+        if not env_topology.is_default(topology) and state_instance is not None \
+                and state_instance.state_type != LOCAL_POSTGRES_STATE_TYPE:
+            # A plugin's store is rendered once before any sandbox: one that can't take the segments' networks fails here.
+            try:
+                self._placed_store(mcp_servers, website_configs, sidecars, self._state_provider, state_instance)
+            except TypeError as e:
+                raise ValueError(f"Can't deploy a gateway: its state store {type(self._state_provider).__name__} can't "
+                                 f"place its containers in the segments the env's topology sets ({e})") from e
         deploy_kwargs = {"attribution": dict(attribution or {})}
         if not self.in_vm(sandbox_provider):
             if problem := self.sandbox_problem(sandbox_provider, websites=bool(website_configs),
@@ -1835,15 +1846,6 @@ def _gateway_topology(env: Env) -> _GatewayTopology:
         segments=env.topology if is_multi else None,
         browser_on_own_sandbox=by_name,
     )
-
-
-def _store_segment_problem(state_provider: "DatabaseStateProvider") -> str | None:
-    """Why ``state_provider`` can't place its containers as an env's segments say: its ``render_compose_containers``
-    predates ``networks``."""
-    if "networks" in inspect.signature(state_provider.render_compose_containers).parameters:
-        return None
-    return (f"its state store {type(state_provider).__name__} takes no networks in render_compose_containers, so it "
-            "can't place its containers in the segments the env's topology sets")
 
 
 def _segment_problems(topology: _GatewayTopology) -> list[str]:
