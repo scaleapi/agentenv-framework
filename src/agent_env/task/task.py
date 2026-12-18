@@ -41,6 +41,7 @@ from agent_env.task_step.context import (
 from agent_env.task_step.context_ops import ContextUpdateOps, build_context_update_ops
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.usage import STEP_USAGE_KEY
+from agent_env.task_step.runtime_limit import RuntimeLimitExceeded
 
 if TYPE_CHECKING:
     from agent_env.task.store import TaskInstance, TaskQuery
@@ -859,7 +860,7 @@ class Task:
                         continue
                     retry_cfg = _own_retry(step_obj) or implied.get(step_obj.id)
                     if (retry_cfg is not None and retry_counts.get(step_id, 0) < retry_cfg.max_retries
-                            and not isinstance(exc, VerifierNotPassingError)):
+                            and not isinstance(exc, (VerifierNotPassingError, RuntimeLimitExceeded))):
                         retryable.append((step_obj, retry_cfg, exc))
                         continue
                     if not getattr(step_obj, "fail_task_on_error", True):

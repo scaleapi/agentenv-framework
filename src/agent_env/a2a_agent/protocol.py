@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+from asyncio import CancelledError
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Any, Optional
@@ -172,6 +173,7 @@ async def poll_a2a_task(
     poll_interval_seconds: int = 10,
     *,
     sandbox_id: Optional[str] = None,
+    cancel_on_cancel: bool = False,
 ) -> dict:
     """POST /a2a tasks/get until the task reaches a terminal state, and return it. ``wake_poll(task_id)`` has it ask
     at once rather than at its next interval.
@@ -183,6 +185,10 @@ async def poll_a2a_task(
     woken = _polls.setdefault(task_id, asyncio.Event())
     try:
         return await _poll(a2a_url, task_id, timeout_seconds, poll_interval_seconds, sandbox_id, woken)
+    except CancelledError:
+        if cancel_on_cancel:
+            await cancel_a2a_task(a2a_url, task_id)
+        raise
     finally:
         if _polls.get(task_id) is woken:
             del _polls[task_id]
