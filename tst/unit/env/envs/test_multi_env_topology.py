@@ -65,7 +65,7 @@ def test_only_a_provider_that_keeps_a_topology_deploys_an_env_that_names_one():
     env = _multi(ISOLATED)
     assert deploy_refusal(env, EnvironmentGatewayProvider, {}) is None
     assert deploy_refusal(_multi(), Pods, {}) is None
-    assert "can't keep an env's containers to the segments its topology names" in deploy_refusal(env, Pods, {})
+    assert "doesn't support the segments the env's topology sets" in deploy_refusal(env, Pods, {})
     assert not EnvironmentServerProvider.supports_topology
 
 
