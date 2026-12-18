@@ -14,17 +14,17 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from pydantic import ConfigDict, Field, model_serializer
 
 from agent_env.artifact.artifact import Artifact, _write_twin
 from agent_env.store.ids import fs_safe, image_repository, is_local_id, local_image_repository
 from agent_env.store.image_store.local_registry_image_store import LocalRegistryImageStore
-from agent_env.store.image_store.oci_registry_credentials import is_loopback_host, names_registry, registry_host_from_ref
-from agent_env.store.image_store.registry_api import pin_digest, pinned_from
+from agent_env.store.image_store.oci_registry_credentials import image_reference_problem, is_loopback_host, names_registry, registry_host_from_ref
+from agent_env.store.image_store.registry_api import NoSuchImageError, RegistryRefusedError, pin_digest, pinned_from
 from agent_env.utils.docker.context import BuildContext
-from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM, normalize_platform
+from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM, build_image, normalize_platform
 
 logger = logging.getLogger(__name__)
 
@@ -42,27 +42,17 @@ def _validate_git_name(value: str, label: str) -> str:
 
 
 
-def _git_clone_commands(owner: str, repo: str, ref: str | None, token: str | None) -> list[str]:
-    """Shell commands that clone ``owner/repo`` at ``ref`` into /tmp/repo. A token rides a
-    throwaway GIT_ASKPASS helper so it never appears on a command line, and the helper is
-    removed whether or not the clone succeeds; without a token the clone is anonymous and
-    fails fast on a private repository instead of prompting."""
+def _git_clone_command(owner: str, repo: str, ref: str | None, credentials: str | None) -> str:
+    """The command that clones ``owner/repo`` at ``ref`` into /tmp/repo, failing rather than prompting: signed in from
+    the ``credentials`` file when there is one, with git's other credential helpers off so none keeps a copy."""
     ref_flag = f"--branch {ref}" if ref else ""
-    clone_url = f"https://github.com/{owner}/{repo}.git"
-    if not token:
-        return [f"GIT_TERMINAL_PROMPT=0 git clone --depth 1 {ref_flag} {clone_url} /tmp/repo"]
-    askpass_script = (
-        '#!/bin/sh\n'
-        'case "$1" in\n'
-        '*sername*) echo x-access-token;;\n'
-        f'*) echo "{token}";;\n'
-        'esac\n'
-    )
-    return [
-        f"cat > /tmp/git-askpass.sh << 'ASKEOF'\n{askpass_script}ASKEOF",
-        "chmod +x /tmp/git-askpass.sh",
-        f"trap 'rm -f /tmp/git-askpass.sh' EXIT; GIT_ASKPASS=/tmp/git-askpass.sh git clone --depth 1 {ref_flag} {clone_url} /tmp/repo",
-    ]
+    helper = f"store --file={shlex.quote(credentials)}" if credentials else None
+    helpers = f"-c credential.helper= -c {shlex.quote(f'credential.helper={helper}')} " if helper else ""
+    return f"GIT_TERMINAL_PROMPT=0 git {helpers}clone --depth 1 {ref_flag} https://github.com/{owner}/{repo}.git /tmp/repo"
+
+
+def _github_credentials(token: str) -> bytes:
+    return f"https://x-access-token:{quote(token, safe='')}@github.com\n".encode()
 
 # How much of a build context's source digest its image's tag holds.
 _SOURCES_TAG_CHARS = 16
@@ -132,7 +122,7 @@ class DockerImageArtifact(Artifact):
         repository = image_repository(id)
         image_ref = image_store.image_ref(repository, f"v{version}")
         image_store.ensure_repository(repository)
-        _push_local_image(image_name, image_ref, image_store)
+        push_local_image(image_name, image_ref, image_store)
         platform = normalize_platform(platform) if platform else _image_platform(image_ref)
 
         with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
@@ -193,6 +183,8 @@ class DockerImageArtifact(Artifact):
         owner = "DockerImageArtifact.put_tar"
         if not tar_gz_object_url:
             raise ValueError(f"{owner}(): tar_gz_object_url is empty")
+        if problem := image_reference_problem(image_name):
+            raise ValueError(f"{owner}(): {problem}")
         for url in (tar_gz_object_url, build_context_object_url):
             if url:
                 get_config().check_object_url(id, url)
@@ -215,14 +207,19 @@ class DockerImageArtifact(Artifact):
                 dockerfile_path: str | None = None) -> "DockerImageArtifact":
         """Register ``image_name``, an image already in a registry, which a sandbox pulls; nothing is built, pushed or
         saved. A tag is pinned to the digest the registry serves now, as ``name:tag@sha256:...`` (``earlier_pin`` kept
-        when it pins the same ref). Given the image's build context and ``image_digest``, the tag stays the name, the
-        digest is recorded beside it, and the context is uploaded for a sandbox that can't pull the image to build it.
+        when it pins the same ref). Given the image's build context, the name is recorded without its digest, the
+        digest beside it (``image_digest``, or the one the registry pins it to), and the context is uploaded for a
+        sandbox that can't pull the image to build it.
 
         ``image_name`` must name its registry, read with the configured image store's credentials where it holds them;
-        one on this machine is refused unless ``id``'s image store is the local registry."""
+        one on this machine is refused unless ``id``'s image store is the local registry. One already pinned to a
+        digest, in a registry that refuses to serve it to a store holding no credentials for it, is recorded as given,
+        for a sandbox whose Docker is logged in to that registry to pull."""
         from agent_env.artifact.store import get_artifact_store
         from agent_env.config import get_config
 
+        if problem := image_reference_problem(image_name):
+            raise ValueError(problem)
         if not names_registry(image_name):
             raise ValueError(f"{image_name!r} doesn't name its registry; spell it out, as in "
                              f"docker.io/library/{image_name}")
@@ -231,25 +228,32 @@ class DockerImageArtifact(Artifact):
                 and not isinstance(config.get_image_store_for(id), LocalRegistryImageStore)):
             raise ValueError(f"{image_name} is in a registry on this machine, which only an image in the local "
                              "registry's store, such as an @local one, can name")
-        if context_path is not None:
-            context = _context_of(Path(context_path), dockerfile_path)
-            store = get_artifact_store()
-            prefix = store.attempt_prefix("docker_image", id)
-            return store.put_document(cls(
-                id=id,
-                description=description,
-                image_name=image_name,
-                image_digest=image_digest,
-                build_context_object_url=_upload_context(config.get_object_store_to_write(prefix, id), prefix, context),
-                dockerfile_path=context.dockerfile,
-                source_digest=context.source_digest(None),
-            ))
-        if earlier_pin is not None and pinned_from(earlier_pin, image_name):
-            pinned = earlier_pin
-        else:
-            pinned = pin_digest(image_name, config.get_image_store().auth(image_name))
+        if context_path is None or image_digest is None:
+            if earlier_pin is not None and pinned_from(earlier_pin, image_name):
+                pinned = earlier_pin
+            else:
+                auth = config.get_image_store().auth(image_name)
+                try:
+                    pinned = pin_digest(image_name, auth)
+                except RegistryRefusedError:
+                    if auth is not None or "@" not in image_name:
+                        raise
+                    pinned = image_name
+            if context_path is None:
+                return get_artifact_store().put_document(cls(id=id, description=description, image_name=pinned))
+            image_name, _, image_digest = pinned.rpartition("@")
+        context = _context_of(Path(context_path), dockerfile_path)
         store = get_artifact_store()
-        return store.put_document(cls(id=id, description=description, image_name=pinned))
+        prefix = store.attempt_prefix("docker_image", id)
+        return store.put_document(cls(
+            id=id,
+            description=description,
+            image_name=image_name,
+            image_digest=image_digest,
+            build_context_object_url=_upload_context(config.get_object_store_to_write(prefix, id), prefix, context),
+            dockerfile_path=context.dockerfile,
+            source_digest=context.source_digest(None),
+        ))
 
     @classmethod
     def put_context(cls, id: str, *, description: str, context_path: str, dockerfile_path: str,
@@ -298,6 +302,16 @@ class DockerImageArtifact(Artifact):
     def pinned_name(self) -> str:
         """What a sandbox pulls: ``image_name`` pinned to the ``image_digest`` when it records one."""
         return f"{self.image_name}@{self.image_digest}" if self.image_digest else self.image_name
+
+    @property
+    def image_identity(self) -> str | None:
+        """What the image is, whichever build of it ran: ``source:<digest>``, its build context's content hash, when it
+        has one, so a rebuild of the same context is the same image; else ``registry:<digest>``, the digest it is
+        pinned to; None for an image held only as a tarball, which this artifact's version names."""
+        if self.source_digest:
+            return f"source:{self.source_digest}"
+        digest = self.image_digest or self.image_name.partition("@")[2]
+        return f"registry:{digest}" if digest else None
 
     @property
     def context_only(self) -> bool:
@@ -431,8 +445,12 @@ class DockerImageArtifact(Artifact):
             _validate_git_name(repo, "repo")
             if ref:
                 _validate_git_name(ref, "ref")
-            for command in _git_clone_commands(owner, repo, ref, github_token):
-                await sandbox.exec_script(command)
+            if github_token:
+                async with sandbox.secret_dir() as secrets:
+                    await sandbox.write_secret_file(_github_credentials(github_token), f"{secrets}/credentials")
+                    await sandbox.exec_script(_git_clone_command(owner, repo, ref, f"{secrets}/credentials"))
+            else:
+                await sandbox.exec_script(_git_clone_command(owner, repo, ref, None))
 
             commit_hash = (await sandbox.exec_script("git -C /tmp/repo rev-parse HEAD")).strip()
 
@@ -443,17 +461,10 @@ class DockerImageArtifact(Artifact):
             await sandbox.exec_script(f"docker build --platform linux/amd64 -f {dockerfile_abs} -t {shlex.quote(image_tag)} {context_abs}")
 
             log("push", "Pushing image...", 60)
-            login_cmd = ""
+            await sandbox.exec_script(f"docker tag {shlex.quote(image_tag)} {shlex.quote(image_ref)}")
             if auth is not None:
-                login_cmd = (
-                    f"echo {shlex.quote(auth.password)} | docker login "
-                    f"--username {shlex.quote(auth.username)} --password-stdin {shlex.quote(auth.registry)} && "
-                )
-            await sandbox.exec_script(
-                f"docker tag {shlex.quote(image_tag)} {shlex.quote(image_ref)} && "
-                f"{login_cmd}"
-                f"docker push {shlex.quote(image_ref)}"
-            )
+                await sandbox.docker_login(auth)
+            await sandbox.exec_script(f"docker push {shlex.quote(image_ref)}")
 
             log("save", "Saving Docker image...", 65)
             await sandbox.exec_script(f"docker save {shlex.quote(image_ref)} | gzip > /tmp/image.tar.gz")
@@ -561,16 +572,36 @@ class GitHubBuildResult:
     docker_context_github_url: str | None
 
 
-def _push_local_image(local_tag: str, image_ref: str, image_store) -> None:
-    auth = image_store.auth(image_ref)
-    if auth is not None:
-        login = subprocess.run(
-            ["docker", "login", "--username", auth.username, "--password-stdin", auth.registry],
-            input=auth.password, text=True, capture_output=True,
-        )
-        if login.returncode != 0:
-            raise RuntimeError(f"docker login failed: {login.stderr}")
+def push_context_image(id: str, context_path: str, dockerfile_path: str,
+                       before: Callable[[], None] | None = None) -> tuple[str, str]:
+    """The ref and digest of the image of ``id``'s build context in ``id``'s image store, under the tag of its sources:
+    built for linux/amd64 with this machine's Docker and pushed, calling ``before`` first, unless the store serves the
+    tag already. Raises DockerBuildError when the build fails, RuntimeError when the push does, and ValueError when the
+    registry can't be read."""
+    from agent_env.config import get_config
 
+    context = _context_of(Path(context_path), dockerfile_path)
+    tag = "src-" + context.source_digest(DEFAULT_BUILD_PLATFORM).removeprefix("sha256:")
+    store = get_config().get_image_store_for(id)
+    # ECR, unlike the OCI spec, refuses two separators in a row, which a derived id (``<id>__env_image``) holds.
+    repository = image_repository(id).replace("__", "-")
+    ref = store.image_ref(repository, tag)
+    store.ensure_repository(repository)
+    try:
+        return ref, pin_digest(ref, store.auth(ref)).rpartition("@")[2]
+    except NoSuchImageError:
+        pass
+    if before is not None:
+        before()
+    local = f"{local_image_repository(id)}:{tag}"
+    build_image(Path(context_path) / context.dockerfile, Path(context_path), local, platform=DEFAULT_BUILD_PLATFORM)
+    push_local_image(local, ref, store)
+    return ref, pin_digest(ref, store.auth(ref)).rpartition("@")[2]
+
+
+def push_local_image(local_tag: str, image_ref: str, image_store) -> None:
+    """Push this machine's ``local_tag`` to ``image_ref`` in ``image_store``, signing in with its credentials first."""
+    docker_login(image_store.auth(image_ref))
     for cmd, label in [
         (["docker", "tag", local_tag, image_ref], "tag"),
         (["docker", "push", image_ref], "push"),
@@ -579,6 +610,16 @@ def _push_local_image(local_tag: str, image_ref: str, image_store) -> None:
         if result.returncode != 0:
             raise RuntimeError(f"docker {label} failed: {result.stderr}")
     logger.info(f"Pushed {local_tag} -> {image_ref}")
+
+
+def docker_login(auth) -> None:
+    """Sign this machine's Docker in to ``auth``'s registry, when there are credentials to sign in with."""
+    if auth is None:
+        return
+    login = subprocess.run(["docker", "login", "--username", auth.username, "--password-stdin", auth.registry],
+                           input=auth.password, text=True, capture_output=True)
+    if login.returncode != 0:
+        raise RuntimeError(f"docker login failed: {login.stderr}")
 
 
 def _parse_copy_sources(dockerfile_text: str, dockerfile_rel_path: str | None = None) -> list[str]:

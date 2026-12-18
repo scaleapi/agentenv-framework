@@ -12,7 +12,7 @@ import dataclasses
 import json
 import logging
 import uuid
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
@@ -22,9 +22,21 @@ from agent_env.explorer.entity_ids import EntityId
 from agent_env.explorer.routers.common import PaginatedResponse, docs
 from agent_env.runner.runner import RunStatus
 from agent_env.store import Filter
-from agent_env.task.store import TaskStepStatus, count_task_instances, find_task_instance, task_instances
+from agent_env.task import Task
+from agent_env.task.result_line import shown
+from agent_env.task.store import (
+    RUN_LOCKS_KEY,
+    RUNTIMES_KEY,
+    TaskInstance,
+    TaskStepStatus,
+    count_task_instances,
+    find_task_instance,
+    task_instances,
+)
 
 logger = logging.getLogger(__name__)
+# The task versions _task_of couldn't read, each said once.
+_UNREADABLE_TASKS: set[tuple[str, Optional[int]]] = set()
 
 INSTANCE_READ_BATCH_SIZE = 500
 TASK_RUN_PAGE_SIZE = 500
@@ -132,8 +144,6 @@ def _run_metadata(body: "RunRequest") -> dict:
 
 def _resolve_task_version(task_id: str, version: Optional[int]) -> int:
     """The concrete version to run; 404 if the task (at ``version``, else latest) is absent."""
-    from agent_env.task import Task
-
     task = Task.get(task_id, version)
     if task is None:
         label = f"v{version}" if version is not None else "latest"
@@ -222,7 +232,17 @@ async def start_runs(task_id: EntityId, body: StartRunsRequest | None = None) ->
 
 @router.post("/{task_id}/cancel-run")
 async def cancel_run(task_id: EntityId, workflow_id: str = Query(...)) -> dict:
-    canceled = await get_runner().cancel(workflow_id)
+    """Cancel a run of the configured runner. A run another process records, such as an episode a trainer plays, is
+    refused with 409: only the process running it can stop it, so asking this runner would silently do nothing."""
+    from agent_env.runner import store as run_store
+
+    runner = get_runner()
+    record = run_store.get_run(workflow_id)
+    if record is not None and record.runner != runner.type:
+        raise HTTPException(status_code=409, detail=(
+            f"run {workflow_id} is run by {record.runner!r}, not by this explorer's {runner.type!r} runner: stop it "
+            "where it runs (an episode, from the trainer that plays it)"))
+    canceled = await runner.cancel(workflow_id)
     return {"workflow_id": workflow_id, "canceled": canceled}
 
 
@@ -251,8 +271,9 @@ def list_instances(
 ) -> PaginatedResponse:
     items = task_instances(task_id, task_version=task_version, limit=limit, offset=offset)
     total = count_task_instances(task_id, task_version=task_version)
-    return PaginatedResponse(items=[dataclasses.asdict(i) for i in items], total=total, limit=limit, offset=offset,
-                             has_more=offset + len(items) < total)
+    tasks: dict[tuple[str, Optional[int]], Optional[Task]] = {}
+    return PaginatedResponse(items=[_instance_view(i, records=False, tasks=tasks) for i in items], total=total,
+                             limit=limit, offset=offset, has_more=offset + len(items) < total)
 
 
 @router.get("/{task_id}/instances/{instance_id}")
@@ -260,7 +281,45 @@ def get_instance(task_id: EntityId, instance_id: EntityId) -> dict:
     instance = find_task_instance(instance_id)
     if instance is None:
         raise HTTPException(status_code=404, detail=f"instance {instance_id} not found")
-    return dataclasses.asdict(instance)
+    return _instance_view(instance, records=True, tasks={})
+
+
+def _instance_view(instance: TaskInstance, *, records: bool, tasks: dict) -> dict:
+    """An instance as the API gives it, its run records as they're stored (``to_dict``); a listing leaves them out,
+    since each attempt's reads would come with every row. ``result_line`` is its stored result as the CLI prints it
+    (``_result_line``)."""
+    view = dataclasses.asdict(dataclasses.replace(instance, runtimes=[], run_locks=[]))
+    del view[RUNTIMES_KEY], view[RUN_LOCKS_KEY]
+    if records:
+        view[RUNTIMES_KEY] = [runtime.to_dict() for runtime in instance.runtimes]
+        view[RUN_LOCKS_KEY] = [lock.to_dict() for lock in instance.run_locks]
+    view["result_line"] = _result_line(instance.task_id, instance.task_version, instance.result, instance.context, tasks)
+    return view
+
+
+def _result_line(task_id: str, version: Optional[int], result: Any, context: Any, tasks: dict) -> Optional[dict]:
+    """A run's stored result as the CLI prints it (``result_line.shown``); None for a run that kept none or whose task
+    version can't be read. ``tasks`` reads each task version once per request."""
+    if not result:
+        return None
+    key = (task_id, version)
+    if key not in tasks:
+        tasks[key] = _task_of(*key)
+    return shown(tasks[key], result, context) if tasks[key] is not None else None
+
+
+def _task_of(task_id: str, version: Optional[int]) -> Optional[Task]:
+    """The task version a run ran, or None when it can't be read, as when the store no longer holds it or a step type
+    it uses isn't installed here: a run's history still lists, without its result's line. Said once per task version
+    per process, since the pages poll."""
+    try:
+        return Task.get(task_id, version)
+    except Exception as e:
+        if (task_id, version) not in _UNREADABLE_TASKS:
+            _UNREADABLE_TASKS.add((task_id, version))
+            logger.warning("can't read task %s v%s, so its runs show no result line: %s: %s", task_id, version,
+                           type(e).__name__, e)
+        return None
 
 
 # --- run groups -------------------------------------------------------------
@@ -296,8 +355,9 @@ def _instances_for_runs(records: list) -> dict[str, dict]:
     return instances
 
 
-def _group_instances(records: list, instances: dict[str, dict]) -> tuple[list[dict], dict]:
-    """Join selected runs to one instance snapshot and tally each run's final step outcomes."""
+def _group_instances(records: list, instances: dict[str, dict], tasks: dict) -> tuple[list[dict], dict]:
+    """Join selected runs to one instance snapshot, with each run's stored result as the CLI prints it (``tasks``
+    reading each task version once across the request's groups), and tally each run's final step outcomes."""
     out: list[dict] = []
     step_counts: dict[str, dict[str, int]] = {}
     for record in records:
@@ -322,6 +382,8 @@ def _group_instances(records: list, instances: dict[str, dict]) -> tuple[list[di
             "completed_at_utc": record.finished_at_utc,
             "current_step": instance.get("current_step"),
             "total_steps": instance.get("total_steps"),
+            "result_line": _result_line(instance.get("task_id"), instance.get("task_version"), instance.get("result"),
+                                        instance.get("context"), tasks),
         })
     return out, step_counts
 
@@ -343,7 +405,7 @@ def _instances_for_group(run_group_id: str, task_id: str) -> tuple[list[dict], d
     """Every run in the group, joined to its task instance for live status, plus the
     per-step ``{"done", "failed"}`` tally the Batch progress strip draws."""
     records = [record for record in _all_task_runs(task_id) if _group_id_of(record) == run_group_id]
-    return _group_instances(records, _instances_for_runs(records))
+    return _group_instances(records, _instances_for_runs(records), {})
 
 
 # Run-group funnel buckets keyed by RunStatus, so the tally tracks the enum — adding a
@@ -412,10 +474,10 @@ def list_run_groups(
     page = ordered[offset: offset + limit]
     selected_records = [record for group in page for record in group_records[group["run_group_id"]]]
     instance_snapshot = _instances_for_runs(selected_records)
-    items = []
+    items, tasks = [], {}
     for group in page:
         selected = group_records[group["run_group_id"]]
-        instances, step_counts = _group_instances(selected, instance_snapshot)
+        instances, step_counts = _group_instances(selected, instance_snapshot, tasks)
         tally = _funnel_counts(instances)
         # The list row nests the tally under `counts` and names its timestamp
         # `earliest_created_at_utc` — unlike the flat shape /run-groups/{id} returns.

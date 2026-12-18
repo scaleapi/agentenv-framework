@@ -24,12 +24,14 @@ from agent_env.store.document_store import (
     UpdateSpec,
     VersionedEntityStore,
     VersionedEntityStoreCache,
+    expected_version,
 )
 from agent_env.store.ids import key_segment
 from agent_env.store.query import QueryBuilder, to_document_query
 
 if TYPE_CHECKING:
     from agent_env.artifact.artifact import Artifact
+    from agent_env.store.object_store import ObjectStore
 
 _A = TypeVar("_A", bound="Artifact")
 
@@ -169,6 +171,14 @@ class ArtifactStore:
         key = self._object_key(artifact_type, id, version, object_name)
         return get_config().get_object_store_for(id).put_file(key, file_path, content_type)
 
+    def object_destination(
+        self, artifact_type: str, id: str, version: int, object_name: str
+    ) -> tuple[ObjectStore, str]:
+        """The object store ``put_object_file`` writes to and the object_url it would return,
+        for an upload that does not go through this process."""
+        store = get_config().get_object_store_for(id)
+        return store, store.object_url(self._object_key(artifact_type, id, version, object_name))
+
     @staticmethod
     def _object_key(artifact_type: str, id: str, version: int, object_name: str) -> str:
         return f"{get_config().get_artifact_key_prefix()}artifacts/{artifact_type}/{key_segment(id)}/{version}/{object_name}"
@@ -195,6 +205,9 @@ class ArtifactStore:
         if artifact.version > 0:
             versioned.insert_next(doc, artifact.version)
             return artifact.model_copy()
+        if (expected := expected_version(artifact.id)) is not None:
+            versioned.insert_next(doc, expected)
+            return artifact.model_copy(update={"version": expected})
         version = versioned.next_version(artifact.id)
         last_exc: Optional[DuplicateKeyError] = None
         for attempt in range(_MAX_VERSION_RETRIES):

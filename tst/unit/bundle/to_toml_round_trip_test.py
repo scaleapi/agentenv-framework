@@ -83,6 +83,15 @@ def test_an_mcp_server_env_reads_back_with_its_name_provider_and_the_image_its_d
         assert written == {name: data for name, data in original.items() if name != "unread.md"}
 
 
+def test_an_mcp_server_env_reads_back_with_its_settings_still_references(home):
+    settings = {"CRM_API_KEY": "secret:crm-api-key", "CRM_REGION": "env:CRM_REGION", "CRM_PAGE_SIZE": 50}
+    MCPServerEnv.put(id="crm", docker_image_artifact=context_image(home, "crm-image"), environment_name="crm",
+                     settings=settings, secret_settings=["CRM_API_KEY"])
+
+    with _read_back(home, [{"id": "env", "type": "deploy_env", "env_id": "crm"}], "env", "crm") as (read, _):
+        assert (read.settings, read.secret_settings) == (settings, ["CRM_API_KEY"])
+
+
 def test_a_multi_env_reads_back_naming_its_envs_in_order(home):
     children = [_env(home, "slack"), _env(home, "gmail")]
     MultiEnv.put(id="suite", mcp_server_envs=children, name="suite-gateway")
@@ -100,10 +109,11 @@ def test_a_website_env_reads_back_with_both_images_built_from_its_one_folder(hom
     backend = context_image(home, "shop-backend", files, "Dockerfile.backend")
     frontend = context_image(home, "shop-frontend", files, "Dockerfile.frontend")
     WebsiteEnv.put(id="shop", backend_docker_image_artifact=backend, frontend_docker_image_artifact=frontend,
-                   environment_name="shop")
+                   environment_name="shop", domains=["shop.test"], ready_timeout_s=240, shm_mb=1024)
 
     with _read_back(home, [{"id": "env", "type": "deploy_env", "env_id": "shop"}], "env", "shop") as (read, _):
-        assert (type(read), read.environment_name) == (WebsiteEnv, "shop")
+        assert (type(read), read.environment_name, read.domains) == (WebsiteEnv, "shop", ["shop.test"])
+        assert (read.ready_timeout_s, read.shm_mb) == (240, 1024)
         assert (read.backend_docker_image_artifact.dockerfile_path,
                 read.frontend_docker_image_artifact.dockerfile_path) == ("Dockerfile.backend", "Dockerfile.frontend")
         assert set(_context(read.frontend_docker_image_artifact)) >= {"site/index.html", "Dockerfile.frontend"}
@@ -161,6 +171,19 @@ def test_an_environment_reads_back_wrapping_its_file(home):
         seeded = read.get_file_artifact()
         assert (type(read), read.environment_name) == (EnvironmentArtifact, "crm")
         assert (seeded.filename, seeded.description, _bytes(seeded)) == ("seed.json", "the seed", b'{"rows": 1}')
+
+
+def test_an_environment_of_several_files_reads_back_with_each_file_at_its_path(home):
+    _env(home, "crm")
+    texts = {"rows.json": "rows", "deep/er/notes.txt": "notes"}
+    files = {path: FileArtifact.put_bytes(f"crm-{index}", description=path, filename=path.rsplit("/", 1)[-1],
+                                          content=text.encode(), content_type="text/plain")
+             for index, (path, text) in enumerate(texts.items())}
+    EnvironmentArtifact.put("crm-seed", environment_name="crm", file_artifacts=files)
+
+    with _read_back(home, [{**LOAD, "artifacts": [{"id": "crm-seed"}]}], "artifact", "crm-seed") as (read, _):
+        assert (type(read), read.environment_name) == (EnvironmentArtifact, "crm")
+        assert {path: _bytes(file).decode() for path, file in read.get_file_artifacts().items()} == texts
 
 
 def test_an_environment_universe_reads_back_with_its_environments_and_metadata(home):

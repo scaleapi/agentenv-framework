@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -19,9 +20,12 @@ from pydantic import (
     PositiveInt,
     StrictInt,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
+from ..atif import FORMAT as ATIF_FORMAT
+from ..atif import Adapter, AdapterSpec, AuxEntry, ServedTurn, media_file
 from ._triggers import MAX_SOLVER_MESSAGE_LENGTH
 from .tasks.v1 import AgentConfig
 from ..transfers import (
@@ -50,13 +54,52 @@ class ExtensionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-_SkillName = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+_SkillName = Annotated[str, Field(pattern=_NAME_PATTERN)]
+_CdpEndpointName = Annotated[str, Field(pattern=_NAME_PATTERN)]
 
 
 class McpAddRequest(ExtensionRequest):
     url: str
     headers: dict[str, str] | None = None
     name: str | None = None
+
+
+def _absolute_url(url: str, schemes: tuple[str, ...]) -> str:
+    """``url``, once it names one of ``schemes``, a host and, if it has one, a valid port."""
+    parts = urlsplit(url)
+    try:
+        valid = parts.scheme in schemes and bool(parts.hostname) and (parts.port is None or parts.port >= 0)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(f"must be an absolute {' or '.join(schemes)} URL with a host and a valid port")
+    return url
+
+
+class CdpAddRequest(ExtensionRequest):
+    """A CDP endpoint: ``http_url`` for clients that discover through ``/json/version``, ``ws_url`` for clients
+    that connect to the browser directly."""
+
+    name: _CdpEndpointName
+    http_url: str
+    ws_url: str
+    headers: dict[str, str] | None = None
+    metadata: dict[str, Any] | None = None
+
+    @field_validator("http_url")
+    @classmethod
+    def _http_url(cls, url: str) -> str:
+        return _absolute_url(url, ("http", "https"))
+
+    @field_validator("ws_url")
+    @classmethod
+    def _ws_url(cls, url: str) -> str:
+        return _absolute_url(url, ("ws", "wss"))
+
+
+class CdpRemoveRequest(ExtensionRequest):
+    name: _CdpEndpointName
 
 
 class InlineSkillRequest(ExtensionRequest):
@@ -93,36 +136,64 @@ class BundleSkillRequest(ExtensionRequest):
     skill_bundle: SkillBundle
 
 
+class ClockSyncTimeRequest(ExtensionRequest):
+    """clock/v1's ``sync_time`` on an agent: what every server's takes, ``env_get_time_url`` and ``timezone``, and the
+    config of the follower an agent runs itself, the gateway's watch URL as its sandbox reaches it, the name the
+    gateway knows it by and its read token."""
+
+    env_get_time_url: str
+    timezone: str | None = None
+    watch_url: str | None = None
+    name: str | None = None
+    read_token: str | None = None
+
+
 class SkillAddResponse(ExtensionResponse):
     name: str
 
 
+MAX_TRAJECTORY_FORMAT_LENGTH = 128
+#: A trajectory format id a read may name, such as ``my-cli-events/1``; the card's trajectory ``formats`` lists them.
+TrajectoryFormat = Annotated[str, Field(min_length=1, max_length=MAX_TRAJECTORY_FORMAT_LENGTH, pattern=r"\S")]
+
+
 class TaskTrajectoryRequest(ExtensionRequest):
     task_id: str
+    format: TrajectoryFormat | None = None
 
 
 class ContextTrajectoryRequest(ExtensionRequest):
     context_id: str
+    format: TrajectoryFormat | None = None
 
 
 class TrajectoryWriteObjects(ExtensionRequest):
+    """Where the agent uploads what it serves. An atif/1 task read may also grant ``aux``, the task's aux log, and
+    ``turn_context``, its TurnContext and how it ended, so the turn can be replayed offline."""
+
     trajectory: WriteObject
+    aux: WriteObject | None = None
+    turn_context: WriteObject | None = None
 
     @model_validator(mode="after")
     def _json_trajectory(self) -> TrajectoryWriteObjects:
-        if self.trajectory.media_type != "application/json":
-            raise ValueError("trajectory object media_type must be application/json")
+        for name in ("trajectory", "aux", "turn_context"):
+            granted = getattr(self, name)
+            if granted is not None and granted.media_type != "application/json":
+                raise ValueError(f"{name} object media_type must be application/json")
         return self
 
 
 class TaskObjectTrajectoryRequest(ExtensionRequest):
     task_id: str
     objects: TrajectoryWriteObjects
+    format: TrajectoryFormat | None = None
 
 
 class ContextObjectTrajectoryRequest(ExtensionRequest):
     context_id: str
     objects: TrajectoryWriteObjects
+    format: TrajectoryFormat | None = None
 
 
 class TrajectoryUploadedObjects(ExtensionResponse):
@@ -131,6 +202,108 @@ class TrajectoryUploadedObjects(ExtensionResponse):
 
 class TrajectoryObjectsResponse(ExtensionResponse):
     objects: TrajectoryUploadedObjects
+    format: str | None = None
+
+
+#: The most media files one media call may name: a turn of a computer-use run holds a few hundred screenshots.
+MAX_MEDIA_OBJECTS = 10_000
+
+
+class TrajectoryMediaRequest(ExtensionRequest):
+    """The media files of a context's atif/1 copy the caller wants, by their paths in it (``media/<sha256>.<ext>``),
+    each under its own exact-object write grant."""
+
+    context_id: str = Field(min_length=1)
+    objects: dict[str, WriteObject] = Field(min_length=1, max_length=MAX_MEDIA_OBJECTS)
+
+    @field_validator("objects")
+    @classmethod
+    def _media_paths(cls, objects: dict[str, WriteObject]) -> dict[str, WriteObject]:
+        for path in objects:
+            media_file(path)
+        return objects
+
+
+class TrajectoryMediaResponse(ExtensionResponse):
+    """What a media call uploaded, by path; the paths the context holds no file for; and the uploads that failed, with
+    why. Neither of the last two stops the rest."""
+
+    objects: dict[str, Uploaded]
+    missing: list[str] = Field(default_factory=list)
+    failed: dict[str, str] = Field(default_factory=dict)
+
+
+class TrajectoryPrescribeRequest(ExtensionRequest):
+    """The trajectory formats beside native the agent builds for each conversation it starts from now on, each one
+    its card's ``formats`` lists; none for native only, which it always builds."""
+
+    formats: list[str] = Field(default_factory=list)
+
+
+class TrajectoryPrescribeResponse(ExtensionResponse):
+    """Every format the agent builds for a conversation it starts from now on: native first."""
+
+    formats: list[str]
+
+
+class TrajectoryConvertTask(ExtensionRequest):
+    """One task of a context to convert, as the agent recorded it: its turn context and how it ended, in an atif/1 task
+    read's ``turn_context`` form; its native records in order; and its aux log, each record placed by the native records
+    fed before it."""
+
+    turn: ServedTurn
+    native: list[Any] = Field(default_factory=list)
+    aux: list[AuxEntry] = Field(default_factory=list)
+
+
+class TrajectoryToAtifRequest(ExtensionRequest):
+    """A context's tasks, from its first, run through the agent's adapter with a fresh instance into one atif/1
+    document; ``trajectory_id`` names it, as the agent named the copy it served."""
+
+    tasks: list[TrajectoryConvertTask] = Field(min_length=1)
+    trajectory_id: str | None = Field(default=None, min_length=1)
+
+
+class TrajectoryFromAtifRequest(ExtensionRequest):
+    """An ATIF document, with or without agentenv's profile, back to the agent's native format."""
+
+    document: dict[str, Any]
+
+
+class TrajectoryToAtifResponse(ExtensionResponse):
+    """The context's document, None when its tasks wrote no step, and each media file the adapter stored, base64 by
+    its path."""
+
+    trajectory: dict[str, Any] | None
+    media: dict[str, str] = Field(default_factory=dict)
+    schema_version: str
+    profile_version: str
+    adapter_version: str
+
+
+class TrajectoryFromAtifResponse(ExtensionResponse):
+    """The native log's records, and the files a session resumes from, base64 by name, or None when the adapter gives
+    none back."""
+
+    log: list[Any]
+    session: dict[str, str] | None = None
+    adapter_version: str
+
+
+class AtifUploadedObjects(ExtensionResponse):
+    trajectory: Uploaded
+    aux: Uploaded | None = None
+    turn_context: Uploaded | None = None
+
+
+class AtifObjectsResponse(ExtensionResponse):
+    """An atif/1 read's answer in objects form: what it uploaded, the format, and the ATIF and profile versions of the
+    document it uploaded."""
+
+    objects: AtifUploadedObjects
+    format: Literal["atif/1"] = ATIF_FORMAT
+    schema_version: str
+    profile_version: str
 
 
 class TrajectoryState(str, Enum):
@@ -147,16 +320,32 @@ class TrajectoryState(str, Enum):
 MAX_TRAJECTORY_READ_EVENTS = 1_000
 
 
+class SubagentCursor(ExtensionRequest):
+    """How far a live atif/1 reader holds one sub-agent: its last step's ``step_id``, and its header's digest."""
+
+    after: StrictInt = Field(ge=0)
+    header_digest: str = ""
+
+
 class TaskEventsTrajectoryRequest(ExtensionRequest):
+    """A cursor read of a task's trajectory from event ``after``. An atif/1 read may also name the digest of the header
+    the reader holds (``header_digest``, "" for none), which the answer then leaves out while it's unchanged, and how
+    far it holds each sub-agent (``subagent_cursors``, {} at first), which has the answer serve each of the task's
+    sub-agents by its new closed steps alone, whether or not the step that started it has closed."""
+
     task_id: str
     after: StrictInt = Field(ge=0)
     limit: StrictInt | None = Field(default=None, ge=1, le=MAX_TRAJECTORY_READ_EVENTS)
+    format: TrajectoryFormat | None = None
+    header_digest: str | None = None
+    subagent_cursors: dict[str, SubagentCursor] | None = None
 
 
 class ContextEventsTrajectoryRequest(ExtensionRequest):
     context_id: str
     after: StrictInt = Field(ge=0)
     limit: StrictInt | None = Field(default=None, ge=1, le=MAX_TRAJECTORY_READ_EVENTS)
+    format: TrajectoryFormat | None = None
 
 
 class TrajectoryEventsResponse(ExtensionResponse):
@@ -172,6 +361,35 @@ class TrajectoryEventsResponse(ExtensionResponse):
     has_more: bool
 
 
+class AtifEventsResponse(ExtensionResponse):
+    """An atif/1 cursor page: the document's closed steps after step ``after``, ``next`` the last one's ``step_id``.
+    ``header`` is the document's root without its steps and sub-agents (``final_metrics`` once no task is open), and
+    ``subagents`` the embedded sub-agent trajectories of the
+    tasks these steps belong to, as far as each is served, so the page stands alone. A sub-agent can gain steps while
+    its task runs; a reader keeps each sub-agent's latest copy, and the page that serves a task's last step carries
+    them whole. The last page's header with every page's steps and the latest sub-agents is the document.
+
+    A read that named ``header_digest`` gets the header's digest, and the header only when it differs from the one the
+    reader holds. A read that named ``subagent_cursors`` gets each of its task's sub-agents with only the closed steps
+    past its cursor, and its header (the trajectory without its steps) only when that changed; ``subagent_header_digests``
+    then names each one's header digest. The reader's latest header, with every page's steps and each sub-agent's
+    latest header and steps, is the document."""
+
+    context_id: str
+    task_id: str
+    state: TrajectoryState
+    format: Literal["atif/1"] = ATIF_FORMAT
+    schema_version: str
+    profile_version: str
+    header: dict[str, Any] | None = None
+    subagents: list[dict[str, Any]] = Field(default_factory=list)
+    events: list[Any]
+    next: int
+    has_more: bool
+    header_digest: str | None = None
+    subagent_header_digests: dict[str, str] | None = None
+
+
 def _opaque_snapshot_objects(
     objects: SnapshotWriteObjects | SnapshotReadObjects,
 ) -> SnapshotWriteObjects | SnapshotReadObjects:
@@ -179,12 +397,18 @@ def _opaque_snapshot_objects(
         descriptor = getattr(objects, name)
         if descriptor is not None and descriptor.media_type != "application/octet-stream":
             raise ValueError(f"snapshot {name} media_type must be application/octet-stream")
+    if objects.state is not None and objects.state.media_type != "application/json":
+        raise ValueError("snapshot state media_type must be application/json")
     return objects
 
 
 class SnapshotWriteObjects(ExtensionRequest):
+    """Where a snapshot is saved: the agent's ``trajectory`` and ``workspace``, and ``state``, the SDK's own (an agent
+    that serves atif/1 keeps its turn count there), which the SDK writes after the agent's handler."""
+
     trajectory: WriteObject
     workspace: WriteObject | None = None
+    state: WriteObject | None = None
 
     _opaque_media_types = model_validator(mode="after")(_opaque_snapshot_objects)
 
@@ -195,8 +419,11 @@ class ObjectSnapshotSaveRequest(ExtensionRequest):
 
 
 class SnapshotReadObjects(ExtensionRequest):
+    """What a snapshot is loaded from; ``state`` is the SDK's, read before the agent's handler runs."""
+
     trajectory: ReadObject
     workspace: ReadObject | None = None
+    state: ReadObject | None = None
 
     _opaque_media_types = model_validator(mode="after")(_opaque_snapshot_objects)
 
@@ -209,6 +436,7 @@ class ObjectSnapshotLoadRequest(ExtensionRequest):
 class SnapshotUploadedObjects(ExtensionResponse):
     trajectory: Uploaded
     workspace: Uploaded | None = None
+    state: Uploaded | None = None
 
 
 class ObjectSnapshotSaveResponse(ExtensionResponse):
@@ -383,6 +611,13 @@ class ProxyToolResult(ExtensionResponse):
 class ProxyActionState(ExtensionResponse):
     done: bool
     result: Annotated[ProxyBashResult | ProxyToolResult, Field(discriminator="kind")] | None = None
+
+
+# The key under which a record's ``usage`` carries a ``Usage`` its driver reported, as ``Usage.to_dict`` wrote it; any
+# other ``usage`` is a model response's own, which the proxy reads with ``Usage.from_model_response``. It rides in
+# ``usage`` rather than a field of its own so a proxy on an earlier protocol, whose request refuses unknown fields,
+# still takes the record.
+REPORTED_USAGE_KEY = "agentenv_usage"
 
 
 class ProxyRecordRequest(ExtensionRequest):
@@ -688,6 +923,9 @@ class OperationDefinition:
     implementation: ImplementationOwner
     request: RequestDefinition | type[BaseModel] | None = None
     response: FieldSchema | type[BaseModel] | None = None
+    #: Served by the SDK alone, from state only it holds: no agent overrides it, and an agent that overrides the
+    #: extension's other SDK operations needn't override it with them.
+    sdk_only: bool = False
     response_model: type[BaseModel] | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
@@ -976,6 +1214,7 @@ def _op(
     response_required: Iterable[str] = (),
     response_optional: Iterable[str] = (),
     variants: Iterable[RequestVariant] = (),
+    sdk_only: bool = False,
 ) -> OperationDefinition:
     response_required = _tuple(response_required)
     response_optional = _tuple(response_optional)
@@ -995,6 +1234,7 @@ def _op(
         implementation=owner,
         request=request,
         response=response,
+        sdk_only=sdk_only,
     )
 
 
@@ -1039,15 +1279,40 @@ def _configure_install(**declaration: Any) -> ExtensionConfiguration:
     return ExtensionConfiguration(wire_params=declaration)
 
 
-def _configure_trajectory(*, live: bool = False) -> ExtensionConfiguration:
+def _configure_trajectory(
+    *, live: bool = False, native: str | None = None, atif: type[Adapter] | None = None
+) -> ExtensionConfiguration:
     """``live=True`` advertises the cursor reads, which serve the framework's log while a
-    task runs, and the context reads the framework answers when the agent binds none."""
+    task runs, and the context reads the framework answers when the agent binds none.
+    ``native`` names the native log's format: the card offers it as ``formats``, ``native`` and
+    ``default``, and the log, a returned native trajectory and every read hold to it. ``atif``
+    names the ``@atif_adapter`` class for that format: the card then offers atif/1 too, and the
+    SDK serves it from one document per context, built as the agent writes its log."""
     if not isinstance(live, bool):
         raise TypeError("live must be a boolean")
-    if not live:
-        return ExtensionConfiguration()
+    if native is not None and not isinstance(native, str):
+        raise TypeError("native must be a format id string")
+    if native is not None and (not native.strip() or len(native) > MAX_TRAJECTORY_FORMAT_LENGTH):
+        raise ValueError(f"native must be a format id of 1 to {MAX_TRAJECTORY_FORMAT_LENGTH} characters")
+    if atif is not None:
+        spec = vars(atif).get("spec") if isinstance(atif, type) and issubclass(atif, Adapter) else None
+        if not isinstance(spec, AdapterSpec):
+            raise TypeError("atif must be an Adapter subclass declared with @atif_adapter")
+        if native is None:
+            raise ValueError("atif needs native, the format the adapter reads")
+        if spec.native_format != native:
+            raise ValueError(f"{atif.__name__} reads {spec.native_format!r}, not {native!r}, the native format")
+    formats = [native, ATIF_FORMAT] if atif is not None else [native]
+    session = {"atif_session": True} if atif is not None and atif.spec.session else {}
     return ExtensionConfiguration(
-        variants={"get": {"task_events", "context_events", "context", "context_objects"}}
+        wire_params={"formats": formats, "native": native, "default": native, **session} if native else {},
+        options={"native": native, **({"atif": atif} if atif is not None else {})} if native else {},
+        # An agent that can build atif/1 builds it only when prescribed, hands over its copies' media files, and
+        # converts recorded tasks and documents through its adapter with no task running.
+        features={"media", "prescribe", "convert"} if atif is not None else frozenset(),
+        variants=(
+            {"get": {"task_events", "context_events", "context", "context_objects"}} if live else {}
+        ),
     )
 
 
@@ -1097,6 +1362,31 @@ MCP_CONFIG_V1 = ExtensionDefinition(
         ),
         "list": _op(
             "list", "GET", "/ext/mcp-config", SDK, response_required=("mcp_servers",)
+        ),
+    },
+)
+
+CDP_CONFIG_V1 = ExtensionDefinition(
+    uri="urn:agentenv:cdp-config/v1",
+    description="Register CDP endpoints the agent drives itself.",
+    endpoint="/ext/cdp-config",
+    core_operations={
+        "add": _op(
+            "add",
+            "POST",
+            "/ext/cdp-config",
+            SDK,
+            request_model=CdpAddRequest,
+        ),
+        "list": _op(
+            "list", "GET", "/ext/cdp-config", SDK, response_required=("cdp_endpoints",)
+        ),
+        "remove": _op(
+            "remove",
+            "DELETE",
+            "/ext/cdp-config",
+            SDK,
+            request_model=CdpRemoveRequest,
         ),
     },
 )
@@ -1166,6 +1456,49 @@ TRAJECTORY_V1 = ExtensionDefinition(
                 ),
             ),
         )
+    },
+    optional_features={
+        "media": OperationGroup(
+            operations={
+                "media": _op(
+                    "media",
+                    "POST",
+                    "/ext/trajectory/media",
+                    SDK,
+                    request_model=TrajectoryMediaRequest,
+                    response_model=TrajectoryMediaResponse,
+                    sdk_only=True,
+                ),
+            }
+        ),
+        "prescribe": OperationGroup(
+            operations={
+                "prescribe": _op(
+                    "prescribe",
+                    "POST",
+                    "/ext/trajectory/prescribe",
+                    SDK,
+                    request_model=TrajectoryPrescribeRequest,
+                    response_model=TrajectoryPrescribeResponse,
+                    sdk_only=True,
+                ),
+            }
+        ),
+        "convert": OperationGroup(
+            operations={
+                "convert": _op(
+                    "convert",
+                    "POST",
+                    "/ext/trajectory/convert",
+                    SDK,
+                    variants=(
+                        RequestVariant("to_atif", TrajectoryToAtifRequest),
+                        RequestVariant("from_atif", TrajectoryFromAtifRequest),
+                    ),
+                    sdk_only=True,
+                ),
+            }
+        ),
     },
     configuration_validator=_configure_trajectory,
 )
@@ -1279,6 +1612,25 @@ TRIGGERS_V1 = ExtensionDefinition(
     },
 )
 
+CLOCK_V1 = ExtensionDefinition(
+    uri="urn:agentenv:clock/v1",
+    description=(
+        "Follow the env's clock: the agent's image runs the clock follower, so every program the agent runs reads "
+        "the env's time. Served where the image has the follower."
+    ),
+    endpoint="/ext/clock",
+    core_operations={
+        "sync_time": _op(
+            "sync_time",
+            "POST",
+            "/ext/clock/sync-time",
+            SDK,
+            request_model=ClockSyncTimeRequest,
+            response_required=("synced", "timezone", "follower"),
+        ),
+    },
+)
+
 INSTALL_V1 = ExtensionDefinition(
     uri="urn:agentenv:install/v1",
     description="Declare commands for installing the agent into an existing target.",
@@ -1319,12 +1671,14 @@ STANDARD_EXTENSIONS: Mapping[str, ExtensionDefinition] = MappingProxyType(
         for extension in (
             AGENT_CONFIG_V1,
             MCP_CONFIG_V1,
+            CDP_CONFIG_V1,
             SKILL_CONFIG_V1,
             TRAJECTORY_V1,
             SNAPSHOT_V1,
             PEER_AGENTS_V1,
             ATTRIBUTION_PROBE_V1,
             TRIGGERS_V1,
+            CLOCK_V1,
             INSTALL_V1,
             PROXY_V1,
         )

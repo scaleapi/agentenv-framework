@@ -2,18 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import logging
 import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import ClassVar, Optional
 
-from agent_env.task_step.context import TaskStepContext
+from agentenv_protocol import SKILL_EXTENSION_URI
+from agentenv_protocol.client import children, find_extension_method
+
+from agent_env.config import get_config
+from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.load_artifact import LOADED_FILE_UNIVERSES
 
 logger = logging.getLogger(__name__)
+
+#: ``context.metadata[ENV_SKILLS_KEY][agent_name][env_id][skill_name]``: the SKILL.md add_skills installed from an env, as
+#: the env, or one of its child envs, wrote it for that deploy.
+ENV_SKILLS_KEY = "env_skills"
+#: Where an env's skill with files beside its SKILL.md is stored, under the artifact key prefix, by a digest of its
+#: files, to be sent to the agent as a skill bundle.
+_ENV_SKILL_PREFIX = "agentenv-env-skills"
 
 
 @dataclass
@@ -166,6 +181,16 @@ def _files_skill_name(universe_id: str) -> str:
     return f"{slug}-{digest}-files" if slug else f"{digest}-files"
 
 
+def _env_skill_name(environment_name: str, env_id: str) -> str:
+    """The env's environment name, as the agent's MCP alias for it is; for a name that isn't a skill name as it stands,
+    a slug of it and a hash of the env's id, so two envs' names never come out the same."""
+    if re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", environment_name) and len(environment_name) <= 64:
+        return environment_name
+    slug = re.sub(r"[^a-z0-9]+", "-", environment_name.lower()).strip("-")[:51].rstrip("-")
+    digest = hashlib.sha256(env_id.encode("utf-8")).hexdigest()[:12]
+    return f"{slug}-{digest}" if slug else digest
+
+
 def _build_skill_for_loaded_file_artifact_universe(universe_id: str, entry: dict) -> Skill:
     destination_path = entry["destination_path"]
     return Skill(
@@ -181,6 +206,7 @@ class AddSkillsTaskStep(TaskStep):
         EntityRef.artifact("skills[].skill_artifact_id", version_field="skill_artifact_version", artifact_type="skill"),
         EntityRef.artifact("cli_artifact_ids[]", artifact_type="cli"),
         EntityRef.artifact("file_artifact_universe_ids[]"),
+        EntityRef.env("env_ids[]"),
     )
     field_scopes = {**TaskStep.field_scopes, "skills[].object_url": FieldScope.USER, "skills[].s3_url": FieldScope.USER}
 
@@ -194,11 +220,13 @@ class AddSkillsTaskStep(TaskStep):
         agent_name: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
+        env_ids: Optional[list[str]] = None,
     ):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
         self.skills = [s if isinstance(s, Skill) else Skill.from_dict(s) for s in (skills or [])]
         self.cli_artifact_ids = list(cli_artifact_ids or [])
         self.file_artifact_universe_ids = list(file_artifact_universe_ids or [])
+        self.env_ids = list(env_ids or [])
         self.agent_name = agent_name or TaskStep.DEFAULT_AGENT_NAME
 
     def to_dict(self) -> dict:
@@ -206,6 +234,8 @@ class AddSkillsTaskStep(TaskStep):
         base["skills"] = [s.to_dict() for s in self.skills]
         base["cli_artifact_ids"] = self.cli_artifact_ids
         base["file_artifact_universe_ids"] = self.file_artifact_universe_ids
+        if self.env_ids:  # left out otherwise, so a step without one serializes as before
+            base["env_ids"] = self.env_ids
         base["agent_name"] = self.agent_name
         return base
 
@@ -217,6 +247,7 @@ class AddSkillsTaskStep(TaskStep):
             cli_artifact_ids=data.get("cli_artifact_ids"),
             file_artifact_universe_ids=data.get("file_artifact_universe_ids"),
             agent_name=data.get("agent_name"),
+            env_ids=data.get("env_ids"),
         )
 
     def config_problems(self) -> list[str]:
@@ -231,7 +262,7 @@ class AddSkillsTaskStep(TaskStep):
             raise ValueError("; ".join(problems))
         agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
         if agent is None:
-            raise RuntimeError(f"Agent '{self.agent_name}' not found in context.deployed_agents")
+            raise StepContextError(f"Agent '{self.agent_name}' not found in context.deployed_agents")
         if agent.instance_id is None:
             raise RuntimeError(f"Agent '{self.agent_name}' is missing instance_id; cannot resolve deployment")
 
@@ -248,7 +279,7 @@ class AddSkillsTaskStep(TaskStep):
 
         loaded_universes_by_id: dict[str, dict] = {
             e["id"]: e
-            for e in (context.metadata.get("loaded_file_artifact_universes") or [])
+            for e in (context.metadata.get(LOADED_FILE_UNIVERSES) or [])
             if e.get("agent_name") == self.agent_name
         }
         for fau_id in self.file_artifact_universe_ids:
@@ -260,9 +291,62 @@ class AddSkillsTaskStep(TaskStep):
                 )
             skills_to_add.append(_build_skill_for_loaded_file_artifact_universe(fau_id, entry))
 
+        env_skills = {env_id: await _env_skills(context, agent, env_id) for env_id in self.env_ids}
+
         deployed = get_a2a_agent_instance_store().get(agent.instance_id)
         for skill in skills_to_add:
             result = await A2AAgent.add_skill(deployed, skill)
             logger.info(f"Registered skill: {result}")
+        for env_id, skills in env_skills.items():
+            for skill in skills:
+                files = skill.get("files")
+                sent = ({"object_url": await asyncio.to_thread(_stored_skill, skill["skill_md"], files)} if files else
+                        {"skill_md": skill["skill_md"]})
+                result = await A2AAgent.register_skill(deployed, name=skill["name"], description=skill["description"],
+                                                       **sent)
+                installed = context.metadata.setdefault(ENV_SKILLS_KEY, {}).setdefault(self.agent_name, {})
+                installed.setdefault(env_id, {})[skill["name"]] = skill["skill_md"]
+                logger.info(f"Registered the skill {skill['name']} of env {env_id}: {result}")
 
         return context
+
+
+def _stored_skill(skill_md: str, files: dict[str, str]) -> str:
+    """The object-store prefix holding an env skill's SKILL.md and its other files, one prefix per content; a file
+    whose path leaves the skill's folder is refused."""
+    if outside := [path for path in files if not path or PurePosixPath(path).is_absolute()
+                   or ".." in PurePosixPath(path).parts]:
+        raise ValueError(f"an env skill's files must stay inside its folder, not {outside}")
+    config = get_config()
+    store, contents = config.get_object_store(), {"SKILL.md": skill_md, **files}
+    digest = hashlib.sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
+    prefix = f"{config.get_artifact_key_prefix()}{_ENV_SKILL_PREFIX}/{digest}"
+    for path, text in contents.items():
+        store.put(f"{prefix}/{path}", text.encode(), content_type="text/markdown", allow_overwrite=True)
+    return store.object_url(prefix)
+
+
+async def _env_skills(context: TaskStepContext, agent: DeployedAgent, env_id: str) -> list[dict]:
+    """The skills the env ``env_id`` serves, each under its card's environment name: its own card's and each of its
+    child envs' (a gateway's servers, a computer's apps), each asked as its own card advertises it, a name another
+    already serves skills under skipped; refused for an env this run didn't deploy or
+    bind to ``agent``, or that serves none."""
+    deployed = next((d for d in context.deployed_envs if d.env_id == env_id), None)
+    if deployed is None:
+        raise RuntimeError(f"env '{env_id}' isn't deployed in this run")
+    if env_id not in agent.env_ids:
+        raise RuntimeError(f"env '{env_id}' isn't bound to agent '{agent.agent_name}': name it in the env_ids of its "
+                           "deploy_agent")
+    card = deployed.environment_card or {}
+    serving = [(None, _env_skill_name(card.get("name") or env_id, env_id))] if find_extension_method(
+        card, SKILL_EXTENSION_URI, "get") is not None else []
+    named = {card.get("name")} if serving else set()
+    for child in children(card):
+        if find_extension_method(child.card, SKILL_EXTENSION_URI, "get") is not None and child.name not in named:
+            named.add(child.name)
+            serving.append((child, _env_skill_name(child.name, f"{env_id}/{child.name}")))
+    if not serving:
+        raise RuntimeError(f"env '{env_id}' serves no skill: neither its card nor a child env's declares "
+                           f"{SKILL_EXTENSION_URI}")
+    return [await deployed.invoke(SKILL_EXTENSION_URI, "get", {"name": name}, child=child)
+            for child, name in serving]

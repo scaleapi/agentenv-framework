@@ -1,0 +1,262 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-antigravity-coding",
+ "agent": {
+  "name": "Antigravity",
+  "version": "1.0.0",
+  "model_name": "anthropic/claude-sonnet-5-5"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-28T17:39:15.947271Z",
+   "source": "user",
+   "message": "Create hello.py that prints the sum of the integers 1 to 100, run it with python3, and reply with only the number it prints.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-antigravity-coding",
+     "task_id": "f8a854d4-370d-4e92-b15b-b0a38bbc9422",
+     "message_id": "ec26b9fb13204ed68dd966e8b813c2f1",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-28T17:39:18.403Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "301ef3b9807341aa4e4adbe470a9b170:1",
+     "function_name": "edit_file",
+     "arguments": {
+      "file_path": "/app/hello.py"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "301ef3b9807341aa4e4adbe470a9b170:1",
+      "content": "Creating hello.py",
+      "extra": {
+       "agentenv": {
+        "arrived": {
+         "step_id": 4
+        }
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 19431,
+    "cached_tokens": 0,
+    "completion_tokens": 210,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-28T17:39:20.259Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "301ef3b9807341aa4e4adbe470a9b170:2",
+     "function_name": "run_command",
+     "arguments": {
+      "command_line": "python3 hello.py",
+      "working_dir": "/app"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "301ef3b9807341aa4e4adbe470a9b170:2",
+      "content": "{\"output\": \"5050\\r\\n\"}"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 19738,
+    "cached_tokens": 0,
+    "completion_tokens": 171,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-28T17:39:21.357Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "5050",
+   "metrics": {
+    "prompt_tokens": 19972,
+    "cached_tokens": 0,
+    "completion_tokens": 4,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-28T17:39:22.046778Z",
+   "source": "user",
+   "message": "Now change it to sum 1 to 1000, run it again, and reply with only the number.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-antigravity-coding",
+     "task_id": "6fc19c22-d047-4a68-ad77-9f9606fafcca",
+     "message_id": "151bcb34e6164e75a38edb2e6c50f6ba",
+     "turn": 1
+    }
+   }
+  },
+  {
+   "step_id": 6,
+   "timestamp": "2026-11-28T17:39:24.629Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "301ef3b9807341aa4e4adbe470a9b170:5",
+     "function_name": "edit_file",
+     "arguments": {
+      "file_path": "/app/hello.py"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "301ef3b9807341aa4e4adbe470a9b170:5",
+      "content": "Updating hello.py",
+      "extra": {
+       "agentenv": {
+        "arrived": {
+         "step_id": 8
+        }
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 20084,
+    "cached_tokens": 0,
+    "completion_tokens": 210,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 7,
+   "timestamp": "2026-11-28T17:39:26.737Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "301ef3b9807341aa4e4adbe470a9b170:6",
+     "function_name": "run_command",
+     "arguments": {
+      "command_line": "python3 hello.py",
+      "working_dir": "/app"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "301ef3b9807341aa4e4adbe470a9b170:6",
+      "content": "{\"output\": \"500500\\r\\n\"}"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 20391,
+    "cached_tokens": 0,
+    "completion_tokens": 171,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 8,
+   "timestamp": "2026-11-28T17:39:27.871Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "message": "500500",
+   "metrics": {
+    "prompt_tokens": 20625,
+    "cached_tokens": 0,
+    "completion_tokens": 4,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 120241,
+  "total_completion_tokens": 770,
+  "total_cached_tokens": 0,
+  "total_steps": 8,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "antigravity-sdk/1",
+   "adapter": {
+    "name": "antigravity-sdk-atif",
+    "version": "0.2.2"
+   }
+  }
+ }
+}

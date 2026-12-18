@@ -18,9 +18,12 @@ from agent_env.artifact.artifacts import docker_image as docker_image_module
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.artifact.store import get_artifact_store
 from agent_env.bundle import BundleError, BundleKind, dry_run_bundle, run_bundle
-from agent_env.bundle.run import _write_bundle
+from agent_env.bundle.run import _write_bundle, prepare_bundle
+from agent_env.bundle.resolve import build_step
 from agent_env.cli import cli
 from agent_env.config import get_config
+from agent_env.config.errors import ConfigError
+from agent_env.config.model import ENV_BASE_URL
 from agent_env.config.runtime import Config
 from agent_env.env import Env, GatewayEnv, MCPServerEnv, MultiEnv
 from agent_env.env import bootstrap
@@ -30,7 +33,7 @@ from agent_env.env.store import get_env_store
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
 from agent_env.providers.env_state.env_state_provider import EnvStateInstance
 from agent_env.providers.env_state.store import register_env_state_instance
-from agent_env.providers.sandbox_providers.local_sandbox import LocalSandboxProvider
+from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandboxProvider
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 from agent_env.store.routing import namespace_routing
 from agent_env.task_step.context import PromptResponse, TaskStepContext
@@ -39,12 +42,16 @@ from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
 from agent_env.task_step.task_steps.deploy_sandbox import DeploySandboxTaskStep
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep
 from tst.unit.bundle._support import layout, local_store, shipped_agent
+from tst.util.config import config_with_document
 
 LOCAL = ("localhost:5000/local/img:v1", "file:///state/img-v1.tar.gz")
 REMOTE = ("123456789012.dkr.ecr.us-west-2.amazonaws.com/img:v1", "s3://bucket/img-v1.tar.gz")
 PULLED_HERE = ("localhost:5000/local/img:v1", None)  # no tar.gz, so a sandbox pulls it from this machine's registry
 ARM64_HERE = (*LOCAL, "linux/arm64")  # built here on Apple silicon, as the infra bootstrap builds it
 HERE = "localhost:5000/local/img:v1 is in a registry on this machine, which a sandbox elsewhere can't pull from"
+
+# The lint warning a task with no verifier gets, which a run says before it writes.
+_NO_GRADE = "tasks/t.json: warning: no step grades this task, so a run has no score"
 
 
 @pytest.fixture
@@ -658,6 +665,28 @@ def test_an_env_type_that_deploys_itself_is_left_to_its_own_deploy(bundle_dir, m
     assert dry_run_bundle(bundle_dir, sandbox="modal").infra == ()
 
 
+class _BootsOnlyOnModalVm(_DeploysItself):
+    """One that only a provider elsewhere deploys, as a computer whose disk this machine can't boot."""
+
+    type: ClassVar[str] = "boots_only_on_modal_vm_preflight_test"
+
+    def deploy_refusal(self, *, sandbox_type=None, **options):
+        return None if sandbox_type == "modal_vm" else f"{sandbox_type or 'the default provider'} boots none of its disks"
+
+
+def test_a_steps_own_refusal_is_checked_on_the_sandbox_the_run_deploys_it_on(bundle_dir, monkeypatch):
+    registry = Config.env_registry
+    monkeypatch.setattr(Config, "env_registry",
+                        lambda self: {**registry(self), _BootsOnlyOnModalVm.type: _BootsOnlyOnModalVm})
+    with namespace_routing():
+        get_env_store().put_document(_BootsOnlyOnModalVm(id="disk", version=None))
+    _task(bundle_dir, [{"id": "env", "type": "deploy_env", "env_id": "disk"}])
+
+    dry_run_bundle(bundle_dir, sandbox="modal_vm")
+    assert _problems(lambda: dry_run_bundle(bundle_dir)) == [
+        "tasks/t.json: deploy_env 'env': the default provider boots none of its disks"]
+
+
 def test_a_multi_env_on_the_server_provider_is_left_to_deploy_envs_own_refusal(bundle_dir):
     crm = _env("crm")
     with namespace_routing():
@@ -753,6 +782,23 @@ def test_an_attached_state_instance_needs_the_service_db_by_its_own_type(bundle_
     assert [build.kind for build in dry_run_bundle(bundle_dir).infra] == kinds
 
 
+@pytest.mark.parametrize("step, kinds", [
+    ({"env_id": "crm"}, {"gateway", "service-db"}),
+    ({"env_id": "shop", "env_state_type": "external_db"}, {"gateway", "website-browser"}),
+    ({"env_id": "{{seed.env}}"}, set()),
+    ({"env_id": "absent"}, set()),
+], ids=["local-postgres", "website", "filled-in-by-the-run", "not-in-the-store"])
+def test_a_stored_tasks_gateway_deploys_name_their_infra_as_a_run_of_its_folder_does(bundle_dir, step, kinds):
+    _env("crm")
+    with namespace_routing():
+        WebsiteEnv.put(id="shop", backend_docker_image_artifact=_image("shop-back"),
+                       frontend_docker_image_artifact=_image("shop-front"), environment_name="shop")
+        steps = [build_step({"id": "env", "type": "deploy_env", **step}),
+                 build_step({"id": "box", "type": "deploy_sandbox", "sandbox_name": "box", "sandbox_mode": "vm"})]
+
+        assert preflight_module.stored_infra(steps) == kinds
+
+
 def test_infra_built_from_other_inputs_is_rebuilt_and_infra_built_from_this_releases_isnt(bundle_dir, monkeypatch):
     _env("crm")
     _task(bundle_dir, [{"id": "env", "type": "deploy_env", "env_id": "crm"}])
@@ -777,6 +823,19 @@ def test_missing_infra_in_stores_that_arent_local_is_refused_naming_its_put_comm
         "the service-db env 'default-db' isn't in the store, and agent-env builds infra envs only into local stores; "
         "put it with `agent-env env service-db put --id default-db`",
     ]
+
+
+def test_a_missing_browser_agent_env_doesnt_ship_is_reported_once_for_a_deploy_on_another_provider(bundle_dir,
+                                                                                                    monkeypatch):
+    with namespace_routing():
+        WebsiteEnv.put(id="shop", backend_docker_image_artifact=_image("shop-back", REMOTE),
+                       frontend_docker_image_artifact=_image("shop-front", REMOTE), environment_name="shop")
+    _task(bundle_dir, [{"id": "env", "type": "deploy_env", "env_id": "shop"}])
+    monkeypatch.setattr(get_config(), "default_website_browser_env_id", "browseruse-mcp")
+
+    problems = _problems(lambda: dry_run_bundle(bundle_dir, sandbox="modal_vm"))
+    assert [problem for problem in problems if "browseruse-mcp" in problem] == [next(
+        problem for problem in problems if problem.startswith("the website-browser env 'browseruse-mcp' isn't in the store"))]
 
 
 def test_a_gateway_deploy_on_another_provider_has_its_missing_infra_built_in_local_stores(bundle_dir, monkeypatch):
@@ -988,7 +1047,7 @@ def test_a_run_builds_its_infra_after_its_writes_and_before_its_tasks(bundle_dir
 
     run_bundle(bundle_dir, on_progress=lambda line: events.append(("say", line)))
 
-    assert events[:3] == [("say", "tasks/t.json: v1 (new)"), ("bootstrap", ["gateway", "service-db"]),
+    assert events[:4] == [("say", _NO_GRADE), ("say", "tasks/t.json: v1 (new)"), ("bootstrap", ["gateway", "service-db"]),
                           ("say", "[tasks/t.json] step 1/1 env (deploy_env)")]
     assert ("deploy", "crm") in events
 
@@ -1009,7 +1068,7 @@ def test_write_bundle_writes_and_sets_up_the_infra_its_tasks_deploy_on_and_runs_
 
     materialization = _write_bundle(bundle_dir, on_progress=lambda line: events.append(("say", line)))
 
-    assert events == [("say", "tasks/t.json: v1 (new)"), ("bootstrap", ["gateway", "service-db"])]
+    assert events == [("say", _NO_GRADE), ("say", "tasks/t.json: v1 (new)"), ("bootstrap", ["gateway", "service-db"])]
     assert [done.write.kind for done in materialization.writes] == [BundleKind.TASK]
 
 # The walk resolves each deploy's provider as its step does
@@ -1145,12 +1204,18 @@ def test_an_agent_or_agent_judge_needs_a_model_endpoint_unless_its_step_gives_on
              "judge_a2a_agent_id": "solver", "criteria": [{"id": "c1", "description": "done"}]}
     direct = {**judge, "id": "direct", "use_agent_judge": False}
     given = {**AGENT, "env_vars": {"LITELLM_API_KEY": "sk-1"}, "litellm_base_url": "http://models:4000"}
-    _task(bundle_dir, [AGENT, judge], name="judged")
+    asks = {"id": "ask", "type": "prompt_agent", "prompt_id": "agent", "prompt": "go", "depends_on": ["agent"]}
+    _task(bundle_dir, [AGENT, asks, judge], name="judged")
     _task(bundle_dir, [given, direct], name="given")
 
     assert _problems(lambda: dry_run_bundle(bundle_dir, sandbox="local")) == [
         "tasks/judged.json: step 'agent', tasks/judged.json: step 'judge' deploy an agent that calls the model endpoint, "
         "and no model endpoint is set: set LITELLM_BASE_URL, or [model] base_url in .agentenv/config.toml"]
+    with namespace_routing():  # a trainer gives the solver its endpoint, and the judge still needs the configured one
+        trained = lambda: prepare_bundle(bundle_dir, tasks=["judged"], sandbox="local", solver_endpoint=True)  # noqa: E731
+        assert _problems(trained) == [
+            "tasks/judged.json: step 'judge' deploys an agent that calls the model endpoint, and no model endpoint is "
+            "set: set LITELLM_BASE_URL, or [model] base_url in .agentenv/config.toml"]
     assert [entry.name for entry in dry_run_bundle(bundle_dir, tasks=["given"], sandbox="local").runs] == ["given"]
     monkeypatch.setenv("LITELLM_BASE_URL", "http://models:4000")
     [problem] = _problems(lambda: dry_run_bundle(bundle_dir, sandbox="local"))
@@ -1158,6 +1223,63 @@ def test_an_agent_or_agent_judge_needs_a_model_endpoint_unless_its_step_gives_on
                               "calls the model endpoint, and its API key can't be read: No model API key configured")
     monkeypatch.setenv("LITELLM_API_KEY", "sk-1")
     assert len(dry_run_bundle(bundle_dir, sandbox="local").runs) == 2
+
+
+@pytest.mark.parametrize("model", [{"base_url": "http://models:4000", "roles": {"agent": "a", "solver": "s"}},
+                                   {"base_url": "http://models:4000", "endpoints": {}}], ids=["role-twice", "unknown-key"])
+def test_a_model_table_that_doesn_t_parse_says_why_rather_than_reading_as_a_missing_endpoint(no_model, monkeypatch,
+                                                                                             model):
+    monkeypatch.setattr(preflight_module, "get_config", lambda: config_with_document({"model": model}))
+    with pytest.raises(ConfigError, match="sets both|unknown keys"):
+        MODEL_ENDPOINT_MISSING(frozenset({ENV_BASE_URL}))
+
+
+def test_a_deploy_sending_the_configured_key_to_another_url_is_refused_before_anything_runs(bundle_dir, monkeypatch):
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://models:4000/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "sk-1")
+    _agent("solver")
+    with namespace_routing():
+        A2AAgent.put(id="own-url", docker_image_artifact=_image("own-url-image"),
+                     default_env_vars={"LITELLM_BASE_URL": "http://other:5001"})
+    tests = {"id": "tests", "type": "run_container_unit_tests_verifier", "sandbox_name": "h", "container_name": "c",
+             "command": "true", "depends_on": [], "env_vars": {"ANTHROPIC_BASE_URL": "http://other:5001"}}
+    _task(bundle_dir, [{**AGENT, "litellm_base_url": "http://other:5001"}], name="step-url")
+    _task(bundle_dir, [{**AGENT, "env_vars": {"LITELLM_BASE_URL": "http://other:5001"}}], name="env-url")
+    _task(bundle_dir, [{**AGENT, "a2a_agent_id": "own-url"}], name="own-url")
+    _task(bundle_dir, [tests], name="unit-tests")
+    _task(bundle_dir, [{**AGENT, "litellm_base_url": "http://MODELS:4000/"},
+                       {**AGENT, "id": "keyed", "litellm_base_url": "http://other:5001",
+                        "env_vars": {"LITELLM_API_KEY": "theirs"}},
+                       {**tests, "env_vars": {"ANTHROPIC_BASE_URL": "http://other:5001", "ANTHROPIC_API_KEY": "x"}}],
+          name="fine")
+
+    refused = "other:5001 isn't the configured model endpoint, so the configured key isn't sent there"
+    problems = _problems(lambda: dry_run_bundle(bundle_dir, sandbox="local",
+                                                tasks=["step-url", "env-url", "own-url", "unit-tests", "fine"]))
+    assert sorted(problem.split(": ")[0] for problem in problems) == [
+        "tasks/env-url.json", "tasks/own-url.json", "tasks/unit-tests.json"]
+    assert any(problem.startswith("tasks/env-url.json: step 'agent' (and 1 more deploy): deploys agent 'solver'")
+               for problem in problems)  # step-url's, the same problem
+    assert all(refused in problem for problem in problems)
+    assert any("step 'agent': deploys agent 'own-url', but other:5001" in problem for problem in problems)
+    assert any("step 'tests': ANTHROPIC_BASE_URL: other:5001" in problem for problem in problems)
+    assert [entry.name for entry in dry_run_bundle(bundle_dir, tasks=["fine"], sandbox="local").runs] == ["fine"]
+    asks = {"id": "ask", "type": "prompt_agent", "prompt_id": "agent", "prompt": "go", "depends_on": ["agent"]}
+    _task(bundle_dir, [{**AGENT, "litellm_base_url": "http://other:5001"}, asks], name="trained")
+    with namespace_routing():  # a trainer gives the solver its own endpoint and key
+        assert prepare_bundle(bundle_dir, tasks=["trained"], sandbox="local", solver_endpoint=True)
+
+
+def test_an_agent_that_takes_no_credentials_needs_no_endpoint_or_key_wherever_its_step_points_it(bundle_dir, no_model):
+    with namespace_routing():
+        A2AAgent.put(id="stored-bare", docker_image_artifact=_image("stored-bare-image"),
+                     metadata={"takes_credentials": False})
+    layout(bundle_dir, {"agents/folder-bare/agent.toml": 'image = { ref = "docker.io/library/python:3.12-slim" }\n\n'
+                                                         '[metadata]\ntakes_credentials = false\n'})
+    _task(bundle_dir, [{**AGENT, "a2a_agent_id": "stored-bare", "litellm_base_url": "http://other:5001"},
+                       {**AGENT, "id": "folder", "a2a_agent_id": "folder-bare"}], name="bare")
+
+    assert [entry.name for entry in dry_run_bundle(bundle_dir, tasks=["bare"], sandbox="local").runs] == ["bare"]
 
 
 def test_an_agent_declaring_the_model_variables_itself_needs_no_endpoint_but_its_judge_does(bundle_dir, no_model):

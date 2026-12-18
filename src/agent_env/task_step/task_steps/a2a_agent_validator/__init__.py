@@ -1,6 +1,9 @@
 from .verify_a2a_agent_card import VerifyA2AAgentCardStep
+from .verify_a2a_atif import VerifyA2AAtifStep
 from .verify_a2a_agent_config_identity import VerifyA2AAgentConfigIdentityStep
+from .verify_a2a_control_token import VerifyA2AControlTokenStep
 from .verify_a2a_agent_mcp import VerifyA2AAgentMCPStep
+from .verify_a2a_builtin_tools import VerifyA2ABuiltinToolsStep
 from .verify_a2a_core_protocol import VerifyCoreA2AProtocolStep
 from .verify_a2a_install import VerifyA2AInstallStep
 from .verify_a2a_modalities import VerifyA2AModalitiesStep
@@ -13,8 +16,11 @@ from .verify_a2a_trajectory import VerifyA2ATrajectoryStep
 
 __all__ = [
     "VerifyA2AAgentCardStep",
+    "VerifyA2AAtifStep",
     "VerifyA2AAgentConfigIdentityStep",
+    "VerifyA2AControlTokenStep",
     "VerifyA2AAgentMCPStep",
+    "VerifyA2ABuiltinToolsStep",
     "VerifyCoreA2AProtocolStep",
     "VerifyA2AInstallStep",
     "VerifyA2AModalitiesStep",

@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional
 from agent_env.env.env_artifact_store import EnvArtifactType, get_env_artifact_store
 from agent_env.artifact.store import artifact_write_lock
 from agent_env.store.ids import derive_id, fs_safe, is_local_id
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 
 from .universe_comparison import classify_issues, compare_dicts, normalize
 
@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 class VerifyUniverseLoadExportRoundtripStep(TaskStep):
     type: ClassVar[str] = "verify_universe_load_export_roundtrip"
+    step_role = StepRole.GRADER
     entity_refs = (
         EntityRef.env("env_id"),
         EntityRef.artifact("universe_artifact_id", version_field="universe_artifact_version", artifact_type="environment_universe"),
@@ -101,7 +102,7 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
         # Phase 1: Resolve deployed env and universe artifact
         deployed = next((d for d in context.deployed_envs if d.env_id == self.env_id), None)
         if deployed is None:
-            raise RuntimeError(f"Env '{self.env_id}' not found in context.deployed_envs")
+            raise StepContextError(f"Env '{self.env_id}' not found in context.deployed_envs")
         env = Env.get(deployed.env_id, deployed.env_version)
         env = await type(env).from_deployed_env(deployed)
         universe = EnvironmentUniverseArtifact.get(self.universe_artifact_id, self.universe_artifact_version)
@@ -113,8 +114,12 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
         await env.load_environment_universe_artifact(universe)
         originals = {}
         for sa in environment_artifacts:
+            files = await asyncio.to_thread(sa.get_file_artifacts)
+            if len(files) > 1:
+                logger.info(f"{sa.environment_name}: {len(files)} files, not one JSON state; will only compare export1 vs export2")
+                continue
             try:
-                data = await asyncio.to_thread(lambda sa=sa: sa.get_file_artifact().load())
+                data = await asyncio.to_thread(next(iter(files.values())).load)
                 originals[sa.environment_name] = normalize(json.loads(data))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 logger.info(f"{sa.environment_name}: non-JSON artifact, will only compare export1 vs export2")
@@ -180,7 +185,8 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
 
         Faithfulness (this validator measures lossiness, so the bundle must not transform data):
         - ``original/<svc>.json`` references the universe's EXISTING per-service FileArtifacts
-          (verbatim bytes — what compare_dicts loaded), no re-serialization.
+          (verbatim bytes — what compare_dicts loaded), no re-serialization; a service of several
+          files has each at ``original/<svc>/<path>``.
         - ``export_1/<svc>.json`` references the FileArtifacts the export1 universe was built from
           (the exact bytes the programmatic verdict used).
         - ``export_2/<svc>.json`` is materialized fresh (export2 is not otherwise persisted), dumped
@@ -193,7 +199,11 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
         with artifact_write_lock(prefix):
             file_artifacts: dict[str, Any] = {}
             for sa in original_environment_artifacts:
-                file_artifacts[f"original/{sa.environment_name}.json"] = sa.get_file_artifact()
+                files = sa.get_file_artifacts()
+                if len(files) == 1:
+                    file_artifacts[f"original/{sa.environment_name}.json"] = next(iter(files.values()))
+                else:
+                    file_artifacts.update({f"original/{sa.environment_name}/{path}": file for path, file in files.items()})
             for sa in exported_universe.get_environment_artifacts():
                 file_artifacts[f"export_1/{sa.environment_name}.json"] = sa.get_file_artifact()
             for name, data in export2_raw.items():

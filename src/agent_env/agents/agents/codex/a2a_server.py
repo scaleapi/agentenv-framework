@@ -17,8 +17,10 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import tarfile
 import tempfile
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
@@ -46,6 +48,7 @@ from agentenv_protocol.a2a_agent import (
     ContextObjectTrajectoryRequest,
     ContextTrajectoryRequest,
     InlineSkillRequest,
+    ModelUsage,
     ObjectSnapshotLoadRequest,
     ObjectSnapshotSaveRequest,
     SkillAddResponse,
@@ -58,16 +61,21 @@ from agentenv_protocol.a2a_agent import (
     enable,
     extension,
 )
+from agentenv_protocol.a2a_agent.peer_agents import PEER_MCP_SERVER_NAME
 from agentenv_protocol.transfers import ReadObject, TransferError, Uploaded, download, upload
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 
 import codex_config
+from codex_atif import CodexAtif
 from codex_bridge import (
     SESSIONS_DIR,
+    CodexResult,
+    ThreadCalls,
     find_rollout_path,
     get_last_attribution_snapshot,
     kill_running_clis,
+    now,
     run_codex,
 )
 from codex_kit import DurableSessionRefs, in_thread_to_its_end, install_skill, json_error_bodies, read_object_bytes
@@ -227,6 +235,12 @@ def _discard_execution_task(context_id: str, task: asyncio.Task) -> None:
         _active_execution_tasks.pop(context_id, None)
 
 
+def _builds_atif(request: TaskRequest[CodexConfig]) -> bool:
+    """Whether the task feeds an atif/1 copy; a protocol from before ``builds_atif`` is taken to, and its copy is built
+    only when the run prescribed it."""
+    return getattr(request.trajectory, "builds_atif", True)
+
+
 class CodexConfig(AgentConfig):
     model: str | None = None
     effort: str | None = None
@@ -235,6 +249,14 @@ class CodexConfig(AgentConfig):
     project_id: str | None = None
     task_id: str | None = None
     timeout_seconds: int = 1800
+    # Tool calls a turn may make; see run_codex.
+    max_turns: int | None = None
+    # Which of the CLI's own tools it may use. With any selection, the MCP tools agent-env gives it stay.
+    builtin_tools: codex_config.CodexTools | None = None
+    # Whether a turn gets the SDK's peer_agents MCP tools, to message the task's other agents.
+    peer_tools: bool = True
+    # False: the CLI's own web search is off whatever builtin_tools selects.
+    web_tools: bool = True
 
 
 @asynccontextmanager
@@ -293,6 +315,26 @@ class _LimitedWriter:
 
     def tell(self):
         return self.written
+
+
+# What Codex keeps of a thread in CODEX_HOME's stores beside its rollout, which a snapshot doesn't carry: a save
+# refuses while any of them holds rows, rather than leave a resumed thread without them. The thread index and its
+# history projection are rebuilt from the rollout, so they aren't among them.
+_UNCARRIED_STORES = {"goals_*.sqlite": ("thread_goals", "thread_goal_continuation_deferrals"),
+                     "memories_*.sqlite": ("stage1_outputs", "jobs"),
+                     "queue_*.sqlite": ("queued_items", "queued_thread_revisions")}
+
+
+def _uncarried_state(codex_home: Path) -> list[str]:
+    """The tables of Codex's stores beside the rollout that hold rows (``_UNCARRIED_STORES``)."""
+    held = []
+    for pattern, tables in _UNCARRIED_STORES.items():
+        for path in sorted(codex_home.glob(pattern)):
+            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+                present = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                held += [f"{path.name}:{table}" for table in tables if table in present
+                         and db.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]]
+    return held
 
 
 def _build_workspace_archive(path: Path) -> None:
@@ -564,6 +606,55 @@ _HOST_WORKDIR = "/app"
 _INSTALL_COMMANDS_HOST = [_UNPACK, _ENDPOINT + f"bash {{work_dir}}/agent/install.sh host {{agent_name}} {{a2a_port}} {_HOST_WORKDIR}"]
 
 
+# Codex's names for the counts Usage takes; OpenAI's input counts the cache.
+_COUNT_NAMES = {"input_tokens": "input_tokens", "output_tokens": "output_tokens",
+                "cache_read_tokens": "cached_input_tokens", "cache_write_tokens": "cache_write_input_tokens"}
+
+
+def _usage(result: CodexResult, model: str | None = None) -> Usage:
+    """The turn's tool calls and token counts: the CLI's own, for this turn alone, its subagents' included
+    (``token_usage``), by the model each thread ran on (``models``). OpenAI counts the cache in a call's input, so
+    ``input_tokens`` holds the cached reads and writes, and the reasoning is part of ``output_tokens``. A turn the CLI
+    gave no counts for, as one whose counters went back, reports none, its model requests counted in
+    ``unreported_calls`` rather than as nothing used; a turn the bridge stopped counts there too the request that was in
+    flight, which the CLI never counted. The service tier and speed are the ones its relay read (``service_level``)."""
+    counts = result.token_usage or {}
+    details: dict[str, Any] = {}
+    if result.model_requests is not None:
+        details["model_calls"] = result.model_requests
+    if counts.get("reasoning_output_tokens"):
+        details["reasoning_tokens"] = counts["reasoning_output_tokens"]
+    inputs, outputs = counts.get("input_tokens"), counts.get("output_tokens")
+    if inputs is None or outputs is None:
+        if result.model_requests or result.unreported_calls:
+            details["unreported_calls"] = (result.model_requests or 0) + result.unreported_calls
+        return Usage(tool_call_count=result.tool_call_count, **result.service_level, provider_details=details)
+    if result.unreported_calls:
+        details["unreported_calls"] = result.unreported_calls
+    return Usage(tool_call_count=result.tool_call_count, total_tokens=inputs + outputs, input_includes_cache=True,
+                 **{ours: counts.get(theirs) for ours, theirs in _COUNT_NAMES.items()},
+                 models=_by_model(result.threads, model), **result.service_level, provider_details=details)
+
+
+def _by_model(threads: list[ThreadCalls], model: str | None) -> tuple[ModelUsage, ...]:
+    """The threads' counts by the model each ran on, a subagent's as ``spawn_agent`` chose it, one whose rollout names
+    none counted as ``model``'s, the turn's; none when no model is known for a thread."""
+    by_model: dict[str, list[ThreadCalls]] = {}
+    for thread in threads:
+        if not (name := thread.model or model):
+            return ()
+        by_model.setdefault(name, []).append(thread)
+
+    def total(name: str, of: list[ThreadCalls]) -> int | None:
+        values = [thread.counts[name] for thread in of if name in thread.counts]
+        return sum(values) if values else None
+
+    return tuple(ModelUsage(
+        model=name, calls=None if any(thread.requests is None for thread in of) else sum(t.requests for t in of),
+        **{ours: total(theirs, of) for ours, theirs in _COUNT_NAMES.items()}, input_includes_cache=True)
+        for name, of in by_model.items())
+
+
 @a2a_agent(
     identity=AgentIdentity(
         name="Codex",
@@ -586,7 +677,11 @@ _INSTALL_COMMANDS_HOST = [_UNPACK, _ENDPOINT + f"bash {{work_dir}}/agent/install
         enable(
             TRAJECTORY_V1,
             live=True,
-            description="Retrieve a task's Codex --json trajectory, also while it runs.",
+            native=TRAJECTORY_FORMAT,
+            atif=CodexAtif,
+            description=(
+                "Retrieve a task's Codex --json trajectory, also while it runs; atif/1 when the run prescribes it."
+            ),
         ),
         enable(
             ATTRIBUTION_PROBE_V1,
@@ -607,8 +702,10 @@ _INSTALL_COMMANDS_HOST = [_UNPACK, _ENDPOINT + f"bash {{work_dir}}/agent/install
             # Port the agent's A2A server listens on inside the container.
             a2a_port=8000,
             # Every placeholder referenced in install_commands must be in this list.
+            optional_params=["control_token"],
             required_params=["container", "work_dir", "agent_ctx_tar", "a2a_port", *_ENDPOINT_PARAMS],
             install_commands_host=_INSTALL_COMMANDS_HOST,
+            optional_params_host=["control_token"],
             required_params_host=["work_dir", "agent_ctx_tar", "a2a_port", "agent_name", *_ENDPOINT_PARAMS],
             workdir_host=_HOST_WORKDIR,
             user_host="root",
@@ -664,8 +761,21 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
                     if event.get("type") == "thread.started" and event.get("thread_id"):
                         self.set_session_ref_for_context(context_id, event["thread_id"])
 
+                # peer_tools False turns the SDK's peer_agents server off for this turn's CLI run alone: config.toml,
+                # which concurrent turns share, keeps its entry, so a turn that wants it can't hand it back to this one.
+                mcp_servers = {name: server for name, server in request.mcp_servers.items()
+                               if cfg.peer_tools or name != PEER_MCP_SERVER_NAME}
                 try:
                     await codex_config.write_mcp_servers(request.mcp_servers)
+                    # The catalog read a selection may need counts against the turn's time limit.
+                    started = time.monotonic()
+                    catalog = await codex_config.catalog_overrides(cfg.builtin_tools, cfg.timeout_seconds)
+                    remaining_s = cfg.timeout_seconds
+                    if catalog:
+                        remaining_s -= time.monotonic() - started
+                        if remaining_s <= 0:
+                            raise RuntimeError(
+                                f"no time left of the turn's {cfg.timeout_seconds}s after the catalog read")
                     async with _workspace_barrier.shared():
                         result = await run_codex(
                             prompt=prompt,
@@ -674,12 +784,20 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
                             effort=cfg.effort,
                             system_prompt=cfg.system_prompt,
                             output_format=cfg.output_format,
-                            timeout_s=cfg.timeout_seconds,
+                            timeout_s=remaining_s,
                             # Forward LiteLLM attribution per subprocess.
                             project_id=cfg.project_id,
                             task_id=cfg.task_id,
                             event_callback=_record_event,
-                            config_overrides=codex_config.role_overrides(request.mcp_servers, cfg.role),
+                            aux_callback=request.trajectory.aux if _builds_atif(request) else None,
+                            max_turns=cfg.max_turns,
+                            mcp_urls=[info["url"] for info in mcp_servers.values()],
+                            config_overrides=[*codex_config.role_overrides(mcp_servers, cfg.role),
+                                              *codex_config.disabled_server_overrides(
+                                                  request.mcp_servers.keys() - mcp_servers.keys()),
+                                              *codex_config.builtin_tools_overrides(
+                                                  cfg.builtin_tools, web_tools=cfg.web_tools),
+                                              *catalog],
                         )
                 except Exception as e:
                     logger.error(f"codex CLI invocation raised: {e}", exc_info=True)
@@ -692,6 +810,11 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
 
                 if result.session_id:
                     self.set_session_ref_for_context(context_id, result.session_id)
+                if result.token_usage or result.model_requests is not None:
+                    # Usage the CLI's events omit: a turn it was stopped in has no turn.completed.
+                    request.trajectory.append({"type": "agentenv.usage", "usage": result.token_usage,
+                                               "model_requests": result.model_requests,
+                                               "timestamp": now()})
         finally:
             if execution_task is not None:
                 _discard_execution_task(context_id, execution_task)
@@ -715,7 +838,7 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
             .add_text(result.response or (result.error or ""))
             .add_data(data)
             .session_ref(result.session_id)
-            .usage(Usage(tool_call_count=result.tool_call_count))
+            .usage(_usage(result, cfg.model))
             .build()
         )
 
@@ -781,6 +904,7 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
             )
         return {
             "trajectory": trajectory,
+            "format": TRAJECTORY_FORMAT,
             "is_live": is_live,
             "session_id": self.session_ref_for_context(context_id),
             "harness": HARNESS,
@@ -796,7 +920,8 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
     async def upload_context_trajectory(self, request: ContextObjectTrajectoryRequest) -> dict[str, Any]:
         trajectory = (await self._context_trajectory(request.context_id))["trajectory"]
         body = json.dumps(trajectory, separators=(",", ":"), default=str).encode()
-        return {"objects": {"trajectory": _answer(await upload(request.objects.trajectory, body))}}
+        return {"objects": {"trajectory": _answer(await upload(request.objects.trajectory, body))},
+                "format": TRAJECTORY_FORMAT}
 
     @extension(SNAPSHOT_V1.save)
     async def save_snapshot(self, request: ObjectSnapshotSaveRequest) -> dict[str, Any]:
@@ -831,6 +956,10 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
                     status_code=409,
                     detail="another context is mid-turn; retry after it completes",
                 )
+            held = await asyncio.to_thread(_uncarried_state, SESSIONS_DIR.parent)
+            if held:
+                raise HTTPException(status_code=409, detail=(
+                    f"Codex holds state a snapshot doesn't carry ({held}); a resumed thread would go on without it"))
             rollout_path = find_rollout_path(thread_id)
             if rollout_path is None:
                 raise HTTPException(

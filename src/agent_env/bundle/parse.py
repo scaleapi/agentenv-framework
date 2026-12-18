@@ -16,15 +16,18 @@ import tomllib
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Sequence
+
+from packaging.requirements import InvalidRequirement, Requirement
 
 from agent_env.bundle._fs import Unreadable, fold, home, on_disk, read_regular, show, with_article
 from agent_env.entity.refs import EntityKind
 from agent_env.plugins._bundles import AGENT_ALIASES, ALIASES_FILE, ARTIFACT_ALIASES, ENV_ALIASES, read_aliases
-from agent_env.store.ids import LOCAL_PREFIX, MAX_AUTHORED_LOCAL_ID_BYTES, validate_local_id
+from agent_env.store.ids import (HF_NAMESPACE, HF_PREFIX, LOCAL_PREFIX, MAX_AUTHORED_LOCAL_ID_BYTES, is_local_id,
+                                 local_namespace, validate_local_id)
 from agent_env.utils.paths import LEAVINGS, os_reason
 
 BUNDLE_TOML = "bundle.toml"
@@ -62,7 +65,35 @@ _ORDER = {kind: index for index, kind in enumerate(BundleKind)}
 CONFIG_FILES = {BundleKind.ENV: "env.toml", BundleKind.AGENT: "agent.toml", BundleKind.ARTIFACT: "artifact.toml"}
 _DEFAULT_TYPE = {BundleKind.ENV: "mcp_server", BundleKind.AGENT: "a2a_agent"}
 _EVAL_KEYS = ("tasks", "type", "id")
+_TASK_KEYS = ("steps", "headline_verifiers")
 _FILE_SUFFIX = {BundleKind.TASK: ".json", BundleKind.EVAL: ".toml"}
+
+
+def task_file_parts(data: Any) -> tuple[list[dict], list[str] | None]:
+    """A task file's steps and ``headline_verifiers``: a bare array of steps, or ``{"headline_verifiers": [...],
+    "steps": [...]}``. Raises ValueError saying what's wrong with any other shape."""
+    steps, headlines = data, None
+    if isinstance(data, dict):
+        if unknown := sorted(set(data) - set(_TASK_KEYS)):
+            raise ValueError(f"unknown key{'s' * (len(unknown) > 1)} {', '.join(map(repr, unknown))}; a task file's "
+                             f"object takes {' and '.join(_TASK_KEYS)}")
+        steps, headlines = data.get("steps"), data.get("headline_verifiers")
+    if not (isinstance(steps, list) and all(isinstance(step, dict) for step in steps)) or not (
+            headlines is None or isinstance(headlines, list) and all(isinstance(h, str) for h in headlines)):
+        raise ValueError("a task file must be a JSON array of step objects, or an object whose steps is one and whose "
+                         "headline_verifiers lists step ids")
+    for index, step in enumerate(steps):
+        for key in ("id", "type"):
+            if isinstance(step.get(key), (list, dict)):
+                raise ValueError(f"step #{index}'s {key} is a JSON {'array' if isinstance(step[key], list) else 'object'}"
+                                 f"; it must be a string")
+    return steps, headlines
+
+
+def task_file_body(steps: list[dict], headlines: Sequence[str] | None) -> list[dict] | dict[str, Any]:
+    """A task file holding ``steps`` and ``headlines``, as ``task_file_parts`` reads it back: the bare array when there
+    are no headlines."""
+    return {"headline_verifiers": list(headlines), "steps": steps} if headlines else steps
 
 
 @dataclass(frozen=True)
@@ -74,6 +105,8 @@ class BundleEntry:
     type: str  # declared, else the kind's default; for artifacts, inferred from the directory
     # The toml as written ({} when absent), a task's steps, None for skills.
     config: Any = field(compare=False, repr=False)
+    # A task file's headline_verifiers, None when it names none.
+    headline_verifiers: tuple[str, ...] | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -87,6 +120,8 @@ class Bundle:
     # The aliases its aliases.toml gives its agents and envs, by table and then folder name, which a reference names
     # one by once the bundle is installed.
     aliases: Mapping[str, Mapping[str, tuple[str, ...]]] = field(default_factory=dict)
+    # The plugin packages its bundle.toml requires, each a pip requirement; None when it has no bundle.toml.
+    requires: tuple[str, ...] | None = None
 
 
 class BundleError(ValueError):
@@ -111,7 +146,8 @@ def is_ignored(name: str) -> bool:
 
 def parse_bundle(root: Path, *, id_root: str | None = None, name: str | None = None) -> Bundle:
     """Parse the bundle at ``root``. An entry-point bundle passes its ``@local/<dist>/<name>``
-    root and name; otherwise both come from the folder's canonical path. Raises BundleError."""
+    root and name, and a bundle downloaded from the Hugging Face Hub its ``@hf/<org>/<repo>[/<name>]`` root;
+    otherwise both come from the folder's canonical path. Raises BundleError."""
     return _Parser(_canonical(Path(root)), id_root, name).parse()
 
 
@@ -127,6 +163,7 @@ class _Parser:
         self.problems: list[str] = []
         self.ignored: list[Path] = []
         self.aliases_file: Path | None = None
+        self.bundle_toml: Path | None = None
         self.entry_point = id_root is not None
         self.root_ok = True
         if id_root is None:
@@ -145,6 +182,7 @@ class _Parser:
         entries = [entry for kind, path in kinds.items() for entry in self._scan_kind(kind, path)]
         self._check_unique(entries)
         aliases = self._aliases(entries)
+        requires = self._requires()
         if self.problems:
             raise BundleError(self.problems)
         entries.sort(key=lambda entry: (_ORDER[entry.kind], entry.name))
@@ -156,6 +194,7 @@ class _Parser:
             entries=tuple(entries),
             ignored=tuple(sorted(self.ignored)),
             aliases=aliases,
+            requires=requires,
         )
 
     def _aliases(self, entries: list[BundleEntry]) -> dict[str, dict[str, tuple[str, ...]]]:
@@ -187,6 +226,16 @@ class _Parser:
                                       f"{table}.{name}: {alias!r} is the {noun} {other.name!r}'s {what}")
         return declared
 
+    def _requires(self) -> tuple[str, ...] | None:
+        """The plugin packages the bundle's bundle.toml requires, each a pip requirement naming a package by name and
+        version, not by URL; None when it has no bundle.toml."""
+        if self.bundle_toml is None:
+            return None
+        requires, problems = read_requires(self.bundle_toml)
+        for problem in problems:
+            self._problem(self.bundle_toml, problem)
+        return requires
+
     def _derive_id_root(self) -> str:
         id_root, problems = _id_root(self.root)
         for path, message in problems:
@@ -212,9 +261,14 @@ class _Parser:
         for entry in listing:
             if entry.name in misspelled:
                 continue
-            if fold(entry.name) == fold(BUNDLE_TOML):
-                self._problem(entry.path, "reserved: a bundle takes its name from the folder and its "
-                              "description from README.md")
+            if entry.name == BUNDLE_TOML:
+                node = self._node(Path(entry.path), entry)
+                if node == _FILE:
+                    self.bundle_toml = Path(entry.path)
+                elif node == _DIR:
+                    self._problem(entry.path, "must be a file, not a folder")
+            elif fold(entry.name) == fold(BUNDLE_TOML):
+                self._problem(entry.path, f"spell it {BUNDLE_TOML}, the file a bundle declares the plugins it needs in")
             elif entry.name == ALIASES_FILE:
                 node = self._node(Path(entry.path), entry)
                 if node == _FILE:
@@ -291,10 +345,12 @@ class _Parser:
         return read.get(kind, self._artifact)(name, path)
 
     def _task(self, name: str, path: Path) -> BundleEntry:
-        steps = self._read_json(path)
-        if not (isinstance(steps, list) and all(isinstance(step, dict) for step in steps)):
-            self._skip(path, "a task file must be a JSON array of step objects")
-        return self._make(BundleKind.TASK, name, path, "task", steps)
+        try:
+            steps, headlines = task_file_parts(self._read_json(path))
+        except ValueError as e:
+            self._skip(path, str(e))
+        entry = self._make(BundleKind.TASK, name, path, "task", steps)
+        return replace(entry, headline_verifiers=tuple(headlines) if headlines else None)
 
     def _eval(self, name: str, path: Path) -> BundleEntry:
         config = self._read_toml(path)
@@ -425,9 +481,13 @@ class _Parser:
         return entity_id
 
     def _check_declared(self, entity_id: Any, where: Path, *, what: str = "id", artifact: bool = False) -> None:
-        if not isinstance(entity_id, str) or not entity_id.startswith(LOCAL_PREFIX):
-            self._skip(where, f"{what} {_brief(entity_id)}: ids declared in a bundle must start with "
-                       f"{LOCAL_PREFIX!r}, since a bare id names an entity in a shared store")
+        if not isinstance(entity_id, str) or not is_local_id(entity_id):
+            self._skip(where, f"{what} {_brief(entity_id)}: ids declared in this bundle must start with "
+                       f"{self._declarable()}, since a bare id names an entity in a shared store")
+        if foreign_hub_id(entity_id, self.id_root):
+            self._skip(where, f"{what} {_brief(entity_id)}: an {HF_PREFIX!r} id names an entity of a bundle run from "
+                       "the Hugging Face Hub, so a bundle declares one only under its own id root, which "
+                       "agent-env run hf:// gives it")
         size = _size(entity_id)
         if size > MAX_AUTHORED_LOCAL_ID_BYTES:
             limit = MAX_AUTHORED_LOCAL_ID_BYTES
@@ -440,6 +500,11 @@ class _Parser:
             self._skip(where, f"{what} {_brief(entity_id)} must be NFC-normalized")
         if artifact and "__" in entity_id.rsplit("/", 1)[1]:
             self._skip(where, f'{what} {_brief(entity_id)}: "__" is reserved for derived artifact ids')
+
+    def _declarable(self) -> str:
+        """What an id this bundle declares may start with: ``@local/``, and for a Hub bundle its own root."""
+        own = f" or {self.id_root + '/'!r}" if local_namespace(self.id_root) == HF_NAMESPACE else ""
+        return f"{LOCAL_PREFIX!r}{own}"
 
     # Across entities
 
@@ -566,6 +631,44 @@ class _Parser:
         if text.startswith(self.root_text + os.sep):
             text = text[len(self.root_text) + 1:]
         return show(text)
+
+
+def read_requires(path: Path) -> tuple[tuple[str, ...], list[str]]:
+    """The plugin packages the bundle.toml at ``path`` requires, and each problem with it: a requirement must name a
+    package by name and version, not by URL."""
+    problems = []
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError as e:
+        return (), [f"can't be read: {os_reason(e)}"]
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        return (), [f"isn't valid TOML: {e}"]
+    for key in sorted(data.keys() - {"requires"}):
+        problems.append(f"{key!r} isn't a key it takes; it takes requires")
+    requires = data.get("requires", [])
+    if not isinstance(requires, list) or not all(isinstance(line, str) for line in requires):
+        return (), [*problems, 'requires must be a list of pip requirements, such as ["agentenv-browser>=1.2"]']
+    for line in requires:
+        if not line.isprintable():
+            problems.append(f"requires: {line!r} holds a character that can't be printed, so it can't be shown as "
+                            "written before it's installed")
+            continue
+        try:
+            requirement = Requirement(line)
+        except InvalidRequirement as e:
+            problems.append(f"requires: {line!r} isn't a pip requirement: {e}")
+            continue
+        if requirement.url:
+            problems.append(f"requires: {line!r} names a URL; name the package and the versions it needs, which "
+                            "install from wherever whoever runs the bundle installs from")
+    return tuple(requires), problems
+
+
+def foreign_hub_id(entity_id: str, id_root: str) -> bool:
+    """Whether ``entity_id`` is an ``@hf`` id outside ``id_root``. Only ``agent-env run hf://`` roots a bundle in the
+    ``@hf`` namespace, so an id there says the entity came from the Hub; a bundle may declare one only under its own
+    root."""
+    return local_namespace(entity_id) == HF_NAMESPACE and entity_id != id_root and not entity_id.startswith(f"{id_root}/")
 
 
 def root_problems(root: Path) -> list[str]:

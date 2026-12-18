@@ -24,7 +24,7 @@ START_TIMEOUT_S=120
 STOP_TIMEOUT_S=10
 dockerfile_arg() { sed -n "s/^ARG $1=//p" "$here/Dockerfile"; }
 NODE_VERSION=$(dockerfile_arg NODE_VERSION)
-AGENT_FILES="a2a_server.py opencode_bridge.py opencode_kit.py requirements.txt run.sh"
+AGENT_FILES="a2a_server.py opencode_api.py opencode_atif.py opencode_bridge.py opencode_date.py opencode_kit.py requirements.txt run.sh agent_clock/agent_egress.py clock/clockpage.py model_relay/model_relay.py"
 
 # put SRC DEST replaces DEST by a rename, so a binary an earlier install's agent still runs can be replaced; put_dir SRC
 # DEST copies a folder to DEST, which isn't there.
@@ -78,7 +78,8 @@ if ! on 'command -v bash >/dev/null'; then
 fi
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
-fetch() { curl -fsSL --retry 3 "$1" -o "$2"; }
+# One more go when curl fails: --retry passes over some transient failures, such as a reset HTTP/2 stream (exit 92).
+fetch() { curl -fsSL --retry 3 "$1" -o "$2" || { sleep 2; curl -fsSL --retry 3 "$1" -o "$2"; }; }
 checked() {  # checked FILE SHA256: FILE is what was published, or the install stops
   [ "$(sha256 "$1")" = "$2" ] || { echo "$(basename "$1") doesn't match its published checksum" >&2; exit 1; }
 }
@@ -105,12 +106,23 @@ chmod 0755 "$stage/uv-$uv_cpu-unknown-linux-musl/uv"
 printf '#!/bin/sh\nexec %s "$@"\n' "$(quoted "$root/npm/node_modules/opencode-ai/bin/opencode.exe")" > "$stage/opencode"
 chmod 0755 "$stage/opencode"
 
+# The CLI's model calls go through the turn's model relay, in the agent's Python, which reads the system's CA
+# certificates, and a bare image has none: such a target's agent trusts certifi's, from that Python, unless the trust
+# lines name a bundle.
+certifi=$root/venv/lib/python$PYTHON_VERSION/site-packages/certifi/cacert.pem
+needs_cas=
+on 'for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem
+  do [ -s "$f" ] && exit 0; done; exit 1' || needs_cas=1
+case ${AGENT_TRUST_ENV:-} in *SSL_CERT_FILE=*) needs_cas= ;; esac
+
 # The model endpoint and CA, as the agent's environment, readable by its user only.
 {
   for name in LITELLM_API_KEY LITELLM_BASE_URL LITELLM_EXTRA_HEADERS; do
     printf '%s=%s\n' "$name" "$(quoted "${!name:-}")"
   done
   [ -z "${AGENT_TRUST_ENV:-}" ] || printf '%s\n' "$AGENT_TRUST_ENV"
+  [ -z "${AGENTENV_CONTROL_TOKEN:-}" ] || printf 'AGENTENV_CONTROL_TOKEN=%s\n' "$(quoted "$AGENTENV_CONTROL_TOKEN")"
+  [ -z "$needs_cas" ] || printf 'SSL_CERT_FILE=%s\n' "$(quoted "$certifi")"
   # OpenCode's state, its sessions and skills, as the image keeps it under /data.
   printf 'A2A_PORT=%s\nOPENCODE_WORKSPACE_DIR=%s\nHOME=%s\n' \
     "$(quoted "$port")" "$(quoted "$workspace")" "$(quoted "$root/data")"
@@ -133,7 +145,7 @@ put "$stage/agent.env" "$root/agent.env"
 put "$here/package.json" "$root/npm/package.json"
 put "$here/package-lock.json" "$root/npm/package-lock.json"
 for file in $AGENT_FILES; do
-  put "$here/$file" "$root/app/$file"
+  put "$here/$file" "$root/app/${file##*/}"
 done
 on "chmod 0600 $r/agent.env && chmod 0755 $r/bin/uv $r/bin/opencode $r/app/run.sh"
 
@@ -147,7 +159,7 @@ on "cd $r/npm && export PATH=$r/node/bin:\$PATH npm_config_cache=$r/cache/npm np
   && cd $r && export UV_PYTHON_PREFERENCE=only-managed UV_PYTHON_INSTALL_DIR=$r/python \
   UV_CACHE_DIR=$r/cache/uv && bin/uv venv --quiet --clear --python $PYTHON_VERSION venv \
   && bin/uv pip install --quiet --python venv/bin/python -r app/requirements.txt \
-  && rm -rf $r/cache"
+  && rm -rf $r/cache && [ -s $(quoted "$certifi") ]"
 
 if [ "$mode" = container ]; then
   docker exec -d -u 0 "$target" sh -c "exec $r/app/run.sh $r > $r/agent.log 2>&1"

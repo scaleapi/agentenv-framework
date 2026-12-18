@@ -7,6 +7,7 @@ import logging
 import re
 
 import pytest
+from agentenv_protocol.a2a_agent import Usage
 from click.testing import CliRunner
 
 import agent_env.bundle.run as run_module
@@ -24,10 +25,15 @@ from agent_env.config.runtime import Config
 from agent_env.entity.refs import EntityRef
 from agent_env.store import Filter
 from agent_env.store.routing import namespace_routing
+from agent_env.a2a_agent.protocol import TerminalResponse
+from agent_env.config.model import ModelRole
+from agent_env.config.model_pricing import ModelPrice, PriceTable
 from agent_env.task import Task
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
-from tst.unit.bundle._support import layout, local_store, plan_of
+from agent_env.task_step import usage as usage_module
+from agent_env.task_step.usage import StepUsage
+from tst.unit.bundle._support import fake_plugins, layout, local_store, plan_of
 
 ROOT = "@local/~/triage"
 DRY_RUN = "Dry run: nothing is written or run.\n"
@@ -73,11 +79,48 @@ class _Failing(_Scored):
         raise RuntimeError("boom")
 
 
+class _FailsAtLength(_Scored):
+    type = "fails_at_length_run_test"
+
+    async def execute(self, context):
+        raise RuntimeError("The env's services didn't start:\nitems exited (1):\n    ModuleNotFoundError: No module named 'x'")
+
+
 class _Cancelled(_Scored):
     type = "cancelled_run_test"
 
     async def execute(self, context):
         raise asyncio.CancelledError
+
+
+class _Spends(_Scored):
+    """Records a solver turn of 1,000 input and 10 output tokens on gpt-4.1-mini and a judge call of 500 and 20 on
+    judge-1, as a prompt step and a judge record theirs."""
+
+    type = "spends_run_test"
+
+    async def execute(self, context):
+        usage = StepUsage(context, self.id)
+        usage.start(ModelRole.SOLVER, "gpt-4.1-mini", None)
+        usage.turn(ModelRole.SOLVER, TerminalResponse(response_text="", usage=Usage(
+            input_tokens=1000, output_tokens=10, input_includes_cache=True)))
+        usage.call(ModelRole.JUDGE, Usage(input_tokens=500, output_tokens=20, input_includes_cache=True),
+                   model="judge-1", endpoint_host=None)
+        return context
+
+
+class _ReadsCache(_Scored):
+    """Records a solver turn of 1,000 input tokens, 600 of them read from the cache, on gpt-4.1-mini, whose price here
+    gives no cache read rate."""
+
+    type = "reads_cache_run_test"
+
+    async def execute(self, context):
+        usage = StepUsage(context, self.id)
+        usage.start(ModelRole.SOLVER, "gpt-4.1-mini", None)
+        usage.turn(ModelRole.SOLVER, TerminalResponse(response_text="", usage=Usage(
+            input_tokens=1000, output_tokens=10, cache_read_tokens=600, input_includes_cache=True)))
+        return context
 
 
 class _RecordsModels(_Scored):
@@ -91,6 +134,20 @@ class _RecordsModels(_Scored):
         context.record_model("user simulator", self.id, overrides.get("user_model"))
         context.record_model("judge", self.id, overrides.get("judge_model"))
         return context
+
+
+class _SplitGrade(_Scored):
+    """Records a grade whose judge took 3 samples and they split on one criterion, as a sampled rubrics judge does."""
+
+    type = "split_grade_run_test"
+
+    async def execute(self, context):
+        samples = [{"score": 1.0, "passed": True}, {"score": 1.0, "passed": True}, {"score": 0.0, "passed": False}]
+        context.metadata.setdefault("grades", {})[self.id] = {
+            "verifier_status": "graded", "score": 1.0,
+            "verifier_criteria": [{"id": "c1", "score": 1.0, "agreement": 1.0, "samples": [samples[0]] * 3},
+                                  {"id": "c2", "score": 1.0, "agreement": 0.67, "samples": samples}]}
+        return await super().execute(context)
 
 
 class _NamesAgent(_Scored):
@@ -111,6 +168,15 @@ class _NamesAgent(_Scored):
         return {**super().to_dict(), "a2a_agent_id": self.a2a_agent_id}
 
 
+# The hint a run gives for the step types these tests register through configuration, as a config file would.
+CONFIGURED = ("this bundle uses the step type 'scored_run_test' and the step type 'failing_run_test' (tasks/a.json: "
+              "step 'check', and 3 more), which this machine's configuration registers; whoever runs it needs that "
+              "configuration too")
+CONFIGURED_WITH_AGENT = ("this bundle uses the step type 'scored_run_test', the step type 'names_agent_run_test' and "
+                         "the step type 'failing_run_test' (tasks/a.json: step 'check', and 4 more), which this "
+                         "machine's configuration registers; whoever runs it needs that configuration too")
+
+
 def _scored(score):
     return json.dumps([{"id": "check", "type": "scored_run_test", "verifier_id": "v", "score": score}])
 
@@ -128,8 +194,10 @@ LAYOUT = {
 @pytest.fixture(autouse=True)
 def registries(monkeypatch):
     steps = {**Config().task_step_registry(),
-             **{cls.type: cls for cls in (_Scored, _Failing, _Cancelled, _NamesAgent, _RecordsModels)}}
+             **{cls.type: cls for cls in (_Scored, _Failing, _FailsAtLength, _Cancelled, _NamesAgent, _RecordsModels,
+                                                         _Spends, _ReadsCache, _SplitGrade)}}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
+    fake_plugins(monkeypatch)  # no installed package ships these classes
     monkeypatch.setattr(_Scored, "seen", [])
     monkeypatch.setattr(_Scored, "peak", 0)
 
@@ -153,7 +221,7 @@ def docker(monkeypatch):
 
     def build(dockerfile, context, tag, *, platform, labels=None):
         builds.append(tag)
-        held[tag] = (labels or {}).get(host_images._SOURCES_LABEL)
+        held[tag] = (labels or {}).get(host_images.SOURCES_LABEL)
 
     monkeypatch.setattr(host_images, "build_image", build)
     monkeypatch.setattr(host_images, "_built_from", held.get)
@@ -179,7 +247,7 @@ def test_each_run_keeps_its_outcome_scores_and_context_and_a_failure_doesnt_stop
     result = run_bundle(bundle_dir)
     a, b, c = result.runs
 
-    assert [run.outcome for run in result.runs] == [Outcome.PASSED, Outcome.BELOW_ONE, Outcome.FAILED]
+    assert [run.outcome for run in result.runs] == [Outcome.PASSED, Outcome.BELOW_THRESHOLD, Outcome.FAILED]
     assert result.failed
     assert (a.scores, b.scores, c.scores) == ({"check": 1.0}, {"check": 0.5}, {})
     assert isinstance(c.error, RuntimeError)
@@ -223,7 +291,7 @@ def test_each_task_runs_at_the_version_materializing_left(bundle_dir, monkeypatc
     result = run_bundle(bundle_dir, evals=["smoke"])
 
     assert [(run.entry.name, run.task.version, run.outcome) for run in result.runs] == [
-        ("a", 2, Outcome.BELOW_ONE), ("b", 1, Outcome.BELOW_ONE)]
+        ("a", 2, Outcome.BELOW_THRESHOLD), ("b", 1, Outcome.BELOW_THRESHOLD)]
     assert result.evals[0].version == 1  # it names its tasks without a version, so it is reused
 
 
@@ -329,6 +397,7 @@ def test_progress_is_reported_and_a_progress_callback_that_raises_stops_without_
     run_bundle(bundle_dir, tasks=["a"], on_progress=lines.append)
 
     assert [re.sub(r"\d+\.\ds", "<t>", line) for line in lines] == [
+        CONFIGURED,
         "tasks/a.json: v1 (new)",
         "[tasks/a.json] step 1/1 check (scored_run_test)",
         "[tasks/a.json] step 1/1 check done in <t>",
@@ -342,21 +411,21 @@ def test_progress_is_reported_and_a_progress_callback_that_raises_stops_without_
         raise BrokenPipeError
 
     assert run_bundle(bundle_dir, tasks=["a"], on_progress=broken).runs[0].outcome is Outcome.PASSED
-    assert calls == ["tasks/a.json: v1, unchanged"]
+    assert calls == [CONFIGURED]
 
 
 def test_a_run_says_before_it_builds_an_image_and_names_the_image_apart_from_its_agent(bundle_dir, docker,
                                                                                       monkeypatch):
     """As it does for an image a deploy on this machine runs, which preflight names."""
-    monkeypatch.setattr(run_module, "preflight_run",
-                        lambda plan, tasks, sandbox, played: Preflight(frozenset(), (),
-                                                                       frozenset({f"{ROOT}/solver__agent_image"})))
+    monkeypatch.setattr(run_module, "preflight_run", lambda plan, tasks, sandbox, played, solver_endpoint: Preflight(
+        frozenset(), (), frozenset({f"{ROOT}/solver__agent_image"})))
     layout(bundle_dir, BUILT_AGENT)
     lines = []
 
     run_bundle(bundle_dir, tasks=["agent"], on_progress=lines.append)
 
-    assert lines[:4] == [
+    assert lines[:5] == [
+        CONFIGURED_WITH_AGENT,
         "agents/solver (Dockerfile image): building with docker, which can take minutes",
         "agents/solver (Dockerfile image): v1 (new)",
         "agents/solver: v1 (new)",
@@ -373,20 +442,31 @@ def test_a_cancelled_run_raises_rather_than_being_kept_as_a_failure(bundle_dir):
 
 
 @pytest.mark.parametrize("metadata, outcome", [
-    ({}, Outcome.UNSCORED),
+    ({}, Outcome.FAILED),
     ({"verifications": {"v": {"score": 1}}}, Outcome.PASSED),
-    ({"verifications": {"v": {"score": 0.9}}}, Outcome.BELOW_ONE),
-    ({"verifications": {"v": {"score": "n/a"}}}, Outcome.UNSCORED),
-    ({"verifications": {"v": {"score": 1}, "v-trajectory-mistakes": {"score": 0.4}}}, Outcome.BELOW_ONE),
+    ({"verifications": {"v": {"score": 0.9}}}, Outcome.BELOW_THRESHOLD),
+    ({"verifications": {"v": {"score": "n/a"}}}, Outcome.FAILED),
+    ({"verifications": {"v": {"score": 1}, "v-trajectory-mistakes": {"score": 0.4}}}, Outcome.PASSED),
     ({"verifications": {"v": {"score": 1}}, "failed_steps": [{"step_id": "check"}]}, Outcome.FAILED),
     ({"verifications": {"v": {"score": 1}}, "failed_steps": [{"step_id": "check", "retried": True}]}, Outcome.PASSED),
-], ids=["unscored", "passed", "below-one", "not-a-number", "another-score-below-one", "tolerant-failure",
-        "retried-failure"])
-def test_an_outcome_is_the_worst_of_its_failures_and_scores(bundle_dir, metadata, outcome):
+], ids=["grader-recorded-nothing", "passed", "below-threshold", "not-a-number", "only-the-headline-decides",
+        "headline-step-failed", "retried-failure"])
+def test_an_outcome_is_its_headlines_unless_a_failure_leaves_it_ungraded(bundle_dir, metadata, outcome):
     task = Task(id="t", version=1, steps=[_Scored(id="check", version=None, verifier_id="v")])
     entry = plan_of(bundle_dir).bundle.entries[0].entry
 
     assert TaskRun(entry, task, TaskStepContext(metadata=metadata), None, 0.0).outcome is outcome
+
+
+def test_a_runs_outcome_reads_its_tasks_named_headline(bundle_dir):
+    steps = [_Scored(id="check", version=None, verifier_id="v"), _Scored(id="other", version=None, verifier_id="w")]
+    entry = plan_of(bundle_dir).bundle.entries[0].entry
+    context = TaskStepContext(metadata={"verifications": {"v": {"score": 1}, "w": {"score": 0.2}}})
+
+    named = Task(id="t", version=1, steps=steps, headline_verifiers=["check"])
+    assert TaskRun(entry, named, context, None, 0.0).outcome is Outcome.PASSED
+    assert TaskRun(entry, Task(id="t", version=1, steps=steps), context, None, 0.0).outcome is Outcome.GRADED
+    assert Outcome.BELOW_ONE is Outcome.BELOW_THRESHOLD
 
 
 @pytest.fixture
@@ -436,8 +516,9 @@ def test_the_cli_prints_every_run_and_eval_and_exits_1_when_a_run_failed(bundle_
     assert summary == (
         "Tasks:\n"
         "  tasks/a.json v1: passed (check: 1), <t>, instance a-<id>\n"
-        "  tasks/b.json v1: scored below 1 (check: 0.5), <t>, instance b-<id>\n"
-        "  tasks/c.json v1: failed at step 'boom': RuntimeError: boom, <t>, instance c-<id>\n"
+        "  tasks/b.json v1: below threshold (check: 0.5), <t>, instance b-<id>\n"
+        "  tasks/c.json v1: ungraded: task_error (the task's own step failed; fix the task) at step 'boom': "
+        "RuntimeError: boom, <t>, instance c-<id>\n"
         "Evals:\n"
         "  evals/full.toml v1: 1 of 2 passed, 1 failed\n"
         "  evals/smoke.toml v1: 1 of 2 passed\n"
@@ -472,11 +553,88 @@ def test_the_cli_runs_each_role_on_its_model_names_them_and_a_rerun_on_others_wr
     assert (bundle_dir / "tasks" / "models.json").read_text() == written
 
 
+def test_the_cli_names_the_criteria_a_sampled_judges_samples_split_on_in_a_grade_that_stood(bundle_dir, quiet_logs):
+    layout(bundle_dir, {"tasks/split.json": json.dumps([{"id": "judge", "type": "split_grade_run_test"}])})
+
+    result = CliRunner().invoke(cli, ["run", str(bundle_dir), "--task", "split"])
+
+    assert result.exit_code == 0, result.output
+    assert "    samples split: judge on c2 (2 of 3 pass)" in result.output.splitlines()
+
+
+@pytest.fixture
+def prices(monkeypatch):
+    """gpt-4.1-mini at $0.40 and $1.60 per million input and output tokens, judge-1 at $3 and $15."""
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: PriceTable({
+        "gpt-4.1-mini": ModelPrice(input=0.4, output=1.6), "judge-1": ModelPrice(input=3.0, output=15.0)},
+        "litellm@test"))
+
+
+def test_a_runs_usage_is_its_ledger_split_by_role_and_model(bundle_dir, prices):
+    layout(bundle_dir, {"tasks/spends.json": json.dumps([{"id": "spend", "type": "spends_run_test"}])})
+
+    (run,) = run_bundle(bundle_dir, tasks=["spends"]).runs
+
+    assert {(entry["role"], entry["model"]) for entry in run.usage} == {
+        ("solver", "gpt-4.1-mini"), ("judge", "judge-1")}
+    summary = run.usage_summary
+    assert [(share.role, share.model, share.input_tokens, share.output_tokens) for share in summary.shares] == [
+        ("solver", "gpt-4.1-mini", 1000, 10), ("judge", "judge-1", 500, 20)]
+    assert summary.cost_usd == pytest.approx(0.000416 + 0.0018) and not summary.lower_bound
+    assert summary.sources == ("litellm@test",)
+
+
+def test_a_usage_read_that_fails_leaves_the_run_and_its_result_without_a_cost(bundle_dir, prices, monkeypatch):
+    layout(bundle_dir, {"tasks/spends.json": json.dumps([{"id": "spend", "type": "spends_run_test"}])})
+    monkeypatch.setattr(run_module, "find_task_instance", lambda instance_id: (_ for _ in ()).throw(
+        ConnectionError("store unreachable")))
+
+    (run,) = run_bundle(bundle_dir, tasks=["spends"]).runs
+
+    assert run.error is None and not run.cancelled and run.usage == () and run.usage_summary is None
+
+
+def test_the_cli_prints_a_cost_priced_on_an_assumed_cache_rate_as_at_most(bundle_dir, prices, quiet_logs):
+    layout(bundle_dir, {"tasks/cached.json": json.dumps([{"id": "read", "type": "reads_cache_run_test"}])})
+
+    result = CliRunner().invoke(cli, ["run", str(bundle_dir), "--task", "cached"])
+
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert "    cost: at most $0.0004 (solver gpt-4.1-mini at most $0.0004, 1.0k in, 10 out)" in lines
+
+
+def test_the_cli_prints_each_runs_cost_by_role_and_model_and_an_evals_total(bundle_dir, prices, quiet_logs):
+    layout(bundle_dir, {"tasks/spends.json": json.dumps([{"id": "spend", "type": "spends_run_test"}]),
+                        "evals/spending.toml": 'tasks = ["spends", "a"]\n'})
+
+    result = CliRunner().invoke(cli, ["run", str(bundle_dir), "--eval", "spending"])
+
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    cost = ("cost: $0.0022 (solver gpt-4.1-mini $0.0004, 1.0k in, 10 out; judge judge-1 $0.0018, 500 in, 20 out)")
+    assert f"    {cost}" in lines
+    assert f"    {cost.replace('cost:', 'cost over 2 runs:')}" in lines
+    assert lines[-1] == "Costs priced from LiteLLM's price map, litellm@test."
+
+
 def test_the_cli_exits_0_when_no_run_failed_even_if_one_scored_below_1(bundle_dir, quiet_logs):
     result = CliRunner().invoke(cli, ["run", str(bundle_dir), "--eval", "smoke"])
 
     assert result.exit_code == 0, result.output
-    assert "tasks/b.json v1: scored below 1" in result.output
+    assert "tasks/b.json v1: below threshold" in result.output
+
+
+def test_the_cli_keeps_each_run_to_one_line_and_prints_an_error_it_cut_after_the_summary(bundle_dir, quiet_logs):
+    (bundle_dir / "tasks/loud.json").write_text(json.dumps([{"id": "env", "type": "fails_at_length_run_test"}]))
+
+    result = CliRunner().invoke(cli, ["run", str(bundle_dir), "--task", "loud"])
+
+    line = next(line for line in result.output.splitlines() if line.startswith("  tasks/loud.json v1: "))
+    assert ("ungraded: task_error (the task's own step failed; fix the task) at step 'env': RuntimeError: The env's "
+            "services didn't start: … ModuleNotFoundError: No module named 'x'") in line
+    assert result.output.endswith("tasks/loud.json at step 'env':\nThe env's services didn't start:\nitems exited (1):\n"
+                                  "    ModuleNotFoundError: No module named 'x'\n"), result.output
 
 
 def test_the_cli_prints_an_unknown_sandbox_as_one_line(bundle_dir, quiet_logs):
@@ -541,7 +699,9 @@ def test_the_cli_dry_run_prints_what_the_run_would_write_and_run_and_exits_0(bun
     assert result.exit_code == 0, result.output
     assert result.output == (
         DRY_RUN
-        + "artifacts/script: v1 (new)\n"
+        + f"{CONFIGURED}\n"
+        "tasks/code.json: warning: no step grades this task, so a run has no score\n"
+        "artifacts/script: v1 (new)\n"
         "tasks/a.json: v1 (new)\n"
         "tasks/b.json: v1 (new)\n"
         "tasks/c.json: v1 (new)\n"
@@ -583,7 +743,9 @@ def test_the_cli_dry_run_reads_another_bundles_entity_and_says_why_an_agent_pinn
     assert result.exit_code == 0, result.output
     assert result.output.startswith(
         DRY_RUN
-        + f"agents/solver: v2 (artifact {image} has a new version in the store (v1 → v2))\n"
+        + f"{CONFIGURED}\n"
+        "tasks/agent.json: warning: no step grades this task, so a run has no score\n"
+        f"agents/solver: v2 (artifact {image} has a new version in the store (v1 → v2))\n"
         "tasks/agent.json: v1, unchanged\n"
         "\n"
         "Store refs:\n"
@@ -601,7 +763,8 @@ def test_the_cli_dry_run_lists_an_image_it_would_write_and_builds_nothing(bundle
     assert result.exit_code == 0, result.output
     assert result.output == (
         DRY_RUN
-        + "agents/solver (Dockerfile image): v1 (new)\n"
+        + f"{CONFIGURED_WITH_AGENT}\n"
+        "agents/solver (Dockerfile image): v1 (new)\n"
         "agents/solver: v1 (new)\n"
         "tasks/agent.json: v1 (new)\n"
         "\n"

@@ -2,12 +2,18 @@
 answers is what its schema says."""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal, Optional
 
 from mcp.types import CallToolResult, ImageContent, TextContent
 from pydantic import BaseModel
 
 from .operations import Effect
+
+#: The ``_meta`` key of a tool answer that carries a frame: when the driver captured it, in real time (RFC 3339, UTC).
+CAPTURED_AT_META = "agentenv.io/capturedAt"
+#: The ``_meta`` key of a tool answer that carries an image: the image's size in bytes, before base64.
+IMAGE_BYTES_META = "agentenv.io/imageBytes"
 
 
 class DisplayData(BaseModel):
@@ -16,13 +22,35 @@ class DisplayData(BaseModel):
     scale: float
 
 
+class DialogData(BaseModel):
+    type: str
+    message: str
+    default_text: str = ""
+
+
+class FileChooserData(BaseModel):
+    multiple: bool
+
+
+class PageData(BaseModel):
+    """The page a frame shows, on a computer whose screen is a website browser's active tab."""
+    tab: str
+    url: str
+    title: str
+    dialog: Optional[DialogData] = None
+    file_chooser: Optional[FileChooserData] = None
+
+
 class FrameData(BaseModel):
+    """A frame as an agent sees it. When it was captured isn't part of it: the driver keeps real time, which in a
+    computer on the universe's clock would tell the agent the real date; the tool's answer carries it in its ``_meta``
+    (``CAPTURED_AT_META``) for the callers that line frames up with a recording."""
     frame_id: str
     width: int
     height: int
     display: DisplayData
     parent_frame_id: Optional[str] = None
-    captured_at: str
+    page: Optional[PageData] = None
 
 
 class ScreenshotResult(FrameData):
@@ -51,6 +79,19 @@ class InputResult(BaseModel):
     others_since_frame: int
     effect: Optional[EffectData] = None
     frame: Optional[FrameData] = None
+
+
+class TabData(BaseModel):
+    tab: str
+    url: str
+    title: str
+    active: bool
+    #: The label of the lease it's in, None for the browser's default context.
+    context: Optional[str] = None
+
+
+class TabsResult(InputResult):
+    tabs: list[TabData]
 
 
 class WaitResult(BaseModel):
@@ -85,10 +126,18 @@ class PointerListResult(BaseModel):
     pointers: list[PointerData]
 
 
-def send(result: BaseModel, image: tuple[str, str] | None = None) -> CallToolResult:
+def send(result: BaseModel, image: tuple[str, str] | None = None,
+         captured_at: datetime | None = None) -> CallToolResult:
     """A result as a tool answers: the summary as the text block, then the image (base64, MIME type) when there is
-    one, and the result as structured content with its unset fields left out."""
+    one, and the result as structured content with its unset fields left out; when its frame was ``captured_at``,
+    that real time in its ``_meta``, which a client doesn't show its model, and with an image, its size in bytes."""
     content: list = [TextContent(type="text", text=result.summary)]
     if image is not None:
         content.append(ImageContent(type="image", data=image[0], mimeType=image[1]))
-    return CallToolResult(content=content, structuredContent=result.model_dump(mode="json", exclude_none=True))
+    meta = {}
+    if captured_at is not None:
+        meta[CAPTURED_AT_META] = captured_at.isoformat().replace("+00:00", "Z")
+    if image is not None:
+        meta[IMAGE_BYTES_META] = len(image[0]) * 3 // 4 - image[0][-2:].count("=")
+    return CallToolResult(content=content, structuredContent=result.model_dump(mode="json", exclude_none=True),
+                          _meta=meta or None)

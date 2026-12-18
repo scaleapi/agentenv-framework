@@ -18,6 +18,7 @@ from agent_env.cli.utils import (
 from agent_env.utils.card_naming import card_name_from_github, card_name_from_source
 from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM, build_image
 from agent_env.env import Env, MCPServerEnv
+from agent_env.env.envs.mcp_server import server_settings_problems
 from agent_env.store.ids import derive_id, image_repository
 
 
@@ -118,12 +119,17 @@ def _gate_release(env, report_dirs, override: bool) -> None:
 @env_provider_type_option("What deploys the env: 'gateway' (a gateway and service database in front of the server), 'server' (the "
                           "server on its own), or the type of an installed agent_env.env_providers plugin")
 @click.option("--metadata", "metadata_pairs", multiple=True, help="Metadata key=value pair (repeatable)")
+@click.option("--setting", "setting_pairs", multiple=True,
+              help="An environment variable its server's container is handed, KEY=VALUE (repeatable); a secret's value "
+                   "is a secret:KEY or env:NAME reference, resolved only when the container is written")
+@click.option("--secret-setting", "secret_settings", multiple=True,
+              help="The name of a --setting that is a secret (repeatable)")
 @click.option("--validate", "run_validation", is_flag=True, default=False,
               help="Run the release gate after registering: validate the env and exit non-zero if it fails")
 @click.option("--override", "override", is_flag=True, default=False,
               help="Run the release gate but publish even if it fails (records an audited override); implies --validate")
 @build_platform_option
-def put(env_id: str, dockerfile: str | None, context_path: str | None, dockerfile_github_url: str | None, docker_context_github_url: str | None, image_ref: str | None, environment_name: str | None, env_provider_type: str, metadata_pairs: tuple[str, ...], run_validation: bool, override: bool, build_platform: str):
+def put(env_id: str, dockerfile: str | None, context_path: str | None, dockerfile_github_url: str | None, docker_context_github_url: str | None, image_ref: str | None, environment_name: str | None, env_provider_type: str, metadata_pairs: tuple[str, ...], setting_pairs: tuple[str, ...], secret_settings: tuple[str, ...], run_validation: bool, override: bool, build_platform: str):
     """Build and upload an MCP server environment, or register one over an image already in a registry."""
 
     environment_name = resolve_environment_name(environment_name, allow_missing=True)
@@ -150,6 +156,17 @@ def put(env_id: str, dockerfile: str | None, context_path: str | None, dockerfil
             sys.exit(1)
         key, value = pair.split("=", 1)
         user_metadata[key] = value
+    settings = {}
+    for pair in setting_pairs:
+        if "=" not in pair:
+            click.echo("Error: each --setting is KEY=VALUE", err=True)
+            sys.exit(1)
+        key, value = pair.split("=", 1)
+        settings[key] = value
+    if problems := server_settings_problems(settings, list(secret_settings)):
+        click.echo("Error: " + "; ".join(problems), err=True)
+        sys.exit(1)
+    server_settings = {"settings": settings, "secret_settings": list(secret_settings)}
 
     if dockerfile_github_url:
         if environment_name is None:
@@ -179,6 +196,7 @@ def put(env_id: str, dockerfile: str | None, context_path: str | None, dockerfil
             github_token=os.environ.get("GITHUB_TOKEN"),
             metadata=user_metadata if user_metadata else None,
             on_progress=_on_progress,
+            **server_settings,
         ))
         click.echo(f"Created MCPServerEnv: id={env.id} version={env.version} environment_name={env.environment_name} env_provider_type={env.env_provider_type}")
         if run_validation or override:
@@ -234,6 +252,7 @@ def put(env_id: str, dockerfile: str | None, context_path: str | None, dockerfil
         environment_name=environment_name,
         env_provider_type=env_provider_type,
         metadata=metadata if metadata else None,
+        **server_settings,
     )
     click.echo(f"Created MCPServerEnv: id={env.id} version={env.version} environment_name={env.environment_name} env_provider_type={env.env_provider_type}")
     if run_validation or override:

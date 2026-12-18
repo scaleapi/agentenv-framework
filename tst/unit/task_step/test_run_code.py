@@ -7,23 +7,28 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import signal
 import subprocess
 import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
+from agentenv_protocol.client import control_headers
 from agent_env.artifact import FileArtifact
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
 from agent_env.env.env import DeployedEnv, DeployedGatewayEnv, DeployedSandboxEnv, EnvNeedsSandbox
-from agent_env.providers.sandbox_providers.local_sandbox import LocalSandbox
+from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.providers.sandbox_providers.sandbox import Sandbox, VmSandbox
-from agent_env.task_step.context import DeployedAgent, DeployedSandbox, TaskStepContext
+from agent_env.task_step.context import DeployedAgent, DeployedSandbox, StepContextError, TaskStepContext
 from agent_env.task_step.task_steps import run_code as _run_code_module
+from tst.unit.computer_home import CARD, TOKEN, Computer
 from tst.unit.event_loop_probe import on_event_loop
 from agent_env.task_step.task_steps.run_code import (
     RunCodeExecutionError,
@@ -42,7 +47,7 @@ def _make_context(*, with_agent=True, metadata=None):
     )
     env = DeployedGatewayEnv(
         env_id="env-x", env_version=1, gateway_url="", mcp_url="",
-        db_web_url=None, sandbox_id="sb-env",
+        sandbox_id="sb-env",
     )
     return TaskStepContext(
         deployed_agents=[agent] if with_agent else [],
@@ -292,19 +297,19 @@ _CARD_URL = "https://abc.modal.host/.well-known/agent-env.json"
 @pytest.mark.parametrize("deployed,expected", [
     (DeployedGatewayEnv(env_id="gw", env_version=1, sandbox_id="sb", gateway_url="https://abc.modal.host",
                         environment_card_url=_CARD_URL, environment_card={"name": "gw"}),
-     {"id": "gw", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp"}),
+     {"id": "gw", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp", "headers": {}}),
     (DeployedSandboxEnv(env_id="srv", env_version=1, sandbox_id="sb", env_provider_type="server",
                         environment_card_url=_CARD_URL, environment_card={"name": "srv"}),
-     {"id": "srv", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp"}),
+     {"id": "srv", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp", "headers": {}}),
     # a plugin's env, whose card puts its MCP endpoint elsewhere
     (DeployedSandboxEnv(env_id="plug", env_version=1, sandbox_id="sb", env_provider_type="a-plugins",
                         environment_card_url=_CARD_URL,
                         environment_card={"name": "plug",
                                           "additionalInterfaces": [{"transport": "mcp", "url": "/v2/mcp"}]}),
-     {"id": "plug", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/v2/mcp"}),
+     {"id": "plug", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/v2/mcp", "headers": {}}),
     # a record from before the card, which kept only its MCP URL
     (DeployedSandboxEnv(env_id="old", env_version=1, sandbox_id="sb", mcp_url="https://abc.modal.host/mcp"),
-     {"id": "old", "url": None, "mcp_url": "http://127.0.0.1:18765/mcp"}),
+     {"id": "old", "url": None, "mcp_url": "http://127.0.0.1:18765/mcp", "headers": {}}),
 ])
 def test_an_envs_address_and_mcp_endpoint_come_from_its_card_whatever_deployed_it(deployed, expected):
     sandbox = _ContainerEnvSandbox({18765: "https://abc.modal.host"})
@@ -324,11 +329,11 @@ def _written_input(sandbox):
 
 
 @pytest.mark.asyncio
-async def test_a_script_on_an_envs_host_gets_the_envs_address_and_mcp_endpoint_as_that_host_reaches_them():
+async def test_a_script_on_an_envs_host_gets_the_envs_address_and_mcp_endpoint_as_that_host_reaches_them_and_its_token():
     ctx = _make_context(with_agent=False)
     ctx.deployed_envs[0] = DeployedGatewayEnv(
         env_id="env-x", env_version=1, sandbox_id="sb-env", gateway_url="https://abc.modal.host",
-        environment_card_url=_CARD_URL, environment_card={"name": "env-x"},
+        environment_card_url=_CARD_URL, environment_card={"name": "env-x"}, control_token="s3cret",
     )
     with _sandbox([(0, "", ""), (0, "2", ""), (0, "{}", "")], agent_mode=False) as sandbox:
         sandbox.tunnel_urls = {18765: "https://abc.modal.host"}
@@ -336,6 +341,7 @@ async def test_a_script_on_an_envs_host_gets_the_envs_address_and_mcp_endpoint_a
 
     assert _written_input(sandbox)["env"] == {
         "id": "env-x", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp",
+        "headers": control_headers("s3cret"),
     }
 
 
@@ -358,7 +364,7 @@ async def test_a_script_for_an_env_in_a_container_sandbox_runs_in_that_container
         ctx = await _step(env_id="env-x").execute(ctx)
 
     assert ctx.metadata["script_results"]["run-code-1"] == {
-        "id": "env-x", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp",
+        "id": "env-x", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp", "headers": {},
     }
     assert not any(command[0] in ("sudo", "docker") for command in sandbox.commands)
 
@@ -488,7 +494,7 @@ async def test_sandbox_target_honors_the_sandboxs_type():
 
 @pytest.mark.asyncio
 async def test_sandbox_target_names_a_sandbox_the_run_never_deployed():
-    with pytest.raises(RuntimeError, match="^Sandbox 'ghost' not found in context.deployed_sandboxes$"):
+    with pytest.raises(StepContextError, match="^Sandbox 'ghost' not found in context.deployed_sandboxes$"):
         await _step(sandbox_name="ghost")._sandbox_target(_sandbox_context())
 
 
@@ -835,6 +841,16 @@ def test_runner_parses_as_python_3_9():
     ast.parse(_RUNNER.read_text(), feature_version=(3, 9))
 
 
+def test_on_windows_the_runner_ends_the_scripts_process_tree_as_it_has_no_process_groups():
+    ran = []
+    runner = {"os": SimpleNamespace(name="nt"), "subprocess": SimpleNamespace(run=lambda argv, **_: ran.append(argv))}
+    exec(_RUNNER.read_text().partition("\nif sys.argv[1:2] in")[0], runner)
+
+    runner["_signal_group"](4242, signal.SIGTERM)
+
+    assert ran == [["taskkill", "/T", "/F", "/PID", "4242"]]
+
+
 def _runner_args(run_dir, body, timeout):
     """Stage the runner, script and input as run_code does, the runner inside the run dir."""
     (run_dir / "runner.py").write_text(_RUNNER.read_text())
@@ -948,6 +964,20 @@ def test_a_forwarded_signal_the_script_ignores_is_followed_by_sigkill(tmp_path):
     assert proc.wait(timeout=30) == 128 + signal.SIGKILL
     assert 5 <= time.monotonic() - started < 30
     assert _gone_within(child)
+
+
+def test_clearing_a_folder_ends_the_runner_still_running_from_it_with_all_it_started_then_removes_it(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    proc = subprocess.Popen(_runner_args(run_dir, _STARTS_A_CHILD, 60))
+    child = _wait_for_pid(run_dir)
+
+    cleared = subprocess.run([sys.executable, "-I", "-c", _RUNNER.read_text(), "--clear", str(run_dir)],
+                             capture_output=True, text=True, timeout=60)
+
+    assert cleared.returncode == 0, cleared.stderr
+    assert proc.wait(timeout=30) == 128 + signal.SIGTERM
+    assert _gone_within(child) and not run_dir.exists()
 
 
 def test_artifact_files_named_after_the_supervisors_imports_never_run_in_it(tmp_path):
@@ -1289,3 +1319,102 @@ async def test_a_directory_named_after_a_stdlib_module_still_runs(tmp_path):
     assert ctx.metadata["script_results"]["r"] == {"shadowed": True}
 
 
+
+
+@pytest.fixture
+def computer(tmp_path, monkeypatch):
+    (tmp_path / "home").mkdir()
+    return Computer(tmp_path / "home").install(monkeypatch)
+
+
+async def _run_in(computer, body, deployed=None, **step):
+    """Execute a run_code step for the computer's env with a script of ``body``."""
+    ctx = TaskStepContext(deployed_envs=[deployed or computer.deployed()])
+    with patch("agent_env.artifact.Artifact.get", return_value=_file_artifact(body=body)), \
+            patch.object(FileArtifact, "load", _load_body):
+        return await _step(env_id="desk", **step).execute(ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_script_for_a_computer_runs_inside_it_and_reaches_its_driver_on_loopback_with_its_token(computer):
+    body = b"import os\ndef run(inp):\n    return {'env': inp['env'], 'cwd': os.getcwd()}\n"
+
+    ctx = await _run_in(computer, body)
+
+    result = ctx.metadata["script_results"]["run-code-1"]
+    assert result["env"] == {"id": "desk", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp",
+                             "headers": control_headers(TOKEN)}
+    assert computer.headers and all(sent == control_headers(TOKEN) for sent in computer.headers)
+    assert Path(result["cwd"]).resolve() == computer.home.resolve()
+    run_dir = ".agentenv/run_code/run-code-1"
+    assert [call[1] for call in computer.calls if call[0] == "data/add"] == [
+        [{"path": f"{run_dir}/script.py"}], [{"path": f"{run_dir}/input.json"}], [{"path": f"{run_dir}/runner.py"}]]
+    tool = ["python3", "-I", "-c", _RUNNER.read_text(encoding="utf-8")]
+    runs = [params for kind, params, *_ in computer.calls if kind == "run"]
+    assert [params["argv"] for params in runs] == [
+        [*tool, "--clear", run_dir], ["python3", f"{run_dir}/runner.py", run_dir, "run", "script.py", "600"],
+        [*tool, "--size", f"{run_dir}/output.json"], [*tool, "--clear", run_dir]]
+    assert runs[1]["timeout_s"] == 610
+    assert ("data/get", [f"{run_dir}/output.json"]) in computer.calls
+    assert not (computer.home / run_dir).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_script_in_a_computer_is_reported_and_leaves_no_run_folder(computer):
+    with pytest.raises(RunCodeExecutionError, match="(?s)exited 1: .*ValueError: no"):
+        await _run_in(computer, b"def run(inp):\n    raise ValueError('no')\n")
+
+    assert not (computer.home / ".agentenv/run_code/run-code-1").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_run_the_computer_stopped_at_its_timeout_is_reported_as_one(computer, monkeypatch):
+    monkeypatch.setattr(computer, "_run", lambda params: {"exit_code": None, "stdout": "", "stderr": "",
+                                                          "truncated": False, "timed_out": True}
+                        if _runs_the_script(params) else Computer._run(computer, params))
+
+    with pytest.raises(RunCodeExecutionError, match="timed out after 30s"):
+        await _run_in(computer, _DEFAULT_BODY, timeout_seconds=30)
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_call_drops_fails_naming_why_and_the_next_one_runs_afresh(computer, monkeypatch):
+    invoke, dropped = computer.invoke_extension, []
+
+    async def drop_once(base_url, card, uri, params=None, timeout=30, verify=True, *, method=None, headers=None):
+        if _runs_the_script(params) and not dropped:
+            dropped.append(params["request_id"])
+            raise httpx.RemoteProtocolError("the driver went away")
+        return await invoke(base_url, card, uri, params, timeout, verify, method=method)
+
+    monkeypatch.setattr("agentenv_protocol.client.invoke_extension", drop_once)
+    with pytest.raises(RuntimeError, match=re.escape(
+            "env 'desk': the connection to its driver broke during computer-exec/v1 run (RemoteProtocolError: the "
+            "driver went away)")):
+        await _run_in(computer, _DEFAULT_BODY, id="read.v1")
+    await _run_in(computer, _DEFAULT_BODY, id="read.v1")
+
+    runs = [params for kind, params, *_ in computer.calls if kind == "run"]
+    cleared = [params["argv"][-1] for params in runs if params["argv"][-2:-1] == ["--clear"]]
+    assert cleared == [".agentenv/run_code/read.v1"] * 4
+    scripts = [params["request_id"] for params in runs if _runs_the_script(params)]
+    assert len(scripts) == 1 and scripts[0] != dropped[0]
+
+
+def _runs_the_script(params):
+    return params["argv"][1].endswith("/runner.py")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card, step, problem", [
+    ({**CARD, "capabilities": {**CARD["capabilities"], "operations": ["data/get"]}}, {},
+     "env 'desk' serves computer-exec/v1 but not data/add, which running code in it needs"),
+    (CARD, {"timeout_seconds": 3591}, "timeout_seconds 3591 is above the 3590 s a script in env 'desk' may run: it "
+                                      "runs a command for at most 3600 s"),
+], ids=["no-data-add", "timeout"])
+async def test_a_computer_run_its_driver_cant_carry_out_is_refused_before_anything_is_staged(computer, card, step,
+                                                                                          problem):
+    with pytest.raises(RunCodeValidationError, match=problem):
+        await _run_in(computer, _DEFAULT_BODY, deployed=computer.deployed(card=card), **step)
+
+    assert computer.calls == []

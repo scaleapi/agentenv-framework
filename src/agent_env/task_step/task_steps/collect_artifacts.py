@@ -16,7 +16,7 @@ File-access modes:
 Artifact paths come from one of these sources (in priority order):
   1. Manifest (`manifest_step_id`): a prior prompt step's declared artifacts from
      that step's PromptResponse.structured_output["artifacts"] (logical name -> abs path);
-     collected files are keyed by logical name.
+     collected files are keyed by logical name, its separators and dot segments dropped.
   2. Seed data: context.metadata["seed"][artifacts_key] — a comma-separated
      list of filenames (e.g., "Dockerfile,run.sh,codebase.patch")
   3. Static fallback: artifact_paths list in the step definition
@@ -27,7 +27,16 @@ under a single base_path — outputs aren't guaranteed to live on the desktop /
 in /app — without assuming a common directory. base_path only applies to
 relative entries and to the no-list enumeration fallback.
 
+Only regular files are read, and a link is not one.
+
 This allows the same step definition to collect different artifacts per seed.
+
+Files of DIRECT_UPLOAD_THRESHOLD_BYTES or more go straight from the sandbox to the object store as
+a presigned multipart upload, each part read with `dd` and PUT with `curl`, so the bytes never
+cross the exec channel. Smaller files, stores that can't presign (local, dev), sandboxes
+without curl or bash, and sandboxes that can't reach the store (no part goes through, as under an
+egress allowlist) use the base64-over-exec read. The object key and the returned URL are the
+same either way.
 
 Usage in task JSON:
     {
@@ -67,23 +76,25 @@ base directory is assumed):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
-import hashlib
 import logging
 import os
 import json
+import posixpath
 import re
 import shlex
+import stat
 import tempfile
 import time
 from typing import ClassVar, Optional
 
 from agent_env.config import get_config
 from agent_env.env.gateway.constants import EXT_STEP_URI
-from agent_env.store.ids import derive_id, is_local_id, validate_local_id
-from agent_env.task_step.context import TaskStepContext
+from agent_env.store.ids import derive_path_id, is_local_id, validate_local_id
+from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import find_agent_container
 from agent_env.task_step.thread_work import finish_on_thread
 
@@ -101,11 +112,30 @@ _CUA_ENV_METADATA_MARKER = "cua_vm_sandbox_id"
 _CUA_SINGLE_SHOT_MAX = 16 * 1024 * 1024  # 16 MB
 _CUA_CHUNK_BYTES = 8 * 1024 * 1024       # 8 MB per ranged read
 
+# At this size and up a file goes sandbox -> object store directly; an exec-channel stream of
+# tens of GB stalls and fails after tens of minutes.
+DIRECT_UPLOAD_THRESHOLD_BYTES = 1024**3
+_MIB = 1024**2
+_PART_SIZE_BYTES = 512 * _MIB
+_MAX_PARTS = 10_000
+_MAX_PART_SIZE_BYTES = 5 * 1024**3
+_PART_CONCURRENCY = 4
+_PART_ATTEMPTS = 3
+_PART_MAX_SECONDS = 1800
+_PART_CONNECT_SECONDS = 30
+_PART_ERROR_CHARS = 300
+_ETAG_LINE = re.compile(r"^etag:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
+_STATUS_LINE = re.compile(r"^(HTTP/\S+ \d{3}[^\r\n]*)", re.MULTILINE)
+
 # artifact_paths entries with a URL scheme are not VM files — they're gold/source
 # URLs that downstream consumers (evaluator, artifact previewer) fetch directly.
 # Collect skips them rather than joining them to base_path (which would mangle
 # them to `/app/artifact/https://…` and fail the VM read).
 _URL_ENTRY = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+class _PartFailed(RuntimeError):
+    """A part failed every attempt."""
 
 
 def _is_url_entry(entry: str) -> bool:
@@ -199,6 +229,33 @@ def _looks_absent(stderr: str) -> bool:
     and treating that as absent would skip an existing deliverable."""
     return "No such file" in stderr
 
+def _part_plan(size: int) -> tuple[int, int]:
+    """``(part_size, part_count)`` for a multipart upload of ``size`` bytes: parts of
+    _PART_SIZE_BYTES, grown in whole MiB when that would need more than _MAX_PARTS. Whole MiB so
+    ``dd bs=1MiB`` can address every part."""
+    part_size = max(_PART_SIZE_BYTES, -(-size // _MAX_PARTS))
+    part_size = -(-part_size // _MIB) * _MIB
+    if part_size > _MAX_PART_SIZE_BYTES:
+        raise ValueError(f"{size} bytes is more than one multipart upload can hold")
+    return part_size, max(1, -(-size // part_size))
+
+
+def _part_command(read_cmd: tuple, length: int, url: str) -> tuple:
+    """The command that streams one part into curl with an exact Content-Length (a presigned part
+    PUT refuses chunked encoding) and prints the response headers, which carry the part's ETag.
+
+    A ``sudo`` the read needs leads the command as its own argument, where the providers that run
+    as root drop it, and the script starts with the read, so the local provider still sees a
+    ``docker exec`` and leaves the container's paths alone."""
+    prefix, read = (("sudo",), read_cmd[1:]) if read_cmd[:1] == ("sudo",) else ((), read_cmd)
+    script = (
+        f"{shlex.join(read)} | curl -fsS --connect-timeout {_PART_CONNECT_SECONDS} --max-time {_PART_MAX_SECONDS} "
+        f"-X PUT -T - -H {shlex.quote(f'Content-Length: {length}')} -H 'Transfer-Encoding:' "
+        f"-D - -o /dev/null {shlex.quote(url)}; "
+        's=("${PIPESTATUS[@]}"); exit $(( s[1] ? s[1] : s[0] ))'
+    )
+    return (*prefix, "bash", "-c", script)
+
 
 def _remove(path: str) -> None:
     try:
@@ -224,6 +281,7 @@ def _upload_file(store, file_path: str, artifact_id: str, version: int, object_n
 
 class CollectArtifactsTaskStep(TaskStep):
     type: ClassVar[str] = "collect_artifacts"
+    step_role = StepRole.EVIDENCE
     entity_refs = (EntityRef.env("env_id"),)
 
     def __init__(
@@ -353,20 +411,20 @@ class CollectArtifactsTaskStep(TaskStep):
             manifest = (structured.get("artifacts") if isinstance(structured, dict) else None) or {}
             items: list[tuple[str, str, str]] = []
             skipped_nonfile: list[str] = []
+            base = posixpath.join(posixpath.normpath(self.base_path or "/"), "")
+            keys: set[str] = set()
             for name, path in manifest.items():
                 if not (isinstance(path, str) and path.startswith("/")):
                     skipped_nonfile.append(name)  # literal value (e.g. coverage_state) or relative path
                     continue
                 if "*" in path:
                     continue  # unresolved glob (e.g. per-iteration debug logs) — can't fetch a literal *
+                path = posixpath.normpath(path)
                 if os.path.basename(path) in self.exclude_basenames:
                     continue
-                rel = (
-                    path[len(self.base_path) + 1:]
-                    if path.startswith(self.base_path + "/")
-                    else os.path.basename(path)
-                )
-                items.append((name, path, rel))
+                key = _unused(_manifest_key(name, path), keys)
+                keys.add(key)
+                items.append((key, path, path[len(base):] if path.startswith(base) else posixpath.basename(path)))
             if skipped_nonfile:
                 logger.debug(
                     "collect(manifest=%s): skipped non-absolute manifest entries "
@@ -446,17 +504,21 @@ class CollectArtifactsTaskStep(TaskStep):
         ) from err
 
     async def _get_file_size(self, sandbox, container: Optional[str], source_path: str) -> int:
-        """Get file size on the agent's filesystem. Returns -1 only if the file is genuinely
-        absent; a `stat` that fails for any other reason RAISES so a failed size check is a
-        hard failure rather than a silent 'missing' skip that drops an existing deliverable.
+        """Size of the regular file at ``source_path`` on the agent's filesystem. Returns -1 only if the file is
+        genuinely absent; a `stat` that fails for any other reason RAISES so a failed size check is a hard failure
+        rather than a silent 'missing' skip that drops an existing deliverable, and so does anything but a regular
+        file (a link, a device, a FIFO or a directory), which could stream without end.
         VM-mode wraps in `docker exec <container>`; container-mode runs `stat` directly."""
-        args = _exec_args(sandbox, container, ("stat", "-c", "%s", source_path))
+        args = _exec_args(sandbox, container, ("stat", "-c", "%f:%s", source_path))
         exit_code, stdout, stderr = await sandbox.exec_with_output(*args)
         if exit_code != 0:
             if _looks_absent(stderr):
                 return -1
             raise RuntimeError(f"could not size {source_path} (stat exit {exit_code}): {stderr[:200]}")
-        return int(stdout.strip())
+        mode, _, size = stdout.strip().rpartition(":")
+        if not stat.S_ISREG(int(mode, 16)):
+            raise RuntimeError(f"{source_path} is not a regular file ({stat.filemode(int(mode, 16))}); refusing to read it")
+        return int(size)
 
     async def _collect_file(
         self, sandbox, container: Optional[str], source_path: str, object_name: str, store, artifact_id: str,
@@ -483,7 +545,7 @@ class CollectArtifactsTaskStep(TaskStep):
             stdout = process.stdout
             with open(local_path, "wb") as fh:
                 if hasattr(stdout, "__aiter__"):
-                    # Async-iterable stdout (websocket exec): stream, decoding 4-char-aligned base64.
+                    # Async-iterable stdout (websocket exec, Modal): stream, decoding 4-char-aligned base64.
                     pending = bytearray()
                     async for chunk in stdout:
                         pending += chunk.translate(None, b"\r\n")  # strip 76-col wrap
@@ -494,7 +556,7 @@ class CollectArtifactsTaskStep(TaskStep):
                     if pending:
                         fh.write(base64.b64decode(pending))
                 else:
-                    # Modal stdout has read() but no __aiter__: read all, decode once.
+                    # A stdout with read() but no __aiter__: read all, decode once.
                     data = (await stdout.read()).translate(None, b"\r\n")
                     fh.write(base64.b64decode(data))
             exit_code = await process.wait()
@@ -540,6 +602,112 @@ class CollectArtifactsTaskStep(TaskStep):
             if local_path and not handed_off:
                 _remove(local_path)
 
+    async def _upload_direct(
+        self, sandbox, container: Optional[str], source_path: str, size: int, object_name: str, store,
+        artifact_id: str, version: int, content_type: str,
+    ) -> Optional[str]:
+        """Upload ``source_path`` from the sandbox to the object store as a presigned multipart
+        upload and return the object_url ``put_object_file`` would have. None when this sandbox or
+        store can't, or when every part failed before any went through, so the caller reads it over
+        exec instead.
+
+        curl runs where commands land (the VM host, or a container-mode sandbox itself) and the
+        file is read through ``_exec_args``, so in a VM it leaves the agent container over a local
+        ``docker exec`` pipe. Any other failure aborts the upload and raises."""
+        exit_code, _, _ = await sandbox.exec_with_output("sh", "-c", "command -v curl && command -v bash")
+        if exit_code != 0:
+            logger.info(f"collect: no curl/bash in sandbox {sandbox.sandbox_id}; reading {source_path} over exec")
+            return None
+        part_size, part_count = _part_plan(size)
+        object_store, object_url = store.object_destination("collected_artifacts", artifact_id, version, object_name)
+        starting = asyncio.ensure_future(asyncio.to_thread(object_store.start_multipart_upload, object_url, content_type))
+        try:
+            upload_id = await asyncio.shield(starting)
+        except asyncio.CancelledError:
+            # The thread goes on creating the upload: wait for its id so the upload doesn't outlive the cancel.
+            with contextlib.suppress(Exception):
+                if (late_id := await starting) is not None:
+                    await asyncio.to_thread(object_store.abort_multipart_upload, object_url, late_id)
+            raise
+        if upload_id is None:
+            logger.info(f"collect: {type(object_store).__name__} can't presign parts; reading {source_path} over exec")
+            return None
+
+        logger.info(
+            f"collect: uploading {source_path} ({size / 1024**3:.2f} GiB) to {object_url} directly from the "
+            f"sandbox in {part_count} part(s) of {part_size // _MIB} MiB"
+        )
+        started = time.monotonic()
+        slots = asyncio.Semaphore(_PART_CONCURRENCY)
+        sent = 0
+
+        async def send(number: int) -> str:
+            nonlocal sent
+            async with slots:
+                offset = (number - 1) * part_size
+                etag = await self._upload_part(
+                    sandbox, container, source_path, object_store, object_url, upload_id, number,
+                    offset, min(part_size, size - offset), part_size,
+                )
+                sent += 1
+                return etag
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(send(n)) for n in range(1, part_count + 1)]
+            etags = [t.result() for t in tasks]
+            now = await self._get_file_size(sandbox, container, source_path)
+            if now != size:
+                raise RuntimeError(f"collect: {source_path} changed from {size} to {now} bytes while it was uploaded")
+            await asyncio.to_thread(object_store.complete_multipart_upload, object_url, upload_id, etags)
+        except BaseException as e:
+            try:
+                await asyncio.to_thread(object_store.abort_multipart_upload, object_url, upload_id)
+            except Exception as abort_err:
+                logger.warning(f"collect: aborting the upload of {source_path} failed: {abort_err}")
+            if isinstance(e, BaseExceptionGroup):
+                if not sent and all(isinstance(x, _PartFailed) for x in e.exceptions):
+                    logger.warning(
+                        f"collect: no part of {source_path} reached the store from sandbox {sandbox.sandbox_id} "
+                        f"({e.exceptions[0]}); reading it over exec"
+                    )
+                    return None
+                raise e.exceptions[0] from None
+            raise
+
+        metadata = await asyncio.to_thread(object_store.get_object_metadata_at, object_url)
+        stored = metadata.size if metadata else None
+        if stored != size:
+            raise RuntimeError(
+                f"collect: {object_url} holds {stored} bytes after the upload but {source_path} is {size}"
+            )
+        logger.info(f"collect: uploaded {source_path} directly in {time.monotonic() - started:.0f}s")
+        return object_url
+
+    async def _upload_part(
+        self, sandbox, container: Optional[str], source_path: str, object_store, object_url: str, upload_id: str,
+        number: int, offset: int, length: int, part_size: int,
+    ) -> str:
+        """PUT one part from the sandbox and return its ETag, retrying with a fresh URL."""
+        read_cmd = _exec_args(
+            sandbox, container,
+            ("dd", f"if={source_path}", f"bs={_MIB}", f"skip={offset // _MIB}", f"count={part_size // _MIB}"),
+        )
+        error = ""
+        for attempt in range(1, _PART_ATTEMPTS + 1):
+            url = await asyncio.to_thread(object_store.signed_upload_part_url, object_url, upload_id, number)
+            exit_code, stdout, stderr = await sandbox.exec_with_output(*_part_command(read_cmd, length, url))
+            etags = _ETAG_LINE.findall(stdout)
+            if exit_code == 0 and etags:
+                return etags[-1]
+            status = _STATUS_LINE.findall(stdout)
+            detail = stderr.strip()[-_PART_ERROR_CHARS:] or f"no ETag in the response ({status[-1] if status else 'no response'})"
+            error = f"exit {exit_code}: {detail}"
+            logger.warning(f"collect: part {number} of {source_path} failed (attempt {attempt}/{_PART_ATTEMPTS}, {error})")
+            if attempt < _PART_ATTEMPTS:
+                await asyncio.sleep(2 ** attempt)
+        raise _PartFailed(f"collect: part {number} of {source_path} failed after {_PART_ATTEMPTS} attempts ({error})")
+
     async def _controller_call(self, deployed_env, tool_name: str, arguments: dict) -> str:
         """Call a CUA MCP tool through the gateway's step/v1, as the env card declares it. Returns the text content."""
         data = await deployed_env.invoke(
@@ -559,9 +727,9 @@ class CollectArtifactsTaskStep(TaskStep):
         as a missing file and silently dropping an existing deliverable. ``wc -c`` is
         portable across the Ubuntu and macOS desktop VMs; ``stat``'s flags are not. A
         transport exception from ``_controller_call`` propagates unchanged."""
-        out = await self._controller_call(
-            deployed_env, "cua_bash", {"script": f"wc -c < {shlex.quote(path)}"}
-        )
+        quoted = shlex.quote(path)
+        script = f'[ ! -e {quoted} ] || [ -f {quoted} ] || {{ echo "not a regular file" >&2; exit 1; }}; wc -c < {quoted}'
+        out = await self._controller_call(deployed_env, "cua_bash", {"script": script})
         # A present file (even 0 bytes) prints its size to stdout; empty stdout means wc failed.
         text = _cua_bash_stdout(out).strip()
         if text:
@@ -651,7 +819,7 @@ class CollectArtifactsTaskStep(TaskStep):
         DeployedEnv metadata, so its presence authoritatively marks a CUA env."""
         deployed_env = next((d for d in context.deployed_envs if d.env_id == self.env_id), None)
         if deployed_env is None:
-            raise RuntimeError(
+            raise StepContextError(
                 f"Env '{self.env_id}' not found in context.deployed_envs — cannot collect artifacts via controller"
             )
         if _CUA_ENV_METADATA_MARKER not in (deployed_env.metadata or {}):
@@ -759,7 +927,7 @@ class CollectArtifactsTaskStep(TaskStep):
 
         agent = next((a for a in context.deployed_agents if a.agent_name == self.agent_name), None)
         if agent is None:
-            raise RuntimeError(f"Agent '{self.agent_name}' not found in context.deployed_agents")
+            raise StepContextError(f"Agent '{self.agent_name}' not found in context.deployed_agents")
         if not agent.sandbox_id:
             raise RuntimeError(f"Agent '{self.agent_name}' has no sandbox_id — cannot collect artifacts")
 
@@ -805,7 +973,7 @@ class CollectArtifactsTaskStep(TaskStep):
             (sb for sb in context.deployed_sandboxes if sb.sandbox_name == self.sandbox_name), None
         )
         if ds is None:
-            raise RuntimeError(
+            raise StepContextError(
                 f"Sandbox '{self.sandbox_name}' not found in context.deployed_sandboxes"
             )
 
@@ -863,7 +1031,7 @@ class CollectArtifactsTaskStep(TaskStep):
             (s for s in context.deployed_sandboxes if s.sandbox_name == self.sandbox_name), None
         )
         if deployed is None:
-            raise RuntimeError(
+            raise StepContextError(
                 f"Sandbox '{self.sandbox_name}' not found in context.deployed_sandboxes"
             )
 
@@ -937,9 +1105,16 @@ class CollectArtifactsTaskStep(TaskStep):
                 ext = os.path.splitext(object_name)[1]
                 content_type = _CONTENT_TYPES.get(ext, "application/octet-stream")
 
-                object_url = await self._collect_file(
-                    sandbox, container, source_path, object_name, store, artifact_id, version, content_type,
-                )
+                object_url = None
+                if file_size >= DIRECT_UPLOAD_THRESHOLD_BYTES:
+                    object_url = await self._upload_direct(
+                        sandbox, container, source_path, file_size, object_name, store, artifact_id, version,
+                        content_type,
+                    )
+                if object_url is None:
+                    object_url = await self._collect_file(
+                        sandbox, container, source_path, object_name, store, artifact_id, version, content_type,
+                    )
 
                 collected[key] = object_url
                 self._register_file_artifact(
@@ -971,7 +1146,7 @@ class CollectArtifactsTaskStep(TaskStep):
         FileArtifact filename is the basename for clean downloads."""
         from agent_env.artifact import FileArtifact
 
-        fa_id = derive_id(artifact_id, hashlib.sha256(object_name.encode("utf-8")).hexdigest()[:16])
+        fa_id = derive_path_id(artifact_id, object_name)
         fa = FileArtifact(
             id=fa_id,
             description=f"Collected artifact '{object_name}' from task instance {context.instance_id or artifact_id}",
@@ -1051,3 +1226,20 @@ class CollectArtifactsTaskStep(TaskStep):
             )
 
         return context
+
+
+def _manifest_key(name: str, path: str) -> str:
+    """The agent's name for a manifest entry as a key no reader takes for a path: its separators and dot segments
+    dropped, else the file's own name. Consumers write files under these keys, a zip of them among them."""
+    parts = [part for part in re.split(r"[\\/]+", name) if part not in ("", ".", "..")]
+    return "_".join(parts) or posixpath.basename(path)
+
+
+def _unused(key: str, keys: set[str]) -> str:
+    """``key``, or the first ``key (n)`` not in ``keys``: two manifest names can clean to the same key."""
+    n = 1
+    unused = key
+    while unused in keys:
+        n += 1
+        unused = f"{key} ({n})"
+    return unused

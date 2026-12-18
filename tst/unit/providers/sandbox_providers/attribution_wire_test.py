@@ -106,7 +106,7 @@ def _provider():
 async def test_the_shared_app_gets_the_defaults_and_the_sandbox_gets_the_run():
     provider = _provider()
     attribution = {"team": "t", "cost_center": "research", RUN_ID_KEY: "inst-1"}
-    with patch("agent_env.providers.sandbox_providers.modal_sandbox.modal.Sandbox._experimental_create") as create:
+    with patch("agent_env.providers.sandbox_providers.modal_sandbox.modal.Sandbox.create") as create:
         create.aio = AsyncMock(side_effect=RuntimeError("stop"))
         with pytest.raises(RuntimeError):
             await provider.create_container(image_name="img:latest", port=8000, env={}, attribution=attribution)
@@ -149,7 +149,7 @@ async def test_a_chain_forwards_the_dict_as_is():
 @pytest.mark.asyncio
 async def test_the_quartet_is_no_longer_a_keyword_on_any_backend():
     """A caller still on the pre-dict signature fails loud rather than billing unattributed."""
-    from agent_env.providers.sandbox_providers.local_sandbox import LocalSandboxProvider
+    from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandboxProvider
 
     with pytest.raises(TypeError, match="team"):
         await LocalSandboxProvider().create_vm(team="t")

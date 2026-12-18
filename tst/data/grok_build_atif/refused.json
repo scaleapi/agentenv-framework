@@ -1,0 +1,196 @@
+{
+ "scenario": "refused",
+ "cli": "(b06756fd6256)",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-grok-build-refused",
+    "task_id": "91b42fc3-a849-4341-ad65-ca9bad6bb82b",
+    "message_id": "47e98ffdf1a5474683f0e31a28563c15",
+    "agent_name": "Grok Build",
+    "agent_version": "1.0.0",
+    "agent_model": "xai/grok-4.6",
+    "started_at": "2026-11-29T19:12:47.986951Z",
+    "inbound": [
+     "Reply with ok."
+    ],
+    "state": "failed",
+    "final": [
+     "Internal error: {\n  \"message\": \"API error (status 400 Bad Request): refused by the recording proxy\",\n  \"http_status\": 400\n}"
+    ],
+    "ended_at": "2026-11-29T19:12:48.237732Z",
+    "data": [
+     {
+      "data": {
+       "error_type": "cli_error",
+       "error_message": "Internal error: {\n  \"message\": \"API error (status 400 Bad Request): refused by the recording proxy\",\n  \"http_status\": 400\n}"
+      }
+     }
+    ],
+    "error": {
+     "kind": "agent_error",
+     "message": "Internal error: {\n  \"message\": \"API error (status 400 Bad Request): refused by the recording proxy\",\n  \"http_status\": 400\n}",
+     "code": "grok_cli_error"
+    }
+   },
+   "native": [
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:12:48.140+00:00"
+    },
+    {
+     "type": "available_commands",
+     "tools": [
+      "run_terminal_command",
+      "read_file",
+      "search_replace",
+      "list_dir",
+      "grep",
+      "kill_command_or_subagent",
+      "todo_write",
+      "get_command_or_subagent_output",
+      "spawn_subagent",
+      "scheduler_create",
+      "scheduler_delete",
+      "scheduler_list",
+      "monitor",
+      "search_tool",
+      "use_tool",
+      "workflow",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "web_search",
+      "image_gen",
+      "image_edit",
+      "image_to_video",
+      "reference_to_video",
+      "write"
+     ],
+     "commands": [
+      "compact",
+      "always-approve",
+      "context",
+      "session-info",
+      "deep-research",
+      "workflow",
+      "goal",
+      "loop"
+     ],
+     "timestamp": "2026-11-29T19:12:48.140+00:00"
+    },
+    {
+     "type": "error",
+     "message": "Internal error: {\n  \"message\": \"API error (status 400 Bad Request): refused by the recording proxy\",\n  \"http_status\": 400\n}",
+     "cwd": "/app",
+     "timestamp": "2026-11-29T19:12:48.220+00:00"
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "session_id": "b7b6cf4b-6f21-4f2e-a3ab-cc07022358b1",
+      "model": "xai/grok-4.6",
+      "effort": null
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": null,
+       "conv": null,
+       "agent": null
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 400,
+      "outcome": "refused",
+      "started": "2026-11-29T19:12:48.157Z",
+      "timestamp": "2026-11-29T19:12:48.161Z"
+     },
+     "after": 2
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": null,
+       "conv": null,
+       "agent": null
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 400,
+      "outcome": "refused",
+      "started": "2026-11-29T19:12:48.161Z",
+      "timestamp": "2026-11-29T19:12:48.162Z"
+     },
+     "after": 2
+    },
+    {
+     "name": "calls",
+     "record": {
+      "grok": {
+       "session": "b7b6cf4b-6f21-4f2e-a3ab-cc07022358b1",
+       "conv": "b7b6cf4b-6f21-4f2e-a3ab-cc07022358b1",
+       "agent": "5fb28ae4-fb14-5da1-b0a0-1a7927dec0d4"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "xai/grok-4.6",
+      "status": 400,
+      "outcome": "refused",
+      "started": "2026-11-29T19:12:48.196Z",
+      "timestamp": "2026-11-29T19:12:48.197Z"
+     },
+     "after": 2
+    }
+   ],
+   "usage": {
+    "tool_call_count": 0
+   }
+  }
+ ]
+}

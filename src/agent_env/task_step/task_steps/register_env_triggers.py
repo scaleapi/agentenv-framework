@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Sequence
 from typing import ClassVar, Optional
 
 import httpx
 from agentenv_protocol import client as protocol_v1
 
+from agent_env.config.model_pricing import configured_prices
 from agent_env.env.env import DeployedEnv, DeployedSandboxEnv
 from agent_env.env.gateway.constants import (
     EXT_TRIGGERS_URI,
@@ -17,13 +19,18 @@ from agent_env.env.gateway.constants import (
     TRIGGER_EXECUTOR_HOURS,
     TRIGGER_EXECUTOR_HOURS_TIME_ZONE,
     TRIGGER_NAMED_EXECUTORS,
+    TRIGGER_NOTIFY,
     TRIGGER_PROVOKING_ROLES,
+    TRIGGER_SERVER_CONFIG,
     TRIGGER_UNLESS,
     TRIGGER_WEBSITE,
+    TRIGGER_WEBSITE_OP,
 )
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.deploy_agent import bound_deployment
+from agent_env.task_step.usage import EXECUTOR_ROLE, STEP_USAGE_KEY, UsageEntry, executor_entry, older
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +73,7 @@ class RegisterEnvTriggersStep(TaskStep):
         executor_hours: Optional[dict[str, dict]] = None,
         await_fired: Optional[list[str]] = None,
         await_timeout_seconds: float = 120,
+        env_step_id: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
     ):
@@ -79,6 +87,7 @@ class RegisterEnvTriggersStep(TaskStep):
                 or await_timeout_seconds <= 0):
             raise ValueError("await_timeout_seconds must be a positive number")
         self.env_id = env_id
+        self.env_step_id = env_step_id
         self.triggers = triggers
         self.watch_roles = watch_roles
         self.executor_agent_name = executor_agent_name
@@ -90,6 +99,7 @@ class RegisterEnvTriggersStep(TaskStep):
     def to_dict(self) -> dict:
         base = super().to_dict()
         base["env_id"] = self.env_id
+        base["env_step_id"] = self.env_step_id
         base["triggers"] = self.triggers
         base["watch_roles"] = self.watch_roles
         base["executor_agent_name"] = self.executor_agent_name
@@ -104,6 +114,7 @@ class RegisterEnvTriggersStep(TaskStep):
         return cls(
             **cls._base_from_dict(data),
             env_id=data["env_id"],
+            env_step_id=data.get("env_step_id"),
             triggers=data["triggers"],
             watch_roles=data.get("watch_roles"),
             executor_agent_name=data.get("executor_agent_name"),
@@ -127,9 +138,9 @@ class RegisterEnvTriggersStep(TaskStep):
         problems = self.preflight()
         if problems:
             raise RuntimeError("; ".join(problems))
-        deployed = next((d for d in context.deployed_envs if d.env_id == self.env_id), None)
+        deployed = bound_deployment(context, self.env_id, env_step_id=self.env_step_id, step_id=self.id)
         if deployed is None:
-            raise RuntimeError(f"Env '{self.env_id}' not found in context.deployed_envs")
+            raise StepContextError(f"Env '{self.env_id}' not found in context.deployed_envs")
         body: dict = {"triggers": self.triggers}
         if self.watch_roles is not None:
             body["watch_roles"] = self.watch_roles
@@ -145,13 +156,18 @@ class RegisterEnvTriggersStep(TaskStep):
                 f"redeploy it on a gateway image that does.")
         # An older gateway ignores what it does not declare: named actions would go to the default executor, a
         # trigger's when.roles would leave it to the watched roles, delays and hours would not wait, a deadline
-        # would fire even after its `unless` call, and hours in a time zone would be read as UTC.
+        # would fire even after its `unless` call, hours in a time zone would be read as UTC, and a website trigger
+        # naming an `op` would fire on every request to the site.
         used = {TRIGGER_NAMED_EXECUTORS: bool(named), TRIGGER_PROVOKING_ROLES: _when_has(self.triggers, "roles"),
                 TRIGGER_ACTION_DELAY: _delays(self.triggers), TRIGGER_EXECUTOR_HOURS: bool(self.executor_hours),
                 TRIGGER_UNLESS: _when_has(self.triggers, "unless"),
                 TRIGGER_WEBSITE: any(isinstance(t.get("when"), dict) and t["when"].get("type") == "website"
                                      for t in self.triggers),
-                TRIGGER_EXECUTOR_HOURS_TIME_ZONE: _hours_in_a_time_zone(self.executor_hours)}
+                TRIGGER_WEBSITE_OP: any(isinstance(t.get("when"), dict) and t["when"].get("type") == "website"
+                                        and t["when"].get("op") is not None for t in self.triggers),
+                TRIGGER_EXECUTOR_HOURS_TIME_ZONE: _hours_in_a_time_zone(self.executor_hours),
+                TRIGGER_NOTIFY: _acts(self.triggers, "notify"),
+                TRIGGER_SERVER_CONFIG: _acts(self.triggers, "server_config")}
         missing = [feature for feature, needed in used.items() if needed and feature not in _trigger_features(deployed)]
         if missing:
             raise RuntimeError(
@@ -220,7 +236,7 @@ class RegisterEnvTriggersStep(TaskStep):
     def _executor_config(self, context: TaskStepContext, deployed: DeployedEnv, agent_name: str) -> dict:
         agent = next((a for a in context.deployed_agents if a.agent_name == agent_name), None)
         if agent is None:
-            raise RuntimeError(f"Executor agent '{agent_name}' not found in context.deployed_agents")
+            raise StepContextError(f"Executor agent '{agent_name}' not found in context.deployed_agents")
         if not agent.role:
             raise RuntimeError(
                 f"Executor agent '{agent_name}' was deployed without an explicit role; "
@@ -261,6 +277,11 @@ def _when_has(triggers: list[dict], key: str) -> bool:
     return any(isinstance(trigger.get("when"), dict) and trigger["when"].get(key) for trigger in triggers)
 
 
+def _acts(triggers: list[dict], action_type: str) -> bool:
+    return any(isinstance(action, dict) and action.get("type") == action_type
+               for trigger in triggers for action in trigger.get("actions") or [])
+
+
 def _delays(triggers: list[dict]) -> bool:
     return any(isinstance(action, dict) and action.get("delay") is not None
                for trigger in triggers for action in trigger.get("actions") or [])
@@ -273,3 +294,89 @@ def _hours_in_a_time_zone(executor_hours: Optional[dict[str, dict]]) -> bool:
 def _trigger_features(deployed: DeployedEnv) -> list:
     """The triggers/v1 features the env's gateway declares on its card; one that predates them declares none."""
     return protocol_v1.extension_params(deployed.environment_card or {}, EXT_TRIGGERS_URI).get("features") or []
+
+
+# What a gateway too old to list its executor calls is read as: one call of unknown usage, under a boot of its own,
+# which makes its entry, and the run's cost, a lower bound.
+_UNLISTED_CALLS = ({"usage": None},)
+_UNLISTED_BOOT = "unlisted"
+
+
+async def record_executor_usage(context: TaskStepContext, envs: Sequence[DeployedEnv], *,
+                                wait_seconds: float = 0) -> list[dict]:
+    """Write what each of ``envs``' trigger executors spent so far, the calls its gateway made to them
+    (``DeployedEnv.executor_calls``) as one ``executor`` entry (``executor_entry``), into ``context``'s step
+    usage under the step of this type that set those executors up, and return them as ledger entries naming that step.
+    A step that reads the env's triggers as it ends (``prompt_agent``, ``always_on``) and the run's teardown call it;
+    every step's completion takes the context's executor entries into the ledger with its own, and the teardown writes
+    its own there, waiting ``wait_seconds`` for calls the gateway is still reading. Each write is the gateway's whole
+    list so far, so it replaces the one before (``ledger.merged``). An env no such step set executors up on is skipped;
+    one whose gateway can't list its calls counts as one call of unknown usage, said once per run. Never raises."""
+    registrations = _executor_registrations(context)
+    found = await asyncio.gather(*(_executor_usage(context, env, registrations[env.env_id], wait_seconds)
+                                   for env in envs if env.env_id in registrations))
+    written = []
+    for registration, entry in (pair for pair in found if pair is not None):
+        _keep_executor_entry(context, registration["step_id"], entry)
+        written.append({**entry, "step_id": registration["step_id"]})
+    return written
+
+
+async def _executor_usage(context: TaskStepContext, env: DeployedEnv, registration: dict,
+                          wait_seconds: float) -> Optional[tuple[dict, UsageEntry]]:
+    """``env``'s executor entry; None when it had no calls or its list couldn't be read."""
+    if env.lists_executor_calls:
+        listed = await env.executor_calls(wait_seconds=wait_seconds)
+        if listed is None:
+            return None
+        calls, boot, version = listed.calls, listed.boot, listed.version
+    else:
+        if not _executor_entry_kept(context, registration["step_id"], env.env_id):
+            logger.warning("env %s's gateway doesn't list its executors' calls, so what they spent is unknown and the "
+                           "run's cost is a lower bound", env.env_id)
+        calls, boot, version = _UNLISTED_CALLS, _UNLISTED_BOOT, 0
+    try:
+        entry = executor_entry(calls, gateway_boot=boot, gateway_version=version, env_id=env.env_id,
+                               endpoint_host=_executors_host(context, registration), prices=configured_prices())
+    except Exception as e:  # noqa: BLE001 - an executor's usage never fails its step or the teardown
+        logger.warning("the executor usage on env %s wasn't priced: %s", env.env_id, e)
+        return None
+    return None if entry is None else (registration, entry)
+
+
+def _executor_registrations(context: TaskStepContext) -> dict[str, dict]:
+    """Each env's first registration that set executors up, by env id."""
+    found: dict[str, dict] = {}
+    for registration in context.metadata.get("env_trigger_registrations") or []:
+        if (isinstance(registration, dict) and registration.get("env_id") and registration.get("step_id")
+                and _registered_executors(registration)):
+            found.setdefault(registration["env_id"], registration)
+    return found
+
+
+def _registered_executors(registration: dict) -> set[str]:
+    return {name for name in (registration.get("executor_agent_name"), *(registration.get("executor_agent_names")
+                                                                         or ())) if name}
+
+
+def _executors_host(context: TaskStepContext, registration: dict) -> Optional[str]:
+    """The host of the model endpoint the registration's executors were given, when they share one."""
+    names = _registered_executors(registration)
+    hosts = {agent.model_endpoint_host for agent in context.deployed_agents if agent.agent_name in names}
+    return hosts.pop() if len(hosts) == 1 else None
+
+
+def _executor_entry_kept(context: TaskStepContext, step_id: str, env_id: str) -> bool:
+    """Whether ``context`` already holds ``env_id``'s executor entry under ``step_id``."""
+    return any(entry.get("role") == EXECUTOR_ROLE and entry.get("env_id") == env_id
+               for entry in context.metadata.get(STEP_USAGE_KEY, {}).get(step_id) or [])
+
+
+def _keep_executor_entry(context: TaskStepContext, step_id: str, entry: UsageEntry) -> None:
+    """``entry`` in ``step_id``'s step usage, in place of that gateway's earlier one, unless it was read from an
+    earlier copy of the gateway's list, as a step running beside another can read it."""
+    kept = context.metadata.setdefault(STEP_USAGE_KEY, {}).setdefault(step_id, [])
+    same = [e for e in kept if e.get("role") == entry["role"] and e.get("gateway_boot") == entry["gateway_boot"]]
+    if any(older(entry, e) for e in same):
+        return
+    kept[:] = [*(e for e in kept if e not in same), entry]

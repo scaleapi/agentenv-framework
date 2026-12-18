@@ -157,6 +157,8 @@ async def test_a_refused_key_says_what_was_meant(keys, repeat, code, hint):
     async with mcp_session(FakeDriver()) as session:
         refused = await session.call_tool("computer_key", {"keys": keys, "repeat": repeat})
     assert refused.structuredContent["code"] == code and refused.structuredContent.get("hint") == hint
+    message = refused.structuredContent["message"]
+    assert refused.content[0].text == f"{code}: {message}" + (f" ({hint})" if hint else "")
 
 
 @pytest.mark.asyncio
@@ -338,17 +340,21 @@ async def test_keys_held_past_max_hold_ms_are_released():
 
 @pytest.mark.asyncio
 async def test_a_second_hold_restarts_the_release_timer():
-    driver = FakeDriver(settings=ComputerSettings(max_hold_ms=150))
+    """Timed by the clock: the keys go up no sooner than max_hold_ms after the second hold was sent, where the first
+    hold's timer would have released them 0.3 s sooner, and a slow loop has 1.2 s to land the second hold before it."""
+    driver = FakeDriver(settings=ComputerSettings(max_hold_ms=1500))
     async with mcp_session(driver) as session:
         await session.call_tool("computer_keyboard_down", {"keys": ["Alt"]})
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.3)
+        second = time.monotonic()
         await session.call_tool("computer_keyboard_down", {"keys": ["Shift"]})
-        await asyncio.sleep(0.1)
-        still = list(driver.screen.held)
-        with anyio.fail_after(5):
+        both = list(driver.screen.held)
+        with anyio.fail_after(10):
             while driver.screen.held:
                 await asyncio.sleep(0.01)
-    assert still == ["Alt", "Shift"] and driver.screen.log[-1] == ("key_up", ("Shift", "Alt"))
+        released = time.monotonic()
+    assert both == ["Alt", "Shift"] and driver.screen.log[-1] == ("key_up", ("Shift", "Alt"))
+    assert released - second >= 1.5
 
 
 @pytest.mark.asyncio
@@ -403,11 +409,12 @@ async def test_a_screenshot_that_fails_after_the_input_reports_the_input_as_done
 
 @pytest.mark.asyncio
 async def test_the_automatic_release_waits_out_a_busy_queue():
-    driver = FakeDriver(settings=ComputerSettings(max_hold_ms=50, queue_wait_s=0.05))
+    # A hold longer than a loaded runner's round trip lets the drag take the queue first; the drag outlasts the hold.
+    driver = FakeDriver(settings=ComputerSettings(max_hold_ms=300, queue_wait_s=0.05))
     async with mcp_session(driver) as session:
         await _shot(session)
         await session.call_tool("computer_keyboard_down", {"keys": ["Alt"]})
-        driver.slow["drag"] = 0.4
+        driver.slow["drag"] = 1.0
         await session.call_tool("computer_drag", {"path": [[1, 1], [9, 9]]})
         with anyio.fail_after(5):
             while driver.screen.held:

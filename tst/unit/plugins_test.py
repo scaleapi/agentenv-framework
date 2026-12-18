@@ -349,7 +349,8 @@ def test_the_public_module_is_only_the_contract():
     assert sorted(plugins.__all__) == [
         "ARTIFACTS", "Claimant", "Contribution", "Diagnostic", "Distribution", "ENVS", "ENV_PROVIDERS", "EXPLORER_PLUGINS",
         "Inventory", "Replacement", "SANDBOX_PROVIDERS", "STATE_PROVIDERS", "Status",
-        "TASK_STEPS", "inventory", "load_failures", "settings",
+        "TASK_STEPS", "distribution_of", "distribution_version", "install_origin", "installed_plugins", "inventory",
+        "load_failures", "settings",
     ]
     assert sorted(n for n in vars(plugins) if not n.startswith("_")) == sorted(plugins.__all__)
 
@@ -666,7 +667,7 @@ def test_a_plugin_cannot_replace_a_built_in_env_provider(monkeypatch):
 def test_building_a_provider_whose_plugin_was_skipped_says_why(monkeypatch):
     _install(monkeypatch, env_providers=[_EP("bare", "_BareEnvProvider")])
 
-    with pytest.raises(ValueError, match=r"Unknown env_provider_type: 'bare' \(expected one of \['gateway', 'server'\]\) "
+    with pytest.raises(ValueError, match=r"Unknown env_provider_type: 'bare' \(expected one of \['computer', 'gateway', 'server'\]\) "
                                          r"\(.*_BareEnvProvider must implement close and deploy"):
         build_env_provider("bare")
 

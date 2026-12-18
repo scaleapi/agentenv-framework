@@ -29,7 +29,7 @@ def _env(env_id: str, gateway_url: str, *uris: str):
     """A record whose stored card is the gateway's, offering only `uris` when given."""
     extensions = [e for e in GATEWAY_EXTENSIONS if not uris or e["uri"] in uris]
     return DeployedGatewayEnv(env_id=env_id, env_version=1, gateway_url=gateway_url, mcp_url="",
-                       db_web_url=None, sandbox_id="sb", environment_card_url=f"{gateway_url}{WELL_KNOWN_PATH}",
+                       sandbox_id="sb", environment_card_url=f"{gateway_url}{WELL_KNOWN_PATH}",
                        environment_card={"capabilities": {"extensions": extensions}})
 
 
@@ -47,7 +47,7 @@ def _resp(status: int, body: dict, method: str = "GET") -> httpx.Response:
 async def test_snapshot_shape_multi_env():
     sent = []
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         sent.append((url, params, timeout))
         return _resp(200, {"triggers": [{"id": "v6-rate", "status": "fired"},
                                         {"id": "v6-accept", "status": "armed"}]})
@@ -63,7 +63,7 @@ async def test_snapshot_shape_multi_env():
 
 @pytest.mark.asyncio
 async def test_an_env_whose_card_offers_no_triggers_state_reads_as_empty_with_no_request():
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         raise AssertionError("no request for an env whose card offers no triggers state")
 
     ctx = _ctx(_env("env-x", "http://gw-x", EXT_CLOCK_URI))
@@ -75,7 +75,7 @@ async def test_an_env_whose_card_offers_no_triggers_state_reads_as_empty_with_no
 
 @pytest.mark.asyncio
 async def test_a_404_from_an_advertised_triggers_state_fails_closed():
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         return _resp(404, {})
 
     ctx = _ctx(_env("env-x", "http://gw-x"))
@@ -87,7 +87,7 @@ async def test_a_404_from_an_advertised_triggers_state_fails_closed():
 
 @pytest.mark.asyncio
 async def test_fail_closed_raises_on_persistent_error():
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         raise httpx.ConnectError("gateway down")
 
     ctx = _ctx(_env("env-x", "http://gw-x"))
@@ -101,7 +101,7 @@ async def test_fail_closed_raises_on_persistent_error():
 async def test_retries_then_succeeds():
     calls = {"n": 0}
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         calls["n"] += 1
         if calls["n"] == 1:
             raise httpx.ConnectError("transient")
@@ -119,7 +119,7 @@ async def test_retries_then_succeeds():
 async def test_triggers_state_is_read_at_the_stored_cards_address():
     sent = []
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         sent.append(url)
         return _resp(200, {"triggers": []})
 
@@ -137,14 +137,14 @@ async def test_triggers_state_is_read_at_the_stored_cards_address():
 async def test_decide_request_body_and_parse():
     captured = {}
 
-    async def fake_post(self, url, json, timeout):
+    async def fake_post(self, url, json, timeout, headers=None):
         captured["url"] = url
         captured["json"] = json
         return _resp(200, {"parts": [{"kind": "text", "text": "[Julia]: re-sweep"}], "done": False, "fired": ["re-sweep"]}, "POST")
 
     with patch.object(httpx.AsyncClient, "post", fake_post):
         out = await _step()._decide("http://sk/ext/triggers/decide", 3, "solver said X",
-                                    "conv-1", {"env-a": {"v6-rate": "fired"}})
+                                    "conv-1", {"env-a": {"v6-rate": "fired"}}, headers={})
 
     assert captured["url"] == "http://sk/ext/triggers/decide"
     assert captured["json"] == {"turn": 3, "solver_message": "solver said X",
@@ -154,12 +154,12 @@ async def test_decide_request_body_and_parse():
 
 @pytest.mark.asyncio
 async def test_decide_4xx_raises():
-    async def fake_post(self, url, json, timeout):
+    async def fake_post(self, url, json, timeout, headers=None):
         return _resp(400, {"error": "bad turn"}, "POST")
 
     with patch.object(httpx.AsyncClient, "post", fake_post):
         with pytest.raises(RuntimeError, match="agent-trigger /decide failed"):
-            await _step()._decide("http://sk/ext/triggers/decide", 1, "", "c", {})
+            await _step()._decide("http://sk/ext/triggers/decide", 1, "", "c", {}, headers={})
 
 
 # ---- _persist_env_trigger_state ---------------------------------------------
@@ -220,7 +220,7 @@ def _patched_store(store=None, *, key_prefix=""):
 async def test_capture_uploads_state_and_records_summary():
     calls = {"n": 0}
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         if url.endswith("/clock/state"):
             return _resp(200, _CLOCK)
         calls["n"] += 1
@@ -255,8 +255,32 @@ async def test_capture_uploads_state_and_records_summary():
 
 
 @pytest.mark.asyncio
+async def test_a_capture_records_what_the_envs_executors_spent_under_the_step_that_set_them_up():
+    usage = {"boot": "b1", "calls": [{"role": "elias", "usage": {"input_tokens": 1000, "output_tokens": 100}},
+                                     {"role": "elias", "usage": None}]}
+
+    async def fake_get(self, url, timeout, params=None, headers=None):
+        if url.endswith("/clock/state"):
+            return _resp(200, _CLOCK)
+        return _resp(200, usage if url.endswith("/triggers/usage") else _STATE)
+
+    ctx = TaskStepContext(
+        deployed_envs=[_env("env-a", "http://gw-a")], deployed_agents=[], instance_id="inst-1",
+        metadata={"env_trigger_registrations": [
+            {"step_id": "reg-1", "env_id": "env-a", "added": ["v6-rate"], "executor_agent_name": "elias"}]})
+
+    _, cfg_patch = _patched_store()
+    with patch.object(httpx.AsyncClient, "get", fake_get), cfg_patch:
+        await _capture_step()._persist_env_trigger_state(ctx)
+
+    [entry] = ctx.metadata["step_usage"]["reg-1"]
+    assert (entry["role"], entry["turns"], entry["input_tokens"], entry["partial"], entry["gateway_boot"]) == (
+        "executor", 2, 1000, True, "b1")
+
+
+@pytest.mark.asyncio
 async def test_capture_is_kept_under_the_fixture_prefix():
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         return _resp(200, _CLOCK if url.endswith("/clock/state") else _STATE)
 
     ctx = TaskStepContext(
@@ -274,7 +298,7 @@ async def test_capture_is_kept_under_the_fixture_prefix():
 @pytest.mark.asyncio
 async def test_capture_records_clock_context_and_per_trigger_detail():
     """A recurrence reads "armed" forever, so only fire_count shows it fired."""
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         return _resp(200, _CLOCK if url.endswith("/clock/state") else _CLOCK_STATE)
 
     ctx = TaskStepContext(
@@ -313,7 +337,7 @@ async def test_capture_distinguishes_a_failed_coupling_from_one_that_never_fired
          "failure_count": 2, "last_failure_at": "2026-06-01T12:00:00Z"},
     ]}
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         return _resp(200, _CLOCK if url.endswith("/clock/state") else failed)
 
     ctx = TaskStepContext(
@@ -343,7 +367,7 @@ async def test_capture_does_not_wait_on_a_firing_recurring_clock_trigger():
          "status": "firing", "fire_count": 3, "next_mark": "2026-06-03T00:00:00Z"}]}
     calls = {"n": 0}
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         if url.endswith("/clock/state"):
             return _resp(200, _CLOCK)
         calls["n"] += 1
@@ -366,7 +390,7 @@ async def test_capture_does_not_wait_on_a_firing_recurring_clock_trigger():
 @pytest.mark.asyncio
 async def test_capture_tolerates_a_gateway_without_clock_state():
     """An unreachable clock state: capture still succeeds, clock recorded as None."""
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         if url.endswith("/clock/state"):
             raise httpx.ConnectError("no clock route")
         return _resp(200, _STATE)
@@ -397,7 +421,7 @@ async def test_capture_tolerates_a_gateway_without_clock_state():
 async def test_capture_records_no_clock_with_no_request_when_the_card_offers_no_clock_state():
     sent = []
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         sent.append(url)
         return _resp(200, _STATE)
 
@@ -419,7 +443,7 @@ async def test_capture_records_no_clock_with_no_request_when_the_card_offers_no_
 async def test_capture_reads_triggers_and_clock_at_the_stored_cards_address():
     sent = []
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         sent.append((url, timeout))
         return _resp(200, _CLOCK if url.endswith("/clock/state") else _STATE)
 
@@ -484,11 +508,41 @@ def test_settle_poll_does_not_wait_out_a_delay_or_working_hours():
     assert PromptAgentTaskStep._capture_is_final(waiting) is False
 
 
+def test_settle_poll_does_not_wait_for_a_deferred_call_the_gateway_has_yet_to_make():
+    """A server's deferred call may be due hours of virtual time on, so until the clock reaches it it keeps the capture
+    waiting no more than an armed trigger does."""
+    state = {"triggers": [{"id": "t", "type": "action", "status": "armed", "when": {"type": "action", "tool": "x"}}],
+             "deferred_calls": [{"key": "m1", "at": "2026-07-06T19:03:00Z", "tool": "deliver", "role": "default",
+                                 "status": "pending", "attempts": 0, "due": False}]}
+    assert PromptAgentTaskStep._is_settling(state) is False
+
+
+def test_settle_poll_waits_for_a_deferred_call_the_clock_has_reached_until_the_gateway_makes_it():
+    """Once due, the call and the triggers it provokes are under way, as a trigger firing is."""
+    call = {"key": "m1", "at": "2026-07-06T19:03:00Z", "tool": "deliver", "role": "default", "status": "pending",
+            "attempts": 1, "due": True}
+    rows = [{"id": "t", "type": "action", "status": "armed", "when": {"type": "action", "tool": "x"}}]
+    assert PromptAgentTaskStep._is_settling({"triggers": rows, "deferred_calls": [call]}) is True
+    assert PromptAgentTaskStep._is_settling(
+        {"triggers": rows, "deferred_calls": [{**call, "status": "done", "due": False}]}) is False
+
+
+def test_a_deferred_call_still_to_make_keeps_the_capture_from_being_final():
+    """Settling aside, the call and any trigger it provokes will still change the record."""
+    rows = [{"id": "t", "type": "action", "status": "armed", "when": {"type": "action", "tool": "x"}}]
+    pending = {"key": "m1", "at": "2026-07-06T19:03:00Z", "tool": "deliver", "role": "default", "status": "pending",
+               "attempts": 0}
+    assert PromptAgentTaskStep._capture_is_final({"triggers": rows, "deferred_calls": [pending]}) is False
+    assert PromptAgentTaskStep._capture_is_final(
+        {"triggers": rows, "deferred_calls": [{**pending, "status": "done"}, {**pending, "status": "failed"}]}) is True
+    assert PromptAgentTaskStep._capture_is_final({"triggers": rows}) is True
+
+
 @pytest.mark.asyncio
 async def test_capture_noop_without_registrations():
     calls = {"n": 0}
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         calls["n"] += 1
         return _resp(200, _STATE)
 
@@ -502,7 +556,7 @@ async def test_capture_noop_without_registrations():
 
 @pytest.mark.asyncio
 async def test_capture_fail_open_records_error():
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         raise httpx.ConnectError("gateway gone")
 
     ctx = TaskStepContext(
@@ -526,7 +580,7 @@ async def test_capture_grace_polls_until_settled():
     responses = [firing, _STATE]
     calls = {"n": 0}
 
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         if url.endswith("/clock/state"):
             return _resp(200, _CLOCK)
         body = responses[min(calls["n"], len(responses) - 1)]
@@ -572,7 +626,7 @@ async def test_capture_budget_bounds_total_time():
 
 @pytest.mark.asyncio
 async def test_capture_put_failure_keeps_inline_summary():
-    async def fake_get(self, url, timeout, params=None):
+    async def fake_get(self, url, timeout, params=None, headers=None):
         return _resp(200, _STATE)
 
     class _FailingStore(_FakeStore):

@@ -16,6 +16,14 @@ PROTOCOL_VERSION = "1.0"
 
 WELL_KNOWN_PATH = "/.well-known/agent-env.json"
 RPC_PATH = "/agentenv"
+#: The variable that hands an env the token its framework-only routes take as their bearer, everything it serves but
+#: its MCP endpoint and its card; agent-env sets it when it deploys the env, and without it those routes are open.
+CONTROL_TOKEN_ENV = "AGENTENV_CONTROL_TOKEN"
+#: The variable that hands an env only the hex sha256 of that token, which those routes then take in its place: a
+#: process that can read the env's environment learns nothing it could send. Set, it is checked and the token isn't.
+CONTROL_TOKEN_SHA256_ENV = "AGENTENV_CONTROL_TOKEN_SHA256"
+#: The header a control token travels in where it must not collide with a front door's own ``Authorization``.
+CONTROL_TOKEN_HEADER = "AgentEnv-Control-Token"
 
 # A card declares its MCP endpoint as an `additionalInterfaces` entry with this transport; a card
 # without one is reached at MCP_PATH by convention.
@@ -37,6 +45,11 @@ INTAKE_EXTENSION_URI = "urn:agentenv:intake/v1"
 # it, answering with the part `uploaded_file_part` builds. A server that does not advertise it
 # is never sent one.
 DATA_OBJECTS_EXTENSION_URI = "urn:agentenv:data-objects/v1"
+
+# `get {name}` answers with the env's skill for agents, `{name, description, skill_md}` as
+# skill-config/v1 takes one: a SKILL.md an agent reads before it uses the env, written under the
+# name the caller gives. A server serves it through an `@agent_skill` handler.
+SKILL_EXTENSION_URI = "urn:agentenv:skill/v1"
 _RELATIVE_PATH = TypeAdapter(RelativePath)
 
 
@@ -175,6 +188,8 @@ class EnvironmentTool(BaseModel):
     name: str
     description: Optional[str] = None
     inputSchema: Optional[dict] = None
+    # {"call", "report_as"}: the tools of the same server that the calls its replies declare make and are reported as.
+    defers: Optional[dict] = None
 
 
 class EnvironmentCapabilities(BaseModel):
@@ -192,6 +207,8 @@ class EnvironmentCard(BaseModel):
     additionalInterfaces: list[EnvironmentInterface] = Field(default_factory=list)
     capabilities: EnvironmentCapabilities = Field(default_factory=EnvironmentCapabilities)
     children_environments: Optional[list[EnvironmentCard]] = None
+    # Set by a composer on each child it nests: the name the child env is registered as, which its own name needn't be.
+    environment_name: Optional[str] = None
 
 
 EnvironmentCard.model_rebuild()

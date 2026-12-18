@@ -1,0 +1,719 @@
+{
+ "scenario": "coding",
+ "cli": "0.177.4",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-codex-coding",
+    "task_id": "d9520be9-6c88-42fc-bf8a-eeabae877842",
+    "message_id": "c5f05375e0ca4fddbf25288fc0cec233",
+    "agent_name": "Codex",
+    "agent_version": "1.0.0",
+    "agent_model": "gpt-5.5",
+    "started_at": "2026-12-16T16:37:35.531077Z",
+    "inbound": [
+     "Create hello.py that prints the sum of the integers 1 to 100, run it with python3, and reply with only the number it prints."
+    ],
+    "state": "completed",
+    "final": [
+     "5050"
+    ],
+    "ended_at": "2026-12-16T16:37:43.763866Z",
+    "data": [
+     {
+      "data": {
+       "tool_call_count": 2,
+       "token_usage": {
+        "input_tokens": 36780,
+        "cached_input_tokens": 27264,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 142,
+        "reasoning_output_tokens": 51
+       }
+      }
+     }
+    ]
+   },
+   "native": [
+    {
+     "type": "thread.started",
+     "thread_id": "01a27fb7-6761-70f0-a896-3f545f307016",
+     "timestamp": "2026-12-16T16:37:35.974+00:00"
+    },
+    {
+     "type": "turn.started",
+     "timestamp": "2026-12-16T16:37:36.017+00:00"
+    },
+    {
+     "type": "item.started",
+     "item": {
+      "id": "item_0",
+      "type": "file_change",
+      "changes": [
+       {
+        "path": "/app/hello.py",
+        "kind": "add"
+       }
+      ],
+      "status": "in_progress"
+     },
+     "timestamp": "2026-12-16T16:37:38.571+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_0",
+      "type": "file_change",
+      "changes": [
+       {
+        "path": "/app/hello.py",
+        "kind": "add"
+       }
+      ],
+      "status": "completed"
+     },
+     "timestamp": "2026-12-16T16:37:38.574+00:00"
+    },
+    {
+     "type": "item.started",
+     "item": {
+      "id": "item_1",
+      "type": "command_execution",
+      "command": "/bin/sh -lc 'python3 hello.py'",
+      "aggregated_output": "",
+      "exit_code": null,
+      "status": "in_progress"
+     },
+     "timestamp": "2026-12-16T16:37:40.262+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_1",
+      "type": "command_execution",
+      "command": "/bin/sh -lc 'python3 hello.py'",
+      "aggregated_output": "5050\n",
+      "exit_code": 0,
+      "status": "completed"
+     },
+     "timestamp": "2026-12-16T16:37:40.264+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_2",
+      "type": "agent_message",
+      "text": "5050",
+      "phase": "final_answer"
+     },
+     "timestamp": "2026-12-16T16:37:41.585+00:00"
+    },
+    {
+     "type": "turn.completed",
+     "usage": {
+      "input_tokens": 36780,
+      "cached_input_tokens": 27264,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 142,
+      "reasoning_output_tokens": 51
+     },
+     "timestamp": "2026-12-16T16:37:41.658+00:00"
+    },
+    {
+     "type": "agentenv.usage",
+     "usage": {
+      "input_tokens": 36780,
+      "cached_input_tokens": 27264,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 142,
+      "reasoning_output_tokens": 51
+     },
+     "model_requests": 3,
+     "timestamp": "2026-12-16T16:37:43.763+00:00"
+    }
+   ],
+   "aux": [
+    {
+     "name": "rollout",
+     "record": {
+      "type": "session_meta",
+      "timestamp": "2026-12-16T16:37:35.979Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "id": "01a27fb7-6761-70f0-a896-3f545f307016",
+       "cli_version": "0.177.4"
+      }
+     },
+     "after": 1
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:37:35.980Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "task_started"
+      }
+     },
+     "after": 1
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "turn_context",
+      "timestamp": "2026-12-16T16:37:36.022Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "model": "gpt-5.5"
+      }
+     },
+     "after": 2
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:38.359Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "reasoning",
+       "id": "rs_0e3b787b82bfece8016b22be51bcbc87d1835979030da5ceb9",
+       "summary": [],
+       "encrypted_content": "UlQCpmd2ZXJzaW9uYzEuMGpjaXBoZXJ0ZXh0eQewWk82cGcvcFk5T3VwN2QxdmpyY1VjVFR0TjVKelNmVHBFQ0FzUVYwRk15YWFtNU1WVHFrMW93NzlZUGluMFZYblBpY29OTnYrY3F0Q2dldG9IS3NMcFBxZktXOTFXWEF1KzhRQUd5dktxMTc0Y1lWODB0OWlGOUhoTGFTZDhSOWoraTlXSUVnTytvMlJyejdDWjg5RlJudjFYblFvS1pOU3Z3R3FZOXB6T2dPNDVRWVErMjVTV3YyVDRSUyt0WDVFcUEwL2NlZm8vZ05zYWR1UnF2TEg5UkJ6LytNT1o2aWhmSVIrL3ZzNmRxYlBwQndpN09OYUpUdHZSeHF1TitISVFhVTJLU3VyNjhCOFFNVjJXNFB5TkdOeUN0b09pSyt3Wi84MHRsWWQ0T3pUajB5L2tqRWJ6cUFpbFJvV2ltVzUzY3JnSEFYeEt3cDUwZGt2ZzBRbW9SV0NWMGIxd05keklJZGF5SVRYWXphdnJQRkk0SHpuR2k4b1djV1VLVW9KOC9GKzBld1ZReHcwcDl3elFiQ3hMWnJiM2kzVDhZMDg3VGJQY2tpL003WFFJS2tKamFEcVRjZmdnUnE4STg5Uk5hOWpOZEFxSHBWYWxJREFWc29zWituOXhGQ1hMYTlGV1Q2WUZhM1kwNXcxZnRSSTlJUG9OR3pIK2JIb1o1c2k2V0J3dmozK1BJQUc3TUt3TEpxS0NQVWNJOXM0Q3Y2emRUdWk0ZlZXemVKd1JSMXRvVEFIa0tCY0hPdDUvcitrUWd3QjUyamdmb0srak4wYWZ5ODB5RDlqVjg0blZVR0NIMXMxN0h2Q0hCc21UK0ZVSkk3RzMrQk9kWVZKVUZpVExDeTBUOEE5c1o3aUpMbnViU2FKSGtDQTl6WlhvTTVWODIxWDB1MjJVSy9XbERhNmpUQnlML29Ea01UOWRkc21BOXhvTzk5RFZUcEk1eFBNazBwRkdIVmo2S1EwUmdZNW85Yk9oV2VwbmRFUi9TUzlITWkrcGxzRmlWNEhDYkJ5RnEvcVlMaDhneEpNQk44ODhRQlJET2wxNUNkTDI4OWtwVVJnL0VaKzNXMmkwWExuOE1TalpucnZQT1J5Nkl3Y25YbHFUcmFxS0oyTE5Td1JQWW1kNkFQa2ZvQzdvVFh0b2I1RlJ3dnlZdDVSUUUxd1B0bis0SnUwUkl1Z2U5bFlhaGEvTzZRYzBDbFVMT0h0eEI2cExyaHlqU2ZmT0UvaG95TVV5dlA0Q1NYdDZyM3dkUjNhZ1h1aE1wMlRQUVY2R1JtVzhKdUxSYnZSUE5kdVVrQzZTU0ZpWm14d3dFUDBHbUdHL2ZRMHhwRjYxUkFNTk9CMktabE9zYnlKZVpZdUN0NEIydnRGdW9RK3NtbUlxUFdlZ0lReEI2TDhsRTJ1WkVOY25WTHdxZDdZL2xheDhEWnE0N0ZEQUlucDh1MzhRYjJZVE1uckpic2hYVmc1bXVkWlBrT2NHNExKY3F1L3RPY0taZVJMVjFRUHhlTEEvb1FCOTAvWG1tTS9wU0xLdTc0T2JVQ1c2MmFmanFiQ0RBRmIxUC9CU1BySy9OdFdNamxEV0UyWENMLzIyb3psSi9tUTFsSzlUeVBIVXpIdXNDdWxlRHNBNVA0QlBVbDBYbXlJVnZkUFkrYjhVakU3bmdacGs2NUF2VGlGc2dWTlFQTDNia29DMjNmbTVGK21NOG1YUnBaazhFNzBYRVo0cWxnVTBEYkZaeU1xTjYyRWx6bWFacVZZbjUvWHhBNTVmSERRVHNoeGlHM0loQmUzcTM4S1pHMldjR1Zzd2tJaitOSCtoeURQVHVSMzdrYzRnTlM1TVlWeFpiL1czanRzK2UydW1vblFxWDJKaDh2WHdJcVlsZ1RnM01RNkNJOVpVb211dVpwcGVaVlVLSGlOMGZiM29ZTThuaFFBOS9OZCtDQXZXUElhUkc4SGZUS296bWZxTWFFK0ZmQzBMMm82NEZrNFZKaWJ1Z2ZkdDNwNTUxc0VJOGZrcjAzUDJrcVhsZVo1N0gzUGc0dC9sMGZta2VZd3c3bjdtUWYzY2w1ZDgwcDV3R0hSNzk5ZVZab011ODJLL3c2WGlSekFPeVo2Q3owR1hrZmVIZ2JUMXBqUFZYUHE3ZzR0OHdKSVozZ21wdjM1dGVZc0pnR0hyNVg5cTVINTUweWtQUExrTlladkFKNWhCcWdpenlPRnIwTjM5QWF0Z0Z0V05LUlFiMmRxNWJjcTlIa1cvR0p0WmRjQms2OWpCRlFRN2NEeHR6Y2ZBMkUydVpYQU51YTcyMmFMeEZ2WFJGNHIwTFIzZnF6M0xxQnJWWUlEQ1E1cjQrSWNrUHlmKyt3aTMwSmhoeWpWM0xCN2hMazNKUFYrbDdMaUR1MzE3bGVnN0FROGRFVmg5aFQ4Z1cvVlU1ZmkrV05YTCszQ0NaV1pZSCszZGtGcEhIYlJHZ3l5L2NlejFZN091MDQrcmVQRXJnWngxMGx0cnNoRGxidTFJQUpWM3FxLzB4bU51TS9LZzEwTWRVSjlwaTlvZ1RVbEMwa2NnSk1OdC94SEpqZnJtVkFzVGZXZlhXUTFMOVFvMTdtYzhLT2UvelFTVVgxSk1PSUhQUT09cHByb3RlY3RlZEtleXNPQUmBomNraWR4KzlJc042clJYbDB3ckRLd1dNbTZPeHQzaXp5X0FNVHczTGJyQkxYbzM5a1Vqd3JhcHBlZERFS3kBWExTeUZTS2FzU1hmc0RnS04yeFFveEpJcGJkb3lnMG9hTHRuMUxyMFB2NGoxYzNUczFTclVRR1lhMkpmc2pnL1J3THozWlFkQ0JReWZ3eWJEZVRGYzVSbkZST2UrajFQWDd6bXhPNDRlWmpqenpVd3JEYVVrTFNlbkNKYmNIRkozdFJwZUdzb2dma2EwL0wvMU1NQWszYlZUR25sYkhjNjloOFBlS3hLazFOdG9waHRkODd4Rks5NFQ4ZGd2b2ZSMGRId214dUtPK0UzVmhTQkFuTEYxWG54NWl4eFhWNzB6Tmd6VjBLcEQyM1pObHN0STVDM0lRTDhKVFNRKzBXRjNielRhMmcyOGg0ak5rRVZvYTBjYW9rZ0xjSUpYL0RFVmlXeTNpc2pQejJZZjE5bEtmQzVrZVdBZGFnelJtNjNOK295V0J4WXlHZ29ING1CVW5mMU8vQT09cXByb3RlY3RlZEtleXNNU0ZUhqJja2lkeCtCN1dqSUZOYVk4ZFctZnhhVTAwMElZd1Y3bTRoUE0zcEw0MkZVOW1HeGRrandyYXBwZWRERUt5AVhsWnlaUFIzN3k5N0tTc3NqV0svcjFjMndBdlBRTmtDbXhVMkNpNVhsYWZtbE05d0VRVnJKd2dhOUhsaVVyYWpiT1RqNm5xVDB2VzlWUlJrRmZFd1lvbTQ1NzJGN09zdjNrOGdlVTlSa0g2bmJzb2d5dFhEWVJKWlBQUjBQcElSWEhwOWZ2WmIzVVViUk1LbHRqc2RrckRpWEs1bHpDb3lOL1UybWNYR2pFNkRCUzAxS1R6c3NHOG5QOVlVS1RWZ1BGR3BpZ3F1MFErWlFydWpVM0RYZng2S05uZFFFK3M3cEUwMHVmWE16dFRUSFRPNC95TFVVMVU2R1E0VmJiSGE0NEpxcnc2QmQ5dUtEOWdmd2wyN1hmK0ljdWh0YlMrL0l4Ync4a0lDWUFadWlmYUdQS01NZkJRYURDd3lNeEJPOXRaZ2dzZWpIdUJYSk12eHh1T0FLMUE9PaJja2lkeCtXTzJyV21GZFVseUItdnRqTHFpWEt0UnRXTHU3dFFyTkIzNEpDN0IycUxRandyYXBwZWRERUt5AVhrMXRZRDVFd3dwMEFBaWNJb1Nka3dMRkRPUk9EWFUxelo5bWJObGRLUEJuN0h0a1E0VDQxd1RCLzNFZExDWlo3anM3ZmhwY0Z0dzBVZkhnRWRCNy8yMDlnWnJERklkTFB5cnlkNTZRamdoKys1bExhZS80eWllRkJYaldYdnhRb1BQcFNEZHhhRi91Q1RNQnBKaW9GVnFOWkxybU1JTGpXdENUd3hiSU1wcnFCTkVQWVYwcVgyK0xHYUQ1QUFERUFGaXRNd1ZSSDRZQnZEVW9EZWpKcDg5dkZNeWdGUFAycm5jRDBaQkV0WThyVFByYVpUdTQ0S25UNG5XUkdtUkIvOWJlTEdydUM2ZGNHOTh5V215c1NNcjkyTURyd2NDVlFodXVvQ1locHB1YW82UEd2OTk5Q1JNRWNPWVd3QmpzKzdFRTNjTE04VVV0Q0pmMWVjaU5RNXc9PaJja2lkeCtWaVpyb1otTnViVE9nVVFwLW4xS25CVTEwaU13cmh3UGp5R1ppSGt1eFVFandyYXBwZWRERUt5AVhSeFp0TTlDV1BYMklnVGU2bC9zMklSamwwUC9WekdWc1lwbEZYMmFjUlUrNnRMWktrZVhOelVzTzRuRzN5K3Z2Znk4TXY5MGZSUnNNSXp2TytiSW5vUkUyV3lwdnkrRzNTejlSTnpRVWF5RVZWZEVodUg4NzVaNm9MM1BvL0JIMzVSYWJBUE5TY2dJbjlSZFQrOUFFZ1ErbkJ1bVhnTUpoSFFFano5T2ZQY1haVG9JK3owRTJDd3hqQVREREE1YVpwLy81TjA4R0tOQ0ZzMmpSV3hSRFpFbC9oVXdYZ0xVL1VLZFNTaUlJWnl5U3FLR2hSRGc2QjE0Z09La1VZWGFmdlRPKy84aU91WkhUcTRKM3Z6d0lERkxpb1lRZTR4Y0NjbnZGNkF6TU9VclYrWVQ5Ry9kOUQxQXRzaFNuamF3eWYvT09rcWUzNEJNbXcyWGQwTCtPT0E9PaJja2lkeCtBNFR2TVcyajM5cWpiRVFXREhiakVORXRxZFZhMk10UncxSkh5U2dlbTNRandyYXBwZWRERUt5AVhYNXFsaTl4bGx3WUZRVXloa2tLcTdSdUlJMEJTOEZGYkJCQ0dlTW9HMWFzOUNkT25nbGdSUndjRHRGZjlzTHFiUGo4OTAyUWQ5NjVhMTkzd0hqK3FBMHl3aFNvQ3BsMXd4c0piMGxkMGVPeGQ5elFJYVA4SmVrZWNJdzB0QkFWUmRzMjBrTzFwWWQzcnlrV2pOY0VlRkdTVVVyaDUzVkxCSTNpQlExYklHNm1OUFpwcWgwYWkxK2Mza3IvYWVPQStqR3F6ZVJjM1VLRWwveUNWUUwrcjRzS09VR21iZXhzUUZKWEZiTkRMeHk2bU5sWDBkUEZJWUs2SHcxem8wRE0rdTFXMG42ZXhJRllJY0pwNURaQUtjbXhXa0RnZmdLZjU5ZTFnTUJOc3ZCMzBoalJSSVF0R0ZtTTRVTkJZVVdsY1VRdVBOekdYMzlrUUE4M3pKanhub0E9PaJja2lkeCstM1Y1c2VwcUNIbXVPRV9fb1M3OHNpTWY3aE1BbldHd2RUZWRHR19sbGpzandyYXBwZWRERUt5AVhQS09xMG50eGxSRWJqaHFiYW00MDN5Zzd5blNBaVhGNndtZXQvWnY3L3RGay90dE80ODg1c1BlbEhOWnNvR2FZNnpsQVA2U3hQWFVEcTY0aEZlSms3c1RXNzdKNW9PSWREYkFwL1hPa3g5Vm5lRjdRMzd4NUdFSyt1M0pUSDVTWkFRMGx0ZkNGRGxabW1Rb0swQzdybDN1ZXV4TDRIaTcvT291R1h0a1ZNakYxUURMbmJqU01URS94WEdXT01kUGZVRmN4ZVJWY2VjK3BoaTNLWFFsc0NEQ1JGVGc5d21hcVdJVW9DTDlTWTkrWjJwVzFpd1BtUHFaTkl6a01KNEtFZnZHQWVOVXJ2VVhSRWJHczhSeDVrWmNuSEdrYmFJb1d2UE80SjVMWlJvek4ydFhQL1YvazNiRkZKN0lhMy9wZS95d29VMG5VRlF3aDgyMlltZEROM0E9PaJja2lkeCtLdXlEN0NmNnNPNjY2UDU2Um1pcVFyLXZFbHZCVTdqVjg4ZXdnUUpVYTRjandyYXBwZWRERUt5AVhON3hiUWdqdkRycHhaRVVTVmJZWC9oRjBNWjVVbWNMYk1vdXd1aGN2MG54MEFQVTh3K09jSXZTTG5yUC9zRzlNTDJwMjZrM1U4UThnT1JMMHc0bEhYd2xSanR6d3VocVczNnI1QXRjeWd0OVUwWlFjRUZQWTk4ek5icnJJRWFFZUIwTE9CZGdNSnhBM3VxblBOd09LQVREZy81M0RseDFYaXUvSkYyNXJUNXRwTmExdXdJS0VkcXVPZkl5VXl3R0s1anpCQUZyR0RWVXJWMGZqN1JuUVlkdWhzdlZxRjQ2aHg2cVhBc1BSWjROZmNKK3A3VFFlcmVCMVYyaEFXaE85VTN0S0FudjRhU1h0K21Oa0h0dS9VdUJIRk85OHp2SjJSamh3bkNJNmg3UUErUGtkRTJJMHFIZWZFSHkwZFEvTmpVMlhVdVpiVzQxMi9YK2JNdzh3Mnc9PWljcmVhdGVkQXQaayK+Ump0dGxTZWNvbmRzGgHhM4A="
+      }
+     },
+     "after": 2
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:38.563Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "custom_tool_call",
+       "id": "ctc_0e3b787b82bfece8016b22be524c2487d183132af7bf65dae7",
+       "status": "completed",
+       "call_id": "call_6Zadd34mpYCVTQiF9zJpTXjh",
+       "name": "apply_patch",
+       "input": "*** Begin Patch\n*** Add File: hello.py\n+print(sum(range(1, 101)))\n*** End Patch\n"
+      }
+     },
+     "after": 4
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:37:38.579Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "response_id": "resp_0e3b787b82bfece8016b22be50349887d1bd50cefc5fe89cbf",
+       "usage": {
+        "input_tokens": 12146,
+        "cached_input_tokens": 3456,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 89,
+        "reasoning_output_tokens": 51,
+        "total_tokens": 12235
+       }
+      }
+     },
+     "after": 4
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:38.583Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "custom_tool_call_output",
+       "id": "ctco_01a27fb7-7297-7c83-87af-46e08be75504",
+       "call_id": "call_6Zadd34mpYCVTQiF9zJpTXjh",
+       "output": "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nA hello.py\n"
+      }
+     },
+     "after": 4
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:40.233Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "function_call",
+       "status": "completed",
+       "id": "fc_093acb0ac5813072016b22be53f1c887d18f1dc3458aebe5bf",
+       "name": "exec_command",
+       "arguments": "{\"cmd\": \"python3 hello.py\", \"workdir\": \"/app\", \"yield_time_ms\": 10000, \"max_output_tokens\": 2000}",
+       "call_id": "call_2rOozHs7r4vPFVPnPol1ejqb"
+      }
+     },
+     "after": 6
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:37:40.256Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "response_id": "resp_093acb0ac5813072016b22be52d79887d197a8d54ec9c8a473",
+       "usage": {
+        "input_tokens": 12272,
+        "cached_input_tokens": 11648,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 47,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 12319
+       }
+      }
+     },
+     "after": 6
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:40.268Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "function_call_output",
+       "id": "fco_01a27fb7-792c-7e92-9371-14fd1abf8066",
+       "call_id": "call_2rOozHs7r4vPFVPnPol1ejqb",
+       "output": "Chunk ID: f87b4b\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\n5050\n"
+      }
+     },
+     "after": 6
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:41.584Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "message",
+       "status": "completed",
+       "id": "msg_0c936703ec264561016b22be55659487d18b7a04bed1954fce",
+       "role": "assistant",
+       "content": [
+        {
+         "type": "output_text",
+         "text": "5050",
+         "annotations": [],
+         "logprobs": []
+        }
+       ],
+       "phase": "final_answer"
+      }
+     },
+     "after": 7
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:37:41.638Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "response_id": "resp_0c936703ec264561016b22be546c2887d1a2e75a5e31a31fb9",
+       "usage": {
+        "input_tokens": 12362,
+        "cached_input_tokens": 12160,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 6,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 12368
+       }
+      }
+     },
+     "after": 7
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:37:41.650Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "task_complete"
+      }
+     },
+     "after": 8
+    }
+   ],
+   "usage": {
+    "tool_call_count": 2,
+    "input_tokens": 36780,
+    "output_tokens": 142,
+    "total_tokens": 36922,
+    "cache_read_tokens": 27264,
+    "cache_write_tokens": 0,
+    "input_includes_cache": true,
+    "service_tier": "default",
+    "models": [
+     {
+      "model": "gpt-5.5",
+      "calls": 3,
+      "input_tokens": 36780,
+      "output_tokens": 142,
+      "cache_read_tokens": 27264,
+      "cache_write_tokens": 0,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 3,
+     "reasoning_tokens": 51
+    }
+   }
+  },
+  {
+   "turn": {
+    "index": 1,
+    "context_id": "ctx-codex-coding",
+    "task_id": "492f052b-9bb5-4f56-acfe-956886677f56",
+    "message_id": "a1c7f41109624ca08386f9f627605c46",
+    "agent_name": "Codex",
+    "agent_version": "1.0.0",
+    "agent_model": "gpt-5.5",
+    "started_at": "2026-12-16T16:37:44.571515Z",
+    "inbound": [
+     "Now change it to sum 1 to 1000, run it again, and reply with only the number."
+    ],
+    "state": "completed",
+    "final": [
+     "500500"
+    ],
+    "ended_at": "2026-12-16T16:37:52.550848Z",
+    "data": [
+     {
+      "data": {
+       "tool_call_count": 2,
+       "token_usage": {
+        "input_tokens": 37292,
+        "cached_input_tokens": 35968,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 95,
+        "reasoning_output_tokens": 0
+       }
+      }
+     }
+    ]
+   },
+   "native": [
+    {
+     "type": "thread.started",
+     "thread_id": "01a27fb7-6761-70f0-a896-3f545f307016",
+     "timestamp": "2026-12-16T16:37:44.921+00:00"
+    },
+    {
+     "type": "turn.started",
+     "timestamp": "2026-12-16T16:37:44.936+00:00"
+    },
+    {
+     "type": "item.started",
+     "item": {
+      "id": "item_0",
+      "type": "file_change",
+      "changes": [
+       {
+        "path": "/app/hello.py",
+        "kind": "update"
+       }
+      ],
+      "status": "in_progress"
+     },
+     "timestamp": "2026-12-16T16:37:46.464+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_0",
+      "type": "file_change",
+      "changes": [
+       {
+        "path": "/app/hello.py",
+        "kind": "update"
+       }
+      ],
+      "status": "completed"
+     },
+     "timestamp": "2026-12-16T16:37:46.469+00:00"
+    },
+    {
+     "type": "item.started",
+     "item": {
+      "id": "item_1",
+      "type": "command_execution",
+      "command": "/bin/sh -lc 'python3 hello.py'",
+      "aggregated_output": "",
+      "exit_code": null,
+      "status": "in_progress"
+     },
+     "timestamp": "2026-12-16T16:37:48.163+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_1",
+      "type": "command_execution",
+      "command": "/bin/sh -lc 'python3 hello.py'",
+      "aggregated_output": "500500\n",
+      "exit_code": 0,
+      "status": "completed"
+     },
+     "timestamp": "2026-12-16T16:37:48.166+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_2",
+      "type": "agent_message",
+      "text": "500500",
+      "phase": "final_answer"
+     },
+     "timestamp": "2026-12-16T16:37:50.380+00:00"
+    },
+    {
+     "type": "turn.completed",
+     "usage": {
+      "input_tokens": 74072,
+      "cached_input_tokens": 63232,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 237,
+      "reasoning_output_tokens": 51
+     },
+     "timestamp": "2026-12-16T16:37:50.461+00:00"
+    },
+    {
+     "type": "agentenv.usage",
+     "usage": {
+      "input_tokens": 37292,
+      "cached_input_tokens": 35968,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 95,
+      "reasoning_output_tokens": 0
+     },
+     "model_requests": 3,
+     "timestamp": "2026-12-16T16:37:52.550+00:00"
+    }
+   ],
+   "aux": [
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:37:44.925Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "task_started"
+      }
+     },
+     "after": 1
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "turn_context",
+      "timestamp": "2026-12-16T16:37:44.936Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "model": "gpt-5.5"
+      }
+     },
+     "after": 2
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:46.455Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "custom_tool_call",
+       "id": "ctc_0cab97b3e469d309016b22be5a23f087d18bcbc3f71b23b070",
+       "status": "completed",
+       "call_id": "call_sVLUdi1ci8VJQDfGAc1yJX9J",
+       "name": "apply_patch",
+       "input": "*** Begin Patch\n*** Update File: hello.py\n@@\n-print(sum(range(1, 101)))\n+print(sum(range(1, 1001)))\n*** End Patch\n"
+      }
+     },
+     "after": 2
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:37:46.464Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "response_id": "resp_0cab97b3e469d309016b22be591e5c87d1aced524fdf97920d",
+       "usage": {
+        "input_tokens": 12344,
+        "cached_input_tokens": 11648,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 48,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 12392
+       }
+      }
+     },
+     "after": 4
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:46.472Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "custom_tool_call_output",
+       "id": "ctco_01a27fb7-9168-79a2-b253-f4befebf280f",
+       "call_id": "call_sVLUdi1ci8VJQDfGAc1yJX9J",
+       "output": "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nM hello.py\n"
+      }
+     },
+     "after": 4
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:48.112Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "function_call",
+       "status": "completed",
+       "id": "fc_0bdbda78e57d322d016b22be5bcd5087d1b06a526e17cf79fd",
+       "name": "exec_command",
+       "arguments": "{\"cmd\":\"python3 hello.py\",\"workdir\":\"/app\",\"yield_time_ms\":10000,\"max_output_tokens\":2000}",
+       "call_id": "call_Q0EIipEdjNPirXGM4FXt16R6"
+      }
+     },
+     "after": 4
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:37:48.128Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "response_id": "resp_0bdbda78e57d322d016b22be5aa98887d1a1664c859fc5bd0c",
+       "usage": {
+        "input_tokens": 12429,
+        "cached_input_tokens": 12160,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 41,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 12470
+       }
+      }
+     },
+     "after": 4
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:48.171Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "function_call_output",
+       "id": "fco_01a27fb7-980b-7901-99ab-fa9a54e65628",
+       "call_id": "call_Q0EIipEdjNPirXGM4FXt16R6",
+       "output": "Chunk ID: 0fd16d\nWall time: 0.0000 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\n500500\n"
+      }
+     },
+     "after": 6
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:37:50.380Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "message",
+       "status": "completed",
+       "id": "msg_07eeac230b830ca2016b22be5dfe4487d190a63f1d0d44a5f5",
+       "role": "assistant",
+       "content": [
+        {
+         "type": "output_text",
+         "text": "500500",
+         "annotations": [],
+         "logprobs": []
+        }
+       ],
+       "phase": "final_answer"
+      }
+     },
+     "after": 7
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:37:50.437Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "response_id": "resp_07eeac230b830ca2016b22be5c55d087d1aa34f85fabd0c3d2",
+       "usage": {
+        "input_tokens": 12519,
+        "cached_input_tokens": 12160,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 6,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 12525
+       }
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:37:50.449Z",
+      "thread": "01a27fb7-6761-70f0-a896-3f545f307016",
+      "payload": {
+       "type": "task_complete"
+      }
+     },
+     "after": 8
+    }
+   ],
+   "usage": {
+    "tool_call_count": 2,
+    "input_tokens": 37292,
+    "output_tokens": 95,
+    "total_tokens": 37387,
+    "cache_read_tokens": 35968,
+    "cache_write_tokens": 0,
+    "input_includes_cache": true,
+    "service_tier": "default",
+    "models": [
+     {
+      "model": "gpt-5.5",
+      "calls": 3,
+      "input_tokens": 37292,
+      "output_tokens": 95,
+      "cache_read_tokens": 35968,
+      "cache_write_tokens": 0,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 3
+    }
+   }
+  }
+ ]
+}

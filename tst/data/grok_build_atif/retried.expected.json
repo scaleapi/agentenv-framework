@@ -1,0 +1,220 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-grok-build-retried",
+ "agent": {
+  "name": "Grok Build",
+  "version": "1.0.0",
+  "model_name": "xai/grok-4.6"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-29T19:12:52.363681Z",
+   "source": "user",
+   "message": "Run `echo first` with your shell tool, then run `echo second` with it, then reply with both outputs on one line.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-grok-build-retried",
+     "task_id": "eb6018bb-c0a5-47bf-920f-43b7fa2121a9",
+     "message_id": "d255921155f547c59f8de881e107af5d",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-29T19:12:52.576Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 503)",
+      "code": "503"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-29T19:12:54.356Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "the endpoint refused the call (HTTP 503)",
+      "code": "503"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-29T19:12:52.540Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 1504,
+    "cached_tokens": 1408,
+    "completion_tokens": 295
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-29T19:12:58.800Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "call-63429d5e-7dca-4169-96ee-2173c32f1d5f-0",
+     "function_name": "run_terminal_command",
+     "arguments": {
+      "command": "echo first",
+      "description": "Print the word first"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call-63429d5e-7dca-4169-96ee-2173c32f1d5f-0",
+      "content": "first\n",
+      "extra": {
+       "agentenv": {
+        "exit_code": 0
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 13084,
+    "cached_tokens": 12928,
+    "completion_tokens": 51
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "reasoning": [
+      {
+       "chars": 0,
+       "visibility": "redacted",
+       "data": "HKKI4VoGrAMNMBIqLHGkivzzHtdFoJsimFZ/Fybj69nRjNo54Viqk6OQaWs/N7jraWf88q++V9SO08njT7Qgm4cDmacXqGzVb+lZ8MjGwyUw+UJhpj2bFfd4oWwhP5YwPP4fch1bTo9+TdXXbURo0CfWuu6/C3YE6VBe1t8aIV/EofvNwOwnyHSRLKLRya7Hom96ez+74cfnrduI10mQYXnu7FP9MRtA7FTgapYVCVeF9FHBqof/LzyelQmo2Hr9mcPZuYI7Zu+yijEWAVsW9wZ/"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "step_id": 6,
+   "timestamp": "2026-11-29T19:13:00.216Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "call-fbff935a-948f-4c3f-bb74-567fa115e2c5-1",
+     "function_name": "run_terminal_command",
+     "arguments": {
+      "command": "echo second",
+      "description": "Print the word second"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call-fbff935a-948f-4c3f-bb74-567fa115e2c5-1",
+      "content": "second\n",
+      "extra": {
+       "agentenv": {
+        "exit_code": 0
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 13150,
+    "cached_tokens": 13056,
+    "completion_tokens": 35
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "reasoning": [
+      {
+       "chars": 0,
+       "visibility": "redacted",
+       "data": "y24U5cH+Dm0igFY00ZBAk5DTHaR17E8teCqX4O1mMczUO7j/ga23VhoJ2f2QRxxKYpN0rsy9HwYsIZs5pqE5jXa3+NwU4XYAkmVqL83grAIZGxMF+3Z9RHKLrp0LN2HRv6nWL/tvKNaZsEnZej9NWnVvHuN5tajhmX+F/4+JqzdDUaqg9iIgNQ"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "step_id": 7,
+   "timestamp": "2026-11-29T19:13:02.549Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 1556,
+    "cached_tokens": 1408,
+    "completion_tokens": 291
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 8,
+   "timestamp": "2026-11-29T19:13:01.483Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "first second",
+   "metrics": {
+    "prompt_tokens": 13200,
+    "cached_tokens": 13056,
+    "completion_tokens": 15
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed",
+     "reasoning": [
+      {
+       "chars": 0,
+       "visibility": "redacted",
+       "data": "2py9ADmbjR3/wABgc54dXNCsvPrcWFY59kYFwRdZ7B9zWEMvBjkbtgSYW3m+QptHyhhUSila8Dr3qYn1kYpQ+SIxcGSvNCnHgf5QKKjbJljyA/6rpeSzjCwcpUmKfDiEQr78PUoIae8LNx3S2lIiiQKADb/Hq4Uu+M4yo0CwS7ETYy/bhqWBzyKXYQ"
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 42494,
+  "total_completion_tokens": 687,
+  "total_cached_tokens": 41856,
+  "total_steps": 8
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "grok-streaming-json/1",
+   "adapter": {
+    "name": "grok-streaming-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

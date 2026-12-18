@@ -18,11 +18,11 @@ from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.entity.refs import EntityKind, parse_toml_ref
 from agent_env.env.env import Env
 from agent_env.env.envs._deployment import provider_refusal
+from agent_env.env.envs.computer.utils.composer import Composing
 from agent_env.providers.env_providers.constants import GATEWAY_SERVICE_NAMES
-from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
+from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider, environment_name_problem
 from agent_env.providers.env_providers.env_provider import _env_provider_class
-from agent_env.utils.card_naming import card_names_in_files
-
+from agent_env.utils.card_naming import WebsiteSource, card_names_in_files, website_source_in_files
 from agent_env.utils.paths import os_reason
 
 from ._fs import relative, show, with_article
@@ -49,6 +49,10 @@ class AuthoringContext:
 
     bundle: Bundle
     entry: BundleEntry
+    #: How writing a computer env composes it.
+    composing: Composing = Composing()
+    #: Whether writing a computer env composes it at all: not one no task of the run or registration deploys.
+    compose: bool = True
 
     @property
     def id(self) -> str:
@@ -116,6 +120,23 @@ class AuthoringContext:
             return None
         return card_names_in_files(build_context_files(self.bundle, self.entry), dockerfile)
 
+    def website_source(self, image_key: str) -> WebsiteSource | None:
+        """What the one ``@website(...)`` class in the source of the image ``image_key`` builds from this folder
+        declares, read as ``card_names`` reads its card's name; None when it names an image, or its source declares
+        none or several."""
+        value = self.entry.config.get(image_key) if isinstance(self.entry.config, dict) else None
+        if value is None:
+            dockerfile = default_dockerfile(image_key)
+        elif isinstance(value, dict) and value.keys() == {"dockerfile"} and isinstance(value["dockerfile"], str):
+            dockerfile = value["dockerfile"]
+        else:
+            return None
+        try:
+            files = build_context_files(self.bundle, self.entry)
+        except BundleError:  # a folder with nothing to build has no source to read
+            return None
+        return website_source_in_files(files, dockerfile)
+
     def accept(self, data: dict, /, **takes: type) -> dict:
         """The keys of ``data`` a type takes, each checked against the type given; any other key but
         ``type`` and ``id`` is refused."""
@@ -172,6 +193,8 @@ class AuthoringContext:
                 problems.append(self.config_problem(problem))
             elif name is not None:
                 fields["environment_name"] = name
+                if name_problem := environment_name_problem(name):
+                    problems.append(self.config_problem(name_problem))
             if (name in GATEWAY_SERVICE_NAMES and provider is not None
                     and issubclass(provider, EnvironmentGatewayProvider)):
                 problems.append(self.config_problem(

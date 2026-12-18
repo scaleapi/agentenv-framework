@@ -54,6 +54,28 @@ def test_the_stored_form_round_trips():
     assert PromptResponse.from_dict(response.to_dict()) == response
 
 
+def test_every_field_round_trips_through_the_stored_form():
+    """``from_dict`` names each field by hand, so one it leaves out would be dropped from every stored run."""
+    values = {"prompt_text": "do it", "agent_trajectory_file_path": "/t.json",
+              "source_agent_per_turn_prompt_parts": [None, [{"kind": "text", "text": "more"}]], "tool_call_count": 3,
+              "model": "m", "error_type": "agent_error", "error_code": "c", "error_message": "e",
+              "agent_session_id": "s", "a2a_context_id": "ctx", "agent_name": "solver", "step_id": "solve",
+              "structured_output": {"a": 1}, "usage": [{"role": "solver", "turns": 2}],
+              "target_agent_per_turn_trajectories": [{"format": "echo/1", "atif": None},
+                                                     {"format": None, "atif": None}]}
+    response = dataclasses.replace(_neutral(), **values)
+    unset = [f.name for f in dataclasses.fields(PromptResponse)
+             if getattr(response, f.name) == (f.default if f.default is not dataclasses.MISSING else None)]
+    assert unset == []
+    assert PromptResponse.from_dict(response.to_dict()) == response
+
+
+def test_a_turn_record_stored_before_its_label_was_named_format_reads_as_its_format():
+    response = PromptResponse.from_dict({"prompt_id": "p1", "response": "done", "target_agent_per_turn_trajectories": [
+        {"native_format": "echo/1", "atif": None}]})
+    assert response.target_agent_per_turn_trajectories == [{"format": "echo/1", "atif": None}]
+
+
 def test_the_legacy_key_wins_when_the_two_disagree():
     """Only a raw-doc writer outside the model can make them differ, and today's know only the legacy key."""
     response = PromptResponse.from_dict({"prompt_id": "p1", "response": "done", "agent_trajectory_s3_uri": _URL,
@@ -98,3 +120,30 @@ def test_the_verifier_output_reads_metadata_keyed_either_way(spelling):
         "stdout_artifact (verifier_id=v): out v1 -> mem://b/stdout.txt",
         "stderr_artifact (verifier_id=v): err v1 -> mem://b/stderr.txt",
     ]
+
+
+@pytest.mark.parametrize(("per_turn", "last", "expected"), [
+    pytest.param(["mem://w/1.json", None, "mem://w/3.json", "mem://w/4.json"], "mem://w/4.json",
+                 [(1, "mem://w/1.json"), (3, "mem://w/3.json"), (4, "mem://w/4.json")],
+                 id="wakes-in-order-without-the-failed-one-each-with-its-turn"),
+    pytest.param(["mem://atif/doc.json"] * 3, "mem://atif/doc.json", [(3, "mem://atif/doc.json")],
+                 id="turns-sharing-one-document-read-once-at-the-last"),
+    pytest.param(["mem://atif/doc.json", "mem://native/2.json", "mem://atif/doc.json"], "mem://atif/doc.json",
+                 [(2, "mem://native/2.json"), (3, "mem://atif/doc.json")],
+                 id="a-repeated-document-is-its-last-turns-as-the-explorer-labels-it"),
+    pytest.param(None, "mem://one.json", [(None, "mem://one.json")], id="no-per-turn-list"),
+    pytest.param(["mem://w/1.json"], "mem://w/2.json", [(1, "mem://w/1.json"), (None, "mem://w/2.json")],
+                 id="a-last-url-the-list-lacks-comes-last-with-no-turn"),
+    pytest.param([None], None, [], id="none-stored"),
+])
+def test_distinct_trajectory_object_urls_is_every_turns_trajectory_in_turn_order(per_turn, last, expected):
+    response = PromptResponse(prompt_id="p1", response="done", agent_trajectory_object_url=last,
+                              target_agent_per_turn_trajectory_object_urls=per_turn)
+    assert response.distinct_trajectory_object_urls() == expected
+
+
+def test_a_stored_runs_every_turn_reads_back_from_its_s3_named_keys_alone():
+    stored = {"prompt_id": "p1", "response": "done", "agent_trajectory_s3_uri": _URL,
+              "target_agent_per_turn_trajectory_s3_uris": _TURNS}
+    assert [url for _, url in PromptResponse.from_dict(stored).distinct_trajectory_object_urls()] == [
+        "mem://b/t/1.json", "mem://b/t/2.json"]

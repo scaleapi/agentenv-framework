@@ -1,13 +1,16 @@
 """Resolving a parsed bundle: every declared reference rewritten to the id it names, before any write."""
 
 import json
+import logging
 import random
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from agent_env.bundle import BundleError, BundleKind, parse_bundle
 from agent_env.bundle import resolve as resolve_module
-from agent_env.bundle.resolve import BuiltImage, Output, Reference, ReferencedImage, resolve_bundle
+from agent_env.bundle.resolve import BuiltImage, Output, Reference, ReferencedImage, played_deploys, resolve_bundle
 from agent_env.entity.refs import EntityKind, EntityRef
 from agent_env.env.env import Env
 from agent_env.task import Task
@@ -149,6 +152,57 @@ def test_an_output_is_named_under_its_task_and_later_steps_find_it(make):
     assert refs(entry) == [(EntityKind.ENV, f"{ROOT}/tickets", None, "tickets")]
 
 
+def test_a_task_records_each_id_it_rewrote_as_written(make):
+    entry = resolved(make(tasks={"t": [
+        {"id": "deploy", "type": "deploy_env", "env_id": "tickets"},
+        {"id": "seed", "type": "load_artifact", "env_id": "tickets", "artifact_id": "shared-artifact"},
+        {"id": "cli", "type": "build_mcp_cli", "env_id": "tickets", "cli_artifact_id": "tickets-cli"},
+    ]}), "t")
+    assert entry.entity_ids == {"tickets": f"{ROOT}/tickets", "tickets-cli": f"{ROOT}/t/tickets-cli"}
+
+
+def test_a_reference_added_without_rewriting_a_field_is_not_a_renamed_id(make):
+    bundle = make(tasks={"t": [{"id": "deploy", "type": "deploy_env", "env_id": "tickets"}]})
+    entry = resolved(bundle, "t")
+    solver = next(e for e in bundle.entries if e.name == "solver")
+    swapped = replace(entry, references=(*entry.references,
+                                          Reference(EntityKind.AGENT, solver.id, None, solver, "--agent 'solver'", None)))
+    assert swapped.entity_ids == entry.entity_ids == {"tickets": f"{ROOT}/tickets"}
+
+
+def test_a_context_fact_naming_a_bundle_env_names_it_by_its_new_id_and_keeps_any_other_key(make):
+    facts = {"wf-1": "env_trigger_state.tickets.statuses.wf-1", "store env": "env_trigger_state.elsewhere.statuses.wf-1",
+             "verifier named as the agent": "verifications.solver.score", "an output": "env_changes.tickets-cli.rows",
+             "skill": "env_skills.default-agent.tickets.crm", "agent named as the env": "env_skills.tickets.other.crm",
+             "fault log": "server_fault_logs.tickets.services.mail"}
+    steps = [{"id": "deploy", "type": "deploy_env", "env_id": "tickets"},
+             {"id": "agent", "type": "deploy_agent", "env_ids": ["tickets"], "a2a_agent_id": "solver"},
+             {"id": "cli", "type": "build_mcp_cli", "env_id": "tickets", "cli_artifact_id": "tickets-cli"},
+             {"id": "judge", "type": "rubrics_verifier", "context_facts_for_judge": facts}]
+    entry = resolved(make(tasks={"t": steps}), "t")
+
+    assert entry.config[3]["context_facts_for_judge"] == {
+        **facts, "wf-1": f"env_trigger_state[{ROOT}/tickets].statuses.wf-1",
+        "skill": f"env_skills.default-agent[{ROOT}/tickets].crm",
+        "fault log": f"server_fault_logs[{ROOT}/tickets].services.mail"}
+    again = json.loads(json.dumps(entry.config))
+    resolve_module.sync_context_paths(steps, again)
+    assert again == entry.config
+
+
+def test_a_path_naming_what_the_bundle_renamed_in_a_field_its_step_doesnt_declare_is_warned_of(make, caplog):
+    steps = [{"id": "deploy", "type": "deploy_env", "env_id": "tickets"},
+             {"id": "note", "type": "plugin_test", "path": "env_trigger_state.tickets.statuses", "file": "tickets.json"}]
+
+    with caplog.at_level(logging.WARNING, logger="agent_env.bundle.resolve"):
+        entry = resolved(make(tasks={"t": steps}), "t")
+
+    assert entry.config[1] == steps[1]
+    assert [record.getMessage() for record in caplog.records] == [
+        "tasks/t.json: step 'note': path = 'env_trigger_state.tickets.statuses' names 'tickets', which this bundle "
+        f"writes as '{ROOT}/tickets', but plugin_test doesn't declare the field in context_paths, so it isn't rewritten"]
+
+
 def test_an_output_id_a_step_derives_is_named_under_its_task_too(make):
     entry = resolved(make(tasks={"t": [
         {"id": "cli", "type": "build_mcp_cli", "env_id": "tickets", "command_name": "tickets"},
@@ -163,6 +217,16 @@ def test_an_output_id_derived_from_another_bundles_entity_is_named_under_this_ta
         {"id": "cli", "type": "build_mcp_cli", "env_id": "@local/~/crm-suite/envs/crm", "command_name": "crm"},
     ]}), "t")
     assert [output.id for output in entry.outputs] == [entry.config[0]["cli_artifact_id"]] == [f"{ROOT}/t/crm__cli"]
+
+
+def test_an_output_named_by_an_hf_id_is_refused_outside_a_hub_bundles_own_root(make):
+    folder = make(tasks={"t": [{"id": "snap", "type": "snapshot_env", "env_id": "tickets",
+                                "snapshot_id": "@hf/acme/ds/t/snap"}]})
+    assert problems(folder) == ("tasks/t.json: step 'snap': snapshot_id: '@hf/acme/ds/t/snap' is an '@hf/' id outside "
+                                "this bundle's id root, which only a bundle run from the Hugging Face Hub writes "
+                                "under its own",)
+    hub = resolved(parse_bundle(folder.root, id_root="@hf/acme/ds"), "t")
+    assert [output.id for output in hub.outputs] == ["@hf/acme/ds/t/snap"]
 
 
 def test_a_resolved_task_still_builds_its_steps(make):
@@ -415,6 +479,24 @@ def test_an_image_key_naming_a_registry_image_has_the_bundle_reference_it(make):
     assert refs(judge) == [(EntityKind.ARTIFACT, f"{ROOT}/judge__agent_image", None, "ghcr.io/acme/judge:2")]
 
 
+def test_a_registry_image_beside_its_dockerfile_keeps_the_folder_as_its_build_context(make):
+    result = resolve_bundle(make(files={
+        "envs/web/Dockerfile": "FROM scratch\n",
+        "envs/web/env.toml": 'type = "composite_test"\nimage = { ref = "ghcr.io/acme/web:1@sha256:' + "a" * 64 + '", '
+                             'dockerfile = "Dockerfile" }\nbackend_image = { ref = "ghcr.io/acme/api:1" }\n',
+        "artifacts/crm/Dockerfile": "FROM scratch\n",
+        "artifacts/crm/artifact.toml": 'ref = "ghcr.io/acme/crm:2"\n',
+    }))
+    web = next(e for e in result.entries if e.entry.name == "web")
+    crm = next(entry for entry in result.bundle.entries if entry.name == "crm")
+
+    assert web.config["image"] == f"{ROOT}/web__env_image"
+    assert [image for image in result.images if image.entry in (web.entry, crm)] == [
+        ReferencedImage(f"{ROOT}/web__env_image", web.entry, "ghcr.io/acme/web:1@sha256:" + "a" * 64, "Dockerfile"),
+        ReferencedImage(f"{ROOT}/web__backend_image", web.entry, "ghcr.io/acme/api:1"),
+        ReferencedImage(f"{ROOT}/crm", crm, "ghcr.io/acme/crm:2", "Dockerfile"),
+    ]
+
 def test_an_image_folder_is_the_image_built_from_its_dockerfile_or_the_registry_image_its_toml_names(make):
     result = resolve_bundle(make(files={
         "artifacts/base-mcp/artifact.toml": 'description = "the shared server image"\n',
@@ -437,9 +519,6 @@ def test_an_image_folder_is_the_image_built_from_its_dockerfile_or_the_registry_
 @pytest.mark.parametrize("files, problem", [
     ({"artifacts/img/artifact.toml": 'type = "docker_image"\n'},
      'artifacts/img: an image folder needs a Dockerfile, or ref = "<image>" in its artifact.toml'),
-    ({"artifacts/img/Dockerfile": "FROM scratch\n", "artifacts/img/artifact.toml": 'ref = "ghcr.io/acme/img:1"\n'},
-     "artifacts/img: artifact.toml: ref names a registry image, so this folder builds none; remove ref or its "
-     "Dockerfile"),
     ({"artifacts/img/artifact.toml": 'type = "docker_image"\nref = "img:1"\n'},
      "artifacts/img: artifact.toml: ref: 'img:1' doesn't name its registry; spell it out, as in "
      "docker.io/library/img:1"),
@@ -448,7 +527,7 @@ def test_an_image_folder_is_the_image_built_from_its_dockerfile_or_the_registry_
      "and id"),
     ({"artifacts/img/Dockerfile": "FROM scratch\n", "artifacts/img/artifact.toml": "description = 1\n"},
      "artifacts/img: artifact.toml: description must be a string, not 1"),
-], ids=["nothing to build", "both", "no registry", "unknown key", "description type"])
+], ids=["nothing to build", "no registry", "unknown key", "description type"])
 def test_an_image_folder_its_toml_cant_describe_is_a_problem(make, files, problem):
     assert problem in problems(make(files=files))
 
@@ -470,7 +549,9 @@ def test_an_agent_names_a_store_image_or_builds_its_folder(make):
     ('image = "base-mcp"\nbackend_image = { dockerfile = "Dockerfile.missing" }', "backend_image: there is no 'Dockerfile.missing' in "
      "this folder to build"),
     ('image = { ref = "ghcr.io/acme/web:1", platform = "linux/amd64" }',
-     "image: a registry image takes only ref, not platform"),
+     "image: a registry image takes ref and dockerfile, not platform"),
+    ('image = { ref = "ghcr.io/acme/web:1", dockerfile = "Dockerfile.web" }',
+     "image: there is no 'Dockerfile.web' in this folder to keep as its build context"),
     ('image = { ref = "web:1" }',
      "image: 'web:1' doesn't name its registry; spell it out, as in docker.io/library/web:1"),
     ('image = "greeting"', "image: 'greeting' is this bundle's file_artifact_universe, but this field takes "
@@ -548,3 +629,24 @@ def test_a_bad_depends_on_on_a_step_deriving_its_output_is_named_once(make, depe
     assert problems(make(tasks={"t": [
         {"id": "cli", "type": "build_mcp_cli", "env_id": "tickets", "command_name": "c", "depends_on": depends_on},
     ]})) == (f"tasks/t.json: step 'cli': {problem}",)
+
+
+def test_the_agent_an_always_on_step_wakes_is_the_one_a_caller_plays():
+    task = SimpleNamespace(entry=SimpleNamespace(kind=BundleKind.TASK), config=[
+        {"id": "agent", "type": "deploy_agent"},
+        {"id": "user", "type": "deploy_user_sim_agent", "agent_name": "linda"},
+        {"id": "brief", "type": "prompt_agent", "agent_name": "linda"},
+        {"id": "loop", "type": "always_on", "user_sim": "linda"},
+    ])
+
+    assert played_deploys(task) == frozenset({"agent"})
+
+
+def test_a_prompt_agent_tasks_played_deploy_is_as_on_main():
+    task = SimpleNamespace(entry=SimpleNamespace(kind=BundleKind.TASK), config=[
+        {"id": "agent", "type": "deploy_agent"},
+        {"id": "user", "type": "deploy_agent", "agent_name": "human_agent"},
+        {"id": "ask", "type": "prompt_agent", "max_conversation_turns": 3},
+    ])
+
+    assert played_deploys(task) == frozenset({"agent"})

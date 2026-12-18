@@ -1,0 +1,410 @@
+{
+ "scenario": "coding",
+ "cli": "0.1.24",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-antigravity-coding",
+    "task_id": "f8a854d4-370d-4e92-b15b-b0a38bbc9422",
+    "message_id": "ec26b9fb13204ed68dd966e8b813c2f1",
+    "agent_name": "Antigravity",
+    "agent_version": "1.0.0",
+    "agent_model": "anthropic/claude-sonnet-5-5",
+    "started_at": "2026-11-28T17:39:15.947271Z",
+    "inbound": [
+     "Create hello.py that prints the sum of the integers 1 to 100, run it with python3, and reply with only the number it prints."
+    ],
+    "state": "completed",
+    "final": [
+     "5050"
+    ],
+    "ended_at": "2026-11-28T17:39:21.388987Z"
+   },
+   "native": [
+    {
+     "type": "ToolCall",
+     "name": "edit_file",
+     "args": {
+      "file_path": "/app/hello.py"
+     },
+     "id": "301ef3b9807341aa4e4adbe470a9b170:1",
+     "step_id": "301ef3b9807341aa4e4adbe470a9b170:1",
+     "canonical_path": "/app/hello.py",
+     "server_name": null
+    },
+    {
+     "type": "ToolCall",
+     "name": "run_command",
+     "args": {
+      "command_line": "python3 hello.py",
+      "working_dir": "/app"
+     },
+     "id": "301ef3b9807341aa4e4adbe470a9b170:2",
+     "step_id": "301ef3b9807341aa4e4adbe470a9b170:2",
+     "canonical_path": null,
+     "server_name": null
+    },
+    {
+     "kind": "tool_result",
+     "name": "run_command",
+     "id": "toolu_vrtx_01UMu1zuFveHxd8EH5wHz12P",
+     "step_id": "301ef3b9807341aa4e4adbe470a9b170:4",
+     "result": {
+      "output": "5050\r\n"
+     },
+     "error": null,
+     "server_name": null,
+     "call_ref": "301ef3b9807341aa4e4adbe470a9b170:2"
+    },
+    {
+     "type": "Text",
+     "step_index": 3,
+     "text": "5050"
+    },
+    {
+     "kind": "tool_result",
+     "name": "create_file",
+     "id": "toolu_vrtx_01A2STPqc9oJcuEoyh6LX8np",
+     "step_id": "301ef3b9807341aa4e4adbe470a9b170:2",
+     "result": "Creating hello.py",
+     "error": null,
+     "server_name": null,
+     "call_ref": null
+    }
+   ],
+   "aux": [
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_request",
+      "via": "relay",
+      "seq": 1,
+      "conversation": "f5465ec71b7f60a8",
+      "turn": true,
+      "model": "anthropic/claude-sonnet-5-5",
+      "started": "2026-11-28T17:39:16.080Z"
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-sonnet-5-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 19431,
+       "output_tokens": 210,
+       "total_tokens": 19641,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:39:16.079Z",
+      "timestamp": "2026-11-28T17:39:18.403Z",
+      "seq": 1
+     },
+     "after": 1
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_request",
+      "via": "relay",
+      "seq": 2,
+      "conversation": "f5465ec71b7f60a8",
+      "turn": true,
+      "model": "anthropic/claude-sonnet-5-5",
+      "started": "2026-11-28T17:39:18.412Z"
+     },
+     "after": 1
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-sonnet-5-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 19738,
+       "output_tokens": 171,
+       "total_tokens": 19909,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:39:18.412Z",
+      "timestamp": "2026-11-28T17:39:20.259Z",
+      "seq": 2
+     },
+     "after": 1
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_request",
+      "via": "relay",
+      "seq": 3,
+      "conversation": "f5465ec71b7f60a8",
+      "turn": true,
+      "model": "anthropic/claude-sonnet-5-5",
+      "started": "2026-11-28T17:39:20.281Z"
+     },
+     "after": 3
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-sonnet-5-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 19972,
+       "output_tokens": 4,
+       "total_tokens": 19976,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:39:20.281Z",
+      "timestamp": "2026-11-28T17:39:21.357Z",
+      "seq": 3
+     },
+     "after": 3
+    }
+   ],
+   "usage": {
+    "tool_call_count": 2,
+    "input_tokens": 59141,
+    "output_tokens": 385,
+    "total_tokens": 59526,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 0,
+    "input_includes_cache": true,
+    "models": [
+     {
+      "model": "anthropic/claude-sonnet-5-5",
+      "calls": 3,
+      "input_tokens": 59141,
+      "output_tokens": 385,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 3
+    }
+   }
+  },
+  {
+   "turn": {
+    "index": 1,
+    "context_id": "ctx-antigravity-coding",
+    "task_id": "6fc19c22-d047-4a68-ad77-9f9606fafcca",
+    "message_id": "151bcb34e6164e75a38edb2e6c50f6ba",
+    "agent_name": "Antigravity",
+    "agent_version": "1.0.0",
+    "agent_model": "anthropic/claude-sonnet-5-5",
+    "started_at": "2026-11-28T17:39:22.046778Z",
+    "inbound": [
+     "Now change it to sum 1 to 1000, run it again, and reply with only the number."
+    ],
+    "state": "completed",
+    "final": [
+     "500500"
+    ],
+    "ended_at": "2026-11-28T17:39:27.910368Z"
+   },
+   "native": [
+    {
+     "type": "ToolCall",
+     "name": "edit_file",
+     "args": {
+      "file_path": "/app/hello.py"
+     },
+     "id": "301ef3b9807341aa4e4adbe470a9b170:5",
+     "step_id": "301ef3b9807341aa4e4adbe470a9b170:5",
+     "canonical_path": "/app/hello.py",
+     "server_name": null
+    },
+    {
+     "type": "ToolCall",
+     "name": "run_command",
+     "args": {
+      "command_line": "python3 hello.py",
+      "working_dir": "/app"
+     },
+     "id": "301ef3b9807341aa4e4adbe470a9b170:6",
+     "step_id": "301ef3b9807341aa4e4adbe470a9b170:6",
+     "canonical_path": null,
+     "server_name": null
+    },
+    {
+     "kind": "tool_result",
+     "name": "run_command",
+     "id": "toolu_vrtx_01KRKVGR79vsS5vBrJGSMEaF",
+     "step_id": "301ef3b9807341aa4e4adbe470a9b170:10",
+     "result": {
+      "output": "500500\r\n"
+     },
+     "error": null,
+     "server_name": null,
+     "call_ref": "301ef3b9807341aa4e4adbe470a9b170:6"
+    },
+    {
+     "type": "Text",
+     "step_index": 7,
+     "text": "500500"
+    },
+    {
+     "kind": "tool_result",
+     "name": "create_file",
+     "id": "toolu_vrtx_01YNwxwpLAbe75z3q4RoJVMp",
+     "step_id": "301ef3b9807341aa4e4adbe470a9b170:8",
+     "result": "Updating hello.py",
+     "error": null,
+     "server_name": null,
+     "call_ref": null
+    }
+   ],
+   "aux": [
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_request",
+      "via": "relay",
+      "seq": 1,
+      "conversation": "f5465ec71b7f60a8",
+      "turn": true,
+      "model": "anthropic/claude-sonnet-5-5",
+      "started": "2026-11-28T17:39:22.167Z"
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-sonnet-5-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 20084,
+       "output_tokens": 210,
+       "total_tokens": 20294,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:39:22.167Z",
+      "timestamp": "2026-11-28T17:39:24.629Z",
+      "seq": 1
+     },
+     "after": 1
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_request",
+      "via": "relay",
+      "seq": 2,
+      "conversation": "f5465ec71b7f60a8",
+      "turn": true,
+      "model": "anthropic/claude-sonnet-5-5",
+      "started": "2026-11-28T17:39:24.640Z"
+     },
+     "after": 1
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-sonnet-5-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 20391,
+       "output_tokens": 171,
+       "total_tokens": 20562,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:39:24.639Z",
+      "timestamp": "2026-11-28T17:39:26.737Z",
+      "seq": 2
+     },
+     "after": 1
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_request",
+      "via": "relay",
+      "seq": 3,
+      "conversation": "f5465ec71b7f60a8",
+      "turn": true,
+      "model": "anthropic/claude-sonnet-5-5",
+      "started": "2026-11-28T17:39:26.761Z"
+     },
+     "after": 3
+    },
+    {
+     "name": "calls",
+     "record": {
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "anthropic/claude-sonnet-5-5",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 20625,
+       "output_tokens": 4,
+       "total_tokens": 20629,
+       "cache_read_tokens": 0,
+       "cache_write_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-11-28T17:39:26.760Z",
+      "timestamp": "2026-11-28T17:39:27.871Z",
+      "seq": 3
+     },
+     "after": 3
+    }
+   ],
+   "usage": {
+    "tool_call_count": 2,
+    "input_tokens": 61100,
+    "output_tokens": 385,
+    "total_tokens": 61485,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 0,
+    "input_includes_cache": true,
+    "models": [
+     {
+      "model": "anthropic/claude-sonnet-5-5",
+      "calls": 3,
+      "input_tokens": 61100,
+      "output_tokens": 385,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 3
+    }
+   }
+  }
+ ]
+}

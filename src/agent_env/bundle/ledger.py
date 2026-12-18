@@ -2,22 +2,21 @@
 
 A row per written version records a digest of the write's inputs and one digest per input, so a new
 version can say why it was written ("files changed: server.py"). A row is keyed by the bundle the write comes from, so
-an entity a run pulls in from an installed bundle has one row however many bundles use it. The ledger lives in the ``@local``
-namespace's own store, beside the entities it describes, and is never read through the router, so it
+an entity a run pulls in from an installed bundle has one row however many bundles use it. A row lives in its entity's local
+namespace's own store, ``@local``'s or ``@hf``'s, beside the entity it describes, and is never read through the router, so it
 never reaches a configured store. Reading it never creates the store.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import stat
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from agent_env.a2a_agent.store import A2A_AGENTS_COLLECTION
 from agent_env.artifact.registry import canonical_type, get_artifact_registry
@@ -27,9 +26,12 @@ from agent_env.env.registry import get_env_registry
 from agent_env.env.store import ENVS_COLLECTION
 from agent_env.eval.store import EVALS_COLLECTION
 from agent_env.store import Filter, Sort
-from agent_env.store.document_store import LocalSqliteDocumentStore
+from agent_env.store.document_store import DocumentStore, LocalSqliteDocumentStore, expecting_version
+from agent_env.store.ids import local_namespace
 from agent_env.store.local_state import holding_locks
 from agent_env.task.store import TASKS_COLLECTION
+from agent_env.utils.canonical import canonical_json
+from agent_env.utils.docker.context import shared_files
 
 from .authoring import build_context_files
 from .parse import BundleKind
@@ -77,26 +79,40 @@ class Check:
 
 
 class Ledger:
-    """One plan's rows in the ``@local`` namespace's store."""
+    """One plan's rows, each in the store ``store_of`` gives for its entity's id: for a run, that id's local
+    namespace's."""
 
-    def __init__(self, store: LocalSqliteDocumentStore, plan: Plan):
-        self._store = store
+    collection = LEDGER_COLLECTION
+    # Whether a task or eval is written naming the versions of what it references, so is hashed with them.
+    pins_references = False
+    # Whether each write lands on exactly the version its check found next, so one that loses a race to another
+    # writer raises ConcurrentModificationError rather than add a version after the other's.
+    strict = False
+    # Whether each image the bundle builds is built here and pushed to the configured image store, for whatever reads the
+    # store, rather than written as its build context for each deploy to build.
+    pushes_images = False
+
+    def __init__(self, store_of: Callable[[str], DocumentStore], plan: Plan):
+        self._store_of = store_of
         self._plan = plan
 
     @classmethod
     def for_plan(cls, plan: Plan) -> Ledger:
-        return cls(get_config().local_namespace_document_store(), plan)
+        config = get_config()
+        return cls(lambda entity_id: config.local_namespace_document_store(cast(str, local_namespace(entity_id))), plan)
 
     def check(self, write: Write, needs: Mapping[tuple[str, str], int]) -> Check:
         """Compare ``write`` with the latest version the ledger records for it. ``needs`` holds, by (store, id),
         the version each earlier write it needs left or, in a dry run, would leave; an env or agent is hashed with
         them, so one written anew rewrites it too."""
-        stored = self._stored_version(write)
+        stored_doc = self._stored(write)
+        stored = stored_doc["version"] if stored_doc else None
         digest = self.digest(write, needs)
         if digest is None:
             untracked = ("its inputs aren't tracked yet, so it is written every run",)
             return Check(write, None, None, untracked, stored, needs)
-        orphan = self._orphan(write, stored, digest)
+        stale = _predates_entity_ids(write, stored_doc)
+        orphan = None if stale else self._orphan(write, stored, digest)
         if orphan is not None:
             return Check(write, digest, orphan, ("written by an interrupted run that didn't record it",), stored, needs,
                          adopted=True)
@@ -109,6 +125,8 @@ class Ledger:
             reasons.append("new" if row is None else f"its v{recorded} is not in the store")
         elif stored != recorded:
             reasons.append(f"the store's latest, v{stored}, wasn't recorded by this bundle")
+        elif stale:
+            reasons.append("its stored version doesn't record the ids the bundle gave what it names")
         if row is not None:
             reasons.extend(_changes(row, digest))
         return Check(write, digest, None if reasons else recorded, tuple(reasons), stored, needs)
@@ -123,17 +141,25 @@ class Ledger:
                   "files": {}, "needs": {}, "store_refs": {}}
         from_folder = write.kind in (BundleKind.ARTIFACT, BundleKind.SKILL) or (
             write.kind is BundleKind.ENV and env_folder_writer(get_env_registry().get(_type(write))))
-        if from_folder and not isinstance(write.source, ReferencedImage):
-            built = isinstance(write.source, BuiltImage)
+        built = isinstance(write.source, BuiltImage) or (
+            isinstance(write.source, ReferencedImage) and write.source.dockerfile is not None)
+        if from_folder and (built or not isinstance(write.source, ReferencedImage)):
             listing = build_context_files if built else folder_files
             for key, path in listing(self._plan.bundle_of(write.source.entry), write.source.entry).items():
                 inputs["files"][key] = _file_sha256(path) + (_mode(path) if built else "")
+            if built:
+                for key, path in shared_files(write.source.entry.path).items():
+                    inputs["files"][key] = _file_sha256(path) + _mode(path)
         if (published := self._plan.published.get(write.id)) is not None:
             inputs["published"] = published.pinned
-        if write.kind not in (BundleKind.TASK, BundleKind.EVAL):
+        if write.requires:
+            inputs["requires"] = list(write.requires)
+        if write.kind is BundleKind.TASK and write.source.entry.headline_verifiers:
+            inputs["headline_verifiers"] = list(write.source.entry.headline_verifiers)
+        if self.pins_references or write.kind not in (BundleKind.TASK, BundleKind.EVAL):
             # A document records the versions of what it references (an env its images, a universe its
-            # environments), so one written anew means it must be written again. A task or eval names its
-            # references without a version.
+            # environments), so one written anew means it must be written again. A task or eval a run writes names
+            # its references without a version.
             for store, id in write.needs:
                 inputs["needs"][f"{store} {id}"] = str(needs[store, id])
             for (kind, id), version in unpinned_store_refs(self._plan, write).items():
@@ -146,36 +172,47 @@ class Ledger:
         A pending row marks the attempt until it's done, with its version once ``write`` returns. One an
         interrupted run of this bundle left is kept by ``check`` when its version can be, and dropped here."""
         key = {"store": check.write.kind.store, "id": check.write.id, "bundle": self._bundle(check.write)}
-        self._store.ensure_index(LEDGER_COLLECTION, ["store", "id", "status"])
-        while self._store.delete(LEDGER_COLLECTION, Filter.of(**key, status="pending")):
+        store = self._store_of(check.write.id)
+        store.ensure_index(self.collection, ["store", "id", "status"])
+        while store.delete(self.collection, Filter.of(**key, status="pending")):
             pass
         pending = {**key, "status": "pending", "scheme": SCHEME,
                    "digest": check.digest.value if check.digest else None,
-                   "inputs": check.digest.inputs if check.digest else None, "at": _now()}
-        self._store.insert(LEDGER_COLLECTION, pending)
-        version = write()
+                   "inputs": check.digest.inputs if check.digest else None, "at": _now(), **self.row_fields()}
+        store.insert(self.collection, pending)
+        try:
+            with expecting_version(check.write.id, check.next_version) if self.strict else nullcontext():
+                version = write()
+        except Exception:
+            # It wrote no version this run knows of, so the row marks nothing for the next run to keep.
+            store.delete(self.collection, Filter.of(**key, status="pending"))
+            raise
         # Stamped before the check below, which can take seconds, so a run interrupted during it leaves the version
         # this attempt wrote, and the next run keeps it rather than writing it again.
-        self._store.replace(LEDGER_COLLECTION, Filter.of(**key, status="pending"), {**pending, "version": version})
+        store.replace(self.collection, Filter.of(**key, status="pending"), {**pending, "version": version})
         done = {**pending, "status": "done", "version": version, "at": _now()}
         if check.digest is not None and self.digest(check.write, check.needs) != check.digest:
             # A file changed during the write, so what the version holds is unknown: the next run writes it again.
             done.update(digest=None, inputs=None)
-        self._store.replace(LEDGER_COLLECTION, Filter.of(**key, status="pending"), done, upsert=True)
+        store.replace(self.collection, Filter.of(**key, status="pending"), done, upsert=True)
         return version
 
     def adopt(self, check: Check) -> None:
         """Record the version an interrupted run wrote, which ``check`` keeps, as that run would have."""
         key = {"store": check.write.kind.store, "id": check.write.id, "bundle": self._bundle(check.write)}
         done = {**key, "status": "done", "scheme": SCHEME, "digest": check.digest.value, "inputs": check.digest.inputs,
-                "version": check.version, "at": _now()}
-        self._store.replace(LEDGER_COLLECTION, Filter.of(**key, status="pending"), done, upsert=True)
+                "version": check.version, "at": _now(), **self.row_fields()}
+        self._store_of(check.write.id).replace(self.collection, Filter.of(**key, status="pending"), done, upsert=True)
+
+    def row_fields(self) -> dict[str, Any]:
+        """What each row records beyond the write: nothing here."""
+        return {}
 
     def _orphan(self, write: Write, stored: int | None, digest: Digest) -> int | None:
         """The version an interrupted run of this bundle wrote and didn't record, when it's still the store's
         latest and was made from what ``write`` is now made from."""
-        pending = self._find(LEDGER_COLLECTION, Filter.of(store=write.kind.store, id=write.id,
-                                                          bundle=self._bundle(write), status="pending"))
+        pending = self._find(write.id, self.collection, Filter.of(store=write.kind.store, id=write.id,
+                                                                  bundle=self._bundle(write), status="pending"))
         if pending is None or pending.get("version") is None or pending["version"] != stored:
             return None
         return stored if (pending["scheme"], pending["digest"]) == (SCHEME, digest.value) else None
@@ -185,17 +222,18 @@ class Ledger:
         return self._plan.bundle_of(write.source.entry).id_root
 
     def _latest(self, store: str, id: str) -> dict | None:
-        return self._find(LEDGER_COLLECTION, Filter.of(store=store, id=id, status="done"))
+        return self._find(id, self.collection, Filter.of(store=store, id=id, status="done"))
 
-    def _stored_version(self, write: Write) -> int | None:
-        doc = self._find(_COLLECTIONS[write.kind.store], Filter.of(id=write.id))
-        return doc["version"] if doc else None
+    def _stored(self, write: Write) -> dict | None:
+        """The store's latest version of ``write``'s entity."""
+        return self._find(write.id, _COLLECTIONS[write.kind.store], Filter.of(id=write.id))
 
-    def _find(self, collection: str, filter: Filter) -> dict | None:
-        """The highest version matching ``filter``, read without creating the store."""
-        if not self._store.path.exists():
+    def _find(self, entity_id: str, collection: str, filter: Filter) -> dict | None:
+        """The highest version matching ``filter`` in ``entity_id``'s store, read without creating a local store."""
+        store = self._store_of(entity_id)
+        if isinstance(store, LocalSqliteDocumentStore) and not store.path.exists():
             return None
-        return self._store.find_one(collection, filter, sort=Sort.by("version"))
+        return store.find_one(collection, filter, sort=Sort.by("version"))
 
 
 @contextmanager
@@ -216,10 +254,11 @@ def _tracked(write: Write) -> bool:
     """Whether the ledger can list everything ``write`` is made from. Not yet for an env type with a ``from_toml`` of
     its own, which may read its folder in ways it can't see. An artifact, a skill included, is made from its toml,
     every file in its folder (``folder_files``) and what it references; an agent or env from its
-    toml and what it references. A built image is made from its build context, ``build_context_files``, and the
-    image published for it when there is one (``Plan.published``); what the build fetches (its base image, packages)
-    isn't an input. A referenced image is made from its ref's text, so a tag
-    that moves in its registry isn't a change. An image folder's image is also made from its description."""
+    toml and what it references. A built image is made from its build context, ``build_context_files`` and what
+    its ``shared_sources.toml`` takes from agent-env's sources (``shared_files``), and the image published for it when
+    there is one (``Plan.published``); what the build fetches (its base image, packages) isn't an input. A referenced
+    image is made from its ref's text, so a tag that moves in its registry isn't a change. An image folder's image is
+    also made from its description."""
     if isinstance(write.source, BundleImage):
         return True
     if write.kind in (BundleKind.ARTIFACT, BundleKind.SKILL):
@@ -234,6 +273,8 @@ def _config(write: Write) -> Any:
     if not isinstance(source, BundleImage):
         return source.config
     config = {"dockerfile": source.dockerfile} if isinstance(source, BuiltImage) else {"ref": source.ref}
+    if isinstance(source, ReferencedImage) and source.dockerfile is not None:
+        config["dockerfile"] = source.dockerfile
     if source.description is not None:  # only an image folder's, so an image key's digest is as before
         config["description"] = source.description
     return config
@@ -260,6 +301,11 @@ def _changes(row: Mapping[str, Any], digest: Digest) -> list[str]:
         reasons.append(f"type changed: {before['type']} → {after['type']}")
     if before.get("config") != after["config"]:
         reasons.append("config changed")
+    if before.get("requires") != after.get("requires"):
+        reasons.append(f"requires {', '.join(after['requires'])}" if after.get("requires") else "requires nothing")
+    if before.get("headline_verifiers") != after.get("headline_verifiers"):
+        reasons.append(f"headline_verifiers {', '.join(after['headline_verifiers'])}" if after.get("headline_verifiers")
+                       else "no headline_verifiers")
     if before.get("published") != after.get("published"):
         reasons.append(f"published as {after['published'].partition('@')[0]}" if after.get("published")
                        else "not found published")
@@ -285,7 +331,7 @@ def _diff(before: Mapping[str, str], after: Mapping[str, str]) -> tuple[list[str
 
 
 def _canonical(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=_scalar).encode()
+    return canonical_json(value, default=_scalar)
 
 
 def _scalar(value: Any) -> str:
@@ -318,3 +364,9 @@ def _file_sha256(path: Path) -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _predates_entity_ids(write: Write, stored: dict | None) -> bool:
+    """Whether the store's latest version of task ``write``, written before tasks recorded them, lacks the entity_ids
+    its bundle gives it now, so reusing it would leave its runs naming those entities as written."""
+    return write.kind is BundleKind.TASK and stored is not None and (stored.get("entity_ids") or {}) != write.source.entity_ids

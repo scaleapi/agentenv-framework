@@ -1,0 +1,70 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-antigravity-reasoning",
+ "agent": {
+  "name": "Antigravity",
+  "version": "1.0.0",
+  "model_name": "anthropic/claude-sonnet-5-5"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-28T17:40:31.747551Z",
+   "source": "user",
+   "message": "Think it through, then reply with only the 20th Fibonacci number, counting F(1) = F(2) = 1.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-antigravity-reasoning",
+     "task_id": "8ac55cc1-005e-4cae-92ed-b33b49b8ae06",
+     "message_id": "dc272c787f1d403f9a4b1a5f97b22417",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-28T17:40:33.041Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-sonnet-5-5",
+   "reasoning_effort": "high",
+   "message": "6765",
+   "metrics": {
+    "prompt_tokens": 19431,
+    "cached_tokens": 0,
+    "completion_tokens": 4,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 19431,
+  "total_completion_tokens": 4,
+  "total_cached_tokens": 0,
+  "total_steps": 2,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "antigravity-sdk/1",
+   "adapter": {
+    "name": "antigravity-sdk-atif",
+    "version": "0.2.2"
+   }
+  }
+ }
+}

@@ -17,6 +17,8 @@ from agent_env.utils.docker.build import DOCKER_PLUGINS
 from agent_env.utils.docker.lock import IN_IMAGE, Locked
 from agent_env.utils.docker.prune import Pruned
 
+from .requires import Use
+
 # The file an import records what it wrote in, and from where, for publishing the folder back.
 PROVENANCE = "provenance.json"
 
@@ -51,16 +53,6 @@ class Dropped:
 
 
 @dataclass(frozen=True)
-class Need:
-    """Something a task uses that core doesn't ship, and what registers it here."""
-
-    where: str
-    what: str  # step type, env type or artifact type
-    name: str
-    by: str  # the installed distribution that registers it, or "configuration" for a config file's impls
-
-
-@dataclass(frozen=True)
 class Written:
     """An entity written into the folder."""
 
@@ -83,6 +75,7 @@ class WrittenImage:
     pruned: Pruned  # what its folder holds of the context
     locked: Locked | None  # what was pinned to the stored image's versions
     unlocked: str | None  # why nothing was
+    ref: str | None = None  # the registry image a run pulls, given for it, the context kept beside it
 
 
 @dataclass(frozen=True)
@@ -124,7 +117,7 @@ class BundleImport:
     pinned: tuple[Pinned, ...]
     floating: tuple[Floating, ...]
     dropped: tuple[Dropped, ...]
-    needs: tuple[Need, ...]
+    needs: tuple[Use, ...]  # what the task uses that core doesn't ship
     undeclared: tuple[str, ...]  # the steps whose type declares no references, so any they make float
     duplicates: tuple[str, ...]  # the eval's entries that named a task it already named
     downloaded: int  # bytes, of what the store said its objects' sizes are
@@ -134,7 +127,7 @@ class BundleImport:
         secret and scoped field was treated, as titled lists of lines; an empty section is left out."""
         needed: dict[tuple[str, str, str], list[str]] = {}
         for need in self.needs:
-            needed.setdefault((need.by, need.name, need.what), []).append(need.where)
+            needed.setdefault((_by(need), need.name, need.what), []).append(need.where)
         return _sections([
             ("Still needs the store", [f"{pin.kind.value} {pin.id} v{pin.version}: {pin.where}: {pin.why}"
                                        for pin in self.pinned]),
@@ -164,6 +157,7 @@ def provenance(source: dict, imported: BundleImport) -> str:
         "written": [{"folder": entity.folder, "kind": entity.kind.value, "type": entity.type, "id": entity.id,
                      "version": entity.version} for entity in imported.written],
         "images": [{"folder": image.folder, "key": image.key, "id": image.artifact, "version": image.version,
+                    **({"ref": image.ref} if image.ref else {}),
                     "dockerfile": image.pruned.dockerfile, "dockerfile_found": image.found}
                    for image in imported.images],
         "store": [{"where": pin.where, "kind": pin.kind.value, "id": pin.id, "version": pin.version, "why": pin.why}
@@ -178,8 +172,10 @@ def readme(description: str, imported: BundleImport) -> str:
     held = ("Every env, agent and artifact it uses is written here, so `agent-env run` runs it with no store"
             + (", except what *Still needs the store* lists, which it reads from the store this was imported from."
                if imported.pinned else "."))
+    built = [_BUILT_IMAGES] if any(image.ref is None for image in imported.images) else []
+    pulled = [_PULLED_IMAGES] if imported.pulled or any(image.ref for image in imported.images) else []
     lines = [description, "", f"Imported with agent-env {package_version('agentenv-framework')} on {stamp}. {held}", "",
-             *_RUN_IT, *_needs_lines(imported), "", *_SHARE_IT, ""]
+             *_RUN_IT, *_needs_lines(imported), "", *built, *pulled, "", *_SHARE_IT, ""]
     contents = _sections([("Tasks", [f"{task.path}: task {task.id} v{task.version}" for task in imported.tasks]),
                           ("Eval", [f"{imported.eval.path}: eval {imported.eval.id} v{imported.eval.version}"]
                            if imported.eval else [])])
@@ -194,8 +190,11 @@ def _image_line(image: WrittenImage) -> str:
     found = " (found: the image records no Dockerfile)" if image.found else ""
     largest = ", ".join(f"{name} ({size_text(size)})" for name, size in pruned.largest)
     whole = f"; all of its build context, since {pruned.whole}" if pruned.whole else ""
-    return (f"{image.folder}: {image.key} built from {pruned.dockerfile}{found}, {pruned.files} file(s), "
-            f"{size_text(pruned.size)}{whole}; largest: {largest}; {_locked_text(image)}")
+    held = f"{pruned.files} file(s), {size_text(pruned.size)}{whole}; largest: {largest}"
+    if image.ref:
+        return (f"{image.folder}: {image.key} pulled as {image.ref}, its build context beside it from "
+                f"{pruned.dockerfile}{found}, {held}")
+    return f"{image.folder}: {image.key} built from {pruned.dockerfile}{found}, {held}; {_locked_text(image)}"
 
 
 def _locked_text(image: WrittenImage) -> str:
@@ -231,11 +230,14 @@ _RUN_IT = [
     f"- A model endpoint for its agents and judges: `{ENV_BASE_URL}` and `{ENV_API_KEY}`, or `[model] base_url` and "
     "`api_key` in `.agentenv/config.toml`.",
     "- An agent where a step names none: the configured default (`[agents] default_a2a_agent_id`).",
-    "",
+]
+_BUILT_IMAGES = (
     "Its images are built from the build contexts in their folders on the machine that runs it, pinned to the "
     "Python and npm versions of the images the store held, as *Images* says. To build one unpinned, take out the "
-    f"COPY and two ARG lines naming {posixpath.basename(IN_IMAGE)} after each FROM in its Dockerfile.",
-]
+    f"COPY and two ARG lines naming {posixpath.basename(IN_IMAGE)} after each FROM in its Dockerfile.")
+_PULLED_IMAGES = (
+    "An image *Images* says is pulled comes from its registry and is never built here. A build context beside one is "
+    "there to read or rebuild, and a deploy builds from it only when it can't pull the image.")
 _SHARE_IT = [
     "## Share it",
     "",
@@ -244,16 +246,24 @@ _SHARE_IT = [
 ]
 
 
+def _by(need: Use) -> str:
+    """What registers ``need`` here, as the report names it: the installed distribution, or configuration."""
+    return need.provider.distribution or "configuration"
+
+
 def _needs_lines(imported: BundleImport) -> list[str]:
-    plugins = sorted({need.by for need in imported.needs if need.by != "configuration"})
-    configured = any(need.by == "configuration" for need in imported.needs)
+    plugins = sorted({need.provider.distribution for need in imported.needs if need.provider.distribution})
+    configured = any(need.provider.distribution is None for need in imported.needs)
     lines = [f"- The plugins it uses: `{'`, `'.join(plugins)}`."] if plugins else []
     if configured:
         lines.append("- The configuration that registers what *Needs beyond core* says configuration registers.")
-    registries = sorted({host for pulled in imported.pulled if (host := registry_host_from_ref(pulled.image))})
+    refs = [pulled.image for pulled in imported.pulled] + [image.ref for image in imported.images if image.ref]
+    registries = sorted({host for ref in refs if (host := registry_host_from_ref(ref))})
     if registries:
-        lines.append(f"- Access to the registries its pulled images are in: `{'`, `'.join(registries)}`. agent-env reads "
-                     "a private one only through its configured image store, such as an ECR store for an ECR registry.")
+        lines.append(f"- Access to the registries its pulled images are in: `{'`, `'.join(registries)}`. An image pinned "
+                     "to a digest needs only this machine's Docker logged in to its registry (`docker login`); agent-env "
+                     "reads any other private one only through its configured image store, such as an ECR store for an "
+                     "ECR registry.")
     return lines
 
 

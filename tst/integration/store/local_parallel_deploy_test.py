@@ -9,9 +9,11 @@ prior step", which would serialise the branches and prove nothing.
 """
 
 import contextlib
+import fcntl
 import json
 import socket
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -27,11 +29,16 @@ from agent_env.store.image_store import LocalRegistryImageStore
 from agent_env.task import Task
 from agent_env.task.store import get_task_instance_store
 from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
+from tst.integration.utils.registry import REGISTRY_IMAGE
+from tst.util import local_sandboxes
 from tst.task import journal_invariants as journal
 
 pytestmark = [pytest.mark.integration, pytest.mark.int_test_slow]
 
 _TST_DATA = Path(__file__).resolve().parents[2] / "data"
+# Test workers share one Docker daemon, and two builds naming the same tag at once can fail with
+# "image ... already exists", so the bootstrap builds take turns.
+_BUILD_LOCK = Path(tempfile.gettempdir()) / "agentenv-test-bootstrap-builds.lock"
 
 
 def _free_port() -> int:
@@ -71,14 +78,15 @@ def local_stack_at(monkeypatch: pytest.MonkeyPatch, path: Path):
 
     reg_port = _free_port()
     reg_name = f"par-e2e-registry-{uuid.uuid4().hex[:8]}"
-    if _docker("run", "-d", "--rm", "--name", reg_name,
-               "-p", f"127.0.0.1:{reg_port}:5000", "registry:2").returncode != 0:
-        pytest.skip("could not start registry:2")
+    start = _docker("run", "-d", "--rm", "--name", reg_name, "-p", f"127.0.0.1:{reg_port}:5000", REGISTRY_IMAGE)
+    if start.returncode != 0:
+        pytest.skip(f"could not start registry:2: {start.stderr.strip()}")
     host = f"localhost:{reg_port}"
     if not _wait_ready(f"http://{host}/v2/", (200, 401)):
         _docker("rm", "-f", reg_name)
         pytest.skip("local registry did not become ready")
 
+    made = local_sandboxes.recorded_sandbox_ids(monkeypatch)
     monkeypatch.chdir(path)
     for var in ("DOCUMENT", "OBJECT", "IMAGE"):
         monkeypatch.setenv(f"AGENT_ENV_{var}_STORE", "local")
@@ -88,11 +96,14 @@ def local_stack_at(monkeypatch: pytest.MonkeyPatch, path: Path):
     try:
         yield host
     finally:
-        for cid in _docker("ps", "-aq", "--filter", "name=agent-env-local-").stdout.split():
-            _docker("rm", "-f", cid)
-        reset_artifact_store()
-        reset_config()
-        _docker("rm", "-f", reg_name)
+        try:
+            for name in local_sandboxes.container_names_carrying(made):
+                if name.startswith("agent-env-"):
+                    _docker("rm", "-f", name)
+        finally:
+            reset_artifact_store()
+            reset_config()
+            _docker("rm", "-f", reg_name)
 
 
 def _seed_bootstrap_envs():
@@ -109,7 +120,9 @@ def _seed_bootstrap_envs():
     from agent_env.env.envs.service_db import ServiceDBEnv
 
     def build(dockerfile: Path, context: Path, tag: str) -> DockerImageArtifact:
-        result = _docker("build", "-f", str(dockerfile), "-t", tag, str(context))
+        with open(_BUILD_LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = _docker("build", "-f", str(dockerfile), "-t", tag, str(context))
         assert result.returncode == 0, f"build {tag} failed: {result.stderr[-2000:]}"
         return DockerImageArtifact.put(id=tag, description="bootstrap", image_name=tag)
 

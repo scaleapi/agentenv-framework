@@ -15,14 +15,22 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 from agent_env.artifact import DockerImageArtifact
 from agent_env.config import get_config
 from agent_env.env.env import Env
 from agent_env.env.envs import GatewayEnv, MCPServerEnv
 from agent_env.env.envs.service_db import ServiceDBEnv
-from agent_env.env.envs.website_browser import WEBSITE_BROWSER_ENVIRONMENT_NAME, WEBSITE_BROWSER_IMAGE_TAG
-from agent_env.env.published_images import BUNDLE_IMAGES, PublishedImage, published_digest
+from agent_env.env.envs.playwright_mcp import PLAYWRIGHT_MCP_ENVIRONMENT_NAME, PLAYWRIGHT_MCP_IMAGE_TAG
+from agent_env.env.published_images import (
+    BUNDLE_IMAGES,
+    DISK_IMAGES,
+    DISK_TOOLS_IMAGE,
+    LAUNCHER_IMAGE,
+    PublishedImage,
+    published_digest,
+)
 from agent_env.store.base import NotFoundError
 from agent_env.store.document_store import LocalSqliteDocumentStore
 from agent_env.store.ids import derive_id
@@ -44,32 +52,40 @@ DB_WEB_DOCKERFILE = _ENV_PACKAGE / "envs" / "service_db" / "Dockerfile.db-web"
 DB_WEB_IMAGE_NAME = "agent-env-db-web"
 DB_MCP_DOCKERFILE = _ENV_PACKAGE / "envs" / "service_db" / "Dockerfile.db-mcp"
 DB_MCP_IMAGE_NAME = "agent-env-db-mcp"
-WEBSITE_BROWSER_DOCKERFILE = _ENV_PACKAGE / "envs" / "website_browser" / "Dockerfile"
-WEBSITE_BROWSER_CONTEXT = WEBSITE_BROWSER_DOCKERFILE.parent
+PLAYWRIGHT_MCP_DOCKERFILE = _ENV_PACKAGE / "envs" / "playwright_mcp" / "Dockerfile"
+PLAYWRIGHT_MCP_CONTEXT = PLAYWRIGHT_MCP_DOCKERFILE.parent
 
-GATEWAY, SERVICE_DB, WEBSITE_BROWSER = "gateway", "service-db", "website-browser"  # the kinds, named as their commands
+GATEWAY, SERVICE_DB, WEBSITE_BROWSER = "gateway", "service-db", "website-browser"  # the kinds
+MISSING = "missing"  # the reason an infra env the store doesn't hold is set up
 
 
 def _quiet(line: str) -> None:
     pass
 
 
-def put_gateway_env(env_id: str, *, platform: str | None, metadata: Mapping[str, str] | None = None,
-                    say: Callable[[str], None] = _quiet, published: Mapping[Path, str] | None = None) -> GatewayEnv:
+def put_gateway_env(env_id: str, *, platform: str | None, metadata: Mapping[str, Any] | None = None,
+                    say: Callable[[str], None] = _quiet, published: Mapping[Path, str] | None = None,
+                    version: int | None = None) -> GatewayEnv:
     """Write the gateway env ``env_id``, its image registered from ``published``, each Dockerfile's published digest,
-    when given, else built for ``platform`` (this host's when None)."""
+    when given, else built for ``platform`` (this host's when None). It's stored as ``version`` when given, which must
+    be the env's next: ConcurrentModificationError otherwise."""
+    _check_version(version)
     artifact = _image("gateway", derive_id(env_id, "env_image"), "Created from agent-env CLI", GATEWAY_DOCKERFILE,
                       GATEWAY_IMAGE_TAG, platform=platform, say=say, published=published)
     say("Creating GatewayEnv...")
-    env = GatewayEnv.put(id=env_id, docker_image_artifact=artifact, metadata=_metadata(GATEWAY, metadata))
+    env = GatewayEnv.put(id=env_id, docker_image_artifact=artifact, metadata=_metadata(GATEWAY, metadata),
+                         version=version)
     say(f"Created GatewayEnv: id={env.id} version={env.version}")
     return env
 
 
-def put_service_db_env(env_id: str, *, platform: str | None, metadata: Mapping[str, str] | None = None,
-                       say: Callable[[str], None] = _quiet, published: Mapping[Path, str] | None = None) -> ServiceDBEnv:
+def put_service_db_env(env_id: str, *, platform: str | None, metadata: Mapping[str, Any] | None = None,
+                       say: Callable[[str], None] = _quiet, published: Mapping[Path, str] | None = None,
+                       version: int | None = None) -> ServiceDBEnv:
     """Write the service-db env ``env_id``, its service-db, db-web and db-mcp images registered from ``published``, each
-    Dockerfile's published digest, when given, else built for ``platform`` (this host's when None)."""
+    Dockerfile's published digest, when given, else built for ``platform`` (this host's when None). It's stored as
+    ``version`` when given, which must be the env's next: ConcurrentModificationError otherwise."""
+    _check_version(version)
     db = _image("ServiceDB", derive_id(env_id, "db_image"), f"ServiceDB PostgreSQL image for {env_id}",
                 SERVICE_DB_DOCKERFILE, SERVICE_DB_IMAGE_NAME, platform=platform, say=say, published=published)
     db_web = _image("db-web", derive_id(env_id, "db_web_image"), "db-web lightweight web UI for database inspection",
@@ -78,24 +94,33 @@ def put_service_db_env(env_id: str, *, platform: str | None, metadata: Mapping[s
                     DB_MCP_DOCKERFILE, DB_MCP_IMAGE_NAME, platform=platform, say=say, published=published)
     say("Creating ServiceDBEnv...")
     env = ServiceDBEnv.put(id=env_id, db_docker_image_artifact=db, db_web_docker_image_artifact=db_web,
-                           db_mcp_docker_image_artifact=db_mcp, metadata=_metadata(SERVICE_DB, metadata))
+                           db_mcp_docker_image_artifact=db_mcp, metadata=_metadata(SERVICE_DB, metadata),
+                           version=version)
     say(f"Created ServiceDBEnv: id={env.id} version={env.version}")
     return env
 
 
-def put_website_browser_env(env_id: str, *, platform: str | None, metadata: Mapping[str, str] | None = None,
-                            say: Callable[[str], None] = _quiet,
-                            published: Mapping[Path, str] | None = None) -> MCPServerEnv:
-    """Write the website browser as the MCP server env ``env_id``, its image registered from ``published``, each
-    Dockerfile's published digest, when given, else built for ``platform`` (this host's when None)."""
-    artifact = _image("website browser", derive_id(env_id, "env_image"), "Website browser MCP server",
-                      WEBSITE_BROWSER_DOCKERFILE, WEBSITE_BROWSER_IMAGE_TAG, platform=platform, say=say,
+def put_playwright_mcp_env(env_id: str, *, platform: str | None, metadata: Mapping[str, Any] | None = None,
+                           say: Callable[[str], None] = _quiet, published: Mapping[Path, str] | None = None,
+                           version: int | None = None) -> MCPServerEnv:
+    """Write the Playwright MCP website browser as the MCP server env ``env_id``, its image registered from
+    ``published``, each Dockerfile's published digest, when given, else built for ``platform`` (this host's when None).
+    It's stored as ``version`` when given, which must be the env's next: ConcurrentModificationError otherwise."""
+    _check_version(version)
+    artifact = _image("Playwright MCP", derive_id(env_id, "env_image"), "Playwright MCP website browser",
+                      PLAYWRIGHT_MCP_DOCKERFILE, PLAYWRIGHT_MCP_IMAGE_TAG, platform=platform, say=say,
                       published=published)
     say("Creating MCPServerEnv...")
-    env = MCPServerEnv.put(id=env_id, docker_image_artifact=artifact, environment_name=WEBSITE_BROWSER_ENVIRONMENT_NAME,
-                           metadata=_metadata(WEBSITE_BROWSER, metadata))
+    env = MCPServerEnv.put(id=env_id, docker_image_artifact=artifact, environment_name=PLAYWRIGHT_MCP_ENVIRONMENT_NAME,
+                           metadata=_metadata(WEBSITE_BROWSER, metadata), version=version)
     say(f"Created MCPServerEnv: id={env.id} version={env.version} environment_name={env.environment_name}")
     return env
+
+
+def _check_version(version: int | None) -> None:
+    """Refuse a version below 1 before anything is written: the store reads 0 as "the next free version"."""
+    if version is not None and version < 1:
+        raise ValueError(f"an env's versions start at 1, so it can't be stored as version {version}")
 
 
 def _image(label: str, artifact_id: str, description: str, dockerfile: Path, image_name: str, *, platform: str | None,
@@ -114,9 +139,12 @@ def _image(label: str, artifact_id: str, description: str, dockerfile: Path, ima
 def _build_and_put(label: str, artifact_id: str, description: str, dockerfile: Path, image_name: str, *,
                    platform: str | None, say: Callable[[str], None]) -> DockerImageArtifact:
     """Build ``dockerfile``'s image for ``platform`` from the folder it's in, and write it with that folder as its build
-    context, which a sandbox that can't run its tar.gz builds it from."""
+    context, which a sandbox that can't run its tar.gz builds it from. The build holds this machine's lock for its tag,
+    as a host image's does: a run with a state root of its own builds the same tag with the same Docker, and two builds
+    of one tag at once fail with "image ... already exists"."""
     say(f"Building {label} image from {dockerfile}...")
-    build_image(dockerfile, dockerfile.parent, image_name, platform=platform)
+    with holding_locks([f"image-build:{image_name}"]):
+        build_image(dockerfile, dockerfile.parent, image_name, platform=platform)
     say(f"Creating {label} DockerImageArtifact...")
     artifact = DockerImageArtifact.put(id=artifact_id, description=description, image_name=image_name,
                                        build_context_path=str(dockerfile.parent), dockerfile_path=str(dockerfile))
@@ -124,7 +152,7 @@ def _build_and_put(label: str, artifact_id: str, description: str, dockerfile: P
     return artifact
 
 
-def _metadata(kind: str, extra: Mapping[str, str] | None) -> dict[str, str]:
+def _metadata(kind: str, extra: Mapping[str, Any] | None) -> dict[str, Any]:
     dockerfile = _DOCKERFILES[kind][0]
     return {**detect_env_metadata(dockerfile, dockerfile.parent), **(extra or {}),
             BUILD_INPUTS_KEY: build_inputs_digest(kind)}
@@ -135,16 +163,20 @@ BUILD_INPUTS_KEY = "build_inputs_sha256"  # the metadata key a put records build
 _DOCKERFILES = {
     GATEWAY: [GATEWAY_DOCKERFILE],
     SERVICE_DB: [SERVICE_DB_DOCKERFILE, DB_WEB_DOCKERFILE, DB_MCP_DOCKERFILE],
-    WEBSITE_BROWSER: [WEBSITE_BROWSER_DOCKERFILE],
+    WEBSITE_BROWSER: [PLAYWRIGHT_MCP_DOCKERFILE],
 }
-# The image each shipped Dockerfile is published as: the infra envs', the shipped agents' and an example env's.
+# The image each shipped Dockerfile is published as: the infra envs', the disk tools and QEMU launcher, the shipped
+# agents', an example env's, the base computers' and their disk forms.
 PUBLISHED_IMAGES = (
     PublishedImage("agentenv-gateway", GATEWAY_DOCKERFILE),
     PublishedImage("agentenv-service-db", SERVICE_DB_DOCKERFILE),
     PublishedImage("agentenv-db-web", DB_WEB_DOCKERFILE),
     PublishedImage("agentenv-db-mcp", DB_MCP_DOCKERFILE),
-    PublishedImage("agentenv-website-browser", WEBSITE_BROWSER_DOCKERFILE),
+    PublishedImage("agentenv-playwright-mcp", PLAYWRIGHT_MCP_DOCKERFILE),
+    DISK_TOOLS_IMAGE,
+    LAUNCHER_IMAGE,
     *BUNDLE_IMAGES,
+    *DISK_IMAGES,
 )
 _PUBLISHED = {image.dockerfile: image for image in PUBLISHED_IMAGES}
 
@@ -175,7 +207,7 @@ def build_inputs_digest(kind: str) -> str:
     return digest.hexdigest()
 
 
-_PUTS = {GATEWAY: put_gateway_env, SERVICE_DB: put_service_db_env, WEBSITE_BROWSER: put_website_browser_env}
+_PUTS = {GATEWAY: put_gateway_env, SERVICE_DB: put_service_db_env, WEBSITE_BROWSER: put_playwright_mcp_env}
 
 
 class InfraError(ValueError):
@@ -226,20 +258,43 @@ class InfraSetup:
         return "images" if len(_DOCKERFILES[self.kind]) > 1 else "image"
 
 
+# The config key naming each kind's env, under [envs] in config.toml.
+_DEFAULT_ENV_ID_KEYS = {GATEWAY: "default_gateway_env_id", SERVICE_DB: "default_service_db_env_id",
+                        WEBSITE_BROWSER: "default_website_browser_env_id"}
+
+
 def default_env_id(kind: str) -> str:
-    config = get_config()
-    return {GATEWAY: config.default_gateway_env_id, SERVICE_DB: config.default_service_db_env_id,
-            WEBSITE_BROWSER: config.default_website_browser_env_id}[kind]
+    return get_config().get_default_env_id(_DEFAULT_ENV_ID_KEYS[kind])
 
 
-def put_command(kind: str) -> str:
-    return f"agent-env env {kind} put --id {default_env_id(kind)}"
+def ships(kind: str, env_id: str) -> bool:
+    """Whether agent-env sets up ``kind``'s env as ``env_id``: the gateway and service-db under any id, as it ships one
+    of each, and the website browser only under the id of the one it ships, since the slot may name any browser."""
+    return kind != WEBSITE_BROWSER or env_id == PLAYWRIGHT_MCP_ENVIRONMENT_NAME
 
 
-def infra_to_set_up(kinds: Iterable[str]) -> list[InfraSetup]:
+def put_hint(kind: str) -> str:
+    """How to put ``kind``'s env under the id config names, as a message says it. The website browser is an MCP server
+    env, which ``mcp-server put`` writes: the one agent-env ships over the image this install's release publishes when
+    there is one, else built from its Dockerfile; any other browser over its own image."""
+    env_id = default_env_id(kind)
+    if kind != WEBSITE_BROWSER:
+        return f"`agent-env env {kind} put --id {env_id}`"
+    image = _PUBLISHED[PLAYWRIGHT_MCP_DOCKERFILE]
+    shipped = (f"--environment-name {PLAYWRIGHT_MCP_ENVIRONMENT_NAME} "
+               + (f"--image-ref {image.ref()}" if published_digest(image) is not None
+                  else f"--dockerfile {PLAYWRIGHT_MCP_DOCKERFILE}"))
+    if ships(kind, env_id):
+        return f"`agent-env env mcp-server put --id {env_id} {shipped}`"
+    return (f"`agent-env env mcp-server put --id {env_id} --environment-name <its name> --image-ref <its image>`, "
+            f"as for the browser agent-env ships: `{shipped}`")
+
+
+def infra_to_set_up(kinds: Iterable[str], *, missing_only: bool = False) -> list[InfraSetup]:
     """The infra envs of ``kinds`` a run sets up, in local stores only: stock ones missing or built from other inputs,
     pulled when their images are published for these sources and built otherwise, and stock ones built here switched
-    once they're published. Raises InfraError naming the put command for each one missing from stores not all local."""
+    once they're published; with ``missing_only``, only those the store doesn't hold, one it holds read no further.
+    Raises InfraError naming the put command for each one missing from stores not all local."""
     kinds = _in_order(kinds)
     if not kinds:
         return []
@@ -250,13 +305,16 @@ def infra_to_set_up(kinds: Iterable[str]) -> list[InfraSetup]:
         try:
             env = Env.get(env_id)
         except NotFoundError:
-            if local:
-                setups.append(_pulled_or_built(kind, env_id, "missing"))
+            if not ships(kind, env_id):
+                problems.append(f"the {kind} env {env_id!r} isn't in the store, and agent-env sets up only the website "
+                                f"browser it ships, {PLAYWRIGHT_MCP_ENVIRONMENT_NAME!r}; put it with {put_hint(kind)}")
+            elif local:
+                setups.append(_pulled_or_built(kind, env_id, MISSING))
             else:
                 problems.append(f"the {kind} env {env_id!r} isn't in the store, and agent-env builds infra envs only into "
-                                f"local stores; put it with `{put_command(kind)}`")
+                                f"local stores; put it with {put_hint(kind)}")
             continue
-        if not (local and _built_from_stock(env, kind)):
+        if missing_only or not (local and _built_from_stock(env, kind)):
             continue
         recorded = (env.metadata or {}).get(BUILD_INPUTS_KEY)
         kept = {key: value for key, value in (env.metadata or {}).items() if not detected(key) and key != BUILD_INPUTS_KEY}
@@ -281,16 +339,18 @@ def needs_docker(builds: Iterable[InfraSetup], reason: str) -> str:
     return f"building the {', '.join(build.kind for build in builds)} env needs docker, and {reason}"
 
 
-def ensure_default_envs(kinds: Iterable[str], *, say: Callable[[str], None] = _quiet) -> list[InfraSetup]:
-    """Set up the infra envs of ``kinds`` that ``infra_to_set_up`` names, each id locked so concurrent runs set it up
-    once, and return them. Raises InfraError before setting any up when one can't be: missing from stores that aren't
-    local, or to be built with docker unreachable."""
+def ensure_default_envs(kinds: Iterable[str], *, say: Callable[[str], None] = _quiet,
+                        missing_only: bool = False) -> list[InfraSetup]:
+    """Set up the infra envs of ``kinds`` that ``infra_to_set_up`` names, or with ``missing_only`` those of them the
+    store doesn't hold, leaving one it holds as it is, each id locked so concurrent runs set it up once, and return
+    them. Raises InfraError before setting any up when one can't be: missing from stores that aren't local, or to be
+    built with docker unreachable."""
     kinds = _in_order(kinds)
     if not kinds:
         return []
     ids = [default_env_id(kind) for kind in kinds]
     with holding_locks(ids, on_wait=lambda: say("waiting for another agent-env run to finish setting up the infra envs")):
-        setups = infra_to_set_up(kinds)
+        setups = infra_to_set_up(kinds, missing_only=missing_only)
         if (built := [setup for setup in setups if setup.builds]) and (reason := docker_unreachable()):
             raise InfraError([needs_docker(built, reason)])
         for setup in setups:

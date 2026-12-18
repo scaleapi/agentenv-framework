@@ -1,13 +1,17 @@
-"""computer-recording/v1 on the scaffold's desktop when things go wrong: the X server killed mid-recording, segments
-rolling over, the disk filling up, clicks while it records at 30 fps, and the driver restarted. Each test runs the
-scaffold's image in a container of its own, so it can kill, fill and restart it, and decodes every segment it reads
-back. Needs a Docker daemon."""
+"""computer-recording/v1 on the shipped desktop example's computer when things go wrong: the X server killed
+mid-recording, segments rolling over, the disk filling up, clicks on the conformance fixture while it records at 30 fps,
+and the driver restarted. Each test runs the computer's composed image in a container of its own, so it can kill, fill
+and restart it, and decodes every segment it reads back. Needs Docker and the local registry on localhost:5000."""
 
 import asyncio
 import json
+import platform
 import subprocess
+import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
+from importlib import resources
 from pathlib import Path
 
 import av
@@ -17,8 +21,8 @@ from agentenv_protocol.client import ExtensionCallError
 from agentenv_protocol.computer import COMPUTER_READY, COMPUTER_RECORDING, Recording, RecordingManifest
 from agentenv_protocol.computer.conformance.client import Driver
 from agentenv_protocol.computer.recording import DISK_CHECK_S, RECORDINGS_DIR
+from agent_env.env.envs.computer.utils.boot import READY_TIMEOUT_S
 from tst.integration.computer.conftest import docker
-from tst.integration.computer.scaffold_test import _scaffold, _when
 
 pytestmark = [pytest.mark.integration, pytest.mark.int_test_slow]
 
@@ -28,13 +32,14 @@ SEGMENT_S = Recording().max_segment_s
 FPS = 10
 
 
+ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}[platform.machine().lower()]
+DESK = {name: resources.files("agentenv_protocol.computer.conformance").joinpath(name).read_bytes()
+        for name in ("fixture.py", "desk.py")}
+
+
 @pytest.fixture(scope="module")
-def image(tmp_path_factory, base):
-    tag = f"agentenv-test-recording-desk:{uuid.uuid4().hex[:8]}"
-    scaffold = _scaffold(tmp_path_factory.mktemp("desk") / "scaffold", base)
-    docker("build", "-q", "-t", tag, str(scaffold / "envs" / "desktop"))
-    yield tag
-    subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
+def image(desktop):
+    return desktop.metadata["composed"]["container"][ARCH]["image"]
 
 
 @pytest.mark.asyncio
@@ -89,11 +94,13 @@ async def test_every_click_lands_while_the_display_records_at_30_fps(image):
                 x, y = gx + (i % 8) * cell + cell // 2, gy + (i // 8) * cell + cell // 2
                 clicked = await session.call_tool("computer_click", {"x": x, "y": y})
                 assert not clicked.isError, clicked.content[0].text
-        await asyncio.sleep(1)
-        cells = json.loads((await driver.run("cat", "fixture/state.json"))["stdout"])["cells"]
+        cells = await _clicked_cells(driver, 64)
         manifest = await _end(driver, started)
     span = (_when(manifest.segments[-1].ended_at) - _when(manifest.segments[0].started_at)).total_seconds()
-    assert len(cells) == 64 and sum(s.frames for s in manifest.segments) / span > 25
+    missing = sorted({f"{i // 8},{i % 8}" for i in range(64)} - set(cells), key=lambda c: tuple(map(int, c.split(","))))
+    assert not missing, f"no click landed on cells {missing}; cells clicked more than once: " \
+                        f"{sorted(c for c, n in cells.items() if n > 1)}"
+    assert sum(s.frames for s in manifest.segments) / span > 25
 
 
 @pytest.mark.asyncio
@@ -109,12 +116,22 @@ async def test_a_restarted_driver_forgets_its_recording_and_keeps_the_segments_i
     assert refused.value.code == "invalid_argument" and "0000.mp4" in kept
 
 
+async def _clicked_cells(driver: Driver, want: int, within_s: float = 15) -> dict:
+    """The cells the fixture recorded clicks on, once it has ``want`` of them or ``within_s`` has passed: a click the
+    driver sent is handled when the fixture gets to it, which a 30 fps recording's load can delay."""
+    deadline = time.monotonic() + within_s
+    while True:
+        cells = json.loads((await driver.run("cat", "fixture/state.json"))["stdout"])["cells"]
+        if len(cells) >= want or time.monotonic() > deadline:
+            return cells
+        await asyncio.sleep(0.25)
+
+
 @asynccontextmanager
 async def _desk(image: str, *docker_args: str):
     """The desktop in a container of its own, and a client for its driver once it is ready."""
     name = f"agentenv-test-desk-{uuid.uuid4().hex[:8]}"
-    docker("run", "-d", "--name", name, "-p", f"127.0.0.1::{PORT}", *docker_args,
-            "-e", 'AGENTENV_COMPUTER_SETTINGS={"data_paths": ["fixture"]}', image)
+    docker("run", "-d", "--name", name, "-p", f"127.0.0.1::{PORT}", *docker_args, image)
     try:
         yield name, await _ready(name)
     finally:
@@ -122,21 +139,31 @@ async def _desk(image: str, *docker_args: str):
 
 
 async def _ready(name: str) -> Driver:
-    """A client for the container's driver once its computer is ready; a restart may move its port."""
-    for _ in range(240):
+    """A client for the container's driver once its computer is ready, within the time a deploy gives one; a restart may
+    move its port."""
+    deadline = time.monotonic() + READY_TIMEOUT_S
+    status = None
+    while time.monotonic() < deadline:
         port = subprocess.run(["docker", "port", name, str(PORT)], capture_output=True, text=True).stdout
         if port:
             try:
                 driver = await Driver.connect(f"http://{port.splitlines()[0]}", 30)
-                if (await driver.invoke(COMPUTER_READY, "status"))["ready"]:
+                status = await driver.invoke(COMPUTER_READY, "status")
+                if status["ready"]:
                     return driver
             except Exception:  # not serving yet
                 pass
         await asyncio.sleep(0.25)
-    raise TimeoutError(f"{name}'s computer never became ready")
+    failing = [check for check in (status or {}).get("checks", []) if not check["ok"]]
+    raise TimeoutError(f"{name}'s computer wasn't ready within {READY_TIMEOUT_S:.0f} s: "
+                       f"{failing or 'its driver never answered'}")
 
 
 async def _layout(driver: Driver) -> dict:
+    """The Fixture Desk, started through data/add and computer-exec as the probe starts it, once it wrote its layout."""
+    for name, source in DESK.items():
+        await driver.add_file(f"desk/{name}", source)
+    await driver.run("sh", "-c", "python3 desk/fixture.py fixture > desk/fixture.log 2>&1 &")
     for _ in range(120):
         out = await driver.run("cat", "fixture/layout.json")
         if out["exit_code"] == 0 and out["stdout"].strip():
@@ -163,6 +190,10 @@ def _decoded(name: str, manifest: RecordingManifest, tmp: Path) -> list[int]:
         with av.open(str(local)) as video:
             counts.append(sum(1 for _ in video.decode(video=0)))
     return counts
+
+
+def _when(iso: str) -> datetime:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
 
 
 def _gaps(manifest: RecordingManifest) -> list[float]:

@@ -21,7 +21,6 @@ from agent_env.config import get_config
 from agent_env.env.envs.service_db import (
     DATABASE_SERVICE_NAME,
     DB_MCP_CONTAINER_PORT,
-    DB_MCP_PORT,
     DB_MCP_SERVICE_NAME,
     DB_NAME,
     DB_PASSWORD,
@@ -30,7 +29,6 @@ from agent_env.env.envs.service_db import (
     PGWEB_SERVICE_NAME,
     SERVICE_DB_PORT,
 )
-from agent_env.providers.sandbox_providers.sandbox import port_bindings
 from agent_env.providers.env_state.env_state_provider import (
     DatabaseStateProvider,
     DEFAULT_STATE_TTL_SECONDS,
@@ -38,6 +36,7 @@ from agent_env.providers.env_state.env_state_provider import (
     StateContext,
     LOCAL_POSTGRES_STATE_TYPE,
 )
+from agent_env.store.image_store.oci_registry_credentials import image_reference_problem
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -234,7 +233,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
         hc = spec.healthcheck
         return [
             f"  {self.env_state_docker_service_name()}:",
-            f"    image: {cfg.db_image}",
+            f"    image: {_checked_image(cfg.db_image)}",
             "    environment:",
             *[f"      - {key}={value}" for key, value in spec.env.items()],
             "    healthcheck:",
@@ -257,16 +256,14 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
         host_ips: tuple[str, ...] = (),
     ) -> list[str]:
         """The pgweb + db-mcp direct-SQL browse UIs (VM/compose path), each gated on the
-        servicedb's health. Beyond the mandatory readiness service."""
-        # Opened from the host only, so kept off the bridge address containers reach the host through.
-        host_ips = host_ips[:1]
-        publish = host_port or (lambda port: port)
+        servicedb's health. Beyond the mandatory readiness service. Neither publishes a port: only the gateway reaches
+        them, on the env's network, behind its control token."""
         cfg = self.service_db_config
         lines: list[str] = []
         if cfg.db_web_image:
             lines.extend([
                 f"  {PGWEB_SERVICE_NAME}:",
-                f"    image: {cfg.db_web_image}",
+                f"    image: {_checked_image(cfg.db_web_image)}",
                 "    restart: unless-stopped",
                 "    depends_on:",
                 f"      {DATABASE_SERVICE_NAME}:",
@@ -277,8 +274,6 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
                 # sidecar_specs for why: Disconnect tore down pgweb's shared
                 # session and 500'd the changelog export on Save & Next).
                 "      - PGWEB_LOCK_SESSION=true",
-                "    ports:",
-                *(f'      - "{spec}"' for spec in port_bindings(host_ips, publish(DB_WEB_PORT), DB_WEB_PORT)),
                 "    networks:",
                 "      - env-network",
                 "",
@@ -286,7 +281,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
         if cfg.db_mcp_image:
             lines.extend([
                 f"  {DB_MCP_SERVICE_NAME}:",
-                f"    image: {cfg.db_mcp_image}",
+                f"    image: {_checked_image(cfg.db_mcp_image)}",
                 "    restart: unless-stopped",
                 "    depends_on:",
                 f"      {DATABASE_SERVICE_NAME}:",
@@ -294,8 +289,6 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
                 "    environment:",
                 f"      - DATABASE_URI={self._pg_url(DATABASE_SERVICE_NAME, scheme='postgresql')}",
                 "    command: --transport=streamable-http --streamable-http-host=0.0.0.0 --access-mode=unrestricted",
-                "    ports:",
-                *(f'      - "{spec}"' for spec in port_bindings(host_ips, publish(DB_MCP_PORT), DB_MCP_CONTAINER_PORT)),
                 "    networks:",
                 "      - env-network",
                 "",
@@ -312,6 +305,10 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
         if cfg.db_mcp_image:
             names.append(DB_MCP_SERVICE_NAME)
         return names
+
+    def console_urls(self) -> dict[str, str]:
+        ports = {PGWEB_SERVICE_NAME: DB_WEB_PORT, DB_MCP_SERVICE_NAME: DB_MCP_CONTAINER_PORT}
+        return {name: f"http://{name}:{ports[name]}" for name in self.rendered_sidecar_service_names()}
 
     @staticmethod
     def _in_image_store(image: str | None) -> bool:
@@ -368,7 +365,9 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
             specs.append(ContainerSpec(
                 name=DB_MCP_SERVICE_NAME, image=cfg.db_mcp_image, port=DB_MCP_CONTAINER_PORT,
                 env={"DATABASE_URI": db_mcp_uri},
-                command=["--transport=streamable-http", "--streamable-http-host=0.0.0.0", "--access-mode=unrestricted"],
+                # An empty host binds every address family. The gateway reaches it over Modal's private network, which
+                # is IPv6 only, and 0.0.0.0 would serve IPv4 alone.
+                command=["--transport=streamable-http", "--streamable-http-host=", "--access-mode=unrestricted"],
             ))
         elif cfg.db_mcp_image:
             logger.warning(f"db-mcp image {cfg.db_mcp_image} is not in the image store; skipping db-mcp provisioning")
@@ -394,3 +393,10 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
         exit_code, _out, err = await store_exec(argv)
         if exit_code != 0:
             raise RuntimeError(f"Changelog trigger install failed for '{environment_name}': {err[-500:]}")
+
+
+def _checked_image(ref: str) -> str:
+    """``ref``, refused when it isn't an image reference: the compose file it goes into reads it as YAML."""
+    if problem := image_reference_problem(ref):
+        raise ValueError(f"Can't render the state store's compose services: {problem}")
+    return ref

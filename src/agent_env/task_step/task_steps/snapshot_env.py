@@ -1,4 +1,5 @@
-"""Snapshot a deployed env's live service state into a new EnvironmentUniverseArtifact."""
+"""Snapshot a deployed env's live service state into a new EnvironmentUniverseArtifact: through its gateway, or without
+one through the card its deployment recorded."""
 from __future__ import annotations
 
 import asyncio
@@ -11,27 +12,33 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import ClassVar, Optional
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, ClassVar, Optional
 from urllib.parse import urlparse
 
 import httpx
 
-from agentenv_protocol import DATA_OBJECTS_EXTENSION_URI, FilePart, uploaded_object_path
-from agentenv_protocol.client import find_extension, find_extension_method
+from agentenv_protocol import DATA_OBJECTS_EXTENSION_URI, METHOD_GET, FilePart, uploaded_object_path
+from agentenv_protocol import client as protocol_v1
+from agentenv_protocol.client import GetDataResponse, find_extension, find_extension_method, intake_declaration
 from agentenv_protocol.transfers import WriteNamespaceGrant
+from agentenv_protocol.types import FileWithBytes
 
 from agent_env.a2a_agent.object_transfer import ObjectLimits, namespace_grant
 from agent_env.env.gateway.constants import CHANGES_PAGE_MAX, EXT_CHANGES_URI, EXT_TRAJECTORY_URI
 from agent_env.store import get_config
 from agent_env.store.base import GrantUnavailableError
-from agent_env.store.ids import derive_id, is_local_id, validate_local_id
+from agent_env.store.ids import derive_id, derive_path_id, is_local_id, validate_local_id
 from agent_env.store.object_store import MIN_GRANT_LIFETIME_SECONDS, ObjectStore
 from agent_env.store.object_store.object_store import issues_grants_to
 from agent_env.store.routing import in_local_run
 from agent_env.task_step.context import TaskStepContext
 from agent_env.entity.refs import EntityRef, RefRole
 from agent_env.entity.scopes import FieldScope
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
+
+if TYPE_CHECKING:
+    from agent_env.env.legacy_protocol import BackingServer
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +55,11 @@ _S3_CREDENTIALS_EXTENSION_URI = "urn:agentenv:add-s3-credentials/v1"
 # What a service may upload through its snapshot grant: one bundle, as large as one upload to the
 # store can be up to this.
 ENV_SNAPSHOT_LIMITS = ObjectLimits(max_objects=1, max_object_bytes=50 * 1024**3, max_total_bytes=50 * 1024**3)
+# What an environment whose data/get returns a file tree, a computer, may upload through its grant: each of its files,
+# each as large as one upload to the store can be, up to this in all.
+FILE_TREE_LIMITS = ObjectLimits(max_objects=100_000, max_object_bytes=50 * 1024**3, max_total_bytes=50 * 1024**3)
+# How many of a file tree's files are written to the store at once.
+_WRITES_IN_FLIGHT = 8
 _SNAPSHOT_KEY_PREFIX = "agentenv-snapshots"
 
 
@@ -62,21 +74,22 @@ class _SnapshotUpload:
         return self.store.object_url(f"{self.grant.root_path}/{path}")
 
 
-def _snapshot_upload(card: dict, timeout_seconds: float, sandbox_type: Optional[str]) -> Optional[_SnapshotUpload]:
-    """A grant for a service advertising the data-objects form to upload its bundle with, under a namespace
-    of its own; None when it does not advertise the form, or the object store issues no grant that reaches
-    the service's sandbox, of ``sandbox_type`` (None: unknown) and lasts the export."""
+def _snapshot_upload(card: dict, timeout_seconds: float, sandbox_type: Optional[str],
+                     limits: ObjectLimits = ENV_SNAPSHOT_LIMITS) -> Optional[_SnapshotUpload]:
+    """A grant for a service advertising the data-objects form to upload its bundle with, or the files ``limits``
+    allows, under a namespace of its own; None when it does not advertise the form, or the object store issues no
+    grant that reaches the service's sandbox, of ``sandbox_type`` (None: unknown) and lasts the export."""
     if find_extension(card, DATA_OBJECTS_EXTENSION_URI) is None:
         return None
     config = get_config()
     store = config.get_object_store()
     if not issues_grants_to(store, sandbox_type):
         return None
-    cap = store.max_single_upload_bytes or ENV_SNAPSHOT_LIMITS.max_object_bytes
+    cap = store.max_single_upload_bytes or limits.max_object_bytes
     limits = ObjectLimits(
-        max_objects=ENV_SNAPSHOT_LIMITS.max_objects,
-        max_object_bytes=min(ENV_SNAPSHOT_LIMITS.max_object_bytes, cap),
-        max_total_bytes=min(ENV_SNAPSHOT_LIMITS.max_total_bytes, cap),
+        max_objects=limits.max_objects,
+        max_object_bytes=min(limits.max_object_bytes, cap),
+        max_total_bytes=min(limits.max_total_bytes, cap),
     )
     namespace_url = store.object_url(f"{config.get_artifact_key_prefix()}{_SNAPSHOT_KEY_PREFIX}/{uuid.uuid4().hex}")
     try:
@@ -89,7 +102,8 @@ def _snapshot_upload(card: dict, timeout_seconds: float, sandbox_type: Optional[
     return _SnapshotUpload(store, grant)
 
 
-async def _push_s3_credentials(base_url: str, card: dict, timeout_seconds: float) -> None:
+async def _push_s3_credentials(base_url: str, card: dict, timeout_seconds: float,
+                               headers: Optional[dict[str, str]]) -> None:
     """Best-effort: push the object store's shared AWS creds + bucket to a service
     advertising add_s3_credentials, if the store shares any. Never raises (get_data falls back).
     An @local run's snapshots land in the local stores, so it hands a service no credentials to
@@ -122,6 +136,7 @@ async def _push_s3_credentials(base_url: str, card: dict, timeout_seconds: float
             _S3_CREDENTIALS_EXTENSION_URI,
             params,
             timeout=int(timeout_seconds),
+            headers=headers,
         )
         logger.info("snapshot_env: pushed S3 creds to %s", base_url)
     except Exception:
@@ -140,6 +155,26 @@ class EnvSnapshotResult:
     total: int
 
 
+#: Where a run resumed mid-conversation names the checkpoint it goes on from (``task run --resume-from``), with the
+#: changelog files its envs held before it (conversation_checkpoint.py).
+RESUME_KEY = "conversation_resume"
+
+
+def joined_changes(metadata: dict, env_id: str) -> list[dict]:
+    """The changelog files a resumed run's envs held before it, oldest first, which its record of the run's changes
+    puts first; [] for a run that wasn't resumed."""
+    out: list[dict] = []
+    for key, files in ((metadata.get(RESUME_KEY) or {}).get("env_changes") or {}).items():
+        if key.split("@", 1)[0] == env_id:
+            out.extend(files)
+    return out
+
+
+def segment_of(metadata: dict) -> int:
+    """This run's segment: 0 for a run that wasn't resumed, else one more than the run it was resumed from."""
+    return int((metadata.get(RESUME_KEY) or {}).get("segment") or 0)
+
+
 class SnapshotEnvTaskStep(TaskStep):
     """Snapshot a deployed env's current service state into a new
     ``EnvironmentUniverseArtifact``.
@@ -155,11 +190,21 @@ class SnapshotEnvTaskStep(TaskStep):
 
     Output: ``context.metadata["env_snapshotted_universes"][self.id]`` =
     ``{"id", "version"}``. Fails the step if any service fails to export.
+    Websites are snapshotted through their v1 data plane; a website serving
+    none is left out, and one sharing its name with an MCP server is left to
+    the MCP server, as a MultiEnv loads that name's artifact into it.
 
     ``include_env_changes`` also stores who changed what (urn:agentenv:changes/v1) under ``metadata["env_changes"]``.
+
+    An env deployed without a gateway is reached through the card its deployment recorded, its environments the
+    card's children, and itself first when it exports beside them, as a computer fronting its apps does, or itself
+    alone. An
+    environment whose data/get returns a file tree, a computer's, is kept file by file, each by its path, in its
+    environment artifact.
     """
 
     type: ClassVar[str] = "snapshot_env"
+    step_role = StepRole.EVIDENCE
     entity_refs = (
         EntityRef.env("env_id"),
         EntityRef.artifact("snapshot_id", role=RefRole.OUTPUT, artifact_type="environment_universe"),
@@ -238,9 +283,10 @@ class SnapshotEnvTaskStep(TaskStep):
         if not env_id:
             raise RuntimeError("snapshot_env could not resolve an env_id")
         gateway_url = self.gateway_url or gateway_url_of(deployed)
-        if not gateway_url:
+        if not gateway_url and not (deployed is not None and deployed.environment_card):
             raise RuntimeError(
-                f"Deployed env '{env_id}' has no gateway_url and no override was provided"
+                f"Deployed env '{env_id}' has no gateway_url, no recorded card to reach it through, and no override "
+                "was provided"
             )
 
         if self.include_env_trajectory:
@@ -360,13 +406,14 @@ class SnapshotEnvTaskStep(TaskStep):
     async def _capture_env_trajectory(self, entry: dict, context: TaskStepContext, env_id: str, deployed) -> None:
         """Stream the trajectory to a temp file, upload it verbatim (no envelope), and fill ``entry``."""
         method, url = _trajectory_route(deployed, self.gateway_url)
+        headers = deployed.control_headers_for(url) if deployed is not None else None
         store = get_config().get_object_store()
         event_count = 0
         timeout = httpx.Timeout(_TRAJECTORY_CAPTURE_BUDGET_SECONDS, connect=_CONNECT_TIMEOUT_SECONDS)
         tmp = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
-                async with client.stream(method, url) as response:
+                async with client.stream(method, url, headers=headers) as response:
                     response.raise_for_status()
                     async for chunk in response.aiter_bytes():
                         tmp.write(chunk)
@@ -385,20 +432,41 @@ class SnapshotEnvTaskStep(TaskStep):
         entry["event_count"] = event_count
 
     async def _capture_env_changes(self, entry: dict, context: TaskStepContext, env_id: str, deployed) -> None:
-        """Page the gateway's changes into a JSONL upload; fill ``entry`` with its url and attribution counts."""
+        """Page the gateway's changes into a JSONL upload; fill ``entry`` with its url and attribution counts.
+
+        In a run resumed from a conversation checkpoint, the env this run deployed holds only the changes since the
+        resume, so the changes the runs it went on from made before their checkpoints go first, as recorded at each
+        checkpoint, and every row says which run it came from (``run_segment``: 0 the first, 1 its first resume ...)."""
         method, url = _changes_route(deployed, self.gateway_url)
+        headers = deployed.control_headers_for(url) if deployed is not None else None
         counts = {"change_count": 0, "attributed_count": 0, "ambiguous_count": 0}
         timeout = httpx.Timeout(_CHANGES_CAPTURE_BUDGET_SECONDS, connect=_CONNECT_TIMEOUT_SECONDS)
+        earlier = joined_changes(context.metadata, env_id)
+        segment = segment_of(context.metadata) if earlier or context.metadata.get(RESUME_KEY) else None
         tmp = tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False)
         try:
+            for part in earlier:
+                data = await asyncio.to_thread(lambda u=part["object_url"]: get_config().get_object_store_at(u).get(u))
+                for line in data.decode().splitlines():
+                    if not line.strip():
+                        continue
+                    change = {**json.loads(line), "run_segment": part.get("segment", 0)}
+                    tmp.write((json.dumps(change, default=str) + "\n").encode())
+                    counts["change_count"] += 1
+                    counts["attributed_count"] += len(change.get("actors") or []) == 1
+                    counts["ambiguous_count"] += len(change.get("actors") or []) > 1
+            if earlier:
+                entry["joined_from_checkpoints"] = counts["change_count"]
             after_id, has_more = 0, True
             async with httpx.AsyncClient(timeout=timeout) as client:
                 while has_more:
-                    response = await client.request(method, url, params={"after_id": after_id, "limit": CHANGES_PAGE_MAX})
+                    response = await client.request(method, url, params={"after_id": after_id, "limit": CHANGES_PAGE_MAX},
+                                                    headers=headers)
                     response.raise_for_status()
                     page = response.json()
                     for change in page["changes"]:
-                        tmp.write((json.dumps(change, default=str) + "\n").encode())
+                        row = change if segment is None else {**change, "run_segment": segment}
+                        tmp.write((json.dumps(row, default=str) + "\n").encode())
                         counts["change_count"] += 1
                         counts["attributed_count"] += len(change["actors"]) == 1
                         counts["ambiguous_count"] += len(change["actors"]) > 1
@@ -448,44 +516,79 @@ class SnapshotEnvTaskStep(TaskStep):
         return (su["id"], su.get("version")) if su and su.get("id") else None
 
     @staticmethod
-    def _enumerate_environments(env) -> list[str]:
-        """environment names for a multi env or a single MCP server env."""
-        if getattr(env, "mcp_server_envs", None):
-            return [e.environment_name for e in env.mcp_server_envs]
-        if getattr(env, "environment_name", None):
-            return [env.environment_name]
-        raise RuntimeError(
-            f"Env '{env.id}' v{env.version} has no MCP services to snapshot "
-            "(expected mcp_server_envs or environment_name)"
-        )
+    def _snapshot_servers(servers: list[BackingServer], env) -> list[BackingServer]:
+        """The servers to snapshot of ``servers`` (``legacy_protocol.backing_servers``), one per environment_name: a
+        universe names each environment by it, and a load hands an environment of a name an MCP server and a website
+        share to the MCP server, so a server whose name one kept earlier holds (the env itself, else an MCP server) is
+        left out, and logged."""
+        if not servers:
+            raise RuntimeError(
+                f"Env '{env.id}' v{env.version} has no MCP services or websites to snapshot "
+                "(its card lists no child envs, and its definition names no mcp_server_envs, website_envs or environment_name)"
+            )
+        if not all(server.environment_name for server in servers):
+            raise RuntimeError(f"Env '{env.id}' v{env.version} has a card naming no environment to snapshot")
+        kept: dict[str, BackingServer] = {}
+        for server in sorted(servers, key=lambda s: not s.mcp):
+            if (holder := kept.get(server.environment_name)) is not None:
+                logger.warning(f"snapshot_env: {'website' if not server.mcp else 'server'} {server.environment_name!r} "
+                               f"of {env.id} is not snapshotted: it shares its name with the {'MCP server' if holder.mcp else 'website'} "
+                               "kept, and a universe names an environment by its name")
+                continue
+            kept[server.environment_name] = server
+        return list(kept.values())
 
     @staticmethod
     async def _export_environment_to_file(
-        gateway_url: str, environment_name: str, tmp_path: str, timeout_seconds: float, deployed=None
-    ) -> str:
-        """Export one service; return the suffix written (".json"/".zip") to
-        ``tmp_path``, or the object url a FilePart names when the service uploaded the
-        bundle itself (nothing written to ``tmp_path`` then — export_one registers it).
+        gateway_url: Optional[str], environment_name: str, tmp_path: str, timeout_seconds: float, deployed=None,
+        data_get_params: Optional[dict] = None, mcp: bool = True, server: Optional[BackingServer] = None,
+    ) -> Optional[str | tuple[GetDataResponse, Optional[_SnapshotUpload]]]:
+        """Export one service, an MCP server or with ``mcp=False`` a website; return the
+        suffix written (".json"/".zip") to ``tmp_path``, or the object url a FilePart names
+        when the service uploaded the bundle itself (nothing written to ``tmp_path`` then —
+        export_one registers it), or, for an environment whose card declares a file tree, its
+        data/get answer and the upload it answered under, which export_one keeps file by file,
+        or None for a service serving no v1 data plane: a website with no card, or a service whose card declares
+        operations without data/get. ``data_get_params`` go to its data/get. ``server`` is the service as the env's
+        card lists it (``legacy_protocol.backing_servers``), its card and route; without it, the service is looked up
+        by name on ``deployed``'s stored card, or probed live at its gateway path.
 
         v1 ``get_data``, handed a namespace grant when the service takes the data-objects
         form: an upload through it → its object url; ``DataPart`` → json; ``FilePart`` →
-        object url (no download) / base64 ``bytes`` / streamed relative-or-http ``uri`` →
+        object url (no download) / base64 ``bytes`` / streamed relative-or-same-origin ``uri`` →
         ".zip"; else legacy ``GET /export-state`` streamed to disk with a first-byte JSON
         guard. Errors are caught by the caller (fails just this service)."""
         from agent_env.env import legacy_protocol
-        from agentenv_protocol import client as protocol_v1
 
-        base_url = await legacy_protocol.v1_base_url(deployed, gateway_url, environment_name, mcp=True)
+        if server is not None:
+            mcp = server.mcp
+            base_url = await legacy_protocol.server_v1_base_url(server, gateway_url)
+        else:
+            base_url = await legacy_protocol.v1_base_url(deployed, gateway_url, environment_name, mcp=mcp)
+        card_base, card = None, None
         if base_url is not None:
-            card_base, card = await legacy_protocol.child_env_card(deployed, gateway_url, environment_name)
+            card_base, card = (await legacy_protocol.server_card(server, gateway_url) if server is not None else
+                               await legacy_protocol.child_env_card(deployed, gateway_url, environment_name, mcp=mcp))
+            if card is not None and protocol_v1.serves(card, METHOD_GET) is False:
+                logger.info(f"snapshot_env: {environment_name}'s card declares {protocol_v1.operations(card)}, no {METHOD_GET}")
+                return None
+        if base_url is None and not mcp:
+            return None
+        if base_url is not None:
+            headers = deployed.control_headers_or_grant(base_url) if deployed is not None else None
+            if returns_file_tree(card or {}):
+                upload = await asyncio.to_thread(_snapshot_upload, card or {}, timeout_seconds,
+                                                 getattr(deployed, "sandbox_type", None), FILE_TREE_LIMITS)
+                return await get_data(base_url, environment_name, timeout_seconds, upload, headers=headers,
+                                      **(data_get_params or {}))
             upload = await asyncio.to_thread(
                 _snapshot_upload, card or {}, timeout_seconds, getattr(deployed, "sandbox_type", None)
             )
             # Push S3 creds (no-op unless the service advertises the extension), with a grant too: a
             # bundle the grant cannot hold can still be uploaded with them.
-            await _push_s3_credentials(card_base, card or {}, timeout_seconds)
-            grant = {} if upload is None else {"write_namespace": upload.grant}
-            resp = await protocol_v1.get_data(base_url, timeout=int(timeout_seconds), **grant)
+            await _push_s3_credentials(card_base, card or {}, timeout_seconds, headers)
+            resp, upload = await get_data(base_url, environment_name, timeout_seconds, upload, headers=headers,
+                                          **(data_get_params or {}))
             part = resp.parts[0] if resp.parts else None
             if upload is not None and (path := uploaded_object_path(part)) is not None:
                 return upload.object_url(path)
@@ -510,9 +613,16 @@ class SnapshotEnvTaskStep(TaskStep):
                         return uri
                     # A relative uri (e.g. "export-snapshot") means "stream it from
                     # my service endpoint" — resolve against the service base_url so
-                    # multi-GB bundles never ride inline in the JSON-RPC response.
+                    # multi-GB bundles never ride inline in the JSON-RPC response. An
+                    # absolute one must be on that same origin: this process fetches it.
                     if not scheme:
                         uri = f"{base_url.rstrip('/')}/{uri.lstrip('/')}"
+                    elif urlparse(uri)[:2] != urlparse(base_url)[:2]:
+                        raise ValueError(
+                            f"FilePart for '{environment_name}' names {uri!r}, which is not on its service's address {base_url}"
+                        )
+                    # The service names this url, so it gets the token only where it resolves under the service.
+                    uri_headers = protocol_v1.granted_headers(uri, {base_url: protocol_v1.request_headers(base_url, headers)})
                     async with httpx.AsyncClient() as client:
                         async with client.stream(
                             "GET",
@@ -520,6 +630,7 @@ class SnapshotEnvTaskStep(TaskStep):
                             timeout=httpx.Timeout(
                                 timeout_seconds, connect=_CONNECT_TIMEOUT_SECONDS
                             ),
+                            headers=uri_headers,
                         ) as resp_file:
                             resp_file.raise_for_status()
                             with open(tmp_path, "wb") as f:
@@ -532,11 +643,13 @@ class SnapshotEnvTaskStep(TaskStep):
             return ".json"
 
         legacy_url = f"{legacy_protocol.environment_base_url(gateway_url, environment_name, mcp=True)}/export-state"
+        legacy_headers = deployed.control_headers_or_grant(legacy_url) if deployed is not None else None
         async with httpx.AsyncClient() as client:
             async with client.stream(
                 "GET",
                 legacy_url,
                 timeout=httpx.Timeout(timeout_seconds, connect=_CONNECT_TIMEOUT_SECONDS),
+                headers=protocol_v1.request_headers(legacy_url, legacy_headers),
             ) as resp:
                 resp.raise_for_status()
                 seen_first_bytes = False
@@ -557,27 +670,44 @@ class SnapshotEnvTaskStep(TaskStep):
         cls,
         *,
         env,
-        gateway_url: str,
+        gateway_url: Optional[str],
         snapshot_id: str,
         deployed=None,
         original_universe_artifact_id: Optional[str] = None,
         export_timeout_seconds: int = DEFAULT_EXPORT_TIMEOUT_SECONDS,
         concurrency: int = DEFAULT_EXPORT_CONCURRENCY,
+        data_get_params: Optional[dict[str, dict]] = None,
+        only: Optional[set[str]] = None,
+        reuse: Optional[list] = None,
     ) -> EnvSnapshotResult:
-        """Export all services via the gateway into a new EnvironmentUniverseArtifact
-        ``snapshot_id``. All-or-nothing; the raised error carries public
-        per-service summaries (verbose details go to the log).
+        """Export all services via the gateway, or without one (``gateway_url`` None) through
+        ``deployed``'s recorded card, into a new EnvironmentUniverseArtifact ``snapshot_id``,
+        handing each service's data/get its ``data_get_params``, by its name.
+        All-or-nothing; the raised error carries public per-service summaries (verbose details
+        go to the log). A file tree with no files, an app that keeps nothing yet, is left out,
+        unless every environment's is.
+
+        ``only`` exports just the services it names, and the universe takes each other service's EnvironmentArtifact
+        from ``reuse`` (by its environment_name) instead: a conversation checkpoint exports again only the services it
+        can't take unchanged from its last export. A service in neither is left out of the universe.
 
         A classmethod so callers that have no step instance can reuse it."""
         from agent_env.artifact import FileArtifact, EnvironmentArtifact, EnvironmentUniverseArtifact
+        from agent_env.env import legacy_protocol
         from agent_env.env.env import gateway_url_of
 
-        services = cls._enumerate_environments(env)
-        gateway = gateway_url.rstrip("/")
+        gateway = gateway_url.rstrip("/") if gateway_url else None
+        servers = cls._snapshot_servers(await legacy_protocol.backing_servers(deployed, gateway, env), env)
+        reused = []
+        if only is not None:
+            reused = [a for a in reuse or [] if a.environment_name not in only
+                      and a.environment_name in {server.environment_name for server in servers}]
+            servers = [server for server in servers if server.environment_name in only]
+        services = [server.environment_name for server in servers]
         # `gateway` identifies which deployment was exported: env= alone doesn't when one env_id has several.
         logger.info(
             f"snapshot_env: env={env.id} v{env.version} snapshot_id={snapshot_id} "
-            f"gateway={gateway} services={services}"
+            f"gateway={gateway or 'none, through its recorded card'} services={services}"
         )
 
         # Carry the source universe's metadata into the snapshot: explicit
@@ -602,11 +732,14 @@ class SnapshotEnvTaskStep(TaskStep):
                 logger.warning("snapshot_env: failed to carry metadata from %s", source_id, exc_info=True)
 
         # The stored card describes the deployment's own gateway; an override pointing elsewhere keeps the live probe.
-        card_record = deployed if deployed is not None and (gateway_url_of(deployed) or "").rstrip("/") == gateway else None
+        card_record = deployed if deployed is not None and (gateway is None or (gateway_url_of(deployed) or "").rstrip("/") == gateway) else None
         sem = asyncio.Semaphore(concurrency)
+        no_data_plane: set[str] = set()
 
-        async def export_one(environment_name: str):
-            """Returns EnvironmentArtifact on success, (public_err, log_err) on failure."""
+        async def export_one(server: BackingServer):
+            """Returns EnvironmentArtifact on success, (public_err, log_err) on failure, None for a service serving no data plane."""
+            environment_name = server.environment_name
+            website = {} if server.mcp else {"mcp": False}
             async with sem:
                 # Suffix (.json/.zip) is reported by _export_environment_to_file.
                 fd, tmp_path = tempfile.mkstemp(prefix=f"{environment_name}-")
@@ -617,7 +750,8 @@ class SnapshotEnvTaskStep(TaskStep):
                     try:
                         result = await cls._export_environment_to_file(
                             gateway, environment_name, tmp_path, export_timeout_seconds,
-                            deployed=card_record,
+                            deployed=server.owner(card_record),
+                            data_get_params=(data_get_params or {}).get(environment_name), server=server, **website,
                         )
                     except httpx.HTTPStatusError as e:
                         body_snippet = ""
@@ -632,32 +766,39 @@ class SnapshotEnvTaskStep(TaskStep):
                         return public, f"{public}: {e}"
                     except ValueError as e:
                         return str(e), str(e)
+                    if result is None:
+                        no_data_plane.add(environment_name)
+                        return None
+
+                    if isinstance(result, tuple):
+                        try:
+                            files = await _file_tree_files(*result, environment_name, f"{snapshot_id}-{environment_name}",
+                                                           f"state snapshot of {environment_name} from env {env.id}")
+                            if not files:
+                                return None
+                            return await asyncio.to_thread(
+                                EnvironmentArtifact.put, id=f"{snapshot_id}-{environment_name}",
+                                environment_name=environment_name, file_artifacts=files)
+                        except ValueError as e:
+                            return str(e), str(e)
+                        except Exception as e:
+                            public = f"failed to create artifacts ({type(e).__name__})"
+                            return public, f"{public}: {e}"
 
                     # Service uploaded the bundle itself — register a FileArtifact
                     # pointing at it directly (no download). Derive filename/content_type
                     # from the url's last segment (the extension drives load-time parsing),
                     # like FileArtifact.put.
                     if urlparse(result).scheme:
-                        from agent_env.artifact.store import get_artifact_store
-
                         object_url = result
                         filename = object_url.rsplit("/", 1)[-1] or f"{environment_name}.zip"
                         content_type = mimetypes.guess_type(filename)[0] or "application/zip"
 
                         def _register_uploaded_bundle():
-                            if get_config().get_object_store().get_object_metadata_at(object_url) is None:
-                                raise FileNotFoundError(f"snapshot bundle not found at {object_url}")
-                            store = get_artifact_store()
-                            fa_id = f"{snapshot_id}-{environment_name}-file"
-                            get_config().check_object_url(fa_id, object_url)
-                            fa = FileArtifact(
-                                id=fa_id,
-                                description=f"State snapshot of {environment_name} from env {env.id}",
-                                filename=filename,
-                                content_type=content_type,
-                                object_url=object_url,
+                            fa = registered_upload(
+                                object_url, f"{snapshot_id}-{environment_name}-file", filename, content_type,
+                                f"State snapshot of {environment_name} from env {env.id}",
                             )
-                            fa = store.put_document(fa)
                             return EnvironmentArtifact.put(
                                 id=f"{snapshot_id}-{environment_name}",
                                 environment_name=environment_name,
@@ -701,14 +842,14 @@ class SnapshotEnvTaskStep(TaskStep):
                         except OSError:
                             pass
 
-        results = await asyncio.gather(*(export_one(name) for name in services))
+        results = await asyncio.gather(*(export_one(server) for server in servers))
 
         environment_artifacts = []
         skipped: dict[str, tuple[str, str]] = {}
         for name, result in zip(services, results):
             if isinstance(result, tuple):
                 skipped[name] = result
-            else:
+            elif result is not None:
                 environment_artifacts.append(result)
 
         if skipped:
@@ -724,6 +865,20 @@ class SnapshotEnvTaskStep(TaskStep):
                 f"{len(skipped)}/{len(services)} services were not exported "
                 f"(missing={sorted(skipped)}): {public_summary}"
             )
+        without_data_plane = [name for name in services if name in no_data_plane]
+        if without_data_plane:
+            logger.warning(
+                f"snapshot_env: {without_data_plane} of {env.id} serve no v1 data plane; "
+                "their state is not in the snapshot"
+            )
+        empty = [name for name, result in zip(services, results) if result is None and name not in no_data_plane]
+        environment_artifacts += reused
+        if not environment_artifacts:
+            reasons = [f"{without_data_plane} serve no v1 data plane"] if without_data_plane else []
+            reasons += [f"{', '.join(map(repr, empty))} returned no files to snapshot"] if empty else []
+            raise RuntimeError(f"Env '{env.id}' v{env.version} exported no state: {'; '.join(reasons)}")
+        if empty:
+            logger.info(f"snapshot_env: {empty} returned no files to keep, so {snapshot_id} leaves them out")
 
         universe = await asyncio.to_thread(
             EnvironmentUniverseArtifact.put,
@@ -739,8 +894,67 @@ class SnapshotEnvTaskStep(TaskStep):
             environment_universe_artifact_id=universe.id,
             environment_universe_artifact_version=universe.version,
             environments_snapshotted=[sa.environment_name for sa in environment_artifacts],
-            total=len(services),
+            total=len(services) + len(reused),
         )
+
+
+def returns_file_tree(card: dict) -> bool:
+    """Whether ``card`` declares its data/get returns a file tree: its files, each a part by its path."""
+    return any(returned.get("format") == "file-tree" for returned in (intake_declaration(card) or {}).get("get") or [])
+
+
+async def get_data(base_url: str, environment_name: str, timeout_seconds: float, upload: Optional[_SnapshotUpload],
+                   **params) -> tuple[GetDataResponse, Optional[_SnapshotUpload]]:
+    """``data/get`` of the environment at ``base_url`` with ``params``, handed ``upload``'s grant when there is one,
+    and what it answered with the upload it answered under: asked again without the grant when it fails under it, as
+    an env that can't reach the store does, a computer whose network is closed say."""
+    if upload is not None:
+        try:
+            return await protocol_v1.get_data(base_url, timeout=int(timeout_seconds), write_namespace=upload.grant,
+                                              **params), upload
+        except RuntimeError as e:
+            logger.info("snapshot_env: %s's data/get failed under the upload grant (%s); asking again without one",
+                        environment_name, e)
+    return await protocol_v1.get_data(base_url, timeout=int(timeout_seconds), **params), None
+
+
+async def _file_tree_files(resp: GetDataResponse, upload: Optional[_SnapshotUpload], environment_name: str,
+                           files_id: str, description: str) -> dict:
+    """Each file ``environment_name``'s file tree returned, by its path, written to the store as ``derive_path_id(
+    files_id, path)``: an upload under the grant in place, with no download, else from its inline bytes."""
+    from agent_env.artifact import FileArtifact
+
+    writing = asyncio.Semaphore(_WRITES_IN_FLIGHT)
+
+    async def written(part) -> tuple[str, FileArtifact]:
+        path = uploaded_object_path(part)
+        if path is None:
+            raise ValueError(f"'{environment_name}' returned a {part.kind} part naming no path in its file tree")
+        file_id, filename = derive_path_id(files_id, path), PurePosixPath(path).name
+        content_type, about = part.file.mimeType or "application/octet-stream", f"{path} of the {description}"
+        async with writing:
+            if isinstance(part.file, FileWithBytes):
+                return path, await asyncio.to_thread(FileArtifact.put_bytes, file_id, description=about, filename=filename,
+                                                     content=base64.b64decode(part.file.bytes), content_type=content_type)
+            if upload is None:
+                raise ValueError(f"'{environment_name}' returned {path} neither inline nor uploaded")
+            return path, await asyncio.to_thread(registered_upload, upload.object_url(path), file_id, filename,
+                                                 content_type, about)
+
+    return dict(await asyncio.gather(*(written(part) for part in resp.parts)))
+
+
+def registered_upload(object_url: str, file_id: str, filename: str, content_type: str, description: str):
+    """A file artifact ``file_id`` over ``object_url``, an object a service uploaded itself, written without
+    downloading it; refused when the store holds no object there."""
+    from agent_env.artifact import FileArtifact
+    from agent_env.artifact.store import get_artifact_store
+
+    if get_config().get_object_store().get_object_metadata_at(object_url) is None:
+        raise FileNotFoundError(f"snapshot bundle not found at {object_url}")
+    get_config().check_object_url(file_id, object_url)
+    return get_artifact_store().put_document(FileArtifact(
+        id=file_id, description=description, filename=filename, content_type=content_type, object_url=object_url))
 
 
 def _changes_route(deployed, override_url: Optional[str]) -> tuple[str, str]:

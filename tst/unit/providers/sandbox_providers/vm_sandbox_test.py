@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import io
 import re
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +15,7 @@ from agent_env.providers.sandbox_providers.sandbox import VmSandbox
 from agent_env.store import ImageStore, RegistryAuth, set_object_store
 from agent_env.config import get_config, reset_config
 from tst.unit.store.fakes import ConfiguredObjectStore
-from tst.util.exec_scripts import script_run
+from tst.util.exec_scripts import run_with_stubs, script_run
 
 
 def _image(tar_gz_object_url: str | None, image_name: str = "img:1") -> DockerImageArtifact:
@@ -131,11 +132,23 @@ async def test_a_load_of_tarballs_runs_the_script_it_always_has(signing_store):
 
     flags = "--retry 5 --retry-all-errors --retry-delay 1"
     assert sandbox.scripts == [
-        f'(curl -fsSL {flags} "https://signed/a.tar.gz" -o /tmp/_docker_image_vm-test_0.tar.gz '
+        f"(curl -fsSL {flags} https://signed/a.tar.gz -o /tmp/_docker_image_vm-test_0.tar.gz "
         "&& gunzip -c /tmp/_docker_image_vm-test_0.tar.gz | docker load && rm -f /tmp/_docker_image_vm-test_0.tar.gz) & "
-        f'(curl -fsSL {flags} "https://signed/b.tar.gz" -o /tmp/_docker_image_vm-test_1.tar.gz '
+        f"(curl -fsSL {flags} https://signed/b.tar.gz -o /tmp/_docker_image_vm-test_1.tar.gz "
         "&& gunzip -c /tmp/_docker_image_vm-test_1.tar.gz | docker load && rm -f /tmp/_docker_image_vm-test_1.tar.gz) & wait"
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_signed_url_with_shell_syntax_reaches_curl_as_it_is(signing_store, tmp_path):
+    name = "a$(touch pwned)`touch pwned`;touch pwned;&.tar.gz"
+    sandbox = _RecordingVmSandbox(images_stdout="a\n")
+
+    await sandbox.load_docker_images([_image(f"s3://bucket/{name}", "a:1")])
+
+    curl, = run_with_stubs(sandbox.scripts[0], tmp_path, "curl", "gunzip", "docker")["curl"]
+    assert curl[-3:] == [f"https://signed/{name}", "-o", "/tmp/_docker_image_vm-test_0.tar.gz"]
+    assert not (tmp_path / "pwned").exists()
 
 
 class _Registry(ImageStore):
@@ -159,15 +172,116 @@ PRIVATE = "registry.example/team/app@sha256:" + "0" * 64
 PUBLIC = "ghcr.io/team/tool:v1"
 
 
+class _StdinVm(_RecordingVmSandbox):
+    """Takes stdin on exec, as the local and Modal VM sandboxes do."""
+
+    def __init__(self):
+        super().__init__()
+        self.stdin: dict[str, bytes] = {}
+
+    async def exec_with_output(self, *args):
+        if args[:4] == ("sudo", "bash", "-c", "mktemp -d"):
+            self.scripts.append("mktemp -d")
+            return 0, "/tmp/tmp.Xq3\n", ""
+        return await super().exec_with_output(*args)
+
+    async def _exec_with_stdin(self, script, stdin):
+        self.stdin[script] = b"".join([piece async for piece in stdin])
+        return 0, "", ""
+
+
 @pytest.mark.asyncio
 async def test_an_image_with_no_tarball_is_pulled_after_logging_in_to_the_registry_the_store_holds(registry):
-    sandbox = _RecordingVmSandbox()
+    sandbox = _StdinVm()
 
     await sandbox.load_docker_images([_image(None, PRIVATE), _image(None, PUBLIC), _image(None, PRIVATE)])
 
-    login, *pulls = sandbox.scripts
-    assert login == "echo token | docker login --username user --password-stdin registry.example"
-    assert sorted(pulls) == sorted([f"docker pull {PRIVATE}", f"docker pull {PUBLIC}"])
+    *login, pull, other_pull = sandbox.scripts
+    assert login == [
+        "mktemp -d",
+        "docker login --username user --password-stdin registry.example < /tmp/tmp.Xq3/password",
+        "rm -rf /tmp/tmp.Xq3",
+    ]
+    assert sandbox.stdin == {"cat > /tmp/tmp.Xq3/password": b"token"}
+    assert sorted([pull, other_pull]) == sorted([f"docker pull {PRIVATE}", f"docker pull {PUBLIC}"])
+
+
+class _DroppingVm(_StdinVm):
+    """Its exec ends with no exit frame (-1) the first ``drops`` times, then exits ``then``."""
+
+    def __init__(self, drops: int, then: int = 0):
+        super().__init__()
+        self.exits = [-1] * drops + [then]
+
+    async def _exec_with_stdin(self, script, stdin):
+        await super()._exec_with_stdin(script, stdin)
+        return self.exits.pop(0), "", "closed"
+
+
+@pytest.mark.asyncio
+async def test_a_secret_file_is_written_again_after_an_exec_that_ended_with_no_exit(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", lambda seconds: _no_wait())
+    sandbox = _DroppingVm(drops=2)
+
+    await sandbox.write_secret_file(b"token", "/app/docker-compose.yml", max_retries=2)
+
+    assert sandbox.stdin == {"cat > /app/docker-compose.yml": b"token"} and sandbox.exits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drops, then, retries", [(0, 1, 2), (1, 0, 0)], ids=["script-failed", "no-retries"])
+async def test_a_secret_file_write_that_fails_otherwise_or_past_its_retries_is_raised(monkeypatch, drops, then, retries):
+    monkeypatch.setattr(asyncio, "sleep", lambda seconds: _no_wait())
+
+    with pytest.raises(RuntimeError, match="Writing /app/docker-compose.yml failed"):
+        await _DroppingVm(drops, then).write_secret_file(b"token", "/app/docker-compose.yml", max_retries=retries)
+
+
+async def _no_wait() -> None:
+    return None
+
+
+class _ExitingVm(_RecordingVmSandbox):
+    """Each of its scripts exits ``exit_code``."""
+
+    def __init__(self, exit_code: int):
+        super().__init__()
+        self.exit_code = exit_code
+
+    async def exec_with_output(self, *args):
+        await super().exec_with_output(*args)
+        return self.exit_code, "", "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code, error", [(1, RuntimeError), (-1, sandbox_module.ExecDroppedError)],
+                         ids=["failed", "dropped"])
+async def test_a_failed_script_is_told_apart_from_one_whose_exec_ended_with_no_exit(exit_code, error):
+    with pytest.raises(RuntimeError, match=rf"Script failed \(exit {exit_code}\)") as raised:
+        await _ExitingVm(exit_code).exec_script("true")
+
+    assert type(raised.value) is error
+
+
+class _FileApiVm(_RecordingVmSandbox):
+    """Writes VM files through its own API, as sail_vm, daytona, tensorlake and vercel do."""
+
+    def __init__(self):
+        super().__init__()
+        self.written: dict[str, bytes] = {}
+
+    async def _write_bytes_to_vm_path(self, data, vm_path):
+        self.written[vm_path] = data
+
+
+@pytest.mark.asyncio
+async def test_a_secret_goes_through_the_file_api_of_a_sandbox_that_takes_no_stdin():
+    sandbox = _FileApiVm()
+
+    await sandbox.write_secret_file(b"token", "/tmp/tmp.Xq3/password")
+
+    assert sandbox.written == {"/tmp/tmp.Xq3/password": b"token"}
+    assert not any("token" in script for script in sandbox.scripts)
 
 
 @pytest.mark.asyncio
@@ -177,7 +291,7 @@ async def test_tarballs_are_loaded_and_the_rest_pulled(signing_store, registry):
     await sandbox.load_docker_images([_image(None, PUBLIC), _image("s3://bucket/a.tar.gz", "a:1")])
 
     load, pull = sandbox.scripts
-    assert '"https://signed/a.tar.gz"' in load and PUBLIC not in load
+    assert " https://signed/a.tar.gz " in load and PUBLIC not in load
     assert pull == f"docker pull {PUBLIC}"
 
 
@@ -334,6 +448,17 @@ def _published() -> DockerImageArtifact:
                                source_digest="sha256:" + "6" * 64)
 
 
+_PRIVATE = "registry.example/team/items:src-" + "1" * 64
+
+
+def _private() -> DockerImageArtifact:
+    """A bundle's image as ``bundle register`` writes it: pushed to the store's own registry, by its digest, with its
+    build context beside it."""
+    return DockerImageArtifact(id="items", version=1, description="d", image_name=_PRIVATE, image_digest=_GATEWAY_DIGEST,
+                               build_context_object_url="s3://bucket/items/build-context.tar.gz",
+                               dockerfile_path="Dockerfile", source_digest="sha256:" + "1" * 64)
+
+
 class _PinnedPullFailsVm(_RecordingVmSandbox):
     """Fails the first ``fails`` pulls by digest with ``error``, and every build when ``build_fails``."""
 
@@ -364,6 +489,47 @@ async def test_a_published_image_is_pulled_by_its_digest_and_tagged_with_the_nam
 
     assert sandbox.scripts == [f"docker pull {PUBLIC}", f"docker pull {_PINNED}", f"docker tag {_PINNED} {_GATEWAY}"]
 
+
+@pytest.mark.asyncio
+async def test_an_image_in_a_registry_the_store_holds_is_pulled_by_its_digest_after_logging_in_to_it(registry):
+    """A bundle's image, registered by its digest in a private image store, pulls rather than being rebuilt on the VM;
+    the published one beside it, on a registry the store holds nothing for, logs in nowhere."""
+    sandbox = _StdinVm()
+    pinned = f"{_PRIVATE}@{_GATEWAY_DIGEST}"
+
+    await sandbox.load_docker_images([_private(), _published()])
+
+    assert sandbox.scripts[:3] == [
+        "mktemp -d",
+        "docker login --username user --password-stdin registry.example < /tmp/tmp.Xq3/password",
+        "rm -rf /tmp/tmp.Xq3",
+    ]
+    assert sorted(sandbox.scripts[3:]) == sorted([f"docker pull {pinned}", f"docker tag {pinned} {_PRIVATE}",
+                                                  f"docker pull {_PINNED}", f"docker tag {_PINNED} {_GATEWAY}"])
+
+
+class _RefusingRegistry(_Registry):
+    """Holds credentials for registry.example, which can't be minted."""
+
+    def auth(self, ref):
+        if ref.startswith("registry.example/"):
+            raise RuntimeError("the registry's credentials couldn't be minted")
+        return None
+
+
+@pytest.mark.asyncio
+async def test_an_image_whose_registry_cant_be_logged_in_to_is_built_from_its_build_context(signing_store):
+    """A pull by digest that fails falls back to building the image, so a login that fails does too, rather than
+    failing the deploy; the published image beside it is pulled as before."""
+    get_config().set_image_store(_RefusingRegistry())
+    sandbox = _RecordingVmSandbox()
+
+    await sandbox.load_docker_images([_private(), _published()])
+
+    assert not any(script.startswith(f"docker pull {_PRIVATE}") for script in sandbox.scripts)
+    assert any(f"docker build --platform linux/amd64 -f Dockerfile -t {_PRIVATE} ." in script
+               for script in sandbox.scripts)
+    assert f"docker pull {_PINNED}" in sandbox.scripts and f"docker tag {_PINNED} {_GATEWAY}" in sandbox.scripts
 
 @pytest.mark.asyncio
 async def test_a_published_image_the_vm_cant_pull_is_built_from_its_build_context_under_its_name(signing_store,
@@ -469,7 +635,7 @@ async def test_write_file_from_text_large_chunks_reconstruct_exactly():
     # The reconstructed base64 must equal the original, byte-for-byte.
     assert _b64_from_chunk_scripts(sandbox.scripts, b64_path) == expected_b64
     # And it's decoded into the real path before the docker cp.
-    assert any(f"base64 -d {b64_path} > " in s for s in sandbox.scripts)
+    assert any(f"base64 -d < {b64_path} > " in s for s in sandbox.scripts)
 
 
 class _CleanupFailingSandbox(VmSandbox):
@@ -704,6 +870,22 @@ async def test_a_load_bounds_how_many_signs_run_at_once():
 
 
 @pytest.mark.asyncio
+async def test_a_file_written_on_the_host_in_chunks_decodes_with_this_machines_own_base64(tmp_path):
+    """The scripts a chunked write runs, run here: a local sandbox's host is this machine, whose base64 may be macOS's,
+    which takes no file argument."""
+    sandbox = _ScriptRecorder()
+    data = bytes(range(256)) * 1024
+    target = tmp_path / "input.bin"
+    await sandbox.write_host_file(data, str(target))
+
+    for script in sandbox.scripts:
+        ran = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        assert ran.returncode == 0, (script[:80], ran.stderr)
+
+    assert target.read_bytes() == data and not (tmp_path / "input.bin.b64").exists()
+
+
+@pytest.mark.asyncio
 async def test_write_host_file_writes_on_the_host_in_bounded_chunks():
     import base64
 
@@ -715,7 +897,7 @@ async def test_write_host_file_writes_on_the_host_in_bounded_chunks():
     assert not any("docker" in s for s in sandbox.scripts)
     b64_path = "/tmp/agentenv_run_code/input.json.b64"
     assert _b64_from_chunk_scripts(sandbox.scripts, b64_path) == base64.b64encode(data).decode()
-    assert sandbox.scripts[-1] == f"base64 -d {b64_path} > /tmp/agentenv_run_code/input.json && rm -f {b64_path}"
+    assert sandbox.scripts[-1] == f"base64 -d < {b64_path} > /tmp/agentenv_run_code/input.json && rm -f {b64_path}"
 
 
 class _ArgsRecorder(VmSandbox):
@@ -972,7 +1154,7 @@ async def test_tarballs_are_loaded_registry_images_pulled_and_contexts_built(sig
     await sandbox.load_docker_images([_image("s3://bucket/a.tar.gz", "a:1"), _image(None, PUBLIC),
                                       _context_image("c", "sha256:" + "3" * 64)])
 
-    assert '"https://signed/a.tar.gz"' in sandbox.scripts[0]
+    assert " https://signed/a.tar.gz " in sandbox.scripts[0]
     assert sandbox.scripts[1] == f"docker pull {PUBLIC}"
     assert not any("local/c-0123456789ab" in script for script in sandbox.scripts if script.startswith("docker pull"))
     assert sandbox.scripts[-2].endswith("-t local/c-0123456789ab:v1 .")
@@ -997,7 +1179,7 @@ async def test_a_vm_installs_the_trust_dir_in_its_container_through_itself_and_c
 
 @pytest.mark.asyncio
 async def test_start_trusting_a_container_on_a_vm_never_runs_docker_on_this_machine(tmp_path, monkeypatch):
-    import agent_env.providers.sandbox_providers.local_sandbox as ls
+    import agent_env.providers.sandbox_providers.local_docker.provider as ls
 
     monkeypatch.setattr(ls, "_copy_into_container", lambda *args: pytest.fail("docker cp ran on this machine"))
     (tmp_path / "ca.pem").write_bytes(b"ca")

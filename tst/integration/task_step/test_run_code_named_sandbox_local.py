@@ -31,6 +31,7 @@ from agent_env.task_step.task_steps.collect_artifacts import CollectArtifactsTas
 from agent_env.task_step.task_steps.deploy_sandbox import DeploySandboxTaskStep
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.run_code import RunCodeTaskStep
+from tst.integration.utils.registry import REGISTRY_IMAGE
 
 pytestmark = pytest.mark.integration
 
@@ -151,7 +152,7 @@ def _free_port() -> int:
 def local_registry(local_backends):
     port = _free_port()
     name = f"run-code-registry-{uuid.uuid4().hex[:8]}"
-    started = _docker("run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:5000", "registry:2")
+    started = _docker("run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:5000", REGISTRY_IMAGE)
     assert started.returncode == 0, started.stderr
     host = f"localhost:{port}"
     deadline = time.time() + 45
@@ -186,7 +187,7 @@ async def test_a_script_builds_in_a_named_container_sandbox_and_its_output_round
     with tempfile.TemporaryDirectory() as d:
         # A non-root image user: the steps write as root, so collect has to read as root too.
         (Path(d) / "Dockerfile").write_text(
-            f'FROM python:3.12-slim\nUSER nobody\nCMD ["python", "-m", "http.server", "{port}"]\n'
+            f'FROM mirror.gcr.io/library/python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf\nUSER nobody\nCMD ["python", "-m", "http.server", "{port}"]\n'
         )
         built = _docker("build", "-t", f"run-code-box-{suffix}", d)
         assert built.returncode == 0, built.stderr

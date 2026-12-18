@@ -25,7 +25,7 @@ from agent_env.plugins._bundles import ALIASES_FILE
 from agent_env.entity.refs import EntityKind
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.store.routing import namespace_routing
-from tst.unit.bundle._support import RefusingStore, layout, local_builds
+from tst.unit.bundle._support import RefusingStore, layout, local_builds, store_agent
 
 ROOT = "@local/~/triage"
 KIT = "@local/demo-dist/kit"
@@ -383,13 +383,6 @@ def test_a_run_locks_the_entities_it_pulls_in_as_it_does_its_own(bundle_dir, tmp
 ALIASED = {ALIASES_FILE: '[agents]\nsolver = ["solver-x"]\n'}
 
 
-def _store_agent(agent_id):
-    with namespace_routing():
-        image = get_artifact_store().put_document(DockerImageArtifact(
-            id=f"{agent_id}-image", description="d", image_name="ghcr.io/acme/agent:1", tar_gz_s3_url="s3://b/x.tar.gz"))
-        return A2AAgent.put(id=agent_id, docker_image_artifact=image)
-
-
 def _step(plan, step_id="agent"):
     task = next(write for write in plan.writes if write.kind is BundleKind.TASK)
     return next(step for step in task.source.config if step["id"] == step_id)
@@ -427,6 +420,15 @@ def test_an_env_named_by_an_installed_alias_is_pulled_in_and_the_task_names_it_b
     assert plan.alias_uses[EntityKind.AGENT] == {} and plan.store_refs == ()
 
 
+def test_a_context_fact_naming_an_env_by_an_installed_alias_names_the_env_the_alias_names(bundle_dir, tmp_path):
+    facts = {"wf-1": "env_trigger_state.crm-x.statuses.wf-1", "verdict": "verifications.env.score"}
+    judge = {**JUDGE, "id": "judge", "context_facts_for_judge": facts}
+
+    plan = _plan(_task(bundle_dir, [*CRM_STEPS, judge]), _kit(tmp_path, ENV_ALIASED))
+
+    assert _step(plan, "judge")["context_facts_for_judge"] == {**facts, "wf-1": f"env_trigger_state[{CRM}].statuses.wf-1"}
+
+
 def test_the_stores_env_of_an_alias_id_shadows_the_alias(bundle_dir, tmp_path):
     kit = _kit(tmp_path, ENV_ALIASED)
     with namespace_routing():
@@ -442,15 +444,15 @@ def test_the_stores_env_of_an_alias_id_shadows_the_alias(bundle_dir, tmp_path):
 
 
 
-def test_an_env_definition_naming_an_env_alias_is_refused_saying_to_name_the_env_by_its_id(bundle_dir, tmp_path):
-    """An env alias names an env in a task's steps; a MultiEnv's servers name theirs by id."""
+def test_an_env_definition_naming_an_env_alias_is_pointed_at_the_env_it_names_pulled_in(bundle_dir, tmp_path):
     kit = _kit(tmp_path, ENV_ALIASED)
 
-    problems = _problems(_task(bundle_dir, [{"id": "env", "type": "deploy_env", "env_id": "suite"}],
-                               {"envs/suite/env.toml": 'type = "multi"\nmcp_server_envs = ["crm-x"]\n'}), kit)
+    plan = _plan(_task(bundle_dir, [{"id": "env", "type": "deploy_env", "env_id": "suite"}],
+                       {"envs/suite/env.toml": 'type = "multi"\nmcp_server_envs = ["crm-x"]\n'}), kit)
 
-    assert any(f"'crm-x' is an alias of {CRM}, which comes with demo-dist's kit bundle, and an env alias names an env only "
-               "in a task's steps; name the env by its id" in problem for problem in problems), problems
+    suite = next(write for write in plan.writes if write.id.endswith("/suite"))
+    assert (BundleKind.ENV, CRM) in _writes(plan) and suite.source.config["mcp_server_envs"] == [CRM]
+    assert plan.alias_uses[EntityKind.ENV]["crm-x"].target_id == CRM and plan.store_refs == ()
 
 ARTIFACT_ALIASED = {"artifacts/notes/notes.txt": "a note\n", "artifacts/img/Dockerfile": "FROM scratch\n",
                     ALIASES_FILE: '[artifacts]\nnotes = ["notes-x"]\nimg = ["img-x"]\n'}
@@ -470,21 +472,35 @@ def test_an_artifact_named_by_an_installed_alias_is_pulled_in_and_the_task_names
     assert plan.alias_uses[EntityKind.ENV] == {} and plan.store_refs == ()
 
 
-def test_an_env_definition_naming_an_artifact_alias_is_refused_saying_to_name_the_artifact_by_its_id(bundle_dir,
+def test_an_env_definition_naming_an_artifact_alias_is_pointed_at_the_artifact_it_names_pulled_in(bundle_dir,
                                                                                                     tmp_path):
     kit = _kit(tmp_path, ARTIFACT_ALIASED)
 
-    problems = _problems(_task(bundle_dir, [{"id": "env", "type": "deploy_env", "env_id": "crm"}],
-                               {"envs/crm/env.toml": 'environment_name = "crm"\nimage = "img-x"\n'}), kit)
+    plan = _plan(_task(bundle_dir, [{"id": "env", "type": "deploy_env", "env_id": "crm"}],
+                       {"envs/crm/env.toml": 'environment_name = "crm"\nimage = { artifact = "img-x" }\n'}), kit)
 
-    assert any(f"'img-x' is an alias of {KIT}/img, which comes with demo-dist's kit bundle, and an artifact alias names "
-               "an artifact only in a task's steps; name the artifact by its id" in problem for problem in problems), problems
+    crm = next(write for write in plan.writes if write.kind is BundleKind.ENV)
+    assert (BundleKind.ARTIFACT, f"{KIT}/img") in _writes(plan) and crm.source.config["image"] == {"artifact": f"{KIT}/img"}
+    assert plan.alias_uses[EntityKind.ARTIFACT]["img-x"].target_id == f"{KIT}/img"
+
+
+def test_an_installed_bundles_env_naming_another_bundles_alias_is_pointed_at_it_when_pulled_in(bundle_dir, tmp_path):
+    images = _installed(tmp_path / "site" / "images", {"artifacts/img/Dockerfile": "FROM scratch\n",
+                                                        ALIASES_FILE: '[artifacts]\nimg = ["img-x"]\n'},
+                        dist="demo-images", name="images")
+    kit = _kit(tmp_path, {"envs/crm/env.toml": 'environment_name = "crm"\nimage = "img-x"\n'})
+
+    plan = _plan(_task(bundle_dir, [{"id": "env", "type": "deploy_env", "env_id": f"{KIT}/crm"}]), kit, images)
+
+    crm = next(write for write in plan.writes if write.kind is BundleKind.ENV)
+    assert (crm.id, crm.source.config["image"]) == (f"{KIT}/crm", "@local/demo-images/images/img")
+    assert (BundleKind.ARTIFACT, "@local/demo-images/images/img") in _writes(plan)
 
 
 def test_the_stores_agent_of_an_alias_id_shadows_the_alias(bundle_dir, tmp_path):
     """Someone's own agent of that id is the one they mean."""
     kit = _kit(tmp_path, ALIASED)
-    _store_agent("solver-x")
+    store_agent("solver-x")
 
     plan = _plan(_task(bundle_dir, [{"id": "agent", "type": "deploy_agent", "a2a_agent_id": "solver-x"}]), kit)
 
@@ -527,7 +543,7 @@ def test_an_alias_takes_no_pin(bundle_dir, tmp_path):
 
 def test_a_pinned_reference_to_the_stores_agent_of_an_alias_id_names_that_agent(bundle_dir, tmp_path):
     kit = _kit(tmp_path, ALIASED)
-    _store_agent("solver-x")
+    store_agent("solver-x")
 
     plan = _plan(_task(bundle_dir, [{"id": "agent", "type": "deploy_agent", "a2a_agent_id": "solver-x",
                                      "a2a_agent_version": 1}]), kit)
@@ -554,7 +570,7 @@ def test_the_stores_agent_of_a_refused_alias_id_is_the_one_it_names(bundle_dir, 
     other = _installed(tmp_path / "site2" / "tools", {"agents/helper/Dockerfile": "FROM scratch\n",
                                                       ALIASES_FILE: '[agents]\nhelper = ["solver-x"]\n'},
                        dist="zeta-tools", name="tools")
-    _store_agent("solver-x")
+    store_agent("solver-x")
 
     plan = _plan(_task(bundle_dir, [{"id": "agent", "type": "deploy_agent", "a2a_agent_id": "solver-x"}]), kit, other)
 
@@ -625,7 +641,7 @@ def test_a_dry_run_says_which_agent_an_alias_names_and_preflights_an_aliased_def
 
 def test_a_dry_run_says_when_the_store_shadows_an_alias(bundle_dir, tmp_path, monkeypatch):
     kit = _kit(tmp_path, ALIASED)
-    _store_agent("solver-x")
+    store_agent("solver-x")
     monkeypatch.setattr(run_module, "installed_bundles", lambda: (kit,))
     monkeypatch.setattr(preflight_module, "docker_unreachable", lambda: None)
     _task(bundle_dir, [{"id": "agent", "type": "deploy_agent", "a2a_agent_id": "solver-x"}])

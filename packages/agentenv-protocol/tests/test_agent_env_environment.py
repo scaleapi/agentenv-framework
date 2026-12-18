@@ -20,6 +20,7 @@ from starlette.routing import Route
 
 from agentenv_protocol import (
     HIDDEN_BY_DEFAULT_META_KEY,
+    SKILL_EXTENSION_URI,
     AgentEnvEnvironment,
     AgentEnvFastMCPApplication,
     AgentEnvStarletteApplication,
@@ -30,8 +31,10 @@ from agentenv_protocol import (
     EnvironmentInterface,
     EnvironmentTool,
     add_data,
+    agent_skill,
     create_fastmcp_app,
     environment_card,
+    mcp_port,
     extension,
     get_data,
     reset_data,
@@ -142,6 +145,57 @@ async def test_add_invalid_params_returns_error():
 
         r = await client.post("/agentenv", json=_rpc("data/add", {"parts": [{"kind": "bogus"}]}))
         assert r.json()["error"]["code"] == -32602
+
+        r = await client.post("/agentenv", json=_rpc("data/get", {"paths": ["items"]}))
+        assert r.json()["error"]["code"] == -32602 and "takes no paths" in r.json()["error"]["data"]["detail"]
+
+
+class _PathsHandler:
+    @get_data
+    async def _export(self, paths):
+        return [{"kind": "data", "data": {"paths": paths}}]
+
+
+@pytest.mark.asyncio
+async def test_a_get_hook_that_takes_paths_gets_none_when_the_call_names_none():
+    async with _client(_PathsHandler) as client:
+        named = await client.post("/agentenv", json=_rpc("data/get", {"paths": ["a"]}))
+        unnamed = await client.post("/agentenv", json=_rpc("data/get"))
+    assert named.json()["result"]["parts"][0]["data"] == {"paths": ["a"]}
+    assert unnamed.json()["result"]["parts"][0]["data"] == {"paths": None}
+
+
+class _SkillHandler:
+    @agent_skill
+    def _guide(self):
+        return "How to use the shop's API.", "# The shop\n\nOrders are placed with `place_order`.\n"
+
+
+@pytest.mark.asyncio
+async def test_an_env_serves_its_skill_under_the_name_its_asked_for_and_refuses_one_that_isnt_a_skill_name():
+    async with _client(_SkillHandler) as client:
+        card = (await client.get("/.well-known/agent-env.json")).json()
+        answer = (await client.get("/agentenv/ext/skill/get", params={"name": "shop"})).json()
+        refused = await client.get("/agentenv/ext/skill/get", params={"name": "The Shop"})
+    extensions = {e["uri"]: e for e in card["capabilities"]["extensions"]}
+    assert extensions[SKILL_EXTENSION_URI]["params"]["methods"]["get"]["method"] == "GET"
+    assert answer == {"name": "shop", "description": "How to use the shop's API.", "skill_md":
+                      '---\nname: shop\ndescription: "How to use the shop\'s API."\n---\n\n# The shop\n\n'
+                      "Orders are placed with `place_order`.\n"}
+    assert refused.status_code == 400 and "lowercase letters, digits and single hyphens" in refused.text
+
+
+class _SkillWithFilesHandler:
+    @agent_skill
+    async def _guide(self):
+        return "Drive the desktop.", "# Desktop\n\nSee LINUX.md.\n", {"LINUX.md": "# Linux\n"}
+
+
+@pytest.mark.asyncio
+async def test_a_skill_with_other_files_serves_them_beside_its_skill_md():
+    async with _client(_SkillWithFilesHandler) as client:
+        answer = (await client.get("/agentenv/ext/skill/get", params={"name": "desktop"})).json()
+    assert answer["files"] == {"LINUX.md": "# Linux\n"} and answer["skill_md"].endswith("# Desktop\n\nSee LINUX.md.\n")
 
 
 @pytest.mark.asyncio
@@ -1137,6 +1191,15 @@ def test_environment_card_config_inherited_by_subclass(monkeypatch):
 
     app = _Child().mount(_FakeServableMCP())
     assert "items_add_item" in app.tools
+
+
+def test_an_app_serves_on_the_port_mcp_port_names_else_18765(monkeypatch):
+    monkeypatch.delenv("MCP_PORT", raising=False)
+    default = (mcp_port(), create_fastmcp_app(_ToolHandler(), card=EnvironmentCard(name="items")).settings.port)
+    monkeypatch.setenv("MCP_PORT", "40123")
+    named = (mcp_port(), create_fastmcp_app(_ToolHandler(), card=EnvironmentCard(name="items")).settings.port)
+
+    assert default == (18765, 18765) and named == (40123, 40123)
 
 
 def test_create_fastmcp_app_without_mcp_raises_install_hint(monkeypatch):

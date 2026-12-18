@@ -18,12 +18,12 @@ import uuid
 import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, AsyncIterator, Callable, ClassVar, Iterable, Optional
 
 from agent_env.config import get_config
-from agent_env.store.image_store.oci_registry_credentials import registry_host_from_ref
+from agent_env.store.image_store.oci_registry_credentials import RegistryAuth, registry_host_from_ref
 from agent_env.utils.docker.build import DEFAULT_BUILD_PLATFORM
 from agent_env.utils.paths import validate_relative_filename
 
@@ -84,6 +84,10 @@ class NetworkPolicyUnsupportedError(NotImplementedError):
     """A backend was asked to enforce a policy it cannot."""
 
 
+class ExecDroppedError(RuntimeError):
+    """A script whose exec ended with no exit code (-1), so it may or may not have run."""
+
+
 class NetworkMode(str, Enum):
     ALLOW_ALL = "allow_all"
     ALLOWLIST = "allowlist"
@@ -113,6 +117,11 @@ class NetworkPolicy:
     @property
     def restricts_egress(self) -> bool:
         return self.mode is not NetworkMode.ALLOW_ALL
+
+    @property
+    def closed(self) -> bool:
+        """An allowlist of nothing: no egress at all."""
+        return self.mode is NetworkMode.ALLOWLIST and not self.allow_hosts and not self.allow_cidrs
 
     def with_hosts(self, hosts: Iterable[str]) -> "NetworkPolicy":
         """Copy with ``hosts`` unioned in; a no-op for ALLOW_ALL, which needs no list."""
@@ -145,6 +154,30 @@ class NetworkPolicy:
         )
 
 
+class ImageSource(StrEnum):
+    """Where agent-env read an image's digest, each a different kind of id: ``docker``, the id a Docker daemon with its
+    classic image store gives the image a container runs, its config's digest; ``docker-containerd``, the id a daemon
+    with the containerd image store gives it, its manifest's or index's digest; ``pinned``, the registry digest the
+    reference it ran by names. A container provider that booted it names its own source, its ``type``."""
+
+    DOCKER = "docker"
+    DOCKER_CONTAINERD = "docker-containerd"
+    PINNED = "pinned"
+
+
+@dataclass(frozen=True)
+class RanImage:
+    """An image a container ran: the ``reference`` it ran by, its ``digest`` and that digest's ``source``, an
+    ``ImageSource`` or the type of the provider that booted it, two digests comparing only from the same source; None
+    both when nothing names one, as for a tag a provider runs by its name alone. Its ``identity`` is what the image is
+    whichever build of it ran, when the deploy took it from an artifact (``DockerImageArtifact.image_identity``)."""
+
+    reference: str
+    digest: Optional[str] = None
+    source: Optional[str] = None
+    identity: Optional[str] = None
+
+
 class Sandbox(ABC):
     """Universal sandbox contract — anything that can host a process and expose ports."""
 
@@ -168,6 +201,15 @@ class Sandbox(ABC):
     platform: str | None = DEFAULT_BUILD_PLATFORM
     # The host other containers on its provider's private network reach it at, ready for a URL; None when it's on none.
     private_host: str | None = None
+    # The image a container-only provider booted this sandbox from, as it ran it, set as it creates it; None when it
+    # doesn't say, and on a sandbox ``get_sandbox`` reattaches, which doesn't restore it.
+    booted_image: RanImage | None = None
+
+    @property
+    def walls_verified(self) -> bool:
+        """Whether the framework itself set up and tested the walls between slots on this sandbox, so stacks of
+        different runs may share it. False for every sandbox today: nothing sets up those walls yet."""
+        return False
 
     def url_from_sandbox(self, url: str) -> str:
         """``url``, of a service this process reaches, as this sandbox reaches it."""
@@ -205,6 +247,16 @@ class Sandbox(ABC):
     @abstractmethod
     async def terminate(self) -> None:
         """Terminate the sandbox."""
+
+    async def exit_status(self) -> Optional[int]:
+        """The exit status of the process the sandbox was made to run, a computer's container or the launcher booting
+        its disk, once that has exited; None while it runs, or when its provider can't tell, as by default."""
+        return None
+
+    async def output_tail(self, lines: int) -> list[str]:
+        """The last ``lines`` lines that process wrote, a disk's console among them; none when its provider can't read
+        them, as by default."""
+        return []
 
     async def exec(self, *command: str) -> Any:
         """Execute a command in the sandbox. Returns a ContainerProcess-like object with stdout, stderr, wait()."""
@@ -259,7 +311,8 @@ class VmSandbox(Sandbox):
             if exit_code == 0:
                 return stdout
             if exit_code != -1 or attempt == max_retries:
-                raise RuntimeError(f"Script failed (exit {exit_code}):\nstdout: {stdout[-1500:]}\nstderr: {stderr[-1500:]}")
+                raise (ExecDroppedError if exit_code == -1 else RuntimeError)(
+                    f"Script failed (exit {exit_code}):\nstdout: {stdout[-1500:]}\nstderr: {stderr[-1500:]}")
             backoff = 2 ** attempt
             logger.warning(
                 f"exec_script exit -1 (transient server error), retrying in {backoff}s "
@@ -345,11 +398,19 @@ class VmSandbox(Sandbox):
             raise RuntimeError(f"Couldn't pull {why}. {e}") from e
 
     async def pull_published(self, artifacts: list) -> list[tuple[Any, str]]:
-        """Pull each image by its digest, concurrently, and tag it with its ``image_name``, which its containers start
-        from; return each the VM couldn't pull, with why, for it to build from its build context instead."""
+        """Pull each image by its digest, concurrently, after logging in to each registry the image store holds
+        credentials for, as ``pull_images`` does, and tag it with its ``image_name``, which its containers start from;
+        return each the VM couldn't pull, with why, for it to build from its build context instead. An image of a
+        registry the VM couldn't log in to isn't pulled, and is returned with why."""
+        refused = await self._log_in([artifact.pinned_name for artifact in artifacts], tolerate=True)
+        unpulled = [(artifact, refused[host]) for artifact in artifacts
+                    if (host := registry_host_from_ref(artifact.pinned_name)) in refused]
+        for artifact, reason in unpulled:
+            logger.warning("Couldn't pull %s on %s, so it's built from its build context: %s", artifact.pinned_name,
+                           self.sandbox_id, reason)
+        artifacts = [artifact for artifact in artifacts if registry_host_from_ref(artifact.pinned_name) not in refused]
         results = await asyncio.gather(*(_pull_published(self, artifact) for artifact in artifacts),
                                        return_exceptions=True)
-        unpulled = []
         for artifact, result in zip(artifacts, results, strict=True):
             if isinstance(result, RuntimeError):
                 reason = _last_output_line(str(result))
@@ -422,15 +483,7 @@ class VmSandbox(Sandbox):
         the failure back; the command a cancelled exec started keeps running on the VM until it ends or the VM does. A
         network policy restricting egress isn't widened for them: it must allow the registries itself."""
         image_names = list(dict.fromkeys(image_names))
-        store = get_config().get_image_store()
-        one_per_registry = {registry_host_from_ref(image_name): image_name for image_name in reversed(image_names)}
-        for image_name in one_per_registry.values():
-            auth = await asyncio.to_thread(store.auth, image_name)
-            if auth is not None:
-                await self.exec_script(
-                    f"echo {shlex.quote(auth.password)} | docker login "
-                    f"--username {shlex.quote(auth.username)} --password-stdin {shlex.quote(auth.registry)}"
-                )
+        await self._log_in(image_names)
         pulls = [asyncio.ensure_future(_pull(self, image_name)) for image_name in image_names]
         try:
             await asyncio.gather(*pulls)
@@ -439,6 +492,25 @@ class VmSandbox(Sandbox):
                 pull.cancel()
             await asyncio.gather(*pulls, return_exceptions=True)
             raise
+
+    async def _log_in(self, refs: list[str], *, tolerate: bool = False) -> dict[str, str]:
+        """``docker login`` to each registry of ``refs`` the image store holds credentials for, once per registry,
+        since minting a login can be a network round trip; a registry it holds none for, a public one, is left alone.
+        With ``tolerate``, each registry whose login failed is returned with why rather than raised, for a caller that
+        has another way to its images."""
+        store = get_config().get_image_store()
+        one_per_registry = {registry_host_from_ref(ref): ref for ref in reversed(refs)}
+        refused = {}
+        for host, ref in one_per_registry.items():
+            try:
+                auth = await asyncio.to_thread(store.auth, ref)
+                if auth is not None:
+                    await self.docker_login(auth)
+            except Exception as e:
+                if not tolerate:
+                    raise
+                refused[host] = f"logging in to {host} failed: {e}"
+        return refused
 
     @staticmethod
     async def _signed_image_urls(artifacts: list) -> list[str | None]:
@@ -471,7 +543,7 @@ class VmSandbox(Sandbox):
                 # Download to a file first (retry-safe with -o); a `curl | ... docker load`
                 # pipe can't be retried without corrupting the stream (curl won't rewind).
                 load_commands.append(
-                    f'(curl -fsSL {CURL_RETRY_FLAGS} "{signed}" -o {shlex.quote(tmp_tar)} '
+                    f"(curl -fsSL {CURL_RETRY_FLAGS} {shlex.quote(signed)} -o {shlex.quote(tmp_tar)} "
                     f"&& gunzip -c {shlex.quote(tmp_tar)} | docker load && rm -f {shlex.quote(tmp_tar)})"
                 )
             else:
@@ -587,12 +659,13 @@ class VmSandbox(Sandbox):
         if len(encoded) <= self._WFT_CHUNK_BYTES:
             await self.exec_script(f"base64 -d <<'ENDB64' > {shlex.quote(vm_path)}\n{encoded}\nENDB64")
             return
-        # Too big for one heredoc arg: append the (shell-safe) base64 in bounded chunks.
+        # Too big for one heredoc arg: append the (shell-safe) base64 in bounded chunks, then decode it from stdin,
+        # since macOS's base64, a local sandbox's host's there, takes no file argument.
         vm_b64 = f"{vm_path}.b64"
         await self.exec_script(f": > {shlex.quote(vm_b64)}")
         for i in range(0, len(encoded), self._WFT_CHUNK_BYTES):
             await self.exec_script(f"printf '%s' {shlex.quote(encoded[i:i + self._WFT_CHUNK_BYTES])} >> {shlex.quote(vm_b64)}")
-        await self.exec_script(f"base64 -d {shlex.quote(vm_b64)} > {shlex.quote(vm_path)} && rm -f {shlex.quote(vm_b64)}")
+        await self.exec_script(f"base64 -d < {shlex.quote(vm_b64)} > {shlex.quote(vm_path)} && rm -f {shlex.quote(vm_b64)}")
 
     async def write_host_file(self, data: bytes, vm_path: str) -> None:
         """Write bytes to vm_path on the VM host itself, not into the agent container."""
@@ -600,6 +673,49 @@ class VmSandbox(Sandbox):
         if parent:
             await self.exec_script(f"mkdir -p {shlex.quote(parent)}")
         await self._write_bytes_to_vm_path(data, vm_path)
+
+    async def docker_login(self, auth: RegistryAuth) -> None:
+        """Sign the VM host's Docker in to ``auth``'s registry, the password read from a secret file."""
+        async with self.secret_dir() as secrets:
+            await self.write_secret_file(auth.password.encode(), f"{secrets}/password")
+            await self.exec_script(
+                f"docker login --username {shlex.quote(auth.username)} --password-stdin {shlex.quote(auth.registry)} "
+                f"< {shlex.quote(f'{secrets}/password')}"
+            )
+
+    @contextlib.asynccontextmanager
+    async def secret_dir(self) -> AsyncIterator[str]:
+        """A directory on the VM host only its owner can open, under a name no one can guess, removed on the way out."""
+        path = (await self.exec_script("mktemp -d")).strip()
+        try:
+            yield path
+        finally:
+            try:
+                await self.exec_script(f"rm -rf {shlex.quote(path)}")
+            except Exception as e:
+                logger.warning(f"Removing {path} failed (ignored): {e}")
+
+    async def write_secret_file(self, data: bytes, vm_path: str, *, max_retries: int = 0) -> None:
+        """Write a secret to ``vm_path`` on the VM host: over the exec's stdin when this sandbox takes it, else through
+        ``write_host_file``, which keeps it off the command line only where the provider writes files through an API.
+        Either is written again after an exec that ended with no exit code, up to ``max_retries`` times."""
+        async def once() -> AsyncIterator[bytes]:
+            yield data
+
+        for attempt in range(max_retries + 1):
+            try:
+                exit_code, stdout, stderr = await self._exec_with_stdin(f"cat > {shlex.quote(vm_path)}", once())
+            except NotImplementedError:
+                try:
+                    await self.write_host_file(data, vm_path)
+                    return
+                except ExecDroppedError as dropped:
+                    exit_code, stdout, stderr = -1, "", str(dropped)
+            if exit_code == 0:
+                return
+            if exit_code != -1 or attempt == max_retries:
+                raise RuntimeError(f"Writing {vm_path} failed (exit {exit_code}): {(stderr or stdout)[-1500:]}")
+            await asyncio.sleep(2 ** attempt)
 
     async def write_file_from_text(self, content: str, destination_path: str, container: str | None = None) -> None:
         vm_path = self._staging_path("wft", destination_path)
@@ -752,7 +868,7 @@ async def upload_vm_file(sandbox: VmSandbox, vm_path: str, store: ObjectStore, o
     machine."""
     put_url = await asyncio.to_thread(store.signed_put_url, object_url)
     if put_url is not None:
-        await sandbox.exec_script(f'curl -fsSL -X PUT --upload-file {shlex.quote(vm_path)} "{put_url}"')
+        await sandbox.exec_script(f"curl -fsSL -X PUT --upload-file {shlex.quote(vm_path)} {shlex.quote(put_url)}")
         return
     with tempfile.TemporaryDirectory(prefix="agentenv-vm-file-") as directory:
         local_path = os.path.join(directory, posixpath.basename(vm_path))

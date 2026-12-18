@@ -92,6 +92,37 @@ def test_an_mcp_server_folder_is_written_over_the_image_built_from_it_named_by_i
     assert Env.get(f"{ROOT}/crm").docker_image_artifact.version == 2
 
 
+def test_an_mcp_server_folder_keeps_its_env_tomls_settings_as_references(bundle_dir, builds):
+    _bundle(bundle_dir, {**_mcp("crm"), "envs/crm/env.toml": 'secret_settings = ["CRM_API_KEY"]\n\n[settings]\n'
+                                                             'CRM_API_KEY = "secret:crm-api-key"\nCRM_PAGE_SIZE = 50\n'},
+            "crm")
+
+    _run(bundle_dir)
+
+    env = Env.get(f"{ROOT}/crm")
+    assert (env.settings, env.secret_settings) == (
+        {"CRM_API_KEY": "secret:crm-api-key", "CRM_PAGE_SIZE": 50}, ["CRM_API_KEY"])
+
+
+@pytest.mark.parametrize("files, problem", [
+    ({**_mcp("x"), "envs/x/env.toml": 'secret_settings = ["X_KEY"]\n\n[settings]\nX_KEY = "tk-m2p9wq"\n'},
+     "envs/x: env.toml: settings.X_KEY is a secret, so it's a secret:KEY or env:NAME reference with no ?default, "
+     "never its value"),
+    ({**_mcp("x"), "envs/x/env.toml": 'settings = "tk-m2p9wq"\n'},
+     "envs/x: env.toml: settings is a table of a setting's value by its name, not a str"),
+    ({**_mcp("x"), "envs/x/env.toml": 'secret_settings = "tk-m2p9wq"\n'},
+     "envs/x: env.toml: secret_settings is a list of the names of its secret settings"),
+], ids=["plain-secret", "settings-not-a-table", "secret-settings-not-a-list"])
+def test_an_mcp_server_env_toml_whose_settings_cant_be_handed_its_server_is_refused_without_their_values(
+        bundle_dir, files, problem):
+    _bundle(bundle_dir, files, "x")
+
+    problems = _problems(bundle_dir)
+
+    assert problem in problems and not any("m2p9wq" in each for each in problems)
+    assert not local_store().path.exists()
+
+
 def test_an_environment_name_in_env_toml_wins_over_the_card_and_a_dockerfile_elsewhere_names_where_to_look(
     bundle_dir, builds,
 ):
@@ -143,6 +174,28 @@ def test_a_website_builds_dockerfile_backend_and_dockerfile_frontend_and_takes_i
     assert [call["build"][0] for call in builds] == ["Dockerfile.backend", "Dockerfile.frontend"]
 
 
+def test_a_website_with_only_a_server_dockerfile_builds_one_image(bundle_dir, builds):
+    _bundle(bundle_dir, {"envs/mail/Dockerfile.backend": DOCKERFILE, "envs/mail/server.py": CARD.format("mail"),
+                         "envs/mail/env.toml": 'type = "website"\nhealth = "/healthz"\n'}, "mail")
+
+    _run(bundle_dir)
+    env = Env.get(f"{ROOT}/mail")
+
+    assert (env.server_docker_image_artifact.id, env.frontend_docker_image_artifact) == (f"{ROOT}/mail__backend_image", None)
+    assert env.health_path == "/healthz"
+    assert [call["build"][0] for call in builds] == ["Dockerfile.backend"]
+
+
+def test_a_website_keeps_how_long_its_env_toml_says_it_may_take_to_be_ready_and_its_shared_memory(bundle_dir, builds):
+    _bundle(bundle_dir, {"envs/gitlab/Dockerfile.backend": DOCKERFILE, "envs/gitlab/server.py": CARD.format("gitlab"),
+                         "envs/gitlab/env.toml": 'type = "website"\nready_timeout_s = 240\nshm_mb = 1024\n'}, "gitlab")
+
+    _run(bundle_dir)
+    env = Env.get(f"{ROOT}/gitlab")
+
+    assert (env.ready_timeout_s, env.shm_mb) == (240, 1024)
+
+
 def test_a_multi_names_bundle_and_store_envs_and_is_rewritten_when_a_child_is(bundle_dir, builds):
     with namespace_routing():
         MCPServerEnv.put(id="inbox", docker_image_artifact=_store_image("inbox-image"), environment_name="inbox")
@@ -185,17 +238,29 @@ def _website(name, toml=""):
      "to read it from; set it"),
     ({**_mcp("x"), "envs/x/env.toml": '[metadata]\nowner = "me"\n'},
      "envs/x: env.toml: unknown key 'metadata'; a mcp_server env takes image, environment_name, env_provider_type, "
-     "type and id"),
+     "settings, secret_settings, type and id"),
     ({**_mcp("x"), "envs/x/env.toml": 'environment_name = ""\n'}, "envs/x: env.toml: environment_name can't be empty"),
+    ({**_mcp("x"), "envs/x/env.toml": 'environment_name = "slack\\nCOMPOSE_EOF\\ntouch pwned"\n'},
+     "envs/x: env.toml: environment name 'slack\\nCOMPOSE_EOF\\ntouch pwned' must start with a letter or digit and "
+     "hold only letters, digits, '_', '.' and '-'"),
+    ({**_mcp("x"), "envs/x/env.toml": 'environment_name = "a b"\n'},
+     "envs/x: env.toml: environment name 'a b' must start with a letter or digit and hold only letters, digits, "
+     "'_', '.' and '-'"),
     ({**_mcp("x"), "envs/x/env.toml": 'environment_name = "gateway"\n'},
      "envs/x: env.toml: environment_name 'gateway' is one a gateway deploy names its own containers (db-mcp, gateway, "
-     "pgweb, servicedb, website-browser); choose another"),
+     "pgweb, servicedb); choose another"),
     (_website("x", 'env_provider_type = "server"\n'),
      "envs/x: env.toml: env_provider_type 'server' deploys one MCP server, not a website env"),
+    (_website("x", 'domains = ["Slack.com"]\n'),
+     "envs/x: env.toml: domains: 'Slack.com' must be lowercase, with no trailing dot"),
+    (_website("x", 'ready_timeout_s = -5\n'),
+     "envs/x: env.toml: ready_timeout_s is a number of seconds above 0, not -5"),
+    (_website("x", 'shm_mb = "1g"\n'),
+     "envs/x: env.toml: shm_mb is 1 to 65536 MiB, not '1g'"),
     ({**_mcp("x"), "envs/x/env.toml": 'image = { dockerfile = "Dockerfile", build_args = { A = "1" } }\n'},
      "envs/x: image: an image built from this folder takes only dockerfile, not build_args"),
     ({"envs/x/env.toml": 'type = "multi"\nname = "suite"\n'},
-     "envs/x: env.toml: a multi env needs at least one env in mcp_server_envs or website_envs"),
+     "envs/x: env.toml: a multi env needs at least one env in mcp_server_envs, website_envs or computer_envs"),
     ({**_mcp("crm"), "envs/x/env.toml": 'type = "multi"\nmcp_server_envs = ["crm"]\nname = "my suite"\n'},
      "envs/x: env.toml: name must be non-empty with no whitespace, not 'my suite'"),
     ({**_website("shop"), "envs/x/env.toml": 'type = "multi"\nmcp_server_envs = ["shop"]\n'},
@@ -207,15 +272,21 @@ def _website(name, toml=""):
       "envs/x/env.toml": 'type = "multi"\nmcp_server_envs = ["a"]\nwebsite_envs = ["shop"]\n'},
      "envs/x: website_envs[0]: environment_name 'shop' names the container 'shop-website-backend', as "
      "mcp_server_envs[0]'s does; each env of a multi needs its own"),
+    ({**_website("a", 'domains = ["shop.test"]\n'), **_website("b", 'domains = ["shop.test", "b.test"]\n'),
+      "envs/x/env.toml": 'type = "multi"\nwebsite_envs = ["a", "b"]\n'},
+     "envs/x: website_envs: names claimed twice: 'shop.test' (website_envs[1]) overlaps 'shop.test' (website_envs[0]); "
+     "each site of a multi needs names of its own"),
     ({"envs/x/env.toml": 'type = "gateway_server"\n'},
      "envs/x: a gateway_server env isn't written from a bundle: config names the one every deploy uses "
      "(default_gateway_env_id), and a run builds it when it's missing"),
     ({"envs/x/env.toml": 'type = "service_db"\n'},
      "envs/x: a service_db env isn't written from a bundle: config names the one every deploy uses "
      "(default_service_db_env_id), and a run builds it when it's missing"),
-], ids=["no-card", "several-cards", "store-image-unnamed", "metadata", "empty-name", "reserved-name",
-        "website-on-server", "build-args", "multi-without-envs", "multi-name", "multi-wrong-child", "multi-same-names",
-        "multi-same-container",
+], ids=["no-card", "several-cards", "store-image-unnamed", "metadata", "empty-name", "name-escapes-its-line",
+        "name-with-a-space", "reserved-name",
+        "website-on-server", "website-bad-domain", "website-bad-ready-timeout", "website-bad-shm",
+        "build-args", "multi-without-envs", "multi-name", "multi-wrong-child", "multi-same-names",
+        "multi-same-container", "multi-same-domain",
         "gateway", "service-db"])
 def test_an_env_toml_that_cant_be_written_is_refused_before_any_write(bundle_dir, files, problem):
     _store_image("base")
@@ -223,6 +294,15 @@ def test_an_env_toml_that_cant_be_written_is_refused_before_any_write(bundle_dir
 
     assert problem in _problems(bundle_dir)
     assert not local_store().path.exists()
+
+
+def test_a_website_env_toml_whose_settings_arent_a_table_is_refused_without_their_value(bundle_dir):
+    _bundle(bundle_dir, _website("x", 'settings = "tk-m2p9wq"\n'), "x")
+
+    problems = _problems(bundle_dir)
+
+    assert "envs/x: env.toml: settings is a table of a setting's value by its name, not a str" in problems
+    assert not any("m2p9wq" in each for each in problems)
 
 
 def test_an_unknown_env_provider_type_is_refused_naming_the_known_ones(bundle_dir):

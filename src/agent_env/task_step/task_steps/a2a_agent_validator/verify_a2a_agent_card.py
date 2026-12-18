@@ -7,7 +7,7 @@ from typing import ClassVar, Optional
 
 from agent_env.task_step.context import TaskStepContext
 from agent_env.entity.refs import EntityRef
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +17,7 @@ OPTIONAL_CARD_FIELDS = ["authentication", "provider", "documentationUrl"]
 
 class VerifyA2AAgentCardStep(TaskStep):
     type: ClassVar[str] = "verify_a2a_agent_card"
+    step_role = StepRole.GRADER
     entity_refs = (EntityRef.agent("a2a_agent_id", version_field="a2a_agent_version"),)
 
     def __init__(
@@ -91,7 +92,7 @@ class VerifyA2AAgentCardStep(TaskStep):
             logger.info(f"Agent card missing optional fields: {missing_optional}")
 
         # Log which extensions the card advertises
-        for ext_uri in [A2AAgent.EXT_MCP_CONFIG, A2AAgent.EXT_SKILL_CONFIG, A2AAgent.EXT_TRAJECTORY, A2AAgent.EXT_AGENT_CONFIG, A2AAgent.EXT_TOOLS]:
+        for ext_uri in [A2AAgent.EXT_MCP_CONFIG, A2AAgent.EXT_CDP_CONFIG, A2AAgent.EXT_SKILL_CONFIG, A2AAgent.EXT_TRAJECTORY, A2AAgent.EXT_AGENT_CONFIG, A2AAgent.EXT_TOOLS]:
             ext = A2AAgent.find_extension(card, ext_uri)
             logger.info(f"  {ext_uri}: {'advertised' if ext else 'not advertised'}")
 

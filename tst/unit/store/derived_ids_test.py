@@ -216,7 +216,7 @@ def _captured_snapshot_id(series: SnapshotSeries, monkeypatch) -> str:
     monkeypatch.setattr("agent_env.env.env.Env.get", lambda *args: SimpleNamespace(id="crm-suite"))
     monkeypatch.setattr(SnapshotEnvTaskStep, "snapshot_env_state", staticmethod(snapshot_env_state))
     deployed = DeployedGatewayEnv(env_id="crm-suite", env_version=1, gateway_url="https://gw", mcp_url="https://gw/mcp",
-                                  db_web_url=None, sandbox_id="sb-1")
+                                  sandbox_id="sb-1")
     assert asyncio.run(series._capture_env_state(TaskStepContext(deployed_envs=[deployed]), {}, 30)) is None
     (snapshot_id,) = snapshot_ids
     return snapshot_id
@@ -238,6 +238,8 @@ def test_an_env_snapshot_step_and_a_capture_series_in_one_run_snapshot_one_env_i
 
 
 class _VerifierSandbox:
+    type = None
+
     def scoped_name(self, name):
         return name
 
@@ -335,7 +337,7 @@ def test_a_seeded_runs_universe_is_named_after_its_task_and_seed(tmp_path, monke
     seen: list[str] = []
 
     class _Task:
-        id, version, steps = task_id, 2, []
+        id, version, steps, requires = task_id, 2, [], None
 
         async def run(self, context, **kwargs):
             seen.append(context.metadata["universe_id"])
@@ -367,7 +369,7 @@ def test_a_seed_that_cant_name_an_local_universe_stops_a_collecting_run_batch_be
     ran: list[TaskStepContext] = []
 
     class _Task:
-        id, version, steps = LOCAL_TASK, 2, task_steps
+        id, version, steps, requires = LOCAL_TASK, 2, task_steps, None
 
         async def run(self, context, **kwargs):
             ran.append(context)

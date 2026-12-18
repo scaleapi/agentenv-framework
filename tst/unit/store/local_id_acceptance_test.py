@@ -61,10 +61,17 @@ def test_only_the_local_namespaces_store_takes_local_ids(tmp_path):
         with pytest.raises(ValueError, match="only the @local namespace's store holds"):
             store.check_id(LOCAL_ID)
     for refused, reason in (("registry-env", "isn't an @local id"), ("@other/x", "isn't an @local id"),
-                            ("@local/a/../b", "'..' path segment")):
+                            ("@hf/acme/ds/x", "isn't an @local id"), ("@local/a/../b", "'..' path segment")):
         with pytest.raises(ValueError, match=reason):
             namespace.check_id(refused)
-    assert not (tmp_path / "local.db").exists()
+    hub = LocalNamespaceDocumentStore(str(tmp_path / "hf.db"), namespace="hf")
+    hub.check_id("@hf/acme/ds/x")
+    with pytest.raises(ValueError, match="isn't an @hf id"):
+        hub.check_id(LOCAL_ID)
+    for store in (LocalSqliteDocumentStore(str(tmp_path / "documents.db")), FakeDocumentStore()):
+        with pytest.raises(ValueError, match="only the @hf namespace's store holds"):
+            store.check_id("@hf/acme/ds/x")
+    assert not (tmp_path / "local.db").exists() and not (tmp_path / "hf.db").exists()
 
 
 @pytest.mark.parametrize("entity_id", [
@@ -304,7 +311,7 @@ def test_a_put_with_an_local_id_builds_and_writes_its_images_under_ids_derived_f
     saved = {d["id"]: d["image_name"] for d in _local().query("artifacts", Filter())}
     assert saved == {image: image_repository(image) for image in images}
     (owner,) = _local().query("a2a_agents" if module.endswith(".put") else "envs", Filter())
-    assert sorted(ref["id"] for ref in owner.values() if isinstance(ref, dict) and "id" in ref) == images
+    assert sorted({ref["id"] for ref in owner.values() if isinstance(ref, dict) and "id" in ref}) == images
     assert not _documents().path.exists() or _documents().count("artifacts", Filter()) == 0
 
 
@@ -343,7 +350,7 @@ class _Deployable:
         store.insert("env_state_instances", {"instance_id": f"esi-{self.id}", "state_type": "none"})
         store.insert("env_instances", {"instance_id": f"gateway-for-{self.id}", "env_id": "gateway"})
         return SimpleNamespace(
-            instance_id="i", mcp_url="m", gateway_url="g", db_web_url=None, db_mcp_url=None, vnc_url=None,
+            instance_id="i", mcp_url="m", gateway_url="g", vnc_url=None,
             website_frontend_urls=None, expires_at_utc=None, a2a_url="a", sandbox_id="s", agent_card={},
         )
 

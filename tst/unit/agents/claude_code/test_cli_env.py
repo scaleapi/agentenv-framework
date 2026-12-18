@@ -26,6 +26,14 @@ def test_the_configured_endpoint_is_the_clis_with_its_key_as_a_bearer_token():
     assert env["CLAUDE_CODE_ATTRIBUTION_HEADER"] == "0"
 
 
+@pytest.mark.parametrize("base", ["https://gateway.example.com/v1", "https://gateway.example.com/v1/",
+                                  "https://gateway.example.com/"])
+def test_the_endpoint_may_end_in_v1_since_the_cli_appends_its_own(base):
+    env = claude_bridge.cli_env({**GATEWAY, "LITELLM_BASE_URL": base})
+
+    assert (env["ANTHROPIC_BASE_URL"], env["LITELLM_BASE_URL"]) == ("https://gateway.example.com", base)
+
+
 def test_a_script_the_model_runs_can_call_the_endpoint_with_the_litellm_variables():
     headers = json.dumps({"X-Bill-To": "team-a"})
 
@@ -39,6 +47,27 @@ def test_anthropic_variables_already_set_are_kept():
     env = claude_bridge.cli_env({**GATEWAY, "ANTHROPIC_AUTH_TOKEN": "own", "ANTHROPIC_BASE_URL": "https://own.example"})
 
     assert (env["ANTHROPIC_AUTH_TOKEN"], env["ANTHROPIC_BASE_URL"]) == ("own", "https://own.example")
+
+
+def test_the_cli_offers_its_tools_up_front_unless_tool_search_is_asked_for():
+    assert claude_bridge.cli_env(GATEWAY)["ENABLE_TOOL_SEARCH"] == "false"
+    assert claude_bridge.cli_env({**GATEWAY, "ENABLE_TOOL_SEARCH": "auto"})["ENABLE_TOOL_SEARCH"] == "auto"
+
+
+@pytest.mark.parametrize("model, disabled", [
+    ("fireworks_ai/glm-5p3-flash", "1"),
+    ("claude-sonnet-5-5", None),
+    ("bedrock/us.anthropic.claude-opus-5-5", None),
+])
+def test_a_model_that_isnt_claude_is_sent_none_of_anthropics_beta_parameters(model, disabled):
+    """LiteLLM refuses `context_management`, which the CLI sends for any model, when the model isn't Anthropic's."""
+    assert claude_bridge.cli_env(GATEWAY, model=model).get("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS") == disabled
+
+
+def test_an_explicit_beta_setting_wins():
+    env = claude_bridge.cli_env({**GATEWAY, "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "0"}, model="fireworks_ai/x")
+
+    assert env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] == "0"
 
 
 def test_no_endpoint_leaves_the_cli_to_its_own_and_an_api_key_alone():
@@ -106,7 +135,7 @@ def test_the_turn_and_thinking_limits_reach_the_cli(spawned, monkeypatch):
         monkeypatch.setenv(name, value)
 
     asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False, model="claude-x", max_turns=7,
-                                         max_thinking_tokens=4096))
+                                         max_thinking_tokens=4096, web_tools=True))
 
     assert spawned["cmd"][spawned["cmd"].index("--max-turns") + 1] == "7"
     assert spawned["env"]["MAX_THINKING_TOKENS"] == "4096"
@@ -114,7 +143,7 @@ def test_the_turn_and_thinking_limits_reach_the_cli(spawned, monkeypatch):
 
 
 def test_no_limits_add_no_flags(spawned):
-    asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False))
+    asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False, web_tools=True))
 
     assert "--max-turns" not in spawned["cmd"] and "MAX_THINKING_TOKENS" not in spawned["env"]
 
@@ -130,7 +159,7 @@ def test_a_404_from_the_endpoint_says_it_may_not_serve_anthropics_messages_api(m
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec)
 
-    result = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False))
+    result = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False, web_tools=True))
 
     assert result.attempts == 1
     assert result.error == (
@@ -141,7 +170,7 @@ def test_a_404_from_the_endpoint_says_it_may_not_serve_anthropics_messages_api(m
 
 @pytest.mark.parametrize("workspace, project", [
     ("/app", "-app"),
-    ("/workspaces/my_ws.x-y/Sub Dir", "-workspaces-my-ws-x-y-Sub-Dir"),  # as the CLI names it, checked against 2.1.280
+    ("/workspaces/my_ws.x-y/Sub Dir", "-workspaces-my-ws-x-y-Sub-Dir"),  # as the CLI names it, checked against 2.1.322
 ])
 def test_a_sessions_transcripts_are_where_the_cli_keeps_them_for_its_workspace(workspace, project):
     assert claude_bridge.project_dir(Path(workspace)) == claude_bridge.CLAUDE_STATE_DIR / "projects" / project
@@ -169,6 +198,6 @@ def test_the_workspace_is_the_configured_one_else_the_working_directory_but_neve
 def test_the_cli_runs_in_the_workspace(spawned, monkeypatch, tmp_path):
     monkeypatch.setattr(claude_bridge, "WORKSPACE_DIR", tmp_path / "repo")
 
-    asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False))
+    asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False, web_tools=True))
 
     assert spawned["cwd"] == tmp_path / "repo" and (tmp_path / "repo").is_dir()

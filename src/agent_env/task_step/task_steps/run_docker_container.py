@@ -1,17 +1,23 @@
-"""Run a Docker container task step — builds a user-provided Dockerfile on a
-pre-deployed VM sandbox and runs the resulting container in the background."""
+"""Run a Docker container task step: builds a user-provided Dockerfile on a pre-deployed VM sandbox, or puts a
+docker_image artifact's image there, and runs the container in the background."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import logging
 import posixpath
 import shlex
 from typing import ClassVar, Optional
 from urllib.parse import urlparse
 
-from agent_env.task_step.context import TaskStepContext
+from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
+from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
+from agent_env.providers.sandbox_providers.images import asked, note_image, of_artifact
 from agent_env.providers.sandbox_providers.sandbox import SANDBOX_LABEL, port_bindings
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.utils.paths import validate_relative_filename
@@ -27,6 +33,7 @@ class RunDockerContainerTaskStep(TaskStep):
             version_field="docker_context_artifact_version",
             artifact_type="file_artifact_universe",
         ),
+        EntityRef.artifact("image_artifact_id", version_field="image_artifact_version", artifact_type="docker_image"),
     )
     field_scopes = {**TaskStep.field_scopes, "docker_context_url": FieldScope.USER}
 
@@ -38,6 +45,8 @@ class RunDockerContainerTaskStep(TaskStep):
         docker_context_artifact_id: Optional[str] = None,
         docker_context_artifact_version: Optional[int] = None,
         docker_context_url: Optional[str] = None,
+        image_artifact_id: Optional[str] = None,
+        image_artifact_version: Optional[int] = None,
         dockerfile_path: str = "Dockerfile",
         container_name: str = "task-container",
         image_tag: Optional[str] = None,
@@ -56,10 +65,11 @@ class RunDockerContainerTaskStep(TaskStep):
         shm_size: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
+        build_timeout_sec: Optional[float] = None,
     ):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
-        if docker_context_artifact_id is not None and docker_context_url is not None:
-            raise ValueError("Pass either `docker_context_artifact_id` or `docker_context_url`, not both")
+        if sum(source is not None for source in (docker_context_artifact_id, docker_context_url, image_artifact_id)) > 1:
+            raise ValueError("Pass one of `image_artifact_id`, `docker_context_artifact_id` and `docker_context_url`")
         if command_override and keep_alive_with_base_command:
             raise ValueError(
                 "Pass either `command_override` or `keep_alive_with_base_command`, not both"
@@ -68,6 +78,8 @@ class RunDockerContainerTaskStep(TaskStep):
         self.docker_context_artifact_id = docker_context_artifact_id
         self.docker_context_artifact_version = docker_context_artifact_version
         self.docker_context_url = docker_context_url
+        self.image_artifact_id = image_artifact_id
+        self.image_artifact_version = image_artifact_version
         self.dockerfile_path = dockerfile_path
         self.container_name = container_name
         self.image_tag = image_tag
@@ -88,6 +100,7 @@ class RunDockerContainerTaskStep(TaskStep):
         self.privileged = privileged
         self.volumes = list(volumes or [])
         self.shm_size = shm_size
+        self.build_timeout_sec = build_timeout_sec
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -95,6 +108,8 @@ class RunDockerContainerTaskStep(TaskStep):
         base["docker_context_artifact_id"] = self.docker_context_artifact_id
         base["docker_context_artifact_version"] = self.docker_context_artifact_version
         base["docker_context_url"] = self.docker_context_url
+        base["image_artifact_id"] = self.image_artifact_id
+        base["image_artifact_version"] = self.image_artifact_version
         base["dockerfile_path"] = self.dockerfile_path
         base["container_name"] = self.container_name
         base["image_tag"] = self.image_tag
@@ -111,6 +126,8 @@ class RunDockerContainerTaskStep(TaskStep):
         base["privileged"] = self.privileged
         base["volumes"] = self.volumes
         base["shm_size"] = self.shm_size
+        if self.build_timeout_sec is not None:
+            base["build_timeout_sec"] = self.build_timeout_sec
         return base
 
     @classmethod
@@ -121,6 +138,8 @@ class RunDockerContainerTaskStep(TaskStep):
             docker_context_artifact_id=data.get("docker_context_artifact_id"),
             docker_context_artifact_version=data.get("docker_context_artifact_version"),
             docker_context_url=data.get("docker_context_url"),
+            image_artifact_id=data.get("image_artifact_id"),
+            image_artifact_version=data.get("image_artifact_version"),
             dockerfile_path=data.get("dockerfile_path", "Dockerfile"),
             container_name=data.get("container_name", "task-container"),
             image_tag=data.get("image_tag"),
@@ -137,18 +156,27 @@ class RunDockerContainerTaskStep(TaskStep):
             privileged=data.get("privileged", False),
             volumes=data.get("volumes"),
             shm_size=data.get("shm_size"),
+            build_timeout_sec=data.get("build_timeout_sec"),
         )
 
     def config_problems(self) -> list[str]:
-        """A step naming no build context to run."""
-        return [] if self._names_a_context() else [self._no_context()]
-
-    def _names_a_context(self) -> bool:
-        return self.docker_context_artifact_id is not None or self.docker_context_url is not None
-
-    def _no_context(self) -> str:
-        return (f"run_docker_container '{self.id}': names no build context; set docker_context_artifact_id or "
-                "docker_context_url (docker_context_url is user scope, so an import leaves it out)")
+        """A step naming no image or build context to run, build options beside an image it runs as it is, or a
+        ``build_timeout_sec`` that isn't a positive number of seconds."""
+        problems = []
+        limit = self.build_timeout_sec
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float))
+                                  or not 0 < limit < float("inf")):
+            problems.append(f"run_docker_container '{self.id}': build_timeout_sec must be a positive number of "
+                            f"seconds, not {limit!r}")
+        if self.image_artifact_id is not None:
+            if build_only := [name for name in ("image_tag", "build_args", "build_timeout_sec") if getattr(self, name)]:
+                problems.append(f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a "
+                                "build, and image_artifact_id names an image it runs as it is")
+        elif self.docker_context_artifact_id is None and self.docker_context_url is None:
+            problems.append(f"run_docker_container '{self.id}': names no image or build context; set "
+                            "image_artifact_id, docker_context_artifact_id or docker_context_url (docker_context_url "
+                            "is user scope, so an import leaves it out)")
+        return problems
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
         from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -165,7 +193,7 @@ class RunDockerContainerTaskStep(TaskStep):
             None,
         )
         if ds is None:
-            raise RuntimeError(
+            raise StepContextError(
                 f"Sandbox '{self.sandbox_name}' not found in context.deployed_sandboxes; "
                 f"deploy it with DeploySandboxTaskStep before this step"
             )
@@ -181,43 +209,12 @@ class RunDockerContainerTaskStep(TaskStep):
         sandbox = await provider.get_sandbox(ds.sandbox_id)
 
         container = sandbox.scoped_name(self.container_name)
-        image_tag = sandbox.scoped_name(self.image_tag) if self.image_tag else f"{container}:latest"
-
-        work_dir = f"/tmp/docker-context-{container}"
-        await sandbox.exec_script(
-            f"rm -rf {shlex.quote(work_dir)} && mkdir -p {shlex.quote(work_dir)}"
-        )
-
-        if self.docker_context_artifact_id is not None:
-            await self._stage_from_universe(sandbox, ds.sandbox_id, work_dir)
-        else:
-            await self._stage_zip_from_url(sandbox, self.docker_context_url, work_dir)
-
-        dockerfile_abs = posixpath.join(work_dir, self.dockerfile_path)
-        await sandbox.exec_script(
-            f"test -f {shlex.quote(dockerfile_abs)} "
-            f"|| (echo 'Dockerfile not found at {self.dockerfile_path} inside the build context' >&2; exit 1)"
-        )
-
-        build_arg_flags = ""
-        if self.build_args:
-            build_arg_flags = " ".join(
-                f"--build-arg {shlex.quote(f'{k}={v}')}" for k, v in self.build_args.items()
-            )
         label = shlex.quote(f"{SANDBOX_LABEL}={ds.sandbox_id}")
-        build_cmd = (
-            f"cd {shlex.quote(work_dir)} && "
-            f"docker build --label {label} "
-            f"-f {shlex.quote(self.dockerfile_path)} "
-            f"-t {shlex.quote(image_tag)} "
-            f"{build_arg_flags} ."
-        )
-        logger.info(
-            f"Building docker image '{image_tag}' on sandbox {ds.sandbox_id} "
-            f"(dockerfile={self.dockerfile_path})"
-        )
-        await _build(sandbox, build_cmd)
-        await sandbox.exec_script(f"rm -rf {shlex.quote(work_dir)}")
+        if self.image_artifact_id is not None:
+            image = of_artifact(await self._load_image(sandbox, ds.sandbox_id))
+        else:
+            image = asked(*await self._build_image(sandbox, ds.sandbox_id, container, label))
+        image_tag = image.reference
 
         network_flag = ""
         if self.network:
@@ -286,7 +283,7 @@ class RunDockerContainerTaskStep(TaskStep):
                 f"for i in $(seq 1 60); do "
                 f"if docker exec {shlex.quote(container)} sh -c {ready} >/dev/null 2>&1; then exit 0; fi; "
                 f"sleep 2; done; "
-                f"echo 'container {self.container_name} failed readiness check within 120s' >&2; exit 1"
+                f"echo {shlex.quote(f'container {self.container_name} failed readiness check within 120s')} >&2; exit 1"
             )
 
         context.metadata.setdefault("deployed_docker_containers", []).append({
@@ -297,7 +294,69 @@ class RunDockerContainerTaskStep(TaskStep):
             "ports": self.ports,
             "network": self.network,
         })
+        # Once recorded, so a cancel during the lookup leaves the container to teardown.
+        await note_image(sandbox, self.container_name, image, container=container)
         return context
+
+    async def _load_image(self, sandbox, sandbox_id: str) -> DockerImageArtifact:
+        """Put the image artifact's image on the sandbox, as an agent's is: pulled, loaded or built from its context
+        only where the sandbox doesn't hold it; the artifact."""
+        image = await asyncio.to_thread(DockerImageArtifact.get, self.image_artifact_id, self.image_artifact_version)
+        logger.info(f"Loading docker image '{image.image_name}' onto sandbox {sandbox_id}")
+        await sandbox.load_docker_images([image])
+        return image
+
+    async def _build_image(self, sandbox, sandbox_id: str, container: str, label: str) -> tuple[str, Optional[str]]:
+        """Stage the build context on the sandbox and build it; the image's tag, and its identity when what it's built
+        from is fixed, a context artifact's version with the Dockerfile and build args: a hash of those, so a build
+        of the same inputs on another sandbox, whose image id differs, is the same image. None from a URL."""
+        image_tag = sandbox.scoped_name(self.image_tag) if self.image_tag else f"{container}:latest"
+        work_dir = f"/tmp/docker-context-{container}"
+        await sandbox.exec_script(
+            f"rm -rf {shlex.quote(work_dir)} && mkdir -p {shlex.quote(work_dir)}"
+        )
+
+        identity = None
+        if self.docker_context_artifact_id is not None:
+            universe = await self._stage_from_universe(sandbox, sandbox_id, work_dir)
+            inputs = [universe.id, universe.version, self.dockerfile_path, self.build_args or {}]
+            identity = f"build:sha256:{hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()}"
+        else:
+            await self._stage_zip_from_url(sandbox, self.docker_context_url, work_dir)
+
+        dockerfile_abs = posixpath.join(work_dir, self.dockerfile_path)
+        await sandbox.exec_script(
+            f"test -f {shlex.quote(dockerfile_abs)} "
+            f"|| (echo {shlex.quote(f'Dockerfile not found at {self.dockerfile_path} inside the build context')} >&2; "
+            f"exit 1)"
+        )
+
+        build_arg_flags = ""
+        if self.build_args:
+            build_arg_flags = " ".join(
+                f"--build-arg {shlex.quote(f'{k}={v}')}" for k, v in self.build_args.items()
+            )
+        build_cmd = (
+            f"cd {shlex.quote(work_dir)} && "
+            f"docker build --label {label} "
+            f"-f {shlex.quote(self.dockerfile_path)} "
+            f"-t {shlex.quote(image_tag)} "
+            f"{build_arg_flags} ."
+        )
+        logger.info(
+            f"Building docker image '{image_tag}' on sandbox {sandbox_id} "
+            f"(dockerfile={self.dockerfile_path})"
+        )
+        try:
+            async with asyncio.timeout(self.build_timeout_sec) as limit:
+                await _build(sandbox, build_cmd)
+        except TimeoutError:
+            if not limit.expired():
+                raise
+            raise TimeoutError(f"run_docker_container '{self.id}': building '{image_tag}' from {self.dockerfile_path} "
+                               f"ran past build_timeout_sec, {self.build_timeout_sec:g}s") from None
+        await sandbox.exec_script(f"rm -rf {shlex.quote(work_dir)}")
+        return image_tag, identity
 
     async def _ensure_network(self, sandbox, name: str) -> str:
         # host / none / bridge / container:<name> are Docker built-in modes, not user bridges -- nothing to create.
@@ -327,9 +386,8 @@ class RunDockerContainerTaskStep(TaskStep):
         cmd = json.loads(cmd_raw) if cmd_raw and cmd_raw != "null" else []
         return list(entrypoint or []) + list(cmd or [])
 
-    async def _stage_from_universe(self, sandbox, sandbox_id: str, work_dir: str) -> None:
-        from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
-
+    async def _stage_from_universe(self, sandbox, sandbox_id: str, work_dir: str) -> FileArtifactUniverse:
+        """Stage the context universe's files on the sandbox at ``work_dir``; the universe."""
         universe = FileArtifactUniverse.get(
             self.docker_context_artifact_id, self.docker_context_artifact_version,
         )
@@ -362,6 +420,7 @@ class RunDockerContainerTaskStep(TaskStep):
             dest_path = loaded[filename]
             logger.info(f"  [{idx}/{total}] {fa.object_url} -> {dest_path}")
             await sandbox.load_object_file(fa.object_url, dest_path)
+        return universe
 
     @staticmethod
     async def _stage_zip_from_url(sandbox, url: str, work_dir: str) -> None:

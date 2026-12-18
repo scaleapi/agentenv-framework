@@ -341,9 +341,9 @@ def test_a_file_that_vanishes_after_discovery_is_a_race_not_an_absent_config(tmp
     that was not there. The error rides on the snapshot, so the path stays reportable."""
     path = _config_at(tmp_path, '[sandbox]\ndefault = "modal"\n')
     monkeypatch.setenv("AGENT_ENV_CONFIG", str(path))
-    real = snapshot.loader.discover_config_path
-    monkeypatch.setattr(snapshot.loader, "discover_config_path",
-                        lambda *a, **k: (lambda p: (p.unlink(), p)[1])(real(*a, **k)))
+    real = snapshot.loader.discover_config
+    monkeypatch.setattr(snapshot.loader, "discover_config",
+                        lambda *a, **k: (lambda found: (found[0].unlink(), found)[1])(real(*a, **k)))
 
     resolved = get_config()._document()
     assert resolved.path == path                      # still nameable

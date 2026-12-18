@@ -1,8 +1,9 @@
-"""Pinning an image ref to the digest its registry serves, and reading its manifests and blobs, over a fake
-registry's OCI distribution API."""
+"""Pinning an image ref to the digest its registry serves, reading its manifests and blobs, and writing an index of its
+images, over a fake registry's OCI distribution API."""
 
 import base64
 import hashlib
+import json
 
 import httpx
 import pytest
@@ -13,6 +14,7 @@ from agent_env.store.image_store.registry_api import (
     NoSuchImageError,
     RegistryRefusedError,
     pin_digest,
+    pin_if_served,
     pinned_from,
     read_blob,
     read_manifest,
@@ -186,6 +188,17 @@ def test_a_missing_image_and_a_refusal_each_have_their_own_error(fake_registry, 
     assert type(raised.value) is (kind or ValueError)
 
 
+@pytest.mark.parametrize("status, kind", [(404, None), (401, RegistryRefusedError), (500, ValueError)])
+def test_pin_if_served_is_none_for_a_missing_image_and_raises_anything_else(fake_registry, status, kind):
+    fake_registry(lambda request: httpx.Response(status))
+
+    if kind is None:
+        assert pin_if_served("ghcr.io/org/tool:v9", None) is None
+    else:
+        with pytest.raises(kind):
+            pin_if_served("ghcr.io/org/tool:v9", None)
+
+
 def test_an_unreachable_registry_is_named(fake_registry):
     def down(request):
         raise httpx.ConnectError("connection refused")
@@ -255,6 +268,49 @@ def test_a_manifest_and_a_blob_are_read_with_the_registrys_token_and_the_blob_ch
     assert "application/vnd.oci.image.index.v1+json" in seen[0].headers["accept"]
 
 
+def test_a_read_the_network_drops_is_sent_once_more(fake_registry, monkeypatch):
+    monkeypatch.setattr(registry_api, "_RETRY_AFTER_SECONDS", 0)
+    index = {"mediaType": "application/vnd.oci.image.index.v1+json", "manifests": []}
+
+    def drops_the_first(request):
+        if len(seen) == 1:
+            raise httpx.ReadTimeout("The read operation timed out", request=request)
+        return httpx.Response(200, json=index)
+
+    seen = fake_registry(drops_the_first)
+
+    assert read_manifest("localhost:5000/desk:1", None) == index
+    assert len(seen) == 2
+
+
+def test_a_read_dropped_twice_names_the_registry_and_what_it_hit(fake_registry, monkeypatch):
+    monkeypatch.setattr(registry_api, "_RETRY_AFTER_SECONDS", 0)
+
+    def drops(request):
+        raise httpx.ReadTimeout("The read operation timed out", request=request)
+
+    seen = fake_registry(drops)
+
+    with pytest.raises(ValueError, match="couldn't read its manifest from localhost:5000: ReadTimeout"):
+        read_manifest("localhost:5000/desk:1", None)
+    assert len(seen) == 2
+
+
+def test_a_write_the_network_drops_is_not_sent_again(fake_registry, monkeypatch):
+    monkeypatch.setattr(registry_api, "_RETRY_AFTER_SECONDS", 0)
+
+    def drops_writes(request):
+        if request.method == "PUT":
+            raise httpx.ReadTimeout("The read operation timed out", request=request)
+        return httpx.Response(200, content=b"{}", headers={"Content-Type": DOCKER_IMAGE})
+
+    seen = fake_registry(drops_writes)
+
+    with pytest.raises(ValueError, match="couldn't write its manifest to localhost:5000: ReadTimeout"):
+        registry_api.write_index("localhost:5000/desk:1", {"linux/amd64": f"localhost:5000/desk@{DIGEST}"}, None)
+    assert [r.method for r in seen] == ["GET", "PUT"]
+
+
 def test_a_blob_that_doesnt_hash_to_its_digest_is_refused_and_not_kept(fake_registry, tmp_path):
     fake_registry(lambda request: httpx.Response(200, content=b"something else"))
 
@@ -272,3 +328,150 @@ def test_what_the_registry_refuses_is_raised_as_pin_digest_raises_it(fake_regist
     with pytest.raises(error):
         read_blob("localhost:5000/desk:1", DIGEST, None, tmp_path / "layer")
     assert str(seen[0].url) == "http://localhost:5000/v2/desk/manifests/1"
+
+
+DOCKER_IMAGE, OCI_IMAGE = "application/vnd.docker.distribution.manifest.v2+json", "application/vnd.oci.image.manifest.v1+json"
+OCI_INDEX = "application/vnd.oci.image.index.v1+json"
+
+
+@pytest.mark.parametrize("arm64, written", [("index", OCI_INDEX),
+                                            ("docker", "application/vnd.docker.distribution.manifest.list.v2+json")])
+def test_an_index_of_images_is_written_with_a_token_that_pushes_and_an_image_that_is_an_index_keeps_its_manifests(
+        fake_registry, arm64, written):
+    amd64 = b'{"schemaVersion": 2}'
+    children = [{"mediaType": OCI_IMAGE, "digest": "sha256:" + "c" * 64, "size": 400,
+                 "platform": {"architecture": "arm64", "os": "linux"}},
+                {"mediaType": OCI_IMAGE, "digest": "sha256:" + "d" * 64, "size": 500,
+                 "platform": {"architecture": "unknown", "os": "unknown"}}]
+    served = {DIGEST: (DOCKER_IMAGE, amd64),
+              OTHER: (OCI_INDEX, json.dumps({"manifests": children}).encode()) if arm64 == "index" else (DOCKER_IMAGE, amd64)}
+    put = []
+
+    def ghcr(request):
+        scope = "repository:org/desk:pull,push" if request.method == "PUT" else "repository:org/desk:pull"
+        if request.url.path == "/token":
+            return httpx.Response(200, json={"token": request.url.params["scope"]})
+        if request.headers.get("authorization") != f"Bearer {scope}":
+            return httpx.Response(401, headers={"WWW-Authenticate": f'Bearer realm="https://ghcr.io/token",scope="{scope}"'})
+        if request.method == "PUT":
+            put.append(request)
+            return httpx.Response(201)
+        media, body = served[request.url.path.rpartition("/")[2]]
+        return httpx.Response(200, content=body, headers={"Content-Type": media})
+
+    fake_registry(ghcr)
+    registry_api.write_index("ghcr.io/org/desk:index-1", {"linux/amd64": f"ghcr.io/org/desk:a@{DIGEST}",
+                                                          "linux/arm64": f"ghcr.io/org/desk:b@{OTHER}"}, None)
+
+    (request,) = put
+    assert request.url.path == "/v2/org/desk/manifests/index-1" and request.headers["content-type"] == written
+    amd64_entry = {"mediaType": DOCKER_IMAGE, "digest": DIGEST, "size": len(amd64),
+                   "platform": {"architecture": "amd64", "os": "linux"}}
+    assert json.loads(request.content) == {"schemaVersion": 2, "mediaType": written, "manifests": [
+        amd64_entry, *(children if arm64 == "index" else [{**amd64_entry, "digest": OTHER,
+                                                           "platform": {"architecture": "arm64", "os": "linux"}}])]}
+
+
+def _sha(data: bytes) -> str:
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def test_an_image_is_copied_by_its_digest_with_only_the_blobs_the_target_lacks_and_its_manifests_byte_for_byte(
+        fake_registry):
+    config, kept, missing = b'{"architecture": "amd64"}', b"layer the target has", b"layer it lacks"
+    image = json.dumps({"mediaType": OCI_IMAGE, "config": {"digest": _sha(config)},
+                        "layers": [{"digest": _sha(kept)}, {"digest": _sha(missing)}]}).encode()
+    index = json.dumps({"mediaType": OCI_INDEX, "manifests": [{"digest": _sha(image)}]}).encode()
+    source = {_sha(index): (OCI_INDEX, index), _sha(image): (OCI_IMAGE, image)}
+    blobs = {_sha(blob): blob for blob in (config, kept, missing)}
+    target_blobs, target_manifests = {_sha(kept): kept}, {}
+
+    def registries(request):
+        path = request.url.path
+        if request.url.host == "ghcr.io":
+            if "/blobs/" in path:
+                return httpx.Response(200, content=blobs[path.rpartition("/")[2]])
+            media, body = source[path.rpartition("/")[2]]
+            return httpx.Response(200, content=body, headers={"Content-Type": media})
+        if request.method == "HEAD":
+            return httpx.Response(200 if path.rpartition("/")[2] in target_blobs else 404)
+        if request.method == "POST":
+            return httpx.Response(202, headers={"Location": "/v2/agentenv-computers/blobs/uploads/u1?_state=s"})
+        if "/blobs/uploads/" in path:
+            assert request.url.params["_state"] == "s"
+            target_blobs[request.url.params["digest"]] = request.read()
+            return httpx.Response(201)
+        target_manifests[path.rpartition("/")[2]] = (request.headers["content-type"], request.content)
+        return httpx.Response(201)
+
+    seen = fake_registry(registries)
+    registry_api.copy_image(f"ghcr.io/org/computers:k@{_sha(index)}", "localhost:5000/agentenv-computers:k", None, None)
+
+    assert target_blobs == blobs
+    assert [r.url.params["digest"] for r in seen if r.method == "PUT" and "/blobs/" in r.url.path] == [
+        _sha(config), _sha(missing)]
+    assert target_manifests == {_sha(image): (OCI_IMAGE, image), _sha(index): (OCI_INDEX, index), "k": (OCI_INDEX, index)}
+
+
+def test_a_copy_needs_the_digest_it_copies(fake_registry):
+    seen = fake_registry(lambda request: httpx.Response(500))
+
+    with pytest.raises(ValueError, match="names none"):
+        registry_api.copy_image("ghcr.io/org/computers:k", "localhost:5000/agentenv-computers:k", None, None)
+    assert seen == []
+
+
+def test_a_copy_to_ghcr_asks_again_for_the_push_token_its_first_challenge_didnt_give(fake_registry):
+    config = b'{"architecture": "amd64"}'
+    image = json.dumps({"mediaType": OCI_IMAGE, "config": {"digest": _sha(config)}, "layers": []}).encode()
+    pushed = []
+
+    def registries(request):
+        if request.url.host == "localhost":
+            if "/blobs/" in request.url.path:
+                return httpx.Response(200, content=config)
+            return httpx.Response(200, content=image, headers={"Content-Type": OCI_IMAGE})
+        if request.url.path == "/token":
+            assert request.headers["authorization"] == "Basic " + base64.b64encode(b"bot:t").decode()
+            return httpx.Response(200, json={"token": request.url.params["scope"]})
+        writes = request.method in ("POST", "PUT")
+        scope = "repository:org/computers:pull,push" if writes else "repository:org/computers:pull"
+        if request.headers.get("authorization") not in (f"Bearer {scope}", "Bearer repository:org/computers:pull,push"):
+            return httpx.Response(401, headers={"WWW-Authenticate": f'Bearer realm="https://ghcr.io/token",scope="{scope}"'})
+        if request.method == "HEAD":
+            return httpx.Response(404)
+        if request.method == "POST":
+            return httpx.Response(202, headers={"Location": "/v2/org/computers/blobs/uploads/u1"})
+        pushed.append(request.url.path)
+        return httpx.Response(201)
+
+    fake_registry(registries)
+    registry_api.copy_image(f"localhost:5000/agentenv-computers:k@{_sha(image)}", "ghcr.io/org/computers:k", None,
+                            RegistryAuth("ghcr.io", "bot", "t"))
+
+    assert pushed == ["/v2/org/computers/blobs/uploads/u1", f"/v2/org/computers/manifests/{_sha(image)}",
+                      "/v2/org/computers/manifests/k"]
+
+
+@pytest.mark.parametrize("location", ["https://elsewhere.example/v2/org/computers/blobs/uploads/u1",
+                                      "http://ghcr.io/v2/org/computers/blobs/uploads/u1"],
+                         ids=["another-host", "plain-http"])
+def test_an_upload_the_registry_sends_elsewhere_is_refused_before_its_credentials_go(fake_registry, location):
+    config = b'{"architecture": "amd64"}'
+    image = json.dumps({"mediaType": OCI_IMAGE, "config": {"digest": _sha(config)}, "layers": []}).encode()
+
+    def registries(request):
+        if request.url.host == "localhost":
+            if "/blobs/" in request.url.path:
+                return httpx.Response(200, content=config)
+            return httpx.Response(200, content=image, headers={"Content-Type": OCI_IMAGE})
+        assert request.url.host == "ghcr.io" and request.url.scheme == "https", request.url
+        if request.method == "HEAD":
+            return httpx.Response(404)
+        return httpx.Response(202, headers={"Location": location})
+
+    fake_registry(registries)
+
+    with pytest.raises(ValueError, match="which its credentials don't go to"):
+        registry_api.copy_image(f"localhost:5000/agentenv-computers:k@{_sha(image)}", "ghcr.io/org/computers:k", None,
+                                RegistryAuth("ghcr.io", "bot", "t"))

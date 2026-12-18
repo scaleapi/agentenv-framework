@@ -1,5 +1,6 @@
 import click
 
+from .build import build
 from .deploy import deploy
 from .gateway import gateway
 from .get_instance import get_instance
@@ -9,7 +10,6 @@ from .service_db import service_db
 from .snapshot import snapshot
 from .state import init_env_state, teardown_env_state
 from .website import website
-from .website_browser import website_browser
 
 
 @click.group()
@@ -18,6 +18,7 @@ def env():
     pass
 
 
+env.add_command(build)
 env.add_command(deploy)
 env.add_command(gateway)
 env.add_command(get_instance)
@@ -28,4 +29,3 @@ env.add_command(service_db)
 env.add_command(snapshot)
 env.add_command(teardown_env_state)
 env.add_command(website)
-env.add_command(website_browser)

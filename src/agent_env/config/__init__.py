@@ -12,6 +12,7 @@ from agent_env.config.loader import (
     build_store,
     discover_config_path,
     interpolate,
+    is_bare_reference,
     load_config_file,
     load_impl,
 )
@@ -29,6 +30,7 @@ from agent_env.config.runtime import (
     set_object_store,
     set_runner,
     set_secret_store,
+    website_browser_env_id,
 )
 
 __all__ = [
@@ -38,6 +40,7 @@ __all__ = [
     "build_store",
     "discover_config_path",
     "interpolate",
+    "is_bare_reference",
     "load_config_file",
     "load_impl",
     "Config",
@@ -53,4 +56,5 @@ __all__ = [
     "set_object_store",
     "set_runner",
     "set_secret_store",
+    "website_browser_env_id",
 ]

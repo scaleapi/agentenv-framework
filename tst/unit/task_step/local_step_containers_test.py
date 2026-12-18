@@ -5,6 +5,7 @@ mapped ones, a sandbox rebuilt from its id keeps that map, and a build uses this
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import types
 from unittest.mock import AsyncMock
 
@@ -13,20 +14,27 @@ import pytest
 from agent_env.a2a_agent import a2a_agent as a2a_agent_module
 from agent_env.a2a_agent.a2a_agent import A2AAgent
 from agent_env.env.env import DeployedEnv
-from agent_env.providers.sandbox_providers import local_sandbox as local_sandbox_module
+from agent_env.providers.sandbox_providers.local_docker import provider as local_sandbox_module
 from agent_env.providers.sandbox_providers import sandbox_provider
-from agent_env.providers.sandbox_providers.local_sandbox import LocalSandbox, LocalSandboxProvider
+from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox, LocalSandboxProvider
 from agent_env.providers.sandbox_providers.sandbox import VmSandbox
 from agent_env.task_step.context import DeployedSandbox, TaskStepContext
 from agent_env.task_step.task_steps.deploy_agent import _choose_mcp_url
 from agent_env.task_step.task_steps.install_agent import InstallAgentTaskStep
 from agent_env.task_step.task_steps.run_docker_container import RunDockerContainerTaskStep
 from agent_env.task_step.task_steps.verifiers.run_container_unit_tests_verifier import (
+    READ_REGULAR_FILE,
     RunContainerUnitTestsVerifierTaskStep,
 )
+from tst.util.exec_scripts import run_with_stubs
 
 SANDBOX_ID = "local-ab12cd34"
 HOST_PORT = 50123
+
+
+def _staged() -> AsyncMock:
+    """A context universe's staging, done, with the universe it staged."""
+    return AsyncMock(return_value=types.SimpleNamespace(id="u", version=1))
 
 
 class _RecordingSandbox(LocalSandbox):
@@ -35,6 +43,7 @@ class _RecordingSandbox(LocalSandbox):
     def __init__(self, work_dir, *, build_error: str | None = None):
         super().__init__(sandbox_id=SANDBOX_ID, work_dir=work_dir, port_map={8000: HOST_PORT})
         self.scripts: list[str] = []
+        self.calls: list[tuple[str, ...]] = []
         self._build_error = build_error
 
     async def exec_script(self, script, *, max_retries=0):
@@ -45,6 +54,7 @@ class _RecordingSandbox(LocalSandbox):
 
     async def exec_with_output(self, *args):
         self.scripts.append(args[-1])
+        self.calls.append(args)
         return 0, "", ""
 
     async def docker_cp(self, source, destination, *, remove_source=False):
@@ -81,7 +91,7 @@ def test_only_a_shared_host_scopes_names(tmp_path):
 async def test_a_step_container_on_a_local_sandbox_is_the_sandboxs_own(tmp_path, monkeypatch):
     sandbox = _RecordingSandbox(tmp_path)
     context = _on(monkeypatch, sandbox)
-    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", AsyncMock())
+    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", _staged())
 
     context = await RunDockerContainerTaskStep(
         id="box", version=None, sandbox_name="h", docker_context_artifact_id="u", docker_context_artifact_version=1,
@@ -102,7 +112,7 @@ async def test_a_step_container_on_a_local_sandbox_is_the_sandboxs_own(tmp_path,
 async def test_a_tag_and_a_container_network_named_by_the_step_are_the_sandboxs_own(tmp_path, monkeypatch):
     sandbox = _RecordingSandbox(tmp_path)
     context = _on(monkeypatch, sandbox)
-    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", AsyncMock())
+    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", _staged())
 
     await RunDockerContainerTaskStep(
         id="box", version=None, sandbox_name="h", docker_context_artifact_id="u", docker_context_artifact_version=1,
@@ -116,6 +126,26 @@ async def test_a_tag_and_a_container_network_named_by_the_step_are_the_sandboxs_
 
 
 @pytest.mark.asyncio
+async def test_a_dockerfile_path_and_container_name_holding_shell_syntax_run_nothing_when_reported(
+    tmp_path, monkeypatch,
+):
+    sandbox = _RecordingSandbox(tmp_path)
+    context = _on(monkeypatch, sandbox)
+    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", _staged())
+
+    await RunDockerContainerTaskStep(
+        id="box", version=None, sandbox_name="h", docker_context_artifact_id="u", docker_context_artifact_version=1,
+        dockerfile_path="missing'; touch pwned; #", container_name="c';touch pwned;'", ready_command="true",
+    ).execute(context)
+
+    reports = [s for s in sandbox.scripts if s.startswith("test -f ") or "failed readiness check" in s]
+    for script in reports:
+        with pytest.raises(subprocess.CalledProcessError):
+            run_with_stubs(script, tmp_path, "seq", "docker")
+    assert len(reports) == 2 and not (tmp_path / "pwned").exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error, falls_back", [
     ("ERROR: failed to solve: no match for platform in manifest: not found", True),
     ("no matching manifest for linux/arm64/v8 in the manifest list entries", True),
@@ -126,7 +156,7 @@ async def test_a_build_falls_back_to_amd64_only_for_a_base_image_without_this_pl
 ):
     sandbox = _RecordingSandbox(tmp_path, build_error=error)
     context = _on(monkeypatch, sandbox)
-    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", AsyncMock())
+    monkeypatch.setattr(RunDockerContainerTaskStep, "_stage_from_universe", _staged())
     step = RunDockerContainerTaskStep(id="box", version=None, sandbox_name="h", docker_context_artifact_id="u",
                                       docker_context_artifact_version=1)
 
@@ -153,7 +183,8 @@ async def test_a_verifier_runs_in_the_sandboxs_own_container(tmp_path, monkeypat
                                                 command="true", reward_path="/tmp/reward").execute(context)
 
     assert any(f"c-{SANDBOX_ID} timeout --kill-after" in s for s in sandbox.scripts)
-    assert any(s.startswith(f"docker cp c-{SANDBOX_ID}:/tmp/reward ") for s in sandbox.scripts)
+    assert ("sudo", "docker", "exec", "-u", "0", "-w", "/", f"c-{SANDBOX_ID}", "sh", "-c", READ_REGULAR_FILE, "read",
+            "/tmp/reward") in sandbox.calls
 
 
 @pytest.mark.asyncio
@@ -178,7 +209,7 @@ async def test_an_installed_agent_uses_the_sandboxs_container_and_published_port
               ["container", "a2a_port"] if container_name else ["a2a_port"]}
     monkeypatch.setattr(InstallAgentTaskStep, "_extract_install_extension", AsyncMock(return_value={"params": params}))
     monkeypatch.setattr(InstallAgentTaskStep, "_wait_for_agent_card", AsyncMock(return_value={}))
-    monkeypatch.setattr(InstallAgentTaskStep, "_register_instance", lambda *a: types.SimpleNamespace(instance_id="i"))
+    monkeypatch.setattr(InstallAgentTaskStep, "_register_instance", lambda *a: types.SimpleNamespace(instance_id="i", control_token=None))
 
     await InstallAgentTaskStep(id="install", version=None, sandbox_name="h", container_name=container_name,
                                a2a_agent_id="agent").execute(context)

@@ -10,9 +10,9 @@ from typing import ClassVar, Optional
 
 import httpx
 
-from agent_env.task_step.context import DeployedAgent, TaskStepContext
+from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.entity.scopes import FieldScope
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +21,7 @@ _CARD_FETCH_TIMEOUT_SECONDS = 5
 
 class DeployHumanAgentTaskStep(TaskStep):
     type: ClassVar[str] = "deploy_human_agent"
+    step_role = StepRole.AGENT_SETUP
     entity_refs = ()
     field_scopes = {**TaskStep.field_scopes, "a2a_url": FieldScope.USER}
 
@@ -60,7 +61,7 @@ class DeployHumanAgentTaskStep(TaskStep):
                 "only one human agent is allowed per task"
             )
         if any(a.agent_name == self.agent_name for a in context.deployed_agents):
-            raise RuntimeError(f"Agent with name '{self.agent_name}' is already deployed")
+            raise StepContextError(f"Agent with name '{self.agent_name}' is already deployed")
 
         if self.a2a_url:
             url = self.a2a_url

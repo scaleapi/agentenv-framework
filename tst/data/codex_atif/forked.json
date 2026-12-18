@@ -1,0 +1,898 @@
+{
+ "scenario": "forked",
+ "cli": "0.177.4",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-codex-forked",
+    "task_id": "61d524a3-cb01-4dbf-8c13-dcbd33a3b4e3",
+    "message_id": "7f0414bc42434f9aa4c79d9f22085f44",
+    "agent_name": "Codex",
+    "agent_version": "1.0.0",
+    "agent_model": "gpt-6.2-astra",
+    "started_at": "2026-12-16T16:39:07.214365Z",
+    "inbound": [
+     "Run `echo one` with your shell tool and reply with only its output."
+    ],
+    "state": "completed",
+    "final": [
+     "one"
+    ],
+    "ended_at": "2026-12-16T16:39:12.748662Z",
+    "data": [
+     {
+      "data": {
+       "tool_call_count": 1,
+       "token_usage": {
+        "input_tokens": 20519,
+        "cached_input_tokens": 10211,
+        "cache_write_input_tokens": 10302,
+        "output_tokens": 38,
+        "reasoning_output_tokens": 0
+       }
+      }
+     }
+    ]
+   },
+   "native": [
+    {
+     "type": "thread.started",
+     "thread_id": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+     "timestamp": "2026-12-16T16:39:07.613+00:00"
+    },
+    {
+     "type": "turn.started",
+     "timestamp": "2026-12-16T16:39:07.640+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_0",
+      "type": "agent_message",
+      "text": "Running the command.",
+      "phase": "commentary"
+     },
+     "timestamp": "2026-12-16T16:39:08.958+00:00"
+    },
+    {
+     "type": "item.started",
+     "item": {
+      "id": "item_1",
+      "type": "command_execution",
+      "command": "/bin/sh -lc 'echo one'",
+      "aggregated_output": "",
+      "exit_code": null,
+      "status": "in_progress"
+     },
+     "timestamp": "2026-12-16T16:39:09.251+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_1",
+      "type": "command_execution",
+      "command": "/bin/sh -lc 'echo one'",
+      "aggregated_output": "one\n",
+      "exit_code": 0,
+      "status": "completed"
+     },
+     "timestamp": "2026-12-16T16:39:09.252+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_2",
+      "type": "agent_message",
+      "text": "one",
+      "phase": "final_answer"
+     },
+     "timestamp": "2026-12-16T16:39:10.609+00:00"
+    },
+    {
+     "type": "turn.completed",
+     "usage": {
+      "input_tokens": 20519,
+      "cached_input_tokens": 10211,
+      "cache_write_input_tokens": 10302,
+      "output_tokens": 38,
+      "reasoning_output_tokens": 0
+     },
+     "timestamp": "2026-12-16T16:39:10.642+00:00"
+    },
+    {
+     "type": "agentenv.usage",
+     "usage": {
+      "input_tokens": 20519,
+      "cached_input_tokens": 10211,
+      "cache_write_input_tokens": 10302,
+      "output_tokens": 38,
+      "reasoning_output_tokens": 0
+     },
+     "model_requests": 2,
+     "timestamp": "2026-12-16T16:39:12.748+00:00"
+    }
+   ],
+   "aux": [
+    {
+     "name": "rollout",
+     "record": {
+      "type": "session_meta",
+      "timestamp": "2026-12-16T16:39:07.617Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "id": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+       "cli_version": "0.177.4"
+      }
+     },
+     "after": 1
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:39:07.618Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "task_started"
+      }
+     },
+     "after": 1
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "turn_context",
+      "timestamp": "2026-12-16T16:39:07.644Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "model": "gpt-6.2-astra"
+      }
+     },
+     "after": 2
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:08.958Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "message",
+       "status": "completed",
+       "id": "msg_0043243a0e280749016b22beaccebc81909c9da219446e164c",
+       "role": "assistant",
+       "content": [
+        {
+         "type": "output_text",
+         "text": "Running the command.",
+         "annotations": [],
+         "logprobs": []
+        }
+       ],
+       "phase": "commentary"
+      }
+     },
+     "after": 3
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:09.211Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "custom_tool_call",
+       "id": "ctc_0043243a0e280749016b22beace5588190bccadbd98b084e34",
+       "status": "completed",
+       "call_id": "call_9bCuPzHFfJkHcwl0A3JM2f1g",
+       "name": "exec",
+       "input": "text(await tools.exec_command({cmd:\"echo one\"}))\n"
+      }
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:39:09.300Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "response_id": "resp_0043243a0e280749016b22beabd8148190a28f59e3d07bab41",
+       "usage": {
+        "input_tokens": 10214,
+        "cached_input_tokens": 0,
+        "cache_write_input_tokens": 10211,
+        "output_tokens": 33,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 10247
+       }
+      }
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:09.303Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "custom_tool_call_output",
+       "id": "ctco_01a27fb8-d4f7-7ce2-a5c6-eaeb7dee509d",
+       "call_id": "call_9bCuPzHFfJkHcwl0A3JM2f1g",
+       "output": [
+        {
+         "type": "input_text",
+         "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"
+        },
+        {
+         "type": "input_text",
+         "text": "{\"chunk_id\":\"1909d5\",\"wall_time_seconds\":0.000004634,\"exit_code\":0,\"original_token_count\":1,\"output\":\"one\\n\"}"
+        }
+       ]
+      }
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:10.608Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "message",
+       "status": "completed",
+       "id": "msg_09314541e8acdb66016b22beae67488190ac35f34fbec1ce20",
+       "role": "assistant",
+       "content": [
+        {
+         "type": "output_text",
+         "text": "one",
+         "annotations": [],
+         "logprobs": []
+        }
+       ],
+       "phase": "final_answer"
+      }
+     },
+     "after": 6
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:39:10.625Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "response_id": "resp_09314541e8acdb66016b22bead74188190bcf8f289e7b83669",
+       "usage": {
+        "input_tokens": 10305,
+        "cached_input_tokens": 10211,
+        "cache_write_input_tokens": 91,
+        "output_tokens": 5,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 10310
+       }
+      }
+     },
+     "after": 7
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:39:10.634Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "task_complete"
+      }
+     },
+     "after": 7
+    }
+   ],
+   "usage": {
+    "tool_call_count": 1,
+    "input_tokens": 20519,
+    "output_tokens": 38,
+    "total_tokens": 20557,
+    "cache_read_tokens": 10211,
+    "cache_write_tokens": 10302,
+    "input_includes_cache": true,
+    "service_tier": "default",
+    "models": [
+     {
+      "model": "gpt-6.2-astra",
+      "calls": 2,
+      "input_tokens": 20519,
+      "output_tokens": 38,
+      "cache_read_tokens": 10211,
+      "cache_write_tokens": 10302,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 2
+    }
+   }
+  },
+  {
+   "turn": {
+    "index": 1,
+    "context_id": "ctx-codex-forked",
+    "task_id": "1e02fe1d-a24d-4482-9cb0-ccad3cb6a0f3",
+    "message_id": "99d084c6293a4a27bbde57de66b01a97",
+    "agent_name": "Codex",
+    "agent_version": "1.0.0",
+    "agent_model": "gpt-6.2-astra",
+    "started_at": "2026-12-16T16:39:13.243794Z",
+    "inbound": [
+     "Spawn a sub-agent forked with this conversation's full history (all turns), have it run `echo two` with its shell tool and report the output back, then reply with only that output."
+    ],
+    "state": "completed",
+    "final": [
+     "two"
+    ],
+    "ended_at": "2026-12-16T16:39:26.464406Z",
+    "data": [
+     {
+      "data": {
+       "tool_call_count": 0,
+       "token_usage": {
+        "input_tokens": 53639,
+        "cached_input_tokens": 51880,
+        "cache_write_input_tokens": 1015,
+        "output_tokens": 133,
+        "reasoning_output_tokens": 0
+       }
+      }
+     }
+    ]
+   },
+   "native": [
+    {
+     "type": "thread.started",
+     "thread_id": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+     "timestamp": "2026-12-16T16:39:13.584+00:00"
+    },
+    {
+     "type": "turn.started",
+     "timestamp": "2026-12-16T16:39:13.603+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_0",
+      "type": "agent_message",
+      "text": "I’ll ask a full-history sub-agent to run the command.",
+      "phase": "commentary"
+     },
+     "timestamp": "2026-12-16T16:39:16.241+00:00"
+    },
+    {
+     "type": "item.started",
+     "item": {
+      "id": "item_1",
+      "type": "collab_tool_call",
+      "tool": "spawn_agent",
+      "sender_thread_id": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "receiver_thread_ids": [
+       "01a27fb8-f1e6-7e52-b123-7a2982ed2f78"
+      ],
+      "prompt": null,
+      "agents_states": {},
+      "status": "in_progress"
+     },
+     "timestamp": "2026-12-16T16:39:16.741+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_1",
+      "type": "collab_tool_call",
+      "tool": "spawn_agent",
+      "sender_thread_id": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "receiver_thread_ids": [
+       "01a27fb8-f1e6-7e52-b123-7a2982ed2f78"
+      ],
+      "prompt": null,
+      "agents_states": {},
+      "status": "completed"
+     },
+     "timestamp": "2026-12-16T16:39:16.742+00:00"
+    },
+    {
+     "type": "item.started",
+     "item": {
+      "id": "item_2",
+      "type": "collab_tool_call",
+      "tool": "wait",
+      "sender_thread_id": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "receiver_thread_ids": [],
+      "prompt": null,
+      "agents_states": {},
+      "status": "in_progress"
+     },
+     "timestamp": "2026-12-16T16:39:18.568+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_2",
+      "type": "collab_tool_call",
+      "tool": "wait",
+      "sender_thread_id": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "receiver_thread_ids": [],
+      "prompt": null,
+      "agents_states": {},
+      "status": "completed"
+     },
+     "timestamp": "2026-12-16T16:39:22.757+00:00"
+    },
+    {
+     "type": "item.completed",
+     "item": {
+      "id": "item_3",
+      "type": "agent_message",
+      "text": "two",
+      "phase": "final_answer"
+     },
+     "timestamp": "2026-12-16T16:39:24.335+00:00"
+    },
+    {
+     "type": "turn.completed",
+     "usage": {
+      "input_tokens": 51844,
+      "cached_input_tokens": 41306,
+      "cache_write_input_tokens": 10485,
+      "output_tokens": 129,
+      "reasoning_output_tokens": 0
+     },
+     "timestamp": "2026-12-16T16:39:24.364+00:00"
+    },
+    {
+     "type": "agentenv.usage",
+     "usage": {
+      "input_tokens": 53639,
+      "cached_input_tokens": 51880,
+      "cache_write_input_tokens": 1015,
+      "output_tokens": 133,
+      "reasoning_output_tokens": 0
+     },
+     "model_requests": 5,
+     "timestamp": "2026-12-16T16:39:26.464+00:00"
+    }
+   ],
+   "aux": [
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:39:13.587Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "task_started"
+      }
+     },
+     "after": 2
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "turn_context",
+      "timestamp": "2026-12-16T16:39:13.604Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "model": "gpt-6.2-astra"
+      }
+     },
+     "after": 2
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:16.240Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "message",
+       "status": "completed",
+       "id": "msg_038473900231afab016b22beb3ead0819087b1c143710f947d",
+       "role": "assistant",
+       "content": [
+        {
+         "type": "output_text",
+         "text": "I’ll ask a full-history sub-agent to run the command.",
+         "annotations": [],
+         "logprobs": []
+        }
+       ],
+       "phase": "commentary"
+      }
+     },
+     "after": 3
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:16.702Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "function_call",
+       "status": "completed",
+       "id": "fc_038473900231afab016b22beb42ba48190a68b66f704942d35",
+       "name": "spawn_agent",
+       "namespace": "collaboration",
+       "arguments": "{\"task_name\":\"echo_two\",\"fork_turns\":\"all\",\"message\":\"UlQCpmd2ZXJzaW9uYzEuMGpjaXBoZXJ0ZXh0eQEIb3FXQWxjNTV0NUI3dGV6MVVjTG1vVXZEZGdMeWhNUFJoMHRYZVExUFhraEhmRk9LSlpjckhUbC9FYzNlY3hQSWticVdwZnZXNCtmSmpjWG9VdmRPTWxIVk1TMmlaQ1dKejU2K1lyTkZJRkZKZ3ExUEhXVDlpeGFWZ3UwMmVMaEZOSXhOV1BwaE4zVm9XY2xnQThpMUxlOTlvSXZROUUvUCtIdUsvQW5VbmJRSytab0hIdmM4am5TeW1IQURhREJBTHNwckcySjU5WGhPNE1IaDFvY3EySFVRczA5YUVoMUtsZm5jcTFOdkF1TVhxd1B5RTlHa2lPUjh3RTk1b1VBSlYwQ3JuZz09cHByb3RlY3RlZEtleXNPQUmBomNraWR4KzlJc042clJYbDB3ckRLd1dNbTZPeHQzaXp5X0FNVHczTGJyQkxYbzM5a1Vqd3JhcHBlZERFS3kBWEVRRXRxcmZNMngrVi94VzlHV21Od3VlS1hCYzdmNjRnWm1CTEEzMWg3SXhucWV4R2VReC9DR2pZNVZXSUxwbkpqOGNIdEhDR215dkpPT3FxT1dUZkpPS0prcjQ3VFE2VFo2WXFicVJWUVBNbklYL3BsV0NuUTJCblB0WU1wZThmamg1eUNFdUJhZmJCdC9nN3NHNjdnSmtDb05xMWc5TjRLVnlWWnlwUnlwZVNuN3FzM3dEMnRyT2dvVksvRm93Y2FqMXo1NGFRM29sK0hHZE5LdmxqcEtUak5ad0NoQ3V4M0F2amNrZmI1WEpWdTRVbEI0YWRVL3djUFM0V2lIU1hzd3JEMTFwZHZJbUYxWm9qbk5HcHc4Z1M5NEZMcmdGWC9BYlhZajA1VDk3c3UvVXREajFkaC8vRU9GUVhuRXRQUEVmdDBVcU1rUlFoT25TQndjMGtkZz09cXByb3RlY3RlZEtleXNNU0ZUhqJja2lkeCtXTzJyV21GZFVseUItdnRqTHFpWEt0UnRXTHU3dFFyTkIzNEpDN0IycUxRandyYXBwZWRERUt5AVhGRFZrU01LZS85dHl3KzlKV0RhTmpham9QakxEajQyZ2VkZTJHKzJtbVhQTGF4L1ArQlI4T05UNmVXdG92NFEwYkp5Z2JmMnZFQ1BzWjkwSllVY3RPaHJDOTJIQi93WXpPQ3pTVmx3T1FyZDk3aUljR3dnUzJ6TzFxcnNXcVNIc2U4aXVSOXBtWmJ4bHZxb3hzdWxYYVB1MURUbXQwbnBvK3NpL0YweGM2azA1ZnRDRXJSZkd0N3FPMjR4WGtlS21HNENuWUIyQ0o3emtiRUNyMjAyT0dKdlhjSUYvNlhnQ0pING8xN3cyeWhreGZRRkxmcWhVd015OUQvckFac3FjYjlTcU5DTGV4MHgyNG9sOUlDSUJOa2tvSWpCei9qdTJpOTAyeUpOS1hmVHB5Qnh5M3YySG9BTkpVTUg0aHkzcDlCaC9ZbkZ4TzRSV1dLUS81VG0xNVE9PaJja2lkeCtCN1dqSUZOYVk4ZFctZnhhVTAwMElZd1Y3bTRoUE0zcEw0MkZVOW1HeGRrandyYXBwZWRERUt5AVhURzhrUDc1dEdBZm1sV25VelJ2M2VLYXFBUDlWZElqRzh5dm1BTW9uWjJZMm0xcDM1aFY2Z040L1psYmJMbjJSa2c0SXpQblFiNnRPVFJIUW8zazVkR09vZzVGZXZGNy9EU0paUVFxaE1JV3ZhY0JJN1Nhb2RUWXphd1h2eWpldTJkRU5wZWZJclpHNWZLNUFuaU8vSFcxeTNPMTNHTmVjY1FtY3Z5YVp1RGlpSjV3VzR6NEx5aDZJQXRFcXUrMk91M1BUZ1gvR0psNEc3UjRFSmNmM3RkdXNjOEVmR3J4YUN3OUJidFMwMUNsU21vSTQ3cGczU21hSnhpYWd5L3N0V2kxWnNmbGgxd2NUVEhQdHllZ2MyWFhaZHhpVGMzRVQ0TE91TWdyRHlDdWQyUGZQcEh2Y0lreVcrTlE3dVo2MXg1Q1M4bWVOMlF4TUFLZXNVdk1udnc9PaJja2lkeCtWaVpyb1otTnViVE9nVVFwLW4xS25CVTEwaU13cmh3UGp5R1ppSGt1eFVFandyYXBwZWRERUt5AVhpazV5YUNvZ2p2ZVNJUjFnTC95dkFEWlVZd0prK2RRejBCTWxiSy90eVhUN2YzakJDQUdXRE42b1ZydzNxLzkzUXNEWE55RysvKytkMGJ6cS9IWE5JUzI5ejF5eGpDOHhGdXJvTmZmUkdhSWJZVW0vM0RRUEVGN01IdkltcEh1ZlBxWnV2SzlKT0pzM0d5WDhhWmI5SVAyamZMZnMvNlZRSnR5SFprSzJlVlRmYVpmbmU3WmtRWDJYeGh6bFU2b2RpbEtFMkt4dXhvSWsxZ3MvS25QcGduSmEzRkoremtqaC9CemlPbjJPZnZuc2hzeEJhNEJTM1JyU1ZHSXE4Y2RGMjI3bExKYnoyN1NwRjBVWXRPTndjd3BBK2x6aVFDNmpRR2gvK0xEZ1lyR2o4bDM0S0x2N1Y3R0FnYzdGNmpsRkFEK2Z5TDlxWjZCaWVUSmZzenNJcVE9PaJja2lkeCtBNFR2TVcyajM5cWpiRVFXREhiakVORXRxZFZhMk10UncxSkh5U2dlbTNRandyYXBwZWRERUt5AVhvOW1ocmtGWWdXMi9sOENuNzRDZ0RFaGxHV2VNdzZqNnUxb2RvVUpQdEdyNWV1VjFGMEkwMWJFNVpZcGRCUE5LZy9BbUdxMmlVakFBM2tNWmxKalVjNTBONDQ2aU5aRGQwN2tzbjVzMjlnNmlxc0N0eWFuZmRFM01hV244dkZDUTY4ay85R0NPZ3haK0pMVzNDMCtNa3RiUTcrNVUwNVM4VVRrRVBPbHhOVktXdEQrWlZ4aktFNFNJV2dwVndvMnRNQkp4Y2dxQWJmeVRpTlVRYldJQkk5NUdXV2dtTThGTlJkdlYxWWpEUCtmbzNYa25lL3daZEk0WmFyc2ZNc01JQlBVQWpEUk03WGZWVThtRW03MG5aVy9PSFIycW5OOEIvRHVXaWgycmZsZkNDcXlSTDY2bndHUFFJSkExMS8yeWpLV0Ryd3p5dmFOalJ5UHdpQmdpOFE9PaJja2lkeCtLdXlEN0NmNnNPNjY2UDU2Um1pcVFyLXZFbHZCVTdqVjg4ZXdnUUpVYTRjandyYXBwZWRERUt5AVhadER4WTk3NXRYTWM1WXVvZkNIQjZtSkFVN2VmN1JxVCt5MkxIVG9od3RyUFd1UHVZVldJSTFNcHNtVm5ySnFUYzMwSUxIQ2ZPYjM4YTViNzJjZkdyN2dtdktNa2c5bnV2M2pIaERaYW5GQXkyVHVzeWVHZ3NqeUxLcVBza2lsZkloSitRVGloTmdWR01YV01VekkyZkdOcnpQdUMrN0F1K256SnB0R3REMmRUYjNVN1Z3WWtJSXJOU2I0VVNGL3J2NnJ1aHpCNEZKdEE5VU40OFFvNWxTOVI4dDB2MVhVellCNVowZWpaWXdyYStKZm1LaTRWaE1lL0NWZ2RsN3dIOGxPeFZjVTl3ZWRWam10VUZGZEVPcUdyZFZkQTI1eWRjYWp0clQzaWk3TGEvS3h5eDdHeC83V2tXQXJwR1dZL1pkRG1TVEZiTWlSUkxTVytvS3ZNWlE9PaJja2lkeCstM1Y1c2VwcUNIbXVPRV9fb1M3OHNpTWY3aE1BbldHd2RUZWRHR19sbGpzandyYXBwZWRERUt5AVhUdmhPWm9uRTJEN2JiRzZWRERLWURaL2s5a3pNZmM3akh5MkZVdVpkZmJsTEZkeFlNYVJBQXZWTTVLcnVZTjZncUtteGMxM0JpaWNFRlRxbEZwSGw1eHhHc29Vc2NGbEdQdjJrVWEydTdVV3BQbXVJZWNadGdvSDN6V1FSQ2doUXFxQ0lwelU4RFhvV2I4ZGpQTHVjMjZ3QTlYdmJKcUJDbDZHL3dWVE13RDNpVllUMjIxYm1QWVhlTTZrcmlhRDhDempIY1VaTTlENHZRZXhuN2Y0TWhOdTZmNVkxaG1RT29QWHNFT3J4VVdpTU5FbE5ZN3d3Zm5CK0puUXJsNytMaWl6ejI1ak9hRkxWcVkxSHZqSE4xc1pHd0VZdURYdHFLMkNBZm9mMmVKUzF4cHoyVkpNWndaejFOZkV3WGdVVVgySHRTbG1qbStMa0VmU1VJWFRCdFE9PWljcmVhdGVkQXQaayK+tGp0dGxTZWNvbmRzGgHhM4A=\"}",
+       "call_id": "call_Cjf67K5pOmaeShKJdHWvC5zV"
+      }
+     },
+     "after": 3
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "session_meta",
+      "timestamp": "2026-12-16T16:39:16.720Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "id": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+       "parent_thread_id": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+       "agent_path": "/root/echo_two",
+       "agent_nickname": "Popper",
+       "cli_version": "0.177.4"
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:39:16.742Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "type": "task_started"
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "turn_context",
+      "timestamp": "2026-12-16T16:39:16.752Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "model": "gpt-6.2-astra",
+       "effort": "low"
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:39:16.764Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "response_id": "resp_038473900231afab016b22beb26a088190837f7cc9b8d76eb8",
+       "usage": {
+        "input_tokens": 10356,
+        "cached_input_tokens": 10302,
+        "cache_write_input_tokens": 51,
+        "output_tokens": 65,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 10421
+       }
+      }
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:16.768Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "function_call_output",
+       "id": "fco_01a27fb8-f220-79d3-950a-c54bb0752ef1",
+       "call_id": "call_Cjf67K5pOmaeShKJdHWvC5zV",
+       "output": "{\"task_name\":\"/root/echo_two\"}"
+      }
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:18.084Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "type": "message",
+       "status": "completed",
+       "id": "msg_0a08263681e211a6016b22beb5ef648190bbaa47a61f89009e",
+       "role": "assistant",
+       "content": [
+        {
+         "type": "output_text",
+         "text": "Running `echo two`.",
+         "annotations": [],
+         "logprobs": []
+        }
+       ],
+       "phase": "commentary"
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:18.267Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "type": "custom_tool_call",
+       "id": "ctc_0a08263681e211a6016b22beb6042c81908767a5892b067024",
+       "status": "completed",
+       "call_id": "call_cVZVm0DmDbutdhin1bg9cwEm",
+       "name": "exec",
+       "input": "text((await tools.exec_command({cmd:\"echo two\"})).output)\n"
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:39:18.279Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "response_id": "resp_0a08263681e211a6016b22beb4e9748190bb190479fcda1f11",
+       "usage": {
+        "input_tokens": 11126,
+        "cached_input_tokens": 10353,
+        "cache_write_input_tokens": 79,
+        "output_tokens": 37,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 11163
+       }
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:18.303Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "type": "custom_tool_call_output",
+       "id": "ctco_01a27fb8-f81f-73e1-b66f-63ffd09afc71",
+       "call_id": "call_cVZVm0DmDbutdhin1bg9cwEm",
+       "output": [
+        {
+         "type": "input_text",
+         "text": "Script completed\nWall time 0.0 seconds\nOutput:\n"
+        },
+        {
+         "type": "input_text",
+         "text": "two\n"
+        }
+       ]
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 5
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:18.560Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "function_call",
+       "status": "completed",
+       "id": "fc_07b9fc7b57a85811016b22beb63a048197a5d7e2f6d719db58",
+       "name": "wait_agent",
+       "namespace": "collaboration",
+       "arguments": "{\"timeout_ms\":60000}",
+       "call_id": "call_8PHdMvgB3f7BqeQIVAdiF8zX"
+      }
+     },
+     "after": 6
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:39:18.585Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "response_id": "resp_07b9fc7b57a85811016b22beb4fa988197a52f5568f77d6d45",
+       "usage": {
+        "input_tokens": 10443,
+        "cached_input_tokens": 10353,
+        "cache_write_input_tokens": 87,
+        "output_tokens": 21,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 10464
+       }
+      }
+     },
+     "after": 6
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:22.673Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "type": "message",
+       "status": "completed",
+       "id": "msg_0cf26513cd786baf016b22beba59a48190a0464268a18291ce",
+       "role": "assistant",
+       "content": [
+        {
+         "type": "output_text",
+         "text": "two",
+         "annotations": [],
+         "logprobs": []
+        }
+       ],
+       "phase": "final_answer"
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 6
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:39:22.736Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "response_id": "resp_0cf26513cd786baf016b22beb67f2c81908c362d7e789ce49c",
+       "usage": {
+        "input_tokens": 11188,
+        "cached_input_tokens": 10432,
+        "cache_write_input_tokens": 753,
+        "output_tokens": 5,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 11193
+       }
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 7
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:39:22.748Z",
+      "thread": "01a27fb8-f1e6-7e52-b123-7a2982ed2f78",
+      "payload": {
+       "type": "task_complete"
+      },
+      "parent": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4"
+     },
+     "after": 7
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:22.757Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "function_call_output",
+       "id": "fco_01a27fb9-0985-7f43-af6a-c6a0be07dac5",
+       "call_id": "call_8PHdMvgB3f7BqeQIVAdiF8zX",
+       "output": "{\"message\":\"Wait completed.\",\"timed_out\":false}"
+      }
+     },
+     "after": 7
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "response_item",
+      "timestamp": "2026-12-16T16:39:24.335Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "message",
+       "status": "completed",
+       "id": "msg_028c68bb99cef852016b22bebc284081979c708c12231b285e",
+       "role": "assistant",
+       "content": [
+        {
+         "type": "output_text",
+         "text": "two",
+         "annotations": [],
+         "logprobs": []
+        }
+       ],
+       "phase": "final_answer"
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "token_usage_record",
+      "timestamp": "2026-12-16T16:39:24.349Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "response_id": "resp_028c68bb99cef852016b22bebaeb948197bbdab0f19794a796",
+       "usage": {
+        "input_tokens": 10526,
+        "cached_input_tokens": 10440,
+        "cache_write_input_tokens": 45,
+        "output_tokens": 5,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 10531
+       }
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "rollout",
+     "record": {
+      "type": "event_msg",
+      "timestamp": "2026-12-16T16:39:24.358Z",
+      "thread": "01a27fb8-cd59-79f2-b05a-df7b5bd0c7e4",
+      "payload": {
+       "type": "task_complete"
+      }
+     },
+     "after": 9
+    }
+   ],
+   "usage": {
+    "tool_call_count": 0,
+    "input_tokens": 53639,
+    "output_tokens": 133,
+    "total_tokens": 53772,
+    "cache_read_tokens": 51880,
+    "cache_write_tokens": 1015,
+    "input_includes_cache": true,
+    "service_tier": "default",
+    "models": [
+     {
+      "model": "gpt-6.2-astra",
+      "calls": 5,
+      "input_tokens": 53639,
+      "output_tokens": 133,
+      "cache_read_tokens": 51880,
+      "cache_write_tokens": 1015,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 5
+    }
+   }
+  }
+ ]
+}

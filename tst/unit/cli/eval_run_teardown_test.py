@@ -22,13 +22,16 @@ class _Deploys:
     """Records a sandbox on the fake backend, then naps."""
 
     def __init__(self, id, nap):
-        self.id, self.version, self.steps, self.nap = id, 1, [], nap
+        self.id, self.version, self.steps, self.nap, self.headline_verifiers = id, 1, [], nap, None
 
     async def run(self, context, **_):
         context.deployed_sandboxes.append(DeployedSandbox(
             sandbox_name="box", sandbox_id=f"sb-{self.id}", sandbox_mode="vm", sandbox_type="fake"))
         await asyncio.sleep(self.nap)
         return context
+
+    def to_dict(self):
+        return {"id": self.id, "version": self.version, "steps": []}
 
 
 def test_ctrl_c_cancels_the_running_runs_lets_a_finished_ones_teardown_finish_and_exits_130(monkeypatch):
@@ -66,5 +69,5 @@ def test_ctrl_c_cancels_the_running_runs_lets_a_finished_ones_teardown_finish_an
     assert result.exit_code == 130, result.output
     assert sorted(terminated) == ["sb-done", "sb-slow"]
     assert "Cancelling the runs (Ctrl-C again to stop waiting for them)" in result.output
-    assert "  [done] PASSED" in result.output
+    assert "  [done] completed" in result.output
     assert "  [slow] CANCELED" in result.output

@@ -1,5 +1,5 @@
 """A stock MCPServerEnv deploys through a plugin's environment provider: the provider gets every option, its record is
-registered as it returns it, and the env holds no sandbox of ours. Loads hand the server a signed URL; reattaching a
+registered as it returns it, and the env holds no sandbox of ours. Loads hand the server a signed URL for each file; reattaching a
 plugin's record touches no sandbox and looks up no provider; close() closes the provider that deployed. A MultiEnv
 child is still the gateway's, whatever type it declares."""
 
@@ -13,9 +13,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from agentenv_protocol import DATA_OBJECTS_EXTENSION_URI
 
 from agent_env.config import get_config, reset_config
-from agent_env.env.env import DeployedEnv, DeployedSandboxEnv
+from agent_env.env.env import DeployedEnv, DeployedGatewayEnv, DeployedSandboxEnv
 from agent_env.env.envs._deployment import LOAD_OPERATIONS
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
@@ -25,6 +26,7 @@ from agent_env.plugins import _discovery
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
 from agent_env.providers.env_providers.env_provider import EnvironmentProvider
 from agent_env.providers.env_providers.env_server_provider import EnvironmentServerProvider
+from agent_env.task.teardown import RecordedSandbox
 
 _URL = "https://plug.example"
 _CARD = {"name": "email", "url": "/agentenv"}
@@ -91,9 +93,12 @@ async def _deploy(env, **kwargs):
         return await env.deploy(**kwargs)
 
 
-def _artifact():
-    return SimpleNamespace(environment_name="email", get_file_artifact=lambda: SimpleNamespace(
-        filename="email.json", object_url="s3://bucket/email.json", content_type="application/json"))
+def _artifact(*paths: str):
+    """The email environment's artifact: its one file, email.json, or a file at each of ``paths``."""
+    files = {path: SimpleNamespace(filename=path.rsplit("/", 1)[-1], object_url=f"s3://bucket/{path}",
+                                   content_type="application/json") for path in paths or ("email.json",)}
+    return SimpleNamespace(environment_name="email", file_artifact_refs=dict.fromkeys(paths) if paths else None,
+                           get_file_artifact=lambda: files["email.json"], get_file_artifacts=lambda: files)
 
 
 def test_reading_a_stored_env_looks_up_no_environment_provider(monkeypatch):
@@ -148,6 +153,22 @@ async def test_a_plugin_env_loads_by_a_signed_url_with_no_staging(sent):
     assert [json.loads(r.content)["method"] for r in sent] == ["data/reset", "data/add"]
     assert [str(r.url) for r in sent] == [f"{_URL}/agentenv"] * 2
     assert json.loads(sent[1].content)["params"]["parts"][0]["file"] == {"uri": "https://signed.example/email.json?sig=1", "mimeType": "application/json", "name": "email.json"}
+
+
+@pytest.mark.asyncio
+async def test_a_plugin_env_loads_each_of_several_files_by_its_own_signed_url_with_its_path(sent):
+    env = _env()
+    await _deploy(env)
+    store = _store(None)
+    store.signed_get_url.side_effect = lambda url, ttl: url.replace("s3://bucket/", "https://signed.example/")
+    with _stores(store):
+        await env.load_environment_artifact(_artifact("inbox/a.json", "sent.json"))
+
+    ttl = len(LOAD_OPERATIONS) * data_plane_load_timeout_s(2 * _SIZE)
+    assert [c.args for c in store.signed_get_url.call_args_list] == [("s3://bucket/inbox/a.json", ttl), ("s3://bucket/sent.json", ttl)]
+    assert json.loads(sent[1].content)["params"]["parts"] == [
+        {"kind": "file", "file": {"uri": f"https://signed.example/{path}", "mimeType": "application/json", "name": path.rsplit("/", 1)[-1]},
+         "metadata": {DATA_OBJECTS_EXTENSION_URI: {"path": path}}} for path in ("inbox/a.json", "sent.json")]
 
 
 @pytest.mark.asyncio
@@ -207,9 +228,9 @@ async def test_close_closes_the_plugin_that_deployed():
 async def test_a_multi_env_child_of_a_plugin_type_is_still_the_gateways():
     child = _env()
     multi = MultiEnv(id="multi", version=1, mcp_server_envs=[child])
-    record = SimpleNamespace(env_id="multi", env_version=1, sandbox_id="gw", sandbox_type="modal", sandbox_ids={},
-                             env_state_instance_ids=[], instance_id="i", mcp_server_name="m", environment_card=None,
-                             environment_card_url=None, gateway_url="https://gw.example")
+    record = DeployedGatewayEnv(env_id="multi", env_version=1, sandbox_id="gw", sandbox_type="modal", instance_id="i",
+                                mcp_server_name="m", gateway_url="https://gw.example", mcp_url="https://gw.example/mcp",
+                                db_web_url=None)
     gw = MagicMock(sandbox_id="gw", mode="vm", type="modal")
     with patch("agent_env.env.env.Env.get", return_value=multi), \
          patch("agent_env.providers.build_sandbox_provider", return_value=MagicMock(get_sandbox=AsyncMock(return_value=gw))), \
@@ -469,9 +490,9 @@ async def test_validate_cleanup_terminates_the_sandboxes_a_plugins_record_names(
     context = SimpleNamespace(deployed_envs=[record], deployed_agents=[], instance_id="task-inst")
     with patch("agent_env.task.Task.put", return_value=MagicMock(id="t", version=1, run=AsyncMock(return_value=context))), \
          patch("agent_env.env.env.Env.get", return_value=_env()), \
-         patch("agent_env.task_step.task_steps.teardown_sandboxes._terminate", AsyncMock()) as terminate:
+         patch("agent_env.task.teardown.terminate", AsyncMock()) as terminate:
         assert await _env().validate() == "task-inst"
-    terminate.assert_awaited_once_with("sb-1", "local", "env")
+    terminate.assert_awaited_once_with(RecordedSandbox("sb-1", "local", "env"))
 
 
 @pytest.mark.asyncio
@@ -517,10 +538,10 @@ async def test_validate_cleanup_terminates_every_sandbox_even_when_one_is_alread
     record = DeployedSandboxEnv(env_id="mcp-email", env_version=1, env_provider_type="plugin_kw", mcp_url=f"{_URL}/mcp",
                                 sandbox_id="sb-gone", sandbox_type="local", sandbox_ids={"mcp_server": {"email": "sb-2"}})
     context = SimpleNamespace(deployed_envs=[record], deployed_agents=[], instance_id="task-inst")
-    terminate = AsyncMock(side_effect=lambda sandbox_id, *_: (_ for _ in ()).throw(RuntimeError("gone")) if sandbox_id == "sb-gone" else None)
+    terminate = AsyncMock(side_effect=lambda sandbox: (_ for _ in ()).throw(RuntimeError("gone")) if sandbox.sandbox_id == "sb-gone" else None)
     with patch("agent_env.task.Task.put", return_value=MagicMock(id="t", version=1, run=AsyncMock(return_value=context))), \
          patch("agent_env.env.env.Env.get", return_value=_env()), \
-         patch("agent_env.task_step.task_steps.teardown_sandboxes._terminate", terminate), caplog.at_level("WARNING"):
+         patch("agent_env.task.teardown.terminate", terminate), caplog.at_level("WARNING"):
         await _env().validate()
-    assert sorted(c.args[0] for c in terminate.await_args_list) == ["sb-2", "sb-gone"]
+    assert sorted(c.args[0].sandbox_id for c in terminate.await_args_list) == ["sb-2", "sb-gone"]
     assert "terminate sb-gone failed" in caplog.text

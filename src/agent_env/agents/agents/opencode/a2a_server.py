@@ -20,9 +20,10 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 
@@ -64,8 +65,10 @@ from pydantic import Field, field_validator
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 
+from opencode_atif import OpenCodeAtif
 from opencode_bridge import (
     ERROR_MESSAGE_LIMIT,
+    OpenCodeTools,
     event_session_id,
     export_session,
     get_last_attribution_snapshot,
@@ -131,12 +134,24 @@ def _changelog_backup_exclusions() -> list[str]:
 
 class OpenCodeConfig(AgentConfig):
     model: str | None = None
+    # The API the model is called on; None picks it from the model's name (opencode_api.model_api).
+    api: Literal["messages", "responses", "chat"] | None = None
     effort: str | None = None
+    # The output tokens, reasoning included, one model request may produce; None asks what the model's own harness
+    # would (opencode_api).
+    max_output_tokens: int | None = Field(default=None, gt=0)
+    # The window the CLI auto-compacts a session against; None leaves auto-compaction off (opencode_bridge).
+    context_window: int | None = Field(default=None, gt=0)
     system_prompt: str | None = None
     output_format: dict[str, Any] | None = None
     project_id: str | None = None
     task_id: str | None = None
     timeout_seconds: int = Field(default=1800, gt=0)
+    max_turns: int | None = None
+    # Which of the CLI's own tools it may use. With any selection, the tools of the MCP servers agent-env gives it stay.
+    builtin_tools: OpenCodeTools | None = None
+    # False: the CLI's own web tools, websearch and webfetch, are off whatever builtin_tools selects.
+    web_tools: bool = True
 
     @field_validator("output_format")
     @classmethod
@@ -265,6 +280,30 @@ _HOST_WORKDIR = "/app"
 _INSTALL_COMMANDS_HOST = [_UNPACK, _ENDPOINT + f"bash {{work_dir}}/agent/install.sh host {{agent_name}} {{a2a_port}} {_HOST_WORKDIR}"]
 
 
+# Each `opencode run` peaks near 900 MB, and the server, its bridge and the OS need about 1 GB more. A VM that ran
+# every concurrent turn at once ran out of memory and its kernel killed one (exit -9), so turns past the cap wait.
+TURN_MEMORY_MB, RESERVED_MEMORY_MB = 900, 1024
+
+
+def max_concurrent_turns(environ: Mapping[str, str] = os.environ) -> int:
+    """How many `opencode run` processes may run at once: OPENCODE_MAX_CONCURRENT_TURNS, else as many as memory fits."""
+    if configured := environ.get("OPENCODE_MAX_CONCURRENT_TURNS"):
+        return max(1, int(configured))
+    return max(1, (memory_mb() - RESERVED_MEMORY_MB) // TURN_MEMORY_MB)
+
+
+def memory_mb(cgroup_limit: Path = Path("/sys/fs/cgroup/memory.max")) -> int:
+    """The memory this server's processes may use: the machine's, or its cgroup's limit when that's lower."""
+    total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    try:
+        limit = cgroup_limit.read_text().strip()
+    except OSError:
+        limit = "max"
+    if limit.isdigit():
+        total = min(total, int(limit))
+    return total // 2**20
+
+
 @a2a_agent(
     identity=AgentIdentity(
         name="OpenCode",
@@ -281,7 +320,7 @@ _INSTALL_COMMANDS_HOST = [_UNPACK, _ENDPOINT + f"bash {{work_dir}}/agent/install
     config=OpenCodeConfig,
     extensions=(
         MCP_CONFIG_V1,
-        enable(TRAJECTORY_V1, live=True),
+        enable(TRAJECTORY_V1, live=True, native=TRAJECTORY_FORMAT, atif=OpenCodeAtif),
         enable(ATTRIBUTION_PROBE_V1),
         enable(
             INSTALL_V1,
@@ -289,8 +328,10 @@ _INSTALL_COMMANDS_HOST = [_UNPACK, _ENDPOINT + f"bash {{work_dir}}/agent/install
             # Port the agent's A2A server listens on inside the container.
             a2a_port=8000,
             # Every placeholder referenced in install_commands must be in this list.
+            optional_params=["control_token"],
             required_params=["container", "work_dir", "agent_ctx_tar", "a2a_port", *_ENDPOINT_PARAMS],
             install_commands_host=_INSTALL_COMMANDS_HOST,
+            optional_params_host=["control_token"],
             required_params_host=["work_dir", "agent_ctx_tar", "a2a_port", "agent_name", *_ENDPOINT_PARAMS],
             workdir_host=_HOST_WORKDIR,
             user_host="root",
@@ -305,6 +346,7 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
     """Bridges A2A tasks onto `opencode run`."""
 
     def __init__(self) -> None:
+        self._turn_slots = asyncio.Semaphore(max_concurrent_turns())
         self._turn_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._changelog: dict[str, Any] | None = None
         self._changelog_lock = asyncio.Lock()
@@ -337,23 +379,31 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
             except FilePartMaterializeError as exc:
                 return TaskResult.failure("filepart_error", str(exc), error_type="infra_error")
             try:
-                result = await run_opencode(
-                    prompt=prompt,
-                    context_id=context_id,
-                    session_id=session_id,
-                    model=request.config.model,
-                    effort=request.config.effort,
-                    mcp_servers=dict(request.mcp_servers),
-                    system_prompt=request.config.system_prompt,
-                    output_format=request.config.output_format,
-                    timeout_s=request.config.timeout_seconds,
-                    project_id=request.config.project_id,
-                    task_id=request.config.task_id,
-                    role=request.config.role,
-                    attachment_paths=attachments,
-                    event_callback=record,
-                    workspace=str(WORKSPACE_DIR),
-                )
+                async with self._turn_slots:
+                    result = await run_opencode(
+                        prompt=prompt,
+                        context_id=context_id,
+                        session_id=session_id,
+                        model=request.config.model,
+                        api=request.config.api,
+                        effort=request.config.effort,
+                        max_output_tokens=request.config.max_output_tokens,
+                        context_window=request.config.context_window,
+                        mcp_servers=dict(request.mcp_servers),
+                        system_prompt=request.config.system_prompt,
+                        output_format=request.config.output_format,
+                        timeout_s=request.config.timeout_seconds,
+                        project_id=request.config.project_id,
+                        task_id=request.config.task_id,
+                        role=request.config.role,
+                        attachment_paths=attachments,
+                        builtin_tools=request.config.builtin_tools,
+                        web_tools=request.config.web_tools,
+                        event_callback=record,
+                        aux_callback=request.trajectory.aux if request.trajectory.builds_atif else None,
+                        workspace=str(WORKSPACE_DIR),
+                        max_turns=request.config.max_turns,
+                    )
             except Exception:
                 logger.exception("OpenCode invocation failed")
                 return TaskResult.failure(
@@ -364,7 +414,7 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
             await self._capture_changelog()
 
         parts = [TextPart(text=result.response or result.error or "")]
-        usage = Usage(tool_call_count=result.tool_call_count)
+        usage = result.usage or Usage(tool_call_count=result.tool_call_count)
         if result.error:
             details = {"error_type": "cli_error", "error_message": result.error[:ERROR_MESSAGE_LIMIT]}
             if result.error_code:
@@ -482,7 +532,7 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
                     ["tar", "--ignore-failed-read", f"--listed-incremental={pending_snar}",
                      *_changelog_backup_exclusions(),
                      f"--exclude={_CHANGELOG_DIR}", "-czf", str(archive), *roots, str(record)],
-                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=_real_time_env(),
                 )
                 await config["uploader"].upload(f"{sequence:06d}.tgz", archive)
                 pending_snar.replace(_CHANGELOG_SNAR)
@@ -608,8 +658,15 @@ def _baseline_changelog(roots: list[str]) -> None:
         ["tar", "--ignore-failed-read", f"--listed-incremental={_CHANGELOG_SNAR}",
          *_changelog_backup_exclusions(),
          "-cf", "/dev/null", *present],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=_real_time_env(),
     )
+
+
+def _real_time_env() -> dict[str, str]:
+    """This server's environment for the changelog's tar, which keeps the time it starts at as the next capture's
+    baseline and archives only the files changed since, by their real mtimes, so it runs on real time: the server
+    does, but libfaketime took the marker out of the server's environment, so what it starts doesn't."""
+    return {**os.environ, "AGENTENV_REAL_TIME": "1"}
 
 
 def gnu_tar() -> bool:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import contextlib
 import functools
 import hashlib
@@ -18,7 +19,8 @@ import modal
 
 from agent_env.attribution import PIPELINE_STEP_KEY, RUN_ID_KEY, Attribution
 from agent_env.config import get_config
-from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy, Sandbox
+from agent_env.providers.sandbox_providers.images import asked
+from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy, RanImage, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_CONTAINER,
     Accepts,
@@ -37,6 +39,13 @@ DEFAULT_APP_NAME = "agent-env"
 # base name instead of the shared default. Resolved per-construction, so it's read
 # from the env at deploy time, not import time.
 MODAL_APP_NAME_ENV_VAR = "AGENT_ENV_MODAL_APP_NAME"
+
+# An env whose container env sets this to "1" gets a Modal OIDC identity token (MODAL_IDENTITY_TOKEN, refreshed in the
+# file at MODAL_IDENTITY_TOKEN_FILE), which it exchanges for short-lived cloud credentials (an AWS role trusting
+# oidc.modal.com, for instance) instead of holding long-lived keys. Only a provider configured with
+# oidc_identity_token = true issues one: cloud roles trust a token by its workspace, so tokens are issued only from a
+# provider whose workspace is reserved for the envs those roles serve. Sandboxes get no token unless they ask for one.
+OIDC_IDENTITY_TOKEN_ENV_VAR = "AGENT_ENV_OIDC_IDENTITY_TOKEN"
 
 # Public: out-of-tree Modal providers (a GPU one, for instance) import it too.
 ECR_READER_SECRET_KEYS = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]
@@ -59,6 +68,10 @@ _STDIN_CHUNK_BYTES = 8 * 1024 * 1024 - ((8 * 1024 * 1024) % 3)
 _CANCELLED_CREATE_WAIT_SECONDS = 30
 # Terminations started after their create's cancel had gone on, kept so they run to their end.
 _LATE_TERMINATIONS: set[asyncio.Task] = set()
+# How long reading what an ended sandbox's process wrote may take, and how many of the last lines of each of its
+# streams it keeps.
+_OUTPUT_READ_SECONDS, _OUTPUT_KEPT_LINES = 15, 1000
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
 
 
 async def _terminate_created(sb: modal.Sandbox) -> None:
@@ -98,8 +111,40 @@ async def _terminate_by_id(client, sandbox_id: str) -> None:
         logger.info("Modal sandbox %s was already gone at terminate", sandbox_id)
 
 
+def _host_within(host: str, ceiling: str) -> bool:
+    """Whether every name ``host`` admits is also admitted by ``ceiling``: equal names, or a ``*.suffix`` ceiling and a
+    host (or ``*.`` pattern) under that suffix."""
+    host, ceiling = host.lower(), ceiling.lower()
+    if ceiling.startswith("*."):
+        return host.endswith(ceiling[1:])
+    return host == ceiling
+
+
+def _cidr_within(cidr: str, ceiling: str) -> bool:
+    import ipaddress
+
+    inner, outer = ipaddress.ip_network(cidr, strict=False), ipaddress.ip_network(ceiling, strict=False)
+    return inner.version == outer.version and inner.subnet_of(outer)
+
+
+def _within_ceiling(requested: NetworkPolicy, ceiling: NetworkPolicy) -> NetworkPolicy:
+    """The egress a sandbox gets under a provider's ceiling: the ceiling when the deploy asks for no limit, otherwise
+    the destinations the deploy asks for that the ceiling also allows. Never more than either; what the ceiling
+    forbids is dropped (and logged), so a narrower request stays narrow."""
+    if not ceiling.restricts_egress:
+        return requested
+    if not requested.restricts_egress:
+        return ceiling
+    hosts = tuple(h for h in requested.allow_hosts if any(_host_within(h, c) for c in ceiling.allow_hosts))
+    cidrs = tuple(c for c in requested.allow_cidrs if any(_cidr_within(c, x) for x in ceiling.allow_cidrs))
+    dropped = [h for h in requested.allow_hosts if h not in hosts] + [c for c in requested.allow_cidrs if c not in cidrs]
+    if dropped:
+        logger.warning(f"egress outside the provider's network policy dropped: {dropped}")
+    return NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=hosts, allow_cidrs=cidrs)
+
+
 def _modal_network_kwargs(policy: NetworkPolicy) -> dict:
-    """``policy`` as Modal ``_experimental_create`` kwargs.
+    """``policy`` as Modal sandbox creation kwargs.
 
     ALLOW_ALL contributes nothing: passing ``outbound_domain_allowlist`` at all flips Modal
     OPEN -> ALLOWLIST and drops raw-IP egress, even for ``["*"]``.
@@ -126,12 +171,59 @@ async def _resolve_i6pn_address(sb: modal.Sandbox) -> Optional[str]:
     return None
 
 
+async def _ended_output(sb: modal.Sandbox) -> Optional[tuple[list[str], list[str]]]:
+    """The last ``_OUTPUT_KEPT_LINES`` lines of each of the output and the errors of ``sb``'s process, once it has
+    exited, read a chunk at a time so no more than those are held; None while it runs, as Modal hands a sandbox's
+    stream only to its end. Reading that fails or takes past ``_OUTPUT_READ_SECONDS`` keeps what it read."""
+    if await sb.poll.aio() is None:
+        return None
+    output, errors = collections.deque(maxlen=_OUTPUT_KEPT_LINES), collections.deque(maxlen=_OUTPUT_KEPT_LINES)
+    try:
+        async with asyncio.timeout(_OUTPUT_READ_SECONDS):
+            failures = await asyncio.gather(_read_lines(sb.stdout, output), _read_lines(sb.stderr, errors),
+                                            return_exceptions=True)
+    except TimeoutError:
+        failures = [TimeoutError(f"reading took past {_OUTPUT_READ_SECONDS} s")]
+    for failure in failures:
+        if failure is not None:
+            logger.info(f"Couldn't read all the output of Modal sandbox {sb.object_id}: {fmt_exc(failure)}")
+    return list(output), list(errors)
+
+
+async def _read_lines(stream, kept: collections.deque) -> None:
+    """Each line of ``stream``, a sandbox's, into ``kept``, a chunk at a time; blank ones left out."""
+    partial = ""
+    async for chunk in stream:
+        *whole, partial = _LINE_BREAK.split(partial + chunk)
+        kept.extend(line for line in whole if line)
+    if partial:
+        kept.append(partial)
+
+
+def _last_lines(ended: Optional[tuple[list[str], list[str]]], lines: int) -> list[str]:
+    """The last ``lines`` of an ended sandbox's output and errors, ``ended``, its output's then its errors'. Modal keeps
+    no order between the two, so each keeps at least half of them, or all it has, and neither crowds out the other's
+    last lines."""
+    if ended is None:
+        return []
+    output, errors = ended
+    from_errors = min(len(errors), max(lines // 2, lines - len(output)))
+    from_output = min(len(output), lines - from_errors)
+    return output[len(output) - from_output:] + errors[len(errors) - from_errors:]
+
+
 class _ModalStreamAdapter:
     def __init__(self, stream):
         self._stream = stream
 
     async def read(self) -> bytes:
         return await self._stream.read.aio()
+
+    async def __aiter__(self):
+        # Chunks as Modal delivers them, so a caller can stream a large output (collect_artifacts
+        # decoding a multi-GB file) instead of holding all of it in worker memory.
+        async for chunk in self._stream:
+            yield chunk
 
 
 class _ModalProcessAdapter:
@@ -156,6 +248,7 @@ class ModalSandbox(Sandbox):
         self.vnc_url = None
         self.mode = SANDBOX_MODE_CONTAINER
         self.network_policy = network_policy
+        self._ended: Optional[tuple[list[str], list[str]]] = None
 
     @property
     def private_host(self) -> str | None:
@@ -164,6 +257,15 @@ class ModalSandbox(Sandbox):
 
     async def terminate(self) -> None:
         await self._sb.terminate.aio()
+
+    async def exit_status(self) -> Optional[int]:
+        return await self._sb.poll.aio()
+
+    async def output_tail(self, lines: int) -> list[str]:
+        """The last ``lines`` lines its container wrote, once it has exited; none while it runs."""
+        if self._ended is None:
+            self._ended = await _ended_output(self._sb)
+        return _last_lines(self._ended, lines)
 
     async def exec(self, *command: str):
         process = await self._sb.exec.aio(*command, text=False)
@@ -232,6 +334,10 @@ class ModalSandboxProvider(SandboxProvider):
     # containers share i6pn, Modal's private network.
     CONTAINER_ACCEPTS = Accepts.NAME_OR_CONTEXT
     PRIVATE_NETWORK = True
+    WEBSOCKETS = True
+    # A sandbox's /dev/shm is a tmpfs as large as its host's memory, more than an app can ask for, which create_container
+    # can't size: Modal's SDK has no option for it.
+    SHARED_MEMORY = True
 
     @classmethod
     def supports_network_policy(cls, policy: NetworkPolicy) -> bool:
@@ -243,16 +349,35 @@ class ModalSandboxProvider(SandboxProvider):
         gpu: Optional[str] = None,
         ecr_pull_secret_name: Optional[str] = None,
         environment_name: Optional[str] = None,
+        idle_timeout: Optional[int] = None,
+        sandbox_type: Optional[str] = None,
+        token_id: Optional[str] = None,
+        token_secret: Optional[str] = None,
+        oidc_identity_token: bool = False,
+        network_policy: Optional[dict] = None,
     ):
+        """``sandbox_type``, ``token_id``/``token_secret`` (``env:``/``secret:`` references) and ``oidc_identity_token``
+        let a second ``[sandbox.providers.<name>]`` table run sandboxes in another Modal workspace, e.g. one reserved
+        for a restricted dataset, whose envs may request identity tokens. Without them the provider is the default
+        ``modal`` one: the deployment's Modal credentials, and no identity tokens. ``network_policy`` (a NetworkPolicy
+        dict, e.g. ``{"mode": "allowlist", "allow_hosts": [...]}``) is a ceiling on every sandbox the provider makes: a
+        deploy gets its own narrower policy, or the ceiling when it asks for none."""
         self._app_name = _resolve_app_base_name(app_name)
+        if sandbox_type and sandbox_type != self._sandbox_cls.type:
+            # The registry requires a sandbox's .type to equal its provider's config key.
+            self._sandbox_cls = type(f"{self._sandbox_cls.__name__}[{sandbox_type}]", (self._sandbox_cls,), {"type": sandbox_type})
+        if (token_id is None) != (token_secret is None):
+            raise ValueError("set both token_id and token_secret, or neither")
+        self._credential_refs = (token_id, token_secret) if token_id is not None else None
+        self._oidc_identity_token = oidc_identity_token
+        # A ceiling on every sandbox's egress, whatever a deploy asks for: a provider whose sandboxes hold credentials
+        # to restricted data (oidc_identity_token) pins where they may connect. A narrower deploy policy stays narrower.
+        self._enforced_policy = NetworkPolicy.from_dict(network_policy) if network_policy else None
         self._ecr_pull_secret_name = ecr_pull_secret_name
         self._environment_name = environment_name
+        self._idle_timeout = idle_timeout
         self._client: Optional[modal.Client] = None
-        # Optional Modal GPU spec (e.g. "H100", "A100", "H100:2"). When set, create_container
-        # provisions the sandbox with the V1 ``modal.Sandbox.create`` factory (which accepts
-        # ``gpu=`` + docker-in-gVisor) instead of the V2 ``_experimental_create``, which
-        # cannot attach a GPU. V1 has no ``i6pn``, so a GPU sandbox has no private-IPv6
-        # east-west networking (fine for a single sandbox; not for an i6pn mesh).
+        # GPU sandboxes use the V1 backend, which supports Docker in gVisor but not i6pn.
         self._gpu = gpu
         # Looked up on demand and cached by name.
         self._apps: dict[str, modal.App] = {}
@@ -266,7 +391,10 @@ class ModalSandboxProvider(SandboxProvider):
     async def _get_client(self) -> modal.Client:
         if self._client is None:
             from agent_env.config import get_config
-            token_id, token_secret = get_config().get_modal_credentials()
+            if self._credential_refs is not None:
+                token_id, token_secret = (get_config().resolve_reference(ref) for ref in self._credential_refs)
+            else:
+                token_id, token_secret = get_config().get_modal_credentials()
             self._client = await modal.Client.from_credentials.aio(token_id, token_secret)
             self._token_id = token_id
         return self._client
@@ -329,21 +457,20 @@ class ModalSandboxProvider(SandboxProvider):
         expose_externally: bool = True,
         vnc_port: Optional[int] = None,
         private_network: bool = False,
+        shm_mb: Optional[int] = None,
     ) -> Sandbox:
         # The private network is i6pn, Modal's network between sandboxes, in the configured region.
         i6pn = private_network
         region = get_config().modal_default_region if private_network else None
-        # GPU sandboxes need the V1 ``Sandbox.create`` factory: the V2
-        # ``_experimental_create`` has no ``gpu`` parameter and cannot attach one. V1 in
-        # turn has no ``i6pn``, so reject that combination up front — before any Modal
-        # call — rather than silently returning one whose i6pn_address is None
-        # and failing downstream (e.g. the gateway's "service-db has no i6pn address").
+        # The GPU backend does not support private IPv6 networking.
         if self._gpu and i6pn:
             raise ValueError(
                 "i6pn is unavailable on GPU sandboxes: the GPU-capable factory "
                 "(modal.Sandbox.create) has no i6pn parameter."
             )
         effective = self.effective_network_policy(network_policy)
+        if self._enforced_policy is not None:
+            effective = _within_ceiling(effective, self._enforced_policy)
         attribution = dict(attribution or {})
 
         # Modal bills by App tags, and the one shared App is tagged once, so it carries only the
@@ -353,16 +480,17 @@ class ModalSandboxProvider(SandboxProvider):
         app_name = self._app_name
         app = await self._get_app(app_name, app_tags)
 
-        built_id = None
+        built_id, pulled = None, self._pinned.get(image_name, image_name)
         if (prepared := self._context_images.get(image_name)) is not None:
             image, built_id = await self._context_image(prepared)
         else:
-            image = await self._registry_image(self._pinned.get(image_name, image_name))
+            image = await self._registry_image(pulled)
+        booted_id = built_id
 
         logger.info(
             f"Creating Modal sandbox from image {image_name} "
             f"(app={app_name}, tags={app_tags}, sandbox_tags={sandbox_tags}, port={port}, "
-            f"cpu={cpu}, memory={memory}MB, "
+            f"cpu={cpu}, memory={memory}MB, idle_timeout={self._idle_timeout}, "
             f"gpu={self._gpu}, i6pn={i6pn}, region={region}, expose_externally={expose_externally})"
         )
         client = await self._get_client()
@@ -374,9 +502,9 @@ class ModalSandboxProvider(SandboxProvider):
             f"app={app_name} region={region} i6pn={i6pn}"
         )
 
-        # ``i6pn`` is threaded per-factory below (V2 only); everything else is shared.
+        # Private networking requires the experimental factory; other calls use the public API.
         create_kwargs = dict(
-            app=app, cpu=cpu, memory=memory, timeout=timeout,
+            app=app, cpu=cpu, memory=memory, timeout=timeout, idle_timeout=self._idle_timeout,
             env=env or {}, client=client, **port_kwargs,
             tags=sandbox_tags or None,
             readiness_probe=modal.Probe.with_exec("true"),
@@ -384,6 +512,13 @@ class ModalSandboxProvider(SandboxProvider):
         )
         if region is not None:
             create_kwargs["region"] = region
+        if (env or {}).get(OIDC_IDENTITY_TOKEN_ENV_VAR) == "1":
+            if not self._oidc_identity_token:
+                raise ValueError(
+                    f"{OIDC_IDENTITY_TOKEN_ENV_VAR}=1 asks for a Modal identity token, which only a sandbox provider "
+                    "configured with oidc_identity_token = true issues"
+                )
+            create_kwargs["include_oidc_identity_token"] = True
 
         async def create(image: modal.Image) -> modal.Sandbox:
             if self._gpu:
@@ -394,18 +529,21 @@ class ModalSandboxProvider(SandboxProvider):
                     image=image,
                     **create_kwargs,
                 )
-            return await modal.Sandbox._experimental_create.aio(
-                *(command or []), i6pn=i6pn, image=image, **create_kwargs
-            )
+            if i6pn:
+                return await modal.Sandbox._experimental_create.aio(
+                    *(command or []), i6pn=True, image=image, **create_kwargs
+                )
+            return await modal.Sandbox.create.aio(*(command or []), image=image, **create_kwargs)
 
         async def create_rebuilding_once() -> modal.Sandbox:
+            nonlocal booted_id
             try:
                 return await create(image)
             except modal.exception.NotFoundError:
                 if built_id is None:
                     raise
                 # Modal no longer holds the image this process built from the context, so it's built again, once.
-                rebuilt, _ = await self._context_image(prepared, stale=built_id)
+                rebuilt, booted_id = await self._context_image(prepared, stale=built_id)
                 return await create(rebuilt)
 
         # Modal may create the sandbox even when this create is cancelled, so the request runs on, and what it creates
@@ -457,6 +595,7 @@ class ModalSandboxProvider(SandboxProvider):
                 i6pn_address=i6pn_address,
                 network_policy=effective,
             )
+            sandbox.booted_image = RanImage(image_name, booted_id, sandbox.type) if booted_id else asked(pulled)
             if vnc_port in tunnel_urls:
                 sandbox.vnc_url = f"{tunnel_urls[vnc_port]}/vnc.html"
                 logger.info(f"Modal sandbox vnc_url: {sandbox.vnc_url}")
@@ -514,7 +653,7 @@ class ModalSandboxProvider(SandboxProvider):
         )
         auth = None if uses_ecr_pull_secret else await asyncio.to_thread(image_store.auth, image_name)
         if uses_ecr_pull_secret:
-            return modal.Image.from_aws_ecr(image_name, secret=modal.Secret.from_name(
+            return modal.Image.from_registry(image_name, secret=modal.Secret.from_name(
                 self._ecr_pull_secret_name, required_keys=ECR_READER_SECRET_KEYS,
                 environment_name=self._environment_name))
         if auth is not None:

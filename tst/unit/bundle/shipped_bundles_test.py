@@ -26,7 +26,8 @@ SHIPPED = sorted(_shipped())
 
 
 def test_agentenv_framework_ships_its_bundles():
-    assert SHIPPED == ["agents", "computers", "drivers", "echo-mcp", "hello", "mail-mcp", "next-env-event"]
+    assert SHIPPED == ["advance-to-next-event", "agents", "browsers", "computers", "desktop", "drivers", "echo-mcp", "hello",
+                       "mail-mcp", "milestone-gates", "next-env-event"]
 
 
 @pytest.mark.parametrize("name", SHIPPED)
@@ -45,17 +46,29 @@ def test_the_shipped_aliases_are_agent_envs_alone_and_claude_code_names_the_defa
     assert {alias: named.target_id for alias, named in table.aliases.items()} == {
         "claude-code": "@local/agentenv-framework/agents/claude-code", "pi": "@local/agentenv-framework/agents/pi",
         "openhands": "@local/agentenv-framework/agents/openhands", "codex": "@local/agentenv-framework/agents/codex",
-        "gemini": "@local/agentenv-framework/agents/gemini", "opencode": "@local/agentenv-framework/agents/opencode"}
+        "gemini": "@local/agentenv-framework/agents/gemini", "opencode": "@local/agentenv-framework/agents/opencode",
+        "letta-code": "@local/agentenv-framework/agents/letta-code",
+        "pydantic-ai": "@local/agentenv-framework/agents/pydantic-ai", "hermes": "@local/agentenv-framework/agents/hermes",
+        "browser-use": "@local/agentenv-framework/agents/browser-use",
+        "antigravity": "@local/agentenv-framework/agents/antigravity",
+        "grok-build": "@local/agentenv-framework/agents/grok-build",
+        "muse-code": "@local/agentenv-framework/agents/muse-code"}
     assert table.target("claude-code").target_id == get_config().get_default_a2a_agent_id()
 
 
 
-def test_the_shipped_env_aliases_name_the_mail_env_the_validator_deploys_and_the_reference_driver():
+def test_the_shipped_env_aliases_name_the_mail_env_the_validator_deploys_the_drivers_and_the_browsers():
     table = installed_aliases(tuple(_shipped().values()), ENV_ALIASES)
 
     assert table.refused == {} and table.refused_claims == {}
     assert {alias: named.target_id for alias, named in table.aliases.items()} == {
-        "mail": "@local/agentenv-framework/mail-mcp/mail", "reference": "@local/agentenv-framework/drivers/reference"}
+        "mail": "@local/agentenv-framework/mail-mcp/mail", "reference": "@local/agentenv-framework/drivers/reference",
+        "cua-driver": "@local/agentenv-framework/drivers/cua-driver", "page": "@local/agentenv-framework/drivers/page",
+        "agent-desktop": "@local/agentenv-framework/drivers/agent-desktop",
+        "macos-harness": "@local/agentenv-framework/drivers/macos-harness",
+        "codex-computer-use": "@local/agentenv-framework/drivers/codex-computer-use",
+        "aside": "@local/agentenv-framework/drivers/aside",
+        "chromium": "@local/agentenv-framework/browsers/chromium"}
     assert A2AAgent.VALIDATION_ENV_ID == "mail"
 
 def test_a_task_naming_no_agent_plans_with_the_shipped_default(tmp_path, monkeypatch, local_stores, cli_routing):

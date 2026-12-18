@@ -8,6 +8,7 @@ from moto import mock_aws
 
 from agent_env.artifact.artifacts.file import FileArtifact
 from agent_env.store import S3ObjectStore, set_object_store
+from agent_env.store.base import ObjectAlreadyExistsError
 from tst.store import object_conformance
 
 BUCKET = "conformance"
@@ -88,3 +89,52 @@ def test_s3_object_store_from_config_builds_adaptive_client(monkeypatch):
     assert store._bucket == "my-bucket"
     assert captured["service"] == "s3"
     assert captured["config"].retries == {"max_attempts": 10, "mode": "adaptive"}
+
+
+def _send_parts(upload_id, key, parts):
+    client = boto3.client("s3", region_name="us-east-1")
+    return [
+        client.upload_part(Bucket=BUCKET, Key=key, UploadId=upload_id, PartNumber=n, Body=body)["ETag"]
+        for n, body in enumerate(parts, start=1)
+    ]
+
+
+def test_a_multipart_upload_assembles_its_parts_in_order(store):
+    url = store.object_url("big.zip")
+    upload_id = store.start_multipart_upload(url, "application/zip")
+    etags = _send_parts(upload_id, "big.zip", [b"a" * 5 * 1024**2, b"tail"])
+
+    assert store.complete_multipart_upload(url, upload_id, etags) == url
+    assert store.get_object_metadata("big.zip") == store.get_object_metadata_at(url)
+    assert store.get_object_metadata("big.zip").size == 5 * 1024**2 + 4
+    assert store.get_object_metadata("big.zip").content_type == "application/zip"
+
+
+def test_a_part_url_is_presigned_for_its_upload_and_part(store):
+    url = store.object_url("big.zip")
+    upload_id = store.start_multipart_upload(url)
+    signed = store.signed_upload_part_url(url, upload_id, 7)
+    assert signed.startswith("https://") and f"uploadId={upload_id}" in signed and "partNumber=7" in signed
+    assert "X-Amz-Signature=" in signed
+
+
+def test_an_aborted_upload_leaves_no_object(store):
+    url = store.object_url("big.zip")
+    upload_id = store.start_multipart_upload(url)
+    _send_parts(upload_id, "big.zip", [b"a"])
+    store.abort_multipart_upload(url, upload_id)
+
+    assert store.get_object_metadata("big.zip") is None
+    assert boto3.client("s3", region_name="us-east-1").list_multipart_uploads(Bucket=BUCKET).get("Uploads") is None
+
+
+def test_a_multipart_upload_is_write_once(store):
+    store.put("big.zip", b"already here")
+    with pytest.raises(ObjectAlreadyExistsError):
+        store.start_multipart_upload(store.object_url("big.zip"))
+
+
+def test_a_plain_http_endpoint_does_not_presign_parts():
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1", endpoint_url="http://localhost:4566")
+        assert S3ObjectStore(client, BUCKET).start_multipart_upload(f"s3://{BUCKET}/big.zip") is None

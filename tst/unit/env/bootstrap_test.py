@@ -2,6 +2,7 @@
 stores only, once each however many runs ask; pulled from the images published for their sources when every one of a
 kind's is, else built for this host's platform. One built here switches to them once they're published."""
 
+import contextlib
 import re
 from pathlib import Path
 
@@ -11,12 +12,19 @@ from click.testing import CliRunner
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.artifact.store import get_artifact_store
 from agent_env.cli.up import _bootstrap_envs, up
-from agent_env.env import GatewayEnv
+from agent_env.config import get_config
+from agent_env.env import GatewayEnv, MCPServerEnv
 from agent_env.env import bootstrap
 from agent_env.env.bootstrap import GATEWAY, SERVICE_DB, WEBSITE_BROWSER, InfraError, ensure_default_envs
+from agent_env.env.env import Env
+from agent_env.store.base import ConcurrentModificationError
 
 
 _DIGEST = "sha256:" + "5" * 64
+_INFRA_PUTS = pytest.mark.parametrize("kind, put", [
+    (GATEWAY, bootstrap.put_gateway_env), (SERVICE_DB, bootstrap.put_service_db_env),
+    (WEBSITE_BROWSER, bootstrap.put_playwright_mcp_env),
+], ids=[GATEWAY, SERVICE_DB, WEBSITE_BROWSER])
 
 
 @pytest.fixture
@@ -42,10 +50,7 @@ def puts(local_stores, monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize("kind, put", [
-    (GATEWAY, bootstrap.put_gateway_env), (SERVICE_DB, bootstrap.put_service_db_env),
-    (WEBSITE_BROWSER, bootstrap.put_website_browser_env),
-], ids=[GATEWAY, SERVICE_DB, WEBSITE_BROWSER])
+@_INFRA_PUTS
 def test_each_infra_image_keeps_the_build_context_it_is_built_from(local_stores, monkeypatch, kind, put):
     """So a VM or Modal running another platform than this machine builds it again from that; and those contexts are
     what its recorded build inputs cover. Each Dockerfile is named by its whole path: a bare name is looked up from
@@ -63,6 +68,33 @@ def test_each_infra_image_keeps_the_build_context_it_is_built_from(local_stores,
     put("x", platform=None)
 
     assert kept == [(dockerfile.parent, str(dockerfile)) for dockerfile in bootstrap._DOCKERFILES[kind]]
+
+
+@_INFRA_PUTS
+def test_each_infra_image_is_built_holding_this_machines_lock_for_its_tag(local_stores, monkeypatch, kind, put):
+    """Every agent-env process here builds with the one Docker, a run with a state root of its own too, as each test
+    worker's is, and two builds of one tag at once fail with "image ... already exists"."""
+    held, built = [], []
+
+    @contextlib.contextmanager
+    def holding(ids, **kwargs):
+        held.extend(ids)
+        try:
+            yield
+        finally:
+            del held[-len(ids):]
+
+    def keep(id, *, description, image_name, build_context_path=None, dockerfile_path=None, platform=None):
+        return get_artifact_store().put_document(DockerImageArtifact(
+            id=id, description=description, image_name=image_name, tar_gz_s3_url="file:///x.tar.gz"))
+
+    monkeypatch.setattr(bootstrap, "holding_locks", holding)
+    monkeypatch.setattr(bootstrap, "build_image", lambda dockerfile, context, tag, **kwargs: built.append((tag, [*held])))
+    monkeypatch.setattr(bootstrap.DockerImageArtifact, "put", keep)
+
+    put("x", platform=None)
+
+    assert built and all(f"image-build:{tag}" in locks for tag, locks in built), built
 
 
 @pytest.fixture
@@ -83,10 +115,10 @@ def test_missing_infra_is_built_for_this_host_in_order_and_once(puts):
 
     builds = ensure_default_envs([WEBSITE_BROWSER, GATEWAY, SERVICE_DB], say=said.append)
 
-    assert puts == [(SERVICE_DB, "default-db", None), (GATEWAY, "default", None), (WEBSITE_BROWSER, "website-browser", None)]
+    assert puts == [(SERVICE_DB, "default-db", None), (GATEWAY, "default", None), (WEBSITE_BROWSER, "playwright-mcp", None)]
     assert [str(build) for build in builds] == [
         "service-db env 'default-db' (missing)", "gateway env 'default' (missing)",
-        "website-browser env 'website-browser' (missing)"]
+        "website-browser env 'playwright-mcp' (missing)"]
     assert said[0] == "service-db env 'default-db' (missing): building, which can take minutes"
     assert ensure_default_envs([GATEWAY, SERVICE_DB]) == []
     assert len(puts) == 3
@@ -100,6 +132,19 @@ def test_infra_built_from_other_inputs_is_rebuilt_once(puts, monkeypatch):
 
     assert build.reason == "its build inputs changed"
     assert ensure_default_envs([GATEWAY]) == []
+    assert len(puts) == 2
+
+
+def test_missing_only_sets_up_what_the_store_lacks_and_leaves_what_it_holds_as_it_is(puts, monkeypatch):
+    ensure_default_envs([GATEWAY])
+    monkeypatch.setattr(bootstrap, "build_inputs_digest", lambda kind: "this release's")
+
+    # Before what an env it holds is built from is weighed: its files hashed, the registry read for its images.
+    monkeypatch.setattr(bootstrap, "_built_from_stock", lambda env, kind: pytest.fail("weighed the env it holds"))
+
+    builds = ensure_default_envs([GATEWAY, SERVICE_DB], missing_only=True)
+
+    assert [str(build) for build in builds] == ["service-db env 'default-db' (missing)"]
     assert len(puts) == 2
 
 
@@ -126,8 +171,8 @@ def test_infra_that_records_no_shipped_dockerfile_is_left_as_it_is(puts):
 
 def test_an_env_built_from_someone_elses_dockerfile_is_theirs_to_rebuild(puts, published):
     artifact = get_artifact_store().put_document(DockerImageArtifact(
-        id="website-browser__env_image", description="b", image_name="b:v1", tar_gz_s3_url="file:///b.tar.gz"))
-    GatewayEnv.put(id="website-browser", docker_image_artifact=artifact,
+        id="playwright-mcp__env_image", description="b", image_name="b:v1", tar_gz_s3_url="file:///b.tar.gz"))
+    GatewayEnv.put(id="playwright-mcp", docker_image_artifact=artifact,
                    metadata={"dockerfile_path": "/home/me/my-browser/Dockerfile", bootstrap.BUILD_INPUTS_KEY: "theirs"})
     published.add(WEBSITE_BROWSER)
 
@@ -148,6 +193,39 @@ def test_nothing_is_built_without_docker(puts, monkeypatch):
         ensure_default_envs([GATEWAY, SERVICE_DB])
 
     assert e.value.problems == ["building the service-db, gateway env needs docker, and docker isn't on PATH"]
+    assert puts == []
+
+
+@pytest.mark.parametrize("published_digest, source", [
+    ("sha256:" + "5" * 64, "--image-ref " + bootstrap._PUBLISHED[bootstrap.PLAYWRIGHT_MCP_DOCKERFILE].ref()),
+    (None, f"--dockerfile {bootstrap.PLAYWRIGHT_MCP_DOCKERFILE}"),
+], ids=["published", "unpublished"])
+def test_the_website_browser_is_put_with_mcp_server_put_over_the_published_image_when_there_is_one(
+        local_stores, monkeypatch, published_digest, source):
+    monkeypatch.setattr(bootstrap, "published_digest", lambda image: published_digest)
+
+    assert bootstrap.put_hint(WEBSITE_BROWSER) == (
+        f"`agent-env env mcp-server put --id playwright-mcp --environment-name playwright-mcp {source}`")
+    assert bootstrap.put_hint(GATEWAY) == "`agent-env env gateway put --id default`"
+
+
+def test_a_browser_agent_env_doesnt_ship_is_never_set_up_and_its_hint_is_generic(puts, monkeypatch):
+    monkeypatch.setattr(bootstrap, "published_digest", lambda image: None)
+    monkeypatch.setattr(get_config(), "default_website_browser_env_id", "browseruse-mcp")
+
+    with pytest.raises(InfraError) as e:
+        ensure_default_envs([WEBSITE_BROWSER, GATEWAY])
+    assert e.value.problems == [
+        "the website-browser env 'browseruse-mcp' isn't in the store, and agent-env sets up only the website browser "
+        "it ships, 'playwright-mcp'; put it with `agent-env env mcp-server put --id browseruse-mcp --environment-name "
+        "<its name> --image-ref <its image>`, as for the browser agent-env ships: `--environment-name playwright-mcp "
+        f"--dockerfile {bootstrap.PLAYWRIGHT_MCP_DOCKERFILE}`"]
+    assert puts == []
+
+    MCPServerEnv.put(id="browseruse-mcp", environment_name="browseruse-mcp", docker_image_artifact=get_artifact_store(
+        ).put_document(DockerImageArtifact(id="browseruse-mcp__env_image", description="b", image_name="b:v1",
+                                           tar_gz_s3_url="file:///b.tar.gz")))
+    assert ensure_default_envs([WEBSITE_BROWSER]) == []
     assert puts == []
 
 
@@ -257,6 +335,38 @@ def test_a_published_image_is_registered_by_its_tag_and_digest_with_the_context_
     assert bootstrap._built_from_stock(env, GATEWAY)
 
 
+@_INFRA_PUTS
+def test_a_put_that_names_a_version_writes_only_that_next_one(local_stores, kind, put):
+    """So a promotion that read the env at one version writes nothing over a version someone put meanwhile."""
+    published = {dockerfile: _DIGEST for dockerfile in bootstrap._DOCKERFILES[kind]}
+    put("x", platform=None, published=published)
+
+    assert put("x", platform=None, published=published, version=2).version == 2
+    with pytest.raises(ConcurrentModificationError):
+        put("x", platform=None, published=published, version=2)
+    assert Env.get("x").version == 2
+
+
+@_INFRA_PUTS
+@pytest.mark.parametrize("version", [0, -1])
+def test_a_put_refuses_a_version_below_1_before_writing_anything(local_stores, monkeypatch, kind, put, version):
+    """The store would read 0 as "the next free version", and write one the caller didn't name."""
+    monkeypatch.setattr(bootstrap, "_image", lambda *args, **kwargs: pytest.fail("wrote an image"))
+
+    with pytest.raises(ValueError, match=f"can't be stored as version {version}"):
+        put("x", platform=None, published={}, version=version)
+
+
+def test_a_put_keeps_metadata_that_isnt_a_string(local_stores):
+    """Such as the record a promotion keeps on the version it wrote."""
+    stamp = {"stage": "dev", "passed": True, "previous": 1}
+
+    env = bootstrap.put_gateway_env("default", platform=None, published={bootstrap.GATEWAY_DOCKERFILE: _DIGEST},
+                                    metadata={"promotion": stamp})
+
+    assert Env.get("default", env.version).metadata["promotion"] == stamp
+
+
 def test_a_published_image_is_registered_from_its_own_dockerfile_whatever_folder_the_run_is_in(local_stores, tmp_path,
                                                                                                monkeypatch):
     """A run started from a folder holding a Dockerfile of its own registers the gateway's, with its sources."""
@@ -300,8 +410,8 @@ def test_up_reports_infra_it_cant_build_as_one_line(puts, monkeypatch):
 
 def test_the_website_browser_runs_playwrights_chromium_which_is_built_for_amd64_and_arm64():
     """Chrome has no Linux arm64 build, so a browser built for an Apple Silicon host couldn't install it."""
-    assert "npx playwright install chromium" in bootstrap.WEBSITE_BROWSER_DOCKERFILE.read_text()
-    assert "--browser chromium" in (bootstrap.WEBSITE_BROWSER_CONTEXT / "entrypoint.sh").read_text()
+    assert "npx playwright install chromium" in bootstrap.PLAYWRIGHT_MCP_DOCKERFILE.read_text()
+    assert "--browser chromium" in (bootstrap.PLAYWRIGHT_MCP_CONTEXT / "entrypoint.sh").read_text()
 
 
 def test_a_put_records_what_the_env_was_built_from_whatever_metadata_it_was_given(local_stores, monkeypatch):
@@ -309,8 +419,8 @@ def test_a_put_records_what_the_env_was_built_from_whatever_metadata_it_was_give
     monkeypatch.setattr(bootstrap.DockerImageArtifact, "put", lambda id, **kwargs: get_artifact_store().put_document(
         DockerImageArtifact(id=id, description="b", image_name=kwargs["image_name"], tar_gz_s3_url="file:///b.tar.gz")))
 
-    env = bootstrap.put_website_browser_env("website-browser", platform=None,
-                                            metadata={bootstrap.BUILD_INPUTS_KEY: "mine", "owner": "me"})
+    env = bootstrap.put_playwright_mcp_env("playwright-mcp", platform=None,
+                                           metadata={bootstrap.BUILD_INPUTS_KEY: "mine", "owner": "me"})
 
     assert env.metadata[bootstrap.BUILD_INPUTS_KEY] == bootstrap.build_inputs_digest(WEBSITE_BROWSER)
     assert env.metadata["owner"] == "me"

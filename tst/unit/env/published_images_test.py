@@ -1,22 +1,33 @@
-"""The images agent-env publishes for its infra envs, its agents and an example's env: one per shipped Dockerfile,
-tagged by its sources, and the record of their digests a release wheel carries."""
+"""The images agent-env publishes for its infra envs, its agents, an example's env, its base computers and their disk
+forms: one per shipped Dockerfile, tagged by its sources (a disk form's by its base's too), and the record of their
+digests a release wheel carries."""
 
+import dataclasses
 import hashlib
 import json
 import shutil
+import tomllib
 
 import pytest
 
 from agent_env.env import bootstrap, published_images
 from agent_env.env.published_images import (
     AGENT_IMAGES,
+    DISK,
+    DISK_IMAGES,
+    DISK_TOOLS_IMAGE,
     EXAMPLE_IMAGES,
     REGISTRY,
     PublishedImage,
     _registry_digest,
     published_bundle_image,
     published_digest,
+    published_disk,
     release_digests,
+    released_computers,
+    released_image,
+    released_index,
+    released_lock,
     write_release_digests,
 )
 from agent_env.store.image_store.registry_api import NoSuchImageError
@@ -26,11 +37,14 @@ _DIGEST = "sha256:" + "b" * 64
 
 
 def test_every_shipped_dockerfile_is_published_once_under_a_name_of_its_own():
-    """The infra envs', every shipped agent's, the env `a2a-agent validate` deploys and every shipped base computer's."""
+    """The infra envs', every shipped agent's, the env `a2a-agent validate` deploys, every shipped base computer's, and
+    the Linux disk form's recipe: its disk tools, its QEMU launcher, and each base's disk, from the boot recipe."""
     shipped = [dockerfile for dockerfiles in bootstrap._DOCKERFILES.values() for dockerfile in dockerfiles]
     shipped += published_images._AGENTS.glob("*/Dockerfile")
     shipped.append(published_images._EXAMPLES / "mail-mcp" / "envs" / "mail" / "Dockerfile")
     shipped += published_images._COMPUTERS.glob("*/Dockerfile")
+    shipped += DISK.glob("*/Dockerfile")
+    shipped += [DISK / "boot" / "Dockerfile"] * (len(DISK_IMAGES) - 1)
 
     assert sorted(image.dockerfile for image in bootstrap.PUBLISHED_IMAGES) == sorted(shipped)
     assert len({image.name for image in bootstrap.PUBLISHED_IMAGES}) == len(bootstrap.PUBLISHED_IMAGES)
@@ -126,8 +140,27 @@ def test_an_image_its_release_didnt_record_is_looked_up_and_only_what_was_served
     assert asked == [(served.ref(), None, 10), (missing.ref(), None, 10), (missing.ref(), None, 10)]
 
 
+def test_a_lookup_that_cant_reach_the_registry_is_tried_once_more(monkeypatch):
+    """Without the digest a compose builds the image itself, under another key, so one timeout mustn't decide it."""
+    monkeypatch.setattr(published_images, "_registry_digest", _registry_digest)
+    monkeypatch.setattr(published_images, "_SERVED", {})
+    slow, down = bootstrap.PUBLISHED_IMAGES[:2]
+    asked = []
+
+    def pin(ref, auth, *, timeout):
+        asked.append(ref)
+        if ref == down.ref() or asked.count(ref) == 1:
+            raise ValueError(f"{ref}: couldn't read its manifest from ghcr.io: ReadTimeout: The read operation timed out")
+        return f"{ref}@{_DIGEST}"
+
+    monkeypatch.setattr(published_images, "pin_digest", pin)
+
+    assert [published_digest(image) for image in (slow, down, slow)] == [_DIGEST, None, _DIGEST]
+    assert asked == [slow.ref(), slow.ref(), down.ref(), down.ref()]
+
+
 def test_a_shipped_agents_sources_find_its_published_image_and_other_sources_none(monkeypatch):
-    claude_code = AGENT_IMAGES[0]
+    claude_code = next(image for image in AGENT_IMAGES if image.name == "agentenv-claude-code")
     sources = BuildContext.of(claude_code.dockerfile.parent, claude_code.dockerfile).source_digest(None)
     monkeypatch.setattr(published_images, "_registry_digest", lambda ref: _DIGEST if ref == claude_code.ref() else None)
 
@@ -158,8 +191,81 @@ def test_a_recorded_image_the_registry_doesnt_serve_anonymously_isnt_published_y
 
 
 def test_a_shipped_agents_sources_whose_image_isnt_published_find_none(monkeypatch):
-    claude_code = AGENT_IMAGES[0]
+    claude_code = next(image for image in AGENT_IMAGES if image.name == "agentenv-claude-code")
     sources = BuildContext.of(claude_code.dockerfile.parent, claude_code.dockerfile).source_digest(None)
 
     assert published_bundle_image(sources) is None
 
+
+
+def test_a_disk_forms_tag_is_of_its_boot_recipe_its_bases_sources_and_the_disk_tools_and_it_is_found_by_its_bases(
+        tmp_path, monkeypatch):
+    (disk,) = DISK_IMAGES
+    base = dict(disk.args)["ROOTFS"]
+    recipe = BuildContext.of(disk.dockerfile.parent, disk.dockerfile).source_digest(None).removeprefix("sha256:")
+    served = {}
+    monkeypatch.setattr(published_images, "_registry_digest", served.get)
+    other = tmp_path / "base"
+    shutil.copytree(base.dockerfile.parent, other)
+    (other / "start-desktop").write_text("#!/bin/sh\n")
+    moved = PublishedImage(disk.name, disk.dockerfile, (("ROOTFS", PublishedImage(base.name, other / "Dockerfile")),
+                                                        ("TOOLS", DISK_TOOLS_IMAGE)))
+    sources = BuildContext.of(base.dockerfile.parent, base.dockerfile).source_digest(None)
+
+    size = tomllib.loads(base.dockerfile.with_name("artifact.toml").read_text())["forms"]["disk"]["min_disk_gb"]
+    assert disk.name == "agentenv-ubuntu-24.04-disk" and dict(disk.args) == {"ROOTFS": base, "TOOLS": DISK_TOOLS_IMAGE}
+    assert disk.build_args == (("SIZE_GB", str(size)),)
+    assert disk.tag() == "src-" + hashlib.sha256("\0".join(
+        [recipe, f"ROOTFS={base.tag()}", f"TOOLS={DISK_TOOLS_IMAGE.tag()}", f"SIZE_GB={size}"]).encode()).hexdigest()
+    assert moved.tag() != disk.tag() != dataclasses.replace(disk, build_args=(("SIZE_GB", "32"),)).tag()
+    assert published_disk(sources) is None
+    served[disk.ref()] = _DIGEST
+    assert published_disk(sources) == f"{disk.ref()}@{_DIGEST}" and published_disk("sha256:" + "0" * 64) is None
+
+
+def _computer(arch: str, digest: str) -> dict:
+    return {"key": "sha256:" + digest[-1] * 64, "image": f"{REGISTRY}/agentenv-chromium@{digest}",
+            "lock": {"inputs": "sha256:" + digest[-1] * 63 + "f", "arch": arch, "apt": [], "wheels": {}, "downloads": {}}}
+
+
+def test_the_record_of_released_computers_finds_each_lock_image_and_index_and_an_install_without_one_finds_none(
+        tmp_path):
+    arches = {"amd64": _computer("amd64", "sha256:" + "1" * 64), "arm64": _computer("arm64", "sha256:" + "2" * 64)}
+    index = f"{REGISTRY}/agentenv-chromium:index-{'a' * 64}@sha256:{'b' * 64}"
+    path = tmp_path / "published_images.json"
+    write_release_digests({}, path, [{"env": "@local/agentenv-framework/browsers/chromium", "form": "container",
+                                      "index": index, "arches": arches}])
+
+    assert released_lock(arches["arm64"]["lock"]["inputs"], path) == arches["arm64"]["lock"]
+    assert released_image(arches["amd64"]["key"], path) == arches["amd64"]["image"]
+    assert released_index({arch: built["image"] for arch, built in arches.items()}, path) == index
+    assert released_index({"amd64": arches["amd64"]["image"]}, path) is None
+    assert released_lock("sha256:" + "0" * 64, path) is None and released_image("sha256:" + "0" * 64, path) is None
+    assert release_digests(path) == {}
+    assert released_computers(tmp_path / "none.json") == []
+
+
+def test_a_record_of_released_computers_may_name_a_registry_by_its_port(tmp_path):
+    repository = "localhost:5001/agentenv-chromium"
+    arches = {"amd64": {**_computer("amd64", "sha256:" + "1" * 64), "image": f"{repository}@sha256:{'1' * 64}"}}
+    path = tmp_path / "published_images.json"
+    write_release_digests({}, path, [{"env": "chromium", "form": "container", "arches": arches,
+                                      "index": f"{repository}:index-{'a' * 64}@sha256:{'b' * 64}"}])
+
+    assert released_image(arches["amd64"]["key"], path) == f"{repository}@sha256:{'1' * 64}"
+
+
+@pytest.mark.parametrize("computers", [
+    [{"env": "chromium", "form": "disk", "index": "x", "arches": {}}],
+    [{"env": "chromium", "form": "container", "index": f"ghcr.io/scaleapi/agentenv-chromium:i@sha256:{'b' * 64}",
+      "arches": {"amd64": {**_computer("amd64", "sha256:" + "1" * 64), "image": "ghcr.io/x:latest"}}}],
+    [{"env": "chromium", "form": "container", "index": f"ghcr.io/scaleapi/agentenv-chromium:i@sha256:{'b' * 64}",
+      "arches": {"arm64": _computer("amd64", "sha256:" + "1" * 64)}}],
+    "not a list",
+], ids=["not-a-container", "an-image-by-tag", "another-arch-lock", "not-a-list"])
+def test_a_record_of_released_computers_that_isnt_one_is_refused(tmp_path, computers):
+    path = tmp_path / "published_images.json"
+    path.write_text(json.dumps({"images": [], "computers": computers}))
+
+    with pytest.raises(ValueError, match="isn't a record of released computers"):
+        released_computers(path)

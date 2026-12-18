@@ -19,7 +19,7 @@ from __future__ import annotations
 import copy
 import heapq
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,8 +34,12 @@ from agent_env.config import get_config
 from agent_env.entity.refs import EntityKind, RefRole, default_agent_refs, ref_sites
 from agent_env.env.env import Env
 from agent_env.env.envs._deployment import provider_refusal
-from agent_env.env.envs.computer_driver import ComputerDriverEnv
+from agent_env.env.envs.computer.env import ComputerEnv
+from agent_env.env.envs.computer.app_env import ComputerAppEnv
+from agent_env.env.envs.computer.driver_env import ComputerDriverEnv
+from agent_env.env.envs.computer.utils import sites
 from agent_env.env.envs.mcp_server import MCPServerEnv
+from agent_env.env.envs import _multi_computers
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.envs.website import WebsiteEnv
 from agent_env.env.published_images import published_bundle_image
@@ -51,20 +55,23 @@ from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGa
 from agent_env.providers.env_providers.env_provider import _env_provider_class
 from agent_env.store import Filter, Sort
 from agent_env.store.base import NotFoundError
-from agent_env.store.ids import LOCAL_PREFIX
+from agent_env.store.ids import LOCAL_PREFIX, is_local_id
 from agent_env.store.routing import namespace_routing_enabled
+from agent_env.task.lint import Finding, lint, refuses
 from agent_env.task.task import Task
 from agent_env.task_step.registry import get_task_step_registry
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.deploy_agent import DeployAgentTaskStep
 from agent_env.task_step.task_steps.install_agent import InstallAgentTaskStep
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
-from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
+from agent_env.task_step.task_steps.prompt_agent import agent_name_of, solver_agents
 
 from ._fs import fold, relative, with_article
 from .authoring import AuthoringContext, entry_files, staged_build_context
 from .parse import NAMED_BY, Bundle, BundleEntry, BundleError, BundleKind, parse_bundle
-from .resolve import BuiltImage, BundleImage, Reference, ResolvedBundle, ResolvedEntry, build_step, resolve_bundle
+from .variants import Varied
+from .resolve import (BuiltImage, BundleImage, Reference, ResolvedBundle, ResolvedEntry, build_step, entity_class,
+                      resolve_bundle, sync_context_paths)
 
 if TYPE_CHECKING:
     from .installed import InstalledBundle
@@ -96,11 +103,22 @@ _ENVIRONMENT = EnvironmentArtifact.model_fields["type"].default
 _FOLDER_HOOKS = {"written_besides": Artifact, "seeded_environments": SeedsEnvironments}
 # The env types whose from_toml reads only the toml and what it names, so a type built by one of them is written from
 # its env.toml and the ledger can list what it's made from.
-_ENV_FROM_TOMLS = (Env, MCPServerEnv, WebsiteEnv, MultiEnv, ComputerDriverEnv)
+_ENV_FROM_TOMLS = (Env, MCPServerEnv, WebsiteEnv, MultiEnv, ComputerDriverEnv, ComputerEnv, ComputerAppEnv)
 # The env types whose from_toml also reads every file in the env's folder, which the ledger hashes as an artifact's.
-_ENV_FROM_FOLDERS = (ComputerDriverEnv,)
+_ENV_FROM_FOLDERS = (ComputerDriverEnv, ComputerAppEnv)
 
 _NOTHING_TO_RUN = "this bundle has no tasks or evals to run"
+# The kinds whose absence from the store is a gap whatever sets the bundle up can fill.
+_SET_UP = (EntityKind.ENV, EntityKind.AGENT, EntityKind.ARTIFACT)
+
+
+class NotInStore(BundleError):
+    """A plan whose references name agents, envs or artifacts the store doesn't hold, with every other problem found;
+    ``missing`` are those, as (kind, id)."""
+
+    def __init__(self, problems: Iterable[str], missing: Iterable[tuple[str, str]]):
+        super().__init__(problems)
+        self.missing = tuple(missing)
 
 
 @dataclass(frozen=True)
@@ -162,6 +180,7 @@ class Write:
     id: str
     source: ResolvedEntry | BundleImage
     needs: tuple[_Key, ...]  # (kind.store, id) of the earlier writes it references
+    requires: tuple[str, ...] | None = None  # a task's plugin packages, which a registration records (Task.requires)
 
 
 @dataclass(frozen=True)
@@ -179,6 +198,10 @@ class Plan:
     # Each alias the run names, by the kind it names and then by alias.
     alias_uses: Mapping[EntityKind, Mapping[str, AliasUse]] = field(default_factory=dict)
     agent: AgentOverride | None = None  # the agent --agent names for the solver
+    variant: Varied | None = None  # what --set changes, written under its variant's ids
+    # Each selected task's task lint findings that didn't refuse it, with its path: its warnings, and its errors too
+    # when the plan skipped lint.
+    lint_findings: tuple[tuple[str, Finding], ...] = ()
 
     def bundle_of(self, entry: BundleEntry) -> Bundle:
         """The bundle ``entry`` comes from: the installed one for an entry pulled in from one, else the run's."""
@@ -191,13 +214,18 @@ class Plan:
 
 
 def plan_bundle(resolved: ResolvedBundle, *, tasks: Sequence[str] = (), evals: Sequence[str] = (),
-                installed: Installed | None = None, agent: str | None = None) -> Plan:
+                installed: Installed | None = None, agent: str | None = None, default_agents: bool = True,
+                skip_lint: bool = False, lint: bool = True) -> Plan:
     """Plan a run of ``tasks`` and ``evals``, each a name or id in this bundle. With neither, the
     run is every eval or, in a bundle without evals, every task. ``installed`` lists the installed bundles whose
     entities a reference pulls in (``installed_bundles``); without it, an id under one is a store id. ``agent`` names
-    the agent the solver runs as, as a task's reference would, leaving the tasks as written (``Plan.agent``). Raises
-    BundleError listing every problem found."""
-    return _Planner(resolved, installed).plan(tasks, evals, agent)
+    the agent the solver runs as, as a task's reference would, leaving the tasks as written (``Plan.agent``). Without
+    ``default_agents``, a step that leaves its agent unset pulls in no configured default, as for a task written to
+    run wherever another's default applies. With ``skip_lint``, the errors of task lint's own rules are findings it
+    keeps (``Plan.lint_findings``), not problems; a step's config problems stay problems. Without ``lint``, task lint
+    doesn't run, for a caller that only selects tasks and checks those it keeps. Raises BundleError listing every
+    problem found."""
+    return _Planner(resolved, installed, default_agents, skip_lint, lint).plan(tasks, evals, agent)
 
 
 def plan_entities(resolved: ResolvedBundle, ids: Sequence[str], *, installed: Installed | None = None) -> Plan:
@@ -224,9 +252,14 @@ class _Pullable:
 
 
 class _Planner:
-    def __init__(self, resolved: ResolvedBundle, installed: Installed | None = None):
+    def __init__(self, resolved: ResolvedBundle, installed: Installed | None = None, default_agents: bool = True,
+                 skip_lint: bool = False, lint: bool = True):
         self.resolved = resolved
+        self.default_agents = default_agents
+        self.skip_lint, self.lint = skip_lint, lint
         self.problems: list[str] = []
+        self.lint_findings: list[tuple[str, Finding]] = []
+        self.lint_refused = 0
         self.nodes: dict[_Key, ResolvedEntry | BundleImage] = {}
         self.rank: dict[_Key, int] = {}
         self.edges: dict[_Key, list[_Key]] = {}
@@ -242,6 +275,7 @@ class _Planner:
         self.others: tuple[InstalledBundle, ...] | None = None  # the installed bundles but this one, once listed
         self.pullable: dict[str, _Pullable | str] = {}  # each installed bundle read, by id root, or why it can't be
         self.unpulled: dict[tuple[EntityKind, str, int | None], str] = {}  # why an installed bundle's id isn't pulled
+        self.missing: dict[tuple[str, str], None] = {}
         # By kind: its installed aliases, once a plan reads them; each of them the plan names, by alias; and the store's
         # latest version of each alias's id, as read.
         self.alias_tables: dict[EntityKind, InstalledAliases] = {}
@@ -273,8 +307,9 @@ class _Planner:
         """``entry`` with each reference to an installed bundle's entity pointing at it, pulled into the plan, as a
         reference to the bundle's own entity points at that; for a task, with a reference for each step that deploys
         the configured default agent when this bundle or an installed one defines it."""
+        entry = self._pointed(entry)
         references = [ref if ref.local is not None else self._pulled(ref) for ref in entry.references]
-        if entry.entry.kind is BundleKind.TASK:
+        if entry.entry.kind is BundleKind.TASK and self.default_agents:
             references += self._default_agents(entry)
         if references == list(entry.references):
             return entry
@@ -299,32 +334,28 @@ class _Planner:
 
     # Agents named by an installed bundle's alias
 
-    def _resolve_aliases(self) -> None:
-        """Point each task's reference to an agent, env or artifact by an alias an installed bundle gives it, and the
-        configured default agent when it's one, at what it names, pulled into the plan, unless the store has one of the
-        alias's id, which the reference keeps naming. A field naming the alias is rewritten to the id. A reference that
-        can't be pointed at the alias's entity is left with the problem the store ref check reports; ``alias_uses``
-        holds the aliases the plan names."""
+    def _resolve_aliases(self, *, runs: bool = True) -> None:
+        """Point each entry's reference to an agent, env or artifact by an alias an installed bundle gives it, and each
+        task's to the configured default agent when it's one, at what it names, pulled into the plan, unless the store
+        has one of the alias's id, which the reference keeps naming. A field naming the alias is rewritten to the id. A
+        reference that can't be pointed at the alias's entity is left with the problem the store ref check reports;
+        ``alias_uses`` holds the aliases the plan names. Without ``runs``, as when entities are written alone, tasks
+        and evals are left as they are, since none of them runs."""
         if self.installed is None:
             return
         installed = self.installed()
         self.alias_tables = {kind: installed_aliases(installed, table) for kind, table in _ALIAS_TABLES.items()}
+        own = {_key(entry.entry) for entry in self.entries}
+        for key, node in list(self.nodes.items()):  # those pulled in before the aliases were read
+            if key not in own and isinstance(node, ResolvedEntry) and (pointed := self._pointed(node)) is not node:
+                self.nodes[key], self.edges[key] = pointed, _needs(pointed)
         default = _UNREAD
         for index, entry in enumerate(self.entries):
-            if entry.entry.kind is not BundleKind.TASK:
+            if not runs and entry.entry.kind in (BundleKind.TASK, BundleKind.EVAL):
                 continue
-            references, aliased = [], {}
-            for ref in entry.references:
-                use = None
-                if ref.kind in self.alias_tables and ref.local is None:
-                    use = self._alias_use(ref.kind, ref.id, ref.version)
-                if isinstance(use, str):
-                    self.unpulled[ref.kind, ref.id, ref.version] = use
-                elif use is not None and use.store_version is None:
-                    aliased[ref.kind, ref.id] = use.target_id
-                    ref = self._pulled(replace(ref, id=use.target_id))
-                references.append(ref)
-            if _leaves_an_agent_unset(entry):
+            pointed = self._pointed(entry)
+            references = list(pointed.references)
+            if entry.entry.kind is BundleKind.TASK and self.default_agents and _leaves_an_agent_unset(entry):
                 if default is _UNREAD:
                     default = self._alias_use(EntityKind.AGENT, get_config().get_default_a2a_agent_id(), None)
                     if isinstance(default, str):
@@ -332,7 +363,49 @@ class _Planner:
                 if isinstance(default, AliasUse) and default.store_version is None:
                     references += self._default_agents(entry, default.target_id)
             if references != list(entry.references):
-                self._replace(index, replace(entry, config=_renamed(entry.config, aliased), references=tuple(references)))
+                self._replace(index, replace(pointed, references=tuple(references)))
+
+    def _pointed(self, entry: ResolvedEntry) -> ResolvedEntry:
+        """``entry`` with each store reference naming an installed alias pointed at what the alias names, pulled in, and
+        each field naming the alias naming its id; none is pointed until ``_resolve_aliases`` reads the aliases. An
+        entity pulled in from an installed bundle has its references pointed so even where the store has an entity of
+        the alias's id (``_installed_alias``): it comes with what its aliases name."""
+        installed = entry.entry in self.origins
+        references, aliased = [], {}
+        for ref in entry.references:
+            target = None
+            if ref.local is None:
+                target = self._installed_alias(ref) if installed else None
+                if target is None and (use := self._alias_of(ref)) is not None:
+                    target = use.target_id
+            if target is not None:
+                aliased[ref.kind, ref.id] = target
+                ref = self._pulled(replace(ref, id=target))
+            references.append(ref)
+        if not aliased:
+            return entry
+        return replace(entry, config=_renamed(entry, aliased), references=tuple(references))
+
+    def _installed_alias(self, ref: Reference) -> str | None:
+        """The id of what the installed alias ``ref``, an installed bundle's entity's store reference, names, whatever
+        the store has of the alias's id; None when it names none, pins a version, as an alias has none, or names a
+        refused alias, left to ``_alias_of`` as any other reference is."""
+        table = self.alias_tables.get(ref.kind)
+        if table is None or is_local_id(ref.id) or ref.version is not None or table.refusal(ref.id) is not None:
+            return None
+        named = table.target(ref.id)
+        return None if named is None else named.target_id
+
+    def _alias_of(self, ref: Reference) -> AliasUse | None:
+        """The installed alias ``ref``, a store reference, names, to point it at: None when it names none, or the store's
+        entity of its id shadows it. Why an alias can't be named so is kept for the store ref check to report."""
+        if ref.kind not in self.alias_tables:
+            return None
+        use = self._alias_use(ref.kind, ref.id, ref.version)
+        if isinstance(use, str):
+            self.unpulled[ref.kind, ref.id, ref.version] = use
+            return None
+        return use if use is not None and use.store_version is None else None
 
     def _agent_override(self, name: str) -> AgentOverride | None:
         """The agent ``name`` names, as a task's reference to it would: this bundle's agent, an installed bundle's
@@ -375,6 +448,7 @@ class _Planner:
         try:
             STORE_GETTERS[EntityKind.AGENT](ref.id, None)
         except NotFoundError:
+            self.missing[EntityKind.AGENT.value, ref.id] = None
             hint = table.hint(ref.id) if (table := self.alias_tables.get(EntityKind.AGENT)) is not None else ""
             return f"there is no agent {ref.id!r} in this bundle, an installed bundle or the store{hint}"
         except (ValueError, KeyError, TypeError) as e:
@@ -386,7 +460,7 @@ class _Planner:
         (its latest version, or None, cached in ``alias_stored``), recorded in ``alias_uses``; why it can't be named
         so; or None when it's no alias, or names the store's as any store reference does: pinned, or with the alias
         refused."""
-        if id.startswith(LOCAL_PREFIX):
+        if is_local_id(id):
             return None
         table, uses, stored = self.alias_tables[kind], self.alias_uses[kind], self.alias_stored[kind]
         refusal, named = table.refusal(id), table.target(id)
@@ -502,6 +576,7 @@ class _Planner:
         return self._planned(selected_tasks + selected_evals, selected_tasks, selected_evals, override)
 
     def plan_entities(self, ids: Sequence[str]) -> Plan:
+        self._resolve_aliases(runs=False)
         self._check_writers()
         self._check_loops()
         return self._planned(self._select_entities(ids), [], [], None)
@@ -512,7 +587,7 @@ class _Planner:
         store_refs, store_latest = self._check_store_refs(closure)
         if override is not None:
             override = replace(override, version=store_latest.get((EntityKind.AGENT, override.agent_id)))
-        self._build_tasks(closure)
+        self._build_tasks(closure, linted=self.lint)
         self._check_files(closure)
         self._check_cli_loads(closure)
         self._check_env_types(closure)
@@ -520,11 +595,15 @@ class _Planner:
         self._check_environment_names(closure, store_latest)
         self._check_loaded_environments(closure, store_latest)
         if self.problems:
-            raise BundleError(self.problems)
+            refused = NotInStore(self.problems, self.missing) if self.missing else BundleError(self.problems)
+            if self.lint_refused:
+                refused.add_note(f"task lint found {self.lint_refused} of these; --skip-lint runs the tasks anyway")
+            raise refused
         writes = self._ordered(closure)
         return Plan(self.resolved, writes, tuple(selected_tasks), tuple(selected_evals), store_refs, store_latest,
                     dict(self.origins), self._published(writes),
-                    {kind: dict(uses) for kind, uses in self.alias_uses.items()}, override)
+                    {kind: dict(uses) for kind, uses in self.alias_uses.items()}, override,
+                    lint_findings=tuple(self.lint_findings))
 
     def check(self) -> None:
         """The checks a run makes before it reads a store. A bundle with nothing to run passes only when its
@@ -669,10 +748,12 @@ class _Planner:
     def _check_store_refs(
         self, closure: set[_Key], *, stores: bool = True
     ) -> tuple[tuple[Reference, ...], dict[tuple[EntityKind, str], int]]:
-        """Check each store id the closure references; without ``stores``, only what needs no store read."""
+        """Check each store id the closure references; without ``stores``, only what needs no store read. An agent, env
+        or artifact the store doesn't hold is one problem, at the first of the places that use it."""
         read: dict[tuple[EntityKind, str, int | None], Any] = {}
         checked: dict[tuple[EntityKind, str, int | None], Reference] = {}
         latest: dict[tuple[EntityKind, str], int] = {}
+        gaps: dict[str, list[str]] = {}
         for key in sorted(closure, key=self.rank.__getitem__):
             source = self.nodes[key]
             if isinstance(source, BundleImage):
@@ -680,22 +761,31 @@ class _Planner:
             for ref in source.references:
                 if ref.local is not None:
                     continue
+                where = f"{self._path(source.entry)}: {ref.where}"
                 problem = self.unpulled.get((ref.kind, ref.id, ref.version)) or self._bundle_ref_problem(ref)
                 if problem is None and stores:
                     problem = self._store_ref_problem(ref, read)
+                    if problem and ref.kind in _SET_UP and read[ref.kind, ref.id, ref.version] is None:
+                        self.missing[ref.kind.value, ref.id] = None
+                        gaps.setdefault(problem, []).append(where)
+                        continue
                 if problem:
-                    self.problems.append(f"{self._path(source.entry)}: {ref.where}: {problem}")
+                    self.problems.append(f"{where}: {problem}")
                 elif stores:
                     checked.setdefault((ref.kind, ref.id, ref.version), ref)
                     if ref.version is None:
                         latest[ref.kind, ref.id] = read[ref.kind, ref.id, None].version
+        for problem, wheres in gaps.items():
+            first, *others = wheres
+            more = f" (and {len(others)} more use{'s' if len(others) > 1 else ''})" if others else ""
+            self.problems.append(f"{first}{more}: {problem}")
         return tuple(checked.values()), latest
 
     def _bundle_ref_problem(self, ref: Reference) -> str | None:
-        """What makes an ``@local`` id wrong without reading a store: it names one of this bundle's outputs by id,
+        """What makes a local id wrong without reading a store: it names one of this bundle's outputs by id,
         one of its entities of another kind, or an id under its root that it doesn't write. Another bundle's id is
         read like any store id."""
-        if not ref.id.startswith(LOCAL_PREFIX):
+        if not is_local_id(ref.id):
             return None
         kind, key = ref.kind.value, _nfc(ref.id)
         if (kind, key) in self.outputs:
@@ -711,8 +801,8 @@ class _Planner:
         return None
 
     def _store_ref_problem(self, ref: Reference, read: dict) -> str | None:
-        if ref.id.startswith(LOCAL_PREFIX) and not namespace_routing_enabled():
-            raise RuntimeError("reading an @local id from the store needs namespace routing, which the agent-env CLI "
+        if is_local_id(ref.id) and not namespace_routing_enabled():
+            raise RuntimeError("reading a local id from the store needs namespace routing, which the agent-env CLI "
                                "turns on; call plan_bundle inside agent_env.store.routing.namespace_routing()")
         kind = ref.kind.value
         lookup = (ref.kind, ref.id, ref.version)
@@ -727,16 +817,10 @@ class _Planner:
         if found is None:
             at = f" version {ref.version}" if ref.version is not None else ""
             other = self.named.get(fold(ref.id))
-            table = self.alias_tables.get(ref.kind)
-            aliased = table.target(ref.id) if table is not None and ref.kind is not EntityKind.AGENT else None
             if other is not None:
                 hint = f"; this bundle's {other.kind.store} {other.name!r} has that name"
-            elif aliased is not None:  # a task's reference to it is pulled in; another entry's isn't, as aliases go
-                return (f"{ref.id!r} is an alias of {aliased.target_id}, which comes with {aliased.declared_by}, and an "
-                        f"{ref.kind.value} alias names an {ref.kind.value} only in a task's steps; name the "
-                        f"{ref.kind.value} by its id")
             else:
-                hint = table.hint(ref.id) if table is not None else ""
+                hint = table.hint(ref.id) if (table := self.alias_tables.get(ref.kind)) is not None else ""
             return f"there is no {kind} {ref.id!r}{at} in the store{hint}"
         if isinstance(found, str):
             return f"{kind} {ref.id!r} {found}"
@@ -845,7 +929,9 @@ class _Planner:
         """Each env of a multi runs as containers its environment_name names: an MCP server as one by that name, a
         website as its backend's and frontend's. No two of a multi's envs may name one container, and a provider
         other than the core's, which gives a multi one env card, can't tell an MCP server and a website of one name
-        apart."""
+        apart. Nor may two of its websites claim one name. A computer runs on a sandbox of its own, which the gateway
+        knows by its name alone, and serves its tools under it (``_multi_computers.name_problems``); its apps' names
+        are no other child env's, since loads and snapshots find an environment by its name."""
         for key in sorted(closure, key=self.rank.__getitem__):
             source = self.nodes[key]
             if isinstance(source, BundleImage) or source.entry.kind is not BundleKind.ENV:
@@ -855,12 +941,27 @@ class _Planner:
             where = self._path(source.entry)
             taken: dict[str, str] = {}  # each container a child runs as, by the field naming the child
             named: dict[str, set[str]] = {}  # the environment_names of each list's envs
+            computers: list[str] = []  # the computers' environment_names, in order
+            apps: dict[str, set[str]] = {}  # each computer's apps' environment_names, when they're known
+            claimed = [sites.Claim(domain, sites.SYNTHETIC, ref.where) for ref in source.references
+                       if ref.where.startswith("website_envs[")
+                       for domain in dict.fromkeys(self._domains(ref, store_latest))]
+            if conflicts := sites.name_conflicts(claimed):
+                self.problems.append(f"{where}: website_envs: names claimed twice: {'; '.join(conflicts)}; each site of "
+                                     "a multi needs names of its own")
             for ref in source.references:
                 name = self._environment_name(ref, store_latest)
                 if name is None:
                     continue
                 group = ref.where.partition("[")[0]
+                if group == "browser_envs":  # a browser computer runs as a computer, any other browser as an MCP server
+                    group = "computer_envs" if self._is_computer(ref, store_latest) else "mcp_server_envs"
                 named.setdefault(group, set()).add(name)
+                if group == "computer_envs":
+                    computers.append(name)
+                    if (held := self._server_names(ref, store_latest)) is not None:
+                        apps[name] = held - {name}
+                    continue
                 containers = [name] if group == "mcp_server_envs" else [
                     f"{name}-{AGENT_ENV_WEBSITE_BACKEND_SUFFIX}", f"{name}-{AGENT_ENV_WEBSITE_FRONTEND_SUFFIX}"]
                 clash = next((container for container in containers if container in taken), None)
@@ -869,6 +970,10 @@ class _Planner:
                                          f"{clash!r}, as {taken[clash]}'s does; each env of a multi needs its own")
                 else:
                     taken.update(dict.fromkeys(containers, ref.where))
+            self.problems += [f"{where}: computer_envs: {problem}" for problem in _multi_computers.name_problems(
+                computers, mcp_servers=named.get("mcp_server_envs", ()), websites=named.get("website_envs", ()))]
+            self.problems += [f"{where}: computer_envs: {problem}" for problem in _multi_computers.app_name_problems(
+                apps, [*named.get("mcp_server_envs", ()), *named.get("website_envs", ()), *computers])]
             provider_type = source.config.get("env_provider_type", EnvironmentGatewayProvider.type)
             try:
                 provider = _env_provider_class(provider_type)
@@ -880,6 +985,8 @@ class _Planner:
                                       website_names=named.get("website_envs", ()))
             if reason is not None:
                 self.problems.append(f"{where}: env_provider_type {provider_type!r} {reason}; rename one")
+            if (reason := provider_refusal(provider, MultiEnv, computer_names=computers)) is not None:
+                self.problems.append(f"{where}: env_provider_type {provider_type!r} {reason}")
 
     def _check_environment_names(self, closure: set[_Key],
                                  store_latest: dict[tuple[EntityKind, str], int] | None) -> None:
@@ -946,16 +1053,27 @@ class _Planner:
                                 "seeds, or leave it out")
 
     def _server_names(self, ref: Reference, store_latest: dict[tuple[EntityKind, str], int] | None) -> set[str] | None:
-        """The environment_names of the servers the env ``ref`` names runs: an MCP server's or a website's own, or
-        each of a multi's envs'. None when they aren't all known."""
+        """The environment_names of the servers the env ``ref`` names runs: an MCP server's or a website's own, each
+        of a multi's envs', its computers' apps' too, or a computer's own and each of its apps'. None when they aren't
+        all known."""
         if isinstance(ref.local, BundleEntry):
             cls = get_env_registry().get(ref.local.type)
+            children = self.nodes[_key(ref.local)].references
             if cls is not None and issubclass(cls, MultiEnv):
-                children = self.nodes[_key(ref.local)].references
-                names = {self._environment_name(child, store_latest) for child in children
-                         if child.kind is EntityKind.ENV}
+                names = set()
+                for child in children:
+                    if child.kind is not EntityKind.ENV:
+                        continue
+                    computer = child.where.startswith("computer_envs[") or (
+                        child.where.startswith("browser_envs[") and self._is_computer(child, store_latest))
+                    held = (self._server_names(child, store_latest) if computer
+                            else {self._environment_name(child, store_latest)})
+                    names |= held if held is not None else {None}
             else:
                 names = {self.accepted.get(_key(ref.local), {}).get("environment_name")}
+            if cls is not None and issubclass(cls, ComputerEnv):
+                names |= {self._environment_name(child, store_latest) for child in children
+                          if child.kind is EntityKind.ENV and child.artifact_type == ComputerAppEnv.type}
             return None if None in names else names
         if ref.local is not None or store_latest is None:
             return None
@@ -964,7 +1082,13 @@ class _Planner:
         except (NotFoundError, ValueError, KeyError, TypeError):
             return None  # reported by the store ref check
         if isinstance(env, MultiEnv):
-            return {child.environment_name for child in [*env.mcp_server_envs, *env.website_envs]}
+            browsers = env.browser_envs or []
+            return {*(child.environment_name for child in [*env.mcp_server_envs, *env.website_envs,
+                                                           *(b for b in browsers if not isinstance(b, ComputerEnv))]),
+                    *(name for computer in [*env.computer_envs, *(b for b in browsers if isinstance(b, ComputerEnv))]
+                      for name in (computer.environment_name, *(app.environment_name for app in computer.composed_apps())))}
+        if isinstance(env, ComputerEnv):
+            return {env.environment_name, *(app.environment_name for app in env.composed_apps())}
         name = getattr(env, "environment_name", None)
         return {name} if name else None
 
@@ -988,17 +1112,38 @@ class _Planner:
             return next((name for path, name in self._folder_environments(ref.local) or () if not path), None)
         if ref.local is not None:
             return self.accepted.get(_key(ref.local), {}).get("environment_name")
+        return getattr(self._store_entity(ref, store_latest), "environment_name", None)
+
+    def _domains(self, ref: Reference, store_latest: dict[tuple[EntityKind, str], int] | None) -> list[str]:
+        """The names the website ``ref`` names stores: a bundle env's from its accepted toml, a store one's at the
+        version the plan read, or none when that's unknown."""
+        if ref.local is not None:
+            return list(self.accepted.get(_key(ref.local), {}).get("domains") or [])
+        return list(getattr(self._store_entity(ref, store_latest), "domains", None) or [])
+
+    def _is_computer(self, ref: Reference, store_latest: dict[tuple[EntityKind, str], int] | None) -> bool:
+        """Whether the env ``ref`` names is a computer env, the bundle's own by its type, a store one's as stored."""
+        if isinstance(ref.local, BundleEntry):
+            cls = get_env_registry().get(ref.local.type)
+            return cls is not None and issubclass(cls, ComputerEnv)
+        return isinstance(self._store_entity(ref, store_latest), ComputerEnv)
+
+    def _store_entity(self, ref: Reference, store_latest: dict[tuple[EntityKind, str], int] | None) -> Any:
+        """The store's entity ``ref`` names at the version the plan read, or None when that's unknown."""
         if store_latest is None:
             return None
         try:
-            entity = STORE_GETTERS[ref.kind](ref.id, ref.version if ref.version is not None
-                                             else store_latest.get((ref.kind, ref.id)))
+            return STORE_GETTERS[ref.kind](ref.id, ref.version if ref.version is not None
+                                           else store_latest.get((ref.kind, ref.id)))
         except (NotFoundError, ValueError, KeyError, TypeError):
             return None  # reported by the store ref check
-        return getattr(entity, "environment_name", None)
 
-    def _build_tasks(self, closure: set[_Key]) -> None:
-        """Build each task's steps the way a write will, so a bad step fails before anything is written."""
+    def _build_tasks(self, closure: set[_Key], *, linted: bool = False) -> None:
+        """Build each task's steps the way a write will, so a bad step fails before anything is written. ``linted``,
+        for a run or registration, adds task lint: its errors are problems, unless the plan skips lint, and the rest
+        ``lint_findings``. The
+        store-free check leaves it out, since a folder ``bundle init`` writes leaves user-scoped fields for its runner
+        to fill in."""
         registry = get_task_step_registry()
         for key in sorted(closure, key=self.rank.__getitem__):
             source = self.nodes[key]
@@ -1015,9 +1160,17 @@ class _Planner:
             self.steps[key] = steps
             if not failed:
                 try:
-                    Task(id=source.entry.id, version=None, steps=steps)
+                    task = Task(id=source.entry.id, version=None, steps=steps,
+                                headline_verifiers=source.entry.headline_verifiers)
                 except ValueError as e:
                     self.problems.append(f"{self._path(source.entry)}: {e}")
+                    continue
+                for finding in lint(task, source.config, unpinned=False) if linted else ():
+                    if refuses(finding, skip_lint=self.skip_lint):
+                        self.problems.append(f"{self._path(source.entry)}: {finding.text}")
+                        self.lint_refused += not refuses(finding, skip_lint=True)
+                    else:
+                        self.lint_findings.append((self._path(source.entry), finding))
 
     # Order
 
@@ -1112,14 +1265,12 @@ _UNREAD: Any = object()  # the configured default agent, before a task needs it
 
 
 def solver_steps(steps: Any) -> tuple[str, ...]:
-    """The ids of the steps in ``steps``, a task's config, that deploy or install an agent a ``prompt_agent`` step
-    prompts, and not as its user simulator: the solver's."""
-    prompts = [step for step in steps if isinstance(step, dict) and step.get("type") == PromptAgentTaskStep.type]
-    prompted = {step.get("agent_name") or TaskStep.DEFAULT_AGENT_NAME for step in prompts}
-    prompted -= {step.get("user_agent_name") or PromptAgentTaskStep.DEFAULT_USER_AGENT_NAME for step in prompts}
+    """The ids of the steps in ``steps``, a task's config, that deploy or install an agent a step prompts as the agent
+    under test, and not as its user simulator: the solver's (``solver_agents``)."""
+    solver = solver_agents([step for step in steps if isinstance(step, dict)])
     return tuple(step["id"] for step in steps if isinstance(step, dict) and isinstance(step.get("id"), str)
                  and step.get("type") in (DeployAgentTaskStep.type, InstallAgentTaskStep.type)
-                 and (step.get("agent_name") or TaskStep.DEFAULT_AGENT_NAME) in prompted)
+                 and agent_name_of(step) in solver)
 
 
 def _leaves_an_agent_unset(task: ResolvedEntry) -> bool:
@@ -1132,19 +1283,26 @@ def _leaves_an_agent_unset(task: ResolvedEntry) -> bool:
     return False
 
 
-def _renamed(steps: Any, ids: Mapping[tuple[EntityKind, str], str]) -> Any:
-    """A copy of a task's ``steps`` with each field naming an alias in ``ids``, by kind, naming what it names
-    instead."""
+def _renamed(entry: ResolvedEntry, ids: Mapping[tuple[EntityKind, str], str]) -> Any:
+    """A copy of ``entry``'s config with each unpinned field naming an alias in ``ids``, by kind, naming what it names
+    instead: a task's steps by their types' refs, any other entry's toml by its class's ``toml_refs``. A pinned field
+    is left as it is, since only an unpinned reference is ever pointed at an alias's entity."""
     if not ids:
-        return steps
-    steps = copy.deepcopy(steps)
-    registry = get_task_step_registry()
-    for step in steps:
-        cls = registry.get(step.get("type")) if isinstance(step.get("type"), str) else None
-        for site in ref_sites(cls.entity_refs or () if cls is not None else (), step):
-            if site.ref.role is RefRole.INPUT and (site.ref.kind, site.value) in ids:
-                site.rewrite(ids[site.ref.kind, site.value])
-    return steps
+        return entry.config
+    config = copy.deepcopy(entry.config)
+    if entry.entry.kind is BundleKind.TASK:
+        registry = get_task_step_registry()
+        sites = [site for step in config
+                 for site in ref_sites(getattr(registry.get(step.get("type")) if isinstance(step.get("type"), str)
+                                               else None, "entity_refs", None) or (), step)]
+    else:
+        sites = list(ref_sites(getattr(entity_class(entry.entry), "toml_refs", ()), config, inline_pins=True))
+    for site in sites:
+        if site.ref.role is RefRole.INPUT and site.version is None and (site.ref.kind, site.value) in ids:
+            site.rewrite(ids[site.ref.kind, site.value])
+    if entry.entry.kind is BundleKind.TASK:
+        sync_context_paths(entry.entry.config, config)
+    return config
 
 
 def _needs(entry: ResolvedEntry) -> list[_Key]:

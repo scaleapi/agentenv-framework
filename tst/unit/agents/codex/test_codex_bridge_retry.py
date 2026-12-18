@@ -3,6 +3,7 @@ import asyncio
 import json
 
 import pytest
+from agentenv_protocol.a2a_agent import Usage
 
 from tst.unit.agents.codex.agent import codex_bridge
 
@@ -145,6 +146,22 @@ def test_transient_failure_resumes_without_replaying_prompt(scripted):
     assert sum(
         event.get("type") == "turn.failed" for event in result.trajectory
     ) == 1
+
+
+def test_a_transient_failure_at_the_turn_limit_is_not_resumed(scripted):
+    scripted["queue"].extend(
+        [
+            (_failed("stream disconnected before completion"), 1),
+            (_success("recovered"), 0),
+        ]
+    )
+
+    result = asyncio.run(
+        codex_bridge.run_codex(prompt="p", thread_id=None, max_turns=1)
+    )
+
+    assert result.error.startswith("Reached maximum number of turns (1)")
+    assert (result.attempts, result.tool_call_count, len(scripted["calls"])) == (1, 1, 1)
 
 
 def test_a_recovered_turn_reports_exactly_its_trajectory(scripted):
@@ -329,7 +346,7 @@ def test_unterminated_completion_at_deadline_wins_over_timeout(
         )
 
     events, _, timed_out, stalled = asyncio.run(exercise())
-    assert events[-1] == TURN_COMPLETED
+    assert {key: value for key, value in events[-1].items() if key != "timestamp"} == TURN_COMPLETED
     assert not timed_out and not stalled
 
 
@@ -394,6 +411,29 @@ def test_retry_reserves_headroom_and_cleanup(monkeypatch, tmp_path):
     )
     assert result.error is None
     assert seen[1] + codex_bridge._DEADLINE_HEADROOM_S <= 600
+
+
+def test_a_turns_service_level_is_what_every_attempts_relay_read(monkeypatch, tmp_path):
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text("{}\n")
+    tiers = iter(["priority", "default"])
+
+    async def fake_once(**kwargs):
+        kwargs["calls"].add(200, Usage(input_tokens=10, output_tokens=1, service_tier=next(tiers)), "gpt-5.4-mini")
+        if kwargs["prior_tool_calls"] == 0 and not getattr(fake_once, "retried", False):
+            fake_once.retried = True
+            return codex_bridge.CodexResult(response="", tool_call_count=0, session_id=THREAD_ID, error="HTTP 503",
+                                            trajectory=[{"type": "turn.failed", "error": {"message": "HTTP 503"}}])
+        return codex_bridge.CodexResult(response="ok", tool_call_count=0, session_id=THREAD_ID,
+                                        trajectory=[TURN_COMPLETED])
+
+    monkeypatch.setattr(codex_bridge, "_run_codex_once", fake_once)
+    monkeypatch.setattr(codex_bridge, "find_rollout_path", lambda _: rollout)
+    monkeypatch.setattr(codex_bridge, "_RETRY_BACKOFF_S", (0, 0))
+    result = asyncio.run(codex_bridge.run_codex(prompt="p", thread_id=None, timeout_s=600))
+
+    assert (result.error, result.attempts) == (None, 2)
+    assert result.service_level == {"service_tier": "mixed"}
 
 
 def test_retries_are_bounded(scripted, monkeypatch):

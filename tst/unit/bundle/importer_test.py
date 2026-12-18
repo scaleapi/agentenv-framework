@@ -12,27 +12,33 @@ import pytest
 from click.testing import CliRunner
 
 from agent_env.a2a_agent import A2AAgent
-from agent_env.artifact import FileArtifact
-from agent_env.bundle import BundleError, parse_bundle
+from agent_env.artifact import Artifact, FileArtifact, FileArtifactUniverse
+from agent_env.artifact.artifacts.skill import SkillArtifact
+from agent_env.bundle import BundleError, BundleKind, parse_bundle
 from agent_env.bundle import importer as importer_module
-from agent_env.bundle.importer import ImportedEval, import_eval, import_task
+from agent_env.bundle.importer import ImportedEval, import_eval, import_task, task_images
 from agent_env.bundle.installed import InstalledBundle
 from agent_env.bundle.materialize import materialize
+from agent_env.bundle import register as register_module
 from agent_env.bundle.plan import plan_bundle
+from agent_env.bundle.register import REGISTRATIONS, register_bundle
+from agent_env.bundle.requires import Provider
 from agent_env.bundle.resolve import resolve_bundle
 from agent_env.cli import cli
 from agent_env.config import get_config
+from agent_env.env import store as env_store_module
 from agent_env.config.runtime import _DEFAULT_A2A_AGENT_ID as DEFAULT_AGENT, Config
 from agent_env.env.envs.mcp_server import MCPServerEnv
+from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.eval import Eval
 from agent_env.eval.eval import EvalTask
 from agent_env.entity.scopes import FieldScope
-from agent_env.plugins import TASK_STEPS, Contribution, Distribution, Inventory
+from agent_env.plugins import TASK_STEPS, Contribution, Distribution
 from agent_env.store import Filter
 from agent_env.store.routing import namespace_routing
 from agent_env.task import Task
 from agent_env.task_step.task_step import TaskStep
-from tst.unit.bundle._support import context_image
+from tst.unit.bundle._support import context_image, fake_plugins, layout
 
 STEPS = [
     {"id": "env", "type": "deploy_env", "env_id": "crm-env"},
@@ -93,6 +99,18 @@ def test_a_task_imports_as_its_stored_steps_naming_each_entity_it_uses_by_the_fo
         ("agents/solver", "agent", "solver", 1), ("artifacts/crm-data", "artifact", "crm-data", 1),
         ("envs/crm-env", "env", "crm-env", 2)]
     assert imported.pinned == ()
+
+
+def test_a_task_naming_headline_verifiers_imports_as_the_object_form_its_folder_reads_back(store):
+    Task.put(id="triage", steps=Task.get("triage").steps, headline_verifiers=["judge"])
+
+    root = import_task("triage", store / "triage").root
+
+    written = json.loads((root / "tasks/triage.json").read_text())
+    assert (written["headline_verifiers"], [step["id"] for step in written["steps"]]) == (
+        ["judge"], [step["id"] for step in STEPS])
+    (task,) = [entry for entry in parse_bundle(root).entries if entry.kind is BundleKind.TASK]
+    assert task.headline_verifiers == ("judge",)
 
 
 def test_an_id_a_step_of_the_task_writes_stays_unpinned_and_unchanged(store):
@@ -163,6 +181,22 @@ def test_a_credential_by_its_shape_is_dropped_from_an_env_var_and_masked_anywher
     assert not any(token in path.read_text() for path in imported.root.rglob("*") if path.is_file())
 
 
+def test_model_headers_that_name_or_hold_a_secret_are_left_out_and_the_rest_kept(store):
+    _task("headers", [{"id": "box", "type": "deploy_sandbox", "sandbox_name": "box", "sandbox_mode": "vm"},
+                      {"id": "install", "type": "install_agent", "sandbox_name": "box", "a2a_agent_id": "solver",
+                       "agent_name": "installed", "model_headers": {
+                           "Authorization": "Bearer abc", "X-Key": TOKENS["an API key"],
+                           "x-litellm-tags": "useCase:triage"}}])
+
+    imported = import_task("headers", store / "headers", include_scopes=[FieldScope.USER])
+
+    assert _steps(imported.root, "headers")[1]["model_headers"] == {"x-litellm-tags": "useCase:triage"}
+    assert [(drop.where, drop.why) for drop in imported.dropped] == [
+        ("tasks/headers.json: step 'install': model_headers.Authorization", "dropped: its name looks like a secret"),
+        ("tasks/headers.json: step 'install': model_headers.X-Key", "dropped: its value holds an API key"),
+    ]
+
+
 def test_text_that_only_resembles_a_credential_is_kept(store):
     kept = ["sk-learn-is-a-python-library", "max_tokens=4096", "eyJ is how a JWT starts", "ssh://git@github.com/o/r",
             "commit 5a3c2bf0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6"]
@@ -219,6 +253,36 @@ def test_an_id_a_bundle_named_under_its_task_is_renamed_so_the_import_names_it_u
     assert (steps[1]["cli_artifact_id"], steps[2]["cli_artifact_ids"]) == ("crm-cli", ["crm-cli"])
 
 
+def test_a_context_fact_names_an_entity_as_its_folder_does_when_the_folder_isnt_named_as_its_id(store):
+    other, old = "@local/~/elsewhere/crm-env", "@local/~/old/triage"
+    judge = {**STEPS[4], "context_facts_for_judge": {"mine": "env_trigger_state.crm-env.statuses.wf-1",
+                                                     "other": f"env_trigger_state[{other}].statuses.wf-1"}}
+    with namespace_routing():
+        MCPServerEnv.put(id=other, docker_image_artifact=context_image(store, "crm-image"), environment_name="crm")
+        _task(old, [STEPS[0], {**STEPS[0], "id": "env2", "env_id": other}, STEPS[2], judge])
+        imported = import_task(old, store / "again")
+    steps = _steps(imported.root, "triage")
+
+    assert (steps[0]["env_id"], steps[1]["env_id"]) == ("crm-env", "crm-env-2")
+    assert steps[3]["context_facts_for_judge"] == {"mine": "env_trigger_state.crm-env.statuses.wf-1",
+                                                   "other": "env_trigger_state.crm-env-2.statuses.wf-1"}
+
+
+def test_a_credential_masked_in_a_context_path_stays_masked_when_the_paths_env_is_renamed(store):
+    other, old = "@local/~/elsewhere/crm-env", "@local/~/old/triage"
+    leak = f"env_trigger_state[{other}][https://user:hunter2@wiki.example.com/x]"
+    judge = {**STEPS[4], "context_facts_for_judge": {"leak": leak}}
+    with namespace_routing():
+        MCPServerEnv.put(id=other, docker_image_artifact=context_image(store, "crm-image"), environment_name="crm")
+        _task(old, [STEPS[0], {**STEPS[0], "id": "env2", "env_id": other}, STEPS[2], judge])
+        imported = import_task(old, store / "again")
+
+    written = (imported.root / "tasks" / "triage.json").read_text()
+    assert "hunter2" not in written
+    assert _steps(imported.root, "triage")[3]["context_facts_for_judge"]["leak"].startswith(
+        "env_trigger_state.crm-env-2[")
+
+
 def test_a_renamed_output_is_numbered_when_another_output_or_a_store_reference_has_its_name(store):
     old = "@local/~/old/triage"
     with namespace_routing():
@@ -245,6 +309,34 @@ def test_an_env_a_reference_names_with_no_version_is_written_at_its_latest(store
     assert _steps(imported.root, "live")[0]["env_ids"] == ["crm-env"]
     assert [(ref.kind.value, ref.id, ref.where) for ref in imported.floating] == [
         ("agent", DEFAULT_AGENT, "tasks/live.json: step 'agent': a2a_agent_id")]
+
+
+def test_a_container_verifiers_hidden_tests_import_at_their_pinned_version_and_run_from_the_folder(store):
+    for reward in ("1", "0"):
+        (store / "tests" / "lib").mkdir(parents=True, exist_ok=True)
+        (store / "tests" / "test.sh").write_text("cp lib/reward.txt /logs/verifier/reward.txt\n")
+        (store / "tests" / "lib" / "reward.txt").write_text(reward)
+        FileArtifactUniverse.put_bundled("harbor-tests", files={
+            "test.sh": store / "tests" / "test.sh", "lib/reward.txt": store / "tests" / "lib" / "reward.txt"})
+    _task("graded", [{"id": "grade", "type": "run_container_unit_tests_verifier", "sandbox_name": "box",
+                      "container_name": "task", "command": "bash /tests/test.sh",
+                      "hidden_tests": {"id": "harbor-tests", "version": 1, "path": "/tests"}}])
+
+    imported = import_task("graded", store / "graded")
+    bundle = parse_bundle(imported.root)
+    with namespace_routing():
+        materialization = materialize(plan_bundle(resolve_bundle(bundle)))
+        written = Task.get(f"{bundle.id_root}/graded", materialization.version_of("task", f"{bundle.id_root}/graded"))
+        hidden = written.to_dict()["steps"][0]["hidden_tests"]
+        files = Artifact.get(hidden["id"], hidden.get("version")).get_file_artifacts()
+
+    assert [(entity.folder, entity.id, entity.version) for entity in imported.written] == [
+        ("artifacts/harbor-tests", "harbor-tests", 1)]
+    assert _steps(imported.root, "graded")[0]["hidden_tests"] == {
+        "id": "harbor-tests", "version": None, "path": "/tests"}
+    assert (hidden["id"], hidden["path"]) == (f"{bundle.id_root}/harbor-tests", "/tests")
+    assert {name: file.load() for name, file in files.items()} == {
+        "test.sh": b"cp lib/reward.txt /logs/verifier/reward.txt\n", "lib/reward.txt": b"1"}
 
 
 def test_a_pin_the_task_has_writes_that_version_and_is_dropped_and_one_the_store_doesnt_hold_is_refused(store):
@@ -507,6 +599,15 @@ def test_the_cli_imports_and_says_what_it_wrote_left_out_and_floats(store):
     assert lines[-1] == f"Run it with: agent-env run {store / 'triage'}"
 
 
+def test_the_cli_spells_a_relative_folder_as_a_path_so_run_reads_it_as_that_folder(store, monkeypatch):
+    monkeypatch.chdir(store)
+
+    result = CliRunner().invoke(cli, ["bundle", "init", "triage", "--from-task", "triage"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[-1] == "Run it with: agent-env run ./triage"
+
+
 @pytest.mark.parametrize("args", [[], ["--from-task", "triage", "--from-eval", "e"]])
 def test_the_cli_takes_exactly_one_source(store, args):
     result = CliRunner().invoke(cli, ["bundle", "init", str(store / "x"), *args])
@@ -544,7 +645,8 @@ SCOPED = [
     {"id": "judge", "type": "rubrics_verifier", "verifier_id": "judge", "prompt_id": "prompt",
      "judge_sandbox_type": "modal", "criteria": [{"id": "c1", "description": "closed every duplicate"}]},
     {"id": "box", "type": "deploy_sandbox", "sandbox_name": "box", "sandbox_mode": "vm"},
-    {"id": "install", "type": "install_agent", "sandbox_name": "box", "a2a_agent_id": "solver", "agent_name": "installed"},
+    {"id": "install", "type": "install_agent", "sandbox_name": "box", "a2a_agent_id": "solver", "agent_name": "installed",
+     "model_headers": {"x-litellm-tags": "useCase:triage"}},
     {"id": "fetch", "type": "load_artifact", "sandbox_name": "box", "urls": ["s3://their-bucket/rows.csv"],
      "destination_path": "/data"},
     {"id": "build", "type": "run_docker_container", "sandbox_name": "box", "docker_context_url": "s3://their-bucket/ctx.zip"},
@@ -554,9 +656,9 @@ SCOPED = [
 SCOPED_FIELDS = {"env": ["sandbox_type", "metadata.attribution"],
                  "agent": ["a2a_agent_id", "sandbox_type", "litellm_base_url", "metadata.attribution"],
                  "prompt": ["trajectory_output_prefix", "max_thinking_tokens"],  # a set zero is set
-                 # A stored judge always holds a model: its author's, or the one its store's config named for judges.
-                 "judge": ["default_model", "judge_sandbox_type"],
-                 "install": ["a2a_agent_id"],
+                 # The judge's author named no model, so none was stored and none is dropped.
+                 "judge": ["judge_sandbox_type"],
+                 "install": ["a2a_agent_id", "model_headers"],
                  "fetch": ["urls"],
                  "build": ["docker_context_url"],
                  # A skill is stored under both spellings of its object_url.
@@ -622,8 +724,7 @@ def test_what_only_a_plugin_or_a_config_file_registers_is_named_as_a_need_by_wha
     monkeypatch.setattr(Config, "artifact_registry", lambda self: artifacts)
     acme = Distribution("agentenv-acme", "1.0", (
         Contribution(TASK_STEPS, _Undeclared.type, f"{_Undeclared.__module__}:{_Undeclared.__qualname__}", "active"),))
-    monkeypatch.setattr(importer_module, "inventory", lambda load: Inventory(
-        distributions=(acme,), group_errors={}, discovery_errors={}, config_path=None, config_error=None, loaded=load))
+    fake_plugins(monkeypatch, [acme], versions={"agentenv-acme": "1.0"})
     (store / "acme.json").write_text("{}")
     _AcmeFile.put("acme-data", description="acme rows", file_path=str(store / "acme.json"))
     _task("acme", [{"id": "env", "type": "deploy_env", "env_id": "crm-env"},
@@ -632,15 +733,16 @@ def test_what_only_a_plugin_or_a_config_file_registers_is_named_as_a_need_by_wha
 
     imported = import_task("acme", store / "acme")
 
-    assert sorted((need.by, need.name, need.what, need.where) for need in imported.needs) == [
-        ("agentenv-acme", _Undeclared.type, "step type", "tasks/acme.json: step 'p'"),
-        ("configuration", "acme_file_import_test", "artifact type", "tasks/acme.json: step 'load': artifacts[0].id"),
+    assert sorted((need.name, need.what, need.where, need.provider) for need in imported.needs) == [
+        ("acme_file_import_test", "artifact type", "tasks/acme.json: step 'load': artifacts[0].id", Provider(None, None)),
+        (_Undeclared.type, "step type", "tasks/acme.json: step 'p'", Provider("agentenv-acme", "1.0")),
     ]
     assert imported.report()[0] == ("Needs beyond core", [
         "agentenv-acme: undeclared_import_test (step type), at tasks/acme.json: step 'p'",
         "configuration: acme_file_import_test (artifact type), at tasks/acme.json: step 'load': artifacts[0].id",
     ])
     assert "## Needs beyond core" in (imported.root / "README.md").read_text()
+    assert parse_bundle(imported.root).requires == ("agentenv-acme>=1.0",)
 
 
 def test_a_plugins_type_a_config_file_replaces_is_credited_to_configuration(store, monkeypatch):
@@ -648,12 +750,10 @@ def test_a_plugins_type_a_config_file_replaces_is_credited_to_configuration(stor
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
     replaced = Distribution("agentenv-acme", "1.0", (
         Contribution(TASK_STEPS, _Undeclared.type, f"{_AcmeFile.__module__}:{_AcmeFile.__qualname__}", "replaced"),))
-    monkeypatch.setattr(importer_module, "inventory", lambda load: Inventory(
-        distributions=(replaced,), group_errors={}, discovery_errors={}, config_path=None, config_error=None,
-        loaded=load))
+    fake_plugins(monkeypatch, [replaced])
     _task("acme", [{"id": "p", "type": _Undeclared.type}])
 
-    assert [need.by for need in import_task("acme", store / "acme").needs] == ["configuration"]
+    assert [need.provider for need in import_task("acme", store / "acme").needs] == [Provider(None, None)]
 
 
 def test_a_skipped_plugins_type_a_config_file_supplies_is_credited_to_configuration_without_loading_it(
@@ -666,13 +766,10 @@ def test_a_skipped_plugins_type_a_config_file_supplies_is_credited_to_configurat
     monkeypatch.syspath_prepend(str(site))
     broken = Distribution("agentenv-acme", "1.0", (
         Contribution(TASK_STEPS, _Undeclared.type, "acme_broken_import_test:Step", "unloaded"),))
-    monkeypatch.setattr(importer_module, "inventory", lambda load: Inventory(
-        distributions=(broken,), group_errors={}, discovery_errors={}, config_path=None, config_error=None,
-        loaded=load))
-    monkeypatch.setattr(importer_module, "load_failures", lambda: {TASK_STEPS: {_Undeclared.type: "failed to load"}})
+    fake_plugins(monkeypatch, [broken], failures={TASK_STEPS: {_Undeclared.type: "failed to load"}})
     _task("acme", [{"id": "p", "type": _Undeclared.type}])
 
-    assert [need.by for need in import_task("acme", store / "acme").needs] == ["configuration"]
+    assert [need.provider for need in import_task("acme", store / "acme").needs] == [Provider(None, None)]
 
 
 def test_a_task_that_uses_only_what_core_ships_needs_nothing(store):
@@ -710,3 +807,143 @@ def test_an_installed_bundles_entity_floats_unpinned_so_the_import_runs_it_from_
     assert ("dropped" in imported.floating[0].why) == (pin is not None) and imported.pinned == ()
     assert _steps(imported.root, "t")[0]["a2a_agent_version"] is None
 
+
+
+AGENT_NAMED_BY_ALIAS = [{"id": "agent", "type": "deploy_agent", "env_ids": [], "a2a_agent_id": "claude-code"}]
+
+
+@pytest.fixture
+def registry(local_stores, tmp_path, monkeypatch, agents_published):
+    """A registry of bare ids, with ``register`` registering a bundle into it, outside git."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(register_module, "_git", lambda root, *args: None)
+    return lambda name, steps: register_bundle(layout(tmp_path / name, {"tasks/t.json": json.dumps(steps)}))
+
+
+def test_an_agent_registered_from_an_installed_bundle_under_its_alias_floats_by_the_alias(registry, tmp_path):
+    registry("triage", AGENT_NAMED_BY_ALIAS)
+
+    imported = import_task("triage-t", tmp_path / "imported", include_scopes=[FieldScope.USER])
+
+    assert [(ref.where, ref.id) for ref in imported.floating] == [
+        ("tasks/triage-t.json: step 'agent': a2a_agent_id", "claude-code")]
+    assert "registered from the installed bundle agentenv-framework" in imported.floating[0].why
+    assert "the stored pin to v1 is dropped" in imported.floating[0].why
+    assert imported.written == () and not (imported.root / "agents").exists()
+    step = _steps(imported.root, "triage-t")[0]
+    assert (step["a2a_agent_id"], step["a2a_agent_version"]) == ("claude-code", None)
+
+
+@pytest.mark.parametrize("registered_first", [False, True])
+def test_an_agent_stored_under_an_installed_alias_by_anything_else_is_written_into_the_folder(registry, tmp_path,
+                                                                                             registered_first):
+    if registered_first:
+        registry("triage", AGENT_NAMED_BY_ALIAS)
+    A2AAgent.put(id="claude-code", docker_image_artifact=context_image(tmp_path, "own-image"))
+    _task("own", AGENT_NAMED_BY_ALIAS)
+
+    imported = import_task("own", tmp_path / "imported", include_scopes=[FieldScope.USER])
+
+    assert "claude-code" not in [ref.id for ref in imported.floating]
+    assert [(entity.folder, entity.id, entity.version) for entity in imported.written] == [
+        ("agents/claude-code", "claude-code", 2 if registered_first else 1)]
+    assert _steps(imported.root, "own")[0]["a2a_agent_id"] == "claude-code"
+
+
+def test_a_folder_never_takes_an_alias_a_step_floats_so_each_version_keeps_its_own(registry, tmp_path):
+    registry("triage", AGENT_NAMED_BY_ALIAS)
+    A2AAgent.put(id="claude-code", docker_image_artifact=context_image(tmp_path, "own-image"))
+    _task("both", [{**AGENT_NAMED_BY_ALIAS[0], "id": "own", "a2a_agent_version": 2},
+                   {**AGENT_NAMED_BY_ALIAS[0], "id": "registered", "a2a_agent_version": 1}])
+
+    imported = import_task("both", tmp_path / "imported", include_scopes=[FieldScope.USER])
+
+    steps = _steps(imported.root, "both")
+    assert [step["a2a_agent_id"] for step in steps] == ["claude-code-2", "claude-code"]
+    assert [(entity.folder, entity.version) for entity in imported.written] == [("agents/claude-code-2", 2)]
+    assert [(ref.where, ref.id) for ref in imported.floating if ref.id == "claude-code"] == [
+        ("tasks/both.json: step 'registered': a2a_agent_id", "claude-code")]
+
+
+def test_an_export_whose_steps_name_no_installed_alias_never_reads_the_registration_ledger(store, monkeypatch):
+    def unreachable(*args, **kwargs):
+        raise AssertionError("the registration ledger was read")
+
+    monkeypatch.setattr(importer_module, "configured_store", unreachable)
+
+    imported = import_task("triage", store / "triage", include_scopes=[FieldScope.USER])
+
+    assert [entity.folder for entity in imported.written] == ["envs/crm-env", "artifacts/crm-data", "agents/solver"]
+
+
+def test_an_env_another_names_by_its_registered_alias_floats_and_no_folder_takes_the_alias(store, tmp_path,
+                                                                                         monkeypatch):
+    monkeypatch.setattr(env_store_module, "shared_store", lambda store: True)
+    mail = MCPServerEnv.put(id="mail", docker_image_artifact=context_image(tmp_path, "mail-image"),
+                            environment_name="mail")
+    get_config().get_document_store().insert(REGISTRATIONS, {
+        "store": "env", "id": "mail", "version": mail.version, "status": "done",
+        "bundle": "installed:agentenv-framework/mail-mcp"})
+    MCPServerEnv.put(id="team/mail", docker_image_artifact=context_image(tmp_path, "team-mail-image"),
+                     environment_name="team-mail")
+    MultiEnv.put(id="office", mcp_server_envs=[mail])
+    _task("both", [{"id": "team", "type": "deploy_env", "env_id": "team/mail"},
+                   {"id": "office", "type": "deploy_env", "env_id": "office"}])
+
+    imported = import_task("both", tmp_path / "imported")
+
+    assert sorted(entity.folder for entity in imported.written) == ["envs/mail-2", "envs/office"]
+    assert [ref.where for ref in imported.floating if ref.id == "mail"] == ["envs/office"]
+    assert tomllib.loads((imported.root / "envs/office/env.toml").read_text())["mcp_server_envs"] == ["mail"]
+    assert _steps(imported.root, "both")[0]["env_id"] == "mail-2"
+
+
+def _registered(kind, id, version, bundle="installed:agentenv-framework/agents"):
+    get_config().get_document_store().insert(REGISTRATIONS, {"store": kind, "id": id, "version": version,
+                                                             "status": "done", "bundle": bundle})
+
+
+@pytest.mark.parametrize("bundle,kind,version", [("installed:someone/else", "agent", None), (None, "artifact", None),
+                                                  (None, "agent", 7)])
+def test_a_ledger_row_of_another_bundle_kind_or_version_floats_nothing(registry, tmp_path, bundle, kind, version):
+    agent = A2AAgent.put(id="claude-code", docker_image_artifact=context_image(tmp_path, "own-image"))
+    _registered(kind, "claude-code", version or agent.version, bundle or "installed:agentenv-framework/agents")
+    _task("own", AGENT_NAMED_BY_ALIAS)
+
+    imported = import_task("own", tmp_path / "imported", include_scopes=[FieldScope.USER])
+
+    assert "claude-code" not in [ref.id for ref in imported.floating]
+    assert [entity.folder for entity in imported.written] == ["agents/claude-code"]
+
+
+@pytest.mark.parametrize("order", [("own", "registered"), ("registered", "own")])
+def test_an_evals_tasks_keep_a_version_off_the_alias_another_floats_whatever_their_order(registry, tmp_path, order):
+    registry("triage", AGENT_NAMED_BY_ALIAS)
+    A2AAgent.put(id="claude-code", docker_image_artifact=context_image(tmp_path, "own-image"))
+    _task("own", [{**AGENT_NAMED_BY_ALIAS[0], "a2a_agent_version": 2}])
+    _task("registered", [{**AGENT_NAMED_BY_ALIAS[0], "a2a_agent_version": 1}])
+    Eval.put(id="both", tasks=[EvalTask(task_id=name) for name in order])
+
+    imported = import_eval("both", tmp_path / "imported", include_scopes=[FieldScope.USER])
+
+    assert [(entity.folder, entity.version) for entity in imported.written] == [("agents/claude-code-2", 2)]
+    assert [_steps(imported.root, name)[0]["a2a_agent_id"] for name in ("own", "registered")] == [
+        "claude-code-2", "claude-code"]
+
+
+def test_a_skill_named_like_an_artifact_alias_the_export_floats_fails_the_import(store, tmp_path):
+    (tmp_path / "base.txt").write_text("base")
+    base = FileArtifact.put("windows-11", description="base", file_path=str(tmp_path / "base.txt"))
+    _registered("artifact", "windows-11", base.version, "installed:agentenv-framework/computers")
+    SkillArtifact.put("team/windows-11", skill_dir=layout(tmp_path / "skill", {
+        "SKILL.md": "---\nname: windows-11\ndescription: how to use it\n---\nUse it.\n"}))
+    _task("t", [{"id": "env", "type": "deploy_env", "env_id": "crm-env"},
+                {"id": "load", "type": "load_artifact", "env_id": "crm-env", "artifacts": [{"id": "windows-11"}]},
+                {"id": "skills", "type": "add_skills", "agent_name": "default-agent",
+                 "skills": [{"skill_artifact_id": "team/windows-11"}]}])
+
+    for imports in (lambda: import_task("t", tmp_path / "imported"), lambda: task_images("t")):
+        with pytest.raises(BundleError) as refused:
+            imports()
+        assert ("a skill's folder takes its skill's name, 'windows-11', which the export names as an installed alias "
+                "of an artifact") in refused.value.problems[0]

@@ -14,6 +14,7 @@ from agentenv_protocol.client import GetDataResponse
 from agent_env.artifact import EnvironmentUniverseArtifact
 from agent_env.artifact.store import reset_artifact_store
 from agent_env.config import set_object_store
+from agent_env.env import legacy_protocol
 from agent_env.env.env import DeployedEnv, DeployedGatewayEnv, DeployedSandboxEnv
 from agent_env.env.gateway.constants import EXT_STATE_URI, GATEWAY_EXTENSIONS, WELL_KNOWN_PATH
 from agent_env.task_step.context import TaskStepContext
@@ -29,11 +30,10 @@ def _deployed(env_id="env-1", instance_id="env-1-abc123", gateway="https://gw-1"
         env_version=3,
         gateway_url=gateway,
         mcp_url=f"{gateway}/mcp",
-        db_web_url=None,
         sandbox_id="sb-1",
         instance_id=instance_id,
         environment_card_url=f"{gateway}{WELL_KNOWN_PATH}",
-        environment_card={"capabilities": {"extensions": GATEWAY_EXTENSIONS}},
+        environment_card={"capabilities": {"extensions": GATEWAY_EXTENSIONS}, "children_environments": []},
     )
 
 
@@ -145,9 +145,10 @@ def test_snapshot_id_falls_back_to_an_adhoc_run_without_instance_id():
 
 
 @pytest.mark.asyncio
-async def test_execute_refuses_an_env_deployed_without_a_gateway():
+async def test_execute_refuses_an_env_deployed_without_a_gateway_or_a_recorded_card():
     bare = DeployedSandboxEnv(env_id="env-1", env_version=3, sandbox_id="srv", instance_id="env-1-abc123")
-    with pytest.raises(RuntimeError, match="Deployed env 'env-1' has no gateway_url and no override was provided"):
+    with pytest.raises(RuntimeError, match="Deployed env 'env-1' has no gateway_url, no recorded card to reach it "
+                                           "through, and no override was provided"):
         await _step(env_id="env-1").execute(_ctx(bare))
 
 @pytest.mark.asyncio
@@ -235,6 +236,7 @@ class _FakeAsyncClient:
         self.response = response
         self.error = error
         self.requests = []
+        self.headers = []
 
     def __call__(self, **kwargs):
         return self
@@ -245,8 +247,9 @@ class _FakeAsyncClient:
     async def __aexit__(self, *exc):
         return False
 
-    def stream(self, method, url, params=None):
+    def stream(self, method, url, params=None, headers=None):
         self.requests.append((method, url, params))
+        self.headers.append(headers)
         client = self
 
         class _CM:
@@ -427,7 +430,7 @@ async def test_trajectory_capture_records_one_sentence_when_the_card_offers_no_t
 
 
 @pytest.mark.asyncio
-async def test_trajectory_capture_streams_from_the_stored_cards_address_and_endpoint(monkeypatch):
+async def test_trajectory_capture_streams_from_the_stored_cards_address_and_endpoint_with_its_token(monkeypatch):
     _wire_fake_snapshot(monkeypatch)
     client = _FakeAsyncClient(response=_FakeTrajectoryResponse([b"{}\n"]))
     _wire_fake_capture(monkeypatch, client)
@@ -435,22 +438,28 @@ async def test_trajectory_capture_streams_from_the_stored_cards_address_and_endp
     deployed.environment_card_url = f"https://sandbox.example/sb-1{WELL_KNOWN_PATH}"
     deployed.environment_card = {"capabilities": {"extensions": [{
         "uri": "urn:agentenv:trajectory/v1", "params": {"endpoint": "/env/trajectory", "methods": {"get": {"method": "GET"}}}}]}}
+    deployed.control_token = "t0ken"
 
     await _step(include_env_trajectory=True).execute(_ctx(deployed))
 
     assert [(m, u) for m, u, _ in client.requests] == [("GET", "https://sandbox.example/sb-1/env/trajectory")]
+    assert client.headers == [protocol_v1.control_headers("t0ken")]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deployments", [[], [_deployed()]], ids=["pure-override", "next-to-a-deployment"])
-async def test_trajectory_capture_with_a_gateway_url_override_reads_the_override(monkeypatch, deployments):
+async def test_trajectory_capture_with_a_gateway_url_override_reads_the_override_without_a_token(monkeypatch,
+                                                                                                 deployments):
     _wire_fake_snapshot(monkeypatch)
     client = _FakeAsyncClient(response=_FakeTrajectoryResponse([b"{}\n"]))
     _wire_fake_capture(monkeypatch, client)
+    for deployed in deployments:
+        deployed.control_token = "t0ken"
 
     await _step(env_id="env-1", gateway_url="https://override/", include_env_trajectory=True).execute(_ctx(*deployments))
 
     assert [(m, u) for m, u, _ in client.requests] == [("GET", "https://override/trajectory")]
+    assert "Authorization" not in (client.headers[0] or {})
 
 
 # ── env changes capture ──────────────────────────────────────────────────────
@@ -463,7 +472,7 @@ class _FakeChangesClient(_FakeAsyncClient):
         self.rows = rows or []
         self.page_size = page_size
 
-    async def request(self, method, url, params=None):
+    async def request(self, method, url, params=None, headers=None):
         self.requests.append((method, url, params))
         if self.error:
             raise self.error
@@ -556,7 +565,7 @@ class _FakeMultiEnv:
 
 @pytest.mark.asyncio
 async def test_core_all_or_nothing_on_partial_failure(monkeypatch):
-    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None):
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, **_):
         if name == "slack":
             raise ValueError("export-state returned non-JSON body (starts with b'<')")
         with open(tmp_path, "w") as f:
@@ -600,7 +609,7 @@ async def test_core_all_or_nothing_on_partial_failure(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_core_success_creates_universe_with_metadata(monkeypatch):
-    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None):
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, **_):
         with open(tmp_path, "w") as f:
             json.dump({"ok": name}, f)
         return ".json"
@@ -664,7 +673,7 @@ async def test_core_zip_export_creates_zip_filename_artifact(monkeypatch):
     """A FilePart(zip) export flows through as a .zip-suffixed FileArtifact path,
     so FileArtifact.filename (= basename) ends in .zip — the load side routes a
     .zip file:// artifact to reset_data() for a lossless round-trip."""
-    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None):
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, **_):
         # Simulate the lossless-zip case: write zip bytes and report ".zip".
         with open(tmp_path, "wb") as f:
             f.write(b"PK\x03\x04zip-bytes")
@@ -735,7 +744,7 @@ async def test_export_service_to_file_materializes_filepart_zip(monkeypatch, tmp
     async def fake_supports_v1(base_url):
         return True
 
-    async def fake_get_data(base_url, timeout=None):
+    async def fake_get_data(base_url, timeout=None, headers=None):
         return GetDataResponse(parts=[part])
 
     async def fake_get_card(base_url, timeout=10):
@@ -758,12 +767,13 @@ async def test_export_service_to_file_materializes_filepart_zip(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "same-origin"])
 async def test_export_service_to_file_resolves_relative_uri_and_streams(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, absolute
 ):
     """A FilePart with a RELATIVE uri (e.g. "export-snapshot") is resolved against
     the service base_url and streamed to disk — so multi-GB bundles never ride
-    inline in the JSON-RPC response."""
+    inline in the JSON-RPC response. An absolute uri on that address streams the same."""
     from agentenv_protocol import FilePart
     from agentenv_protocol.client import GetDataResponse
     from agentenv_protocol import client as protocol_v1
@@ -771,14 +781,16 @@ async def test_export_service_to_file_resolves_relative_uri_and_streams(
     from agent_env.task_step.task_steps import snapshot_env as mod
 
     zip_bytes = b"PK\x03\x04streamed-from-export-snapshot"
+    expected_base = legacy_protocol.environment_base_url("https://gw", "gdrive", mcp=True)
+    uri = f"{expected_base.rstrip('/')}/export-snapshot" if absolute else "export-snapshot"
     part = FilePart(
-        file={"uri": "export-snapshot", "name": "gdrive.zip", "mimeType": "application/zip"}
+        file={"uri": uri, "name": "gdrive.zip", "mimeType": "application/zip"}
     )
 
     async def fake_supports_v1(base_url):
         return True
 
-    async def fake_get_data(base_url, timeout=None):
+    async def fake_get_data(base_url, timeout=None, headers=None):
         return GetDataResponse(parts=[part])
 
     async def fake_get_card(base_url, timeout=10):
@@ -811,7 +823,7 @@ async def test_export_service_to_file_resolves_relative_uri_and_streams(
         async def __aexit__(self, *exc):
             return False
 
-        def stream(self, method, url, timeout=None):
+        def stream(self, method, url, timeout=None, headers=None):
             captured["method"] = method
             captured["url"] = url
             return _FakeStreamCtx()
@@ -826,7 +838,6 @@ async def test_export_service_to_file_resolves_relative_uri_and_streams(
     assert suffix == ".zip"
     with open(out, "rb") as f:
         assert f.read() == zip_bytes
-    expected_base = legacy_protocol.environment_base_url("https://gw", "gdrive", mcp=True)
     assert captured["method"] == "GET"
     assert captured["url"] == f"{expected_base.rstrip('/')}/export-snapshot"
 
@@ -837,7 +848,7 @@ def _serve_filepart_uri(monkeypatch, uri):
     async def fake_supports_v1(base_url):
         return True
 
-    async def fake_get_data(base_url, timeout=None):
+    async def fake_get_data(base_url, timeout=None, headers=None):
         return GetDataResponse(parts=[part])
 
     async def fake_get_card(base_url, timeout=10):
@@ -869,6 +880,25 @@ async def test_export_service_to_file_returns_an_object_url_as_the_services_uplo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("uri", [
+    "http://127.0.0.1:8234/api/runs",
+    "http://169.254.169.254/latest/meta-data/",
+    "https://internal.example/export-snapshot",
+    "https://gw@internal.example/export-snapshot",
+    "https://gw:8443/export-snapshot",
+    "http://gw/export-snapshot",
+])
+async def test_export_service_to_file_refuses_an_absolute_uri_off_its_service_address(monkeypatch, tmp_path, uri):
+    """This process makes the request, from where it sits, so a service names only its own address."""
+    _serve_filepart_uri(monkeypatch, uri)
+
+    out = tmp_path / "export-tmp"
+    with pytest.raises(ValueError, match="not on its service's address"):
+        await SnapshotEnvTaskStep._export_environment_to_file("https://gw", "gdrive", str(out), 30)
+    assert not out.exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("upload_url", ["fake://home/snapshots/gdrive#v2.zip", "fake://shared/snapshots/gdrive#v2.zip"])
 async def test_core_registers_a_service_upload_in_place_and_it_loads_back(local_stores, monkeypatch, tmp_path, upload_url):
     """Registered where the service put it, in the store's own root or anywhere else the store
@@ -881,7 +911,7 @@ async def test_core_registers_a_service_upload_in_place_and_it_loads_back(local_
     bundle_file.write_bytes(b"PK\x03\x04bundle")
     uploaded = store.put_file_at(upload_url, str(bundle_file))
 
-    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None):
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, **_):
         return uploaded
 
     monkeypatch.setattr(SnapshotEnvTaskStep, "_export_environment_to_file", staticmethod(fake_export))
@@ -903,7 +933,7 @@ async def test_core_fails_a_service_whose_upload_the_store_cannot_find(local_sto
     set_object_store(FakeObjectStore())
     reset_artifact_store()
 
-    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None):
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, **_):
         return "fake://shared/snapshots/missing.zip"
 
     monkeypatch.setattr(SnapshotEnvTaskStep, "_export_environment_to_file", staticmethod(fake_export))
@@ -920,7 +950,7 @@ async def test_core_snapshots_under_an_id_longer_than_a_filename_can_be(local_st
     local store may be the whole id."""
     snapshot_id = f"task-{'x' * 250}__snapshot-snap-1"
 
-    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None):
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, **_):
         with open(tmp_path, "w") as f:
             json.dump({"service": name}, f)
         return ".json"
@@ -953,7 +983,7 @@ async def test_export_service_to_file_filepart_without_bytes_or_uri_raises_value
     async def fake_supports_v1(base_url):
         return True
 
-    async def fake_get_data(base_url, timeout=None):
+    async def fake_get_data(base_url, timeout=None, headers=None):
         return GetDataResponse(parts=[part])
 
     async def fake_get_card(base_url, timeout=10):
@@ -1013,15 +1043,80 @@ async def test_export_of_a_child_env_missing_from_the_card_streams_legacy_export
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("token, sent_as", [("t0ken", "Bearer t0ken"), (None, None)], ids=["token", "no-token"])
+async def test_export_streams_export_snapshot_and_export_state_with_the_records_control_token(monkeypatch, tmp_path, token, sent_as):
+    """gdrive streams its bundle from its export-snapshot; slack serves no card, so its state streams from its export-state."""
+    from agent_env.task_step.task_steps import snapshot_env as mod
+
+    record = DeployedGatewayEnv(
+        env_id="env-1", env_version=3, gateway_url="https://gw-1", mcp_url="https://gw-1/mcp", db_web_url=None,
+        sandbox_id="sb-1", environment_card_url=f"https://gw-1{WELL_KNOWN_PATH}",
+        environment_card=await _card({"mcp-gdrive": []}), control_token=token)
+    sent = _mock_http(monkeypatch, body=b"{}", rpc_result={"parts": [
+        {"kind": "file", "file": {"uri": "export-snapshot?stream=1", "name": "gdrive.zip"}}]})
+
+    for name in ("gdrive", "slack"):
+        await mod.SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", name, str(tmp_path / name), 30, record)
+
+    assert [(r.method, str(r.url), r.headers.get("authorization")) for r in sent] == [
+        ("POST", "https://gw-1/svc/mcp-gdrive/agentenv", sent_as),
+        ("GET", "https://gw-1/svc/mcp-gdrive/export-snapshot?stream=1", sent_as),
+        ("GET", "https://gw-1/svc/mcp-slack/export-state", sent_as),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uri, fetched, sent_as", [
+    ("export-snapshot?stream=1", "https://proxy/sb/A/svc/mcp-gdrive/export-snapshot?stream=1", "Bearer t0ken"),
+    ("../../../B/collect", "https://proxy/sb/B/collect", None),
+    ("https://proxy/sb/B/collect", "https://proxy/sb/B/collect", None),
+], ids=["own-service", "dotted-out", "same-host-elsewhere"])
+async def test_a_streamed_bundle_gets_the_token_only_at_its_own_service(monkeypatch, tmp_path, uri, fetched, sent_as):
+    """A service names the url its bundle streams from; behind a path-prefixed proxy another env shares the host."""
+    from agent_env.task_step.task_steps import snapshot_env as mod
+
+    record = DeployedGatewayEnv(
+        env_id="env-1", env_version=3, gateway_url="https://proxy/sb/A", mcp_url="https://proxy/sb/A/mcp", db_web_url=None,
+        sandbox_id="sb-1", environment_card_url=f"https://proxy/sb/A{WELL_KNOWN_PATH}",
+        environment_card=await _card({"mcp-gdrive": []}), control_token="t0ken")
+    sent = _mock_http(monkeypatch, rpc_result={"parts": [{"kind": "file", "file": {"uri": uri, "name": "gdrive.zip"}}]})
+
+    with protocol_v1.authorized({"https://proxy/sb/B": protocol_v1.control_headers("other")}):
+        await mod.SnapshotEnvTaskStep._export_environment_to_file("https://proxy/sb/A", "gdrive", str(tmp_path / "g"), 30, record)
+
+    assert [(str(r.url), r.headers.get("authorization")) for r in sent[1:]] == [(fetched, sent_as)]
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_export_state_behind_another_gateway_is_read_with_the_runs_grant(monkeypatch, tmp_path):
+    """The record's token covers its own gateway only; at an override's gateway the run's grant decides."""
+    from agent_env.task_step.task_steps import snapshot_env as mod
+
+    record = DeployedGatewayEnv(
+        env_id="env-1", env_version=3, gateway_url="https://gw-1", mcp_url="https://gw-1/mcp", db_web_url=None,
+        sandbox_id="sb-1", environment_card_url=f"https://gw-1{WELL_KNOWN_PATH}",
+        environment_card={"name": "gw", "children_environments": []}, control_token="t0ken")
+    sent = _mock_http(monkeypatch, body=b"{}")
+
+    with protocol_v1.authorized({"https://override": protocol_v1.control_headers("granted")}):
+        await mod.SnapshotEnvTaskStep._export_environment_to_file("https://override", "slack", str(tmp_path / "s"), 30, record)
+
+    assert [(str(r.url), r.headers.get("authorization")) for r in sent if r.url.path.endswith("/export-state")] == [
+        ("https://override/svc/mcp-slack/export-state", "Bearer granted")]
+
+
+@pytest.mark.asyncio
 async def test_snapshot_uses_the_stored_card_only_for_the_deployments_own_gateway(monkeypatch):
+    """An override's gateway has its card read live, and the record's stored card describes its own gateway only."""
     seen = []
 
-    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None):
-        seen.append((gateway_url, deployed))
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, server=None, **_):
+        seen.append((gateway_url, deployed, server.address, server.card and server.card["url"]))
         raise ValueError("stop after the export call")
 
     monkeypatch.setattr(SnapshotEnvTaskStep, "_export_environment_to_file", staticmethod(fake_export))
-    record = _carded({"name": "gw", "children_environments": []})
+    sent = _mock_http(monkeypatch, body=json.dumps(await _card({"mcp-slack": []})).encode())
+    record = _carded(await _card({"mcp-slack": []}))
     record.gateway_url = "https://gw-1/"
     for gateway_url in ("https://gw-1/", "https://elsewhere"):
         with pytest.raises(RuntimeError, match="not exported"):
@@ -1029,7 +1124,9 @@ async def test_snapshot_uses_the_stored_card_only_for_the_deployments_own_gatewa
                 env=_FakeMultiEnv(["slack"]), gateway_url=gateway_url, snapshot_id="snap-x", deployed=record,
             )
 
-    assert seen == [("https://gw-1", record), ("https://elsewhere", None)]
+    assert seen == [("https://gw-1", record, _CARD, "/svc/mcp-slack/agentenv"),
+                    ("https://elsewhere", None, "https://elsewhere", "/svc/mcp-slack/agentenv")]
+    assert [str(r.url) for r in sent] == [f"https://elsewhere{WELL_KNOWN_PATH}"]
 
 
 @pytest.mark.asyncio
@@ -1051,19 +1148,26 @@ async def test_export_with_a_record_that_has_no_stored_card_keeps_the_live_probe
     ]
 
 
-def test_enumerate_services_single_mcp_server_env():
+@pytest.mark.asyncio
+async def test_a_record_without_a_card_snapshots_the_servers_its_definition_names():
     env = _FakeServiceEnv("calendar")
     env.id, env.version = "cal-env", 1
-    assert SnapshotEnvTaskStep._enumerate_environments(env) == ["calendar"]
+    servers = await legacy_protocol.backing_servers(_deployed_without_a_card(), "https://gw-1", env)
+    assert [(s.environment_name, s.mcp, s.address) for s in SnapshotEnvTaskStep._snapshot_servers(servers, env)] == [
+        ("calendar", True, None)]
 
 
-def test_enumerate_services_no_services_raises():
+def test_snapshot_servers_refuses_an_env_with_none():
     env = type("E", (), {"id": "x", "version": 1})()
     with pytest.raises(RuntimeError, match="no MCP services"):
-        SnapshotEnvTaskStep._enumerate_environments(env)
+        SnapshotEnvTaskStep._snapshot_servers(legacy_protocol.definition_servers(env), env)
 
 
-# ── loaded-universe metadata carry-over ──────────────────────────────────────
+def _deployed_without_a_card() -> DeployedEnv:
+    """An older record: no card URL, so its servers are the ones its definition names."""
+    return DeployedGatewayEnv(env_id="env-1", env_version=3, gateway_url="https://gw-1", mcp_url="https://gw-1/mcp",
+                              sandbox_id="sb-1")
+
 
 def test_resolve_loaded_universe_ref_reads_store(monkeypatch):
     import agent_env.env.store as store_mod
@@ -1109,7 +1213,7 @@ def test_resolve_loaded_universe_ref_none_when_instance_never_loaded(monkeypatch
 def _install_core_artifact_fakes(monkeypatch, universe_cls):
     """Wire the export + FileArtifact/EnvironmentArtifact fakes shared by the core
     carry-over tests; the caller supplies the EnvironmentUniverseArtifact fake."""
-    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None):
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, **_):
         with open(tmp_path, "w") as f:
             json.dump({"ok": name}, f)
         return ".json"
@@ -1169,7 +1273,7 @@ async def test_core_carries_metadata_from_loaded_universe(monkeypatch):
 
     await SnapshotEnvTaskStep.snapshot_env_state(
         env=_FakeMultiEnv(["slack"]),
-        gateway_url="https://gw",
+        gateway_url="https://gw-1",
         snapshot_id="snap-x",
         deployed=_deployed(instance_id="env-1-abc123"),
     )
@@ -1210,7 +1314,7 @@ async def test_core_explicit_id_wins_over_loaded_universe(monkeypatch):
     await SnapshotEnvTaskStep.snapshot_env_state(
         original_universe_artifact_id="explicit-base",
         env=_FakeMultiEnv(["slack"]),
-        gateway_url="https://gw",
+        gateway_url="https://gw-1",
         snapshot_id="snap-x",
         deployed=_deployed(),
     )
@@ -1246,7 +1350,7 @@ async def test_core_metadata_best_effort_when_instance_has_no_universe(monkeypat
 
     result = await SnapshotEnvTaskStep.snapshot_env_state(
         env=_FakeMultiEnv(["slack"]),
-        gateway_url="https://gw",
+        gateway_url="https://gw-1",
         snapshot_id="snap-x",
         deployed=_deployed(),
     )
@@ -1272,7 +1376,7 @@ async def test_core_explicit_bad_original_id_fails_fast(monkeypatch):
         await SnapshotEnvTaskStep.snapshot_env_state(
             original_universe_artifact_id="bad",
             env=_FakeMultiEnv(["slack"]),
-            gateway_url="https://gw",
+            gateway_url="https://gw-1",
             snapshot_id="snap-x",
             deployed=_deployed(),
         )
@@ -1301,8 +1405,7 @@ def _carded(card: dict) -> DeployedEnv:
     from agent_env.env.gateway.constants import WELL_KNOWN_PATH
 
     return DeployedGatewayEnv(
-        env_id="env-1", env_version=3, gateway_url="https://gw-1", mcp_url="https://gw-1/mcp", db_web_url=None,
-        sandbox_id="sb-1", environment_card_url=f"{_CARD}{WELL_KNOWN_PATH}", environment_card=card,
+        env_id="env-1", env_version=3, gateway_url="https://gw-1", mcp_url="https://gw-1/mcp", sandbox_id="sb-1", environment_card_url=f"{_CARD}{WELL_KNOWN_PATH}", environment_card=card,
     )
 
 
@@ -1337,3 +1440,263 @@ def _fake_aws(monkeypatch):
 
     store = _SharingS3Store(client=object(), bucket="bucket")
     monkeypatch.setattr(snapshot_mod, "get_config", lambda: type("Cfg", (), {"get_object_store": lambda self: store})())
+
+
+# ── websites ─────────────────────────────────────────────────────────────────
+
+def _multi_env(mcp_names, website_names):
+    return SimpleNamespace(id="env-1", version=3, mcp_server_envs=[_FakeServiceEnv(n) for n in mcp_names],
+                           website_envs=[_FakeServiceEnv(n) for n in website_names])
+
+
+@pytest.mark.asyncio
+async def test_the_servers_snapshotted_are_the_cards_children_one_per_name_and_those_serving_no_card(caplog):
+    """A website sharing an MCP server's name is its own server on the card, left out of the snapshot (logged) since a
+    universe names an environment by its name; a server serving no card, which the card leaves off, keeps its legacy
+    export."""
+    record = _carded(await _card({"mcp-slack": [], "mcp-gmail": [], "shop": [], "slack": []}))
+    env = _multi_env(["slack", "gmail", "legacy"], ["shop", "slack"])
+
+    listed = await legacy_protocol.backing_servers(record, "https://gw-1", env)
+    with caplog.at_level("WARNING"):
+        servers = SnapshotEnvTaskStep._snapshot_servers(listed, env)
+
+    assert [(s.environment_name, s.mcp, s.card and s.card["url"]) for s in listed] == [
+        ("slack", True, "/svc/mcp-slack/agentenv"), ("gmail", True, "/svc/mcp-gmail/agentenv"),
+        ("shop", False, "/svc/shop/agentenv"), ("slack", False, "/svc/slack/agentenv"), ("legacy", True, None)]
+    assert [(s.environment_name, s.mcp) for s in servers] == [("slack", True), ("gmail", True), ("legacy", True), ("shop", False)]
+    assert "website 'slack' of env-1 is not snapshotted: it shares its name with the MCP server kept" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_single_website_env_and_a_multi_env_of_websites_only_are_snapshotted_as_websites():
+    from agent_env.env.envs.website import WebsiteEnv
+
+    site = WebsiteEnv(id="site-env", version=1, environment_name="shop")
+    assert [(s.environment_name, s.mcp) for s in legacy_protocol.definition_servers(site)] == [("shop", False)]
+    record = _carded(await _card({"shop": []}))
+    assert [(s.environment_name, s.mcp) for s in await legacy_protocol.backing_servers(record, "https://gw-1", _multi_env([], ["shop"]))] == [
+        ("shop", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_card_only_website_is_left_out_as_serving_no_v1_data_plane(monkeypatch, tmp_path):
+    """Its card declares no data/get, so it is skipped with no request, not failed on a data/get it doesn't serve."""
+    record = _carded(await _card({"mcp-slack": [], "shop": []}))
+    record.environment_card["children_environments"][1]["capabilities"]["operations"] = []
+    (shop,) = [s for s in await legacy_protocol.backing_servers(record, "https://gw-1", _multi_env(["slack"], ["shop"]))
+               if s.environment_name == "shop"]
+    sent = _mock_http(monkeypatch)
+
+    assert await SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "shop", str(tmp_path / "out"), 30, record,
+                                                                 server=shop) is None
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_card_only_website_is_reported_as_serving_no_v1_data_plane(monkeypatch):
+    real_export = SnapshotEnvTaskStep.__dict__["_export_environment_to_file"]
+    _install_core_artifact_fakes(monkeypatch, EnvironmentUniverseArtifact)
+    monkeypatch.setattr(SnapshotEnvTaskStep, "_export_environment_to_file", real_export)
+    record = _carded(await _card({"shop": []}))
+    record.environment_card["children_environments"][0]["capabilities"]["operations"] = ["data/reset"]
+    sent = _mock_http(monkeypatch)
+
+    with pytest.raises(RuntimeError, match=r"exported no state: \['shop'\] serve no v1 data plane"):
+        await SnapshotEnvTaskStep.snapshot_env_state(env=_multi_env([], ["shop"]), gateway_url="https://gw-1",
+                                                     snapshot_id="snap-x", deployed=record)
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_only_env_snapshots_each_server_at_its_route_and_one_serving_no_card_by_export_state(monkeypatch):
+    real_export = SnapshotEnvTaskStep.__dict__["_export_environment_to_file"]
+    universe_puts = {}
+
+    class _FakeUniverse:
+        id, version = "snap-x", 1
+
+        @staticmethod
+        def put(id, *, environment_artifacts, metadata=None):
+            universe_puts["names"] = [sa.environment_name for sa in environment_artifacts]
+            return _FakeUniverse()
+
+    _install_core_artifact_fakes(monkeypatch, _FakeUniverse)
+    monkeypatch.setattr(SnapshotEnvTaskStep, "_export_environment_to_file", real_export)
+    sent = _mock_http(monkeypatch, rpc_result={"parts": [{"kind": "data", "data": {"rows": 1}}]}, body=b'{"rows": 2}')
+    record = _carded(await _card({"mcp-slack": [], "mcp-gmail": []}))
+
+    result = await SnapshotEnvTaskStep.snapshot_env_state(env=_FakeMultiEnv(["slack", "gmail", "legacy"]), gateway_url="https://gw-1",
+                                                          snapshot_id="snap-x", deployed=record)
+
+    assert sorted((r.method, str(r.url)) for r in sent) == [
+        ("GET", "https://gw-1/svc/mcp-legacy/export-state"), ("POST", f"{_CARD}/svc/mcp-gmail/agentenv"),
+        ("POST", f"{_CARD}/svc/mcp-slack/agentenv")]
+    assert universe_puts["names"] == ["slack", "gmail", "legacy"] and result.total == 3
+
+
+@pytest.mark.asyncio
+async def test_a_website_sharing_an_mcp_servers_name_is_exported_at_its_own_route(monkeypatch, tmp_path):
+    """The card tells the two apart by their urls, so the website's data/get goes to /svc/slack, not the MCP server."""
+    record = _carded(await _card({"mcp-slack": [], "slack": []}))
+    servers = await legacy_protocol.backing_servers(record, "https://gw-1", _multi_env(["slack"], ["slack"]))
+    sent = _mock_http(monkeypatch, rpc_result={"parts": [{"kind": "data", "data": {"orders": 2}}]})
+
+    for server in servers:
+        assert await SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "slack", str(tmp_path / "out"), 30, record,
+                                                                     server=server) == ".json"
+    assert [str(r.url) for r in sent] == [f"{_CARD}/svc/mcp-slack/agentenv", f"{_CARD}/svc/slack/agentenv"]
+
+
+@pytest.mark.asyncio
+async def test_export_of_a_website_reads_its_data_plane_from_the_stored_card(monkeypatch, tmp_path):
+    record = _carded(await _card({"mcp-slack": [], "shop": []}))
+    sent = _mock_http(monkeypatch, rpc_result={"parts": [{"kind": "data", "data": {"orders": 2}}]})
+
+    out = str(tmp_path / "export-tmp")
+    suffix = await SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "shop", out, 30, record, mcp=False)
+
+    assert suffix == ".json"
+    assert [(r.method, str(r.url)) for r in sent] == [("POST", f"{_CARD}/svc/shop/agentenv")]
+    with open(out) as f:
+        assert json.load(f) == {"orders": 2}
+
+
+@pytest.mark.asyncio
+async def test_export_of_a_website_without_a_stored_card_probes_its_own_gateway_path(monkeypatch, tmp_path):
+    import dataclasses
+
+    record = dataclasses.replace(_carded({}), environment_card=None)
+    sent = _mock_http(monkeypatch, rpc_result={"parts": [{"kind": "data", "data": {"orders": 2}}]},
+                      body=b'{"name": "shop", "url": "/agentenv"}')
+
+    suffix = await SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "shop", str(tmp_path / "out"), 30, record, mcp=False)
+
+    assert suffix == ".json"
+    assert [(r.method, str(r.url)) for r in sent] == [
+        ("GET", "https://gw-1/svc/shop/.well-known/agent-env.json"),
+        ("GET", "https://gw-1/svc/shop/.well-known/agent-env.json"),
+        ("POST", "https://gw-1/svc/shop/agentenv"),
+    ]
+
+
+def _serve_website_card(monkeypatch, card_response):
+    """A gateway whose website ``shop`` answers its card read with ``card_response`` (a response or an exception to
+    raise) and whose MCP server ``slack`` serves a v1 data plane; returns the requests sent."""
+    import httpx
+
+    sent, real = [], httpx.AsyncClient
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if request.url.path == f"/svc/shop{WELL_KNOWN_PATH}":
+            if isinstance(card_response, Exception):
+                raise card_response
+            return card_response
+        if request.url.path.endswith("/agentenv"):
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"parts": [{"kind": "data", "data": {}}]}})
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(transport=httpx.MockTransport(handle)))
+    return sent
+
+
+def _card_read_failures():
+    import httpx
+
+    return [httpx.Response(500, json={}), httpx.Response(503, json={}), httpx.ReadTimeout("card read timed out"),
+            httpx.ConnectError("connection refused")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_response", _card_read_failures(), ids=["500", "503", "timeout", "connect-error"])
+async def test_export_of_a_website_whose_card_read_fails_raises_rather_than_skipping_it(monkeypatch, tmp_path, card_response):
+    """Without a stored card, a website card read that fails is no proof the website serves no data plane."""
+    import httpx
+
+    sent = _serve_website_card(monkeypatch, card_response)
+
+    with pytest.raises(httpx.HTTPError):
+        await SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "shop", str(tmp_path / "out"), 30, mcp=False)
+    assert [str(r.url) for r in sent] == [f"https://gw-1/svc/shop{WELL_KNOWN_PATH}"]
+
+
+@pytest.mark.asyncio
+async def test_export_of_a_website_without_a_card_is_skipped(monkeypatch, tmp_path):
+    import httpx
+
+    sent = _serve_website_card(monkeypatch, httpx.Response(404, json={}))
+
+    assert await SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "shop", str(tmp_path / "out"), 30, mcp=False) is None
+    assert [str(r.url) for r in sent] == [f"https://gw-1/svc/shop{WELL_KNOWN_PATH}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_response", _card_read_failures(), ids=["500", "503", "timeout", "connect-error"])
+async def test_core_fails_a_snapshot_whose_website_card_cannot_be_read(monkeypatch, card_response):
+    """Another server exporting does not let the snapshot through without a website it could not check."""
+    real_export = SnapshotEnvTaskStep.__dict__["_export_environment_to_file"]
+    _install_core_artifact_fakes(monkeypatch, EnvironmentUniverseArtifact)
+    monkeypatch.setattr(SnapshotEnvTaskStep, "_export_environment_to_file", real_export)
+    _serve_website_card(monkeypatch, card_response)
+
+    with pytest.raises(RuntimeError, match=r"1/2 services were not exported \(missing=\['shop'\]\)"):
+        await SnapshotEnvTaskStep.snapshot_env_state(
+            env=_multi_env(["slack"], ["shop"]), gateway_url="https://gw-1", snapshot_id="snap-x",
+        )
+
+
+@pytest.mark.asyncio
+async def test_export_of_a_website_serving_no_data_plane_exports_nothing_and_sends_nothing(monkeypatch, tmp_path):
+    record = _carded(await _card({"mcp-slack": []}))
+    sent = _mock_http(monkeypatch)
+
+    assert await SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "shop", str(tmp_path / "out"), 30, record, mcp=False) is None
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_core_snapshots_websites_through_their_data_plane_and_leaves_out_those_without_one(monkeypatch):
+    calls = []
+
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, data_get_params=None, server=None, **website):
+        calls.append((name, website))
+        if name == "legacy-site":
+            return None
+        with open(tmp_path, "w") as f:
+            json.dump({"ok": name}, f)
+        return ".json"
+
+    universe_puts = {}
+
+    class _FakeUniverse:
+        id = "snap-x"
+        version = 1
+
+        @staticmethod
+        def put(id, *, environment_artifacts, metadata=None):
+            universe_puts["names"] = [sa.environment_name for sa in environment_artifacts]
+            return _FakeUniverse()
+
+    _install_core_artifact_fakes(monkeypatch, _FakeUniverse)
+    monkeypatch.setattr(SnapshotEnvTaskStep, "_export_environment_to_file", staticmethod(fake_export))
+
+    result = await SnapshotEnvTaskStep.snapshot_env_state(
+        env=_multi_env(["slack"], ["shop", "slack", "legacy-site"]), gateway_url="https://gw", snapshot_id="snap-x",
+    )
+
+    assert sorted(calls) == [("legacy-site", {"mcp": False}), ("shop", {"mcp": False}), ("slack", {})]
+    assert universe_puts["names"] == ["slack", "shop"]
+    assert result.environments_snapshotted == ["slack", "shop"] and result.total == 3
+
+
+@pytest.mark.asyncio
+async def test_core_raises_when_no_service_exported_state(monkeypatch):
+    async def fake_export(gateway_url, name, tmp_path, timeout, deployed=None, **website):
+        return None
+
+    _install_core_artifact_fakes(monkeypatch, EnvironmentUniverseArtifact)
+    monkeypatch.setattr(SnapshotEnvTaskStep, "_export_environment_to_file", staticmethod(fake_export))
+
+    with pytest.raises(RuntimeError, match=r"exported no state: \['shop'\] serve no v1 data plane"):
+        await SnapshotEnvTaskStep.snapshot_env_state(env=_multi_env([], ["shop"]), gateway_url="https://gw", snapshot_id="snap-x")

@@ -17,22 +17,28 @@ write.
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from agent_env.a2a_agent import A2AAgent
 from agent_env.artifact import Artifact
-from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+from agent_env.artifact.artifacts.docker_image import DockerImageArtifact, push_context_image
 from agent_env.artifact.registry import canonical_type, get_artifact_registry
-from agent_env.entity.refs import EntityRef, RefRole, ref_sites
+from agent_env.entity.refs import EntityKind, EntityRef, RefRole, ref_sites
+from agent_env.env import Env
+from agent_env.env.envs.computer.env import ComputerEnv
+from agent_env.env.envs.computer.utils import composer
+from agent_env.env.envs.computer.utils.composed import BUILT, stale
+from agent_env.env.envs.computer.utils.composer import Composing
 from agent_env.env.registry import get_env_registry
 from agent_env.eval import Eval, EvalTask
 from agent_env.providers.sandbox_providers.host_images import build, build_staged
 from agent_env.store.base import NotFoundError
 from agent_env.store.routing import namespace_routing_enabled
 from agent_env.task.task import Task
+from agent_env.task_step.preflight import pinned
 from agent_env.task_step.registry import get_task_step_registry
 from agent_env.task_step.task_step import TaskStep
 from agent_env.utils.docker.build import DockerBuildError
@@ -42,7 +48,12 @@ from .authoring import AuthoringContext, staged_build_context
 from .ledger import Ledger, locked_ids, materializing
 from .parse import BundleError, BundleKind
 from .plan import Plan, Write, artifact_writer, env_writer, unpinned_store_refs
-from .resolve import BuiltImage, BundleImage, ReferencedImage, build_step
+from .resolve import BuiltImage, BundleImage, ReferencedImage, ResolvedEntry, build_step
+
+#: How much of each build's reason the problem naming a computer env no deploy can boot quotes: a failed build's reason
+#: holds the build's error, which can run to pages.
+_REASON_CHARS = 300
+
 
 @dataclass(frozen=True)
 class Materialized:
@@ -63,6 +74,8 @@ class Materialization:
     writes: tuple[Materialized, ...]  # in the plan's order
     # A dry run's steps with a preflight that read what it would write first, so the store can't check them yet.
     not_preflighted: tuple[tuple[Write, TaskStep], ...] = ()
+    # The computer envs reused with pairs left to compose, which a run composes and a dry run says it would.
+    composing: tuple[str, ...] = ()
 
     def version_of(self, store: str, id: str) -> int:
         for done in self.writes:
@@ -79,6 +92,11 @@ def materialize(
     on_build: Callable[[Write], None] | None = None,
     on_write: Callable[[Materialized], None] | None = None,
     build_here: frozenset[str] = frozenset(),
+    ledger: Ledger | None = None,
+    composing: Composing = Composing(),
+    on_progress: Callable[[Write, str], None] | None = None,
+    sandbox: str | None = None,
+    bootable: bool = False,
 ) -> Materialization:
     """Write ``plan``'s entities, tasks and evals. The first write that fails stops it, and every earlier
     one stays: they're in the ledger, so the next run reuses them. ``on_wait`` is called when another run
@@ -89,17 +107,35 @@ def materialize(
     sources (``Plan.published``) is never built here: a deploy pulls it.
 
     ``dry_run`` checks and preflights what a run would, and writes nothing: no entity, ledger row or lock.
+    ``sandbox``, the provider ``agent-env run --sandbox`` names, is where each step's preflight checks its deploys,
+    as the run deploys them there.
     Each write gets the version it would reuse or the store's next, which another run can take first. A step
-    reading what the run would write first isn't preflighted, since the store doesn't hold it yet."""
+    reading what the run would write first isn't preflighted, since the store doesn't hold it yet.
+
+    Each computer env written that the run or registration composes (``_composed_envs``) is composed as ``composing``
+    says, and so is what one reused has left, as ``agent-env env build`` does; any other is written uncomposed and
+    composes at its first deploy. ``on_progress``, when given, is told how each goes, a line at a time with its write.
+    With ``bootable``, as a registration has it, a computer env written or reused whose compose left no build a deploy
+    can boot stops it once every entity is written, before any task or eval, raising BundleError naming each such env.
+
+    ``ledger`` keeps the rows, this run's in the ``@local`` namespace's store unless given; it also says whether each
+    task and eval names the versions it reads (``Ledger.pins_references``) and whether each image the bundle builds is
+    built here and pushed (``Ledger.pushes_images``), as a registration's does."""
     _refuse_unwritable(plan)
     if not namespace_routing_enabled():
         raise RuntimeError("materializing a bundle needs namespace routing, which the agent-env CLI turns on; "
                            "call it inside agent_env.store.routing.namespace_routing()")
-    ledger = Ledger.for_plan(plan)
+    ledger = ledger if ledger is not None else Ledger.for_plan(plan)
     entities = [write for write in plan.writes if write.kind not in (BundleKind.TASK, BundleKind.EVAL)]
     tasks = [write for write in plan.writes if write.kind is BundleKind.TASK]
     evals = [write for write in plan.writes if write.kind is BundleKind.EVAL]
     done: dict[tuple[str, str], Materialized] = {}
+    left: list[str] = []
+    composed = _composed_envs(plan)
+
+    def composes(write: Write) -> bool:
+        return composed is None or write.id in composed
+    unbootable: list[str] = []
 
     def through_ledger(write: Write, write_fn: Callable[[], int]) -> None:
         with _noted(plan, write, "checking" if dry_run else "writing"):
@@ -119,33 +155,57 @@ def materialize(
     with nullcontext() if dry_run else materializing(locked_ids(plan), on_wait):
         for write in entities:
             here = write.id in build_here and not dry_run
-            through_ledger(write, lambda: _write_entity(plan, write, here, on_build))
+            if ledger.pushes_images and isinstance(write.source, BuiltImage) and write.id not in plan.published:
+                through_ledger(write, lambda: _write_pushed_image(plan, write, on_build))
+            else:
+                through_ledger(write, lambda: _write_entity(plan, write, here, on_build,
+                                                            _composing(composing, on_progress, write), composes(write)))
             if here and done[_key(write)].reused:
                 _build_reused(plan, write, done[_key(write)].version, on_build)
+            if write.kind is BundleKind.ENV and composes(write) and done[_key(write)].reused and _compose_reused(
+                    write, done[_key(write)].version, _composing(composing, on_progress, write), dry_run):
+                left.append(write.id)
+            if bootable and not dry_run and write.kind is BundleKind.ENV and composes(write) and (
+                    why := _unbootable(plan, write, done[_key(write)].version, composing)):
+                unbootable.append(why)
+        if unbootable:
+            raise BundleError(unbootable)
         unwritten = {_key(item.write) for item in done.values() if not item.reused} if dry_run else set()
+        written = done if ledger.pins_references else None
         built, problems, unchecked = {}, [], []
         for write in tasks:
             with _noted(plan, write, "preflighting"):
-                built[write.id] = _build(write)
-                found, skipped = _preflight(plan, write, built[write.id], unwritten)
+                built[write.id] = _build(write, plan, written)
+                found, skipped = _preflight(plan, write, built[write.id], unwritten, sandbox)
             problems.extend(f"{_path(plan, write)}: {problem}" for problem in found)
             unchecked.extend((write, step) for step in skipped)
         if problems:
             raise BundleError(problems)
         for write in tasks:
-            through_ledger(write, lambda: Task.put(id=write.id, steps=built[write.id].steps).version)
+            through_ledger(write, lambda: Task.put(id=write.id, steps=built[write.id].steps,
+                                                   requires=write.requires,
+                                                   entity_ids=built[write.id].entity_ids,
+                                                   headline_verifiers=built[write.id].headline_verifiers).version)
         for write in evals:
-            through_ledger(write, lambda: _WRITERS[write.kind](plan, write))
-    return Materialization(plan, tuple(done[_key(write)] for write in plan.writes), tuple(unchecked))
+            through_ledger(write, lambda: _write_eval(plan, write, written))
+    return Materialization(plan, tuple(done[_key(write)] for write in plan.writes), tuple(unchecked), tuple(left))
 
 
-def _write_entity(plan: Plan, write: Write, here: bool, on_build: Callable[[Write], None] | None) -> int:
+def _composing(composing: Composing, on_progress: Callable[[Write, str], None] | None, write: Write) -> Composing:
+    """``composing`` for ``write``, telling ``on_progress`` its lines with it when given."""
+    return composing if on_progress is None else replace(composing, on_progress=lambda line: on_progress(write, line))
+
+
+def _write_entity(plan: Plan, write: Write, here: bool, on_build: Callable[[Write], None] | None,
+                  composing: Composing, compose: bool = True) -> int:
     if isinstance(write.source, ReferencedImage):
         return _write_referenced_image(plan, write)
     if isinstance(write.source, BuiltImage):
         if write.id in plan.published:
             return _write_published_image(plan, write)
         return _write_build_context(plan, write, here, on_build)
+    if write.kind is BundleKind.ENV:
+        return _write_env(plan, write, composing, compose)
     return _WRITERS[write.kind](plan, write)
 
 
@@ -167,6 +227,23 @@ def _write_build_context(plan: Plan, write: Write, here: bool, on_build: Callabl
                 dockerfile_path=staged.dockerfile, platform=None,
             ).version
         except (ValueError, RuntimeError) as e:  # a context it can't write, or the object store
+            raise BundleError([f"{_path(plan, write)}: {e}"]) from None
+
+
+def _write_pushed_image(plan: Plan, write: Write, on_build: Callable[[Write], None] | None) -> int:
+    """Register the image an entry's Dockerfile describes by its digest in the configured image store, built here and
+    pushed unless the store holds it already (``push_context_image``), with its build context beside it."""
+    image = write.source
+    with staged_build_context(plan.bundle_of(image.entry), image.entry, image.dockerfile) as staged:
+        try:
+            ref, digest = push_context_image(write.id, str(staged.path), staged.dockerfile, _before(on_build, write))
+            return DockerImageArtifact.put_ref(
+                write.id, description=_image_description(plan, write), image_name=ref, image_digest=digest,
+                context_path=str(staged.path), dockerfile_path=staged.dockerfile,
+            ).version
+        except DockerBuildError as e:
+            raise BundleError([f"{_path(plan, write)}: {_tail(str(e))}"]) from None
+        except (ValueError, RuntimeError) as e:  # the push, the registry's answer, or the object store
             raise BundleError([f"{_path(plan, write)}: {e}"]) from None
 
 
@@ -214,22 +291,30 @@ def _tail(message: str) -> str:
 
 def _write_referenced_image(plan: Plan, write: Write) -> int:
     """Register the registry image an entry's image key or image folder names, its tag pinned to the digest the
-    registry serves now. Written again with the same ref, as for a new description, it keeps the digest it has."""
+    registry serves now, with the folder kept as its build context when it names a Dockerfile. Written again with the
+    same ref, as for a new description, it keeps the digest it has."""
+    image, entry = write.source, write.source.entry
     try:
-        return DockerImageArtifact.put_ref(
-            write.id, description=_image_description(plan, write), image_name=write.source.ref,
-            earlier_pin=_latest_image_name(write.id)).version
+        if image.dockerfile is None:
+            return DockerImageArtifact.put_ref(
+                write.id, description=_image_description(plan, write), image_name=image.ref,
+                earlier_pin=_latest_pin(write.id)).version
+        with staged_build_context(plan.bundle_of(entry), entry, image.dockerfile) as staged:
+            return DockerImageArtifact.put_ref(
+                write.id, description=_image_description(plan, write), image_name=image.ref,
+                earlier_pin=_latest_pin(write.id), context_path=str(staged.path),
+                dockerfile_path=staged.dockerfile).version
     except ValueError as e:  # the registry's answer, or a registry on this machine the image's store can't name
         raise BundleError([f"{_path(plan, write)}: {e}"]) from None
 
 
-def _latest_image_name(image_id: str) -> str | None:
-    """The image name ``image_id``'s latest version records, when that version is an image: a folder can change type."""
+def _latest_pin(image_id: str) -> str | None:
+    """What ``image_id``'s latest version pulls, when that version is an image: a folder can change type."""
     try:
         latest = Artifact.get(image_id)
     except NotFoundError:
         return None
-    return latest.image_name if isinstance(latest, DockerImageArtifact) else None
+    return latest.pinned_name if isinstance(latest, DockerImageArtifact) else None
 
 
 def _image_description(plan: Plan, write: Write) -> str:
@@ -254,10 +339,74 @@ def _write_agent(plan: Plan, write: Write) -> int:
                               AuthoringContext(plan.bundle_of(entry), entry)).version
 
 
-def _write_env(plan: Plan, write: Write) -> int:
+def _compose_reused(write: Write, version: int, composing: Composing, dry_run: bool) -> bool:
+    """Whether the computer env ``write`` reuses has pairs of ``composing``'s forms left to compose on its provider
+    (``pending``: never started, failed, stopped, built but unprobed though it runs their arch natively, or a VM bundle
+    its Mac doesn't hold) or its computer to write again; composed unless ``dry_run``, which says what it would compose."""
+    env = Env.get(write.id, version)
+    if not isinstance(env, ComputerEnv) or env.computer is None:
+        return False
+    provider = composing.provider()
+    pairs = composer.pending(env, provider, composing.forms(env, provider))
+    if not pairs and composer.current(env):
+        return False
+    if not dry_run:
+        composer.compose(env, pairs, composing)
+    elif composing.on_progress is not None:
+        composing.on_progress(
+            f"would compose {', '.join(f'{form}/{arch}' for form, arch in pairs) or 'its computer again'}")
+    return True
+
+
+def _unbootable(plan: Plan, write: Write, version: int, composing: Composing) -> str | None:
+    """Why the computer env ``write`` left at ``version`` can't be deployed, when its compose recorded builds of
+    ``composing``'s forms but none a deploy boots: each failed, was skipped, or another agent-env recorded it."""
+    env = Env.get(write.id, version)
+    if not isinstance(env, ComputerEnv) or env.computer is None:
+        return None
+    forms = composing.forms(env, composing.provider())
+    records = [(f"{form}/{arch}", record) for form, by_arch in env.metadata.get("composed", {}).items() if form in forms
+               for arch, record in by_arch.items()]
+    if not records or any(record.get("status") in BUILT and not stale(record) for _, record in records):
+        return None
+    statuses = env.build_statuses()
+    quoted = {pair: f" ({record['reason'][:_REASON_CHARS]})" for pair, record in records if record.get("reason")}
+    builds = "; ".join(f"{pair} {statuses[pair]}{quoted.get(pair, '')}" for pair, _ in records)
+    how = (", on a --sandbox that runs a skipped arch natively"
+           if any(record.get("status") == "skipped" for _, record in records) else "")
+    return (f"{_path(plan, write)}: {write.id} v{version} has no build a deploy can boot ({builds}), so no task was "
+            f"written: register again to compose what it left, or compose it with agent-env env build --id "
+            f"{write.id} --version {version}{how}, and then register again")
+
+
+def _write_env(plan: Plan, write: Write, composing: Composing = Composing(), compose: bool = True) -> int:
     entry = write.source.entry
     cls = get_env_registry()[entry.type]
-    return cls.from_toml(_pinned(plan, write, cls.toml_refs), AuthoringContext(plan.bundle_of(entry), entry)).version
+    return cls.from_toml(_pinned(plan, write, cls.toml_refs),
+                         AuthoringContext(plan.bundle_of(entry), entry, composing=composing, compose=compose)).version
+
+
+def _composed_envs(plan: Plan) -> frozenset[str] | None:
+    """The envs a run or registration of ``plan`` composes: each its tasks deploy, and each those hold but not a
+    computer env's own apps and driver, which run inside it; and each it pulls in from an installed bundle, whose one
+    write every bundle shares. None, every env, for a plan with no tasks, which writes its envs for others to deploy,
+    each alone."""
+    tasks = [write.source for write in plan.writes if write.kind is BundleKind.TASK]
+    if not tasks:
+        return None
+    envs = {write.id: write.source for write in plan.writes
+            if write.kind is BundleKind.ENV and isinstance(write.source, ResolvedEntry)}
+    named = [ref.id for task in tasks for ref in task.references if ref.kind is EntityKind.ENV]
+    deployed: set[str] = set()
+    while named:
+        if (env_id := named.pop()) in deployed:
+            continue
+        deployed.add(env_id)
+        source = envs.get(env_id)
+        cls = get_env_registry().get(source.entry.type) if source is not None else None
+        if source is not None and not (cls is not None and issubclass(cls, ComputerEnv)):
+            named += [ref.id for ref in source.references if ref.kind is EntityKind.ENV]
+    return frozenset(deployed | {env_id for env_id, source in envs.items() if source.entry in plan.origins})
 
 
 def _pinned(plan: Plan, write: Write, refs: tuple[EntityRef, ...]) -> Any:
@@ -276,11 +425,20 @@ def _pinned(plan: Plan, write: Write, refs: tuple[EntityRef, ...]) -> Any:
     return config
 
 
-def _write_eval(plan: Plan, write: Write) -> int:
-    """An unpinned task ref, the bundle's own or a store's, is written without a version: the eval runs
-    its latest."""
-    tasks = [EvalTask(ref.id, ref.version) for ref in write.source.references]
+def _write_eval(plan: Plan, write: Write, written: Mapping[tuple[str, str], Materialized] | None = None) -> int:
+    """An unpinned task ref, the bundle's own or a store's, is written without a version, so the eval runs its latest;
+    given what was ``written``, as a registration is, each names the version it reads."""
+    tasks = [EvalTask(ref.id, ref.version if written is None or ref.version is not None
+                      else _read_version(plan, written, ref.kind, ref.id, own=ref.local is not None))
+             for ref in write.source.references]
     return Eval.put(id=write.id, tasks=tasks).version
+
+
+def _read_version(plan: Plan, written: Mapping[tuple[str, str], Materialized], kind: EntityKind, id: str, *,
+                  own: bool) -> int | None:
+    """The version a reference naming none reads of ``kind`` ``id``: the one ``written`` for the bundle's ``own``
+    entity, else the store's latest the plan read, or None when the plan read none."""
+    return written[kind.value, id].version if own else plan.store_latest.get((kind, id))
 
 
 # The writers this release has, by kind; any other kind is refused before anything is written. Tasks are
@@ -321,22 +479,54 @@ def _noted(plan: Plan, write: Write, doing: str) -> Iterator[None]:
         raise
 
 
-def _build(write: Write) -> Task:
-    return Task(id=write.id, version=None, steps=[build_step(step) for step in write.source.config])
+def _build(write: Write, plan: Plan, written: Mapping[tuple[str, str], Materialized] | None) -> Task:
+    """The task ``write`` puts: as resolved, or given what was ``written``, with each reference that takes a version
+    naming the one it reads."""
+    steps = write.source.config if written is None else pinned_steps(plan, write, written)
+    return Task(id=write.id, version=None, steps=[build_step(step) for step in steps],
+                entity_ids=write.source.entity_ids, headline_verifiers=write.source.entry.headline_verifiers)
 
 
-def _preflight(plan: Plan, write: Write, task: Task,
-               unwritten: set[tuple[str, str]]) -> tuple[list[str], list[TaskStep]]:
+def pinned_steps(plan: Plan, write: Write, written: Mapping[tuple[str, str], Materialized]) -> list[dict]:
+    """A copy of the task ``write``'s steps with each reference it reads that names no version, where its field takes
+    one, naming the version it reads (``_read_version``)."""
+    steps = copy.deepcopy(write.source.config)
+    own = {(ref.kind, ref.id) for ref in write.source.references if ref.local is not None}
+    registry = get_task_step_registry()
+    for step in steps:
+        for site in ref_sites(registry[step["type"]].entity_refs or (), step):
+            if site.ref.role is not RefRole.INPUT or site.version_key is None or site.version is not None:
+                continue
+            own_entity = (site.ref.kind, site.value) in own
+            version = _read_version(plan, written, site.ref.kind, site.value, own=own_entity)
+            if version is not None:
+                site.rewrite(site.value, version)
+    return steps
+
+
+#: The fields a step names the provider it deploys on in, which a run's ``--sandbox`` overrides (``sandbox_overrides``).
+_SANDBOX_FIELDS = ("sandbox_type", "judge_sandbox_type")
+
+
+def _preflight(plan: Plan, write: Write, task: Task, unwritten: set[tuple[str, str]],
+               sandbox: str | None = None) -> tuple[list[str], list[TaskStep]]:
     """``task``'s preflight problems, and the steps with a preflight left unchecked because they read a
     (store, id) in ``unwritten``, which a dry run would write first; an artifact and an agent can share an id.
     A step reading one of the task's own outputs is skipped too, and not listed: the output only exists once the
-    task runs. A step the solver deploys or installs at is checked for the agent the run gives it (``Plan.agent``)."""
+    task runs. A step the solver deploys or installs at is checked for the agent the run gives it (``Plan.agent``), and
+    a step that deploys on a provider for the run's ``sandbox``, which overrides it."""
     outputs = {output.id for output in write.source.outputs}
     solver = plan.agent.steps.get(write.id, ()) if plan.agent is not None else ()
-    problems, unchecked = [], []
+    problems, unchecked, versions = [], [], {}
     for config, step in zip(write.source.config, task.steps):
+        before = dict(versions)
+        if (deployed := step.deploys_env()) is not None:
+            versions.setdefault(*deployed)
+        overrides = {key: sandbox for key in _SANDBOX_FIELDS if sandbox is not None and hasattr(step, key)}
         if step.id in solver:
-            config = {**config, "a2a_agent_id": plan.agent.agent_id, "a2a_agent_version": plan.agent.version}
+            overrides |= {"a2a_agent_id": plan.agent.agent_id, "a2a_agent_version": plan.agent.version}
+        if overrides:
+            config = {**config, **overrides}
             step = build_step(config)
         problems.extend(step.config_problems())
         reads = _reads(config)
@@ -346,7 +536,8 @@ def _preflight(plan: Plan, write: Write, task: Task,
             if type(step).preflight is not TaskStep.preflight:
                 unchecked.append(step)
             continue
-        problems.extend(step.preflight())
+        with pinned(before):
+            problems.extend(step.preflight())
     return problems, unchecked
 
 

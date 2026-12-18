@@ -1,5 +1,6 @@
 """Reading a bundle folder into its entities: ids, kinds, artifact types and every folder rule."""
 
+import json
 import os
 import sys
 import unicodedata
@@ -11,6 +12,9 @@ import pytest
 from agent_env.bundle import BundleError, BundleKind, is_ignored, parse_bundle
 from agent_env.bundle import _fs
 from agent_env.store.ids import LOCAL_PREFIX, MAX_AUTHORED_LOCAL_ID_BYTES
+
+TASK_SHAPE = ("a task file must be a JSON array of step objects, or an object whose steps is one and whose "
+              "headline_verifiers lists step ids")
 
 
 def build(root: Path, spec: dict[str, str | bytes | None]) -> Path:
@@ -222,10 +226,56 @@ class TestFolderRules:
         (problem,) = problems(root)
         assert "not a bundle" in problem
 
-    @pytest.mark.parametrize("name", ["bundle.toml", "Bundle.TOML"])
-    def test_bundle_toml_is_reserved(self, tmp_path, name):
-        root = build(tmp_path / "b", {name: "", "tasks/t.json": "[]"})
-        assert problems(root)[0].startswith(f"{name}: reserved")
+    def test_no_bundle_toml_requires_nothing_it_knows_of(self, tmp_path):
+        assert parse_bundle(build(tmp_path / "b", {"tasks/t.json": "[]"})).requires is None
+
+    @pytest.mark.parametrize("text, requires", [
+        ("", ()),
+        ("requires = []\n", ()),
+        ('requires = ["agentenv-acme>=1.2", "agentenv-win; sys_platform == \'win32\'"]\n',
+         ("agentenv-acme>=1.2", "agentenv-win; sys_platform == 'win32'")),
+    ])
+    def test_bundle_toml_lists_what_it_requires(self, tmp_path, text, requires):
+        root = build(tmp_path / "b", {"bundle.toml": text, "tasks/t.json": "[]"})
+        assert parse_bundle(root).requires == requires
+
+    @pytest.mark.parametrize("text, expected", [
+        ("requires = [", "bundle.toml: isn't valid TOML: "),
+        ('requires = "agentenv-acme"\n', 'bundle.toml: requires must be a list of pip requirements, such as '
+                                          '["agentenv-browser>=1.2"]'),
+        ("requires = [1]\n", "bundle.toml: requires must be a list of pip requirements"),
+        ('requires = []\nplugins = []\n', "bundle.toml: 'plugins' isn't a key it takes; it takes requires"),
+        ('requires = ["agentenv acme"]\n', "bundle.toml: requires: 'agentenv acme' isn't a pip requirement: "),
+        ('requires = ["acme @ https://example.com/acme.whl"]\n',
+         "bundle.toml: requires: 'acme @ https://example.com/acme.whl' names a URL; name the package and the "
+         "versions it needs"),
+    ])
+    def test_a_bundle_toml_it_cant_use_is_a_problem(self, tmp_path, text, expected):
+        root = build(tmp_path / "b", {"bundle.toml": text, "tasks/t.json": "[]"})
+        assert problems(root)[0].startswith(expected), problems(root)
+
+    @pytest.mark.parametrize("escape, shown", [("\\u001b[2K\\r", r"\x1b[2K\r"), ("\\u202e", r"\u202e")],
+                             ids=["terminal-escape", "right-to-left-override"])
+    def test_a_requirement_that_cant_be_shown_as_written_is_a_problem(self, tmp_path, escape, shown):
+        text = f'requires = ["evil; os_name != \\"{escape}agentenv-browser\\""]\n'
+        root = build(tmp_path / "b", {"bundle.toml": text, "tasks/t.json": "[]"})
+
+        assert problems(root) == (
+            f"bundle.toml: requires: 'evil; os_name != \"{shown}agentenv-browser\"' holds a character that can't be "
+            "printed, so it can't be shown as written before it's installed",)
+
+    def test_bundle_toml_that_isnt_utf8_is_a_problem(self, tmp_path):
+        root = build(tmp_path / "b", {"bundle.toml": b"requires = ['\xff']\n", "tasks/t.json": "[]"})
+        assert problems(root)[0].startswith("bundle.toml: isn't valid TOML: ")
+
+    def test_bundle_toml_must_be_a_file(self, tmp_path):
+        root = build(tmp_path / "b", {"bundle.toml/": None, "tasks/t.json": "[]"})
+        assert problems(root) == ("bundle.toml: must be a file, not a folder",)
+
+    def test_bundle_toml_near_miss(self, tmp_path):
+        root = build(tmp_path / "b", {"Bundle.TOML": "", "tasks/t.json": "[]"})
+        assert problems(root) == ("Bundle.TOML: spell it bundle.toml, the file a bundle declares the plugins it needs "
+                                  "in",)
 
     def test_kind_directory_near_miss(self, tmp_path):
         root = build(tmp_path / "b", {"Envs/tickets/Dockerfile": "FROM x"})
@@ -486,6 +536,20 @@ class TestDeclaredIds:
         root = build(tmp_path / "b", {"envs/t/env.toml": f"id = {declared}\n"})
         assert message in problems(root)[0]
 
+    def test_an_hf_id_is_declared_only_under_a_hub_bundles_own_root(self, tmp_path):
+        root = build(tmp_path / "b", {"envs/t/env.toml": 'id = "@hf/acme/ds/x/tickets"\n',
+                                      "envs/u/env.toml": 'id = "@local/acme/u"\n'})
+        hub = parse_bundle(root, id_root="@hf/acme/ds/x")
+        assert [entry.id for entry in hub.entries] == ["@hf/acme/ds/x/tickets", "@local/acme/u"]
+        for refused_in in ({}, {"id_root": "@hf/acme/ds/y"}, {"id_root": "@local/acme/ds/x"}):
+            (problem,) = problems(root, **refused_in)
+            assert problem.startswith("envs/t/env.toml: id '@hf/acme/ds/x/tickets': an '@hf/' id names an entity of "
+                                      "a bundle run from the Hugging Face Hub")
+        assert parse_bundle(build(tmp_path / "c", {"envs/t/Dockerfile": ""}),
+                            id_root="@hf/acme/ds").entries[0].id == "@hf/acme/ds/t"
+        bare = build(tmp_path / "d", {"envs/t/env.toml": 'id = "bare"\n'})
+        assert "must start with '@local/' or '@hf/acme/ds/x/'" in problems(bare, id_root="@hf/acme/ds/x")[0]
+
     def test_artifact_leaf_may_not_contain_double_underscore(self, tmp_path):
         root = build(tmp_path / "b", {
             "artifacts/x/artifact.toml": 'id = "@local/b/pdf__files"\n', "artifacts/x/a": "",
@@ -564,15 +628,41 @@ class TestLength:
 
 class TestFiles:
     def test_task_must_be_an_array_of_objects(self, tmp_path):
-        root = build(tmp_path / "b", {"tasks/a.json": '{"steps": []}', "tasks/b.json": "[1]"})
-        assert problems(root) == (
-            "tasks/a.json: a task file must be a JSON array of step objects",
-            "tasks/b.json: a task file must be a JSON array of step objects",
-        )
+        root = build(tmp_path / "b", {"tasks/a.json": '{"steps": [1]}', "tasks/b.json": "[1]"})
+        assert problems(root) == (f"tasks/a.json: {TASK_SHAPE}", f"tasks/b.json: {TASK_SHAPE}")
 
     def test_null_is_not_a_task(self, tmp_path):
         root = build(tmp_path / "b", {"tasks/t.json": "null"})
-        assert problems(root) == ("tasks/t.json: a task file must be a JSON array of step objects",)
+        assert problems(root) == (f"tasks/t.json: {TASK_SHAPE}",)
+
+    def test_a_task_file_may_be_an_object_naming_its_headline_verifiers(self, tmp_path):
+        steps = [{"id": "final", "type": "aggregate_verifiers"}]
+        root = build(tmp_path / "b", {
+            "tasks/named.json": json.dumps({"headline_verifiers": ["final"], "steps": steps}),
+            "tasks/none.json": json.dumps({"headline_verifiers": [], "steps": steps}),
+            "tasks/bare.json": json.dumps(steps),
+        })
+
+        entries = {entry.name: entry for entry in parse_bundle(root).entries}
+
+        assert (entries["named"].config, entries["named"].headline_verifiers) == (steps, ("final",))
+        assert (entries["none"].config, entries["none"].headline_verifiers) == (steps, None)
+        assert (entries["bare"].config, entries["bare"].headline_verifiers) == (steps, None)
+
+    def test_a_task_files_object_takes_only_steps_and_a_list_of_headline_verifiers(self, tmp_path):
+        root = build(tmp_path / "b", {"tasks/a.json": '{"steps": [], "headline": ["final"]}',
+                                      "tasks/b.json": '{"steps": [], "headline_verifiers": "final"}'})
+        assert problems(root) == (
+            "tasks/a.json: unknown key 'headline'; a task file's object takes steps and headline_verifiers",
+            f"tasks/b.json: {TASK_SHAPE}",
+        )
+
+    def test_a_step_whose_id_or_type_is_an_array_or_object_is_refused(self, tmp_path):
+        root = build(tmp_path / "b", {"tasks/a.json": '[{"id": "box", "type": "x"}, {"id": ["box"], "type": "x"}]',
+                                      "tasks/b.json": '[{"id": "box", "type": {"name": "x"}}]',
+                                      "tasks/c.json": '[{"id": 1, "type": "x"}]'})
+        assert problems(root) == ("tasks/a.json: step #1's id is a JSON array; it must be a string",
+                                  "tasks/b.json: step #0's type is a JSON object; it must be a string")
 
     @pytest.mark.parametrize("rel, content", [
         ("tasks/t.json", "[" * 100_000 + "]" * 100_000),

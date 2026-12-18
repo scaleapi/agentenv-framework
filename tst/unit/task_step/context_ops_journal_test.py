@@ -85,6 +85,17 @@ def test_the_judge_key_never_reaches_the_store_but_survives_a_rebuild():
     assert live.metadata["user_overrides"] == {"judge_litellm_api_key": "sk-judge", "agent_effort": "high"}
 
 
+def test_a_runs_model_headers_never_reach_the_store_but_survive_a_rebuild():
+    headers = {"Authorization": "Bearer run-key", "x-litellm-tags": "agentEnvInstanceId:run-1"}
+    live = TaskStepContext(metadata={"user_overrides": {"step_params": {
+        "install": {"model_headers": headers, "agent_name": "solver"}}}})
+    stored = live.to_safe_dict()
+    assert stored["metadata"]["user_overrides"] == {"step_params": {"install": {"agent_name": "solver"}}}
+    assert "run-key" not in repr(build_context_update_ops(None, live).to_journal_dict())
+    _rebuild_context(live, stored)
+    assert live.metadata["user_overrides"]["step_params"]["install"]["model_headers"] == headers
+
+
 def test_a_per_run_key_by_reference_is_persisted_but_not_one_carrying_a_default():
     live = TaskStepContext(metadata={"user_overrides": {
         "litellm_api_key": "secret:team_key", "judge_litellm_api_key": "env:JUDGE_KEY?sk-raw-default"}})

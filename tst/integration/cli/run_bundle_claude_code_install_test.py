@@ -17,7 +17,7 @@ from click.testing import CliRunner
 from agent_env.artifact.store import reset_artifact_store
 from agent_env.cli import cli
 from agent_env.config import configure, reset_config
-from agent_env.providers.sandbox_providers.local_sandbox import _host_ips
+from agent_env.providers.sandbox_providers.local_docker.provider import _host_ips
 from agent_env.store.object_store.local.grant_server import grant_server
 from tst.util.fake_anthropic import FakeAnthropic, Fault, tool_then_answer
 
@@ -120,6 +120,25 @@ def test_install_agent_naming_no_agent_installs_claude_code_into_a_task_containe
     assert endpoint.tool_results() == [f"{NOTES}\n/workspace/task_repo\n{SKILL_BODY}"], seen
 
 
+def test_the_installed_agent_sends_its_steps_model_headers_with_every_model_call(state, endpoint):
+    """The step's ``model_headers``, in place of the configured ones, on every call the CLI makes."""
+    endpoint.respond = tool_then_answer("Bash", {"command": f"cat notes.txt; pwd; {READ_SKILL}"})
+    bundle = _bundle(state / "bundle", "debian")
+    task = bundle / "tasks/install.json"
+    steps = json.loads(task.read_text())
+    for step in steps:
+        if step["type"] == "install_agent":
+            step["model_headers"] = {"x-litellm-tags": "agentEnvInstanceId:run-1"}
+    task.write_text(json.dumps(steps))
+
+    result = CliRunner().invoke(cli, ["run", str(bundle)])
+
+    calls = [s for s in endpoint.seen if s.path.endswith("/messages")]
+    assert result.exit_code == 0 and "tasks/install.json v1: passed" in result.output, result.output
+    # The agent adds tags of its own after them, such as the turn's taskId.
+    assert calls and all("agentEnvInstanceId:run-1" in s.headers.get("x-litellm-tags", "").split(",") for s in calls)
+
+
 def test_two_agents_installed_into_one_container_each_keep_their_own_install(state, endpoint):
     """The second install leaves the first agent running: the first is asked after the second is installed."""
     endpoint.respond = tool_then_answer("Bash", {"command": f"cat notes.txt; pwd; {READ_SKILL}"})
@@ -127,7 +146,7 @@ def test_two_agents_installed_into_one_container_each_keep_their_own_install(sta
     result = CliRunner().invoke(cli, ["run", str(_bundle(state / "bundle", "debian", agents=("coder", "helper")))])
 
     seen = (result.output, endpoint.tool_results())
-    assert result.exit_code == 0 and "tasks/install.json v1: passed" in result.output, seen
+    assert result.exit_code == 0 and "tasks/install.json v1: graded, no single headline" in result.output, seen
     assert endpoint.tool_results() == [f"{NOTES}\n/workspace/task_repo\n{SKILL_BODY}"] * 2, seen
 
 
@@ -135,7 +154,8 @@ def test_a_retried_install_replaces_the_agent_an_earlier_attempt_left_running_in
     """The first turn fails, and its retry installs again into the same container, on the same port, while the
     first install's agent still runs there."""
     endpoint.respond = tool_then_answer("Bash", {"command": f"cat notes.txt; pwd; {READ_SKILL}"})
-    endpoint.fail_next(Fault("status", status=400))
+    # A 403, which the CLI never resends; a 400 it resends without some of its betas.
+    endpoint.fail_next(Fault("status", status=403))
     bundle = _bundle(state / "bundle", "debian")
     task = bundle / "tasks/install.json"
     steps = json.loads(task.read_text())
@@ -190,7 +210,8 @@ def test_a_retried_host_install_stops_the_agent_an_earlier_attempt_started(monke
     """install_agent empties its work dir before each attempt, so the first install's agent must live outside it:
     found there, it is stopped, rather than keeping the port the retry's agent needs."""
     endpoint.respond = tool_then_answer("Bash", {"command": f"echo {NOTES}; {READ_SKILL}"})
-    endpoint.fail_next(Fault("status", status=400))
+    # A 403, which the CLI never resends; a 400 it resends without some of its betas.
+    endpoint.fail_next(Fault("status", status=403))
     bundle = _bundle(state / "bundle", None, agents=("helper",))
     task = bundle / "tasks/install.json"
     steps = json.loads(task.read_text())

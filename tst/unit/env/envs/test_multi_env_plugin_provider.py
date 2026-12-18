@@ -32,6 +32,7 @@ from agent_env.providers.env_providers.env_provider import EnvironmentProvider
 from agent_env.providers.env_providers.env_server_provider import EnvironmentServerProvider
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
+from agent_env.task.teardown import RecordedSandbox
 from tst.util.sandbox_providers import mock_provider
 
 _URL = "https://pods.example"
@@ -134,8 +135,9 @@ async def _deploy(env, **kwargs):
 
 
 def _artifact(name: str):
-    return SimpleNamespace(environment_name=name, get_file_artifact=lambda: SimpleNamespace(
-        filename=f"{name}.json", object_url=f"s3://bucket/{name}.json", content_type="application/json"))
+    file = SimpleNamespace(filename=f"{name}.json", object_url=f"s3://bucket/{name}.json", content_type="application/json")
+    return SimpleNamespace(environment_name=name, file_artifact_refs=None, get_file_artifact=lambda: file,
+                           get_file_artifacts=lambda: {file.filename: file})
 
 
 def _universe(*names: str, metadata=None):
@@ -235,6 +237,17 @@ async def test_a_plugin_multi_env_card_without_one_of_its_children_fails_the_dep
     assert SEEN["closed"] == 1 and env._deployed is None
 
 
+def test_a_plugin_multi_env_card_whose_website_and_mcp_server_share_a_name_is_accepted():
+    from agent_env.env.envs._deployment import check_plugin_record
+
+    env = _multi(servers=("shop",), websites=("shop",))
+    card = {"name": "crm", "children_environments": [{"name": "shop", "url": "/svc/mcp-shop/agentenv"},
+                                                     {"name": "shop", "url": "/svc/shop/agentenv"}]}
+    deployed = DeployedEnv(env_id=env.id, env_version=env.version, env_provider_type="plugin_pods",
+                           environment_card_url=f"{_URL}/.well-known/agent-env.json", environment_card=card)
+    check_plugin_record(env, deployed)
+
+
 def _preflight(env, **options) -> list[str]:
     with patch("agent_env.env.env.Env.get", return_value=env):
         return DeployEnvTaskStep(id="d", version=None, env_id=env.id, **options).preflight()
@@ -291,9 +304,9 @@ async def test_validate_terminates_the_sandboxes_a_plugin_multi_env_record_names
     context = SimpleNamespace(deployed_envs=[record], deployed_agents=[], instance_id="task-inst")
     with patch("agent_env.task.Task.put", return_value=MagicMock(id="t", version=1, run=AsyncMock(return_value=context))), \
          patch("agent_env.env.env.Env.get", return_value=_multi()), \
-         patch("agent_env.task_step.task_steps.teardown_sandboxes._terminate", AsyncMock()) as terminate:
+         patch("agent_env.task.teardown.terminate", AsyncMock()) as terminate:
         assert await _multi().validate() == "task-inst"
-    terminate.assert_awaited_once_with("sb-1", "modal", "env")
+    terminate.assert_awaited_once_with(RecordedSandbox("sb-1", "modal", "env"))
 
 
 @pytest.mark.parametrize("env_class, make", [(MultiEnv, _multi), (WebsiteEnv, lambda t: _site("shop", t))], ids=["multi", "website"])
@@ -361,7 +374,7 @@ async def test_a_failed_second_deploy_of_a_gateway_multi_env_does_not_terminate_
         if len(calls) > 1:
             raise RuntimeError("second boom")
         self._sandbox = vm
-        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url=None)
+        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp")
 
     env = _multi("gateway", websites=())
     with patch.object(EnvironmentGatewayProvider, "_deploy_gateway", deploy_gateway), \
@@ -421,7 +434,7 @@ async def test_close_after_two_successful_gateway_deploys_terminates_both_vms():
 
     async def deploy_gateway(self, sandbox_provider, **kwargs):
         self._sandbox = next(created)
-        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp", db_web_url=None)
+        return DeployedGateway(gateway_url="https://gw", mcp_url="https://gw/mcp")
 
     env = _multi("gateway", websites=())
     with patch.object(EnvironmentGatewayProvider, "_deploy_gateway", deploy_gateway), \

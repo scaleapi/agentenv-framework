@@ -1,11 +1,11 @@
-"""The framework extensions agentenv calls, never agents: readiness, display, coordinate spaces, keyboard settings,
-commands in the session and recordings."""
+"""The framework extensions agentenv calls, never agents: the computer skill, readiness, display, coordinate spaces,
+keyboard settings, commands in the session and recordings."""
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, Optional
 
-from ..agent_env_environment import extension
-from . import card
+from ..agent_env_environment import agent_skill, extension
+from . import card, clock
 from .card import (
     COMPUTER_DISPLAY,
     COMPUTER_EXEC,
@@ -18,6 +18,7 @@ from .card import (
 )
 from .errors import Internal, InvalidArgument, Unsupported
 from .operations import Display, ExecResult
+from .skill import skill
 from .spaces import check_space
 
 if TYPE_CHECKING:
@@ -36,12 +37,26 @@ class Extensions:
     layouts: tuple[str, ...]
     mounted_card: Callable[[], EnvironmentCard]
 
+    @agent_skill
+    async def _computer_skill(self) -> tuple[str, str, dict[str, str]]:
+        return await skill(self)
+
     @extension(COMPUTER_READY, op="status", method="GET",
                description="Whether the computer is usable now, by real checks; never sends input.")
     async def _computer_ready_status(self) -> dict:
         checks = await self._computer.ready_checks()
-        return {"ready": all(c.ok for c in checks),
-                "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail} for c in checks]}
+        status = {"ready": all(c.ok for c in checks),
+                  "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail, **({"final": True} if c.final else {})}
+                             for c in checks]}
+        if failed := [c for c in checks if c.final and not c.ok]:
+            status["failed"] = "; ".join(f"{c.name}: {c.detail}" for c in failed)
+        return status
+
+    @extension(clock.CLOCK, description="Follow the gateway's universe clock: the computer's clock follower already "
+               "follows the gateway core configured it with; this checks the task's zone against the one the computer "
+               "booted with and answers once the follower is connected, or says why it isn't.")
+    async def sync_time(self, env_get_time_url: str, timezone: Optional[str] = None) -> dict:
+        return await clock.sync_time(env_get_time_url, timezone)
 
     @extension(COMPUTER_DISPLAY, op="get", method="GET", description="Get or set the display's resolution and scale.")
     async def _computer_display_get(self) -> dict:
@@ -70,8 +85,8 @@ class Extensions:
                                    self.settings.default_norm_scale)
         self.settings = self.settings.model_copy(update={"default_space": space, "default_norm_scale": scale})
         for tool in self.mounted_card().capabilities.tools or []:
-            if tool.name in card.POINT_TOOLS:
-                await self.update_tool(tool.name, description=card.point_description(self, tool.name))
+            if (own := self._computer_prefix.own(tool.name)) in card.POINT_TOOLS:
+                await self.update_tool(tool.name, description=self._computer_prefix.text(card.point_description(self, own)))
         return await self._computer_spaces_get()
 
     @extension(COMPUTER_KEYBOARD, op="get", method="GET",
@@ -114,16 +129,27 @@ class Extensions:
 
     @extension(COMPUTER_RECORDING, op="start",
                description="Record the display: start returns a recording whose segments upload through its grant as "
-                           "they close, and end seals it and returns its manifest; repeats answer the same.")
+                           "they close, with annotate drawing each input over the frames; end seals it and returns "
+                           "its manifest, uploaded beside them; end_all ends every one not yet ended; list names "
+                           "those still recording; repeats answer the same.")
     async def _computer_recording_start(self, request_id: str, scope: str = "display", window: Optional[str] = None,
                                         fps: Optional[int] = None, max_edge: Optional[int] = None, cursor: bool = True,
-                                        upload: Optional[dict] = None) -> dict:
-        return await self._computer.recordings.start(request_id, scope, window, fps, max_edge, cursor, upload)
+                                        upload: Optional[dict] = None, annotate: Optional[dict] = None) -> dict:
+        return await self._computer.recordings.start(request_id, scope, window, fps, max_edge, cursor, upload,
+                                                     annotate)
 
     @extension(COMPUTER_RECORDING, op="end")
     async def _computer_recording_end(self, recording_id: str, upload: Optional[dict] = None,
                                       reason: str = "end") -> dict:
         return await self._computer.recordings.end(recording_id, upload, reason)
+
+    @extension(COMPUTER_RECORDING, op="end_all")
+    async def _computer_recording_end_all(self, reason: str = "end") -> dict:
+        return {"manifests": await self._computer.recordings.end_all(reason)}
+
+    @extension(COMPUTER_RECORDING, op="list", method="GET")
+    async def _computer_recording_list(self) -> dict:
+        return {"recordings": await self._computer.recordings.listed()}
 
 
 async def _run(computer: ComputerRuntime, cap: int, argv: list, cwd: Optional[str], env: Optional[dict],

@@ -1,0 +1,242 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-grok-build-browser",
+ "agent": {
+  "name": "Grok Build",
+  "version": "1.0.0",
+  "model_name": "xai/grok-4.6"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-11-29T19:12:30.530889Z",
+   "source": "user",
+   "message": "Use the browser tools to open https://example.com, then call the screenshot tool with no filename so the image comes back to you, and reply with the main heading you see in it.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-grok-build-browser",
+     "task_id": "26c54b03-edde-4b5b-ab22-3b0bc563c705",
+     "message_id": "3d02fee225444cd095f73e37563b2655",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-11-29T19:12:30.735Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "I'll look up the browser tools, open https://example.com, then take a screenshot with no filename so I can read the main heading.",
+   "tool_calls": [
+    {
+     "tool_call_id": "call-486d930d-815f-47bb-83fe-844cb3aceaa4-0",
+     "function_name": "search_tool",
+     "arguments": {
+      "query": "browser open navigate screenshot",
+      "limit": 25
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call-486d930d-815f-47bb-83fe-844cb3aceaa4-0",
+      "content": "{\n  \"results\": [\n    {\n      \"server\": \"browser\",\n      \"tools\": [\n        {\n          \"tool_name\": \"browser__browser_navigate\",\n          \"description\": \"Navigate to a URL\",\n          \"score\": 4.667423725128174,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"url\": {\n                \"type\": \"string\",\n                \"description\": \"The URL to navigate to\"\n              }\n            },\n            \"required\": [\n              \"url\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_close\",\n          \"description\": \"Close the browser and all open tabs.\",\n          \"score\": 4.545899391174316,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {},\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_take_screenshot\",\n          \"description\": \"Take a screenshot of the current page. Use browser_snapshot for actions by default. With the vision capability enabled, use screenshot coordinates with the coordinate-based mouse tools for elements not exposed in the accessibility snapshot.\",\n          \"score\": 3.792937994003296,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"element\": {\n                \"description\": \"Human-readable element description used to obtain permission to interact with the element\",\n                \"type\": \"string\"\n              },\n              \"target\": {\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\",\n                \"type\": \"string\"\n              },\n              \"type\": {\n                \"description\": \"Image format for the screenshot. If unset, inferred from the filename extension, otherwise png.\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"png\",\n                  \"jpeg\",\n                  \"webp\"\n                ]\n              },\n              \"filename\": {\n                \"description\": \"File name to save the screenshot to. Relative file names are resolved against the workspace root. If not specified, the screenshot is saved into the output directory as `page-{timestamp}.{png|jpeg|webp}`.\",\n                \"type\": \"string\"\n              },\n              \"fullPage\": {\n                \"description\": \"When true, takes a screenshot of the full scrollable page, instead of the currently visible viewport. Cannot be used with element screenshots.\",\n                \"type\": \"boolean\"\n              },\n              \"scale\": {\n                \"default\": \"css\",\n                \"description\": \"Image resolution scale. \\\"css\\\" produces a screenshot sized in CSS pixels (smaller, consistent across devices). \\\"device\\\" produces a high-resolution screenshot using device pixels (larger, accounts for the device pixel ratio). Default is css.\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"css\",\n                  \"device\"\n                ]\n              }\n            },\n            \"required\": [\n              \"scale\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_navigate_back\",\n          \"description\": \"Go back to the previous page in the history\",\n          \"score\": 3.6822092533111572,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {},\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_snapshot\",\n          \"description\": \"Capture accessibility snapshot of the current page, this is better than screenshot\",\n          \"score\": 3.1103107929229736,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"target\": {\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\",\n                \"type\": \"string\"\n              },\n              \"filename\": {\n                \"description\": \"Save snapshot to a file instead of returning it in the response. Relative file names are resolved against the workspace root.\",\n                \"type\": \"string\"\n              },\n              \"depth\": {\n                \"description\": \"Limit the depth of the snapshot tree\",\n                \"type\": \"number\"\n              },\n              \"boxes\": {\n                \"description\": \"Include each element's bounding box as [box=x,y,width,height] in the snapshot. Coordinates are viewport-relative, in CSS pixels (Element.getBoundingClientRect)\",\n                \"type\": \"boolean\"\n              }\n            },\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_resize\",\n          \"description\": \"Resize the browser window\",\n          \"score\": 0.42081397771835327,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"width\": {\n                \"type\": \"number\",\n                \"description\": \"Width of the browser window\"\n              },\n              \"height\": {\n                \"type\": \"number\",\n                \"description\": \"Height of the browser window\"\n              }\n            },\n            \"required\": [\n              \"width\",\n              \"height\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_press_key\",\n          \"description\": \"Press a key on the keyboard\",\n          \"score\": 0.40383800864219666,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"key\": {\n                \"type\": \"string\",\n                \"description\": \"Name of the key to press or a character to generate, such as `ArrowLeft` or `a`\"\n              }\n            },\n            \"required\": [\n              \"key\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_file_upload\",\n          \"description\": \"Upload one or multiple files\",\n          \"score\": 0.39981386065483093,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"paths\": {\n                \"description\": \"The absolute paths to the files to upload. Can be single file or multiple files. If omitted, file chooser is cancelled.\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              }\n            },\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_fill_form\",\n          \"description\": \"Fill multiple form fields\",\n          \"score\": 0.39981386065483093,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"fields\": {\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"object\",\n                  \"properties\": {\n                    \"element\": {\n                      \"description\": \"Human-readable element description used to obtain permission to interact with the element\",\n                      \"type\": \"string\"\n                    },\n                    \"target\": {\n                      \"type\": \"string\",\n                      \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"\n                    },\n                    \"name\": {\n                      \"type\": \"string\",\n                      \"description\": \"Human-readable field name\"\n                    },\n                    \"type\": {\n                      \"type\": \"string\",\n                      \"enum\": [\n                        \"textbox\",\n                        \"checkbox\",\n                        \"radio\",\n                        \"combobox\",\n                        \"slider\"\n                      ],\n                      \"description\": \"Type of the field\"\n                    },\n                    \"value\": {\n                      \"type\": \"string\",\n                      \"description\": \"Value to fill in the field. If the field is a checkbox, the value should be `true` or `false`. If the field is a combobox, the value should be the text of the option.\"\n                    }\n                  },\n                  \"required\": [\n                    \"target\",\n                    \"name\",\n                    \"type\",\n                    \"value\"\n                  ],\n                  \"additionalProperties\": false\n                },\n                \"description\": \"Fields to fill in\"\n              }\n            },\n            \"required\": [\n              \"fields\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_hover\",\n          \"description\": \"Hover over element on page\",\n          \"score\": 0.39981386065483093,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"element\": {\n                \"description\": \"Human-readable element description used to obtain permission to interact with the element\",\n                \"type\": \"string\"\n              },\n              \"target\": {\n                \"type\": \"string\",\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"\n              }\n            },\n            \"required\": [\n              \"target\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_tabs\",\n          \"description\": \"List, create, close, or select a browser tab.\",\n          \"score\": 0.3959006667137146,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"action\": {\n                \"type\": \"string\",\n                \"enum\": [\n                  \"list\",\n                  \"new\",\n                  \"close\",\n                  \"select\"\n                ],\n                \"description\": \"Operation to perform\"\n              },\n              \"index\": {\n                \"description\": \"Tab index, used for close/select. If omitted for close, current tab is closed.\",\n                \"type\": \"number\"\n              },\n              \"url\": {\n                \"description\": \"URL to navigate to in the new tab, used for new.\",\n                \"type\": \"string\"\n              },\n              \"isolatedContext\": {\n                \"description\": \"Name of an isolated browser context to create the new tab in, used for new. Tabs in the same isolated context share cookies and storage, tabs in different contexts are fully isolated. If omitted or \\\"default\\\", the tab is created in the default context.\",\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"action\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_console_messages\",\n          \"description\": \"Returns all console messages\",\n          \"score\": 0.3958691656589508,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"level\": {\n                \"default\": \"info\",\n                \"description\": \"Level of the console messages to return. Each level includes the messages of more severe levels. Defaults to \\\"info\\\".\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"error\",\n                  \"warning\",\n                  \"info\",\n                  \"debug\"\n                ]\n              },\n              \"all\": {\n                \"description\": \"Return all console messages since the beginning of the session, not just since the last navigation. Defaults to false.\",\n                \"type\": \"boolean\"\n              },\n              \"filename\": {\n                \"description\": \"File name to save the console messages to. Relative file names are resolved against the workspace root. If not provided, messages are returned as text.\",\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"level\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_handle_dialog\",\n          \"description\": \"Handle a dialog\",\n          \"score\": 0.3958691656589508,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"accept\": {\n                \"type\": \"boolean\",\n                \"description\": \"Whether to accept the dialog.\"\n              },\n              \"promptText\": {\n                \"description\": \"The text of the prompt in case of a prompt dialog.\",\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"accept\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_select_option\",\n          \"description\": \"Select an option in a dropdown\",\n          \"score\": 0.3882087767124176,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"element\": {\n                \"description\": \"Human-readable element description used to obtain permission to interact with the element\",\n                \"type\": \"string\"\n              },\n              \"target\": {\n                \"type\": \"string\",\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"\n              },\n              \"values\": {\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                },\n                \"description\": \"Array of values to select in the dropdown. This can be a single value or multiple values.\"\n              }\n            },\n            \"required\": [\n              \"target\",\n              \"values\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_evaluate\",\n          \"description\": \"Evaluate JavaScript expression on page or element\",\n          \"score\": 0.37725841999053955,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"element\": {\n                \"description\": \"Human-readable element description used to obtain permission to interact with the element\",\n                \"type\": \"string\"\n              },\n              \"target\": {\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\",\n                \"type\": \"string\"\n              },\n              \"function\": {\n                \"type\": \"string\",\n                \"description\": \"() => { /* code */ } or (element) => { /* code */ } when element is provided\"\n              },\n              \"filename\": {\n                \"description\": \"File name to save the result to. Relative file names are resolved against the workspace root. If not provided, result is returned as text.\",\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"function\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_type\",\n          \"description\": \"Type text into editable element\",\n          \"score\": 0.37374424934387207,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"element\": {\n                \"description\": \"Human-readable element description used to obtain permission to interact with the element\",\n                \"type\": \"string\"\n              },\n              \"target\": {\n                \"type\": \"string\",\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"\n              },\n              \"text\": {\n                \"type\": \"string\",\n                \"description\": \"Text to type into the element\"\n              },\n              \"submit\": {\n                \"description\": \"Whether to submit entered text (press Enter after)\",\n                \"type\": \"boolean\"\n              },\n              \"slowly\": {\n                \"description\": \"Whether to type one character at a time. Useful for triggering key handlers in the page. By default entire text is filled in at once.\",\n                \"type\": \"boolean\"\n              }\n            },\n            \"required\": [\n              \"target\",\n              \"text\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_click\",\n          \"description\": \"Perform click on a web page\",\n          \"score\": 0.3702950179576874,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"element\": {\n                \"description\": \"Human-readable element description used to obtain permission to interact with the element\",\n                \"type\": \"string\"\n              },\n              \"target\": {\n                \"type\": \"string\",\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"\n              },\n              \"doubleClick\": {\n                \"description\": \"Whether to perform a double click instead of a single click\",\n                \"type\": \"boolean\"\n              },\n              \"button\": {\n                \"description\": \"Button to click, defaults to left\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"left\",\n                  \"right\",\n                  \"middle\"\n                ]\n              },\n              \"modifiers\": {\n                \"description\": \"Modifier keys to press\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\",\n                  \"enum\": [\n                    \"Alt\",\n                    \"Control\",\n                    \"ControlOrMeta\",\n                    \"Meta\",\n                    \"Shift\"\n                  ]\n                }\n              }\n            },\n            \"required\": [\n              \"target\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_drag\",\n          \"description\": \"Perform drag and drop between two elements\",\n          \"score\": 0.3635840117931366,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"startElement\": {\n                \"description\": \"Human-readable source element description used to obtain the permission to interact with the element\",\n                \"type\": \"string\"\n              },\n              \"startTarget\": {\n                \"type\": \"string\",\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"\n              },\n              \"endElement\": {\n                \"description\": \"Human-readable target element description used to obtain the permission to interact with the element\",\n                \"type\": \"string\"\n              },\n              \"endTarget\": {\n                \"type\": \"string\",\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"\n              }\n            },\n            \"required\": [\n              \"startTarget\",\n              \"endTarget\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_run_code_unsafe\",\n          \"description\": \"Run a Playwright code snippet. Unsafe: executes arbitrary JavaScript in the Playwright server process and is RCE-equivalent.\",\n          \"score\": 0.35711199045181274,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"code\": {\n                \"description\": \"A JavaScript function containing Playwright code to execute. It will be invoked with a single argument, page, which you can use for any page interaction. For example: `async (page) => { await page.getByRole('button', { name: 'Submit' }).click(); return await page.title(); }`\",\n                \"type\": \"string\"\n              },\n              \"filename\": {\n                \"description\": \"Load code from the specified file. Relative file names are resolved against the workspace root. If both code and filename are provided, code will be ignored.\",\n                \"type\": \"string\"\n              }\n            },\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_network_requests\",\n          \"description\": \"Returns a numbered list of network requests since loading the page. Use browser_network_request with the number to get full details.\",\n          \"score\": 0.35086628794670105,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"static\": {\n                \"default\": false,\n                \"description\": \"Whether to include successful static resources like images, fonts, scripts, etc. Defaults to false.\",\n                \"type\": \"boolean\"\n              },\n              \"filter\": {\n                \"description\": \"Only return requests whose URL matches this regexp (e.g. \\\"/api/.*user\\\").\",\n                \"type\": \"string\"\n              },\n              \"all\": {\n                \"description\": \"Return all network requests since the beginning of the session, not just since the last navigation. Defaults to false.\",\n                \"type\": \"boolean\"\n              },\n              \"filename\": {\n                \"description\": \"File name to save the network requests to. Relative file names are resolved against the workspace root. If not provided, requests are returned as text.\",\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"static\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_wait_for\",\n          \"description\": \"Wait for text to appear or disappear or a specified time to pass. When both text and textGone are provided, waits for the first one to happen\",\n          \"score\": 0.35086628794670105,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"time\": {\n                \"description\": \"The time to wait in seconds, at most 30. When combined with text or textGone, serves as a timeout for them instead of the default action timeout\",\n                \"type\": \"number\"\n              },\n              \"text\": {\n                \"description\": \"The text to wait for\",\n                \"type\": \"string\"\n              },\n              \"textGone\": {\n                \"description\": \"The text to wait for to disappear\",\n                \"type\": \"string\"\n              }\n            },\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_network_request\",\n          \"description\": \"Returns full details (headers and body) of a single network request, or a single part if `part` is set. Use the number from browser_network_requests.\",\n          \"score\": 0.34782466292381287,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"index\": {\n                \"type\": \"integer\",\n                \"minimum\": 1,\n                \"maximum\": 9007199254740991,\n                \"description\": \"1-based index of the request, as printed by browser_network_requests.\"\n              },\n              \"part\": {\n                \"description\": \"Return only this part of the request. Omit to return full details.\",\n                \"type\": \"string\",\n                \"enum\": [\n                  \"request-headers\",\n                  \"request-body\",\n                  \"response-headers\",\n                  \"response-body\"\n                ]\n              },\n              \"filename\": {\n                \"description\": \"File name to save the result to. Relative file names are resolved against the workspace root. If not provided, output is returned as text.\",\n                \"type\": \"string\"\n              }\n            },\n            \"required\": [\n              \"index\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_drop\",\n          \"description\": \"Drop files or MIME-typed data onto an element, as if dragged from outside the page. At least one of \\\"paths\\\" or \\\"data\\\" must be provided.\",\n          \"score\": 0.3418969213962555,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"element\": {\n                \"description\": \"Human-readable element description used to obtain permission to interact with the element\",\n                \"type\": \"string\"\n              },\n              \"target\": {\n                \"type\": \"string\",\n                \"description\": \"Exact target element reference from the page snapshot, or a unique element selector\"\n              },\n              \"paths\": {\n                \"description\": \"Absolute paths to files to drop onto the element.\",\n                \"type\": \"array\",\n                \"items\": {\n                  \"type\": \"string\"\n                }\n              },\n              \"data\": {\n                \"description\": \"Data to drop, as a map of MIME type to string value (e.g. {\\\"text/plain\\\": \\\"hello\\\", \\\"text/uri-list\\\": \\\"https://example.com\\\"}).\",\n                \"type\": \"object\",\n                \"propertyNames\": {\n                  \"type\": \"string\"\n                },\n                \"additionalProperties\": {\n                  \"type\": \"string\"\n                }\n              }\n            },\n            \"required\": [\n              \"target\"\n            ],\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_emulate_media\",\n          \"description\": \"Emulate CSS media features for the page, for example switch between the light and dark color scheme. Omitted parameters are left unchanged; null clears an override.\",\n          \"score\": 0.32007744908332825,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"colorScheme\": {\n                \"description\": \"Emulates the prefers-color-scheme media feature\",\n                \"anyOf\": [\n                  {\n                    \"type\": \"string\",\n                    \"enum\": [\n                      \"light\",\n                      \"dark\"\n                    ]\n                  },\n                  {\n                    \"type\": \"null\"\n                  }\n                ]\n              },\n              \"reducedMotion\": {\n                \"description\": \"Emulates the prefers-reduced-motion media feature\",\n                \"anyOf\": [\n                  {\n                    \"type\": \"string\",\n                    \"enum\": [\n                      \"reduce\",\n                      \"no-preference\"\n                    ]\n                  },\n                  {\n                    \"type\": \"null\"\n                  }\n                ]\n              },\n              \"forcedColors\": {\n                \"description\": \"Emulates the forced-colors media feature\",\n                \"anyOf\": [\n                  {\n                    \"type\": \"string\",\n                    \"enum\": [\n                      \"active\",\n                      \"none\"\n                    ]\n                  },\n                  {\n                    \"type\": \"null\"\n                  }\n                ]\n              },\n              \"contrast\": {\n                \"description\": \"Emulates the prefers-contrast media feature\",\n                \"anyOf\": [\n                  {\n                    \"type\": \"string\",\n                    \"enum\": [\n                      \"more\",\n                      \"no-preference\"\n                    ]\n                  },\n                  {\n                    \"type\": \"null\"\n                  }\n                ]\n              },\n              \"media\": {\n                \"description\": \"Changes the CSS media type of the page\",\n                \"anyOf\": [\n                  {\n                    \"type\": \"string\",\n                    \"enum\": [\n                      \"screen\",\n                      \"print\"\n                    ]\n                  },\n                  {\n                    \"type\": \"null\"\n                  }\n                ]\n              }\n            },\n            \"additionalProperties\": false\n          }\n        },\n        {\n          \"tool_name\": \"browser__browser_find\",\n          \"description\": \"Search the accessibility snapshot of the current page for text or a regular expression. Returns matching snapshot nodes with a few lines of surrounding context (like search snippets), each shown under its path from the root of the tree, which is cheaper than capturing the whole snapshot when you only need to locate an element and its ref.\",\n          \"score\": 0.30314913392066956,\n          \"input_schema\": {\n            \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n              \"text\": {\n                \"description\": \"Plain text to search for in the page snapshot (case-insensitive substring match). Provide either text or regex, not both.\",\n                \"type\": \"string\"\n              },\n              \"regex\": {\n                \"description\": \"Regular expression to search for in the page snapshot. Matching is case-sensitive by default; wrap the pattern in slashes to add flags, e.g. \\\"/error/i\\\" for case-insensitive. Provide either text or regex, not both.\",\n                \"type\": \"string\"\n              },\n              \"maxResults\": {\n                \"description\": \"Maximum number of matching items to return. Defaults to returning all matches.\",\n                \"type\": \"number\"\n              },\n              \"filename\": {\n                \"description\": \"Save results to a file instead of returning them in the response. Relative file names are resolved against the workspace root.\",\n                \"type\": \"string\"\n              }\n            },\n            \"additionalProperties\": false\n          }\n        }\n      ]\n    }\n  ],\n  \"total_hidden_tools\": 31,\n  \"status\": \"ready\",\n  \"note\": null\n}"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 13100,
+    "cached_tokens": 12928,
+    "completion_tokens": 87
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "reasoning": [
+      {
+       "chars": 0,
+       "visibility": "redacted",
+       "data": "jv1q+SyjkU38xJhhG2MFUyTKZztsy1Uv+1VBkpbBcjGqIDLx8R4FI8O819dlweEbo5niRympdUfeWraLcuLZ+mYjsnvy5qbEWC7c/lVJjAez/Rzyowr7zCIOEw69xvMagwCo0RQCNelURb077Eg/eu22NNo1vi9biW5+Wf5aljhzzNztq/NNDIXtcH2ot1MYJXZVPu1inyiPVPKFfksmFSb1hbVc+cxCcYqXczYshpqwmFmNfNAZj5LYO8Ysgw4RlmUZd2BgaUVN9x90En0afywUL0cXVxdGDnXjPkKWU6pmAJu/4HEBJJmLX74IS+oovmnltrdO9kGx1BPZ3y7q6CwhjJiRjeI8"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-11-29T19:12:30.700Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 1514,
+    "cached_tokens": 1408,
+    "completion_tokens": 224
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-11-29T19:12:32.402Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "Opening https://example.com, then I’ll take a screenshot without a filename.",
+   "reasoning_content": "I found the browser tools. I will open the URL and capture a screenshot.",
+   "tool_calls": [
+    {
+     "tool_call_id": "call-aff71295-e99a-4d13-a394-ebae47e75614-1",
+     "function_name": "use_tool",
+     "arguments": {
+      "tool_name": "browser__browser_navigate",
+      "tool_input": {
+       "url": "https://example.com"
+      }
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call-aff71295-e99a-4d13-a394-ebae47e75614-1",
+      "content": "{\"type\": \"MCP\", \"tool_name\": \"browser_navigate\", \"server_name\": \"browser\", \"output\": {\"OkayOutput\": \"### Ran Playwright code\\n```js\\nawait page.goto('https://example.com');\\n```\\n### Page\\n- Page URL: https://example.com/\\n- Page Title: Example Domain\\n### Snapshot\\n- [Snapshot](.playwright-mcp/page-2026-11-29T19-12-34-696Z.yml)\"}}"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 19958,
+    "cached_tokens": 13056,
+    "completion_tokens": 137
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "reasoning": [
+      {
+       "chars": 72,
+       "visibility": "summary"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-11-29T19:12:34.701Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "The page is loaded. Taking a screenshot with no filename so the image is returned.",
+   "tool_calls": [
+    {
+     "tool_call_id": "call-e4bfd280-e3f8-4a3c-9e8b-1d6e2e43b8e3-2",
+     "function_name": "use_tool",
+     "arguments": {
+      "tool_name": "browser__browser_take_screenshot",
+      "tool_input": {
+       "scale": "css"
+      }
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call-e4bfd280-e3f8-4a3c-9e8b-1d6e2e43b8e3-2",
+      "content": [
+       {
+        "type": "image",
+        "source": {
+         "media_type": "image/png",
+         "path": "media/8757b6f760d44b0bb96f10cac556a38aec68c21fb7f8a715ece0cb6e02148c6d.png"
+        }
+       }
+      ],
+      "extra": {
+       "agentenv": {
+        "media": {
+         "media/8757b6f760d44b0bb96f10cac556a38aec68c21fb7f8a715ece0cb6e02148c6d.png": {
+          "sha256": "8757b6f760d44b0bb96f10cac556a38aec68c21fb7f8a715ece0cb6e02148c6d",
+          "bytes": 73860,
+          "width": 1280,
+          "height": 720
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 20178,
+    "cached_tokens": 19840,
+    "completion_tokens": 89
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "reasoning": [
+      {
+       "chars": 0,
+       "visibility": "redacted",
+       "data": "pFRZSmvl62/y77bRw+8v9mKsm59sJoMTDQP38HCnBDjmqbbCENLeMN3ETLUvCr+B23JFECCM2nYtYBvNgtdUKueTF4fTZIB8KbLG0Pjl8GDcybV14grWM0vr5hsTuhvWVVibLSROFBUNRFAFvonbvCQBhIk8J5VnE84u96xhiB+/B+eGF4H09UDRjlhyiKyeEZ5HGKIhToot73/KlE7mF0dGs2BwqUvWxjYv+zIwu4sYIp3qaEUYQ2DaNRW37YMPjkHX1eWqyXNO2FOdKjjvEEVMdf5pShuIqyCaXDJ6IgIG6Nu3zr1AHybW/Veytj7XfTJqQeFPaQ"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "step_id": 6,
+   "timestamp": "2026-11-29T19:12:41.644Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "",
+   "metrics": {
+    "prompt_tokens": 1661,
+    "cached_tokens": 1408,
+    "completion_tokens": 175
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 7,
+   "timestamp": "2026-11-29T19:12:36.240Z",
+   "source": "agent",
+   "model_name": "xai/grok-4.6",
+   "message": "The main heading in the screenshot is:\n\n**This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.**",
+   "reasoning_content": "I will open https://example.com, take a screenshot without a filename, and report the main heading.\n\nThe screenshot shows an open book icon and a notice about documentation examples. No traditional \"Example Domain\" heading is visible.\n\nThe main heading is the English paragraph about documentation examples.",
+   "metrics": {
+    "prompt_tokens": 21382,
+    "cached_tokens": 20096,
+    "completion_tokens": 473
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed",
+     "reasoning": [
+      {
+       "chars": 307,
+       "visibility": "summary"
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 77793,
+  "total_completion_tokens": 1185,
+  "total_cached_tokens": 68736,
+  "total_steps": 7
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "grok-streaming-json/1",
+   "adapter": {
+    "name": "grok-streaming-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

@@ -10,6 +10,7 @@ import tomllib
 from pathlib import Path
 
 import httpx
+import pytest
 
 from tst.unit.agents.codex.agent import a2a_server, codex_bridge
 
@@ -86,6 +87,7 @@ def test_the_server_start_writes_the_model_endpoint_into_config_toml(codex, monk
     config = tomllib.loads((Path(os.environ["CODEX_HOME"]) / "config.toml").read_text())
     assert config == {
         "features": {"multi_agent_v2": True},
+        "tools": {"update_plan": {"enabled": True}},
         "model_provider": "litellm",
         "model_providers": {"litellm": {
             "name": "LiteLLM proxy",
@@ -97,11 +99,12 @@ def test_the_server_start_writes_the_model_endpoint_into_config_toml(codex, monk
             "stream_idle_timeout_ms": 60000,
             "env_http_headers": {"x-litellm-customer-id": "LITELLM_CUSTOMER_ID", "x-litellm-tags": "LITELLM_TAGS"},
             "http_headers": {"X-Gateway": "g"},
+            "capabilities": {"remote_compaction": "v2"},
         }},
     }
 
 
-def test_without_an_endpoint_only_the_features_are_written(codex, monkeypatch):
+def test_without_an_endpoint_no_model_provider_is_written(codex, monkeypatch):
     monkeypatch.delenv("LITELLM_BASE_URL", raising=False)
 
     async def exercise():
@@ -111,7 +114,7 @@ def test_without_an_endpoint_only_the_features_are_written(codex, monkeypatch):
     asyncio.run(exercise())
 
     config = tomllib.loads((Path(os.environ["CODEX_HOME"]) / "config.toml").read_text())
-    assert config == {"features": {"multi_agent_v2": True}}
+    assert config == {"features": {"multi_agent_v2": True}, "tools": {"update_plan": {"enabled": True}}}
 
 
 def test_turns_of_different_roles_share_one_config_and_each_cli_gets_its_own_role(codex, monkeypatch):
@@ -146,13 +149,15 @@ def test_turns_of_different_roles_share_one_config_and_each_cli_gets_its_own_rol
     assert first == second == third
     assert first["env4821"] == {
         "command": "mcp-remote",
-        "args": ["https://gw/mcp", "--allow-http", "--header", "X-Tenant: t", "--header", "AgentEnv-Role: ${AGENTENV_ROLE}"],
+        "args": ["https://gw/mcp", "--allow-http", "--enable-proxy", "--header", "X-Tenant: t", "--header",
+                 "AgentEnv-Role: ${AGENTENV_ROLE}"],
         "env": {"AGENTENV_ROLE": ""},
-        "env_vars": ["NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE"],
+        "env_vars": ["NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "HTTP_PROXY", "HTTPS_PROXY",
+                     "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"],
         "startup_timeout_sec": 60,
         "required": True,
     }
-    assert (first["audited"]["args"][2:], first["audited"]["env"]) == (
+    assert (first["audited"]["args"][3:], first["audited"]["env"]) == (
         ["--header", "AgentEnv-Role: ${AGENTENV_ROLE}"], {"AGENTENV_ROLE": "auditor"})
     assert first["peer_agents"]["args"][0] == "http://127.0.0.1:8000/ext/peer-agents/mcp"
     servers = ("env4821", "audited", "peer_agents")
@@ -160,6 +165,87 @@ def test_turns_of_different_roles_share_one_config_and_each_cli_gets_its_own_rol
     assert judge == {f'mcp_servers.{name}.env.AGENTENV_ROLE="judge"' for name in servers}
     assert none == set()
 
+
+
+def test_peer_tools_false_turns_the_peer_agents_server_off_for_its_run(codex, monkeypatch):
+    """peer_tools False: the turn's CLI run gets an override that turns the SDK's peer_agents server off, and its role
+    overrides and MCP urls lack it; config.toml keeps the entry, which concurrent turns share. The default keeps it."""
+    codex_home = Path(os.environ["CODEX_HOME"])
+    monkeypatch.setenv("A2A_PORT", "8000")
+    turns = []
+
+    async def fake_run_codex(**kwargs):
+        turns.append((set(_servers(codex_home)), set(kwargs["config_overrides"]), kwargs["mcp_urls"]))
+        return codex_bridge.CodexResult(response="ok", tool_call_count=0, session_id="t")
+
+    monkeypatch.setattr(a2a_server, "run_codex", fake_run_codex)
+
+    async def exercise():
+        async with codex.app.router.lifespan_context(codex.app), codex.client() as client:
+            await client.post("/ext/mcp-config", json={"url": "https://gw/mcp", "name": "env4821"})
+            await client.post("/ext/agent-config", json={"role": "solver"})
+            await codex.send(client, "one")
+            await client.post("/ext/agent-config", json={"role": "solver", "peer_tools": False})
+            await codex.send(client, "two")
+
+    asyncio.run(exercise())
+
+    (on_servers, on_overrides, on_urls), (off_servers, off_overrides, off_urls) = turns
+    assert on_servers == {"env4821", "peer_agents"}
+    assert on_overrides == {f'mcp_servers.{name}.env.AGENTENV_ROLE="solver"' for name in ("env4821", "peer_agents")}
+    assert set(on_urls) == {"https://gw/mcp", "http://127.0.0.1:8000/ext/peer-agents/mcp"}
+    assert off_servers == {"env4821", "peer_agents"}
+    assert off_overrides == {'mcp_servers.env4821.env.AGENTENV_ROLE="solver"', "mcp_servers.peer_agents.enabled=false"}
+    assert off_urls == ["https://gw/mcp"]
+
+
+OVERLAP_WAIT_SECONDS = 5
+
+
+def test_peer_tools_false_holds_when_a_turn_that_keeps_peer_agents_overlaps(codex, monkeypatch):
+    """A turn that turns peer_agents off stays off when a turn of another context that keeps it writes config.toml while
+    the first waits to start its CLI: the off is that run's own override, and the file holds the entry it names."""
+    codex_home = Path(os.environ["CODEX_HOME"])
+    monkeypatch.setenv("A2A_PORT", "8000")
+    held, release, both_ran = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reads = 0
+
+    async def held_catalog(builtin_tools, timeout_s=0):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            held.set()
+            await release.wait()
+        return []
+
+    runs = []
+
+    async def fake_run_codex(**kwargs):
+        runs.append((set(_servers(codex_home)), set(kwargs["config_overrides"])))
+        if len(runs) == 2:
+            both_ran.set()
+        return codex_bridge.CodexResult(response="ok", tool_call_count=0, session_id="t")
+
+    monkeypatch.setattr(a2a_server.codex_config, "catalog_overrides", held_catalog)
+    monkeypatch.setattr(a2a_server, "run_codex", fake_run_codex)
+
+    async def exercise():
+        async with codex.app.router.lifespan_context(codex.app), codex.client() as client:
+            await client.post("/ext/mcp-config", json={"url": "https://gw/mcp", "name": "env4821"})
+            await client.post("/ext/agent-config", json={"role": "solver", "peer_tools": False})
+            await codex.send(client, "off", "context-off", blocking=False)
+            await asyncio.wait_for(held.wait(), OVERLAP_WAIT_SECONDS)
+            await client.post("/ext/agent-config", json={"role": "solver", "peer_tools": True})
+            await codex.send(client, "on", "context-on")
+            release.set()
+            await asyncio.wait_for(both_ran.wait(), OVERLAP_WAIT_SECONDS)
+
+    asyncio.run(exercise())
+
+    (on_servers, on_overrides), (off_servers, off_overrides) = runs
+    assert on_servers == off_servers == {"env4821", "peer_agents"}
+    assert "mcp_servers.peer_agents.enabled=false" not in on_overrides
+    assert "mcp_servers.peer_agents.enabled=false" in off_overrides
 
 def test_config_toml_is_rewritten_for_a_new_server_alone_and_never_in_place(codex, monkeypatch):
     config = Path(os.environ["CODEX_HOME"]) / "config.toml"
@@ -271,3 +357,17 @@ def test_triggers_register_decide_and_state(codex):
     decided = _call(codex, "POST", "/ext/triggers/decide", {"turn": 1, "solver_message": "x"}).json()
     assert (decided["parts"], decided["done"], decided["fired"]) == ([{"kind": "text", "text": "hi"}], False, ["hello"])
     assert _call(codex, "GET", "/ext/triggers").json()["firing_log"]
+
+
+@pytest.mark.parametrize("base", ["https://llm.example.com/v1", "https://llm.example.com/v1/"])
+def test_an_endpoint_ending_in_v1_gets_litellms_openai_route_once(codex, monkeypatch, base):
+    monkeypatch.setenv("LITELLM_BASE_URL", base)
+
+    async def exercise():
+        async with codex.app.router.lifespan_context(codex.app):
+            pass
+
+    asyncio.run(exercise())
+
+    config = tomllib.loads((Path(os.environ["CODEX_HOME"]) / "config.toml").read_text())
+    assert config["model_providers"]["litellm"]["base_url"] == "https://llm.example.com/openai/v1"

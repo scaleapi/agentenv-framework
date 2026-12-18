@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from agent_env.config.model import ModelConfig
+from agent_env.config.model import ModelConfig, resolve_model
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps import prompt_agent
 from agent_env.task_step.task_steps.deploy_agent import DeployAgentTaskStep
@@ -71,6 +71,25 @@ class TestDeployAgentRef:
         assert _deploy_step()._resolve_agent_ref(ctx) == ("stored-agent", 7)
 
 
+class TestDeployAgentModelEndpoint:
+    def test_the_steps_own_url_without_overrides(self):
+        assert _deploy_step(litellm_base_url="http://stored")._model_endpoint(_ctx()) == {
+            "LITELLM_BASE_URL": "http://stored"}
+
+    def test_the_run_wide_endpoint_applies(self):
+        ctx = _ctx(run_overrides={"litellm_base_url": "http://run", "litellm_api_key": "sk-run"})
+        assert _deploy_step(litellm_base_url="http://stored")._model_endpoint(ctx) == {
+            "LITELLM_API_KEY": "sk-run", "LITELLM_BASE_URL": "http://run"}
+
+    def test_the_steps_override_wins_and_another_steps_is_ignored(self):
+        ctx = _ctx({"deploy-solver": {"litellm_base_url": "http://trainer", "litellm_api_key": "session"},
+                    "deploy-judge": {"litellm_base_url": "http://elsewhere"}},
+                   {"litellm_base_url": "http://run", "litellm_api_key": "sk-run"})
+        assert _deploy_step()._model_endpoint(ctx) == {"LITELLM_API_KEY": "session", "LITELLM_BASE_URL": "http://trainer"}
+        assert _deploy_step(id="deploy-judge")._model_endpoint(ctx) == {
+            "LITELLM_API_KEY": "sk-run", "LITELLM_BASE_URL": "http://elsewhere"}
+
+
 class TestPromptModelAndEffort:
     def test_stored_values_without_overrides(self):
         assert _prompt_step()._resolve_model_and_effort(_ctx()) == ("stored-model", "stored-effort")
@@ -100,7 +119,7 @@ class TestUserSimModel:
     def config(self, monkeypatch):
         roles = ModelConfig(default="config-default", roles={})
         monkeypatch.setattr(prompt_agent, "get_config", lambda: type("C", (), {
-            "get_model_for_role": staticmethod(roles.model_for_role)})())
+            "resolve_model": staticmethod(lambda role, **layers: resolve_model(role, config=roles, **layers))})())
         return roles
 
     def test_stored_value_without_overrides(self):

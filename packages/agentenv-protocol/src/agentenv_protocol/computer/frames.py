@@ -11,22 +11,22 @@ from datetime import datetime, timezone
 from PIL import Image as PILImage
 
 from .errors import Internal, StaleFrame
-from .operations import Display, Image
-from .results import DisplayData, FrameData
+from .operations import Display, Image, PageState
+from .results import DialogData, DisplayData, FileChooserData, FrameData, PageData
 
 KEEP = 64
 #: The JPEG quality a screenshot answers with when it names none.
 JPEG_QUALITY = 85
 
 
-@dataclass(frozen=True)
+@dataclass
 class Frame:
     """A capture, or a crop of one: ``origin`` is where this frame's pixels start in the root capture, and the root
-    capture's ``root_size`` image covers the whole ``display``. The pixels are kept as the PNG every screenshot
-    answers with, a tenth or less of them raw, and decoded only to crop or to answer in JPEG."""
+    capture's ``root_size`` image covers the whole ``display``. Only the newest frame keeps raw pixels; each format is
+    encoded once, when first asked for, and a driver's own encoded bytes are sent as they came."""
 
     id: str
-    png: bytes = field(repr=False)
+    raw: PILImage.Image | None = field(repr=False)
     size: tuple[int, int]
     display: Display
     origin: tuple[int, int]
@@ -34,6 +34,9 @@ class Frame:
     parent_id: str | None
     captured_at: datetime
     inputs: tuple = field(repr=False)
+    #: The page it shows, on a computer whose screen is a website browser's active tab.
+    page: PageState | None = None
+    encoded: dict = field(default_factory=dict, repr=False)
 
     @property
     def width(self) -> int:
@@ -44,8 +47,18 @@ class Frame:
         return self.size[1]
 
     @property
+    def png(self) -> bytes:
+        """The frame as PNG, encoded the first time it's asked for."""
+        if "png" not in self.encoded:
+            self.encoded["png"] = _png(self.image)
+        return self.encoded["png"]
+
+    @property
     def image(self) -> PILImage.Image:
-        image = PILImage.open(io.BytesIO(self.png))
+        if self.raw is not None:
+            return self.raw
+        data = self.encoded.get("png") or next(iter(self.encoded.values()))
+        image = PILImage.open(io.BytesIO(data))
         image.load()
         return image
 
@@ -70,16 +83,37 @@ class Frame:
             height=self.height,
             display=DisplayData(width=self.display.width, height=self.display.height, scale=self.display.scale),
             parent_frame_id=self.parent_id,
-            captured_at=self.captured_at.isoformat().replace("+00:00", "Z"),
+            page=_page_data(self.page),
         )
+
+    def note(self) -> str:
+        """What a summary adds for the page it shows: its title and URL, and an open dialog or file chooser."""
+        if self.page is None:
+            return ""
+        page = self.page
+        note = f' on "{page.title}" ({page.url})'
+        if page.dialog is not None:
+            note += f'; a {page.dialog.type} dialog is open: "{page.dialog.message}"'
+        if page.file_chooser is not None:
+            note += f"; a file chooser is open, for {'files' if page.file_chooser.multiple else 'one file'}"
+        return note
 
     def encode(self, fmt: str = "png", quality: int | None = None) -> tuple[str, str]:
         """The frame as base64 and its MIME type."""
         if fmt != "jpeg":
             return base64.b64encode(self.png).decode("ascii"), "image/png"
-        buffer = io.BytesIO()
-        self.image.convert("RGB").save(buffer, format="JPEG", quality=quality or JPEG_QUALITY)
-        return base64.b64encode(buffer.getvalue()).decode("ascii"), "image/jpeg"
+        key = ("jpeg", quality)
+        if key not in self.encoded:
+            buffer = io.BytesIO()
+            self.image.convert("RGB").save(buffer, format="JPEG", quality=quality or JPEG_QUALITY)
+            self.encoded[key] = buffer.getvalue()
+        return base64.b64encode(self.encoded[key]).decode("ascii"), "image/jpeg"
+
+    def drop_raw(self) -> None:
+        """Keep only the encoded bytes, a tenth or less of raw pixels, with a lossless PNG among them."""
+        if self.raw is not None:
+            self.png
+        self.raw = None
 
 
 class FrameStore:
@@ -92,10 +126,11 @@ class FrameStore:
         self._latest: dict[str, str] = {}
 
     def add(self, image: PILImage.Image, display: Display, inputs: tuple, *, identity: str,
-            parent: Frame | None = None, origin: tuple[int, int] = (0, 0)) -> Frame:
+            parent: Frame | None = None, origin: tuple[int, int] = (0, 0), page: PageState | None = None,
+            encoded: dict | None = None) -> Frame:
         frame = Frame(
             id=f"f{self._next}",
-            png=_png(image),
+            raw=None if encoded else image,
             size=image.size,
             display=parent.display if parent is not None else display,
             origin=(parent.origin[0] + origin[0], parent.origin[1] + origin[1]) if parent is not None else (0, 0),
@@ -103,8 +138,13 @@ class FrameStore:
             parent_id=parent.id if parent is not None else None,
             captured_at=parent.captured_at if parent is not None else datetime.now(timezone.utc),
             inputs=parent.inputs if parent is not None else inputs,
+            page=parent.page if parent is not None else page,
+            encoded=dict(encoded or {}),
         )
         self._next += 1
+        if self._frames:
+            next(reversed(self._frames.values())).drop_raw()
+
         self._frames[frame.id] = frame
         while len(self._frames) > self._keep:
             self._frames.popitem(last=False)
@@ -133,13 +173,13 @@ class FrameStore:
 
 
 def to_pil(capture: object, display: Display) -> PILImage.Image:
-    """A capture as a Pillow image, checked to be the display at native resolution."""
+    """A capture as a Pillow image, an encoded one opened but not decoded, checked to be the display at native
+    resolution."""
     if isinstance(capture, PILImage.Image):
         image = capture
     elif isinstance(capture, Image):
         if capture.mode in ("png", "jpeg"):
             image = PILImage.open(io.BytesIO(capture.data))
-            image.load()
         elif capture.mode in ("BGRA", "BGRX"):
             image = PILImage.frombytes("RGB", (capture.width, capture.height), capture.data, "raw", "BGRX")
         else:
@@ -153,9 +193,19 @@ def to_pil(capture: object, display: Display) -> PILImage.Image:
     return image
 
 
+def _page_data(page: PageState | None) -> PageData | None:
+    if page is None:
+        return None
+    dialog, chooser = page.dialog, page.file_chooser
+    return PageData(tab=page.tab, url=page.url, title=page.title,
+                    dialog=DialogData(type=dialog.type, message=dialog.message, default_text=dialog.default_text)
+                    if dialog is not None else None,
+                    file_chooser=FileChooserData(multiple=chooser.multiple) if chooser is not None else None)
+
+
 def _png(image: PILImage.Image) -> bytes:
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
+    image.save(buffer, format="PNG", compress_level=1)
     return buffer.getvalue()
 
 

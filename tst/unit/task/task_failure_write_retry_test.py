@@ -27,7 +27,8 @@ from agent_env.config import set_document_store
 
 
 class _FlakyDocStore:
-    """Raises on the first ``fail_times`` ``update`` calls, then succeeds."""
+    """Raises on the first ``fail_times`` writes, an ``update`` or a compare-and-swap's ``update_one_and_get``, then
+    succeeds."""
     def ensure_index(self, *a, **k):   # a DocumentStore has one; this double stands in for it
         pass
 
@@ -36,10 +37,20 @@ class _FlakyDocStore:
         self.fail_times = fail_times
         self.calls = 0
 
-    def update(self, collection, filt, spec):
+    def _write(self):
         self.calls += 1
         if self.calls <= self.fail_times:
             raise RuntimeError("transient mongo error")
+
+    def update(self, collection, filt, spec):
+        self._write()
+
+    def find_one(self, collection, filt):
+        return {"instance_id": "inst-1", "rev": 0, "status": "running"}
+
+    def update_one_and_get(self, collection, filt, spec):
+        self._write()
+        return {}
 
 
 def _store_with(doc_store) -> TaskInstanceStore:
@@ -199,10 +210,21 @@ def test_record_task_cancelled_retries_until_write_succeeds(monkeypatch):
     flaky = _FlakyDocStore(fail_times=2)
     set_task_instance_store(_store_with(flaky))
     try:
-        record_task_cancelled("inst-1", "cancelled by SIGTERM", "2026-09-29 18:00 UTC")
+        taken = record_task_cancelled("inst-1", "cancelled by SIGTERM", "2026-09-29 18:00 UTC")
     finally:
         set_task_instance_store(None)
-    assert flaky.calls == 3
+    assert (flaky.calls, taken) == (3, True)
+
+
+def test_record_task_cancelled_says_when_the_store_never_took_it(monkeypatch):
+    monkeypatch.setattr(store_mod, "_FAILURE_WRITE_BACKOFF_SECONDS", 0)
+    down = _FlakyDocStore(fail_times=100)
+    set_task_instance_store(_store_with(down))
+    try:
+        taken = record_task_cancelled("inst-1", "cancelled by SIGTERM", "2026-09-29 18:00 UTC")
+    finally:
+        set_task_instance_store(None)
+    assert (down.calls, taken) == (store_mod._FAILURE_WRITE_MAX_ATTEMPTS, False)
 
 
 def test_registering_a_given_instance_id_raises_when_the_store_fails(monkeypatch):

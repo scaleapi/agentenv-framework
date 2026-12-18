@@ -17,11 +17,12 @@ from agent_env.config.errors import ConfigError
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Where the document came from, and what it said."""
+    """Where the document came from, how it was found (``loader.discover_config``), and what it said."""
 
     path: Optional[Path]
     _document: Mapping[str, Any]
     error: Optional[Exception] = None
+    found_by: str = loader.FOUND_BY_NONE
 
     def section(self, *names: str) -> Mapping[str, Any]:
         """The table at ``names`` as a copy; ``{}`` when absent, an error when mis-shaped.
@@ -58,24 +59,24 @@ class Snapshot:
             )
 
 
-def _parse(path: Optional[Path]) -> Snapshot:
+def _parse(path: Optional[Path], found_by: str = loader.FOUND_BY_NONE) -> Snapshot:
     """A parse error rides on the snapshot so the path stays reportable — `config show` needs
     to name the file most when the file is the broken thing."""
     if path is None:
-        return Snapshot(path=None, _document={})
+        return Snapshot(path=None, _document={}, found_by=found_by)
     try:
         # A strict read, with no existence check in front of it: discovery returned this
         # path a moment ago, so a missing file is a race and must be loud. Checking first
         # and reading second would only narrow the window, which is not the same as closing
         # it — the open is the check.
-        return Snapshot(path=path, _document=loader.read_config_file(path))
+        return Snapshot(path=path, _document=loader.read_config_file(path), found_by=found_by)
     except FileNotFoundError:
-        return Snapshot(path=path, _document={}, error=ConfigError(
+        return Snapshot(path=path, _document={}, found_by=found_by, error=ConfigError(
             f"config.toml at {path} vanished between discovery and read"))
     except (ConfigError, OSError) as e:
-        return Snapshot(path=path, _document={}, error=e)
+        return Snapshot(path=path, _document={}, found_by=found_by, error=e)
 
 
 def resolve() -> Snapshot:
     """Discover and parse, with no caching — the Config holds the result."""
-    return _parse(loader.discover_config_path())
+    return _parse(*loader.discover_config())

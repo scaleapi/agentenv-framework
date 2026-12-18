@@ -14,6 +14,7 @@ from mcp.client.streamable_http import streamable_http_client
 from agent_env.env.env import DeployedEnv
 from agent_env.env.gateway.constants import WELL_KNOWN_PATH
 from agent_env.plugins import _registration
+from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.providers.sandbox_providers.sandbox import Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
 
@@ -72,9 +73,16 @@ class _SandboxEnvironmentProvider(EnvironmentProvider):
 
     record_class: ClassVar[type[DeployedEnv]] = DeployedEnv  # the class its records load back as
 
+    _stack_layout: StackLayout = DEFAULT_STACK_LAYOUT
+
     def __init__(self):
         self._container_sandboxes: list[Sandbox] = []
         self._environment_sandboxes: dict[str, Sandbox] = {}
+
+    @property
+    def stack_layout(self) -> StackLayout:
+        """Where the stack this provider deployed lives in its sandbox; the default until a deploy lays out a slot."""
+        return self._stack_layout
 
     def environment_sandbox(self, environment_name: str) -> Sandbox | None:
         return self._environment_sandboxes.get(environment_name)
@@ -213,10 +221,11 @@ async def _tool_names(mcp_url: str) -> list[str]:
 
 def _builtin_env_providers() -> dict[str, type[_SandboxEnvironmentProvider]]:
     """The built-in providers, by type."""
+    from agent_env.providers.env_providers.env_computer_provider import EnvironmentComputerProvider
     from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
     from agent_env.providers.env_providers.env_server_provider import EnvironmentServerProvider
 
-    return {p.type: p for p in (EnvironmentGatewayProvider, EnvironmentServerProvider)}
+    return {p.type: p for p in (EnvironmentGatewayProvider, EnvironmentServerProvider, EnvironmentComputerProvider)}
 
 
 def _build_registry(source: Config | None = None) -> dict[str, type[EnvironmentProvider]]:

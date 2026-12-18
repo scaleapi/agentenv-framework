@@ -12,7 +12,7 @@ import types
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin, get_type_hints
 
-from agent_env.task_step.context import PromptResponse, TaskStepContext, _is_redacted, _strip_redacted_keys
+from agent_env.task_step.context import PromptResponse, TaskStepContext, _is_redacted, strip_redacted_keys
 
 if TYPE_CHECKING:
     from agent_env.store.document_store import UpdateSpec
@@ -180,14 +180,14 @@ def _diff_dict(
     - Scalars differ → `$set`.
 
     Redacted keys (`_REDACTED_KEYS`) are skipped at every level; redacted
-    descendants of emitted subtrees are stripped via `_strip_redacted_keys`.
+    descendants of emitted subtrees are stripped via `strip_redacted_keys`.
 
     If immediate keys on either side are unmappable to Mongo paths
     (contain ``.`` or start with ``$``), emit a wholesale ``$set`` of the
     whole dict at ``path`` instead of recursing.
     """
     if _has_unmappable_keys(pre) or _has_unmappable_keys(post):
-        ops.sets[path] = _strip_redacted_keys(post)
+        ops.sets[path] = strip_redacted_keys(post)
         return
 
     for k in pre.keys() - post.keys():
@@ -204,9 +204,9 @@ def _diff_dict(
                 _diff_dict(sub_path, {}, post_v, ops)
             elif isinstance(post_v, list):
                 if post_v:
-                    ops.add_to_sets[sub_path] = [_strip_redacted_keys(x) for x in post_v]
+                    ops.add_to_sets[sub_path] = [strip_redacted_keys(x) for x in post_v]
             else:
-                ops.sets[sub_path] = _strip_redacted_keys(post_v)
+                ops.sets[sub_path] = strip_redacted_keys(post_v)
             continue
         pre_v = pre[k]
         if isinstance(pre_v, dict) and isinstance(post_v, dict):
@@ -216,11 +216,11 @@ def _diff_dict(
                 # A re-append is a no-op on the write, so the journaled diff must be one too.
                 tail = [x for x in post_v[len(pre_v):] if x not in pre_v]
                 if tail:
-                    ops.add_to_sets[sub_path] = [_strip_redacted_keys(x) for x in tail]
+                    ops.add_to_sets[sub_path] = [strip_redacted_keys(x) for x in tail]
             elif pre_v != post_v:
-                ops.sets[sub_path] = _strip_redacted_keys(post_v)
+                ops.sets[sub_path] = strip_redacted_keys(post_v)
         elif pre_v != post_v:
-            ops.sets[sub_path] = _strip_redacted_keys(post_v)
+            ops.sets[sub_path] = strip_redacted_keys(post_v)
 
 
 def _is_prefix(pre: list[Any], post: list[Any]) -> bool:

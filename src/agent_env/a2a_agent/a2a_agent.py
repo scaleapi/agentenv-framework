@@ -10,11 +10,15 @@ import shlex
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
-from agentenv_protocol.a2a_agent import STANDARD_EXTENSIONS
+from agentenv_protocol import client as protocol_v1
+from agentenv_protocol.a2a_agent import SNAPSHOT_STATE_PARAM, STANDARD_EXTENSIONS
+from agentenv_protocol.types import CONTROL_TOKEN_ENV
 
 from agent_env.config import get_config
-from agent_env.config.model import MODEL_HEADERS_ENV
-from agent_env.entity.refs import EntityRef
+from agent_env.config.errors import ConfigError
+from agent_env.config.model import MODEL_HEADERS_ENV, no_key_for
+from agent_env.entity.pins import note_read, pinned_version
+from agent_env.entity.refs import EntityKind, EntityRef
 from agent_env.plugins._bundles import installed_aliases
 from agent_env.store.base import NotFoundError
 from agent_env.providers.sandbox_providers.sandbox import (
@@ -32,7 +36,14 @@ from agent_env.a2a_agent.object_transfer import (
 )
 from agent_env.a2a_agent.staging import transfer_store
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
-from agent_env.providers.sandbox_providers.local_sandbox import LOCAL_TRUST_ENV, local_grant_trust, start_trusting
+from agent_env.providers.sandbox_providers.deployed import deployed_on
+from agent_env.providers.sandbox_providers.images import note_image, of_artifact
+from agent_env.providers.sandbox_providers.local_docker.provider import (
+    LOCAL_TRUST_ENV,
+    local_grant_trust,
+    remove_local_work_dir,
+    start_trusting,
+)
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
     Accepts,
@@ -41,6 +52,7 @@ from agent_env.providers.sandbox_providers.sandbox_provider import (
     all_sandbox_url_rewrites,
 )
 from agent_env.attribution import Attribution
+from agent_env.env.envs.computer.utils.boot import control_token as new_control_token
 
 if TYPE_CHECKING:
     from agent_env.a2a_agent.store import A2AAgentQuery, A2AAgentStore
@@ -68,6 +80,9 @@ _DIND_PORT = 2375
 # Metadata an agent whose commands its player runs sets False: it is given no model endpoint, key or headers, whatever
 # a deploy passes, and none of the object store's shared credentials.
 TAKES_CREDENTIALS = "takes_credentials"
+# How an agent sent to a URL other than the configured endpoint is given that URL's key.
+AGENT_KEY_HOW = ("LITELLM_API_KEY in the step's env_vars or the agent's default_env_vars, or litellm_api_key in the "
+                 "run's overrides or the step's step_params")
 MODEL_CREDENTIALS_ENV = ("LITELLM_API_KEY", "LITELLM_BASE_URL", MODEL_HEADERS_ENV)
 
 
@@ -89,6 +104,42 @@ def _holds(store: A2AAgentStore, agent_id: str) -> bool:
     return True
 
 
+# How long a cancelled deploy or close still waits for its sandbox's creation or teardown before giving up on it.
+CANCELLED_WAIT_SECONDS = 120.0
+# The creations and teardowns a cancelled deploy or close gave up waiting for, held until they finish: the event loop
+# keeps only weak references to tasks.
+_LATE: set[asyncio.Future] = set()
+
+
+def _keep(task: asyncio.Future) -> asyncio.Future:
+    _LATE.add(task)
+    task.add_done_callback(_LATE.discard)
+    return task
+
+
+def _end_late(creating: asyncio.Future) -> None:
+    """Tear down the sandbox a creation a cancelled deploy gave up waiting for made, once it made one."""
+    if not creating.cancelled() and creating.exception() is None:
+        _keep(asyncio.ensure_future(A2AAgent._end(creating.result())))
+
+
+async def _through_cancels(task: asyncio.Future, *, cancelled: bool = False) -> bool:
+    """Wait for ``task`` to finish even as the caller is cancelled, as often as it is, but no longer than
+    ``CANCELLED_WAIT_SECONDS`` after the first cancel, so a hung creation or teardown can't make the caller uncancellable;
+    whether it was cancelled. ``cancelled``: it already was, so the wait is bounded from now. ``task`` goes on either
+    way."""
+    loop = asyncio.get_running_loop()
+    deadline: float | None = loop.time() + CANCELLED_WAIT_SECONDS if cancelled else None
+    while not task.done():
+        if deadline is not None and loop.time() >= deadline:
+            break
+        try:
+            await asyncio.wait([task], timeout=None if deadline is None else deadline - loop.time())
+        except asyncio.CancelledError:
+            deadline = deadline if deadline is not None else loop.time() + CANCELLED_WAIT_SECONDS
+    return deadline is not None
+
+
 @dataclass
 class DeployedA2AAgent:
     agent_id: str
@@ -101,6 +152,8 @@ class DeployedA2AAgent:
     created_at_utc: str | None = None
     expires_at_utc: str | None = None
     network_policy: dict | None = None
+    # The token the agent's extension routes take: agent-env holds it and gives no other agent.
+    control_token: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "DeployedA2AAgent":
@@ -115,7 +168,12 @@ class DeployedA2AAgent:
             created_at_utc=data.get("created_at_utc"),
             expires_at_utc=data.get("expires_at_utc"),
             network_policy=data.get("network_policy"),
+            control_token=data.get("control_token"),
         )
+
+    @property
+    def control_headers(self) -> dict[str, str]:
+        return protocol_v1.control_token_headers(self.control_token)
 
 
 @dataclass(frozen=True)
@@ -135,6 +193,7 @@ class A2AAgent:
     }
 
     EXT_MCP_CONFIG: ClassVar[str] = "urn:agentenv:mcp-config/v1"
+    EXT_CDP_CONFIG: ClassVar[str] = "urn:agentenv:cdp-config/v1"
     EXT_SKILL_CONFIG: ClassVar[str] = "urn:agentenv:skill-config/v1"
     EXT_TRAJECTORY: ClassVar[str] = "urn:agentenv:trajectory/v1"
     EXT_AGENT_CONFIG: ClassVar[str] = "urn:agentenv:agent-config/v1"
@@ -167,6 +226,13 @@ class A2AAgent:
         return None
 
     @staticmethod
+    def keeps_snapshot_state(card: dict) -> bool:
+        """Whether the agent's SDK keeps its own state, its atif/1 copy's turn counts, in each snapshot beside the
+        agent's objects, as its card's snapshot extension says: an SDK from before it refuses the object."""
+        snapshot = A2AAgent.find_extension(card, A2AAgent.EXT_SNAPSHOT) or {}
+        return SNAPSHOT_STATE_PARAM in (snapshot.get("params") or {})
+
+    @staticmethod
     def extension_method(card: dict, uri: str, method: str) -> dict | None:
         """Return an advertised extension method, or ``None`` if absent."""
         return A2AAgent.operation(A2AAgent.find_extension(card, uri), method)[0]
@@ -192,6 +258,28 @@ class A2AAgent:
         if spec is not None and spec.path != definition.endpoint:
             return method, spec.path
         return method, config.get("endpoint") or (spec.path if spec else None)
+
+    @staticmethod
+    def tool_settings(card: dict) -> dict:
+        """The agent's own-tool selection, peer-tools and web-tools settings as deploy_agent stamped them on its card
+        (``builtin_tools``, ``peer_tools``, ``web_tools``); only the ones set. Sent again with each conversation's
+        config, so an agent that restarted since its deploy doesn't get its tools back."""
+        return {k: card[k] for k in ("builtin_tools", "peer_tools", "web_tools") if card.get(k) is not None}
+
+    @staticmethod
+    def nullable_config_fields(card: dict) -> frozenset[str]:
+        """The agent-config fields whose schema on the card takes null, the unset value of such a field: a step that
+        leaves one unset sends null, so a value an earlier step set doesn't stay set on the agent."""
+        ext = A2AAgent.find_extension(card, A2AAgent.EXT_AGENT_CONFIG) or {}
+        request = (ext.get("params") or {}).get("methods", {}).get("set", {}).get("request", {})
+        properties = (request.get("schema") or {}).get("properties") or {}
+        return frozenset(name for name, schema in properties.items() if A2AAgent._takes_null(schema))
+
+    @staticmethod
+    def _takes_null(schema: dict) -> bool:
+        kind = schema.get("type")
+        return (kind == "null" or (isinstance(kind, list) and "null" in kind)
+                or any(isinstance(option, dict) and A2AAgent._takes_null(option) for option in schema.get("anyOf") or ()))
 
     @staticmethod
     def negotiate_agent_config(card: dict, desired: dict) -> Optional[NegotiatedAgentConfig]:
@@ -260,6 +348,7 @@ class A2AAgent:
             operation=f"skill add ({name})",
             timeout=TRANSFER_TIMEOUT_SECONDS,
             store=store,
+            headers=deployed.control_headers,
         )
 
     @staticmethod
@@ -305,7 +394,7 @@ class A2AAgent:
 
         if isinstance(sandbox, VmSandbox):
             await sandbox.exec_script(
-                f"docker exec -u 0 {shlex.quote(container or sandbox.container_name)} chmod +x {entrypoint_path}")
+                f"docker exec -u 0 {shlex.quote(container or sandbox.container_name)} chmod +x {shlex.quote(entrypoint_path)}")
         else:
             await sandbox.exec("chmod", "+x", entrypoint_path)
 
@@ -443,11 +532,13 @@ class A2AAgent:
     def get(cls, id: str, version: Optional[int] = None) -> A2AAgent:
         """The agent ``id`` names: the store's agent of that id, else the agent an installed bundle gives the alias
         ``id``, which the store holds once a run of a bundle has used it. An alias takes no version, and a version the
-        store's agent of that id lacks is missing. Raises NotFoundError."""
+        store's agent of that id lacks is missing. With no ``version``, the run's pin for ``id`` stands for it
+        (``agent_env.entity.pins``). Raises NotFoundError."""
         from .store import get_a2a_agent_store
-        store = get_a2a_agent_store()
+        store, asked = get_a2a_agent_store(), version
+        version = pinned_version(EntityKind.AGENT, id, version)
         try:
-            return store.get(id, version)
+            agent = store.get(id, version)
         except NotFoundError:
             if not isinstance(id, str) or id.startswith("@") or "/" in id:  # neither an alias nor close to one
                 raise
@@ -464,11 +555,16 @@ class A2AAgent:
             if version is not None:
                 raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with "
                                     f"{named.declared_by}, so it has no fixed version; drop the pin") from None
+        else:
+            note_read(EntityKind.AGENT, id, asked, agent)
+            return agent
         try:
-            return store.get(named.target_id)
+            agent = store.get(named.target_id)
         except NotFoundError:
             raise NotFoundError(f"{id!r} is an alias of {named.target_id}, which comes with {named.declared_by} and "
                                 "isn't in the store yet: an `agent-env run` of a bundle that uses it writes it") from None
+        note_read(EntityKind.AGENT, id, asked, agent, alias=True)
+        return agent
 
     @classmethod
     def put(cls, **kwargs) -> A2AAgent:
@@ -511,7 +607,11 @@ class A2AAgent:
         network_policy: NetworkPolicy | None = None,
         *,
         attribution: Optional[Attribution] = None,
+        credentials: bool = True,
     ) -> DeployedA2AAgent:
+        """Deploy the agent on a sandbox of its own, or on ``sandbox``. ``credentials`` False gives it no model
+        endpoint, key or headers and no shared store credentials, whatever its metadata or env say, as a conversion
+        through its adapter needs (``offline``)."""
         from agent_env.providers.sandbox_providers.sandbox_provider import (
             build_sandbox_provider,
             get_agent_sandbox_provider,
@@ -525,11 +625,14 @@ class A2AAgent:
         provider = None if sandbox is not None else (
             build_sandbox_provider(sandbox_type) if sandbox_type else get_agent_sandbox_provider()
         )
-        resolved_env = self._with_model_credentials(env_vars or {}, config)
+        resolved_env = self._with_model_credentials(env_vars or {}, config, credentials=credentials)
         if "LITELLM_BASE_URL" in resolved_env:
             resolved_env["LITELLM_BASE_URL"] = (provider or sandbox).url_from_sandbox(resolved_env["LITELLM_BASE_URL"])
 
-        merged_env = await asyncio.to_thread(self._build_merged_env, resolved_env, a2a_port)
+        merged_env = await asyncio.to_thread(self._build_merged_env, resolved_env, a2a_port, credentials=credentials)
+        # Last, so no caller's env var stands in for it: the agent's extension routes take it from here on.
+        control_token = new_control_token()
+        merged_env[CONTROL_TOKEN_ENV] = control_token
         image = self.docker_image_artifact
         image_name = image.image_name
         if provider is None:
@@ -545,12 +648,26 @@ class A2AAgent:
             if provider is not None:
                 logger.info(f"Provisioning sandbox for A2A agent '{self.id}' via {type(provider).__name__}...")
                 await provider.prepare_image(self.docker_image_artifact, attribution=attribution)
-                self._sandbox = await provider.create_sandbox(
+                creating = asyncio.ensure_future(provider.create_sandbox(
                     image_name=image_name, port=a2a_port, env=merged_env,
                     cpu=cpu, memory=memory, disk_size_gb=disk_size_gb, timeout=ttl_seconds,
                     attribution=attribution,
                     network_policy=network_policy,
-                )
+                ))
+                try:
+                    self._sandbox = await asyncio.shield(creating)
+                except asyncio.CancelledError:
+                    # A container whose start is in flight outlives a cancel that doesn't wait for it, and its
+                    # sandbox's teardown can't find it yet: wait for it, so the close below ends what it made.
+                    await _through_cancels(creating, cancelled=True)
+                    if not creating.done():
+                        logger.warning(f"Agent {self.id!r}'s sandbox was still being created "
+                                       f"{CANCELLED_WAIT_SECONDS:g}s after the deploy was cancelled; it's torn down "
+                                       "once it's made, unless this process ends first")
+                        _keep(creating).add_done_callback(_end_late)
+                    elif not creating.cancelled() and creating.exception() is None:
+                        self._sandbox = creating.result()
+                    raise
                 self._owns_sandbox = True
                 logger.info(f"Sandbox created: {self._sandbox.sandbox_id} (mode={self._sandbox.mode})")
                 if problem := provider.sandbox_problem(self._sandbox, image):
@@ -583,16 +700,21 @@ class A2AAgent:
 
             logger.info("Waiting for agent card...")
             agent_card = await self._wait_for_agent_card(a2a_url)
+            # Before its instance is saved, so a cancel during the lookup closes the sandbox and saves nothing.
+            await note_image(self._sandbox, "agent", of_artifact(image))
 
             deployed = DeployedA2AAgent(
                 agent_id=self.id, agent_version=self.version,
                 a2a_url=a2a_url, sandbox_id=self._sandbox.sandbox_id,
                 agent_card=agent_card, sandbox_type=self._sandbox.type,
                 network_policy=self._sandbox.network_policy.to_dict() if self._sandbox.network_policy else None,
+                control_token=control_token,
             )
             from agent_env.a2a_agent.store import get_a2a_agent_instance_store
             deployed = get_a2a_agent_instance_store().create_instance(deployed, ttl_seconds)
             logger.info(f"A2A agent '{self.id}' deployed at {a2a_url} (instance={deployed.instance_id})")
+            if self._owns_sandbox:
+                deployed_on("agent", self.id, self._sandbox.sandbox_id, self._sandbox.type)
             return deployed
         except BaseException:  # a cancelled deploy closes its sandbox too
             await self.close()
@@ -606,13 +728,32 @@ class A2AAgent:
             return f"{how}: {problem}"
         return None
 
-    def _with_model_credentials(self, env_vars: dict[str, str], config) -> dict[str, str]:
-        """``env_vars`` with the model endpoint, key and headers each taken from config when neither they nor
-        ``default_env_vars`` set it; for an agent that takes no credentials, with none of them, whatever set them."""
+    def model_base_url(self, env_vars: dict[str, str], config) -> Optional[str]:
+        """The model endpoint a deploy with ``env_vars`` gives this agent, by ``_with_model_credentials``'s rule:
+        theirs, else its ``default_env_vars``', else the configured one; None for an agent that takes no credentials,
+        which gets none, or with no endpoint configured."""
         if not self.metadata.get(TAKES_CREDENTIALS, True):
+            return None
+        for given in (env_vars, self.default_env_vars):
+            if "LITELLM_BASE_URL" in given:
+                return given["LITELLM_BASE_URL"]
+        try:
+            return config.get_litellm_base_url()
+        except ConfigError:
+            return None
+
+    def _with_model_credentials(self, env_vars: dict[str, str], config, *, credentials: bool = True) -> dict[str, str]:
+        """``env_vars`` with the model endpoint, key and headers each taken from config when neither they nor
+        ``default_env_vars`` set it; for an agent that takes no credentials, with none of them, whatever set them. The
+        configured key goes only with the configured endpoint: an agent sent elsewhere with no key of its own is
+        refused before anything starts."""
+        if not credentials or not self.metadata.get(TAKES_CREDENTIALS, True):
             return {name: value for name, value in env_vars.items() if name not in MODEL_CREDENTIALS_ENV}
         resolved_env = dict(env_vars)
         if "LITELLM_API_KEY" not in resolved_env and "LITELLM_API_KEY" not in self.default_env_vars:
+            url = resolved_env.get("LITELLM_BASE_URL") or self.default_env_vars.get("LITELLM_BASE_URL")
+            if url and not config.is_model_endpoint(url):
+                raise ConfigError(f"Agent {self.id!r}: {no_key_for(url, AGENT_KEY_HOW)}")
             resolved_env["LITELLM_API_KEY"] = config.get_litellm_api_key()
         if "LITELLM_BASE_URL" not in resolved_env and "LITELLM_BASE_URL" not in self.default_env_vars:
             resolved_env["LITELLM_BASE_URL"] = config.get_litellm_base_url()
@@ -623,12 +764,16 @@ class A2AAgent:
                 resolved_env[MODEL_HEADERS_ENV] = json.dumps(headers)
         return resolved_env
 
-    def _build_merged_env(self, resolved_env: dict[str, str], a2a_port: int) -> dict[str, str]:
+    def _build_merged_env(self, resolved_env: dict[str, str], a2a_port: int, *,
+                          credentials: bool = True) -> dict[str, str]:
         merged_env = dict(self.default_env_vars)
         merged_env.update(resolved_env)
         merged_env["A2A_PORT"] = str(a2a_port)
+        if not credentials:
+            # The agent's own defaults may name a model endpoint too.
+            merged_env = {name: value for name, value in merged_env.items() if name not in MODEL_CREDENTIALS_ENV}
         shared = get_config().get_object_store().shared_credentials_env()
-        if self.metadata.get(TAKES_CREDENTIALS, True) and shared.keys().isdisjoint(merged_env):
+        if credentials and self.metadata.get(TAKES_CREDENTIALS, True) and shared.keys().isdisjoint(merged_env):
             merged_env.update(shared)
 
         merged_env.update(all_sandbox_container_env())
@@ -638,12 +783,37 @@ class A2AAgent:
         return merged_env
 
     async def close(self) -> None:
-        if self._sandbox is not None and self._owns_sandbox:
-            try:
-                await self._sandbox.terminate()
-            except Exception as e:
-                logger.warning(f"Error terminating sandbox: {e}")
+        """Terminate the sandbox this agent deployed itself on, and remove its work folder when it ran on this machine:
+        no run's teardown records it. A sandbox that won't terminate keeps its folder, so its teardown can be retried.
+        A close that is cancelled finishes tearing down first, however often it's cancelled, for up to
+        ``CANCELLED_WAIT_SECONDS``, and is cancelled after: a teardown stopped halfway would leave the sandbox running
+        with nothing left to end it."""
+        sandbox = self._sandbox
         self._sandbox = None
+        if sandbox is None or not self._owns_sandbox:
+            return
+        ending = asyncio.ensure_future(self._end(sandbox))
+        if await _through_cancels(ending):
+            if not ending.done():
+                logger.warning(f"Sandbox {sandbox.sandbox_id} ({sandbox.type}) was still being torn down "
+                               f"{CANCELLED_WAIT_SECONDS:g}s after its close was cancelled; the teardown goes on, "
+                               "unless this process ends first")
+                _keep(ending)
+            raise asyncio.CancelledError
+        ending.result()
+
+    @staticmethod
+    async def _end(sandbox: "Sandbox") -> None:
+        try:
+            await sandbox.terminate()
+        except Exception as e:
+            logger.warning(f"Error terminating sandbox: {e}")
+            return
+        if sandbox.ON_THIS_MACHINE:
+            try:
+                await asyncio.to_thread(remove_local_work_dir, sandbox.sandbox_id)
+            except OSError as e:
+                logger.warning(f"Sandbox {sandbox.sandbox_id}'s work folder was not removed: {e}")
 
     async def _run_container(self, image_name: str, a2a_port: int, merged_env: dict[str, str], enable_docker: bool = False) -> None:
         # On a local VM sandbox the container runs on this host, so it is given the local CA as the provider's are.
@@ -661,7 +831,7 @@ class A2AAgent:
         env_flags = []
         for key, value in agent_env.items():
             escaped_value = value.replace("'", "'\\''")
-            env_flags.append(f"-e {key}='{escaped_value}'")
+            env_flags.append(f"-e {shlex.quote(key)}='{escaped_value}'")
         env_str = " \\\n    ".join(env_flags)
         publish = " ".join(
             f"-p {spec}" for spec in port_bindings(self._sandbox.host_ips, self._sandbox.host_port(a2a_port), a2a_port)
@@ -670,11 +840,11 @@ class A2AAgent:
         run_script = f"""#!/bin/bash
 set -e
 {setup_script}docker {"run -d" if trust_dir is None else "create"} \\
-    --name {self._sandbox.container_name} \\
+    --name {shlex.quote(self._sandbox.container_name)} \\
     --label {shlex.quote(f"{SANDBOX_LABEL}={self._sandbox.sandbox_id}")} \\
     {publish} \\
     {network_flag}{env_str} \\
-    {image_name} > /dev/null
+    {shlex.quote(image_name)} > /dev/null
 {"sleep 2" if trust_dir is None else ""}
 """
         await self._sandbox.exec_script(run_script)

@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generic, Optional, TypeVar, Union
 
 from agent_env.store.base import ConcurrentModificationError
-from agent_env.store.ids import is_local_id
+from agent_env.store.ids import local_namespace
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +99,26 @@ class Filter:
 
 # --- Sort ------------------------------------------------------------------
 
+
+
+_expected_versions: ContextVar[Mapping[str, int]] = ContextVar("agent_env_expected_versions", default={})
+
+
+@contextmanager
+def expecting_version(entity_id: str, version: int) -> Iterator[None]:
+    """Inside the block, a put of ``entity_id`` that names no version writes exactly ``version``, which must be the
+    id's next, as one that names it does: a write that loses a race to another raises ConcurrentModificationError
+    rather than land on the version after the other's."""
+    token = _expected_versions.set({**_expected_versions.get(), entity_id: version})
+    try:
+        yield
+    finally:
+        _expected_versions.reset(token)
+
+
+def expected_version(entity_id: str) -> Optional[int]:
+    """The version ``expecting_version`` holds a put of ``entity_id`` to, or None."""
+    return _expected_versions.get().get(entity_id)
 
 @dataclass(frozen=True)
 class SortKey:
@@ -381,7 +404,8 @@ class DocumentStore(ABC):
 
     def check_id(self, entity_id: str) -> None:
         """Raise ValueError unless an entity with ``entity_id`` may be written here. No store takes an id
-        opening with the reserved ``@`` but the ``@local`` namespace's own, which takes only ``@local`` ids."""
+        opening with the reserved ``@`` but a local namespace's own, ``@local``'s or ``@hf``'s, which takes only its
+        own ids."""
         reject_reserved_id(entity_id)
 
 
@@ -390,15 +414,15 @@ RESERVED_ID_PREFIX = "@"
 
 def reject_reserved_id(entity_id: object) -> None:
     """Refuse an id claiming the ``@`` prefix, which opens a registry-qualified
-    ``@namespace/id``. Only the ``@local`` namespace's store holds such ids, its own.
+    ``@namespace/id``. Only a local namespace's store, ``@local``'s or ``@hf``'s, holds such ids, its own.
 
     Reserved while agent-env is still private: once third parties have created ids, taking
     the prefix back stops being free.
     """
-    if isinstance(entity_id, str) and is_local_id(entity_id):
+    if isinstance(entity_id, str) and (namespace := local_namespace(entity_id)) is not None:
         raise ValueError(
-            f"id {entity_id!r} is an @local id, which only the @local namespace's store holds; "
-            "the agent-env CLI writes @local ids there"
+            f"id {entity_id!r} is an @{namespace} id, which only the @{namespace} namespace's store holds; "
+            f"the agent-env CLI writes @{namespace} ids there"
         )
     if isinstance(entity_id, str) and entity_id.startswith(RESERVED_ID_PREFIX):
         raise ValueError(
@@ -465,9 +489,10 @@ class VersionedEntityStore(Generic[T]):
         if not isinstance(doc.get("id"), str):
             raise ValueError(f"an entity in {self._collection!r} needs a string id, got {doc.get('id')!r}")
         self._doc_store.check_id(doc["id"])
-        if doc.get("version"):
-            self.insert_next(doc, doc["version"])
-            return doc["version"]
+        version = doc.get("version") or expected_version(doc["id"])
+        if version:
+            self.insert_next(doc, version)
+            return version
         last_error: Optional[DuplicateKeyError] = None
         for _ in range(max_retries):
             version = self.next_version(doc["id"])
