@@ -411,11 +411,14 @@ class Gateway:
         @self._mcp.custom_route("/triggers/state", methods=["GET"])
         async def triggers_state(request: Request) -> Response:
             names = {key: self._environment_name(key) for key in self.rest_proxy_urls}
+            # Read before the servers are asked: a server that drops a release its own clock reading has reached
+            # then never lists one this reading has passed.
+            now = self._clock.now()
             activity = await self._server_activity.read(
                 [(names[key], url) for key, url in self.rest_proxy_urls.items()],
                 {names[key]: headers for key in names if (headers := self._child_control_headers(key))})
             state = self._deferred.in_state(self._trigger_engine.state())
-            return self._json_response(activity_in_state(state, activity, self._clock.now()), 200)
+            return self._json_response(activity_in_state(state, activity, now), 200)
 
         @self._mcp.custom_route("/triggers/usage", methods=["GET"])
         async def triggers_usage(request: Request) -> Response:
