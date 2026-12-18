@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import json
 import math
 import logging
@@ -258,15 +259,19 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         return sandbox_provider.CONTAINER_ACCEPTS
 
     @classmethod
-    def sandbox_problem(cls, sandbox_provider: SandboxProvider, *, websites: bool) -> str | None:
+    def sandbox_problem(cls, sandbox_provider: SandboxProvider, *, websites: bool, segments: bool = False) -> str | None:
         """Why a deploy, with ``websites`` or without, can't run on ``sandbox_provider``, or None when it can: in
-        containers, it needs their private network, and serves no websites."""
+        containers, it needs their private network, serves no websites, and keeps no ``segments`` an env's topology
+        sets."""
         if cls.in_vm(sandbox_provider):
             return None
         if not sandbox_provider.PRIVATE_NETWORK:
             return "creates no VM, and can't put the gateway's containers on a private network"
         if websites:
             return "runs the gateway in containers, and they can't serve websites"
+        if segments:
+            return ("runs each of the gateway's containers on a sandbox of its own, so it doesn't support the segments "
+                    "the env's topology sets; deploy on a VM sandbox instead")
         return None
 
     def __init__(self):
@@ -742,6 +747,10 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         if problems := (_compose_name_problems(topology.mcp_servers, topology.website_configs)
                         or _segment_problems(topology)):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
+        segments = not env_topology.is_default(topology.segments)
+        if segments and (problem := self.sandbox_problem(sandbox_provider, websites=bool(topology.website_configs),
+                                                         segments=True)):
+            raise ValueError(f"Can't deploy a gateway on {type(sandbox_provider).__name__}, which {problem}")
         state_instance = await acquire_state_for_deploy(
             env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id, env_state_instance_id=env_state_instance_id,
         )
@@ -1626,18 +1635,17 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             if state_instance is not None
             else LocalPostgresStateProvider()
         )
+        if not env_topology.is_default(topology) and (problem := _store_segment_problem(self._state_provider)):
+            raise ValueError(f"Can't deploy a gateway: {problem}")
         deploy_kwargs = {"attribution": dict(attribution or {})}
         if not self.in_vm(sandbox_provider):
-            if problem := self.sandbox_problem(sandbox_provider, websites=bool(website_configs)):
+            if problem := self.sandbox_problem(sandbox_provider, websites=bool(website_configs),
+                                               segments=not env_topology.is_default(topology)):
                 raise ValueError(f"Can't deploy a gateway on {type(sandbox_provider).__name__}, which {problem}")
             if existing_sandbox is not None:
                 raise ValueError("existing_sandbox is only supported for VM-mode providers")
             if sidecars:
                 raise NotImplementedError("sidecars are only supported for VM-mode gateway deploys")
-            if not env_topology.is_default(topology):
-                raise ValueError(f"Can't deploy a gateway on {type(sandbox_provider).__name__}, which runs each of "
-                                 "its containers on a sandbox of its own, so it doesn't support the segments the env's "
-                                 "topology sets. Deploy on a VM sandbox instead")
             if website_browser is not _THE_RUNS and website_browser is not None:
                 mcp_servers, mcp_server_images = _with_browser(mcp_servers, mcp_server_images, website_browser)
             return await self._deploy_via_containers(
@@ -1827,6 +1835,15 @@ def _gateway_topology(env: Env) -> _GatewayTopology:
         segments=env.topology if is_multi else None,
         browser_on_own_sandbox=by_name,
     )
+
+
+def _store_segment_problem(state_provider: "DatabaseStateProvider") -> str | None:
+    """Why ``state_provider`` can't place its containers as an env's segments say: its ``render_compose_containers``
+    predates ``networks``."""
+    if "networks" in inspect.signature(state_provider.render_compose_containers).parameters:
+        return None
+    return (f"its state store {type(state_provider).__name__} takes no networks in render_compose_containers, so it "
+            "can't place its containers in the segments the env's topology sets")
 
 
 def _segment_problems(topology: _GatewayTopology) -> list[str]:
