@@ -173,6 +173,7 @@ from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, recorded_instructions, user_sim_model
+from agent_env.task_step.task_steps.always_on_prompts import kept_chars, kept_parts, turn_text
 from agent_env.task_step.task_steps.notification_delivery import delivered_parts, label_time, take_due
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
@@ -306,11 +307,6 @@ KEPT_NESTING_LEVELS = 6
 # read is flagged (looks_like_assistant).
 ASSISTANT_LIKE_MESSAGE_CHARS = 1200
 BULKY_EVENT_FIELDS = ("input", "raw", "first_answer", "read", "parts_text", "changes")
-# What the prompt response keeps of each wake's parts (source_agent_per_turn_prompt_parts): each text part cut to
-# TURN_TEXT_CHARS, and past TURN_TEXT_TOTAL_CHARS in all, a note for the rest; every wake's full text is in the stored
-# timeline (its wake event's parts_text).
-TURN_TEXT_CHARS = 4000
-TURN_TEXT_TOTAL_CHARS = 400_000
 
 
 # ==================================================================================================================
@@ -1562,13 +1558,13 @@ class _Run:
         await self._read_changes("before_turn")
 
         def record() -> None:
-            self.per_turn_parts.append(self._kept_parts(parts))
+            self.per_turn_parts.append(kept_parts(parts, kept_chars(self.per_turn_parts)))
 
         # The files a wake carries (the opening's), by name and address; their descriptions are the user sim's.
         files = [{"name": file_name(p), "uri": (p.get("file") or {}).get("uri")}
                  for p in parts if p.get("kind") == "file"]
         self.log("wake", n=self.wakes, virtual_time=_iso(sent_at), woke_by=woke_by, notifications=notifications or [],
-                 last=last, parts_text="\n".join(p.get("text", "") for p in parts if p.get("kind") == "text"),
+                 last=last, **turn_text(parts),
                  **({"files": files} if files else {}),
                  **({"cut_off_notice": {"wake": told["wake"], "limit": told["limit"]}} if told else {}),
                  **({"failed_turn_notice": {"wake": failed["wake"], "turn": failed["turn"]}} if failed else {}))
@@ -1665,25 +1661,6 @@ class _Run:
                 event["trajectory_url"] = self.per_turn_trajectory_urls[event["turn"]]
                 event["trajectory_format"] = self.per_turn_trajectories[event["turn"]]["format"]
 
-    def _kept_parts(self, parts: list[dict]) -> list[dict]:
-        """What the prompt response keeps of one wake's parts: TURN_TEXT_CHARS of each text, until
-        TURN_TEXT_TOTAL_CHARS in all; then a note. Other parts (files, data) as they are."""
-        kept, used = [], sum(len(p.get("text") or "") for turn in self.per_turn_parts for p in turn or [])
-        for part in parts:
-            if part.get("kind") != "text":
-                kept.append(part)
-                continue
-            text = part.get("text") or ""
-            room = min(TURN_TEXT_CHARS, TURN_TEXT_TOTAL_CHARS - used)
-            if room <= 0:
-                kept.append({"kind": "text", "text": "(cut: the run's stored timeline has this wake's full text)"})
-                break
-            if len(text) > room:
-                part = {**part, "text": text[:room] + "… (cut)"}
-            used += len(part["text"])
-            kept.append(part)
-        return kept
-
     async def _nudge(self, closing: str) -> None:
         """The wake ended with closing text and neither message_user nor stay_quiet, so give the agent one more short
         turn with ``nudge_text``; record what the closing text was and what it did after."""
@@ -1694,7 +1671,7 @@ class _Run:
         msg_id = uuid.uuid4().hex
 
         def record() -> None:
-            self.per_turn_parts.append(self._kept_parts(parts))
+            self.per_turn_parts.append(kept_parts(parts, kept_chars(self.per_turn_parts)))
 
         t = time.time()
         try:
@@ -1705,7 +1682,7 @@ class _Run:
             if ended is None:
                 state = self._no_answer(e, "nudge")
                 self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
-                         state=state, outcome=state, real_seconds=round(time.time() - t, 1),
+                         state=state, outcome=state, real_seconds=round(time.time() - t, 1), **turn_text(parts),
                          **({"stop": "unconfirmed"} if step.continue_after_wake_limit else {}))
                 return
             turn, stopped = self._stopped_turn(ended, f"agent nudge turn timed out after {step.timeout_seconds}s: {e}")
@@ -1722,7 +1699,7 @@ class _Run:
         self.log("nudge", n=self.nudges, wake=self.wakes, virtual_time=_iso(sent_at), closing_text=closing,
                  state=str(state), outcome=outcome, messages_to_user=len(messages), stay_quiet_calls=len(quiet),
                  plain_reply_after=plain, tool_calls=term.tool_call_count, real_seconds=round(time.time() - t, 1),
-                 trajectory_url=traj, **which, **({"cut_off": cut_off} if cut_off else {}))
+                 trajectory_url=traj, **which, **turn_text(parts), **({"cut_off": cut_off} if cut_off else {}))
         self._sent(messages, after_nudge=True)
         if cut_off or _completed(state):
             self.failed_in_a_row = 0

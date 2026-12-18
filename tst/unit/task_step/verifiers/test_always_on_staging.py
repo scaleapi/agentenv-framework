@@ -88,6 +88,17 @@ def test_each_turn_is_in_its_wake_by_url_and_a_nudge_in_its_wake(run):
     assert staged.record["formats"] == {"claude-code-stream-json": 1, "otel": 1, "gemini-stream-json": 1}
 
 
+def test_the_text_and_lengths_wake_and_nudge_events_keep_for_renormalize_change_nothing_a_judge_is_given(run):
+    timeline, turns = run
+    kept = copy.deepcopy(timeline)
+    for event in kept:
+        if event["event"] == "wake":
+            event["text_lengths"] = [len(event.get("parts_text") or "")]
+        elif event["event"] == "nudge":
+            event.update(parts_text="Your closing text was not delivered.", text_lengths=[36])
+    assert stage_run(kept, turns).files == stage_run(timeline, turns).files
+
+
 def test_a_missing_or_unreadable_trajectory_is_flagged_where_its_calls_would_be(run):
     timeline, turns = run
     staged = stage_run(timeline, turns)
