@@ -53,6 +53,7 @@ from agent_env.env.env import Env, gateway_url_of
 from agent_env.env.gateway.constants import CHANGES_PAGE_MAX, EXT_CLOCK_URI
 from agent_env.store import get_config
 from agent_env.store.ids import derive_id
+from agent_env.store.routing import running_task
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext, strip_redacted_keys
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.snapshot_env import (  # noqa: F401 - joined_changes re-exported
@@ -130,6 +131,14 @@ def registered_triggers(context: TaskStepContext) -> list[str]:
     return [name for name in TRIGGER_REGISTRATIONS if context.metadata.get(name)]
 
 
+def task_of(context: TaskStepContext) -> tuple[Optional[str], Optional[int]]:
+    """The id and version of the task the step runs in: the one ``Task.run`` is running, whoever started the run (the
+    CLI or a hub worker), else what the run's metadata names."""
+    if (running := running_task()) is not None:
+        return running
+    return context.metadata.get("task_id"), context.metadata.get("task_version")
+
+
 def run_prefix_key(instance_id: str, step_id: str) -> str:
     """The object key below which a run's checkpoints of a step are written."""
     return f"{get_config().get_artifact_key_prefix()}{_KEY_DIR}/instance_id={instance_id}/{step_id}/"
@@ -180,9 +189,9 @@ def latest_in(instance_id: str, step_id: Optional[str] = None) -> str:
 
 def resolve(reference: str) -> str:
     """The object url of the checkpoint ``reference`` names: a checkpoint.json url, or a prefix holding checkpoints
-    (the latest); a run's context JSON, or the output folder ``task run`` wrote it to, whose
-    ``metadata.conversation_checkpoints`` names it (else the run's instance id does); or a run instance id (its
-    latest)."""
+    (the latest); a run's context JSON, or the output folder ``task run`` wrote it to (refused when it holds several
+    runs'), whose ``metadata.conversation_checkpoints`` names it (else the run's instance id does); or a run instance
+    id (its latest)."""
     if "://" in reference:
         if reference.rstrip("/").endswith(CHECKPOINT_FILE):
             return reference
@@ -197,7 +206,10 @@ def resolve(reference: str) -> str:
             raise CheckpointNotFound(
                 f"{reference} holds no run context JSON (a run killed outright writes none): pass the run's "
                 "instance id, which its log prints as '(instance <id>)'")
-        path = contexts[-1]
+        if len(contexts) > 1:
+            raise CheckpointNotFound(f"{reference} holds the context JSONs of {len(contexts)} runs "
+                                     f"({', '.join(p.name for p in contexts)}): pass the one to resume")
+        path = contexts[0]
     if path.is_file():
         raw = json.loads(path.read_text())
         context = raw.get("context", raw)
@@ -1003,8 +1015,8 @@ class Checkpointer:
                 metadata = saved_metadata(self._context.metadata)
                 record = {
                     "format": FORMAT, "created_at_utc": now_utc(), "instance_id": self._instance,
-                    "attempt": self.attempt, "task_id": self._context.metadata.get("task_id"),
-                    "task_version": self._context.metadata.get("task_version"),
+                    "attempt": self.attempt, "task_id": task_of(self._context)[0],
+                    "task_version": task_of(self._context)[1],
                     "step_id": self._step_id, "prompt_id": self._prompt_id, "turn": turn, "segment": self._segment,
                     "models": self._models, "agent_model": self._context.agent_model, "pins": self.pins(),
                     "agents": {saved["agent_name"]: saved for saved in agents}, "envs": envs,

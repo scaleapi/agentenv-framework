@@ -25,12 +25,14 @@ from agent_env.env import legacy_protocol
 from agent_env.env.env import Env
 from agent_env.env.legacy_protocol import BackingServer
 from agent_env.store import get_config
+from agent_env.store.routing import task_running
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.task_step.task_steps import conversation_checkpoint as cp
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY
 from agent_env.task_step.task_steps import prompt_agent as prompt_agent_module
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.snapshot_utils.atif_copies import AtifCopies
+from agent_env.task_step.snapshot_utils.snapshot_series import SnapshotConfig, SnapshotSeries
 from agent_env.task_step.task_steps.snapshot_env import EnvSnapshotResult, SnapshotEnvTaskStep
 from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _CONFIG_CARD, PROMPT, _context, said
 from tst.unit.task_step.test_prompt_agent_user_side import AGENT, USER, Peers, pattern_judge, text  # noqa: F401
@@ -121,13 +123,13 @@ def _untarred(data: bytes) -> dict:
         return {info.name: tar.extractfile(info).read() for info in tar if info.isfile()}
 
 
-def _hooked_step(turns: int = 6, model: str | None = None) -> PromptAgentTaskStep:
+def _hooked_step(turns: int = 6, model: str | None = None, **kw) -> PromptAgentTaskStep:
     FileArtifact.put_bytes("counting-hook", description="counting", filename="hook.py",
                            content=textwrap.dedent(_COUNTING_HOOK).encode())
     return PromptAgentTaskStep(id="talk", version=None, prompt=PROMPT, prompt_id="talk-prompt", agent_name="solver",
                                user_agent_name="hannah", model=model,
                                poll_interval_seconds=0, max_conversation_turns=turns,
-                               post_turn_hooks=[{"file_artifact_id": "counting-hook"}])
+                               post_turn_hooks=[{"file_artifact_id": "counting-hook"}], **kw)
 
 
 def _checkpoint(ctx: TaskStepContext) -> dict:
@@ -138,6 +140,7 @@ async def _configurable_context(monkeypatch) -> TaskStepContext:
     """The run of ``_context`` with a solver whose card takes a model, so the step sends it the one it runs."""
     ctx = await _context(monkeypatch)
     ctx.deployed_agents[0] = DeployedAgent(agent_name="solver", api_url=AGENT, a2a_url=AGENT, a2a_card=_CONFIG_CARD)
+    ctx.metadata.update(task_id="t", task_version=3)
     return ctx
 
 
@@ -344,6 +347,65 @@ def test_records_and_state_that_differ_from_the_checkpoints_are_named():
 
 
 @pytest.mark.asyncio
+async def test_a_checkpoint_names_the_task_version_the_run_runs_and_a_resume_runs_only_that(monkeypatch):
+    global _PEERS
+    _PEERS = Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two"), _RATE_LIMITED],
+                                 USER: [said("reply", "make it shorter", "D1"), said("reply", "add the dates")]})
+    Sessions(monkeypatch)
+    dead = await _configurable_context(monkeypatch)
+    dead.metadata.pop("task_id"), dead.metadata.pop("task_version")   # as a hub run's: no task run wrote them
+    dead.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0}
+    with task_running("t", 4), pytest.raises(RuntimeError, match="A2A task failed"):
+        await _hooked_step(model="model-a").execute(dead)
+    record = _checkpoint(dead)
+    assert (record["task_id"], record["task_version"]) == ("t", 4)
+
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+    with task_running("t", 5), pytest.raises(StepContextError, match="written by task 't' v4, and this run is 't' v5"):
+        await _hooked_step(model="model-a").execute(ctx)
+    assert sessions.loaded == []
+    with pytest.raises(click.ClickException, match="names no task version"):
+        run_cli._checkpoint_to_resume(_stored_checkpoint(task_version=None), "t", None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_runs_snapshot_series_starts_only_once_its_restore_is_checked(monkeypatch):
+    events = []
+
+    async def finish(self, context):
+        events.append("series finish")
+
+    monkeypatch.setattr(SnapshotSeries, "finish", finish)
+    monkeypatch.setattr(SnapshotSeries, "raise_if_final_capture_missing", lambda self: None)
+    dead, _ = await _dead_run(monkeypatch)
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three"), text("ok")],
+                                                               USER: [said("done", "thanks")]})
+    real_load = cp.load_agent
+
+    async def load(agent, url, saved, context_id=None):
+        events.append(f"load {agent.agent_name}")
+        return await real_load(agent, url, saved, context_id)
+
+    monkeypatch.setattr(cp, "load_agent", load)
+    monkeypatch.setattr(SnapshotSeries, "start", lambda self, context: (events.append("series start"),
+                                                                         setattr(self, "started", True)))
+    events.clear()
+    await _hooked_step(model="model-a", snapshot_config=SnapshotConfig(interval_seconds=1)).execute(ctx)
+
+    # No tick can land on a half-restored agent: the series starts after both sessions are back and checked.
+    assert events == ["load solver", "load hannah", "series start", "series finish"]
+    assert "resume point" in ctx.metadata[cp.RESUMED_KEY]["talk"][-1]["snapshot_series"]
+
+    # A resume refused before its series started neither starts nor finishes one: there is no point to grade.
+    ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
+    sessions.after_load = lambda session: session["files"].update({"scratch.txt": b"x"})
+    events.clear()
+    with pytest.raises(StepContextError, match="restored session differs"):
+        await _hooked_step(model="model-a", snapshot_config=SnapshotConfig(interval_seconds=1)).execute(ctx)
+    assert "series start" not in events and "series finish" not in events
+
+
+@pytest.mark.asyncio
 async def test_a_resume_refuses_to_run_the_conversation_on_another_model(monkeypatch):
     dead, _ = await _dead_run(monkeypatch, model="model-a")
     ctx, sessions = await _resumed_context(monkeypatch, dead, {AGENT: [text("draft three")], USER: []})
@@ -469,7 +531,7 @@ async def test_a_failed_checkpoint_never_fails_the_conversation(monkeypatch):
 async def test_a_resume_of_another_step_or_past_the_last_turn_is_refused(monkeypatch):
     dead, _ = await _dead_run(monkeypatch)
     url = dead.metadata[cp.CHECKPOINTS_KEY]["talk"]["object_url"]
-    ctx = await _context(monkeypatch)
+    ctx = await _configurable_context(monkeypatch)
     ctx.metadata[cp.RESUME_KEY] = {"checkpoint_url": url, "step_id": "talk"}
     with pytest.raises(Exception, match="has 2 turns"):
         await _hooked_step(turns=2).execute(ctx)
@@ -553,6 +615,9 @@ def test_the_latest_checkpoint_is_the_latest_attempts_and_is_found_from_a_contex
     del context["metadata"][cp.CHECKPOINTS_KEY]
     (tmp_path / "task_1.json").write_text(json.dumps(context))
     assert cp.resolve(str(tmp_path)) == urls[(retry, 1)]
+    (tmp_path / "task_2.json").write_text(json.dumps(context))
+    with pytest.raises(cp.CheckpointNotFound, match=r"context JSONs of 2 runs \(task_1.json, task_2.json\)"):
+        cp.resolve(str(tmp_path))
     (tmp_path / "empty").mkdir()
     with pytest.raises(cp.CheckpointNotFound, match="instance id"):
         cp.resolve(str(tmp_path / "empty"))

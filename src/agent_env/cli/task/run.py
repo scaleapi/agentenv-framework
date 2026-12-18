@@ -573,7 +573,9 @@ def _checkpoint_to_resume(reference: str, task_id: str, task_version: int | None
     if record.get("task_id") and record["task_id"] != task_id:
         raise click.ClickException(f"the checkpoint is of task {record['task_id']!r}, not {task_id!r}")
     version = record.get("task_version")
-    if task_version is not None and version is not None and task_version != version:
+    if version is None:
+        raise click.ClickException(f"{url} names no task version, so a resume can't run the one it was written by")
+    if task_version is not None and task_version != version:
         raise click.ClickException(f"the checkpoint was written by version {version} of the task; a resume runs that "
                                    f"version, not {task_version}")
     solver = ((record.get("models") or {}).get("solver") or {}).get("model")
