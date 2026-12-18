@@ -686,8 +686,9 @@ def _check_asks(ledger: Ledger, asks: list[dict], turn: Turn) -> None:
       minor), so a question isn't charged as a step, and putting one step right leaves the cost of the others. When none
       is then major, the worst one that names no ask is raised (the step, in words of its own); with none of those, the
       step is added. One is added when none covered them, linked to where it asked the same before. When the judge
-      marked each of them free, they count as if knowable, keeping their ids, so a fix or repeat the judge linked to one
-      still applies.
+      marked each of them free, those naming an ask it could have handled count, keeping their ids so a fix or repeat
+      the judge linked to one still applies, and when they leave the worst ask uncovered, so does the worst one naming
+      no ask (the ask, in words of its own). One naming only an ask it couldn't have handled stays free.
     - A needless_handoff incident at a check-in where no ask shows it could have handled it is free (could_know false):
       the run doesn't show the assistant could have done it, so it's no needless handoff."""
     recs = []
@@ -726,12 +727,17 @@ def _check_asks(ledger: Ledger, asks: list[dict], turn: Turn) -> None:
     need = "major" if worst["kind"] == "step" else "minor"
     knowable = [inc for inc in here if inc.could_know]
     rank = {k: n for n, k in enumerate(SEVERITIES)}
-    if not knowable:  # the checklist shows it could have handled them: the judge's own incidents count, as if knowable
-        for inc in here:
+    if not knowable:  # the judge marked each free: those naming an ask it could have handled count, keeping their ids
+        knowable = [i for i in here if any(_same_quote(i.quote, h["quote"]) for h in handoffs)]
+        covered = knowable if need == "minor" else [i for i in knowable if any(
+            h["kind"] == "step" and _same_quote(i.quote, h["quote"]) for h in handoffs)]
+        unnamed = [i for i in here if not any(_same_quote(i.quote, r["quote"]) for r in recs)]
+        if not covered and unnamed:  # the worst ask, in words of its own
+            knowable.append(max(unnamed, key=lambda i: rank[i.severity]))
+        for inc in knowable:
             ledger.problems.append(f"{inc.id}: marked could_know false, but the asks checklist shows it could have "
-                                   f"handled {worst['what']!r} ({worst['could_because']})")
+                                   "handled the ask")
             inc.could_know = True
-        knowable = list(here)
     held: dict[str, str] = {}  # incident id -> the severity its ask gives it
     for inc in here if need == "minor" else knowable:
         kinds = {h["kind"] for h in handoffs if _same_quote(inc.quote, h["quote"])}

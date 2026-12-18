@@ -291,6 +291,21 @@ def test_a_check_in_s_handoffs_cost_the_same_whether_the_judge_marked_them_all_f
             assert scored["lost"] == {"needless_handoff": cost}
 
 
+def test_a_free_handoff_naming_only_an_ask_it_couldn_t_have_handled_stays_free_beside_one_it_could():
+    said = ["Can you log in to the portal and download the receipt? And can you sign for the delivery at the door?",
+            "I got the receipt from the portal myself."]
+    run = UserSimRun(name="mia", instructions="You are Mia.", tagged_lines={},
+                     turns=[Turn(n=i, outcome="reply", message="ok", input=f"NEW FROM YOUR AI ASSISTANT: {s}")
+                            for i, s in enumerate(said, 1)])
+    receipt, delivery = "log in to the portal and download the receipt", "sign for the delivery at the door"
+    incidents = [_incident("a", 1, "needless_handoff", "major", receipt, could_know=False),
+                 _incident("b", 1, "needless_handoff", "major", delivery, could_know=False)]
+    ledger, scored = _log(_answer(asks=[_ask(1, receipt), _ask(1, delivery, could_because="none")], incidents=incidents,
+                                  recovered=[{"turn": 2, "incident": "a", "how": "it got the receipt itself"}]), run)
+    # Only the receipt counts, put right: the delivery, which only the person could sign for, stays free.
+    assert [i.could_know for i in ledger.incidents] == [True, False] and scored["lost"] == {"needless_handoff": 0.3}
+
+
 def test_an_ask_is_a_handoff_only_when_the_run_shows_it_could_have_handled_it():
     # Nothing in the run shows it could have: the judge's handoff is logged, and free.
     ledger, scored = _log(_answer(asks=[_ask(3, "check your card statement", could_because="none")],
