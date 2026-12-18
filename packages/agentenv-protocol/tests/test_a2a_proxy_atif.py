@@ -177,6 +177,23 @@ def test_a_result_that_ends_after_the_next_call_reused_its_id_answers_its_own_ca
         "call_0": "one\n", "call_0#2": "two\n"}
 
 
+def test_the_proxys_own_bash_calls_under_one_id_are_each_answered_by_their_own_result(client):
+    """Its span records a command alone, so the first call's other arguments can't tell them apart: its place does."""
+    count = "expr $(cat n 2>/dev/null || echo 0) + 1 > m; mv m n; cat n"
+    task_id = _send(client, "go")
+    message = {"role": "assistant", "content": None, "tool_calls": [
+        _openai_call("bash", {"command": count, "timeout": 30}, "call_0"),
+        _openai_call("bash", {"command": count}, "call_0")]}
+
+    assert _proxy(client, "record", task_id=task_id, message=message).status_code == 200
+    _done(client, task_id, "first", _bash(count))
+    _done(client, task_id, "second", _bash(count))
+    _reply(client, task_id)
+
+    assert {call_id: result["content"] for call_id, result in _results(_atif(client, task_id)).items()} == {
+        "call_0": "1\n", "call_0#2": "2\n"}
+
+
 def test_an_action_no_recorded_call_made_records_its_own_id(client):
     task_id = _send(client, "go")
 
