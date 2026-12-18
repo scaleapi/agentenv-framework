@@ -2,9 +2,11 @@
 driver plays each scenario's turns through the proxy served here with atif/1 prescribed, as a trainer's driver does:
 each model call made through the LiteLLM proxy and recorded with its message, model and usage, each call the model made
 run as an action. For each turn it writes the atif/1 final read's turn context, the proxy's spans (the native final
-read) and the usage the turn reported. Then it rebuilds the conversation from the copy with ``ProxyAtif.from_atif`` and
-sends it back to the provider with one prompt more, which takes it only with every thinking block's signature as the
-model gave it; the same conversation with one signature changed must be refused.
+read) and the usage the turn reported. Then it rebuilds the conversation from the copy with ``ProxyAtif.from_atif``,
+through the results of the latest call that thought, and sends it back for the next call: through the scenario's own
+route, and through chat completions, whose provider takes it only with that thinking's signature as the model gave it
+(the gateway's messages route drops thinking unchecked), so the same conversation with the signature changed must be
+refused there.
 
 The scenarios: ``messages`` (two coding turns of one conversation through Anthropic's Messages API, with thinking),
 ``chat`` (a coding turn through the OpenAI chat API, its thinking the blocks LiteLLM gives), ``browser`` (Playwright
@@ -246,9 +248,9 @@ def record(name: str, scenario: dict[str, Any], model: Model, folder: Path) -> d
 
 
 def replayed(document: dict[str, Any], api: str) -> list[dict]:
-    """The copy's conversation through the results of its last call, rebuilt from the spans ``from_atif`` gives back,
-    in the shape ``api`` takes: where a provider asked to go on checks the signature of the thinking that made the
-    call, as a replay of a training turn sends it."""
+    """The copy's conversation through the results of the latest call that thought, rebuilt from the spans
+    ``from_atif`` gives back, in the shape ``api`` takes: a provider asked to go on from a call's results checks the
+    signature of that call's thinking, while it may drop the thinking of calls before it unchecked."""
     spans = ProxyAtif.from_atif(document).log
     results = {span["attributes"][CALL_ID]: _output(span) for span in spans
                if span["attributes"]["gen_ai.operation.name"] == "execute_tool"}
@@ -271,7 +273,7 @@ def replayed(document: dict[str, Any], api: str) -> list[dict]:
             elif uses:
                 messages.extend({"role": "tool", "tool_call_id": use["id"], "content": results.get(use["id"], "")}
                                 for use in uses)
-            if uses:
+            if uses and any(block.get("signature") or block.get("data") for block in blocks):
                 answered = len(messages)
         held = []
     return messages[:answered]
@@ -296,23 +298,23 @@ def _assistant(blocks: list[dict], api: str) -> dict:
 
 
 def check_replay(recorded: dict[str, Any], api: str, model: Model) -> list[str]:
-    """The copy's conversation sent back to go on from its last call's results, as it is and with the signature of
-    its latest thinking changed, which the provider must refuse: a model thinks as its turn starts, so that thinking
-    is the turn's, which the provider checks."""
-    messages = replayed(recorded["turns"][-1]["document"], api)
-    if not _signed(messages, api):
-        return [f"FAIL {recorded['scenario']}: the copy's conversation has no signed thinking to replay"]
+    """The copy's conversation sent back to go on from the results of its latest call that thought: through its own
+    route as it is, and through chat completions, whose provider checks the thinking's signature (the gateway's
+    messages route drops thinking unchecked), as it is and with that signature changed, which must be refused."""
+    document = recorded["turns"][-1]["document"]
     found = []
-    for tampered in (False, True):
-        sent = json.loads(json.dumps(messages))
+    for route, tampered in dict.fromkeys([(api, False), ("chat", False), ("chat", True)]):
+        sent = replayed(document, route)
+        if not _signed(sent, route):
+            return [f"FAIL {recorded['scenario']}: the copy's conversation has no signed thinking to replay"]
         if tampered:
-            block = _signed(sent, api)[-1]
+            block = _signed(sent, route)[-1]
             block["signature"] = block["signature"][:-12] + ("A" * 12 if block["signature"][-12:] != "A" * 12
                                                               else "B" * 12)
-        response = (model.messages(None, sent, recorded["tools"]) if api == "messages"
+        response = (model.messages(None, sent, recorded["tools"]) if route == "messages"
                     else model.chat(sent, recorded["tools"]))
         accepted, want = response.status_code == 200, not tampered
-        found.append(f"{'PASS' if accepted == want else 'FAIL'} {recorded['scenario']}: replay "
+        found.append(f"{'PASS' if accepted == want else 'FAIL'} {recorded['scenario']}: replay through {route} "
                      f"{'with a changed signature ' if tampered else ''}answered {response.status_code}"
                      f"{'' if accepted else ': ' + mask(response.text)[:200]}")
     return found
