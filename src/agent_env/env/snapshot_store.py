@@ -147,7 +147,7 @@ class EnvSnapshot:
 
         log("store_artifact", "Storing Docker image artifact...", 70)
         logger.info("Storing snapshot as DockerImageArtifact...")
-        image_tag = _snapshot_image_tag(env_id, universe_id, layout)
+        image_tag = _image_tag(env_id, universe_id)
         artifact = DockerImageArtifact.put_tar(
             id=derive_id(env_id, "env-snapshot"),
             description=(
@@ -177,12 +177,6 @@ class EnvSnapshot:
         return snapshot
 
 
-def _snapshot_image_tag(env_id: str, environment_universe_id: str, layout: StackLayout) -> str:
-    """The image a snapshot builds on the VM, named for the slot too so two slots snapshotting one env and universe don't collide."""
-    tag = _image_tag(env_id, environment_universe_id)
-    return f"{tag}-{layout.compose_project}" if layout.is_slot else tag
-
-
 async def _check_changelog_empty(sandbox, *, layout: StackLayout = DEFAULT_STACK_LAYOUT) -> bool:
     """Return True if the _changelog table is empty (no modifications since data load)."""
     from agent_env.env.envs.service_db import DB_NAME, DB_USER
@@ -202,9 +196,14 @@ async def _snapshot_servicedb(
 ) -> str:
     """Export pgdata from sandbox servicedb, build Docker image on sandbox, upload it to the object store.
 
-    Returns the object URL of the uploaded tar.gz.
+    Returns the object URL of the uploaded tar.gz. Refused for a slot of a shared box, where a build's RUN commands
+    may run outside gVisor and the walls between slots.
     """
     from agent_env.env.envs.service_db import DATABASE_SERVICE_NAME
+
+    if layout.is_slot:
+        raise NotImplementedError(f"Snapshot capture builds an image on the VM, which slot {layout.compose_project} "
+                                  "of a shared box may not")
 
     pgdata = layout.scratch_path("pgdata")
     build_dir = layout.scratch_path("snapshot-build")
@@ -220,7 +219,7 @@ async def _snapshot_servicedb(
     logger.info("Exporting pgdata from servicedb container...")
     await sandbox.exec_script(f"docker cp {container_id}:/var/lib/postgresql/data {pgdata}")
 
-    image_tag = _snapshot_image_tag(env_id, environment_universe_id, layout)
+    image_tag = _image_tag(env_id, environment_universe_id)
     log("snapshot_db", f"Building Docker image on sandbox: {image_tag}...", 50)
     logger.info(f"Building Docker image on sandbox: {image_tag}...")
     await sandbox.exec_script(

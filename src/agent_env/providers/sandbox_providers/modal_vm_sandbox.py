@@ -68,9 +68,11 @@ from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
     SHARED_BOX_DEFAULT_TIMEOUT_S,
+    SandboxNotFoundError,
     SandboxProvider,
 )
 from agent_env.providers.sandbox_providers.shared_box_walls import apply_walls_firewall
+from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize, check_box_caps, slot_limits_script
 
 if TYPE_CHECKING:
     from agent_env.providers.sandbox_providers.shared_box_selftest import ProbeResult
@@ -509,9 +511,8 @@ class ModalVmSandboxProvider(SandboxProvider):
     async def create_shared_box(
         self,
         box_id: str,
+        size: SharedBoxSize,
         *,
-        cpu: float = 0.5,
-        memory: int = 8192,
         timeout: int = SHARED_BOX_DEFAULT_TIMEOUT_S,
         exposed_ports: Optional[list[int]] = None,
         setup_for_gateway: bool = True,
@@ -519,8 +520,9 @@ class ModalVmSandboxProvider(SandboxProvider):
         network_policy: Optional[NetworkPolicy] = None,
     ) -> ModalVmSandbox:
         """A VM running Docker with every container under gVisor, tagged as shared box ``box_id`` at create, since a
-        later ``set_tags`` would replace its attribution tags. Set up for a gateway, it has the walls between its slots
-        too, and returns only once ``verify_walls`` has verified them; a box whose walls fail it is ended through
+        later ``set_tags`` would replace its attribution tags. It asks Modal for ``size``'s requests and may grow to its
+        limits. Set up for a gateway, it gives each slot its capped cgroup (``slot_limits``) and walls between its
+        slots, and returns only once ``verify_walls`` has verified them; a box whose caps or walls fail is ended through
         ``terminate_shared_box`` and its error raised. Its handle's terminate, and ``terminate_sandbox``, refuse to end
         it: only ``terminate_shared_box`` does. One set up for a gateway under a network policy that restricts egress is
         refused before it's created: the self-test pulls its probe image and the door's packages on the box, which an
@@ -530,12 +532,15 @@ class ModalVmSandboxProvider(SandboxProvider):
         if setup_for_gateway and network_policy is not None and network_policy.restricts_egress:
             raise ValueError(f"shared box {box_id} can't restrict egress ({network_policy.mode.value}): its walls' "
                              f"self-test needs the probe image's registry and PyPI")
-        box = await self._created(_KEEPALIVE_CMD, _SHARED_BOX_IMAGE, cpu=cpu, memory=memory, timeout=timeout,
-                                  ports=list(exposed_ports or []), attribution=attribution,
+        box = await self._created(_KEEPALIVE_CMD, _SHARED_BOX_IMAGE, cpu=size.cpu_request,
+                                  memory=size.memory_request_mb, limits=(size.cpu_limit, size.memory_limit_mb),
+                                  timeout=timeout, ports=list(exposed_ports or []), attribution=attribution,
                                   network_policy=network_policy, setup_for_gateway=setup_for_gateway,
                                   idle_timeout=self._idle_timeout, runtime="vm", shared_box_id=box_id)
         if setup_for_gateway:
             try:
+                await box.exec_script(slot_limits_script(size))
+                await check_box_caps(box, size)
                 await verify_walls(box)
             except BaseException:
                 try:
@@ -564,10 +569,11 @@ class ModalVmSandboxProvider(SandboxProvider):
     async def _created(self, command: tuple[str, ...], image: modal.Image, *, cpu: float, memory: int, timeout: int,
                        ports: list[int], attribution: Optional[Attribution], network_policy: Optional[NetworkPolicy],
                        setup_for_gateway: bool, idle_timeout: Optional[int], shared_box_id: Optional[str] = None,
-                       **create) -> ModalVmSandbox:
+                       limits: Optional[tuple[float, int]] = None, **create) -> ModalVmSandbox:
         """A sandbox of ``image`` running ``command``, in the configured region, its ports' tunnels up, ended once idle
         ``idle_timeout`` seconds when given, set up for a gateway when ``setup_for_gateway``, tagged as shared box
-        ``shared_box_id`` when given; one that fails before it's returned is terminated."""
+        ``shared_box_id`` when given; one that fails before it's returned is terminated. ``cpu`` and ``memory`` are
+        what it asks for; given ``limits``, its CPU and memory limits, it may grow from them up to those."""
         attribution = dict(attribution or {})
         app_tags = _attribution_tags({})
         sandbox_tags = _attribution_tags(attribution)
@@ -579,7 +585,7 @@ class ModalVmSandboxProvider(SandboxProvider):
         effective = self.effective_network_policy(network_policy)
         logger.info(
             f"Creating Modal VM sandbox (app={app_name}, tags={app_tags}, sandbox_tags={sandbox_tags}, ports={ports}, "
-            f"cpu={cpu}, memory={memory}MB, timeout={timeout}s, idle_timeout={idle_timeout}, region={self._region}, "
+            f"cpu={cpu}, memory={memory}MB, limits={limits}, timeout={timeout}s, idle_timeout={idle_timeout}, region={self._region}, "
             f"policy={effective.mode.value})"
         )
 
@@ -589,7 +595,9 @@ class ModalVmSandboxProvider(SandboxProvider):
         try:
             sb = await modal.Sandbox.create.aio(
                 *command,
-                app=app, image=image, cpu=cpu, memory=memory, timeout=timeout,
+                app=app, image=image, timeout=timeout,
+                cpu=cpu if limits is None else (cpu, limits[0]),
+                memory=memory if limits is None else (memory, limits[1]),
                 encrypted_ports=ports, client=client,
                 tags=sandbox_tags or None,
                 **({"region": self._region} if self._region else {}),
@@ -655,9 +663,14 @@ class ModalVmSandboxProvider(SandboxProvider):
     async def get_shared_box(self, sandbox_id: str, box_id: str) -> ModalVmSandbox:
         """The handle of shared box ``box_id``, the sandbox ``sandbox_id``, which knows from one read of its tags that it
         is that box and whether its walls are verified. One tagged as another box, or as none, raises SharedBoxMismatch;
-        tags that can't be read raise."""
-        sb = await modal.Sandbox.from_id.aio(sandbox_id, client=await self._get_client())
-        tags = await _read_tags(sb)
+        one that has exited, or that Modal no longer has, raises SandboxNotFoundError; tags that can't be read raise."""
+        try:
+            sb = await modal.Sandbox.from_id.aio(sandbox_id, client=await self._get_client())
+            tags = await _read_tags(sb)
+        except modal.exception.NotFoundError as e:
+            raise SandboxNotFoundError(f"shared box {box_id} (Modal sandbox {sandbox_id}) is gone") from e
+        if (exit_code := await sb.poll.aio()) is not None:
+            raise SandboxNotFoundError(f"shared box {box_id} (Modal sandbox {sandbox_id}) exited with {exit_code}")
         if tags.get(SHARED_BOX_TAG) != box_id:
             raise SharedBoxMismatch(sandbox_id, tags.get(SHARED_BOX_TAG), box_id)
         return ModalVmSandbox(sb, await _tunnel_urls(sb), shared_box_id=box_id, walls=tags.get(WALLS_TAG))

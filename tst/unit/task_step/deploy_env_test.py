@@ -7,14 +7,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent_env.env.env import DeployedGatewayEnv, Env
+from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
+from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot, SlotRefused
 from agent_env.store.base import NotFoundError
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
 
 
-def _deployed_env(metadata):
+def _deployed_env(metadata, env_id="art-1"):
     return DeployedGatewayEnv(
-        env_id="art-1",
+        env_id=env_id,
         env_version=2,
         gateway_url="http://gw",
         mcp_url="http://mcp",
@@ -634,6 +636,113 @@ async def test_a_step_params_env_version_the_store_lacks_fails_the_deploy():
         Env.get.side_effect = NotFoundError("Env art-1 v99 not found")
         await step.execute(_step_params_context({"t-1.deploy_env": {"env_version": 99}}))
     Env.get.assert_called_once_with("art-1", 99)
+
+
+# --- a deploy into a slot of a shared box ---
+
+_SLOT = SharedBoxSlot(sandbox_type="modal_vm", sandbox_id="sb-box", box_id="box-1", index=1, owner="booking-1")
+
+
+def _slot_multi_env(env_provider_type: str = "gateway", computers: bool = False):
+    from agent_env.env.envs.multi_env import MultiEnv
+
+    computer_envs = [MagicMock(environment_name="desktop")] if computers else None
+    return MultiEnv(id="office", version=1, mcp_server_envs=[_mcp_env("gateway")], env_provider_type=env_provider_type,
+                    computer_envs=computer_envs)
+
+
+class _PooledProvider(EnvironmentGatewayProvider):
+    type = "pooled_for_slot_test"
+
+
+def _slot_env(case: str):
+    if case == "gateway":
+        return _slot_multi_env()
+    if case == "pooled":
+        env = _slot_multi_env()
+        env._env_provider = _PooledProvider()
+        return env
+    if case == "computers":
+        return _slot_multi_env(computers=True)
+    return _mcp_env("gateway")
+
+
+def _slot_context(**overrides) -> TaskStepContext:
+    return TaskStepContext(metadata={"user_overrides": overrides} if overrides else {})
+
+
+_HONOURED_IN_A_SLOT = {"ttl_seconds": 600, "gateway_mode": "consistent", "cpu": 0.5, "memory_mb": 512,
+                       "env_state_type": "local_postgres"}
+
+
+@pytest.mark.parametrize("case, overrides, step, deployed, takes", [
+    ("gateway", {}, {}, False, True),
+    ("gateway", {"ttl_seconds": 900}, _HONOURED_IN_A_SLOT, False, True),
+    ("pooled", {}, {}, False, False),
+    ("computers", {}, {}, False, False),
+    ("not-multi", {}, {}, False, False),
+    ("gateway", {"env_state_instance_id": "st-1"}, {}, False, False),
+    ("gateway", {}, {}, True, False),
+    ("gateway", {}, {"sandbox_type": "modal_vm"}, False, False),
+    ("gateway", {"env_sandbox": "modal_vm"}, {}, False, False),
+    ("gateway", {}, {"disk_size_gb": 50}, False, False),
+], ids=["gateway", "honoured-settings", "pooled", "computers", "not-a-multi-env", "restores-state", "already-deployed",
+        "step-sandbox-type", "run-sandbox-type", "disk"])
+def test_takes_slot_only_for_a_fresh_plain_gateway_multi_env_a_slot_honours(case, overrides, step, deployed, takes):
+    context = _slot_context(**overrides)
+    if deployed:
+        context.deployed_envs.append(_deployed_env(None, env_id="office"))
+    with patch("agent_env.env.env.Env.get", return_value=_slot_env(case)), \
+            patch("agent_env.env.envs.multi_env.deploy_through_provider") as deploy:
+        assert DeployEnvTaskStep(id="d", version=None, env_id="office", **step).takes_slot(context) is takes
+    deploy.assert_not_called()
+
+
+def test_takes_slot_is_false_for_an_env_that_cannot_be_loaded():
+    with patch("agent_env.env.env.Env.get", side_effect=NotFoundError("gone")):
+        assert DeployEnvTaskStep(id="d", version=None, env_id="office").takes_slot(TaskStepContext()) is False
+
+
+@pytest.mark.asyncio
+async def test_a_slot_reaches_the_gateway_deploy_once_and_no_child_env_is_given_it():
+    env = _slot_multi_env()
+    with patch("agent_env.env.env.Env.get", return_value=env), patch(_UPDATE_TARGET), \
+            patch("agent_env.env.envs.multi_env.deploy_through_provider",
+                  AsyncMock(return_value=_deployed_env(None, env_id="office"))) as deploy:
+        await DeployEnvTaskStep(id="d", version=None, env_id="office").execute(TaskStepContext(), slot=_SLOT)
+    deploy.assert_awaited_once()
+    assert deploy.await_args.kwargs["slot"] is _SLOT
+    assert "children" not in deploy.await_args.kwargs
+
+
+@pytest.mark.parametrize("case, overrides, step, refusal", [
+    ("pooled", {}, {}, "which can't deploy into a slot of a shared box"),
+    ("computers", {}, {}, "has computers"),
+    ("not-multi", {}, {}, "mcp_server envs can't deploy into a slot"),
+    ("gateway", {"env_state_instance_id": "st-1"}, {}, "attaches to an existing env state instance"),
+    ("gateway", {}, {"sandbox_type": "modal_vm"}, "asks for sandbox type 'modal_vm'"),
+    ("gateway", {"env_sandbox": "daytona"}, {"sandbox_type": "modal_vm"}, "asks for sandbox type 'daytona'"),
+    ("gateway", {}, {"disk_size_gb": 50}, "asks for a 50 GB disk"),
+], ids=["pooled", "computers", "not-a-multi-env", "restores-state", "step-sandbox-type", "run-sandbox-type", "disk"])
+@pytest.mark.asyncio
+async def test_a_slot_the_step_cannot_take_is_refused_before_anything_deploys(case, overrides, step, refusal):
+    env = _slot_env(case)
+    env.deploy = AsyncMock(wraps=env.deploy)
+    with patch("agent_env.env.env.Env.get", return_value=env), \
+            patch("agent_env.env.envs.multi_env.deploy_through_provider") as deploy, \
+            pytest.raises(SlotRefused, match=f"^deploy_env 'd': .*{refusal}"):
+        await DeployEnvTaskStep(id="d", version=None, env_id="office", **step).execute(_slot_context(**overrides),
+                                                                                      slot=_SLOT)
+    env.deploy.assert_not_called()
+    deploy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_without_a_slot_the_deploy_is_given_no_slot():
+    with patch("agent_env.env.env.Env") as Env, patch(_UPDATE_TARGET):
+        Env.get.return_value = _fake_env(_deployed_env(None))
+        await DeployEnvTaskStep(id="d", version=None, env_id="art-1").execute(TaskStepContext())
+    assert "slot" not in Env.get.return_value.deploy.call_args.kwargs
 
 
 def test_require_role_tokens_is_saved_only_when_set_and_refused_at_save_by_an_env_that_takes_none():

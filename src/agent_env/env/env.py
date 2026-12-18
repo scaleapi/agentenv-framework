@@ -324,6 +324,9 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
     stack_layout: Optional[dict] = None
     # The token the door of a slot's stack takes on every request to its addresses; None for the default stack.
     door_token: Optional[str] = None
+    # For a slot, the shared box it is on and the id of this deploy's claim on it ({"box_id", "claim"}), which tells
+    # this deploy apart from another its run makes into the same slot; None for the default stack.
+    slot_claim: Optional[dict] = None
 
     @property
     def control_headers(self) -> dict[str, str]:
@@ -373,6 +376,7 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
             "child_envs": data.get("child_envs") or {},
             "stack_layout": data.get("stack_layout"),
             "door_token": data.get("door_token"),
+            "slot_claim": data.get("slot_claim"),
         }
 
     def pgweb_link(self, seconds: int = LINK_DEFAULT_SECONDS) -> Optional[str]:
@@ -719,4 +723,4 @@ def _record_class(data: dict) -> type[DeployedEnv]:
 # A record carrying any of these is a gateway's. Not gateway_mode: an older kernel writes its default into any record it round-trips.
 _GATEWAY_ONLY_FIELDS = ("gateway_url", "db_web_url", "db_mcp_url", "db_web_gateway_url", "db_mcp_gateway_url",
                         "website_frontend_urls", "vnc_url", "env_state_instance_ids", "child_envs", "stack_layout",
-                        "door_token", "require_role_tokens")
+                        "door_token", "slot_claim", "require_role_tokens")

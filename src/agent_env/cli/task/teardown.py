@@ -32,7 +32,7 @@ def teardown(instance_id: str, force: bool):
                                    "sandboxes; pass --force once it isn't, as for a run killed outright")
     context = TaskStepContext.from_dict(instance.context or {})
     context.metadata[TORN_DOWN_KEY] = [*context.metadata.get(TORN_DOWN_KEY, []),
-                                       *(sandbox.sandbox_id for sandbox in recorded_still_up(context) if gone(sandbox))]
+                                       *(sandbox.key for sandbox in recorded_still_up(context) if gone(sandbox))]
     left = recorded_still_up(context)
     if not left:
         click.echo(f"Nothing instance {instance_id} recorded is still up.")

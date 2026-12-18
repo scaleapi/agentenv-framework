@@ -14,6 +14,9 @@ from dataclasses import dataclass
 from agent_env.providers.env_providers.constants import GATEWAY_APP_DIR
 
 SLOT_HOST_PORT_STRIDE = 1000
+SLOT_IMAGE_REPOSITORY = "agentenv-slot-image"
+#: Where a box keeps one directory per slot ever claimed (``claim_dir``).
+CLAIMED_SLOTS_DIR = "/var/lib/agentenv-slots/claimed"
 MAX_PORT = 65535
 _COMPOSE_PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _SHELL_SAFE_PATH = re.compile(r"/[A-Za-z0-9/_.-]*")
@@ -92,6 +95,21 @@ class StackLayout:
         )
 
     @property
+    def slot_image_prefix(self) -> str:
+        """What every image tag this slot's loads give begins with, so its teardown finds them and no other slot's."""
+        if not self.is_slot:
+            raise ValueError("only a slot's images are tagged for it")
+        return f"{SLOT_IMAGE_REPOSITORY}/{self.compose_project}-"
+
+    @property
+    def claim_dir(self) -> str:
+        """Where the box keeps this slot's claim: ``owner``, the one booking that may ever deploy into it, and ``lease``,
+        there from a deploy's claim until the slot's teardown has removed everything else (``claim_slot``)."""
+        if not self.is_slot:
+            raise ValueError("only a slot is claimed; the default stack has its VM to itself")
+        return f"{CLAIMED_SLOTS_DIR}/{self.compose_project}"
+
+    @property
     def compose_file(self) -> str:
         return f"{self.app_dir}/docker-compose.yml"
 
@@ -144,21 +162,42 @@ class StackLayout:
 
     @property
     def teardown_script(self) -> str:
+        """``teardown_script_of`` with no claim to check: it tears the slot down whoever holds it now."""
+        return self.teardown_script_of(None)
+
+    def teardown_script_of(self, claim: str | None) -> str:
         """A root shell script that removes this slot's stack and nothing else on the VM: every container, volume and
-        network its compose project labels, then its dir and scratch files. It removes no image, so the tags the
-        slot's images were loaded under (``VmSandbox.load_slot_images``) stay on the VM. Idempotent, and it needs no
-        compose file, so it also clears a slot whose deploy failed before writing one; a network another teardown of
-        the slot removed meanwhile counts as removed. Raises for the default stack, which has the VM to itself and goes
-        with it, and for any layout not made by ``for_slot``: a hand-built project such as ``s1-x`` would have its
-        files caught by ``s1``'s glob."""
+        network its compose project labels, then the image tags its loads gave (``slot_image_prefix``), then its dir and
+        scratch files, and last its claim's lease, so its owner may claim it again. An image another slot also loaded
+        keeps that slot's tag. Idempotent, and it needs no compose file, so it also clears a slot whose deploy failed
+        before writing one; a network or tag another teardown of the slot removed meanwhile counts as removed. Raises
+        for the default stack, which has the VM to itself and goes with it, and for any layout not made by ``for_slot``:
+        a hand-built project such as ``s1-x`` would have its files caught by ``s1``'s glob.
+
+        With ``claim``, it tears down only that deploy's stack: it takes the lease for the teardown when none is held,
+        so no deploy claims the slot partway through, and when another claim holds the lease it leaves the slot as it
+        is and succeeds, as that claim was only granted once ``claim``'s stack was gone. It holds the slot's teardown
+        lock from before that check until it exits, so a repeated teardown of ``claim`` (a retry while the first still
+        runs) waits for the first to finish rather than ending a stack claimed after it."""
         if not self.is_slot:
             raise ValueError("only a slot's stack is torn down on its own; the default stack ends with its VM")
         if self.slot_index is None:
             raise ValueError(f"only a layout made by StackLayout.for_slot is torn down, so its dir and scratch glob "
                              f"can't reach another stack's files; got {self}")
         label = shlex.quote(f"label=com.docker.compose.project={self.compose_project}")
+        lease = shlex.quote(f"{self.claim_dir}/lease")
+        held = [] if claim is None else [
+            f"mkdir -p {shlex.quote(self.claim_dir)}",
+            f"exec 9>{shlex.quote(f'{self.claim_dir}/teardown.lock')}",
+            "flock 9",
+            f"if mkdir {lease} 2>/dev/null; then printf %s {shlex.quote(claim)} > {lease}/claim",
+            f'elif [ "$(cat {lease}/claim 2>/dev/null)" != {shlex.quote(claim)} ]; then '
+            f'echo "another deploy holds slot {self.compose_project}, so it is left as it is"; exit 0',
+            "fi",
+        ]
         return "\n".join([
             "set -eu",
+            *held,
             f"containers=$(docker ps -aq --filter {label})",
             '[ -z "$containers" ] || docker rm -f -v $containers >/dev/null',
             f"volumes=$(docker volume ls -q --filter {label})",
@@ -167,7 +206,13 @@ class StackLayout:
             'for network in $networks; do',
             '  if ! docker network rm "$network" >/dev/null && docker network inspect "$network" >/dev/null 2>&1; then exit 1; fi',
             'done',
+            f"tags=$(docker images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' "
+            f"--filter {shlex.quote(f'reference={self.slot_image_prefix}*')})",
+            'for tag in $tags; do',
+            '  if ! docker rmi "$tag" >/dev/null && docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi',
+            'done',
             f"rm -rf {shlex.quote(self.app_dir)} {shlex.quote(self.scratch_prefix)}*",
+            f"rm -rf {lease}",
         ])
 
     def scratch_path(self, name: str) -> str:
