@@ -12,7 +12,9 @@ in the same thread, up to `CODEX_API_ERROR_RETRIES` times (2 by default) while t
 CLI stays silent through for 300 s, or 900 s at `xhigh` or `max` effort, is stopped as stalled;
 `AGENT_CLI_INACTIVITY_TIMEOUT_S` sets another bound. The CLI prints nothing while the model waits out its own
 `clock.sleep`, so a turn quiet through one, in its rollout or a subagent's, is held until that bound has passed after
-the sleep ends; the turn's own time limit still applies.
+the sleep ends, and its stall error then says so; the turn's own time limit still applies. A test fails when
+package.json's `@openai/codex` moves, until `SLEEP_RECORDS_CLI_VERSION` moves with it, so each new CLI's rollout
+records of a sleep are checked.
 
 Codex reads its settings from `$CODEX_HOME/config.toml`, which the agent writes:
 

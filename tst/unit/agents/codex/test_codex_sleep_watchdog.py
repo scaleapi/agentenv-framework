@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from tst.unit.agents.codex.agent import codex_bridge
+from tst.unit.agents.codex.agent import AGENT_DIR, codex_bridge
 
 
 def _at(seconds_ago: float) -> str:
@@ -98,6 +98,14 @@ def test_no_thread_rollout_or_sleep_means_none(sessions):
     assert codex_bridge.last_sleep_end("t1") is None
 
 
+def test_the_sleep_records_read_are_those_of_the_cli_version_package_json_pins():
+    pinned = json.loads((AGENT_DIR / "package.json").read_text())["dependencies"]["@openai/codex"]
+    assert codex_bridge.SLEEP_RECORDS_CLI_VERSION == pinned, (
+        "the CLI version changed: run a clock.sleep through it and check that its rollout still records a "
+        "function_call in the clock namespace named sleep with arguments.duration_ms, answered by a "
+        "function_call_output or custom_tool_call_output of its call_id, then move SLEEP_RECORDS_CLI_VERSION")
+
+
 # --- the watchdog waits a sleep out --------------------------------------------------------------------------------
 
 class _Stdin:
@@ -162,7 +170,7 @@ def _sleep_ends(monkeypatch, in_s: float, asked: list) -> None:
 def test_a_turn_waiting_out_its_sleep_is_not_stalled(monkeypatch):
     asked: list = []
     _sleep_ends(monkeypatch, 0.6, asked)
-    events, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
+    events, _, timed_out, stalled, _ = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([(0, STARTED), (0.7, DONE[0]), (0.7, DONE[1])]), 30, b"prompt", inactivity_s=0.2))
     assert not stalled and not timed_out
     assert events[-1]["type"] == "turn.completed"
@@ -172,7 +180,7 @@ def test_a_turn_waiting_out_its_sleep_is_not_stalled(monkeypatch):
 def test_a_sleep_that_ended_before_the_first_check_still_gets_the_window_after_it(monkeypatch):
     asked: list = []
     _sleep_ends(monkeypatch, 0.3, asked)
-    events, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
+    events, _, timed_out, stalled, _ = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([(0, STARTED), (0.6, DONE[0]), (0.6, DONE[1])]), 30, b"prompt", inactivity_s=0.4))
     assert not stalled and not timed_out
     assert events[-1]["type"] == "turn.completed"
@@ -181,26 +189,34 @@ def test_a_sleep_that_ended_before_the_first_check_still_gets_the_window_after_i
 def test_the_watchdog_still_stalls_once_the_window_after_the_sleep_is_over(monkeypatch):
     began = time.monotonic()
     _sleep_ends(monkeypatch, 0.2, [])
-    _, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
+    _, _, timed_out, stalled, after_sleep = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([(0, STARTED)]), 30, b"prompt", inactivity_s=0.1))
-    assert stalled and not timed_out
+    assert stalled and after_sleep and not timed_out
     assert 0.28 <= time.monotonic() - began < 5
+
+
+def test_output_after_a_held_sleep_makes_a_later_stall_a_plain_one(monkeypatch):
+    _sleep_ends(monkeypatch, 0.3, [])
+    thinking = {"type": "item.completed", "item": {"type": "reasoning", "text": "thinking"}}
+    _, _, timed_out, stalled, after_sleep = asyncio.run(codex_bridge._read_with_watchdog(
+        _Proc([(0, STARTED), (0.4, thinking)]), 30, b"prompt", inactivity_s=0.2))
+    assert stalled and not after_sleep and not timed_out
 
 
 def test_a_sleep_long_over_holds_nothing(monkeypatch):
     began = time.monotonic()
     _sleep_ends(monkeypatch, -60, [])
-    _, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
+    _, _, timed_out, stalled, after_sleep = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([(0, STARTED)]), 30, b"prompt", inactivity_s=0.1))
-    assert stalled and not timed_out
+    assert stalled and not after_sleep and not timed_out
     assert time.monotonic() - began < 1
 
 
 def test_a_sleep_does_not_outlast_the_turns_deadline(monkeypatch):
     _sleep_ends(monkeypatch, 3600, [])
-    _, _, timed_out, stalled = asyncio.run(codex_bridge._read_with_watchdog(
+    _, _, timed_out, stalled, after_sleep = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([(0, STARTED)]), 0.3, b"prompt", inactivity_s=0.1))
-    assert timed_out and not stalled
+    assert timed_out and not stalled and not after_sleep
 
 
 def test_a_slow_read_gives_way_to_the_deadline(monkeypatch):
@@ -214,7 +230,7 @@ def test_a_slow_read_gives_way_to_the_deadline(monkeypatch):
         verdict = await codex_bridge._read_with_watchdog(_Proc([(0, STARTED)]), 0.5, b"prompt", inactivity_s=0.1)
         return verdict, time.monotonic() - began
 
-    (_, _, timed_out, stalled), took = asyncio.run(watched())
+    (_, _, timed_out, stalled, _), took = asyncio.run(watched())
     assert timed_out and not stalled
     assert took < 1.5
 
@@ -222,7 +238,7 @@ def test_a_slow_read_gives_way_to_the_deadline(monkeypatch):
 def test_a_resumed_turn_asks_about_its_own_thread(monkeypatch):
     asked: list = []
     _sleep_ends(monkeypatch, -1, asked)
-    _, _, _, stalled = asyncio.run(codex_bridge._read_with_watchdog(
+    _, _, _, stalled, _ = asyncio.run(codex_bridge._read_with_watchdog(
         _Proc([]), 30, b"prompt", inactivity_s=0.05, thread_id="t-resumed"))
     assert stalled and asked == ["t-resumed"]
 
@@ -252,4 +268,12 @@ def test_a_run_whose_sleep_is_long_over_is_still_caught_when_it_hangs(monkeypatc
     monkeypatch.setattr(codex_bridge, "_INACTIVITY_TIMEOUT_S", 0.1)
     _rollout(sessions, "t-new", [_sleep("c1", 60_000, seconds_ago=120), _output("c1", seconds_ago=60)])
     result = _run_once(monkeypatch, tmp_path, [(0, STARTED)])
-    assert result.error and "no output for 0.1s" in result.error
+    assert result.error and "no output for 0.1s (stalled — likely a hung model call" in result.error, result.error
+
+
+def test_a_run_hung_after_its_sleep_says_the_window_counted_from_it(monkeypatch, sessions, tmp_path):
+    monkeypatch.setattr(codex_bridge, "_INACTIVITY_TIMEOUT_S", 0.1)
+    _rollout(sessions, "t-new", [_sleep("c1", 200)])
+    result = _run_once(monkeypatch, tmp_path, [(0, STARTED)])
+    assert result.error and ("no output for 0.1s after the model's clock.sleep ended (stalled — likely a hung model "
+                             "call") in result.error, result.error
