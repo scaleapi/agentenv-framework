@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,6 +21,7 @@ from agent_env.providers.env_providers.shared_box_slot import (
     SharedBoxSlot,
     SlotRefused,
     claim_slot,
+    new_claim,
     release_slot,
     tear_down_slot,
 )
@@ -99,6 +101,30 @@ async def test_a_slot_that_still_holds_anothers_stack_or_was_used_before_is_refu
 
     assert not [c for c in vm.calls if c[0].startswith("load")]
     assert _torn_down(vm) == 0
+
+
+@pytest.mark.parametrize("interruption", [asyncio.CancelledError(), ConnectionError("connection dropped")],
+                         ids=["cancelled", "connection dropped"])
+@pytest.mark.asyncio
+async def test_a_slot_claim_interrupted_after_the_box_granted_it_is_torn_down_under_that_claim(interruption):
+    vm = _box()
+    plain = vm.exec_with_output
+    granted: list[str] = []
+
+    async def exec_with_output(*args):
+        if args[:2] == ("bash", "-c") and "/lease/claim" in args[2]:
+            vm.calls.append(("exec", args))
+            granted.append(re.search(r"printf %s (\w+) > \S+/lease/claim", args[2]).group(1))
+            raise interruption
+        return await plain(*args)
+
+    vm.exec_with_output = exec_with_output
+
+    with pytest.raises(type(interruption)):
+        await _deploy(stack_layout=SLOT_1, existing_sandbox=vm)
+
+    assert [s for s in _scripts(vm) if _is_teardown(s)] == [SLOT_1.teardown_script_of(granted[0])]
+    vm.terminate.assert_not_awaited()
 
 
 @pytest.mark.parametrize("failure", [
@@ -619,7 +645,7 @@ async def _claims(box: _LocalBox, *owners: str) -> list[str | None]:
     """Each of ``owners``' claims on slot 1 of ``box``, made at once: its id, or None where it was refused."""
     async def claim(owner: str) -> str | None:
         try:
-            return await claim_slot(box, SLOT_1, owner)
+            return await claim_slot(box, SLOT_1, owner, new_claim())
         except RuntimeError:
             return None
     return list(await asyncio.gather(*(claim(owner) for owner in owners)))
@@ -649,15 +675,15 @@ async def test_a_slot_is_its_first_owners_for_the_boxs_life_who_may_claim_it_aga
     assert other == [None]
     assert again[0] is not None and again[0] != first
     with pytest.raises(RuntimeError, match="another owner claimed it"):
-        await claim_slot(box, SLOT_1, "booking-2")
+        await claim_slot(box, SLOT_1, "booking-2", new_claim())
     with pytest.raises(RuntimeError, match="another deploy holds it"):
-        await claim_slot(box, SLOT_1, "booking-1")
+        await claim_slot(box, SLOT_1, "booking-1", new_claim())
 
 
 @pytest.mark.asyncio
 async def test_a_slot_deploy_a_retry_rolled_back_leaves_the_slot_for_its_owners_rebuild(monkeypatch, tmp_path):
     box = _LocalBox(tmp_path)
-    claim = await claim_slot(box, SLOT_1, "booking-1")
+    claim = await claim_slot(box, SLOT_1, "booking-1", new_claim())
     backend = _TeardownBackend(box)
     backend.terminate_sandbox.side_effect = SharedBoxTerminateRefused("sb-box", "box-1")
     monkeypatch.setattr(teardown, "build_sandbox_provider", lambda sandbox_type: backend)
@@ -665,7 +691,7 @@ async def test_a_slot_deploy_a_retry_rolled_back_leaves_the_slot_for_its_owners_
     context = _after_rollback(before, TaskStepContext())
 
     report = await teardown.tear_down_rolled_back(context)
-    again = await claim_slot(box, SLOT_1, "booking-1")
+    again = await claim_slot(box, SLOT_1, "booking-1", new_claim())
 
     assert report.still_up == ()
     assert again != claim
@@ -674,9 +700,9 @@ async def test_a_slot_deploy_a_retry_rolled_back_leaves_the_slot_for_its_owners_
 @pytest.mark.asyncio
 async def test_a_stale_teardown_of_a_slot_its_owner_claimed_again_leaves_the_new_stack_running(tmp_path):
     box = _LocalBox(tmp_path)
-    first = await claim_slot(box, SLOT_1, "booking-1")
+    first = await claim_slot(box, SLOT_1, "booking-1", new_claim())
     await tear_down_slot(box, SLOT_1, first)
-    second = await claim_slot(box, SLOT_1, "booking-1")
+    second = await claim_slot(box, SLOT_1, "booking-1", new_claim())
     box.left = "cid-second"
 
     await tear_down_slot(box, SLOT_1, first)
@@ -684,7 +710,7 @@ async def test_a_stale_teardown_of_a_slot_its_owner_claimed_again_leaves_the_new
     assert not box.removed("cid-second")
     box.left = ""
     with pytest.raises(RuntimeError, match="another deploy holds it"):
-        await claim_slot(box, SLOT_1, "booking-1")
+        await claim_slot(box, SLOT_1, "booking-1", new_claim())
     box.left = "cid-second"
     await tear_down_slot(box, SLOT_1, second)
     assert box.removed("cid-second")
@@ -693,7 +719,7 @@ async def test_a_stale_teardown_of_a_slot_its_owner_claimed_again_leaves_the_new
 @pytest.mark.asyncio
 async def test_a_slot_stays_held_until_every_teardown_of_its_claim_has_finished(tmp_path):
     box = _LocalBox(tmp_path, docker=_PAUSING_DOCKER)
-    first = await claim_slot(box, SLOT_1, "booking-1")
+    first = await claim_slot(box, SLOT_1, "booking-1", new_claim())
     (tmp_path / "left").write_text("cid-first")
     (tmp_path / "pause").touch()
     slow = asyncio.create_task(tear_down_slot(box, SLOT_1, first))
@@ -704,12 +730,12 @@ async def test_a_slot_stays_held_until_every_teardown_of_its_claim_has_finished(
         await asyncio.wait({repeat}, timeout=1)
         (tmp_path / "left").write_text("")
         with pytest.raises(RuntimeError, match="another deploy holds it"):
-            await claim_slot(box, SLOT_1, "booking-1")
+            await claim_slot(box, SLOT_1, "booking-1", new_claim())
     finally:
         (tmp_path / "go").touch()
         await asyncio.gather(slow, repeat)
 
-    assert await claim_slot(box, SLOT_1, "booking-1") != first
+    assert await claim_slot(box, SLOT_1, "booking-1", new_claim()) != first
 
 
 @pytest.mark.parametrize("recorded_claim", [True, False], ids=["its claim", "no claim"])
@@ -717,10 +743,10 @@ async def test_a_slot_stays_held_until_every_teardown_of_its_claim_has_finished(
 async def test_closing_a_handle_reattached_from_an_earlier_deploy_leaves_the_owners_next_stack_running(
         tmp_path, recorded_claim):
     box = _LocalBox(tmp_path)
-    first = await claim_slot(box, SLOT_1, "booking-1")
+    first = await claim_slot(box, SLOT_1, "booking-1", new_claim())
     record = _slot_env(SLOT_1.to_record(), {"box_id": "box-1", **({"claim": first} if recorded_claim else {})})
     await tear_down_slot(box, SLOT_1, first)
-    await claim_slot(box, SLOT_1, "booking-1")
+    await claim_slot(box, SLOT_1, "booking-1", new_claim())
     box.left = "cid-second"
     gp = EnvironmentGatewayProvider()
     with patch("agent_env.providers.build_sandbox_provider",
@@ -740,4 +766,4 @@ async def test_a_claim_whose_owner_cant_be_recorded_is_refused_as_that_not_as_an
     os.symlink(tmp_path / "nowhere", tmp_path / "claimed" / "s1" / "owner")
 
     with pytest.raises(RuntimeError, match="its owner could not be recorded"):
-        await claim_slot(box, SLOT_1, "booking-1")
+        await claim_slot(box, SLOT_1, "booking-1", new_claim())

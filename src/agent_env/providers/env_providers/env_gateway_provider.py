@@ -73,7 +73,7 @@ from agent_env.providers.env_providers.constants import (
     GATEWAY_SERVICE_NAMES,
     SITES_NETWORK as _SITES_NETWORK,
 )
-from agent_env.providers.sandbox_providers.slot_limits import read_slot_limits
+from agent_env.providers.sandbox_providers.slot_limits import SlotLimits, read_slot_limits
 from agent_env.providers.env_providers.slot_compose import (
     pin_slot_images,
     resolv_conf_path,
@@ -81,10 +81,13 @@ from agent_env.providers.env_providers.slot_compose import (
     slot_resolv_conf,
 )
 from agent_env.providers.env_providers.shared_box_slot import (
+    ClaimRefused,
     SharedBoxSlot,
     SlotRefused,
+    check_owner,
     check_slot_placement,
     claim_slot,
+    new_claim,
     tear_down_slot,
 )
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
@@ -163,19 +166,16 @@ class MCPServerConfig:
         return _ENV_NETWORK in self.networks
 
 
-async def _claim_capped_slot(sandbox: VmSandbox, layout: StackLayout, *, owner: str, cpu: float | None,
-                             memory_mb: int | None) -> str:
-    """Claim slot ``layout`` for this deploy by ``owner`` once its cgroup's caps hold the env's own ``cpu`` and
-    ``memory_mb``, and return the claim's id. Caps below them raise ``SlotRefused``, leaving the slot as it is; a slot
-    ``claim_slot`` refuses raises ``RuntimeError``."""
+async def _check_slot_caps(sandbox: VmSandbox, layout: StackLayout, *, cpu: float | None,
+                           memory_mb: int | None) -> SlotLimits:
+    """The caps of slot ``layout``'s cgroup, once they hold the env's own ``cpu`` and ``memory_mb``. Caps below them
+    raise ``SlotRefused``, leaving the slot as it is."""
     limits = await read_slot_limits(sandbox, layout.slot_index)
     if (cpu is not None and cpu > limits.cpus) or (memory_mb is not None and memory_mb > limits.memory_mb):
         raise SlotRefused(f"Can't deploy into slot {layout.compose_project} of {sandbox.sandbox_id}: the env asks for "
                           f"{cpu} CPUs and {memory_mb} MiB, and the slot is capped at {limits.cpus} CPUs and "
                           f"{limits.memory_mb} MiB")
-    claim = await claim_slot(sandbox, layout, owner)
-    logger.info(f"Slot {layout.compose_project} on {sandbox.sandbox_id} is claimed by {owner} ({claim}), capped at {limits}")
-    return claim
+    return limits
 
 
 async def _refuse_open_door(sandbox: VmSandbox, port: int) -> None:
@@ -1699,9 +1699,6 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         if stack_layout.is_slot and children is not None:
             raise ValueError(f"Can't deploy into slot {stack_layout.compose_project}: a computer runs on a sandbox of "
                              "its own, and its clock follower and site routing would need the slot's door token there")
-        if stack_layout.is_slot:
-            self._slot_claim = await _claim_capped_slot(existing_sandbox, stack_layout, owner=slot_owner, cpu=cpu,
-                                                        memory_mb=memory_mb)
         self._stack_layout = stack_layout
         # Every attempt starts from the caller's store: a failed attempt's close() cleared it.
         self._state_instance = state_instance
@@ -1727,6 +1724,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 cpu=cpu, memory_mb=memory_mb, mcp_server_name=mcp_server_name, children=children,
                 control_token=control_token, require_role_tokens=require_role_tokens, **deploy_kwargs,
             )
+        if stack_layout.is_slot:
+            await self._claim_slot(existing_sandbox, slot_owner, cpu=cpu, memory_mb=memory_mb)
         earlier_sandbox = self._sandbox
         try:
             return await self._deploy_via_vm(
@@ -1742,6 +1741,26 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 await self._tear_down_failed_slot(existing_sandbox)
             await self._terminate_new_sandbox(earlier_sandbox=earlier_sandbox, existing_sandbox=existing_sandbox)
             raise
+
+    async def _claim_slot(self, box: VmSandbox, owner: str, *, cpu: float | None, memory_mb: int | None) -> None:
+        """Claim this provider's slot of ``box`` for ``owner`` once its caps hold the env's ``cpu`` and ``memory_mb``.
+        The claim's id is kept before the box is asked, so a claim cancelled or cut off after the box may have granted
+        it is torn down under that id; a claim the box refused leaves the slot, and this provider's claim, as they
+        are."""
+        check_owner(owner)
+        limits = await _check_slot_caps(box, self._stack_layout, cpu=cpu, memory_mb=memory_mb)
+        claim = new_claim()
+        try:
+            await claim_slot(box, self._stack_layout, owner, claim)
+        except ClaimRefused:
+            raise
+        except BaseException:
+            self._slot_claim = claim
+            await self._tear_down_failed_slot(box)
+            raise
+        self._slot_claim = claim
+        logger.info(f"Slot {self._stack_layout.compose_project} on {box.sandbox_id} is claimed by {owner} ({claim}), "
+                    f"capped at {limits}")
 
     async def _tear_down_failed_slot(self, box: Sandbox) -> None:
         """Tear down the slot of ``box`` that a deploy which failed or was cancelled claimed, before its handle is

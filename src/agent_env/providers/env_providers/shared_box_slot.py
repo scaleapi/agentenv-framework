@@ -30,6 +30,10 @@ class SlotRefused(ValueError):
     only ``SLOT_DISK_SIZE_GB``, the deploy default."""
 
 
+class ClaimRefused(RuntimeError):
+    """A slot's claim, refused by its box (``claim_slot``): the box answered, and the slot was left as it is."""
+
+
 @dataclass(frozen=True)
 class SharedBoxSlot:
     """Slot ``index`` of shared box ``box_id``, the sandbox ``sandbox_id`` that backend ``sandbox_type`` made, booked
@@ -109,16 +113,21 @@ async def tear_down_slot(sandbox: Sandbox, layout: StackLayout, claim: str | Non
     await sandbox.exec_script(layout.teardown_script_of(claim), max_retries=TEARDOWN_RETRIES)
 
 
-async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str) -> str:
-    """Take slot ``layout`` of shared box ``sandbox`` for one deploy by ``owner`` and return the claim's id, made up
-    for this deploy; or raise, leaving the slot as it is: when any container, volume or network still carries its
-    compose project, which a deploy would adopt (another run's database volume, say), when another owner claimed the
-    slot first, or when another deploy holds its lease. The owner is linked into place whole and only once, and the
-    lease is a directory made at once, so of deploys racing for a slot only one gets it, whoever owns them; the lease
-    goes only with the slot's teardown (``StackLayout.teardown_script``)."""
+def new_claim() -> str:
+    """A claim's id, made up for one deploy before it claims its slot."""
+    return secrets.token_hex(8)
+
+
+async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str, claim: str) -> str:
+    """Take slot ``layout`` of shared box ``sandbox`` for one deploy by ``owner`` under ``claim`` (``new_claim``) and
+    return it; or raise ``ClaimRefused``, leaving the slot as it is: when any container, volume or network still
+    carries its compose project, which a deploy would adopt (another run's database volume, say), when another owner
+    claimed the slot first, or when another deploy holds its lease. The owner is linked into place whole and only
+    once, and the lease is a directory made at once, so of deploys racing for a slot only one gets it, whoever owns
+    them; the lease goes only with the slot's teardown (``StackLayout.teardown_script``). Any other error leaves it
+    unknown whether the box granted the claim; a teardown under ``claim`` ends it either way."""
     check_owner(owner)
     project = layout.compose_project
-    claim = secrets.token_hex(8)
     label = shlex.quote(f"label=com.docker.compose.project={project}")
     claim_dir = shlex.quote(layout.claim_dir)
     script = "\n".join([
@@ -135,11 +144,11 @@ async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str) -> str
         f"current=$(cat {claim_dir}/owner)",
         f'[ "$current" = {shlex.quote(owner)} ] || {{ echo "another owner claimed it"; exit 1; }}',
         f'mkdir {claim_dir}/lease 2>/dev/null || {{ echo "another deploy holds it"; exit 1; }}',
-        f"printf %s {claim} > {claim_dir}/lease/claim",
+        f"printf %s {shlex.quote(claim)} > {claim_dir}/lease/claim",
     ])
     code, stdout, stderr = await sandbox.exec_with_output("bash", "-c", script)
     if code:
-        raise RuntimeError(f"Can't deploy into slot {project} of shared box {sandbox.sandbox_id}: "
+        raise ClaimRefused(f"Can't deploy into slot {project} of shared box {sandbox.sandbox_id}: "
                            f"{(stdout.strip() or stderr.strip())[-300:]}")
     return claim
 
