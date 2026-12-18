@@ -561,3 +561,22 @@ async def test_the_lease_is_renewed_within_a_poll_whose_status_reads_answer_one_
     for run_id in list(runner.runs):
         runner.end(run_id, passed(runner.runs[run_id]))
     await asyncio.wait_for(running, 5)
+
+
+@pytest.mark.asyncio
+async def test_the_lease_is_renewed_between_the_final_summarys_ledger_reads(stores, monkeypatch):
+    runner = FakeRunner()
+    driver = EvalDriver(plan_eval(request(*(task(f"tasks/{i}") for i in range(3)), k=2), runner), runner)
+    renew, renewals = DriverLease.renew, []
+    monkeypatch.setattr(DriverLease, "renew", lambda self, **kw: (renewals.append(1), renew(self, **kw)))
+    read = driver_module.read_summary_inputs
+
+    def final_read_renewing_each_time(*args, **kwargs):
+        monkeypatch.setattr(EvalDriver, "RENEW_SECONDS", 0)
+        before = len(renewals)
+        inputs = read(*args, **kwargs)
+        assert len(renewals) - before == 6
+        return inputs
+
+    monkeypatch.setattr(driver_module, "read_summary_inputs", final_read_renewing_each_time)
+    assert (await driver.run()).status is EvalInstanceStatus.FINISHED

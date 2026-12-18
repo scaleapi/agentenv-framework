@@ -310,9 +310,11 @@ class EvalDriver:
                          self.plan.grades, agents=self.plan.agents, ledgers=self._ledgers)
 
     def _release(self, status: EvalInstanceStatus) -> EvalRun:
-        """Release the lease with ``status`` and the final summary, every slot and ledger read again."""
+        """Release the lease with ``status`` and the final summary, every slot and ledger read again, the lease renewed
+        between the reads, which over a slow store can outlast it."""
         summary = read_summary_inputs(self.instance_id, tasks=self.plan.grades, agents=self.plan.agents,
-                                      ledgers=dict(self._ledgers), final=True).summarize(status=status)
+                                      ledgers=dict(self._ledgers), final=True,
+                                      between_reads=self._renew_if_due).summarize(status=status)
         self._lease.release(status=status, summary=summary.stored())
         self.result = EvalRun(self.instance_id, status, summary)
         self._event(EventKind.RELEASED)

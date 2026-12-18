@@ -9,7 +9,7 @@ that spend, and the final summary (`final=True`) reads every ledger again."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, MutableMapping, Optional, Sequence
+from typing import Any, Callable, Mapping, MutableMapping, Optional, Sequence
 
 from agent_env.entity.refs import EntityKind
 from agent_env.eval.headline import TaskGrades
@@ -50,12 +50,14 @@ class SummaryInputs:
 
 def read_summary_inputs(eval_instance_id: str, *, tasks: Optional[Sequence[TaskGrades]] = None,
                         agents: Optional[Mapping[TaskKey, Optional[str]]] = None,
-                        ledgers: Optional[Ledgers] = None, final: bool = False) -> SummaryInputs:
+                        ledgers: Optional[Ledgers] = None, final: bool = False,
+                        between_reads: Optional[Callable[[], None]] = None) -> SummaryInputs:
     """The instance `eval_instance_id`, its slots, its tasks and every attempt's usage, from the configured stores.
     `tasks` and `agents`, when given, are taken as they are; `ledgers` is a cache: an ended attempt's ledger in it is
     used, and one read is kept in it, unless the summary is `final`, which reads every ledger again and refreshes the
     cache. A task a slot names that the store no longer has is refused, naming it; an attempt whose task instance is
-    gone gives no usage."""
+    gone gives no usage. `between_reads` is called before each ledger read, as a driver renewing its lease through a
+    long read passes it."""
     instance = get_eval_instance(eval_instance_id)
     if instance is None:
         raise ValueError(f"no eval instance {eval_instance_id!r}")
@@ -70,6 +72,8 @@ def read_summary_inputs(eval_instance_id: str, *, tasks: Optional[Sequence[TaskG
             if ended and not final and attempt.instance_id in cache:
                 read[attempt.instance_id] = cache[attempt.instance_id]
                 continue
+            if between_reads is not None:
+                between_reads()
             run = find_task_instance(attempt.instance_id)
             read[attempt.instance_id] = list(run.usage) if run else []
             if ended:
