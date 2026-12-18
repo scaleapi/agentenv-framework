@@ -6,6 +6,7 @@ it was."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional, Sequence
@@ -48,8 +49,11 @@ class EvalPlan:
     agents: Mapping[TaskKey, Optional[str]]
 
     def task(self, slot: Slot) -> Task:
-        return next(task for task, _ in self.request.tasks if (task.id, task.version) == (slot.task_id,
-                                                                                          slot.task_version))
+        return self._tasks[(slot.task_id, slot.task_version)]
+
+    @functools.cached_property
+    def _tasks(self) -> dict[TaskKey, Task]:
+        return {(task.id, task.version): task for task, _ in self.request.tasks}
 
 
 def plan_eval(request: EvalRequest, runner: Runner, *, now: Optional[datetime] = None) -> EvalPlan:

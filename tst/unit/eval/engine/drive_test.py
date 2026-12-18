@@ -12,7 +12,7 @@ import time
 import pytest
 
 from agent_env.config.runtime import Config
-from agent_env.eval.engine import EvalDriver, drive
+from agent_env.eval.engine import EvalDriver, drive, plan_eval
 from agent_env.eval.instance import ENDED_STATES, EvalInstanceStatus
 from agent_env.eval.instance_store import get_eval_instance, get_slots, list_eval_instances
 from agent_env.runner.local_runner import LocalRunner
@@ -130,3 +130,28 @@ def test_drive_raises_what_stopped_the_driver_after_releasing_the_instance_inter
     [instance] = list_eval_instances()
     assert (instance.status, instance.driver, runner.cancelled, runner.stopped) == (
         EvalInstanceStatus.INTERRUPTED, None, ["fake-1"], True)
+
+
+@pytest.mark.asyncio
+async def test_an_eval_after_one_whose_drive_stopped_the_runner_can_be_cancelled(local_stores, monkeypatch):
+    """A process that runs one eval after another stops its runner after each, as drive does; the next eval's cancel
+    still reaches its runs and ends its attempts."""
+
+    async def naps(self, context):
+        await asyncio.sleep(30)
+        return context
+
+    steps = {**Config().task_step_registry(), Overlap.type: Overlap}
+    monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
+    monkeypatch.setattr(Overlap, "execute", naps)
+    monkeypatch.setattr(EvalDriver, "POLL_SECONDS", 0.05)
+    runner = LocalRunner()
+    await runner.stop()
+    driver = EvalDriver(plan_eval(request(Task.put(id="tasks/naps", steps=[Overlap("work", None)])), runner), runner)
+    running = asyncio.ensure_future(driver.run())
+    await asyncio.sleep(0.5)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 10)
+    await runner.stop()
+    assert [str(slot.state) for slot in get_slots(driver.instance_id)] == ["cancelled"]

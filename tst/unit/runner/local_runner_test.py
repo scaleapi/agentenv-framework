@@ -229,6 +229,26 @@ async def test_settle_waits_for_the_teardown_of_a_run_already_marked_ended(docs,
         await runner.stop()
 
 
+@pytest.mark.asyncio
+async def test_a_stopped_runner_runs_and_cancels_again(docs, monkeypatch):
+    started = asyncio.Event()
+
+    async def slow(_kw):
+        started.set()
+        await asyncio.sleep(30)
+
+    _install_task(monkeypatch, _FakeTask(on_run=slow))
+    runner = LocalRunner(workers=1)
+    await runner.stop()
+    handle = await runner.submit("t1", 1)
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        assert await runner.cancel(handle.run_id) is True
+        assert (await _drain(runner, handle.run_id)).status is RunStatus.CANCELED
+    finally:
+        await runner.stop()
+
+
 def test_configured_workers_are_a_ceiling_a_caller_is_refused_above():
     runner = LocalRunner(workers=2)
     runner.admit(2)

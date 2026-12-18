@@ -10,10 +10,17 @@ again here, an infrastructure failure included. The summary is written after eve
 and the final one as the lease is released, finished, once the runner says the runs have written what they write after
 they end (``Runner.settle``), their teardowns' usage among it.
 
-On a first Ctrl-C or SIGTERM (``drive``) the driver cancels the runs in flight and waits for each to end, its attempt
-ending as its run did, cancelled or as it finished first, and releases the instance interrupted; slots never submitted
-stay planned. A second stops the waiting: the attempts still in flight end cancelled at once. A driver that fails does
-the same before it raises, unless its lease moved on, when the instance is its new driver's.
+How a driver ends, and what it writes:
+
+- every attempt ended: once the runs have settled, the instance is released ``finished`` with the final summary;
+- cancelled, as a first Ctrl-C or SIGTERM under ``drive`` cancels it: it cancels the runs in flight and follows each to
+  its end, its attempt ending as its run did (cancelled, or as it finished first), and releases the instance
+  ``interrupted``; slots never submitted stay ``planned``;
+- cancelled again, or twice at once: it stops waiting, ends the attempts still in flight ``cancelled`` with no result,
+  and releases the instance ``interrupted``; their runs may still be up;
+- failed, as on a store write or a runner call that raised: as when cancelled, then it raises; the attempts of runs the
+  runner can't say the end of end ``interrupted``;
+- its lease moved on: it raises at once and writes nothing more, since the instance is its new driver's.
 """
 
 from __future__ import annotations
@@ -37,11 +44,14 @@ from agent_env.eval.summary.load import read_summary_inputs
 from agent_env.eval.summary.record import EvalSummary, summarize
 from agent_env.runner.runner import RunHandle, Runner, RunRecord, RunStatus
 from agent_env.task.interrupts import Interrupts, tearing_down
+from agent_env.task.teardown import TERMINATE_TIMEOUT_SECONDS
 from agent_env.task.result import UNCLASSIFIED, Cause, RunResult
 from agent_env.task.store import EVAL_SLOT_KEY, find_task_instance
 
 logger = logging.getLogger(__name__)
 
+# What ``decided_by`` names on a result the engine wrote in place of a run's own.
+ENGINE = "eval_engine"
 _STATES = {RunResult.PASSED: SlotState.GRADED, RunResult.BELOW_THRESHOLD: SlotState.GRADED,
            RunResult.GRADED: SlotState.GRADED, RunResult.UNGRADED: SlotState.UNGRADED,
            RunResult.CANCELLED: SlotState.CANCELLED}
@@ -96,6 +106,12 @@ def slot_state(result: Optional[Mapping[str, Any]], record: RunRecord) -> SlotSt
     return state
 
 
+def engine_result(record: RunRecord) -> dict[str, Any]:
+    """The result an attempt ends with when its run recorded none and its runner didn't cancel it: ungraded,
+    unclassified, with the runner's error, and ``decided_by`` the engine, so a reader tells it from a run's own."""
+    return {"result": str(RunResult.UNGRADED), "cause": UNCLASSIFIED, "error": record.error, "decided_by": ENGINE}
+
+
 class EvalDriver:
     """Drives one planned instance through ``runner``: ``start`` records it and takes its lease, ``run`` submits and
     follows its attempts to the end and releases it. ``result`` is how it ended, once it has, and ``failure`` what
@@ -103,6 +119,8 @@ class EvalDriver:
 
     POLL_SECONDS = 2.0
     RENEW_SECONDS = DRIVER_LEASE_SECONDS / 4
+    # The longest the final summary waits for the runs to settle: the shared teardown's whole allowance, and a minute.
+    SETTLE_SECONDS = 2 * TERMINATE_TIMEOUT_SECONDS + 60
 
     def __init__(self, plan: EvalPlan, runner: Runner, on_event: Optional[Callable[[EvalEvent], None]] = None):
         self.plan, self.runner = plan, runner
@@ -169,10 +187,16 @@ class EvalDriver:
 
     async def _settle(self) -> None:
         """Wait, renewing the lease, until the runs this driver submitted have written what they write after they end,
-        their teardowns' usage among it, so the final summary sums all of it."""
+        their teardowns' usage among it, so the final summary sums all of it; past ``SETTLE_SECONDS`` the summary is
+        written without what is still to come, with a warning."""
         settling = asyncio.ensure_future(self.runner.settle(list(self._submitted)))
+        deadline = time.monotonic() + self.SETTLE_SECONDS
         try:
             while not settling.done():
+                if time.monotonic() >= deadline:
+                    logger.warning("Eval instance %s: the runs hadn't settled within %ss, so the final summary may lack "
+                                   "what they write after they end", self.instance_id, self.SETTLE_SECONDS)
+                    return
                 await asyncio.wait({settling}, timeout=self.POLL_SECONDS)
                 self._renew_if_due()
             settling.result()
@@ -204,11 +228,13 @@ class EvalDriver:
         self._event(EventKind.SUBMITTED, slot.id, handle.run_id)
 
     async def _poll(self) -> bool:
-        """End the attempt of every run in flight the runner says ended; whether any did."""
+        """End the attempt of every run in flight the runner says ended, asking about them all at once; whether any
+        did."""
+        self._renew_if_due()
+        flights = list(self._in_flight.items())
+        records = await asyncio.gather(*(self.runner.status(run_id) for run_id, _ in flights))
         ended = False
-        for run_id, flight in list(self._in_flight.items()):
-            self._renew_if_due()
-            record = await self.runner.status(run_id)
+        for (run_id, flight), record in zip(flights, records):
             if record is not None and record.status.is_terminal:
                 self._end(run_id, flight, record)
                 ended = True
@@ -221,7 +247,7 @@ class EvalDriver:
             self._ledgers[run.instance_id] = list(run.usage)
         state = slot_state(result, record)
         if result is None and state is SlotState.UNGRADED:
-            result = {"result": str(RunResult.UNGRADED), "cause": UNCLASSIFIED, "error": record.error}
+            result = engine_result(record)
         if self._end_attempt(run_id, flight, state, result):
             self._event(EventKind.ENDED, flight.slot_id, run_id,
                         task_bug=state is SlotState.UNGRADED and result.get("cause") == Cause.VERIFIER_FAILED)

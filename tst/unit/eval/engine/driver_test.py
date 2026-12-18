@@ -200,7 +200,8 @@ async def test_a_run_that_recorded_no_result_ends_ungraded_with_its_error_or_can
     run, _ = await drive(request(task("tasks/a"), task("tasks/b")), runner, end_without_results)
     slots = {s.task_id: s for s in get_slots(run.instance_id)}
     assert (slots["tasks/a"].state, slots["tasks/a"].result) == (SlotState.UNGRADED, {
-        "result": "ungraded", "cause": "unclassified", "error": "LookupError: Task tasks/a v1 not found"})
+        "result": "ungraded", "cause": "unclassified", "error": "LookupError: Task tasks/a v1 not found",
+        "decided_by": "eval_engine"})
     assert (slots["tasks/b"].state, slots["tasks/b"].result) == (SlotState.CANCELLED, None)
     assert run.summary.stats.to_dict()["runs"]["ungraded_by_cause"] == {"unclassified": 1}
 
@@ -513,3 +514,31 @@ async def test_an_attempt_whose_end_fails_to_write_is_ended_by_the_interrupt(sto
     stored = get_eval_instance(driver.instance_id)
     assert (stored.status, stored.driver) == ("interrupted", None)
     assert [str(s.state) for s in get_slots(driver.instance_id)] == ["graded", "planned"]
+
+
+@pytest.mark.asyncio
+async def test_a_runner_that_never_settles_holds_the_final_summary_no_longer_than_settle_seconds(
+        stores, monkeypatch, caplog):
+    class NeverSettles(FakeRunner):
+        async def settle(self, run_ids):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(EvalDriver, "SETTLE_SECONDS", 0.05)
+    run, _ = await asyncio.wait_for(drive(request(task("tasks/a")), NeverSettles()), 5)
+    assert run.status is EvalInstanceStatus.FINISHED and "hadn't settled within" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_runs_in_flight_are_asked_about_all_at_once(stores):
+    class SlowStatus(FakeRunner):
+        asking, most = 0, 0
+
+        async def status(self, run_id):
+            SlowStatus.asking += 1
+            SlowStatus.most = max(SlowStatus.most, SlowStatus.asking)
+            await asyncio.sleep(0.01)
+            SlowStatus.asking -= 1
+            return await super().status(run_id)
+
+    await drive(request(*(task(f"tasks/{i}") for i in range(5)), max_concurrency=5), SlowStatus(polls=2))
+    assert SlowStatus.most == 5

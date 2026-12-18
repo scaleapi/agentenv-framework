@@ -113,7 +113,8 @@ class LocalRunner(Runner):
     async def stop(self) -> None:
         """Cancel the runs still working and wait for every run, letting a teardown under way finish: each bounds
         its own teardown by TEARDOWN_WAIT_SECONDS. A run still going after a run's whole allowance, a step that
-        ignored its cancel or a teardown that never ended, is cancelled again and left behind."""
+        ignored its cancel or a teardown that never ended, is cancelled again and left behind. Once it returns the
+        runner runs again as new, so a process that runs one eval after another can stop it after each."""
         self._stopping = True
         if self._watch is not None:
             self._watch.cancel()
@@ -140,6 +141,7 @@ class LocalRunner(Runner):
                     finally:  # a run that ends later tears down whatever this one didn't
                         self._abandoned.difference_update(left)
         self._inflight.clear()
+        self._stopping = False
 
     async def _tear_down_abandoned(self, run_ids: list[str]) -> None:
         try:
