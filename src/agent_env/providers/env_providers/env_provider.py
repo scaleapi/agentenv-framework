@@ -34,6 +34,9 @@ class EnvironmentProvider(ABC):
     """Deploys an env and hands back its record; tears down what it created."""
 
     type: ClassVar[str]  # the name an env declares it by, and that its records carry as env_provider_type
+    # Whether it keeps an env's containers to the segments its topology names (``agent_env.env.topology``); one that
+    # doesn't deploys only an env that names none.
+    supports_topology: ClassVar[bool] = False
 
     @abstractmethod
     async def deploy(self, env: Env, sandbox_provider: SandboxProvider) -> DeployedEnv:
