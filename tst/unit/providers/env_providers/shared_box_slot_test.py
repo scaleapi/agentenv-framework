@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -191,6 +193,18 @@ async def test_closing_a_slots_provider_tears_down_the_slot_once_and_never_ends_
 
     await gp.close()
     await gp.close()
+
+    assert _torn_down(vm) == 1
+    vm.terminate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_slot_deploy_cancelled_while_its_tools_are_probed_tears_its_slot_down_and_leaves_the_box_running():
+    vm = _box()
+
+    with patch.object(env_gateway_provider, "_probe_tools", AsyncMock(side_effect=asyncio.CancelledError)), \
+            pytest.raises(asyncio.CancelledError):
+        await _deploy(stack_layout=SLOT_1, existing_sandbox=vm, launch=True)
 
     assert _torn_down(vm) == 1
     vm.terminate.assert_not_awaited()
@@ -541,6 +555,23 @@ exit 0
 """
 
 
+_FLOCK = f"""#!{sys.executable}
+import fcntl, sys
+fcntl.flock(int(sys.argv[-1]), fcntl.LOCK_EX)
+"""
+
+_PAUSING_DOCKER = """#!/bin/sh
+echo "$*" >> "$DOCKER_LOG"
+if [ "$1 $2" = "ps -aq" ]; then
+  if mv "$ROOT/pause" "$ROOT/paused" 2>/dev/null; then
+    while [ ! -e "$ROOT/go" ]; do sleep 0.02; done
+  fi
+  cat "$ROOT/left" 2>/dev/null
+fi
+exit 0
+"""
+
+
 class _LocalBox:
     """A shared box whose claim and teardown scripts run in a local bash under ``root``, standing in for the box's
     /var/lib, /app and /tmp, with a docker that lists ``left`` as the only thing carrying a slot's compose project."""
@@ -548,12 +579,16 @@ class _LocalBox:
     sandbox_id = "vm-1"
     mode = "vm"
 
-    def __init__(self, root):
+    def __init__(self, root, docker: str = _CLAIM_DOCKER):
         self.root, self.left = root, ""
         bin_dir = root / "bin"
         bin_dir.mkdir()
-        (bin_dir / "docker").write_text(_CLAIM_DOCKER)
-        (bin_dir / "docker").chmod(0o755)
+        tools = {"docker": docker}
+        if shutil.which("flock") is None:
+            tools["flock"] = _FLOCK
+        for name, body in tools.items():
+            (bin_dir / name).write_text(body)
+            (bin_dir / name).chmod(0o755)
         self.path = f"{bin_dir}:{os.environ['PATH']}"
         self.log = str(root / "docker.log")
 
@@ -567,7 +602,8 @@ class _LocalBox:
         assert not any(path in rooted for path in (" /app", " /tmp", "/var/lib")), rooted
         script = rooted.replace("{root}", str(self.root))
         ran = await asyncio.create_subprocess_exec("bash", "-c", script,
-                                                   env={"PATH": self.path, "LEFT": self.left, "DOCKER_LOG": self.log},
+                                                   env={"PATH": self.path, "LEFT": self.left, "DOCKER_LOG": self.log,
+                                                        "ROOT": str(self.root)},
                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         stdout, stderr = await ran.communicate()
         return ran.returncode, stdout.decode(), stderr.decode()
@@ -652,6 +688,49 @@ async def test_a_stale_teardown_of_a_slot_its_owner_claimed_again_leaves_the_new
     box.left = "cid-second"
     await tear_down_slot(box, SLOT_1, second)
     assert box.removed("cid-second")
+
+
+@pytest.mark.asyncio
+async def test_a_slot_stays_held_until_every_teardown_of_its_claim_has_finished(tmp_path):
+    box = _LocalBox(tmp_path, docker=_PAUSING_DOCKER)
+    first = await claim_slot(box, SLOT_1, "booking-1")
+    (tmp_path / "left").write_text("cid-first")
+    (tmp_path / "pause").touch()
+    slow = asyncio.create_task(tear_down_slot(box, SLOT_1, first))
+    while not (tmp_path / "paused").exists():
+        await asyncio.sleep(0.01)
+    repeat = asyncio.create_task(tear_down_slot(box, SLOT_1, first))
+    try:
+        await asyncio.wait({repeat}, timeout=1)
+        (tmp_path / "left").write_text("")
+        with pytest.raises(RuntimeError, match="another deploy holds it"):
+            await claim_slot(box, SLOT_1, "booking-1")
+    finally:
+        (tmp_path / "go").touch()
+        await asyncio.gather(slow, repeat)
+
+    assert await claim_slot(box, SLOT_1, "booking-1") != first
+
+
+@pytest.mark.parametrize("recorded_claim", [True, False], ids=["its claim", "no claim"])
+@pytest.mark.asyncio
+async def test_closing_a_handle_reattached_from_an_earlier_deploy_leaves_the_owners_next_stack_running(
+        tmp_path, recorded_claim):
+    box = _LocalBox(tmp_path)
+    first = await claim_slot(box, SLOT_1, "booking-1")
+    record = _slot_env(SLOT_1.to_record(), {"box_id": "box-1", **({"claim": first} if recorded_claim else {})})
+    await tear_down_slot(box, SLOT_1, first)
+    await claim_slot(box, SLOT_1, "booking-1")
+    box.left = "cid-second"
+    gp = EnvironmentGatewayProvider()
+    with patch("agent_env.providers.build_sandbox_provider",
+               return_value=MagicMock(get_sandbox=AsyncMock(return_value=box))):
+        await gp._reattach(_multi(), record)
+
+    await gp.close()
+
+    assert not box.removed("cid-second")
+    assert gp.sandbox is None
 
 
 @pytest.mark.asyncio

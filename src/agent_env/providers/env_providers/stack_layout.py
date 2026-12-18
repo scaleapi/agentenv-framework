@@ -176,7 +176,9 @@ class StackLayout:
 
         With ``claim``, it tears down only that deploy's stack: it takes the lease for the teardown when none is held,
         so no deploy claims the slot partway through, and when another claim holds the lease it leaves the slot as it
-        is and succeeds, as that claim was only granted once ``claim``'s stack was gone."""
+        is and succeeds, as that claim was only granted once ``claim``'s stack was gone. It holds the slot's teardown
+        lock from before that check until it exits, so a repeated teardown of ``claim`` (a retry while the first still
+        runs) waits for the first to finish rather than ending a stack claimed after it."""
         if not self.is_slot:
             raise ValueError("only a slot's stack is torn down on its own; the default stack ends with its VM")
         if self.slot_index is None:
@@ -186,6 +188,8 @@ class StackLayout:
         lease = shlex.quote(f"{self.claim_dir}/lease")
         held = [] if claim is None else [
             f"mkdir -p {shlex.quote(self.claim_dir)}",
+            f"exec 9>{shlex.quote(f'{self.claim_dir}/teardown.lock')}",
+            "flock 9",
             f"if mkdir {lease} 2>/dev/null; then printf %s {shlex.quote(claim)} > {lease}/claim",
             f'elif [ "$(cat {lease}/claim 2>/dev/null)" != {shlex.quote(claim)} ]; then '
             f'echo "another deploy holds slot {self.compose_project}, so it is left as it is"; exit 0',

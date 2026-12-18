@@ -329,9 +329,14 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
     async def close(self) -> None:
         """End what this provider deployed. A slot's stack is torn down first, leaving its shared VM and the other slots
-        running; a teardown that fails raises, so the caller keeps the provider for another close."""
+        running; a teardown that fails raises, so the caller keeps the provider for another close. A slot whose claim
+        this provider doesn't know is left as it is, as it may hold a later deploy's stack."""
         if self._stack_layout.is_slot and self._sandbox is not None:
-            await tear_down_slot(self._sandbox, self._stack_layout, self._slot_claim)
+            if self._slot_claim is None:
+                logger.warning(f"Slot {self._stack_layout.compose_project} on {self._sandbox.sandbox_id} isn't torn "
+                               f"down: its record names no claim, so it may hold another deploy's stack")
+            else:
+                await tear_down_slot(self._sandbox, self._stack_layout, self._slot_claim)
             self._sandbox = None
         if self._state_provider is not None and self._state_instance is not None:
             try:
@@ -882,6 +887,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         try:
             await _probe_tools(env_id, result)
         except BaseException:  # a cancellation: the probe itself never raises
+            if self._stack_layout.is_slot:
+                await self._tear_down_failed_slot(gateway.get("existing_sandbox"))
             await self._terminate_new_sandbox(
                 earlier_sandbox=earlier_sandbox, existing_sandbox=gateway.get("existing_sandbox"))
             await self.close()
@@ -1732,13 +1739,18 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             )
         except BaseException:
             if stack_layout.is_slot:
-                try:
-                    await tear_down_slot(existing_sandbox, stack_layout, self._slot_claim)
-                except Exception as e:
-                    logger.warning(f"Slot {stack_layout.compose_project} on {existing_sandbox.sandbox_id} wasn't torn "
-                                   f"down after its deploy failed; the run's teardown tries again: {e}")
+                await self._tear_down_failed_slot(existing_sandbox)
             await self._terminate_new_sandbox(earlier_sandbox=earlier_sandbox, existing_sandbox=existing_sandbox)
             raise
+
+    async def _tear_down_failed_slot(self, box: Sandbox) -> None:
+        """Tear down the slot of ``box`` that a deploy which failed or was cancelled claimed, before its handle is
+        dropped: no record names the slot yet. A teardown that fails is logged."""
+        try:
+            await tear_down_slot(box, self._stack_layout, self._slot_claim)
+        except Exception as e:
+            logger.warning(f"Slot {self._stack_layout.compose_project} on {box.sandbox_id} wasn't torn down after its "
+                           f"deploy failed: {e}")
 
     def _sandbox_ids(self, always_name_gateway: bool = False) -> dict[str, str | dict[str, str]]:
         """The containers a container-mode deploy created, in the record's ``sandbox_ids`` shape; ``{}`` on a VM, or only the
@@ -1761,10 +1773,14 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
     async def _reattach(self, env: Env, deployed: DeployedEnv) -> Sandbox:
         """A record this provider wrote, reattached: a MultiEnv's through its own rebuild, any other env's as the base reattaches it.
-        Either way the provider takes back the stack layout the record kept, so its commands reach the same stack."""
+        Either way the provider takes back the stack layout and slot claim the record kept, so its commands reach the
+        same stack and its close() tears down only that claim's."""
         from agent_env.env.envs.multi_env import MultiEnv
 
         self._stack_layout = StackLayout.from_record(getattr(deployed, "stack_layout", None))
+        slot_claim = getattr(deployed, "slot_claim", None)
+        claim = slot_claim.get("claim") if isinstance(slot_claim, dict) else None
+        self._slot_claim = claim if self._stack_layout.is_slot and isinstance(claim, str) and claim else None
         if isinstance(env, MultiEnv):
             return await self._reattach_multi_env(deployed)
         return await super()._reattach(env, deployed)

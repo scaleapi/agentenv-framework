@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import subprocess
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -88,8 +89,10 @@ def _image(name: str) -> MagicMock:
     return image
 
 
-async def _deploy(running: set[str | None] = frozenset({None}), **layout) -> tuple[_RecordingVm, object, EnvironmentGatewayProvider]:
-    """One VM gateway deploy (an MCP server, local Postgres with pgweb and db-mcp, one sidecar) with every I/O faked."""
+async def _deploy(running: set[str | None] = frozenset({None}), *, launch: bool = False,
+                  **layout) -> tuple[_RecordingVm, object, EnvironmentGatewayProvider]:
+    """One VM gateway deploy (an MCP server, local Postgres with pgweb and db-mcp, one sidecar) with every I/O faked;
+    with ``launch``, deployed as ``deploy`` does, its tools then probed."""
     vms: list[_RecordingVm] = []
 
     async def create_vm(*, exposed_ports, **_):
@@ -98,6 +101,7 @@ async def _deploy(running: set[str | None] = frozenset({None}), **layout) -> tup
 
     sandbox_provider = MagicMock(ON_THIS_MACHINE=False, SUPPORTED_SANDBOX_MODES=("vm",))
     sandbox_provider.create_vm = create_vm
+    sandbox_provider.links = (sandbox_provider,)
     gateway_env = MagicMock()
     gateway_env.docker_image_artifact = _image("agent-gateway")
     db_env = MagicMock()
@@ -116,7 +120,8 @@ async def _deploy(running: set[str | None] = frozenset({None}), **layout) -> tup
          patch("agent_env.providers.env_providers.env_gateway_provider.asyncio.sleep", AsyncMock()):
         if layout.get("stack_layout", DEFAULT_STACK_LAYOUT).is_slot:
             layout.setdefault("slot_owner", "booking-1")
-        result = await gp._deploy_gateway(
+        deploy = functools.partial(gp._launch, env_id="crm") if launch else gp._deploy_gateway
+        result = await deploy(
             sandbox_provider,
             state_instance=None,
             mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")],
