@@ -1762,7 +1762,12 @@ def run_website_browser() -> "MCPServerEnv":
 def _with_browser(mcp_servers: list[MCPServerConfig], images: list[DockerImageArtifact],
                   browser: "MCPServerEnv") -> tuple[list[MCPServerConfig], list[DockerImageArtifact]]:
     """``mcp_servers`` and their ``images`` with the website browser ``browser`` among them, on the network it shares
-    with the gateway and the sites."""
+    with the gateway and the sites. The browser's place is that network, so one that names what it ``reaches`` is
+    refused: its list could not be honoured."""
+    if browser.reaches is not None:
+        raise ValueError(f"the website browser {browser.environment_name!r} names what it reaches, but a website "
+                         "browser shares a network with the gateway and the sites only: drop its reaches, or name "
+                         "another MCP server env as the browser")
     return [*mcp_servers, mcp_server_config(browser, networks=(_SITES_NETWORK,))], [*images, browser.docker_image_artifact]
 
 

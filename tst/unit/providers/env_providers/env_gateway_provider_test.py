@@ -1501,7 +1501,7 @@ async def test_deploy_via_vm_adds_the_website_browser_and_prepares_schemas_witho
         """Abort right after prepare — the rest of the VM deploy needs a real VM."""
 
     def _fake_env_get(env_id, *a, **k):
-        env = MagicMock(docker_image_artifact=_loadable(env_id))
+        env = MagicMock(docker_image_artifact=_loadable(env_id), reaches=None)
         env.environment_name = "website-browser" if env_id == "wb-id" else env_id
         return env
 
@@ -2282,7 +2282,7 @@ async def test_a_deploy_with_websites_records_the_card_read_once_they_are_ready(
 
     with patch("agent_env.providers.env_state.acquire_state_for_deploy", AsyncMock(return_value=external)), \
          patch("agent_env.providers.env_state.build_state_provider", return_value=state_provider), \
-         patch("agent_env.env.env.Env.get", MagicMock(return_value=MagicMock(docker_image_artifact=_loadable("gw")))), \
+         patch("agent_env.env.env.Env.get", MagicMock(return_value=MagicMock(docker_image_artifact=_loadable("gw"), reaches=None))), \
          patch("agent_env.config.get_config", return_value=MagicMock(default_gateway_env_id="gw-id")), \
          patch.object(gp, "create_docker_compose", return_value="services: {}"), \
          patch.object(gp, "_wait_for_gateway", AsyncMock(return_value=True)), \
@@ -3498,6 +3498,21 @@ def test_a_server_can_reach_only_another_server_of_its_gateway_that_is_on_the_en
 
     with pytest.raises(ValueError, match=re.escape(problem)):
         _server_configs([_server_env(name, reaches) for name, reaches in servers])
+
+
+@pytest.mark.parametrize("reaches", [[], ["github"]], ids=["gateway-only", "a-server"])
+def test_a_website_browser_that_names_what_it_reaches_is_refused(reaches):
+    from agent_env.providers.env_providers.env_gateway_provider import _with_browser
+
+    with pytest.raises(ValueError, match="the website browser 'playwright' names what it reaches"):
+        _with_browser([], [], _server_env("playwright", reaches=reaches))
+
+
+def test_a_website_browser_that_names_nothing_is_on_the_sites_network():
+    from agent_env.providers.env_providers.env_gateway_provider import _with_browser
+
+    servers, _ = _with_browser([], [], _server_env("playwright"))
+    assert [config.networks for config in servers] == [("website-network",)]
 
 
 def test_what_a_server_reaches_is_kept_with_its_env_and_is_a_list_of_names():
