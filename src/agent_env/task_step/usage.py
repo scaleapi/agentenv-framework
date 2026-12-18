@@ -105,7 +105,8 @@ class RoleUsage:
     """One role's turns in one step: the model it ran, the host of the endpoint it called, the attempt epoch the step
     ran under and, when its runner says, which try of the step under that epoch it was (``STEP_TRY``), and each turn's
     usage, None for a turn that reported none. ``call_costs`` are the costs of calls core
-    made itself (``StepUsage.reply``), each costed when it was made; a role with them is costed from them alone."""
+    made itself (``StepUsage.reply``, ``StepUsage.call`` given ``one_call``), each costed when it was made; a role with
+    them is costed from them alone."""
 
     role: str
     model: Optional[str] = None
@@ -361,11 +362,18 @@ class StepUsage:
             usage.add(reply.usage, reply.usage_unparsed)
             self.entries()
 
-    def call(self, role: RoleName, usage: Optional[Usage], *, model: Optional[str],
-             endpoint_host: Optional[str], reported_by: ReportedBy = ReportedBy.HARNESS) -> None:
+    def call(self, role: RoleName, usage: Optional[Usage], *, model: Optional[str], endpoint_host: Optional[str],
+             reported_by: ReportedBy = ReportedBy.HARNESS, one_call: bool = False) -> None:
         """One model call of ``role`` that isn't an agent's turn, as a judge's, written at once. The role starts at its
         first call, with the model and the endpoint host that call reached; ``reported_by`` says whose figure a call's
-        ``cost_usd`` is, and the role keeps its first call's."""
+        ``cost_usd`` is, and the role keeps its first call's. ``one_call`` says ``usage`` is one model call's, as a
+        direct judge's is, not the sum of an agent judge's calls: it's costed alone, at the long-context tier it
+        passed, and the entry sums such costs as it sums ``reply``'s."""
+        if one_call:
+            tokens = Tokens.of(usage.to_dict(), one_call=True) if usage is not None else None
+            cost = price(tokens, usage.cost_usd if usage is not None else None, model=model, prices=self._prices,
+                         reported_by=reported_by)
+            self._role_for_call(role, model, endpoint_host, reported_by).call_costs.append(cost)
         self._add_call(role, usage, model, endpoint_host, reported_by)
 
     def reply(self, role: RoleName, reply: ModelReply) -> None:
