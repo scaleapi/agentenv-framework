@@ -139,3 +139,10 @@ def test_segments_that_are_not_a_table_are_refused_rather_than_read_as_none():
     assert not topology.is_default({"segments": None}) and not topology.is_default({"segments": []})
     assert topology.shape_problems({"segments": None}) == ["topology.segments is a table of segment names, each a list of entries"]
     assert topology.is_default(None) and topology.is_default({}) and topology.is_default({"segments": {}})
+
+
+def test_the_servers_and_sites_that_share_no_segment_with_the_state_store_are_off_the_database():
+    split = {"segments": {"env": ["github", "@db"], "dev": ["shell", "github"], "web": ["@browser", "@sites"]}}
+    assert topology.off_database(split, servers=["shell", "github"], sites=["shop"]) == ({"shell"}, {"shop"})
+    assert topology.off_database(_segments(dev=["shell", "github"]), servers=["shell", "github"], sites=["shop"]) == (set(), set())
+    assert topology.off_database(None, servers=["shell"], sites=["shop"]) == (set(), set())

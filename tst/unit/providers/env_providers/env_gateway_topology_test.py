@@ -27,7 +27,7 @@ def _compose(topology: dict | None, *, sites: bool = False, browser: bool = Fals
     provider._topology = topology
     servers = [MCPServerConfig(image=f"mcp-{name}", environment_name=name) for name in ("slack", "github", "shell")]
     if browser:
-        servers.append(MCPServerConfig(image="browser", environment_name="playwright-mcp", is_website_browser=True))
+        servers.append(MCPServerConfig(image="browser", environment_name="playwright-mcp", networks=("website-network",)))
     websites = [WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop")] if sites else None
     return yaml.safe_load(provider.create_docker_compose(
         mcp_servers=servers, website_configs=websites,
@@ -193,3 +193,10 @@ def test_a_store_whose_healthcheck_cant_take_the_networks_is_named_too():
 
     with pytest.raises(ValueError, match="State store OldHealthcheck can't place its containers in the segments"):
         _compose_on(OldHealthcheck(service_db_config=ServiceDBConfig(db_web_image=None, db_mcp_image=None)), SPLIT_DB)
+
+
+def test_a_server_config_still_takes_the_networks_it_took_before_segments():
+    assert MCPServerConfig("mcp-shell", "shell", None, ("env-network",), {"a": 1}, ("token",)).settings == {"a": 1}
+    assert MCPServerConfig(image="browser", environment_name="playwright-mcp", networks=["website-network"]).is_website_browser
+    with pytest.raises(ValueError, match="the env's topology places a server in any other network"):
+        MCPServerConfig(image="mcp-shell", environment_name="shell", networks=("env-network", "website-network"))
