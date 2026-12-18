@@ -356,10 +356,10 @@ def _priced_from_tiered(monkeypatch, **model) -> None:
     monkeypatch.setattr(config, "_model_prices", TIERED)
 
 
-def _long_judge(monkeypatch, prompts: list[int], failures: tuple = ()) -> None:
+def _long_judge(monkeypatch, prompts: list[int | dict], failures: tuple = ()) -> None:
     """The direct judge's calls to ``LONG`` through the configured endpoint, priced from ``TIERED``: the first raise
-    ``failures``, one each, and each other answers every criterion it's asked about, its prompt the next of ``prompts``
-    tokens, with 100 out and no bill."""
+    ``failures``, one each, and each other answers every criterion it's asked about, its usage the next of ``prompts``:
+    that many prompt tokens with 100 out, or the usage given, and no bill."""
     _priced_from_tiered(monkeypatch, base_url="https://gw.test/v1", api_key="configured-key")
     queued, failing = list(prompts), list(failures)
 
@@ -367,8 +367,10 @@ def _long_judge(monkeypatch, prompts: list[int], failures: tuple = ()) -> None:
         if failing:
             raise failing.pop(0)
         content = _binary(_ids(kwargs["messages"][-1]["content"]))
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
-                               usage={"prompt_tokens": queued.pop(0), "completion_tokens": 100}, _hidden_params={})
+        usage = queued.pop(0)
+        usage = usage if isinstance(usage, dict) else {"prompt_tokens": usage, "completion_tokens": 100}
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))], usage=usage,
+                               _hidden_params={})
 
     monkeypatch.setattr(litellm, "acompletion", acompletion)
 
@@ -422,6 +424,22 @@ async def test_a_direct_call_cut_off_before_one_past_the_tier_answered_leaves_th
     assert [call["outcome"] for call in calls] == ["cut_off", "answered"]
     assert (entry["turns"], entry["partial"], entry["cost_status"]) == (2, True, "priced")
     assert entry["cost_usd"] == pytest.approx(calls[1]["cost_usd"]) == pytest.approx(1.2012)
+
+
+@pytest.mark.asyncio
+async def test_a_direct_call_whose_usage_cant_be_priced_beside_one_that_can_leaves_the_entry_a_lower_bound(
+        monkeypatch):
+    _long_judge(monkeypatch, [300_000, {"prompt_tokens": 100_000}])
+    context = _context()
+
+    await _step(default_model=LONG, judge_batch_size=1).execute(context)
+
+    calls = context.metadata["grades"]["verify"]["judge_calls"]
+    [entry] = context.metadata["step_usage"]["verify"]
+    assert [call["cost_status"] for call in calls] == ["priced", "unpriced"]
+    assert (entry["turns"], entry["input_tokens"], entry["partial"], entry["cost_status"]) == (
+        2, 400_000, True, "priced")
+    assert entry["cost_usd"] == pytest.approx(calls[0]["cost_usd"]) == pytest.approx(1.2012)
 
 
 def test_a_billed_direct_call_past_the_tier_is_charged_its_bill(monkeypatch):

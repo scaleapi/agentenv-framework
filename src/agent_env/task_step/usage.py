@@ -135,8 +135,8 @@ class RoleUsage:
         ``input_includes_cache`` is the turns' flag when they agree, else None. ``partial`` says the sum is a lower
         bound: some turns reported a token count and others none, or a turn said some of its calls reported none
         (``unreported_calls``, which the entry sums, or a proxy's ``unreported``), or a turn was cut off
-        (``StepUsage.cut_off``). When a turn says its counts by model (``Usage.models``), each model is priced at its own
-        rate (``_by_model``)."""
+        (``StepUsage.cut_off``), or the cost sums ``call_costs`` and leaves out a call that couldn't be costed. When a
+        turn says its counts by model (``Usage.models``), each model is priced at its own rate (``_by_model``)."""
         reported = [usage for usage in self.turns if usage is not None]
         counted = [usage for usage in reported
                    if usage.models or any(getattr(usage, name) is not None for name in _TOKEN_COUNTS)]
@@ -148,6 +148,7 @@ class RoleUsage:
                   if not self.call_costs and any(usage.models for usage in counted) else None)
         if self.call_costs:
             cost = _combined(self.call_costs)
+            partial = partial or (cost.usd is not None and any(c.usd is None for c in self.call_costs))
         elif models is None:
             cost = _cost_of(_tokens(counted), figures, model=self.model, prices=prices, reported_by=self.reported_by)
         else:

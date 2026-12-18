@@ -322,6 +322,32 @@ def test_a_call_given_as_one_beside_a_cut_off_one_keeps_its_cost_and_the_entry_a
         2, True, "priced", pytest.approx(1.2012))
 
 
+def test_a_call_given_as_one_that_cant_be_priced_beside_one_that_can_leaves_the_entry_a_lower_bound(monkeypatch):
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: TIERED)
+    context = TaskStepContext()
+    usage = StepUsage(context, "direct")
+    for counts in (PAST_THE_TIER, Usage(input_tokens=300_000, input_includes_cache=True)):
+        usage.call(ModelRole.JUDGE, counts, model="long-1", endpoint_host=None, reported_by=ReportedBy.PROVIDER,
+                   one_call=True)
+
+    [entry] = context.metadata["step_usage"]["direct"]
+    assert (entry["turns"], entry["input_tokens"], entry["partial"], entry["cost_status"], entry["cost_usd"]) == (
+        2, 600_000, True, "priced", pytest.approx(1.2012))
+
+
+def test_calls_given_as_one_none_of_which_can_be_priced_leave_the_entry_unpriced_but_complete(monkeypatch):
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: TIERED)
+    context = TaskStepContext()
+    usage = StepUsage(context, "direct")
+    for _ in range(2):
+        usage.call(ModelRole.JUDGE, PAST_THE_TIER, model="unlisted-1", endpoint_host=None,
+                   reported_by=ReportedBy.PROVIDER, one_call=True)
+
+    [entry] = context.metadata["step_usage"]["direct"]
+    assert (entry["turns"], entry["input_tokens"], entry["partial"], entry["cost_status"]) == (
+        2, 600_000, False, "unpriced")
+
+
 def test_a_judges_call_cut_off_before_any_answered_starts_its_role_as_a_lower_bound(monkeypatch):
     monkeypatch.setattr(usage_module, "configured_prices", lambda: PRICES)
     context = TaskStepContext()
