@@ -55,6 +55,7 @@ class DeployEnvTaskStep(TaskStep):
         artifact_version: Optional[int] = None,
         env_params: Optional[dict] = None,
         child_envs: Optional[dict[str, dict]] = None,
+        require_role_tokens: bool = False,
     ):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
         self.env_id = env_id
@@ -75,6 +76,9 @@ class DeployEnvTaskStep(TaskStep):
         self.env_params = env_params
         # Each child env's deploy options by its name, as a step deploying that env alone would give them.
         self.child_envs = child_envs
+        # Whether the env's gateway serves a role other than the default one only to a request that presents the role's
+        # token, which deploy_agent gives each agent with its role, or the env's control token.
+        self.require_role_tokens = require_role_tokens
 
     def run_state(self, user_overrides: Mapping[str, Any]) -> tuple[str | None, str | None]:
         """The env state type and attached state instance a run with ``user_overrides`` deploys on: each the run's,
@@ -115,6 +119,8 @@ class DeployEnvTaskStep(TaskStep):
         base["env_params"] = self.env_params
         if self.child_envs:
             base["child_envs"] = copy.deepcopy(self.child_envs)  # a bundle export prunes the dict in place
+        if self.require_role_tokens:
+            base["require_role_tokens"] = True
         return base
 
     @classmethod
@@ -136,6 +142,7 @@ class DeployEnvTaskStep(TaskStep):
             metadata=dict(data.get("metadata") or {}),
             env_params=data.get("env_params"),
             child_envs=data.get("child_envs"),
+            require_role_tokens=bool(data.get("require_role_tokens")),
         )
 
     def deploys_env(self) -> Optional[tuple[str, Optional[int]]]:
@@ -157,6 +164,8 @@ class DeployEnvTaskStep(TaskStep):
                 return [f"deploy_env '{self.id}': {env.type} envs take no env_params"]
             if self.child_envs and not _takes(env.deploy, "child_envs"):
                 return [f"deploy_env '{self.id}': {env.type} envs have no child envs"]
+            if self.require_role_tokens and not _takes(env.deploy, "require_role_tokens"):
+                return [f"deploy_env '{self.id}': {env.type} envs take no require_role_tokens"]
             # As stored: run-time overrides aren't known at save. Every run passes an attribution, so the check does too, whatever it
             # will hold.
             refusal = env.deploy_refusal(ttl_seconds=self.ttl_seconds, disk_size_gb=self.disk_size_gb, gateway_mode=self.gateway_mode, cpu=self.cpu,
@@ -168,7 +177,8 @@ class DeployEnvTaskStep(TaskStep):
         return [f"deploy_env '{self.id}': {refusal}"] if refusal else []
 
     def _env_options(self) -> dict:
-        return {name: value for name, value in (("env_params", self.env_params), ("child_envs", self.child_envs)) if value}
+        return {name: value for name, value in (("env_params", self.env_params), ("child_envs", self.child_envs),
+                                                ("require_role_tokens", self.require_role_tokens)) if value}
 
     def takes_slot(self, context: TaskStepContext) -> bool:
         """Whether a run with ``context`` can deploy this step into a slot of a shared box (``execute``'s ``slot``). It
@@ -259,6 +269,10 @@ class DeployEnvTaskStep(TaskStep):
             deploy_kwargs["child_envs"] = self.child_envs
         if slot is not None:
             deploy_kwargs["slot"] = slot
+        if self.require_role_tokens:
+            if not _takes(env.deploy, "require_role_tokens"):
+                raise ValueError(f"deploy_env '{self.id}': {env.type} envs take no require_role_tokens")
+            deploy_kwargs["require_role_tokens"] = True
         deployed_env = await env.deploy(**deploy_kwargs)
         # create_instance runs inside env.deploy(), so an annotation set after it
         # returns has to be persisted explicitly to reach the instance record.

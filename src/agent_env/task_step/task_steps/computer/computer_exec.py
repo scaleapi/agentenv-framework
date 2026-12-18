@@ -241,9 +241,14 @@ class ComputerExecTaskStep(TaskStep):
         session run has, so ``cwd`` and ``~`` name the same files, under ``timeout``, its output capped in the computer
         (``_CAPPED``); answered as ``run`` answers. It timed out when ``timeout`` stopped or killed it past the
         deadline, which a command exiting with that status of its own, earlier, didn't."""
-        if (deployed.metadata.get("computer") or {}).get("form") == "disk":
+        form = (deployed.metadata.get("computer") or {}).get("form")
+        if form == "disk":
             raise RuntimeError(f"{self.type} {self.id!r}: a 'system' command runs through the computer's container, "
                                f"and env {self.env_id!r}'s computer boots from a disk, which core can't reach as root")
+        if form == "emulator":
+            raise RuntimeError(f"{self.type} {self.id!r}: env {self.env_id!r}'s computer is an Android emulator, whose "
+                               "container is the launcher beside the device, not the device; a 'system' command on "
+                               "Android isn't supported yet")
         home = (await inside.run(deployed, ["pwd"], timeout_s=HOME_TIMEOUT_S))["stdout"].strip()
         variables = [f"{name}={value}" for name, value in (self.env or {}).items()]
         command = ["sh", "-c", _CAPPED, "computer_exec", str(SYSTEM_OUTPUT_BYTES),

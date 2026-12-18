@@ -46,7 +46,7 @@ from agentenv_protocol.computer import (
 )
 
 LINUX = Platform(os="linux", distribution="ubuntu", version="24.04", arch="amd64", display="x11")
-ANDROID = Platform(os="android", version="13", arch="amd64", display="none")
+ANDROID = Platform(os="android", version="13", arch="amd64", display="surfaceflinger")
 BACKGROUND = (255, 255, 255)
 COLOURS = {"left": (255, 0, 0), "right": (0, 0, 255), "middle": (0, 255, 0)}
 

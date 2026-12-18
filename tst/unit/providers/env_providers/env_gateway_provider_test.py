@@ -386,11 +386,14 @@ async def test_container_mode_constructs_internal_mcp_servers_url_format(monkeyp
                 disk_size_gb=10,
                 mcp_server_name="crm",
                 control_token="t0k",
+                require_role_tokens=True,
             )
 
     # Last create_container call is the gateway. Inspect its env var.
     gateway_call = create_calls[-1]
     env = gateway_call["env"]
+    assert [c["image_name"] for c in create_calls if "REQUIRE_ROLE_TOKENS" in (c.get("env") or {})] == ["agent-gateway"]
+    assert env["REQUIRE_ROLE_TOKENS"] == "true"
     assert [c["image_name"] for c in create_calls if "AGENTENV_CONTROL_TOKEN" in (c.get("env") or {})] == ["agent-gateway"]
     assert (env["AGENTENV_CONTROL_TOKEN"], result.control_token) == ("t0k", "t0k")
     assert "INTERNAL_MCP_SERVERS" in env
@@ -1314,6 +1317,20 @@ def test_compose_hands_the_control_token_to_the_gateway_alone():
         state_instance=LocalPostgresStateProvider.default_instance())
 
 
+@pytest.mark.parametrize("require_role_tokens, rendered", [(True, ["REQUIRE_ROLE_TOKENS=true"]), (False, [])])
+def test_compose_tells_the_gateway_alone_to_require_role_tokens_when_the_deploy_asks(require_role_tokens, rendered):
+    from agent_env.env.envs.service_db import ServiceDBConfig
+
+    services = yaml.safe_load(EnvironmentGatewayProvider().create_docker_compose(
+        mcp_servers=[MCPServerConfig(image="mcp-slack", environment_name="slack")], gateway_image="agent-gateway",
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig()),
+        state_instance=LocalPostgresStateProvider.default_instance(), control_token="ctl-token-value",
+        require_role_tokens=require_role_tokens))["services"]
+    told = {name: [item for item in service.get("environment", []) if item.startswith("REQUIRE_ROLE_TOKENS")]
+            for name, service in services.items()}
+    assert {name: items for name, items in told.items() if items} == ({GATEWAY_SERVICE_NAME: rendered} if rendered else {})
+
+
 def test_the_compose_services_a_deploy_logs_are_its_rendered_services_and_none_of_its_networks():
     shop = WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop")
     for compose in (_compose_with_sidecar(),
@@ -2222,7 +2239,8 @@ async def test_create_gateway_hands_the_deploy_path_every_argument(attribution, 
     gp, provider = EnvironmentGatewayProvider(), _vm_provider()
     args = dict(mcp_servers=[MagicMock()], mcp_server_images=[MagicMock()], gateway_port=18999, website_configs=[MagicMock()],
                 website_images=[MagicMock()], gateway_mode=GatewayMode.CONSISTENT, ttl_seconds=61, disk_size_gb=11, cpu=1.5,
-                memory_mb=3072, existing_sandbox=MagicMock(), sidecars=[MagicMock()], mcp_server_name="crm", control_token="t0k")
+                memory_mb=3072, existing_sandbox=MagicMock(), sidecars=[MagicMock()], mcp_server_name="crm", control_token="t0k",
+                require_role_tokens=True)
     with patch.object(gp, "_deploy_via_vm", AsyncMock(return_value=_probed())) as vm, \
          patch.object(env_gateway_provider, "_tool_names", AsyncMock(return_value=set())):
         await gp.create_gateway(sandbox_provider=provider, env_id="crm-env", attribution=attribution, **args)
@@ -2261,7 +2279,7 @@ async def test_deploy_returns_the_gateway_record_for_the_env(caplog):
          patch.object(env_gateway_provider, "_tool_names", AsyncMock(return_value={"slack_send"})), \
          patch("agent_env.providers.env_providers.env_gateway_provider.asyncio.sleep", AsyncMock()):
         record = await gp.deploy(env, _vm_provider(create_vm=AsyncMock(return_value=vm)), gateway_mode=GatewayMode.CONSISTENT,
-                                   ttl_seconds=60, env_state_type="remote")
+                                   ttl_seconds=60, env_state_type="remote", require_role_tokens=True)
 
     clashes_checked.assert_awaited_once_with("https://vm.example", headers={})
 
@@ -2273,8 +2291,9 @@ async def test_deploy_returns_the_gateway_record_for_the_env(caplog):
     assert dataclasses.asdict(record) == dataclasses.asdict(DeployedGatewayEnv(
         env_id="crm-env", env_version=3, gateway_url="https://vm.example", mcp_url="https://vm.example/mcp", sandbox_id="vm-1", sandbox_type="modal_vm", sandbox_ids={}, environment_card_url="https://vm.example/.well-known/agent-env.json", environment_card=card,
         environment_card_read_at_utc=record.environment_card_read_at_utc, gateway_mode="consistent", env_state_instance_ids=["st-ext"],
-        control_token=record.control_token))
+        control_token=record.control_token, require_role_tokens=True))
     assert len(record.control_token) >= 43 and compose.call_args.kwargs["control_token"] == record.control_token
+    assert compose.call_args.kwargs["require_role_tokens"] is True
     assert record.environment_card_read_at_utc and record.instance_id is None  # unregistered: the env registers it
     assert (record.mcp_url, record.mcp_server_name, record.env_provider_type) == ("https://vm.example/mcp", "env1234", "gateway")
     messages = [r.getMessage() for r in caplog.records if r.getMessage().startswith(("env_deploy_provider_attempt ", "env_deploy_tools_probe "))]

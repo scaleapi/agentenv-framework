@@ -211,7 +211,7 @@ class PromptAgentTaskStep(TaskStep):
         parts: Optional[list[dict]] = None,
         prompt_id: Optional[str] = None,
         agent_name: Optional[str] = None,
-        timeout_seconds: int = DEFAULT_PROMPT_TIMEOUT_SECONDS,
+        timeout_seconds: Optional[int] = DEFAULT_PROMPT_TIMEOUT_SECONDS,
         trajectory_output_prefix: Optional[str] = None,
         model: Optional[str] = None,
         model_params: Optional[dict] = None,
@@ -555,6 +555,15 @@ class PromptAgentTaskStep(TaskStep):
         series.raise_if_final_capture_missing()
         return result
 
+    def _turn_timeout_seconds(self, context: TaskStepContext) -> int:
+        """Each turn's time limit: ``timeout_seconds``, or, when it is null, the run's ``ttl_seconds`` override, else
+        ``DEFAULT_TTL_SECONDS``. A deploy step's own ``ttl_seconds`` isn't read, so a turn may outlast or undercut an
+        agent's sandbox deployed with a TTL of its own."""
+        if self.timeout_seconds is not None:
+            return self.timeout_seconds
+        ttl = context.metadata.get("user_overrides", {}).get("ttl_seconds")
+        return ttl if ttl is not None else TaskStep.DEFAULT_TTL_SECONDS
+
     async def _execute_conversation(
         self,
         context: TaskStepContext,
@@ -610,6 +619,7 @@ class PromptAgentTaskStep(TaskStep):
         model, effort = self._resolve_model_and_effort(context)
         harness = context.agent_harness or self.harness
         overrides = context.metadata.get("user_overrides", {})
+        turn_timeout = self._turn_timeout_seconds(context)
         max_thinking_tokens = overrides.get("agent_max_thinking_tokens") or self.max_thinking_tokens
         max_output_tokens = overrides.get("agent_max_output_tokens") or self.max_output_tokens
         context_window = overrides.get("agent_context_window") or self.context_window
@@ -621,7 +631,7 @@ class PromptAgentTaskStep(TaskStep):
             "harness": harness, "max_turns": max_turns,
             "max_thinking_tokens": max_thinking_tokens, "max_output_tokens": max_output_tokens,
             "context_window": context_window,
-            "output_format": self.output_format, "timeout_seconds": self.timeout_seconds,
+            "output_format": self.output_format, "timeout_seconds": turn_timeout,
             "task_id": context.metadata.get("task_id"),
             "agentenv_tools": self.agentenv_tools,
             # Again, so an agent that restarted since deploy_agent sent them doesn't get its tools back.
@@ -876,7 +886,7 @@ class PromptAgentTaskStep(TaskStep):
                     try:
                         agent_turn = await send_and_wait(
                             target_url, current_user_parts, agent=agent, message_id=target_a2a_task_id,
-                            context_id=solver_context_id, timeout_seconds=self.timeout_seconds,
+                            context_id=solver_context_id, timeout_seconds=turn_timeout,
                             poll_interval_seconds=self.poll_interval_seconds, before_send=record_turn,
                             on_sent=live_turn.follow if live_turn else None,
                         )

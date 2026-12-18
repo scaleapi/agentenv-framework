@@ -93,6 +93,16 @@ def is_document_name(name: str) -> bool:
     return name.endswith(".json") and _DOCUMENT_ID.fullmatch(name.removesuffix(".json")) is not None
 
 
+def run_folder_key(run: str) -> str:
+    """The store key of a run's atif/1 folder, ``{prefix}atif/instance_id={run}/``, which holds a folder per agent."""
+    return f"{get_config().get_artifact_key_prefix()}atif/instance_id={run}/"
+
+
+def agent_folder_key(run: str, agent_name: str) -> str:
+    """The store key of ``agent_name``'s atif/1 folder in a run, where its copies and their media are stored."""
+    return f"{run_folder_key(run)}{agent_name}/"
+
+
 def atif_folder(context: TaskStepContext, agent_name: str) -> str:
     """The run's folder for ``agent_name``'s atif/1 copies, ``{prefix}atif/instance_id={id}/{agent_name}/``, recorded
     in ``metadata["atif_copies"]``; a run with no instance id gets one ``adhoc-<uuid12>`` for all its agents."""
@@ -103,9 +113,7 @@ def _copies_of(context: TaskStepContext, agent_name: str) -> AtifAgentCopies:
     copies: AtifCopiesMetadata = context.metadata.setdefault(ATIF_COPIES_KEY, AtifCopiesMetadata(
         run=context.instance_id or f"adhoc-{uuid.uuid4().hex[:_ADHOC_ID_CHARS]}", agents={}))
     if agent_name not in copies["agents"]:
-        config = get_config()
-        folder = config.get_object_store().object_url(
-            f"{config.get_artifact_key_prefix()}atif/instance_id={copies['run']}/{agent_name}/")
+        folder = get_config().get_object_store().object_url(agent_folder_key(copies["run"], agent_name))
         copies["agents"][agent_name] = AtifAgentCopies(folder=folder if folder.endswith("/") else f"{folder}/",
                                                       sessions={})
     return copies["agents"][agent_name]

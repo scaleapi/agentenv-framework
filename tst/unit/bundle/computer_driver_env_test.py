@@ -180,7 +180,7 @@ def test_a_driver_is_written_again_only_when_one_of_its_files_changes(bundle_dir
      LINUX, ("left",), "install.linux.downloads.0.sha256: String should match pattern"),
     (f'{TOML}[install.linux]\nports = [70000]\n{SERVE}\n', LINUX, ("left",), "a port is 1 to 65535, not [70000]"),
     (f'{TOML}[install."linux/Omarchy"]\n{SERVE}\n', LINUX, ("left",),
-     "install.linux/Omarchy: an install is for an OS type agent-env composes: linux, macos, windows, or one of its "
+     "install.linux/Omarchy: an install is for an OS type agent-env composes: linux, macos, windows, android, or one of its "
      "distributions as <os>/<distribution>"),
     (f'{TOML}[install."linux/omarchy"]\n{SERVE}\n', LINUX, ("left",),
      "install.linux/omarchy: no supports entry names 'omarchy' on linux, so this never applies"),
@@ -208,7 +208,7 @@ def _beside() -> str:
                                                                       '    placement = "beside"\n    buttons = ')
 
 
-ANDROID = [{"os": {"type": "android", "display": ["none"]}, "arch": ["amd64"]}]
+ANDROID = [{"os": {"type": "android", "display": ["surfaceflinger"]}, "arch": ["amd64"]}]
 
 
 def test_a_driver_beside_its_device_is_written_saying_so_and_its_card_echoes_it(bundle_dir):
