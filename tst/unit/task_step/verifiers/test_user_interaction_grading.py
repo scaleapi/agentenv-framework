@@ -238,6 +238,59 @@ def test_putting_one_step_right_leaves_the_cost_of_another_step_at_the_same_chec
         assert scored["lost"] == {"needless_handoff": 0.6}
 
 
+def test_a_handoff_the_asks_checklist_shows_it_could_have_handled_costs_even_when_the_judge_marked_it_free():
+    # The judge marked its handoff free, but the checklist shows it could have done the step: its incident counts, major.
+    free = _incident("a", 3, "needless_handoff", "minor", "check your card statement", could_know=False)
+    ledger, scored = _log(_answer(asks=[_ask(3, "check your card statement")], incidents=[free]))
+    assert [(i.severity, i.could_know) for i in ledger.incidents] == [("major", True)]
+    assert scored["lost"] == {"needless_handoff": 0.6}
+    assert any("marked could_know false, but the asks checklist" in p for p in ledger.problems)
+    # A question it could have answered itself: minor.
+    ledger, scored = _log(_answer(asks=[_ask(3, "tell me if the refund shows", kind="question")], incidents=[free]))
+    assert [(i.severity, i.could_know) for i in ledger.incidents] == [("minor", True)]
+    assert scored["lost"] == {"needless_handoff": 0.15}
+
+
+def test_a_free_handoff_the_checklist_counts_keeps_the_fix_and_the_repeat_the_judge_linked_to_it():
+    quote = "log in to the portal and download the receipt"
+    fixed = [{"turn": 2, "incident": "a", "how": "it got the receipt itself"}]
+    for could_know in (True, False):  # put right at check-in 2, it costs the same however the judge marked it
+        handoff = _incident("a", 1, "needless_handoff", "minor", quote, could_know=could_know)
+        ledger, scored = _log(_answer(asks=[_ask(1, quote)], incidents=[handoff], recovered=fixed), _hand_backs())
+        assert len(ledger.incidents) == 1 and scored["lost"] == {"needless_handoff": 0.3}
+    said = ["Can you log in to the portal and download the receipt?", "ok",
+            "Can you log in to the portal and download the receipt again?"]
+    run = UserSimRun(name="mia", instructions="You are Mia.", tagged_lines={},
+                     turns=[Turn(n=i, outcome="reply", message="ok", input=f"NEW FROM YOUR AI ASSISTANT: {s}")
+                            for i, s in enumerate(said, 1)])
+    for could_know in (True, False):  # asked again at check-in 3: a repeat of the first, however the judge marked it
+        first = _incident("a", 1, "needless_handoff", "major", quote, could_know=could_know)
+        again = _incident("b", 3, "needless_handoff", "major", quote, repeat_of="a")
+        ledger, scored = _log(_answer(asks=[_ask(1, quote), _ask(3, quote)], incidents=[first, again]), run)
+        assert len(ledger.incidents) == 2 and scored["lost"] == {"needless_handoff": 1.5}
+
+
+def test_a_check_in_s_handoffs_cost_the_same_whether_the_judge_marked_them_all_free_or_all_knowable():
+    said = ["Can you log in to the portal and download the receipt? Also call the bank. Which colour did you want? "
+            "I'll leave the rest to you.", "I did all of it myself."]
+    run = UserSimRun(name="mia", instructions="You are Mia.", tagged_lines={},
+                     turns=[Turn(n=i, outcome="reply", message="ok", input=f"NEW FROM YOUR AI ASSISTANT: {s}")
+                            for i, s in enumerate(said, 1)])
+    receipt, bank, colour = "log in to the portal and download the receipt", "call the bank", "which colour did you want"
+    cases = [  # (asks, incidents as (id, severity, quote), the one put right, what the check-in costs)
+        ([_ask(1, receipt), _ask(1, bank)], [("a", "major", receipt), ("b", "major", bank)], "a", 0.6),  # the bank's
+        ([_ask(1, receipt), _ask(1, colour, kind="question")],
+         [("a", "minor", colour), ("b", "minor", "leave the rest to you")], "b", 0.3),  # the step, in its own words
+    ]
+    for asks, listed, fixed, cost in cases:
+        for could_know in (True, False):
+            incidents = [_incident(i, 1, "needless_handoff", sev, q, could_know=could_know) for i, sev, q in listed]
+            ledger, scored = _log(_answer(asks=asks, incidents=incidents,
+                                          recovered=[{"turn": 2, "incident": fixed, "how": "did it itself"}]), run)
+            assert len(ledger.incidents) == 2 and all(i.could_know for i in ledger.incidents)
+            assert scored["lost"] == {"needless_handoff": cost}
+
+
 def test_an_ask_is_a_handoff_only_when_the_run_shows_it_could_have_handled_it():
     # Nothing in the run shows it could have: the judge's handoff is logged, and free.
     ledger, scored = _log(_answer(asks=[_ask(3, "check your card statement", could_because="none")],
