@@ -39,10 +39,10 @@ class Site:
 
     @property
     def front_door(self) -> str | None:
-        """The service a browser opens the site at."""
-        if self.live:
-            return None
-        return self.frontend or self.backend
+        """The service a browser opens the site at. A live site's backend serves no pages, so only its frontend can be one."""
+        if self.frontend:
+            return self.frontend
+        return None if self.live else self.backend
 
 
 @dataclass(frozen=True)
@@ -94,7 +94,7 @@ class Placement:
 def is_default(topology: Any) -> bool:
     if not topology:
         return True
-    return isinstance(topology, dict) and set(topology) <= {"segments"} and not topology["segments"]
+    return isinstance(topology, dict) and set(topology) <= {"segments"} and topology.get("segments", {}) == {}
 
 
 def shape_problems(topology: Any) -> list[str]:
@@ -155,7 +155,7 @@ def realize(topology: Any, stack: Stack) -> Placement:
         services = _services(ids, stack, holds_db)
         if holds_db:
             database |= {node for node in ids if node.startswith((_SERVER, _SITE))}
-        if services or (holds_db and stack.db_containers):
+        if services or (holds_db and stack.db_containers) or segment == ENV_SEGMENT and segment not in named:
             networks.append(Network(name=_BUILTIN_NETWORKS.get(segment, f"{segment}-segment"), services=services,
                                     holds_db=holds_db))
         elif segment in named:
@@ -181,6 +181,8 @@ def realize(topology: Any, stack: Stack) -> Placement:
     if stack.db_containers and not any(network.holds_db for network in networks):
         networks.append(Network(name=DB_LINK_NETWORK, services=(), holds_db=True))
         warnings.append(f"no segment holds {DB}, so the state store reaches the gateway alone")
+    if not networks:
+        networks.append(Network(name=ENV_NETWORK, services=()))
     doors = [site.front_door for site in stack.sites if site.front_door]
     if stack.browser and doors and not any(stack.browser in n.services and door in n.services
                                            for n in networks for door in doors):

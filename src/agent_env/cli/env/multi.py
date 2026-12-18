@@ -61,13 +61,13 @@ def put(env_id: str, mcp_servers: tuple[str, ...], websites: tuple[str, ...], co
     computer_envs = _fetch(computers, COMPUTER_ENV_TYPE, "ComputerEnv")
     browser_envs = [] if no_browser else _fetch(browsers, None, "website browser env") if browsers else None
 
-    topology = None
+    named: dict[str, list[str]] = {}
     for pair in segments:
         segment, sep, entries = pair.partition("=")
-        if not sep or not segment or segment in (topology or {}).get("segments", {}):
+        if not sep or not segment or segment in named:
             raise SystemExit(f"Invalid --segment '{pair}': expected NAME=ENTRY[,ENTRY...], each name once")
-        topology = topology or {"segments": {}}
-        topology["segments"][segment] = [entry.strip() for entry in entries.split(",") if entry.strip()]
+        named[segment] = [entry.strip() for entry in entries.split(",") if entry.strip()]
+    topology = {"segments": named} if named else None
 
     user_metadata = {}
     for pair in metadata_pairs:
