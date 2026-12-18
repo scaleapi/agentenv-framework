@@ -78,6 +78,8 @@ Each run checks the bundle's `bundle.toml`, else the card's plugins, the first o
 
 A package of your own can add env types, providers, task steps and stores to agent-env, and `agent-env plugin` lists, checks, adds and removes installed plugins. The [plugin docs](https://www.agentenvframework.com/docs/plugins) show how.
 
+For a third-party sandbox provider example, [`agentenv-floo`](https://pypi.org/project/agentenv-floo/) runs container-mode agents on floo. Its [word-count example](https://github.com/getfloo/agentenv-floo#run-the-word-counter) selects `floo` as the agent provider, sends an A2A message and checks the reply. The plugin is maintained by floo.
+
 ## OpenEnv
 
 Every task in a bundle is an [OpenEnv](https://github.com/openenv/OpenEnv) env, with the `openenv` extra installed (`pip install 'agentenv-framework[openenv]'`). `agent_env.openenv.build_app(bundle)` returns the OpenEnv server for a bundle, a folder or an installed bundle's name, or for a mapping of split names to bundles. Any OpenEnv client resets it to a task, which deploys the task's envs and opens its agent's turn, acts through the envs' tools and an added `end_turn` tool, and gets the task's verifier score as its reward.
