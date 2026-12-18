@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self
 
 from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.templates import TemplateKind, check_declarations, resolve_fields
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 
@@ -112,6 +115,11 @@ class TaskStep(ABC):
     # Fields holding paths into a run's context (``context_path_segments``), as dotted keys with ``[]`` / ``{}`` for each
     # element or value; a bundle rewrites the ids in them as it does entity_refs'.
     context_paths: ClassVar[tuple[str, ...]] = ()
+    # The fields whose templates resolve when the step runs (``resolve_templates``), by the path grammar context_paths
+    # uses, each with what its value becomes; everywhere else ``${`` is literal. Never inherited, as entity_refs isn't.
+    template_fields: ClassVar[Mapping[str, TemplateKind]] = {}
+    # The fields holding commands, which never take templates: lint points a template there at the env map instead.
+    command_fields: ClassVar[tuple[str, ...]] = ()
     # Each field of a scope other than the task's, by its path in the stored step; any other field is task-scoped. A
     # subclass merges its parent's. Such a field is optional, so a step written out without it still builds and runs.
     field_scopes: ClassVar[Mapping[str, FieldScope]] = {"metadata.attribution": FieldScope.USER}
@@ -126,6 +134,9 @@ class TaskStep(ABC):
             cls.entity_refs = None
         if "context_paths" not in vars(cls):
             cls.context_paths = ()
+        if "template_fields" not in vars(cls):
+            cls.template_fields = {}
+        check_declarations(cls)
 
     def __init__(
         self,
@@ -194,6 +205,17 @@ class TaskStep(ABC):
         version reads its latest, applies them here with the method its run uses, so a plan resolves the refs its runs
         read."""
         return {**self.to_dict(), **self.step_param_overrides(context)}
+
+    async def resolve_templates(self, context: TaskStepContext, fields: Optional[Mapping[str, Any]] = None,
+                                ) -> dict[str, Any]:
+        """``fields``, by default this run's (``run_fields``), with every template in a declared field resolved, for the
+        step to use before its first side effect: a copy, never kept on the step, in the context or in ``to_dict``.
+        Records what each reference read, never its value, under ``metadata["templates"][<step id>]``. Raises one
+        ``TemplateError`` naming every reference that can't resolve."""
+        resolved = copy.deepcopy(dict(self.run_fields(context) if fields is None else fields))
+        if read := resolve_fields(self, resolved, os.environ):
+            context.metadata.setdefault("templates", {})[self.id] = read
+        return resolved
 
     def to_dict(self) -> dict[str, Any]:
         base: dict[str, Any] = {"id": self.id, "type": self.type, "version": self.version, "fail_task_on_error": self.fail_task_on_error}

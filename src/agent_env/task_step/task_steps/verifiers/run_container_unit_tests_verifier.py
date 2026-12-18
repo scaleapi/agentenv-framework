@@ -130,6 +130,7 @@ class RewardFile:
 class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
     type: ClassVar[str] = "run_container_unit_tests_verifier"
     entity_refs = (EntityRef.env("env_id"), EntityRef.artifact("hidden_tests.id", version_field="version"))
+    command_fields = ("command", "setup_commands")
 
     def __init__(
         self,

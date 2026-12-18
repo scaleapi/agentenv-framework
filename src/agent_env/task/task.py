@@ -39,7 +39,8 @@ from agent_env.task_step.context import (
     regraft_redacted_keys,
 )
 from agent_env.task_step.context_ops import ContextUpdateOps, build_context_update_ops
-from agent_env.task_step.task_step import RetryConfig, TaskStep
+from agent_env.task_step.task_step import RetryConfig, TaskStep, attach_base_fields
+from agent_env.task_step.templates import TemplateError, declared_strings, seed_template, template_problems
 from agent_env.task_step.usage import STEP_USAGE_KEY
 
 if TYPE_CHECKING:
@@ -135,25 +136,32 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
     seed placeholders replaced in every string leaf, in one left-to-right pass
     so substituted text is never re-scanned. Returns a NEW list, never mutating
     the input. Used by Task.run(); a retry re-dispatches the same substituted
-    step objects, so it executes exactly what the original run executed."""
+    step objects, so it executes exactly what the original run executed.
+
+    In a field a step declares for templates, a seed value is data: it arrives as given and never forms a reference
+    (``seed_template``), and a placeholder inside a reference raises ``TemplateError``."""
     if not seed:
         return list(steps)
     placeholders = re.compile("|".join(re.escape(f"<{key}>") for key in seed))
+    seeded_in_place: set[tuple[int, object]] = set()
 
     def _sub(value):
         if isinstance(value, str):
             return placeholders.sub(lambda match: str(seed[match.group(0)[1:-1]]), value)
         if isinstance(value, list):
-            return [_sub(x) for x in value]
+            return [x if (id(value), i) in seeded_in_place else _sub(x) for i, x in enumerate(value)]
         if isinstance(value, dict):
-            return {k: _sub(v) for k, v in value.items()}
+            return {k: v if (id(value), k) in seeded_in_place else _sub(v) for k, v in value.items()}
         return value
-
-    from agent_env.task_step.task_step import attach_base_fields
 
     out: list["TaskStep"] = []
     for step in steps:
-        data = _sub(step.to_dict())
+        data = step.to_dict()
+        seeded_in_place.clear()
+        for where, _kind, holder, key in list(declared_strings(type(step), data)):
+            holder[key] = seed_template(step, where, holder[key], placeholders, seed)
+            seeded_in_place.add((id(holder), key))
+        data = _sub(data)
         seeded = attach_base_fields(type(step).from_dict(data), data)
         if (keep := getattr(seeded, "seeded_from", None)) is not None:  # a step that keeps something as written
             keep(step)
@@ -509,6 +517,7 @@ class Task:
         problems: list[str] = []
         versions: dict[str, Optional[int]] = {}
         for step in self.steps:
+            problems.extend(template_problems(step))
             problems.extend(step.config_problems())
             with pinned(versions):
                 problems.extend(step.preflight())
@@ -547,8 +556,6 @@ class Task:
                                f"{_registration.failure_note(_registration.TASK_STEPS, step_type)}", *problems]),
                     unmet,
                 )
-            from agent_env.task_step.task_step import attach_base_fields
-
             steps.append(attach_base_fields(step_cls.from_dict(step_dict), step_dict))
         task = cls(
             id=data["id"],
@@ -859,7 +866,7 @@ class Task:
                         continue
                     retry_cfg = _own_retry(step_obj) or implied.get(step_obj.id)
                     if (retry_cfg is not None and retry_counts.get(step_id, 0) < retry_cfg.max_retries
-                            and not isinstance(exc, VerifierNotPassingError)):
+                            and not isinstance(exc, (VerifierNotPassingError, TemplateError))):
                         retryable.append((step_obj, retry_cfg, exc))
                         continue
                     if not getattr(step_obj, "fail_task_on_error", True):
