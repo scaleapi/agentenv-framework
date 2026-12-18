@@ -29,6 +29,8 @@ from agent_env.a2a_agent.offline import OfflineAdapter
 from agent_env.config import configure, get_config
 from agent_env.store.base import ObjectAlreadyExistsError
 from agent_env.task_step.context import DeployedAgent, PromptResponse, TaskStepContext
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY
+from agent_env.task_step.task_steps.always_on_prompts import kept_chars, kept_parts, turn_text
 from agent_env.trajectory import (
     RENORMALIZED,
     TRAJECTORY,
@@ -242,6 +244,81 @@ def test_native_contexts_group_turns_by_agent_and_context_in_run_order(store):
     assert [turn.final for turn in turns] == [None, ["all done"], None]
     assert turns[2].error == {"kind": "agent_error", "message": "boom"}
     assert [turn.inbound for turn in turns] == [["first ask"], ["then t2"], ["first ask"]]
+
+
+def _always_on(store: GrantingObjectStore, prompts: list[list[dict]], *, timeline=lambda events: events,
+               record: dict | None = None) -> TaskStepContext:
+    """A run of an always_on step (``week``) that sent ``prompts``, one per turn: its prompt response keeps each cut,
+    and its stored timeline (``timeline`` of the events as the step logs them) keeps each whole."""
+    kept, events = [], [{"event": "start"}]
+    for number, parts in enumerate(prompts, 1):
+        kept.append(kept_parts(parts, kept_chars(kept)))
+        events += [{"event": "wake", "n": number, **turn_text(parts)}, {"event": "agent_turn_end", "n": number}]
+    urls = [_native(store, f"w{number}", [_say(f"s{number}", f"answer {number}")])
+            for number in range(1, len(prompts) + 1)]
+    response = PromptResponse(
+        prompt_id="ask", response="all done", prompt_text="first ask", agent_name="solver", a2a_context_id="ctx-ao",
+        step_id="week", source_agent_per_turn_prompt_parts=kept, target_agent_per_turn_trajectory_object_urls=urls,
+        target_agent_per_turn_trajectories=[{"format": NATIVE, "atif": None} for _ in urls])
+    if record is None:
+        record = {"object_url": store.put("always_on_timeline/week.json",
+                                          json.dumps({"timeline": timeline(events)}).encode(), allow_overwrite=True)}
+    context = _context(response)
+    context.metadata[ALWAYS_ON_KEY] = {"week": record}
+    return context
+
+
+def _users(store: GrantingObjectStore, entry) -> list[str]:
+    return [step["message"] for step in _stored(store, entry)["steps"] if step["source"] == "user"]
+
+
+@pytest.mark.asyncio
+async def test_an_always_on_turn_whose_prompt_its_step_kept_cut_has_its_whole_prompt_from_the_run_s_timeline(store):
+    long = "news: " + "y" * 6_000 + "\nend of the alert"
+    context = _always_on(store, [[{"kind": "text", "text": "the rules"}, {"kind": "text", "text": long}],
+                                 [{"kind": "text", "text": "a short wake"}]])
+    [entry], refused = await renormalize_run("run-1", context)
+    assert refused == [] and entry.status == "valid" and entry.turns == 2
+    assert _users(store, entry) == [f"the rules\n\n{long}", "a short wake"]
+    assert (entry.prompts_cut, entry.prompts_joined) == ([], [])
+    assert (_record_of(store, entry)["contexts"][0]["prompts_cut"], _record_of(store, entry)["contexts"][0][
+        "prompts_joined"]) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_a_turn_the_run_s_timeline_has_no_event_for_keeps_its_cut_prompt_and_the_record_names_it(store):
+    first, last = "a" * 5_000, "b" * 5_000
+    context = _always_on(store, [[{"kind": "text", "text": first}], [{"kind": "text", "text": last}]],
+                         timeline=lambda events: events[:3])  # the run's timeline stops before its last wake
+    [entry], _ = await renormalize_run("run-1", context)
+    assert entry.status == "valid" and _users(store, entry) == [first, "b" * 4_000 + "… (cut)"]
+    cut = [{"turn": 2, "reason": "the run's timeline has no event for it"}]
+    assert entry.prompts_cut == cut and _record_of(store, entry)["contexts"][0]["prompts_cut"] == cut
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_timeline_wasn_t_stored_or_doesn_t_read_names_each_cut_turn(store):
+    prompts = [[{"kind": "text", "text": "short"}], [{"kind": "text", "text": "c" * 5_000}]]
+    unstored = _always_on(store, prompts, record={"timeline_store_error": "OSError: bucket gone", "timeline_tail": []})
+    [entry], _ = await renormalize_run("run-1", unstored)
+    assert entry.prompts_cut == [{"turn": 2, "reason": "the run's timeline wasn't stored (OSError: bucket gone)"}]
+    gone = _always_on(store, prompts, record={"object_url": store.object_url("always_on_timeline/gone.json")})
+    [entry], _ = await renormalize_run("run-1", gone)
+    [cut] = entry.prompts_cut
+    assert cut["turn"] == 2 and cut["reason"].startswith("the run's timeline doesn't read: ")
+    assert _users(store, entry) == ["short", "c" * 4_000 + "… (cut)"]
+
+
+@pytest.mark.asyncio
+async def test_a_timeline_stored_before_it_kept_lengths_gives_a_cut_prompt_s_text_as_one(store):
+    def without_lengths(events):
+        return [{key: value for key, value in event.items() if key != "text_lengths"} for event in events]
+
+    context = _always_on(store, [[{"kind": "text", "text": "rules"}, {"kind": "text", "text": "d" * 5_000}]],
+                         timeline=without_lengths)
+    [entry], _ = await renormalize_run("run-1", context)
+    assert _users(store, entry) == ["rules\n" + "d" * 5_000]
+    assert (entry.prompts_cut, entry.prompts_joined) == ([], [1])
 
 
 def _record_of(store: GrantingObjectStore, entry) -> dict:

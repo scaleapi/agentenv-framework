@@ -140,3 +140,19 @@ def test_renormalize_names_each_context_and_the_export_that_writes_them_out(stor
     assert "solver, context ctx-1: 2 turns, valid, adapter 3.4.0, redacted 1 run-secret" in result.stdout
     assert f"agent-env trajectory export {INSTANCE} --renormalized 20261217T000000Z-ab12" in result.stdout
     assert "solver, context ctx-2: refused: turn 1 was stored as its atif/1 copy" in result.stderr
+
+
+def test_renormalize_names_each_turn_whose_prompt_stays_cut_and_each_whose_text_is_one_part(store, monkeypatch):
+    _instance(monkeypatch, {})
+    monkeypatch.setattr(renormalize_module, "get_task_instance_store", export_module.get_task_instance_store)
+
+    async def renormalized(instance_id, context, *, agent_version, sandbox_type):
+        return ([Renormalized("solver", "ctx-1", 4, url="u", adapter_version="3.4.0", attempt="a1",
+                              prompts_cut=[{"turn": 4, "reason": "the run's timeline has no event for it"}],
+                              prompts_joined=[1, 2])], [])
+
+    monkeypatch.setattr(renormalize_module, "renormalize_run", renormalized)
+    result = CliRunner().invoke(cli, ["trajectory", "renormalize", INSTANCE])
+    assert result.exit_code == 0
+    assert "  turn 4's prompt is cut, as its step kept it: the run's timeline has no event for it" in result.stdout
+    assert "  turns 1, 2: the prompt's text is one part, as the run's timeline keeps it" in result.stdout
