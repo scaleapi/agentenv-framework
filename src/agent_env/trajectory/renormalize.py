@@ -171,10 +171,9 @@ def _whole_prompts(context: TaskStepContext, response: PromptResponse, parts: li
         error = record.get("timeline_store_error")
         return whole_prompts(parts, None, missing=f"the run's timeline wasn't stored{f' ({error})' if error else ''}")
     try:
-        timeline = stored_timeline(record)
+        return whole_prompts(parts, stored_timeline(record))
     except Exception as exc:
         return whole_prompts(parts, None, missing=f"the run's timeline doesn't read: {type(exc).__name__}: {exc}")
-    return whole_prompts(parts, timeline)
 
 
 async def renormalize_run(instance_id: str, context: TaskStepContext, *, agent_version: int | None = None,

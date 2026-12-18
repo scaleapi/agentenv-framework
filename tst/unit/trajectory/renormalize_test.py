@@ -310,6 +310,18 @@ async def test_a_run_whose_timeline_wasn_t_stored_or_doesn_t_read_names_each_cut
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("timeline", [[None], "a text", {"wake": 1}, 5], ids=["null_event", "text", "object", "number"])
+async def test_a_timeline_stored_in_another_shape_names_each_cut_turn_and_the_context_still_renormalizes(store,
+                                                                                                         timeline):
+    prompts = [[{"kind": "text", "text": "short"}], [{"kind": "text", "text": "c" * 5_000}]]
+    [entry], refused = await renormalize_run("run-1", _always_on(store, prompts, timeline=lambda events: timeline))
+    assert refused == [] and entry.status == "valid"
+    [cut] = entry.prompts_cut
+    assert cut["turn"] == 2 and cut["reason"].startswith("the run's timeline doesn't read: ")
+    assert _users(store, entry) == ["short", "c" * 4_000 + "… (cut)"]
+
+
+@pytest.mark.asyncio
 async def test_a_timeline_stored_before_it_kept_lengths_gives_a_cut_prompt_s_text_as_one(store):
     def without_lengths(events):
         return [{key: value for key, value in event.items() if key != "text_lengths"} for event in events]
