@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MCP_MAX_RETRIES = 5
 EXPORT_STATE_TIMEOUT_SECONDS = 60
+MCP_CONNECT_TIMEOUT_SECONDS = 30.0
+MCP_READ_TIMEOUT_SECONDS = 300.0
 
 
 def environment_base_url(gateway_url: Optional[str], environment_name: str, mcp: bool = True) -> str:
@@ -291,7 +293,7 @@ async def _mcp_session(mcp_url: str) -> AsyncIterator[ClientSession]:
     """An initialized MCP session with ``mcp_url``, on a client with mcp's own defaults, sending the slot door's header
     the running step's grant gives it (``granted_door_headers``)."""
     async with httpx.AsyncClient(headers=granted_door_headers(mcp_url) or None, follow_redirects=True,
-                                 timeout=httpx.Timeout(30.0, read=300.0)) as http_client, \
+                                 timeout=httpx.Timeout(MCP_CONNECT_TIMEOUT_SECONDS, read=MCP_READ_TIMEOUT_SECONDS)) as http_client, \
             streamable_http_client(mcp_url, http_client=http_client) as (read_stream, write_stream, _), \
             ClientSession(read_stream, write_stream) as session:
         await session.initialize()
