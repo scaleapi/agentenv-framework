@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import importlib.metadata
 import json
+import math
 import logging
 import shlex
 import shutil
@@ -162,7 +163,8 @@ def compose(env: ComputerEnv, pairs: list[tuple[str, str]] | None = None,
             results[form, arch] = result = future.result()
             progress.ended(f"{form}/{arch}", result)
             record.finished(form, arch, result)
-    record.computer(_computer(env, base, record.built(), record.built("disk"), record.built("vm_bundle")))
+    record.computer(_computer(env, base, record.built(), record.built("disk"), record.built("vm_bundle"),
+                              record.built("emulator")))
     return results
 
 
@@ -171,7 +173,8 @@ def current(env: ComputerEnv) -> bool:
     leaves it not."""
     computer, record = env.metadata.get("computer"), Record(env)
     return computer is not None and computer.get("images") == record.built() and computer.get(
-        "disks", {}) == record.built("disk") and computer.get("vm_bundles", {}) == record.built("vm_bundle")
+        "disks", {}) == record.built("disk") and computer.get("vm_bundles", {}) == record.built("vm_bundle") and computer.get(
+        "emulators", {}) == record.built("emulator")
 
 
 def pending(env: ComputerEnv, sandbox_provider: SandboxProvider | None = None,
@@ -325,9 +328,12 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
         for app in env.composed_apps():
             _stage_app(context, app, base, {})
         settings = _build_settings_with_defaults(env, base)
+        downloads = [download for download in layer.install.downloads or [] if download.arch in (None, arch)]
         cpus, memory_mb = boot.DISK_SIZES["android"]
         key = attempt.key = _key(base=base_key, context=_digest(context), build_settings=settings,
+                                 downloads=[download.model_dump() for download in downloads],
                                  emulator=emulator.model_dump(exclude={"sdk"}),
+                                 prepare=builder.sha256_of(android_emulator.PREPARE),
                                  size=[cpus, memory_mb], layout=android_emulator.LAYOUT_VERSION, form="emulator",
                                  arch=arch, format=FORMAT)
         _, _, pinned = _stored(env, key)
@@ -345,14 +351,14 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
             progress.say(f"{pair}: {line}")
 
         attempt.stage = "base"
-        base_tag = base_key.removeprefix("sha256:")
+        base_tag, base_folder = base_key.removeprefix("sha256:"), None
         with holding_locks([f"android-base:{base_tag}"], lambda: progress.at(
                 pair, "waiting", "waiting for the compose of the same base under way on this machine")):
             if (base_image := registry.served(base_tag)) is None:
                 progress.at(pair, "composing", "laying out the SDK, the emulator's libraries and the driver's Python")
                 android_emulator.check_stable(emulator.sdk, say)
                 base_root = Path(work) / "base"
-                android_emulator.base_layer(emulator.sdk, base.os.api, base_root, launcher_image, say)
+                base_folder = android_emulator.base_layer(emulator.sdk, base.os.api, base_root, launcher_image, say)
                 base_image = registry.push(android_emulator.built(
                     base_root, android_emulator.BASE_DOCKERFILE, f"agentenv-android-base:{base_tag[:16]}",
                     {KEY_LABEL: base_key}), base_tag)
@@ -368,8 +374,18 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
         url, sha256 = android_emulator.python()
         python_folder = android_emulator.unpack_python(
             pinned_fetched(url, sha256, android_emulator.python_path(sha256), say), Path(work) / "python")
+        android_emulator.downloaded(root / "composed" / "beside" / name, downloads, say)
         android_emulator.install_packages(root / "composed" / "beside" / name, install.python,
                                           context / "protocol" if protocol else None, python_folder, launcher_image)
+        attempt.stage = "prepare"
+        progress.at(pair, "composing", "booting the device once to ready it, its settings applied and its apps in")
+        if base_folder is None:
+            base_folder = android_emulator.exported_base(base_image, Path(work) / "base")
+        android_emulator.prepared(
+            root / "composed" / "avd", base_folder,
+            [context / layer.folder / apk.path for apk in install.apks or []], Path(work) / "apks", launcher_image,
+            gpu=emulator.gpu, cpus=math.ceil(cpus), memory_mb=memory_mb, animations=settings.get("animations"),
+            locale=settings.get("locale"))
         attempt.stage = "push"
         image = registry.push(android_emulator.built(
             root, android_emulator.composed_dockerfile(base_image), f"agentenv-android:{key[7:23]}", {KEY_LABEL: key}),
@@ -1223,11 +1239,12 @@ def _pinned_protocol(folder: Path, install: Install) -> str | None:
 
 
 def _computer(env: ComputerEnv, base: ComputerArtifact, built: dict[str, str], disks: dict[str, str],
-              bundles: dict[str, str]) -> dict | None:
+              bundles: dict[str, str], emulators: dict[str, str]) -> dict | None:
     """Write the env's computer over the images ``built``, by arch, joined into one index in the env's image store, signed
     in to it: its arches those, its OS and session the base's, its settings the base's with the env's values as their
     defaults; with a disk form over ``disks`` when there's one for each of those arches; for a base that's a disk alone,
-    Windows or Omarchy, over its disks alone; for a macOS base, over its VM bundles alone. None when nothing built."""
+    Windows or Omarchy, over its disks alone; for a macOS base, over its VM bundles alone; for an Android base, over
+    its emulator images alone. None when nothing built."""
     config = {name: setting.model_dump() for name, setting in base.config.items()}
     for name, value in env.computer_values().items():
         config[name]["default"] = value
@@ -1242,6 +1259,11 @@ def _computer(env: ComputerEnv, base: ComputerArtifact, built: dict[str, str], d
         arches = [arch for arch in base.arch if arch in bundles]
         forms = {"vm_bundle": {**base.forms.vm_bundle.model_dump(), "image": bundles[arches[0]]}}
         return _written(env, base, arches, config, forms)
+    if base.forms.emulator is not None:
+        if not emulators:
+            return None
+        return _written(env, base, [arch for arch in base.arch if arch in emulators], config,
+                        {"emulator": base.forms.emulator.model_dump()})
     if not built:
         return None
     arches = [arch for arch in base.arch if arch in built]

@@ -10,11 +10,14 @@ import stat
 import subprocess
 import tarfile
 import tomllib
+import uuid
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+
+from agentenv_protocol.computer.app import Download
 
 from agent_env.artifact.artifacts.computer import EmulatorSdk
 from agent_env.config.paths import cache_root
@@ -23,6 +26,50 @@ from agent_env.env.envs.computer.utils.pinned import fetched
 #: The recipe an emulator computer's base layer is laid out by: the libraries the emulator opens and the driver's
 #: CPython, pinned (``base.toml``).
 RECIPE = Path(__file__).resolve().parents[4] / "computers" / "emulator" / "android"
+#: The script that boots the device once in the launcher and readies it for every deploy (``prepared``).
+PREPARE = RECIPE.parent / "prepare-android"
+
+
+def exported_base(image: str, into: Path) -> Path:
+    """The base layer of the emulator image ``image``, pulled already, copied out of it to ``into``: ``into/base``."""
+    container = f"agentenv-android-base-{uuid.uuid4().hex}"
+    subprocess.run(["docker", "create", "--name", container, image, "disk"], check=True, capture_output=True, text=True)
+    try:
+        into.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["docker", "cp", f"{container}:/disk/base", str(into)], check=True, capture_output=True,
+                       text=True)
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+    return into / "base"
+
+
+def prepared(avd: Path, base: Path, apks: list[Path], staging: Path, launcher: str, *, gpu: str, cpus: int,
+             memory_mb: int, animations: bool | None, locale: str | None) -> None:
+    """The AVD folder ``avd`` given the user data every deploy boots on: the device booted once in ``launcher``'s image,
+    on this machine's KVM, from ``base``, at ``gpu``, ``cpus`` and ``memory_mb``, as a deploy boots it; ``animations``
+    and ``locale`` set, when given; ``apks`` installed in their order, staged in ``staging`` (``prepare-android``)."""
+    staging.mkdir(parents=True, exist_ok=True)
+    for index, apk in enumerate(apks):
+        shutil.copy(apk, staging / f"{index:03d}-{apk.name}")
+    settings = {"GPU": gpu, "CPUS": str(cpus), "MEMORY_MB": str(memory_mb),
+                "ANIMATIONS": "" if animations is None else str(animations).lower(), "LOCALE": locale or ""}
+    subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "--device", "/dev/kvm",
+                    "--user", f"{os.getuid()}:{os.getgid()}", "--group-add", str(os.stat("/dev/kvm").st_gid),
+                    "-v", f"{base}:/base:ro", "-v", f"{avd}:/work/avd", "-v", f"{staging}:/work/apks:ro",
+                    "-v", f"{PREPARE}:/prepare-android:ro",
+                    *(arg for name, value in settings.items() for arg in ("-e", f"{name}={value}")),
+                    "--entrypoint", "/bin/bash", launcher, "/prepare-android"],
+                   check=True, capture_output=True, text=True)
+
+
+def downloaded(layer: Path, downloads: list[Download], say: Callable[[str], None]) -> None:
+    """Each of ``downloads`` fetched into this machine's cache, refused unless it comes with its sha256, and copied to
+    its ``to`` in ``layer``."""
+    for download in downloads:
+        cached = fetched(download.url, download.sha256, cache_root() / "android" / "downloads" / download.sha256, say)
+        to = layer / download.to
+        to.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(cached, to)
 
 
 def sdk_path(sha256: str) -> Path:

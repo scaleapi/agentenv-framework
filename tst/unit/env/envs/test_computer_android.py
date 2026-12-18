@@ -17,6 +17,7 @@ import pytest
 from pydantic import ValidationError
 
 from agentenv_protocol.computer import DriverDeclaration
+from agentenv_protocol.computer.app import Download
 
 from agent_env.artifact.artifacts.computer import ComputerArtifact, EmulatorSdk
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
@@ -125,8 +126,9 @@ class FakeNoKvm(FakeKvm):
 
 
 def _composed(tmp_path, monkeypatch, provider: SandboxProvider, held: dict[str, str] | None = None,
-              driver_code: str = "class Phone: ...\n") -> tuple[dict, list[str]]:
-    """The amd64 emulator an env of the shipped android-13 and a phone driver of ``driver_code`` composes on
+              driver_code: str = "class Phone: ...\n",
+              downloads: list[Download] | None = None) -> tuple[Env, list[str]]:
+    """The env of the shipped android-13 and a phone driver of ``driver_code``, its amd64 emulator composed on
     ``provider``, with an image store holding ``held``'s images by key; and the keys it looked up."""
     looked_up: list[str] = []
 
@@ -137,28 +139,33 @@ def _composed(tmp_path, monkeypatch, provider: SandboxProvider, held: dict[str, 
     monkeypatch.setattr(composer, "_stored", stored)
     (tmp_path / "driver.py").write_text(driver_code)
     bundle = FileArtifactUniverse.put_bundled("@local/~/kit/phone__files", files={"driver.py": tmp_path / "driver.py"})
-    install = AndroidInstall(services=[AndroidService(name="driver", command="venv/bin/python driver.py")])
+    install = AndroidInstall(services=[AndroidService(name="driver", command="venv/bin/python driver.py")],
+                             downloads=downloads)
     put = ComputerDriverEnv.put(id="@local/~/kit/phone", module="driver.py:Phone", files=bundle, port=18765,
                                 install={"android": install}, placement="beside", declaration=DECLARATION)
     base = ComputerArtifact.put(**_android_13().model_dump(exclude_none=True))
     env = ComputerEnv.put(id="@local/~/kit/phone-env", computer=base, driver=Env.get(put.id, put.version),
                           environment_name="phone", composing=Composing(sandbox_provider=provider))
-    return Env.get(env.id, env.version).metadata["composed"]["emulator"]["amd64"], looked_up
+    return Env.get(env.id, env.version), looked_up
 
 
 def test_an_emulator_its_store_holds_is_reused_on_a_machine_without_kvm(local_stores, cli_routing, tmp_path,
                                                                          monkeypatch):
     _, (key,) = _composed(tmp_path, monkeypatch, FakeNoKvm())
 
-    result, _ = _composed(tmp_path, monkeypatch, FakeNoKvm(), held={key: f"registry.example/phone@{key}"})
+    env, _ = _composed(tmp_path, monkeypatch, FakeNoKvm(), held={key: f"registry.example/phone@{key}"})
 
+    result = env.metadata["composed"]["emulator"]["amd64"]
     assert (result["status"], result["reused"], result["image"]) == ("unverified", True, f"registry.example/phone@{key}")
+    assert env.metadata["computer"]["emulators"] == {"amd64": result["image"]}
+    assert env.computer_artifact().forms.emulator == env.computer.forms.emulator
 
 
 def test_an_emulator_no_store_holds_is_refused_on_a_machine_without_kvm_saying_where_to_compose_it(
         local_stores, cli_routing, tmp_path, monkeypatch):
-    result, _ = _composed(tmp_path, monkeypatch, FakeNoKvm())
+    env, _ = _composed(tmp_path, monkeypatch, FakeNoKvm())
 
+    result = env.metadata["composed"]["emulator"]["amd64"]
     assert result["status"] == "failed"
     assert "compose it on a Linux machine with KVM" in result["reason"]
 
@@ -168,8 +175,32 @@ def test_an_emulators_key_is_the_same_for_the_same_inputs_and_new_when_its_drive
     _, first = _composed(tmp_path, monkeypatch, FakeNoKvm())
     _, again = _composed(tmp_path, monkeypatch, FakeNoKvm())
     _, changed = _composed(tmp_path, monkeypatch, FakeNoKvm(), driver_code="class Phone:\n    tapped = True\n")
+    _, downloading = _composed(tmp_path, monkeypatch, FakeNoKvm(), downloads=[
+        Download(url="https://example.com/tool", sha256="ab" * 32, to="bin/tool")])
 
     assert first == again != changed
+    assert downloading not in (first, changed)
+
+
+def test_a_drivers_downloads_are_fetched_by_sha256_and_put_at_their_place_in_its_folder(monkeypatch, tmp_path):
+    fetched = []
+
+    def fetching(url, sha256, path, say):
+        fetched.append((url, sha256))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(url.encode())
+        return path
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(android_emulator, "fetched", fetching)
+    downloads = [Download(url="https://example.com/tool", sha256="ab" * 32, to="bin/tool"),
+                 Download(url="https://example.com/model", sha256="cd" * 32, to="model.bin")]
+
+    android_emulator.downloaded(tmp_path / "layer", downloads, lambda line: None)
+
+    assert fetched == [("https://example.com/tool", "ab" * 32), ("https://example.com/model", "cd" * 32)]
+    assert (tmp_path / "layer" / "bin" / "tool").read_bytes() == b"https://example.com/tool"
+    assert (tmp_path / "layer" / "model.bin").read_bytes() == b"https://example.com/model"
 
 
 def test_the_sdk_packages_are_fetched_into_the_cache_by_name_once(monkeypatch, tmp_path):
@@ -357,3 +388,26 @@ def test_the_composed_layer_holds_the_avd_and_each_layer_beside_run_from_its_own
     assert (composed / "beside" / "driver-phone" / "driver.py").read_text() == "class Phone: ...\n"
     assert (tmp_path / "disk" / "guest").read_text() == "android"
     assert json.loads((composed / "layout.json").read_text())["version"] == android_emulator.LAYOUT_VERSION
+
+
+def test_the_device_is_readied_with_its_build_settings_and_its_apks_in_their_order(monkeypatch, tmp_path):
+    runs = []
+    monkeypatch.setattr(android_emulator.subprocess, "run", lambda args, **kwargs: runs.append(args))
+    real_stat = os.stat
+    monkeypatch.setattr(android_emulator.os, "stat", lambda path, **kwargs: SimpleNamespace(st_gid=108)
+                        if path == "/dev/kvm" else real_stat(path, **kwargs))
+    apks = []
+    for name in ("keyboard.apk", "app.apk"):
+        (tmp_path / name).write_bytes(name.encode())
+        apks.append(tmp_path / name)
+
+    android_emulator.prepared(tmp_path / "avd", tmp_path / "base", apks, tmp_path / "staged", "launcher:1",
+                              gpu="swiftshader_indirect", cpus=4, memory_mb=4096, animations=False, locale="fr-FR")
+
+    (args,) = runs
+    variables = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "-e")
+    assert variables == {"GPU": "swiftshader_indirect", "CPUS": "4", "MEMORY_MB": "4096", "ANIMATIONS": "false",
+                         "LOCALE": "fr-FR"}
+    assert ["--device", "/dev/kvm"] == args[args.index("--device"):args.index("--device") + 2]
+    assert sorted(path.read_bytes() for path in (tmp_path / "staged").iterdir()) == [b"app.apk", b"keyboard.apk"]
+    assert sorted(path.name for path in (tmp_path / "staged").iterdir()) == ["000-keyboard.apk", "001-app.apk"]
