@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
@@ -112,28 +112,41 @@ class _OldStore(LocalPostgresStateProvider):
         return ["  servicedb:", "    image: postgres:16"]
 
 
-def _deploy_on_old_store(monkeypatch, topology):
-    monkeypatch.setattr("agent_env.providers.env_state.build_state_provider", lambda state_type: _OldStore())
-    vm = mock_provider()
-    vm.create_vm.side_effect = RuntimeError("reached the VM")
+def _compose_on(store, topology):
+    provider = EnvironmentGatewayProvider()
+    provider._topology = topology
     servers = [MCPServerConfig(image="mcp-shell", environment_name="shell"),
                MCPServerConfig(image="mcp-github", environment_name="github")]
-    return vm, EnvironmentGatewayProvider()._deploy_gateway(
-        vm, state_instance=MagicMock(state_type="old"), mcp_servers=servers, mcp_server_images=[], topology=topology)
+    return provider.create_docker_compose(mcp_servers=servers, state_provider=store, state_instance=store.default_instance())
 
 
-def test_a_deploy_refuses_a_store_that_cant_take_the_segments_networks_before_it_creates_a_vm(monkeypatch):
-    vm, deploy = _deploy_on_old_store(monkeypatch, SPLIT_DB)
-    with pytest.raises(ValueError, match="state store _OldStore can't place its containers in the segments"):
-        asyncio.run(deploy)
-    vm.create_vm.assert_not_called()
+def test_a_store_that_cant_take_the_segments_networks_is_named_when_they_move_its_containers():
+    with pytest.raises(ValueError, match="State store _OldStore can't place its containers in the segments"):
+        _compose_on(_OldStore(service_db_config=ServiceDBConfig(db_web_image=None, db_mcp_image=None)), SPLIT_DB)
 
 
-def test_such_a_store_still_deploys_segments_that_leave_the_database_where_it_was(monkeypatch):
-    _, deploy = _deploy_on_old_store(monkeypatch, ISOLATED)
-    with pytest.raises(Exception) as raised:
-        asyncio.run(deploy)
-    assert "can't place its containers" not in str(raised.value)
+def test_such_a_store_still_renders_segments_that_leave_the_database_where_it_was():
+    compose = yaml.safe_load(_compose_on(_OldStore(service_db_config=ServiceDBConfig(db_web_image=None, db_mcp_image=None)), ISOLATED))
+    assert compose["services"]["shell"]["networks"] == ["dev-segment"]
+    assert compose["services"]["servicedb"] == {"image": "postgres:16"}
+
+
+def test_a_chain_never_tries_a_link_that_cant_keep_segments(monkeypatch):
+    env = MultiEnv(id="dev-world", version=1, mcp_server_envs=[_server("shell"), _server("github")], topology=ISOLATED)
+    launched = []
+    monkeypatch.setattr("agent_env.providers.env_state.acquire_state_for_deploy", AsyncMock(return_value=MagicMock(state_type="external")))
+
+    async def launch(self, sandbox_provider, *args, **kwargs):
+        launched.append(sandbox_provider.links)
+        raise RuntimeError("launched")
+
+    monkeypatch.setattr(EnvironmentGatewayProvider, "_launch", launch)
+    containers, vms = mock_provider(SUPPORTED_SANDBOX_MODES=("container",), PRIVATE_NETWORK=True), mock_provider()
+    chain = mock_provider(SUPPORTED_SANDBOX_MODES=("container",))
+    chain.links = (containers, vms)
+    with pytest.raises(RuntimeError, match="launched"):
+        asyncio.run(EnvironmentGatewayProvider().deploy(env, chain))
+    assert launched == [(vms,)]
 
 
 def test_segments_deploy_on_a_chain_when_one_of_its_links_creates_vms(monkeypatch):
@@ -170,7 +183,7 @@ def test_a_deploy_refuses_a_segment_for_a_browser_that_runs_on_a_sandbox_of_its_
         "joins no segment"]
 
 
-def test_a_deploy_refuses_a_store_whose_healthcheck_cant_take_the_networks_before_it_creates_a_vm(monkeypatch):
+def test_a_store_whose_healthcheck_cant_take_the_networks_is_named_too():
     class OldHealthcheck(LocalPostgresStateProvider):
         def render_healthcheck_service(self, environment_names, *, instance=None):
             return ["  servicedb:", "    image: postgres:16"]
@@ -178,10 +191,5 @@ def test_a_deploy_refuses_a_store_whose_healthcheck_cant_take_the_networks_befor
         def render_sidecar_containers(self, environment_names, *, host_port=None, host_ips=None, networks=()):
             return []
 
-    monkeypatch.setattr("agent_env.providers.env_state.build_state_provider", lambda state_type: OldHealthcheck())
-    vm = mock_provider()
-    with pytest.raises(ValueError, match="state store OldHealthcheck can't place its containers in the segments"):
-        asyncio.run(EnvironmentGatewayProvider()._deploy_gateway(
-            vm, state_instance=MagicMock(state_type="old"), mcp_servers=[MCPServerConfig(image="mcp-shell", environment_name="shell")],
-            mcp_server_images=[], topology=SPLIT_DB))
-    vm.create_vm.assert_not_called()
+    with pytest.raises(ValueError, match="State store OldHealthcheck can't place its containers in the segments"):
+        _compose_on(OldHealthcheck(service_db_config=ServiceDBConfig(db_web_image=None, db_mcp_image=None)), SPLIT_DB)
