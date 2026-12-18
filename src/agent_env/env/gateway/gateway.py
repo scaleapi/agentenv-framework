@@ -43,6 +43,7 @@ from .constants import (
     AGENT_ENV_COMPUTER_HEADER,
     AGENT_ENV_HIDDEN_BY_DEFAULT_META_KEY,
     AGENT_ENV_ROLE_HEADER,
+    AGENT_ENV_ROLE_TOKEN_HEADER,
     AGENT_ENV_ROLE_META_KEY,  # noqa: F401  (the server module serves the whole vocabulary, used in this file or not)
     AGENT_ENV_SESSION_META_KEY,  # noqa: F401
     CARD_FETCH_TIMEOUT_S,
@@ -52,6 +53,7 @@ from .constants import (
     CHANGES_PAGE_MAX,
     CHILD_DISCOVERY_TIMEOUT_S,
     CONTROL_ROUTES,
+    CONTROL_TOKEN_HEADER,
     DATA_PLANE_LOAD_TIMEOUT_MAX_S,
     DEFAULT_ROLE,
     EXT_WEBSITE_URI,
@@ -87,6 +89,7 @@ from .clock_followers import ClockFollowers, parse_wait
 from .console_session import ConsoleSession, LinkRedaction, without_session_cookie
 from .deferred_calls import DeferredCalls
 from .get_time import GET_TIME_TOOL_NAME, build_get_time_tool
+from .role_tokens import is_role_token
 from .rest_proxy import (
     ROLE_HEADER_BYTES,
     UpstreamResponse,
@@ -105,6 +108,7 @@ from .rest_proxy import (
     lowered,
     operations,
     reaches_child_mcp,
+    read_child_card,
     refuse_websocket,
     relay_websocket,
     rewrite_child_card,
@@ -162,6 +166,9 @@ class Gateway:
     STARTUP_DISCOVERY_TIMEOUT_S = 60.0  # startup discovery past it fails open, like a failed one; uvicorn must come up
     BARRIER_READ_AHEAD_MAX_BYTES = 8 * 1024 * 1024  # a larger sized body held by a barrier streams, its window to the last byte
     TRIGGER_BARRIER_TIMEOUT_S = 30.0  # a barrier may ask for less; past it the call is answered anyway
+    SERVER_CONFIG_TIMEOUT_S = 30.0  # one config extension call, as long as apply_server_config gives one by default
+    SERVER_CONFIG_REPLY_EXCERPT_CHARS = 200
+    SERVER_CONFIG_DETAIL_MAX_CHARS = 300
     # Must be >= the largest timeout any client can ask for, or the proxy severs a load the
     # client was still legitimately waiting on -- the ordering this module's constants file
     # documents (client add_data >= gateway REST proxy >= actual load time). Clients now
@@ -191,6 +198,7 @@ class Gateway:
         listed_by_name: Iterable[str] = (),
         console_urls: Mapping[str, str] | None = None,
         console_frame_ancestors: Iterable[str] = (),
+        require_role_tokens: bool = False,
     ):
         """`provider_headers` names the headers the sandbox provider in front of the gateway is sent, its credentials,
         which the gateway takes off every request it forwards to a service behind it. `clock_followers` names the
@@ -205,7 +213,12 @@ class Gateway:
         that are computers, a multi env's: an input call to one's tools makes its caller the role driving it, which the
         requests its browser sends take. `console_urls` are the env's SQL consoles by key, each served at /svc/<key>/
         only with the control token or, on pgweb, a session minted from it, and not at all without one;
-        `console_frame_ancestors` are the origins besides its own that may show pgweb in a frame."""
+        `console_frame_ancestors` are the origins besides its own that may show pgweb in a frame. With
+        `require_role_tokens`, a request is served as a role other than the default one when it presents that role's
+        token (``role_token``) or the control token, which the gateway then needs, and takes the role driving a
+        computer when it presents that computer's own control token or the gateway's."""
+        if require_role_tokens and not control_token:
+            raise ValueError("require_role_tokens needs a control token: a role's token is derived from it")
         self.host = host
         self.port = port
         self.server_name = server_name
@@ -227,6 +240,7 @@ class Gateway:
         self.gateway_mode = gateway_mode
         self._service_db_url = service_db_url
         self._control_bearer = f"Bearer {control_token}".encode() if control_token else None
+        self._role_token_key = control_token if require_role_tokens else None
         self._control_token_children = frozenset(control_token_children)
         self._child_bearers = {name: f"Bearer {token}".encode() for name, token in (child_control_tokens or {}).items()}
         self._token_paths = token_paths(self._mcp_endpoints, self.rest_proxy_urls,
@@ -639,6 +653,19 @@ class Gateway:
             return value
         return value if path == CLOCK_WATCH_PATH or child == owner else None
 
+    def _with_token_header(self, path: str, headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+        """``headers`` going on to ``path``, with the token they carry to a child's /svc route in ``CONTROL_TOKEN_HEADER``
+        too when it is one the gateway passes on (``_passed_authorization``): a child on a sandbox of its own is
+        reached through that sandbox's tunnel, and a front door that takes Authorization off every request (ARP's
+        tunnels do) passes the header on. Any other Authorization goes on alone."""
+        if svc_route(path) is None:
+            return headers
+        sent = next((value for name, value in headers if name == b"authorization"), None)
+        ours = [*self._child_bearers.values(), *([self._control_bearer] if self._control_bearer else [])]
+        if sent is None or not any(hmac.compare_digest(sent, bearer) for bearer in ours):
+            return headers
+        return [*headers, (_CONTROL_TOKEN_HEADER, sent.removeprefix(b"Bearer "))]
+
     def _asgi_app(self):
         """The served app: FastMCP's Starlette app with the request's caller bound around it, the control routes behind
         the deploy's token when it has one, and the process lifespan wrapped around the MCP session manager's."""
@@ -648,6 +675,20 @@ class Gateway:
             inner.router.routes.append(WebSocketRoute(BROWSER_ROUTE, self._browsers.relay))
 
         async def app(scope, receive, send):
+            scope = control_header_as_bearer(scope)
+            if self._role_token_key and scope["type"] in ("http", "websocket"):
+                served = self._with_role_honored(scope)
+                if served is None:
+                    # Its route alone: the rest of a path can hold a token of its own.
+                    logger.warning("refused a request to /%s: it names a role without the role's token",
+                                   scope["path"].lstrip("/").split("/", 1)[0])
+                    refusal = self._json_response({"ok": False, "error": _ROLE_TOKEN_REFUSAL}, 403)
+                    if scope["type"] == "websocket":
+                        await refuse_websocket(WebSocket(scope, receive, send), refusal)
+                    else:
+                        await refusal(scope, receive, send)
+                    return
+                scope = served
             if (self._control_bearer or self._child_bearers) and scope["type"] in ("http", "websocket"):
                 headers = scope.get("headers", ())
                 pgweb = scope["type"] == "http" and self._console_session is not None and self._is_pgweb(scope)
@@ -670,8 +711,8 @@ class Gateway:
                     return
                 passed = [(name, self._passed_authorization(scope["path"], value) if name == b"authorization" else value)
                           for name, value in headers]
-                scope = {**scope, "headers": without_session_cookie(
-                    [(name, value) for name, value in passed if value is not None])}
+                scope = {**scope, "headers": without_session_cookie(self._with_token_header(
+                    scope["path"], [(name, value) for name, value in passed if value is not None]))}
             if scope["type"] != "http":
                 await inner(scope, receive, send)
                 return
@@ -687,6 +728,28 @@ class Gateway:
                 Caller.reset(token)
 
         return app
+
+    def _with_role_honored(self, scope: dict) -> dict | None:
+        """``scope`` as a gateway that requires role tokens serves it, None for a request it refuses: a request that
+        names a role other than the default one is served as that role when it presents the role's token or the env's
+        control token, and one that names a computer takes the role driving it (``_request_role``) when it presents
+        that computer's own control token, as the computer's site proxy does, or the env's; any other goes on without
+        the computer's name, as the default role. The role and the computer go on as they were read here, so every
+        route attributes the request to what was honored, and the token presented for either goes no further."""
+        headers = scope.get("headers", ())
+        sent = dict(headers)
+        role, computer = (next((value for name, value in headers if name == header), b"").decode(errors="ignore").strip()
+                          for header in (ROLE_HEADER_BYTES, _COMPUTER_HEADER))
+        control = hmac.compare_digest(sent.get(b"authorization", b""), self._control_bearer)
+        token = sent.get(_ROLE_TOKEN_HEADER, b"").strip()
+        if role and role != DEFAULT_ROLE and not (control or is_role_token(self._role_token_key, role, token)):
+            return None
+        if not (control or hmac.compare_digest(b"Bearer " + token, self._child_bearers.get(computer, b""))):
+            computer = ""
+        kept = [(name, value) for name, value in headers
+                if name not in (ROLE_HEADER_BYTES, _COMPUTER_HEADER, _ROLE_TOKEN_HEADER)]
+        return {**scope, "headers": [*kept, *((header, value.encode()) for header, value in (
+            (ROLE_HEADER_BYTES, role), (_COMPUTER_HEADER, computer)) if value)]}
 
     def _console_opened(self, scope: dict) -> Response:
         """The answer to a link that opened the pgweb console: its session cookie, and the console's index without the
@@ -1222,6 +1285,57 @@ class Gateway:
             "children_environments": children,
         }
         return self._json_response(card, 200)
+
+    async def _configure_servers(self, service: str, uri: str, args: dict, *, tolerate: bool) -> list[dict]:
+        """Invoke config extension ``uri`` on the server ``service`` names (an MCP server before a website) or on each for
+        ``*``, at its own address: never through the gateway's routes, which a bundle's lock may have closed."""
+        if service == WILDCARD:
+            keys = list(self.rest_proxy_urls)
+        else:
+            named = [key for key in self.rest_proxy_urls if self._environment_name(key) == service]
+            keys = [next((key for key in named if key not in self.website_urls), named[0])] if named else []
+        if not keys:
+            detail = "the env has no backing servers" if service == WILDCARD else f"no backing server is named {service!r}"
+            return [{"service": service, "outcome": "failed", "detail": detail}]
+        async with httpx.AsyncClient() as client:
+            return list(await asyncio.gather(*(self._configure_server(client, key, uri, args, broadcast=service == WILDCARD,
+                                                                      tolerate=tolerate) for key in keys)))
+
+    async def _configure_server(self, client: httpx.AsyncClient, key: str, uri: str, args: dict, *, broadcast: bool,
+                                tolerate: bool) -> dict:
+        """One server's outcome: a live card that 404s or lacks ``uri`` is skipped if lenient, else failed; any other
+        card failure or a missing endpoint fails; a 2xx reply to ``args`` applies, whatever its body; any other fails."""
+        website = key in self.website_urls
+        lenient = tolerate or (broadcast and website)
+        outcome = {"service": self._environment_name(key), **({"website": True} if website else {})}
+        base = self.rest_proxy_urls[key].rstrip("/")
+        try:
+            card = await read_child_card(client, base)
+            if card is None and lenient:
+                return {**outcome, "outcome": "skipped", "reason": "no_env_card"}
+            if card is None:
+                raise ValueError(f"it serves no env card, so it advertises no {uri!r}")
+            ext = next((e for e in (card.get("capabilities") or {}).get("extensions") or []
+                        if isinstance(e, dict) and e.get("uri") == uri), None)
+            if ext is None and lenient:
+                return {**outcome, "outcome": "skipped", "reason": "extension_not_advertised"}
+            if ext is None:
+                raise ValueError(f"its card does not advertise {uri!r}")
+            ops = operations(ext["params"]) if isinstance(ext.get("params"), dict) else []
+            if not ops:
+                raise ValueError(f"its card names no endpoint for {uri!r}")
+            _, _, _, verb, endpoint = ops[0]
+            body = {"params": args} if verb == "GET" else {"json": args}
+            response = await client.request(verb, f"{base}{endpoint}", timeout=self.SERVER_CONFIG_TIMEOUT_S, **body)
+            if not response.is_success:
+                excerpt = response.text[:self.SERVER_CONFIG_REPLY_EXCERPT_CHARS]
+                raise ValueError(f"{uri!r} answered HTTP {response.status_code}: {excerpt}")
+        except httpx.HTTPStatusError as e:
+            return {**outcome, "outcome": "failed", "detail": f"its card answered HTTP {e.response.status_code}"}
+        except Exception as e:  # any one server's failure is its outcome, so a broadcast still tries every other
+            detail = str(e) or type(e).__name__
+            return {**outcome, "outcome": "failed", "detail": detail[:self.SERVER_CONFIG_DETAIL_MAX_CHARS]}
+        return {**outcome, "outcome": "applied"}
 
     def _jsonrpc_error(self, request_id: Any, code: int, message: str) -> Response:
         return self._json_response({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}, 200)
@@ -2084,3 +2198,27 @@ def reserved_site_request(request: HTTPConnection, reserved: frozenset[str] = fr
         return True
     sent = site_request_path(request, base_url)
     return sent is not None and reserved_site_path(sent, reserved)
+
+
+_CONTROL_TOKEN_HEADER = CONTROL_TOKEN_HEADER.lower().encode()
+_ROLE_TOKEN_HEADER = AGENT_ENV_ROLE_TOKEN_HEADER.lower().encode()
+_COMPUTER_HEADER = AGENT_ENV_COMPUTER_HEADER.lower().encode()
+_ROLE_TOKEN_REFUSAL = (f"this env serves a role other than the default one to a request that carries the role's token "
+                       f"in {AGENT_ENV_ROLE_TOKEN_HEADER}, or the env's control token")
+
+
+def control_header_as_bearer(scope: dict) -> dict:
+    """``scope`` with the token a request carries in ``CONTROL_TOKEN_HEADER`` moved into its ``Authorization``, as its
+    bearer, when it carries no ``Authorization`` of its own: a front door that takes ``Authorization`` off every request
+    (ARP's sandbox tunnels do) passes that header on. The header itself never goes on to a route or a backing server,
+    and a request that carries both keeps its own ``Authorization``."""
+    if scope["type"] not in ("http", "websocket"):
+        return scope
+    headers = scope.get("headers", ())
+    sent = next((value.strip() for name, value in headers if name == _CONTROL_TOKEN_HEADER), None)
+    if sent is None:
+        return scope
+    kept = [(name, value) for name, value in headers if name != _CONTROL_TOKEN_HEADER]
+    if sent and not any(name == b"authorization" for name, _ in kept):
+        kept.append((b"authorization", b"Bearer " + sent))
+    return {**scope, "headers": kept}

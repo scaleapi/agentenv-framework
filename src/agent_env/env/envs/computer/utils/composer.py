@@ -152,6 +152,8 @@ def compose(env: ComputerEnv, pairs: list[tuple[str, str]] | None = None,
                     for form, arch in pairs if form == "disk" and built_from is not None}
         futures |= {pool.submit(_composed_vm_bundle, env, base, driver, arch, provider, progress): ("vm_bundle", arch)
                     for form, arch in pairs if form == "vm_bundle"}
+        futures |= {pool.submit(_composed_emulator, env, arch): ("emulator", arch)
+                    for form, arch in pairs if form == "emulator"}
         for future in as_completed(futures):
             form, arch = futures[future]
             results[form, arch] = result = future.result()
@@ -301,6 +303,12 @@ def held_or_composed_here(env: ComputerEnv, arch: str, link: SandboxProvider,
     if result["status"] != "ready":
         raise RuntimeError(f"{env.id}'s vm_bundle/{arch} couldn't be composed and probed on this Mac: "
                            f"{result.get('reason')}")
+
+
+def _composed_emulator(env: ComputerEnv, arch: str) -> dict:
+    """An Android emulator's build, which this agent-env checks but doesn't compose yet: failed at once, saying so,
+    rather than left building."""
+    return failed(env, "emulator", arch, "build", None, "composing an Android emulator isn't supported yet")
 
 
 def _composed_vm_bundle(env: ComputerEnv, base: ComputerArtifact, driver: ComputerDriverEnv, arch: str,

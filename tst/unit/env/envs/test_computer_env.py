@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from agentenv_protocol import CONTROL_TOKEN_ENV, CONTROL_TOKEN_SHA256_ENV
+from agentenv_protocol.client import control_headers
 from agentenv_protocol.computer import COMPUTER_DISPLAY, COMPUTER_READY, COMPUTER_RECORDING, TOOL_PREFIX_ENV
 from agentenv_protocol.computer.app import COMPUTER_APP
 from agentenv_protocol.computer.app_runtime import HOLD_BOOT_LAUNCH_ENV
@@ -60,6 +61,8 @@ from agent_env.plugins._bundles import ALIASES_FILE, InstalledBundle, installed_
 from agent_env import providers
 from agent_env.providers.env_providers import env_computer_provider
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import ChainedSandboxProvider
+from agent_env.providers.sandbox_providers.deployed import SandboxImage, recording
+from agent_env.providers.sandbox_providers.images import asked
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 from agent_env.providers.env_providers.env_provider import DeployRefused
 from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
@@ -1090,6 +1093,18 @@ def boots(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_computer_env_notes_the_image_it_booted_by_its_name_with_its_composed_key_as_its_identity(
+        base, driver, docker, boots):
+    env = _put(base, driver, display={"width": 1600, "height": 900})
+
+    with recording() as noted:
+        await Env.get(env.id).deploy()
+
+    composed = Env.get(env.id).metadata["composed"]["container"]["arm64"]
+    assert noted.images == [SandboxImage("local-1", "desktop", asked(composed["image"], f"composed:{composed['key']}"))]
+
+
+@pytest.mark.asyncio
 async def test_a_computer_env_deploys_its_first_native_ready_build_with_its_settings_display_and_a_control_token(
         base, driver, docker, boots):
     env = _put(base, driver, display={"width": 1600, "height": 900})
@@ -1107,7 +1122,7 @@ async def test_a_computer_env_deploys_its_first_native_ready_build_with_its_sett
     assert environment["ENVIRONMENT_NAME"] == "desktop" and "AGENTENV_SETTING_THEME" not in environment
     assert len(deployed.control_token) >= 32 and booted["token"] == deployed.control_token
     assert boots.calls == [(COMPUTER_DISPLAY, "get", None)]
-    assert boots.headers == [{"Authorization": f"Bearer {deployed.control_token}"}]
+    assert boots.headers == [control_headers(deployed.control_token)]
     assert DeployedEnv.from_dict(dataclasses.asdict(deployed)).control_token == deployed.control_token
     second = await Env.get(env.id).deploy()
     assert second.control_token != deployed.control_token
@@ -1427,9 +1442,10 @@ async def test_a_computer_with_site_routing_reaches_the_websites_the_run_deploye
     ((sandbox, sites, options),) = routes
     assert sandbox is boots.sandboxes[0]
     assert [site.model_dump() for site in sites] == [{"name": "notes", "url": "http://localhost:8080/website/notes/",
-                                                      "domains": ["notes.test"], "sign_in_headers": []}]
+                                                      "domains": ["notes.test"], "sign_in_headers": [],
+                                                      "presents_token": False}]
     assert options == {"user": "user", "network": None, "label": "desktop", "os_type": "linux", "display": "x11",
-                       "live_hosts": ()}
+                       "live_hosts": (), "token": context.deployed_envs[-1].control_token}
     assert boots.boots[0]["environment"][HOLD_BOOT_LAUNCH_ENV] == "1"
     record = context.deployed_envs[-1].metadata["computer"]
     assert record["sites"] == {"names": {"routes": {"notes": ["notes.test"]}}, "ca": "CA PEM"}
@@ -1747,7 +1763,7 @@ async def test_site_routing_on_a_disk_computer_is_refused_before_it_boots_and_a_
     monkeypatch.setattr(ComputerEnv, "deployable_builds", lambda self, form=None: disk)
     params = {"site_routing": True, "sites": [{"name": "a", "url": "http://gw/website/a/", "domains": ["a.test"]}]}
 
-    with pytest.raises(DeployRefused, match="a disk computer runs inside a launcher container"):
+    with pytest.raises(DeployRefused, match="a disk or emulator computer runs inside a launcher container"):
         await Env.get(env.id).deploy(env_params=params)
 
     assert boots.boots == [] and routes == []
@@ -1887,7 +1903,7 @@ async def test_a_boot_is_ready_with_the_card_read_once_its_status_asked_with_its
     monkeypatch.setattr(boot, "_POLL_S", 0)
 
     assert await boot.ready("http://desk", 5, "t0ken") == {"name": "desk", "children_environments": [{"name": "mail"}]}
-    assert sent == [{"Authorization": "Bearer t0ken"}] * 2
+    assert sent == [control_headers("t0ken")] * 2
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shlex
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -50,6 +49,9 @@ class _RecordingVm:
     async def exec_script(self, script: str, *, max_retries: int = 0) -> str:
         self.calls.append(("script", script))
         return "cid-servicedb" if " ps -a -q " in script else ""
+
+    async def write_secret_file(self, data: bytes, vm_path: str, *, max_retries: int = 0) -> None:
+        self.calls.append(("write", (vm_path, data.decode())))
 
     async def exec_with_output(self, *args: str) -> tuple[int, str, str]:
         self.calls.append(("exec", args))
@@ -113,12 +115,8 @@ def _scripts(vm: _RecordingVm) -> list[str]:
     return [c[1] for c in vm.calls if c[0] == "script"]
 
 
-def _written(script: str) -> tuple[str, str] | None:
-    """The path and content of a ``_write_file`` script (``printf '%s\\n' <content> > <path>``), else None."""
-    argv = shlex.split(script)
-    if argv[:2] == ["printf", "%s\\n"] and argv[3:4] == [">"]:
-        return argv[4], argv[2]
-    return None
+def _written(vm: _RecordingVm) -> list[tuple[str, str]]:
+    return [c[1] for c in vm.calls if c[0] == "write"]
 
 
 def _execs(vm: _RecordingVm) -> list[tuple]:
@@ -132,12 +130,11 @@ async def test_default_deploy_runs_todays_commands_on_todays_paths_and_ports():
     assert vm.exposed_ports == [AGENT_ENV_GATEWAY_MCP_PORT, SIDECAR_HOST_PORT]
     scripts = _scripts(vm)
     assert scripts[0] == "mkdir -p /app"
-    assert _written(scripts[1])[0] == "/app/init-schemas.sql"
-    path, compose = _written(scripts[2])
-    assert path == "/app/docker-compose.yml"
+    (init, _), (path, compose) = _written(vm)
+    assert (init, path) == ("/app/init-schemas.sql", "/app/docker-compose.yml")
     assert f'"{AGENT_ENV_GATEWAY_MCP_PORT}:{AGENT_ENV_GATEWAY_MCP_PORT}"' in compose
     assert f'"{SIDECAR_HOST_PORT}:80"' in compose
-    assert scripts[3:] == ["cd /app && docker compose up -d"]
+    assert scripts[1:] == ["cd /app && docker compose up -d"]
     execs = _execs(vm)
     assert ("sudo", "docker", "ps") in execs
     for service in ("gateway", "pgweb", "db-mcp"):
@@ -162,14 +159,13 @@ async def test_slot_deploy_uses_its_own_dir_project_and_host_ports():
 
     scripts = _scripts(vm)
     assert scripts[0] == "mkdir -p /app/s1"
-    assert _written(scripts[1])[0] == "/app/s1/init-schemas.sql"
-    path, compose = _written(scripts[2])
-    assert path == "/app/s1/docker-compose.yml"
+    (init, _), (path, compose) = _written(vm)
+    assert (init, path) == ("/app/s1/init-schemas.sql", "/app/s1/docker-compose.yml")
     assert f'"{AGENT_ENV_GATEWAY_MCP_PORT + 2000}:{AGENT_ENV_GATEWAY_MCP_PORT}"' in compose
     assert f'"{DB_WEB_PORT + 2000}:' not in compose and f'"{DB_MCP_PORT + 2000}:' not in compose
     assert f'"{SIDECAR_HOST_PORT + 2000}:80"' in compose
     assert f"MCP_PORT={AGENT_ENV_GATEWAY_MCP_PORT}" in compose
-    assert scripts[3:] == ["cd /app/s1 && docker compose -p s1 up -d"]
+    assert scripts[1:] == ["cd /app/s1 && docker compose -p s1 up -d"]
     compose_ps = ("sudo", "docker", "compose", "-f", "/app/s1/docker-compose.yml", "-p", "s1", "ps")
     assert (*compose_ps, "--status", "running", "-q", "gateway") in _execs(vm)
     assert (*compose_ps, "-a", "-q", "gateway") in _execs(vm)

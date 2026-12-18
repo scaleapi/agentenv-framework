@@ -140,8 +140,8 @@ class Feed:
         return self
 
 
-def task_metadata(session=CHILD):
-    return {"parentSessionId": SESSION, "sessionId": session, "model": {"modelID": MODEL, "providerID": "litellm"},
+def task_metadata(session=CHILD, model=MODEL):
+    return {"parentSessionId": SESSION, "sessionId": session, "model": {"modelID": model, "providerID": "litellm"},
             "truncated": False}
 
 
@@ -197,6 +197,19 @@ def test_the_answer_is_the_tasks_last_step_so_the_sdk_adds_none():
 
     assert [step["message"] for step in steps] == ["", "first part\nsecond"]
     assert steps[-1]["llm_call_count"] == 1
+
+
+def test_the_bridges_answer_is_the_last_steps_text_so_what_came_before_it_shows_once():
+    """The bridge answered with every step's text joined, which the SDK then added as a step of its own."""
+    feed = Feed().turn().call().start("msg_1").text("msg_1", "Now let me run it:").tool("msg_1", "call_1")
+    feed.finish("msg_1", "tool-calls").call().start("msg_2").text("msg_2", "5050").finish("msg_2")
+    printed = "".join(json.dumps(fed.record) + "\n" for fed in feed.records if fed.aux is None).encode()
+    answer = opencode_bridge._parse_events(printed, b"", 0).response
+
+    kit = run(feed, finals=[answer])
+
+    assert answer == "5050"
+    assert [step["message"] for step in agent_steps(kit.document)] == ["Now let me run it:", "5050"]
 
 
 def test_a_tool_call_and_its_result_are_in_the_step_that_made_it_and_an_error_is_the_results():
@@ -387,6 +400,32 @@ def test_sub_agents_whose_calls_tie_on_every_count_the_cli_prints_are_told_apart
 
     assert [profile_of(subs[session]["steps"][0]["metrics"])["cache_write_tokens"] for session in (CHILD, "ses_two")] \
         == [8401, 333]
+
+
+def test_a_sub_agents_step_takes_its_own_models_call_though_another_models_call_ties_on_its_counts():
+    """Two task calls at once, the other's session not fed: their first calls tie on every count the CLI prints, and
+    the other's, on another model, began later, before this sub-agent's step did."""
+    other = "anthropic/claude-sonnet-5-5"
+    feed = Feed().turn().call().start("msg_1")
+    one = Feed(CHILD)
+    begun = Feed.now(), Feed.now()
+    ours, theirs = Feed.now(), Feed.now()
+    one.start("c1").text("c1", "one").finish("c1", inputs=8404, output=53, read=0)
+    feed.call(8404, 53, read=0, write=8401, started=ours).call(8404, 53, read=0, write=333, started=theirs, model=other)
+    arguments = {"description": "d", "prompt": "p", "subagent_type": "general"}
+    feed.subagent(one).tool("msg_1", "task_one", "task", output=task_output("one"), start=begun[0],
+                            metadata=task_metadata(), arguments=arguments)
+    feed.tool("msg_1", "task_two", "task", output=task_output("two", "ses_two"), start=begun[1],
+              metadata=task_metadata("ses_two", other), arguments=arguments)
+    kit = run(feed.finish("msg_1", "tool-calls").call(1300, 8).start("msg_2").text("msg_2", "ok").finish(
+        "msg_2", inputs=700, output=8), finals=["ok"])
+    (sub,) = kit.document["subagent_trajectories"]
+
+    assert [(step["model_name"], profile_of(step["metrics"])["cache_write_tokens"]) for step in sub["steps"]] == [
+        (MODEL, 8401)]
+    # The other's call is the root's, made alongside the step that ran both task calls.
+    assert [(step["model_name"], profile_of(step["metrics"])["cache_write_tokens"])
+            for step in agent_steps(kit.document)] == [(other, 333), (MODEL, 100), (MODEL, 100)]
 
 
 def test_a_fed_sub_agents_refused_attempt_is_its_error_step_before_the_step_its_retry_made():

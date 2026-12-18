@@ -96,6 +96,22 @@ async def test_formatted_turn_requires_valid_json_schema_output(monkeypatch, ans
         assert len(result.trajectory) == 2
 
 
+@pytest.mark.asyncio
+async def test_a_formatted_answer_after_an_earlier_steps_words_is_the_answer(monkeypatch):
+    """The answer had every step's text joined, so a model that spoke before its tool call failed the format."""
+    async def fake_subprocess(*_args, **_kwargs):
+        return FakeCLI(_jsonl(*_step("msg_1", "tool-calls", "Let me check the file."),
+                              *_step("msg_2", "stop", '{"answer":"done"}')))
+
+    monkeypatch.setattr(opencode_bridge.asyncio, "create_subprocess_exec", fake_subprocess)
+    monkeypatch.setattr(opencode_bridge, "_context_xdg", lambda _context: {})
+    result = await opencode_bridge.run_opencode(
+        prompt="answer", context_id="format-test",
+        output_format={"type": "json_schema", "schema": {"type": "object", "required": ["answer"]}}, web_tools=True)
+
+    assert (result.error_code, result.structured_output) == (None, {"answer": "done"})
+
+
 def _step_finish(reason: str, **part) -> dict:
     return {"type": "step_finish", "part": {"type": "step-finish", "reason": reason, **part}}
 
@@ -158,6 +174,16 @@ def test_a_compactions_summary_and_prompt_are_not_the_turns_answer():
                                   _CONTINUE, *_step("msg_2", "stop", "DONE again")), b"", 0)
 
     assert (result.error, result.response) == (None, "DONE again")
+
+
+def test_a_turns_answer_is_its_last_messages_text_not_what_it_said_along_the_way():
+    events = [*_step("msg_1", "tool-calls", "Now let me run it:"), *_step("msg_2", "stop", "5050")]
+    two_parts = {"type": "text", "part": {"sessionID": "ses_test", "messageID": "msg_2", "type": "text", "text": "Done."}}
+
+    assert _parse_events(_jsonl(*events), b"", 0).response == "5050"
+    assert _parse_events(_jsonl(*events[:-1], two_parts, events[-1]), b"", 0).response == "5050\nDone."
+    # A last step that wrote nothing leaves the answer to the last one that did.
+    assert _parse_events(_jsonl(*events, *_step("msg_3", "stop")), b"", 0).response == "5050"
 
 
 def test_a_turn_answered_only_before_its_compaction_keeps_that_answer():

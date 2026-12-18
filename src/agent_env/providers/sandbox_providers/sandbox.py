@@ -18,7 +18,7 @@ import uuid
 import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, AsyncIterator, Callable, ClassVar, Iterable, Optional
 
@@ -82,6 +82,10 @@ _MIN_SEGMENT_BYTES = 1024 * 1024 // _PUSH_BLOCK * _PUSH_BLOCK
 
 class NetworkPolicyUnsupportedError(NotImplementedError):
     """A backend was asked to enforce a policy it cannot."""
+
+
+class ExecDroppedError(RuntimeError):
+    """A script whose exec ended with no exit code (-1), so it may or may not have run."""
 
 
 class NetworkMode(str, Enum):
@@ -150,6 +154,30 @@ class NetworkPolicy:
         )
 
 
+class ImageSource(StrEnum):
+    """Where agent-env read an image's digest, each a different kind of id: ``docker``, the id a Docker daemon with its
+    classic image store gives the image a container runs, its config's digest; ``docker-containerd``, the id a daemon
+    with the containerd image store gives it, its manifest's or index's digest; ``pinned``, the registry digest the
+    reference it ran by names. A container provider that booted it names its own source, its ``type``."""
+
+    DOCKER = "docker"
+    DOCKER_CONTAINERD = "docker-containerd"
+    PINNED = "pinned"
+
+
+@dataclass(frozen=True)
+class RanImage:
+    """An image a container ran: the ``reference`` it ran by, its ``digest`` and that digest's ``source``, an
+    ``ImageSource`` or the type of the provider that booted it, two digests comparing only from the same source; None
+    both when nothing names one, as for a tag a provider runs by its name alone. Its ``identity`` is what the image is
+    whichever build of it ran, when the deploy took it from an artifact (``DockerImageArtifact.image_identity``)."""
+
+    reference: str
+    digest: Optional[str] = None
+    source: Optional[str] = None
+    identity: Optional[str] = None
+
+
 class Sandbox(ABC):
     """Universal sandbox contract — anything that can host a process and expose ports."""
 
@@ -173,6 +201,9 @@ class Sandbox(ABC):
     platform: str | None = DEFAULT_BUILD_PLATFORM
     # The host other containers on its provider's private network reach it at, ready for a URL; None when it's on none.
     private_host: str | None = None
+    # The image a container-only provider booted this sandbox from, as it ran it, set as it creates it; None when it
+    # doesn't say, and on a sandbox ``get_sandbox`` reattaches, which doesn't restore it.
+    booted_image: RanImage | None = None
 
     @property
     def walls_verified(self) -> bool:
@@ -280,7 +311,8 @@ class VmSandbox(Sandbox):
             if exit_code == 0:
                 return stdout
             if exit_code != -1 or attempt == max_retries:
-                raise RuntimeError(f"Script failed (exit {exit_code}):\nstdout: {stdout[-1500:]}\nstderr: {stderr[-1500:]}")
+                raise (ExecDroppedError if exit_code == -1 else RuntimeError)(
+                    f"Script failed (exit {exit_code}):\nstdout: {stdout[-1500:]}\nstderr: {stderr[-1500:]}")
             backoff = 2 ** attempt
             logger.warning(
                 f"exec_script exit -1 (transient server error), retrying in {backoff}s "
@@ -663,19 +695,27 @@ class VmSandbox(Sandbox):
             except Exception as e:
                 logger.warning(f"Removing {path} failed (ignored): {e}")
 
-    async def write_secret_file(self, data: bytes, vm_path: str) -> None:
+    async def write_secret_file(self, data: bytes, vm_path: str, *, max_retries: int = 0) -> None:
         """Write a secret to ``vm_path`` on the VM host: over the exec's stdin when this sandbox takes it, else through
-        ``write_host_file``, which keeps it off the command line only where the provider writes files through an API."""
+        ``write_host_file``, which keeps it off the command line only where the provider writes files through an API.
+        Either is written again after an exec that ended with no exit code, up to ``max_retries`` times."""
         async def once() -> AsyncIterator[bytes]:
             yield data
 
-        try:
-            exit_code, stdout, stderr = await self._exec_with_stdin(f"cat > {shlex.quote(vm_path)}", once())
-        except NotImplementedError:
-            await self.write_host_file(data, vm_path)
-            return
-        if exit_code != 0:
-            raise RuntimeError(f"Writing {vm_path} failed (exit {exit_code}): {(stderr or stdout)[-1500:]}")
+        for attempt in range(max_retries + 1):
+            try:
+                exit_code, stdout, stderr = await self._exec_with_stdin(f"cat > {shlex.quote(vm_path)}", once())
+            except NotImplementedError:
+                try:
+                    await self.write_host_file(data, vm_path)
+                    return
+                except ExecDroppedError as dropped:
+                    exit_code, stdout, stderr = -1, "", str(dropped)
+            if exit_code == 0:
+                return
+            if exit_code != -1 or attempt == max_retries:
+                raise RuntimeError(f"Writing {vm_path} failed (exit {exit_code}): {(stderr or stdout)[-1500:]}")
+            await asyncio.sleep(2 ** attempt)
 
     async def write_file_from_text(self, content: str, destination_path: str, container: str | None = None) -> None:
         vm_path = self._staging_path("wft", destination_path)

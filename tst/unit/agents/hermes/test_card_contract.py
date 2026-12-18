@@ -32,7 +32,7 @@ def test_the_extensions_are_the_wrappers(hermes):
     assert _methods(hermes.card) == {
         "urn:agentenv:agent-config/v1": ["get", "set"],
         "urn:agentenv:mcp-config/v1": ["add", "list"],
-        "urn:agentenv:trajectory/v1": ["get", "media", "prescribe"],
+        "urn:agentenv:trajectory/v1": ["convert", "get", "media", "prescribe"],
         "urn:agentenv:attribution-probe/v1": ["probe"],
         "urn:agentenv:peer-agents/v1": ["list", "set"],
         "urn:agentenv:skill-config/v1": ["add", "list"],

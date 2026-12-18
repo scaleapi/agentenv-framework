@@ -81,6 +81,8 @@ _EXTRA_HOSTS = (f"{_HOST_ALIAS}:host-gateway",) if platform.system() == "Linux" 
 
 _APP_PATH_PATTERN = re.compile(r"(?<![A-Za-z0-9_./~})$-])/app(?=(?:/|:|[\s'\";)&|]|$))")
 _IN_CONTAINER_SCRIPT = re.compile(r"\s*(?:sudo\s+)?docker\s+exec\b")
+# A container's environment as ``_container_args`` writes it, each value shell-quoted: an exec log shows none of them.
+_ENV_FLAG_VALUE = re.compile(r"""(-e [^\s=]+=)('[^']*'(?:"'"'[^']*')*|[^\s'"\\]+)""")
 
 
 def _runs_in_container(cmd: list[str]) -> bool:
@@ -520,7 +522,7 @@ class LocalSandbox(VmSandbox):
                 self._rewrite_app_script(c) if is_script and i == 2 else self._rewrite_app_arg(c)
                 for i, c in enumerate(cmd)
             ]
-        logger.debug(f"LocalSandbox exec: {' '.join(cmd)}")
+        logger.debug("LocalSandbox exec: %s", _ENV_FLAG_VALUE.sub(r"\1***", " ".join(cmd)))
         return await asyncio.create_subprocess_exec(
             *cmd,
             stdin=stdin,

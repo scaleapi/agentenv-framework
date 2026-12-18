@@ -28,6 +28,8 @@ COST_SOURCES = ("harness", "provider")
 SUMMARY_WRITERS = ("assistant", "harness")
 #: What set a compaction off: something asked for it (a command), or the harness on its own. Added in 1.1.
 COMPACTION_TRIGGERS = ("manual", "auto")
+#: What joins the texts of a step's reasoning blocks in its ``reasoning_content``.
+REASONING_JOIN = "\n\n"
 
 
 def is_token_count(value: Any) -> bool:
@@ -185,6 +187,21 @@ def profile_of(obj: Mapping[str, Any] | None) -> dict[str, Any]:
     extra = (obj or {}).get("extra")
     value = extra.get(PROFILE_KEY) if isinstance(extra, Mapping) else None
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def reasoning_blocks(step: Mapping[str, Any] | None) -> list[tuple[dict[str, Any], str]]:
+    """Each reasoning block a step's profile keeps, in native order, with its share of ``reasoning_content`` cut out by
+    its ``chars`` (``""`` for a block whose text was withheld); ``[]`` for a step whose profile keeps none."""
+    blocks = profile_of(step).get("reasoning")
+    text = (step or {}).get("reasoning_content")
+    text = text if isinstance(text, str) else ""
+    out, at = [], 0
+    for block in blocks if isinstance(blocks, list) else ():
+        block = dict(block) if isinstance(block, Mapping) else {}
+        chars = block.get("chars") if is_token_count(block.get("chars")) else 0
+        out.append((block, text[at:at + chars]))
+        at += chars + (len(REASONING_JOIN) if chars else 0)
+    return out
 
 
 def read_profile(obj: Mapping[str, Any] | None, model: type[P]) -> P:

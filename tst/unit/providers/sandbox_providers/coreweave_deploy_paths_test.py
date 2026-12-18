@@ -88,7 +88,7 @@ async def test_an_agent_that_wants_docker_on_its_own_sandbox_is_refused_and_its_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("digest", [None, "sha256:" + "b" * 64], ids=["tag", "digest"])
 async def test_a_server_without_a_gateway_runs_its_image_as_a_container(coreweave, digest):
-    env = SimpleNamespace(id="slack-bare", version=2, environment_name="slack",
+    env = SimpleNamespace(id="slack-bare", version=2, environment_name="slack", settings={},
                           docker_image_artifact=DockerImageArtifact(id="slack-image", description="d",
                                                                     image_name="registry.example/mcp-slack:1",
                                                                     image_digest=digest))

@@ -21,6 +21,9 @@ HEARTBEAT_KEY = "_heartbeat_fn"
 # The attempt epoch the step running in this task was dispatched under, which ``Task.run`` sets for it; None for a
 # step run outside it.
 ATTEMPT_EPOCH: ContextVar[int | None] = ContextVar("agentenv_attempt_epoch", default=None)
+# Which try of the step running in this task this is, for a runner that runs a step again under the same attempt epoch,
+# as a durable-execution retry of the step does; None under ``Task.run``, whose retries each take an epoch of their own.
+STEP_TRY: ContextVar[int | None] = ContextVar("agentenv_step_try", default=None)
 # context.metadata[ENTITY_IDS_KEY]: the run's task's Task.entity_ids, set by Task.run.
 ENTITY_IDS_KEY = "entity_ids"
 # The context.metadata keys whose entries name a deployed env by its id, each with the index of the path segment that
@@ -76,8 +79,20 @@ class AgentTurnInfraError(RuntimeError):
 
 _REDACTED_KEYS = {
     "litellm_api_key", "judge_litellm_api_key", "usersim_api_key", "remote_tokens", "cf_access_client_secret",
-    HEARTBEAT_KEY,
+    "model_headers", HEARTBEAT_KEY,
 }
+
+
+# The redacted keys, the per-deploy control tokens, and the capability URLs that reach past an env's front door: a
+# sandbox port, a VNC session or a staged store.
+_CREDENTIAL_KEYS = frozenset(_REDACTED_KEYS | {
+    "control_token", "vnc_url", "tunnel_urls", "staging_url", "db_web_url", "db_mcp_url", "egress_proxy"})
+
+
+def credential_key(key: str) -> bool:
+    """Whether ``key`` names a credential agent-env handed out in the run, wherever it appears. Unlike storage, which
+    keeps a bare reference to a redacted secret, what shows a run's values to a model withholds it whatever it holds."""
+    return key in _CREDENTIAL_KEYS
 
 
 def redacted_key(key: str) -> bool:
@@ -157,6 +172,8 @@ class DeployedAgent:
     # (localhost to host.docker.internal), so one endpoint has one name; never a key or a URL's userinfo. None when
     # unknown.
     model_endpoint_host: str | None = None
+    # deploy_agent's egress_proxy: the proxy's host and the SHA-256 of the CA the agent was given, if any.
+    egress_proxy: dict | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> DeployedAgent:
@@ -176,6 +193,7 @@ class DeployedAgent:
             env_bindings=dict(data.get("env_bindings") or {}),
             control_token=data.get("control_token"),
             model_endpoint_host=data.get("model_endpoint_host"),
+            egress_proxy=data.get("egress_proxy"),
         )
 
     @property

@@ -163,6 +163,12 @@ serve `atif/1` too, built from your log as you append it: write the adapter (`ag
 `request.trajectory.aux(name, record)`, and append or return a native trajectory, not both. Its reads leave out the
 secrets the SDK holds and is handed (the model key, write-only config, MCP and CDP credentials, grants); register any
 other with `self.register_secret(value)`, in `run` or later, and the SDK writes it `[redacted:<length>]` there.
+The SDK also serves the trajectory extension's `convert` for you, running the adapter offline: recorded tasks to the
+document a live read serves, and a document back through `from_atif`. If your `from_atif` gives back the files your CLI
+resumes a session from (`Native(log, session)`), declare `@atif_adapter(..., session=True)` so the card says a document
+can seed one; that needs a protocol floor that has `session`. agent-env reaches `convert` through your image alone
+(`agent_env.a2a_agent.offline`), and `tst/integration/agent/atif_offline_test.py` converts each of your recorded runs
+(`tst/data/<agent>_atif`) through it, expecting the document you served live; it needs a protocol floor with `convert`.
 
 Reference: `enable(TRAJECTORY_V1, live=True, ...)`, `ClaudeCodeAgent.run` passing
 `event_callback=request.trajectory.append`, and `get_context_trajectory` / `upload_context_trajectory`. Its adapter,

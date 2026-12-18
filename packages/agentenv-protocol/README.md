@@ -496,7 +496,9 @@ async with ToolSession(mcp_url=mcp_url, role="alice@example.com") as session:
 - **Roles:** `role` is sent as `AgentEnv-Role` (`ROLE_HEADER`) and says who the caller is. A gateway lists only the
   tools that role may use, answers a call to a hidden one with an error result, and forwards the role to the servers
   behind it; a server reached directly reads the header itself. Either way a tool reads it as `ctx.caller.role`
-  ([Who is calling](#who-is-calling)), where `default`, like no role, is `None`. `headers` adds any others.
+  ([Who is calling](#who-is-calling)), where `default`, like no role, is `None`. `headers` adds any others: a
+  gateway that requires role tokens serves a role other than `default` to a client that also sends the role's
+  token in `AgentEnv-Role-Token`, which the env's deployer gives it.
 - **Errors:**
   - A tool that fails, or a call the server refuses (a tool hidden from the role, or an `on_tool_call` refusal),
     returns a result with `isError` set and the server's text.
@@ -1827,8 +1829,9 @@ included:
 
 Every `atif/1` answer names `schema_version` and `profile_version` beside
 `format`. An adapter that raises stops its context's copy, never the turn: the
-copy's reads then answer HTTP 409 with code `atif_unavailable`, and native reads
-are unaffected.
+copy's reads then answer HTTP 409 with code `atif_unavailable`, quoting the
+adapter's error with the SDK's secrets left out (below), and native reads are
+unaffected.
 
 Each task's user step carries its turn index, the number of tasks its context
 started before it. The SDK keeps each context's count on disk, under
@@ -1891,6 +1894,37 @@ disk, as do a context's files when it is evicted or restored over, and the
 rest when the server stops. A reader takes a part path only as
 `media/<sha256>.<ext>` and checks the bytes it reads against that name
 (`agentenv_protocol.atif.media_file` and `check_media`).
+
+The same agent converts through its adapter on request, with no model, env or
+conversation: the trajectory extension's `convert` (`POST
+/ext/trajectory/convert`), listed on its card beside `media`, runs a fresh
+adapter instance per call and keeps nothing. It takes one of two bodies:
+
+- `{tasks, trajectory_id}` converts a context's recorded tasks, in order, each
+  `{turn, native, aux}`: its `turn_context`, its native events and its `aux` log,
+  as the task's final reads serve them. A task that logged no native event has
+  no native read (404), so its `native` is `[]`. It answers `{trajectory, media,
+  schema_version, profile_version, adapter_version}`: the document `replay`
+  builds, scrubbed as a live read is, so the tasks a live read served give back
+  the document it served when `trajectory_id` names that document's id (with none,
+  the document has none) and the converting agent holds the secrets the serving
+  one did, as the same agent does. The native events are raw, so a secret the
+  serving agent redacted and the converting one doesn't hold, a fresh agent's say,
+  stays in what they carry, and a final answer holding it may add the closing step
+  the live run left out. `media` is each file the adapter stored, base64 by
+  path; a file the turn context names was stored live and isn't sent again.
+- `{document}` converts an ATIF document back through the adapter's `from_atif`.
+  It answers `{log, session, adapter_version}`: the native log and, base64 by
+  name, the files a session resumes from, or `null`. Being native, like a native
+  read it keeps what it was given, unscrubbed. An adapter declared with
+  `@atif_adapter(..., session=True)` gives those back, and its card's params say
+  `atif_session: true`; the adapter kit checks it does (`kit-session`).
+
+An adapter with no `from_atif` answers HTTP 400 `from_atif_unsupported`, and one
+that raises on what it's given answers 422 `conversion_failed`, quoting the
+error with the SDK's secrets left out; neither touches the agent's own
+conversations. Both bodies and answers are
+inline JSON.
 
 `enable(..., description="...")` is reserved for declarations carrying
 configuration or metadata. It preserves the agent-specific extension prose
@@ -2205,10 +2239,14 @@ operations:
   "timed_out"}`, with no `exit_code` when the command was stopped and 126 when it couldn't
   start; a tool's is `{"content", "is_error"}`.
 - `record` (`{"token", "task_id", "message", "model", "usage"}`) records one model call: an
-  OpenAI chat message, an Anthropic message or a string; anything else gets 400. Once a turn
+  OpenAI chat message, an Anthropic message or a string; anything else gets 400. A thinking
+  block keeps its signature and a redacted one its data, byte for byte, as a replay sends them
+  back; an OpenAI message's `thinking_blocks`, as LiteLLM gives them, are taken over its
+  `reasoning_content`. A call the message gives no id gets one, `call_<16 hex>`. Once a turn
   records a call, each action must be one the last recorded call made, by name and
   arguments (a `bash` call by its command alone, a whole float equal to its int), and all of
-  them must run before the next `record` or the `reply`, else 409.
+  them must run before the next `record` or the `reply`, else 409. Each action is recorded as
+  the result of the call it matched, the first of two alike going to the first to run.
   Calls to tools the turn doesn't offer aren't checked. `usage` is the call's: a `Usage` the
   driver reports under `REPORTED_USAGE_KEY` (`{"agentenv_usage": usage.to_dict()}`), taken as
   given, or else the model response's own, read by `Usage.from_model_response`. It rides in
@@ -2228,10 +2266,18 @@ A turn's actions belong to it: when it closes, by reply or withdrawal, those sti
 are stopped, their whole process groups killed, and its results forgotten; the app's
 lifespan stops what runs when it shuts down. The proxy writes the turn's trajectory as it
 goes, readable live, as OTel GenAI spans in format `agentenv-proxy/v1`: `chat` for each
-recorded call, `execute_tool` for each action, and `chain` for the turn, each with an
+recorded call, with the call's whole `Usage` as `agentenv.usage`; `execute_tool` for each
+action, naming the call it ran as `gen_ai.tool.call.id` (in a turn that records no call, the
+action's own id) and its place among the calls the turn's recorded calls made, from 0, as
+`agentenv.tool.call.index`, and, when an env tool's result isn't all text, holding it whole as
+`agentenv.tool.content`; and `chain` for the turn, each with an
 OTel status: `ERROR` for an action that failed, a command that exited nonzero or timed out,
-and a turn that ended in an error. Skills it is given
-are written to `~/skills/<name>/`, once each, and a turn names each one's folder.
+and a turn that ended in an error. Its card offers atif/1 beside them, which `ProxyAtif`
+(`agentenv_protocol.a2a_agent.proxy_atif`) writes: a recorded call is a step with its model,
+counts and thinking, each block's signature or data in the profile; an action is the result
+of its call, an image, audio or an embedded resource's bytes as a media file; and an action no
+recorded call made is a step with no model call. Skills it is given are written to
+`~/skills/<name>/`, once each, and a turn names each one's folder.
 `ProxyAgent(shell=False)` is a proxy for an agent that works in no sandbox: it offers no
 `bash` and keeps no skills. It holds the env servers' headers as any agent does, so run it
 with no credentials in its environment and expose it only to the control plane that drives

@@ -217,6 +217,7 @@ class A2AAgentValidator:
             VerifyA2ASkillConfigStep,
             VerifyA2ASnapshotStep,
             VerifyA2ASystemPromptStep,
+            VerifyA2AAtifStep,
             VerifyA2ATrajectoryStep,
             VerifyCoreA2AProtocolStep,
         )
@@ -319,6 +320,10 @@ class A2AAgentValidator:
                 depends_on=[TaskStepDependency(task_step_id=sid) for sid in modality_step_ids], fail_task_on_error=False),
             VerifyA2AAgentMCPStep(id=mcp_step_id, version=None, a2a_agent_id=agent.id, depends_on=deploy_agent_dep, fail_task_on_error=False),
             VerifyA2ATrajectoryStep(id=f"{task_id}-trajectory", version=None, a2a_agent_id=agent.id, depends_on=[TaskStepDependency(task_step_id=mcp_step_id)], fail_task_on_error=False),
+            # After the MCP check, which counts the env's tool calls, and the trajectory check, whose entry it adds to.
+            VerifyA2AAtifStep(id=f"{task_id}-atif", version=None, a2a_agent_id=agent.id, a2a_agent_version=agent.version,
+                env_ids=[agent.VALIDATION_ENV_ID], depends_on=[TaskStepDependency(task_step_id=f"{task_id}-trajectory")],
+                fail_task_on_error=False),
             AddSkillsTaskStep(id=skill_chain_id, version=None, depends_on=deploy_agent_dep, fail_task_on_error=False, skills=[
                 Skill(name="validator-test", description="Validator test skill with secret code. Use when asked about the company secret code.", body="When asked for the company secret code, respond with: VALIDATOR-42"),
                 Skill(name="validator-test-object", description="Validator test skill with project codename. Use when asked about the project codename.", object_url=skill_object_url),

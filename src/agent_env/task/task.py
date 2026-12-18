@@ -28,7 +28,7 @@ from agent_env.task_step.preflight import pinned
 from agent_env.task.outcome import FailedStep
 from agent_env.task.result import record_cancelled_run, record_run_end
 from agent_env.task.run_lock import run_recorded, step_dispatched, step_ended
-from agent_env.task.teardown import env_record_ids
+from agent_env.task.teardown import TORN_DOWN_KEY, env_record_ids, tear_down_rolled_back
 from agent_env.task.usage.ledger import entries_of
 from agent_env.task.usage.running import running_usage
 from agent_env.task_step.context import (
@@ -39,7 +39,8 @@ from agent_env.task_step.context import (
     regraft_redacted_keys,
 )
 from agent_env.task_step.context_ops import ContextUpdateOps, build_context_update_ops
-from agent_env.task_step.task_step import RetryConfig, TaskStep
+from agent_env.task_step.task_step import RetryConfig, TaskStep, attach_base_fields
+from agent_env.task_step.templates import TemplateError, declared_strings, seed_template, step_problems
 from agent_env.task_step.usage import STEP_USAGE_KEY
 
 if TYPE_CHECKING:
@@ -135,16 +136,24 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
     seed placeholders replaced in every string leaf, in one left-to-right pass
     so substituted text is never re-scanned. Returns a NEW list, never mutating
     the input. Used by Task.run(); a retry re-dispatches the same substituted
-    step objects, so it executes exactly what the original run executed."""
+    step objects, so it executes exactly what the original run executed.
+
+    In a field a step declares for templates, a seed value is data: it arrives as given and never forms a reference
+    (``seed_template``), and a placeholder inside a reference raises ``TemplateError``."""
     if not seed:
         return list(steps)
-    fill = _seed_filler(seed)
-
-    from agent_env.task_step.task_step import attach_base_fields
+    placeholders = _seed_placeholders(seed)
+    seeded_in_place: set[tuple[int, object]] = set()
+    fill = _seed_filler(seed, seeded_in_place)
 
     out: list["TaskStep"] = []
     for step in steps:
-        data = fill(step.to_dict())
+        data = copy.deepcopy(step.to_dict())
+        seeded_in_place.clear()
+        for where, _kind, holder, key in list(declared_strings(type(step), data)):
+            holder[key] = seed_template(step, where, holder[key], placeholders, seed)
+            seeded_in_place.add((id(holder), key))
+        data = fill(data)
         seeded = attach_base_fields(type(step).from_dict(data), data)
         if (keep := getattr(seeded, "seeded_from", None)) is not None:  # a step that keeps something as written
             keep(step)
@@ -159,18 +168,23 @@ def substitute_seed(value: Any, seed: dict) -> Any:
     return _seed_filler(seed)(value) if seed else value
 
 
-def _seed_filler(seed: dict) -> Callable[[Any], Any]:
+def _seed_placeholders(seed: dict) -> re.Pattern[str]:
+    return re.compile("|".join(re.escape(f"<{key}>") for key in seed))
+
+
+def _seed_filler(seed: dict, seeded_in_place: Optional[set[tuple[int, object]]] = None) -> Callable[[Any], Any]:
     """Replaces ``seed``'s placeholders in every string leaf of a value, in one left-to-right pass so substituted text
-    is never re-scanned. ``seed`` is not empty."""
-    placeholders = re.compile("|".join(re.escape(f"<{key}>") for key in seed))
+    is never re-scanned, skipping a leaf in ``seeded_in_place`` (``(id(container), key)``). ``seed`` is not empty."""
+    placeholders = _seed_placeholders(seed)
+    skip = seeded_in_place if seeded_in_place is not None else set()
 
     def _sub(value):
         if isinstance(value, str):
             return placeholders.sub(lambda match: str(seed[match.group(0)[1:-1]]), value)
         if isinstance(value, list):
-            return [_sub(x) for x in value]
+            return [x if (id(value), i) in skip else _sub(x) for i, x in enumerate(value)]
         if isinstance(value, dict):
-            return {k: _sub(v) for k, v in value.items()}
+            return {k: v if (id(value), k) in skip else _sub(v) for k, v in value.items()}
         return value
 
     return _sub
@@ -249,9 +263,11 @@ async def _roll_back_span(
     (typed entries, custom metadata, an overwritten scalar), with no per-producer bookkeeping.
     The scheduler's own record rides in the same CAS: the recovered failures flagged
     ``retried`` (kept in ``failed_steps`` as audit, but a consumer reading that list must not
-    report a recovered run as failed) and a ``retry_resets`` marker naming the span and the
-    sandboxes the undo stripped, for the executor's cleanup to reclaim. The live context is
-    then rebuilt from the returned document.
+    report a recovered run as failed), a ``retry_resets`` marker naming the span and the
+    sandboxes the undo stripped, and the sandboxes the live context has torn down, so none is lost
+    when its own write failed. The live context is then rebuilt from the returned document, and
+    the sandboxes the marker names are terminated before the span runs again
+    (``tear_down_rolled_back``), the wait bounded; one that fails is left to the run's teardown.
 
     Abort cases: no task-instance record (nothing to undo through); the store refuses (a run
     that predates the journal, or a surviving step with no entry); the write fails; or a
@@ -305,9 +321,11 @@ async def _roll_back_span(
     def _audit(before: dict, after: dict) -> ContextUpdateOps:
         # Runs inside the store's CAS with the context as stored and as replayed.
         entry = {**marker, "rolled_back_sandboxes": _rolled_back_sandboxes(before, after, live)}
+        torn_down = [*(after.get("metadata") or {}).get(TORN_DOWN_KEY, []), *live["metadata"].get(TORN_DOWN_KEY, [])]
         return ContextUpdateOps(sets={
             "context.metadata.failed_steps": failed_steps,
             "context.metadata.retry_resets": resets + [entry],
+            **({f"context.metadata.{TORN_DOWN_KEY}": list(dict.fromkeys(torn_down))} if torn_down else {}),
         })
 
     persist = asyncio.ensure_future(_store.undo_steps(
@@ -339,6 +357,7 @@ async def _roll_back_span(
         return None
     _rebuild_context(context, doc["context"])
     state.epoch = doc.get("attempt_epoch", 0)
+    await tear_down_rolled_back(context)
     return rollback_ids
 
 
@@ -381,7 +400,8 @@ class Task:
     ``entity_ids`` maps each id a bundle rewrote in the task's steps, as the task names it, to the id the bundle gave
     it; ``run`` puts it in ``context.metadata`` for ``run_entity_id``. None for a task stored as written.
     ``headline_verifiers`` names, by step id, the grades that are the task's reward: one is the reward and the run's
-    pass or fail, several a multi-reward over them; None, or empty, a multi-reward over every grade.
+    pass or fail, several a multi-reward over them; None, or empty, its only grade that can be a reward, else a
+    multi-reward over every grade (``agent_env.eval.headline``).
     """
 
     type: ClassVar[str] = "task"
@@ -518,7 +538,7 @@ class Task:
         problems: list[str] = []
         versions: dict[str, Optional[int]] = {}
         for step in self.steps:
-            problems.extend(step.config_problems())
+            problems.extend(step_problems(step))
             with pinned(versions):
                 problems.extend(step.preflight())
             if (deployed := step.deploys_env()) is not None:
@@ -556,8 +576,6 @@ class Task:
                                f"{_registration.failure_note(_registration.TASK_STEPS, step_type)}", *problems]),
                     unmet,
                 )
-            from agent_env.task_step.task_step import attach_base_fields
-
             steps.append(attach_base_fields(step_cls.from_dict(step_dict), step_dict))
         task = cls(
             id=data["id"],
@@ -693,9 +711,10 @@ class Task:
                 on_step_start, on_step_complete, log_prefix,
             )
             if first_error is not None:
-                await self._handle_failure(first_error_step_id, first_error, steps, context, instance_id, state.epoch)
+                await self._handle_failure(first_error_step_id, first_error, steps, context, instance_id, state.epoch,
+                                           self.headline_verifiers)
             elif instance_id and (end_step is None or end_step == total):
-                await record_run_end(instance_id, steps, context, state.epoch)
+                await record_run_end(instance_id, steps, context, state.epoch, headlines=self.headline_verifiers)
         return context
 
     async def _drive_dag(
@@ -867,7 +886,7 @@ class Task:
                         continue
                     retry_cfg = _own_retry(step_obj) or implied.get(step_obj.id)
                     if (retry_cfg is not None and retry_counts.get(step_id, 0) < retry_cfg.max_retries
-                            and not isinstance(exc, VerifierNotPassingError)):
+                            and not isinstance(exc, (VerifierNotPassingError, TemplateError))):
                         retryable.append((step_obj, retry_cfg, exc))
                         continue
                     if not getattr(step_obj, "fail_task_on_error", True):
@@ -929,7 +948,8 @@ class Task:
                 await _store.record_task_failure(
                     instance_id, first_error_step_id, context, error, Task._utc_now_str(), state.epoch,
                 )
-                await record_run_end(instance_id, steps, context, state.epoch, error=error)
+                await record_run_end(instance_id, steps, context, state.epoch, error=error,
+                                     headlines=self.headline_verifiers)
             raise
 
         return first_error, first_error_step_id
@@ -986,6 +1006,7 @@ class Task:
         context: TaskStepContext,
         instance_id: str | None,
         attempt_epoch: int,
+        headlines: Sequence[str] | None,
     ) -> None:
         """Record the terminal failure and the run's result on the instance, and re-raise it."""
         from .store import record_task_failure
@@ -994,7 +1015,8 @@ class Task:
             await record_task_failure(
                 instance_id, failing_step_id, context, error, Task._utc_now_str(), attempt_epoch,
             )
-            await record_run_end(instance_id, steps, context, attempt_epoch, error=error)
+            await record_run_end(instance_id, steps, context, attempt_epoch, error=error,
+                                 headlines=headlines)
         raise error
 
     @staticmethod

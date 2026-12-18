@@ -161,7 +161,7 @@ class ModelConfig:
         if not isinstance(headers, dict) or not all(isinstance(v, str) for v in headers.values()):
             raise ConfigError("[model.headers] maps header names to strings (an env:/secret: reference is fine)")
         for name, value in headers.items():
-            _check_header(name, None if value.startswith((ENV_REF_PREFIX, SECRET_REF_PREFIX)) else value)
+            check_header(name, None if value.startswith((ENV_REF_PREFIX, SECRET_REF_PREFIX)) else value)
         cfg = interpolate(
             {k: v for k, v in section.items() if k not in ("api_key", "headers")},
             secret_resolver=secret_resolver,
@@ -219,7 +219,7 @@ class ModelConfig:
             return {}
         headers = interpolate(dict(self.headers), secret_resolver=secret_resolver)
         for name, value in headers.items():
-            _check_header(name, value)
+            check_header(name, value)
         return headers
 
     def resolve_call(
@@ -399,10 +399,10 @@ def _check_roles(roles: object) -> None:
                               f"keep {role.value!r}")
 
 
-def _check_header(name: str, value: Optional[str]) -> None:
-    """Refuse a ``[model.headers]`` entry HTTP can't carry (``value`` None checks the name alone): a non-ASCII
-    value would fail inside an agent's client, and a CR or LF would split one header into two."""
+def check_header(name: str, value: Optional[str], what: str = "[model.headers]") -> None:
+    """Refuse a model endpoint header HTTP can't carry (``value`` None checks the name alone), naming where it was set:
+    a non-ASCII value would fail inside an agent's client, and a CR or LF would split one header into two."""
     if not _HEADER_NAME.match(name):
-        raise ConfigError(f"[model.headers] {name!r} is not an HTTP header name")
+        raise ConfigError(f"{what} {name!r} is not an HTTP header name")
     if value is not None and not _HEADER_VALUE.match(value):
-        raise ConfigError(f"[model.headers] {name!r} has a value HTTP can't carry: only visible ASCII, spaces and tabs")
+        raise ConfigError(f"{what} {name!r} has a value HTTP can't carry: only visible ASCII, spaces and tabs")

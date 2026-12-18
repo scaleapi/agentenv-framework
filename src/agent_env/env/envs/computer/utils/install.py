@@ -14,7 +14,9 @@ takes Linux's but apt's packages and sources, Omarchy being Arch."""
 
 from __future__ import annotations
 
+import hashlib
 import re
+import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Literal, Optional, TypeVar
 
@@ -200,10 +202,40 @@ class WindowsAppInstall(WindowsInstall):
     services: list[WindowsService] = Field(default_factory=list)
 
 
+class AndroidService(Service):
+    """A program the launcher runs beside the device, as its non-root user, with the deploy's settings."""
+
+    scope: Literal["session"] = "session"
+
+
+class Apk(BaseModel):
+    """An APK under the layer's prefix that composing installs on the device, checked by its sha256."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: LayerPath
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class AndroidInstall(Install):
+    """How an Android computer installs a driver: beside the device, in the launcher, with no apt and no run scripts;
+    its Python a venv there, its services run there, never as root, and its ``apks`` installed on the device."""
+
+    services: list[AndroidService] = Field(min_length=1)
+    apks: list[Apk] | None = None
+
+    @model_validator(mode="after")
+    def _android_steps(self) -> AndroidInstall:
+        _without_apt(self, "Android")
+        if self.run:
+            raise ValueError("an Android layer runs no scripts: what it installs on the device is its apks")
+        return self
+
+
 #: The install model of each OS type, or of a distribution whose differs from its OS type's, for a driver and for an
 #: app.
 DRIVER_INSTALLS: dict[str, type[Install]] = {"linux": Install, "linux/omarchy": OmarchyInstall, "macos": MacInstall,
-                                             "windows": WindowsInstall}
+                                             "windows": WindowsInstall, "android": AndroidInstall}
 APP_INSTALLS: dict[str, type[Install]] = {"linux": AppInstall, "linux/omarchy": OmarchyAppInstall,
                                           "macos": MacAppInstall, "windows": WindowsAppInstall}
 
@@ -255,8 +287,11 @@ def installs(data: Any, models: dict[str, type[Install]] = DRIVER_INSTALLS) -> t
         if problem := platform_problem(key):
             problems.append(f"install.{key}: an install is for {problem}")
             continue
+        if (model := entry_for(models, key)) is None:
+            problems.append(f"install.{key}: this layer can't install on {key} yet")
+            continue
         try:
-            found[key] = entry_for(models, key).model_validate(table)
+            found[key] = model.model_validate(table)
         except ValidationError as e:
             problems.extend(f"install.{'.'.join(map(str, (key, *error['loc'])))}: {error['msg']}"
                             for error in e.errors())
@@ -282,7 +317,37 @@ def folder_problems(os_type: str, install: Install, files: dict[str, Path]) -> l
         problems += [f"install.{os_type}.python: {requirements!r} line {number}, {line.strip()!r}, names another file, "
                      "which the lock of a requirements file doesn't cover; list what it installs in the file itself"
                      for number, line in _joined(files[requirements].read_text()) if _names_a_file(line)]
+    for apk in getattr(install, "apks", None) or []:
+        path = (folder / apk.path).as_posix()
+        if path not in files:
+            problems.append(f"install.{os_type}.apks: {path!r} isn't in this folder")
+            continue
+        if (actual := hashlib.sha256(files[path].read_bytes()).hexdigest()) != apk.sha256:
+            problems.append(f"install.{os_type}.apks: {path!r} has sha256 {actual}, not the {apk.sha256} it declares")
+            continue
+        try:
+            abis = _abis(files[path])
+        except zipfile.BadZipFile:
+            problems.append(f"install.{os_type}.apks: {path!r} isn't an APK: it's no zip")
+            continue
+        if abis and "x86_64" not in abis:
+            problems.append(f"install.{os_type}.apks: {path!r} has native code for {', '.join(sorted(abis))} alone, "
+                            "and an Android computer runs x86_64 alone: ship an APK built with x86_64")
     return problems
+
+
+def _abis(apk: Path) -> set[str]:
+    """The ABIs ``apk`` has native code for: each ``lib/<abi>/`` folder it holds, none for a pure Java one."""
+    abis = set()
+
+    with zipfile.ZipFile(apk) as zipped:
+        for filename in zipped.namelist():
+            split_names = filename.split("/")
+            if len(split_names) >= 3 and split_names[0] == "lib" and split_names[1]:
+                abis.add(split_names[1])
+
+    return abis
+
 
 
 def _joined(text: str) -> list[tuple[int, str]]:

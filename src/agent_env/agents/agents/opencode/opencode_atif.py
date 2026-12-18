@@ -11,14 +11,14 @@ counts); one no call is known for keeps its own counts. A root step's call is th
 the latest to start before the step did, and the step is written once that call is known: at its step_finish when the
 CLI goes on, else at the next step, the CLI's error or the task's end, so the calls it made alongside, each a step of
 its own, its usage alone or, refused, its error, come before it, and the task's last step is its answer. A task call's
-sub-agent is embedded with its session's steps, each joined by its counts, its cache read's too, to a call inside the
-task call's run, so sub-agents run at once are told apart (where those tie, the latest to start before the step did),
-and the steps no counts name (cut short, or on an endpoint that sends no usage) each to a call left on its sub-agent's
-model that started before it did, the latest likeliest, as many as can have one; the calls inside the run none of them
-made are its too, unless another task call ran at once. A task call whose session wasn't fed is a sub-agent only when
-no other task call of its step ran at once: the calls inside its run are its steps, its last holding its answer. One
-whose part names no session (it failed without one) is none, the calls inside its run the root's. The CLI's own report
-of a failed call is the error of the call the endpoint refused last."""
+sub-agent is embedded with its session's steps, each joined by its counts, its cache read's too, to a call on its
+model inside the task call's run, so sub-agents run at once are told apart (where those tie, the latest to start before
+the step did), and the steps no counts name (cut short, or on an endpoint that sends no usage) each to a call left on
+its sub-agent's model that started before it did, the latest likeliest, as many as can have one; the calls inside the
+run none of them made are its too, unless another task call ran at once. A task call whose session wasn't fed is a
+sub-agent only when no other task call of its step ran at once: the calls inside its run are its steps, its last holding
+its answer. One whose part names no session (it failed without one) is none, the calls inside its run the root's. The
+CLI's own report of a failed call is the error of the call the endpoint refused last."""
 from __future__ import annotations
 
 import base64
@@ -189,7 +189,7 @@ def _steps(events: list[dict[str, Any]]) -> list[_Step]:
     return list(steps.values())
 
 
-@atif_adapter(native_format=NATIVE_FORMAT, version="0.1.0", input_includes_cache=True, tested_with=TESTED_WITH)
+@atif_adapter(native_format=NATIVE_FORMAT, version="0.1.1", input_includes_cache=True, tested_with=TESTED_WITH)
 class OpenCodeAtif(Adapter):
     """One A2A context's OpenCode session as ATIF, from the CLI's events, the relay's records of its calls, which the
     bridge feeds as the ``calls`` aux file beside the turn's model and effort (``turn``), and the sub-agent sessions
@@ -313,13 +313,14 @@ class OpenCodeAtif(Adapter):
         return max(earlier, key=_started, default=None)
 
     @staticmethod
-    def _counted(step: _Step, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Of ``calls``, those whose counts, its cache read's too, are the sub-agent step's, since sub-agents run at
-        once can send prompts of one length, the likeliest last: of those that started before the step did, the
-        latest likeliest, as counts the CLI prints can tie; with no start, the first to start likeliest."""
+    def _counted(step: _Step, calls: list[dict[str, Any]], model: str | None) -> list[dict[str, Any]]:
+        """Of ``calls``, those on the sub-agent's ``model`` whose counts, its cache read's too, are its step's, since
+        sub-agents run at once can send prompts of one length, the likeliest last: of those that started before the
+        step did, the latest likeliest, as counts the CLI prints can tie; with no start, the first to start
+        likeliest."""
         native = _native_usage((step.finish or {}).get("tokens"))
-        matching = [held for held in calls
-                    if native and _same(held, native, ("input_tokens", "output_tokens", "cache_read_tokens"))]
+        matching = [held for held in calls if native and (model is None or _string(held.get("model")) in (None, model))
+                    and _same(held, native, ("input_tokens", "output_tokens", "cache_read_tokens"))]
         if step.started is not None:
             return sorted((held for held in matching if _started(held) <= step.started), key=_started)
         return sorted(matching, key=_started, reverse=True)
@@ -361,7 +362,7 @@ class OpenCodeAtif(Adapter):
             inside = [held for held in span if not _among(held, taken) and _inside(held, windows[call_id])]
             model = metadata.get("model") if _is_mapping(metadata.get("model")) else {}
             runs.append((call_id, inside, _steps(events or []), _string(model.get("modelID"))))
-        made = _matched({(call_id, index): self._counted(child, inside) for call_id, inside, steps, _ in runs
+        made = _matched({(call_id, index): self._counted(child, inside, model) for call_id, inside, steps, model in runs
                          for index, child in enumerate(steps)})
         taken += made.values()
         timed = _matched({(call_id, index): self._began(child, [held for held in inside if not _among(held, taken)],

@@ -57,6 +57,7 @@ from agent_env.providers.env_state.local_postgres import INIT_SCRIPT_MOUNT_PATH
 from agent_env.store.base import NotFoundError
 from agent_env.store.ids import derive_id
 from agent_env.store.image_store.oci_registry_credentials import image_reference_problem
+from agent_env.providers.sandbox_providers.images import identities, note_compose_images
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
 from agent_env.env.registry import get_env_registry
 from agent_env.attribution import Attribution
@@ -296,7 +297,7 @@ class MultiEnv(Env):
             ctx.refuse(problems)
         return fields
 
-    async def deploy(self, ttl_seconds: int = 10800, disk_size_gb: float = 10, gateway_mode: GatewayMode = GatewayMode.PERFORMANCE, cpu: float | None = None, memory_mb: int | None = None, sandbox_type: str | None = None, env_state_type: str | None = None, env_state_instance_id: str | None = None, artifact_id: str | None = None, artifact_version: int | None = None, *, attribution: Optional[Attribution] = None,
+    async def deploy(self, ttl_seconds: int = 10800, disk_size_gb: float = 10, gateway_mode: GatewayMode = GatewayMode.PERFORMANCE, cpu: float | None = None, memory_mb: int | None = None, sandbox_type: str | None = None, env_state_type: str | None = None, env_state_instance_id: str | None = None, artifact_id: str | None = None, artifact_version: int | None = None, *, attribution: Optional[Attribution] = None, require_role_tokens: bool = False,
                      child_envs: Optional[dict] = None) -> DeployedEnv:
         browser = self.website_browser()
         if refusal := self._child_envs_refusal(child_envs, sandbox_type, browser):
@@ -311,7 +312,8 @@ class MultiEnv(Env):
                 self, environment_name=None, ttl_seconds=ttl_seconds, sandbox_type=sandbox_type,
                 disk_size_gb=disk_size_gb, gateway_mode=gateway_mode, cpu=cpu, memory_mb=memory_mb,
                 env_state_type=env_state_type, env_state_instance_id=env_state_instance_id, attribution=attribution,
-                artifact_id=artifact_id, artifact_version=artifact_version, **computers,
+                artifact_id=artifact_id, artifact_version=artifact_version,
+                **({"require_role_tokens": True} if require_role_tokens else {}), **computers,
             )
         except BaseException:
             self._computers.rollback()
@@ -928,6 +930,8 @@ class MultiEnv(Env):
                 await asyncio.sleep(1)
         else:
             raise RuntimeError("servicedb not healthy after 60s")
+        await note_compose_images(self._sandbox, layout.compose_argv, {DATABASE_SERVICE_NAME: db_image.image_name},
+                                  identities([db_image]))
 
         # Recreate every other service the compose file runs so it reconnects to the new servicedb.
         # Uses `up -d --force-recreate` which respects depends_on ordering

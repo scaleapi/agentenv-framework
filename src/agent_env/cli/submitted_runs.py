@@ -12,6 +12,7 @@ import click
 from agent_env.config import get_runner
 from agent_env.runner.runner import RunHandle, RunRecord, RunStatus
 from agent_env.task import Task
+from agent_env.task import result_line
 from agent_env.task.interrupts import Interrupts, tearing_down
 from agent_env.task.step_journal import replay_context
 from agent_env.task.store import TaskInstance, TaskStepStatus, find_task_instance, get_task_instance_store
@@ -115,8 +116,9 @@ async def _poll_run(runner, run: SubmittedRun, step_lines) -> None:
             _echo_step(run, step.step_id, step.status == TaskStepStatus.SUCCESS, step_lines)
     if record is not None and (run.record is None or record.status != run.record.status):
         run.record = record
-        _echo(run.tag, f"Run {run.outcome}",
-              "green" if record.status is RunStatus.COMPLETED else "red" if record.status.is_terminal else "yellow")
+        line = result_line.stored(run.task, run.instance) if record.status.is_terminal else None
+        _echo(run.tag, *(line or (f"Run {run.outcome}", "green" if record.status is RunStatus.COMPLETED
+                                  else "red" if record.status.is_terminal else "yellow")))
 
 
 def _echo_step(run: SubmittedRun, step_id: str, passed: bool, step_lines) -> None:

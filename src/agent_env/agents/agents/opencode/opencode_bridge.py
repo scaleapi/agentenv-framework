@@ -28,13 +28,14 @@ import secrets
 import signal
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import IO, Literal
 
 from aiohttp import ClientSession, ClientTimeout, web
 from jsonschema import Draft202012Validator, SchemaError, ValidationError
@@ -62,6 +63,16 @@ MODEL_HEADERS_ENV = "LITELLM_EXTRA_HEADERS"
 # limit.output is 0 or absent; the config declares limit.output 0 (_compaction_limit). opencode_output_cap_test.py checks
 # the name against the pinned CLI, which ignores unknown ones.
 OUTPUT_TOKEN_MAX_ENV = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"
+
+# The input a model declares to the CLI: OPENCODE_INPUT_MODALITIES, comma-separated (e.g. "text"), else text alone for a
+# model TEXT_ONLY_MODELS names, else text and images. The CLI sends an image (an attachment, a tool result's image) only
+# to a model that declares image input, and gives a text-only model "ERROR: Cannot read image" in its place instead, so
+# an endpoint that refuses image parts (400) never gets one (opencode-ai 1.17.18).
+INPUT_MODALITIES_ENV = "OPENCODE_INPUT_MODALITIES"
+_MODALITIES = ("text", "audio", "image", "video", "pdf")
+DEFAULT_INPUT_MODALITIES = ("text", "image")
+# Models known to refuse image input, matched anywhere in the model name so any gateway prefix or region matches.
+TEXT_ONLY_MODELS = ("amazon.ergo-",)
 
 # Root under which each A2A context_id gets its own OpenCode data dir; lives
 # under $HOME so host-mode instances don't share session state.
@@ -134,10 +145,12 @@ def cli_env(context_id: str, environ: Mapping[str, str] = os.environ, *, mcp_ser
             **({"AGENTENV_REAL_TIME": "1"} if follows() else {})}
 
 
-async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int) -> tuple[int, bytes, bytes]:
-    """Run a short CLI command to its end; one that outlives ``timeout_s`` is killed."""
+async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int, stdout_file: IO[bytes] | None = None
+                      ) -> tuple[int, bytes, bytes]:
+    """Run a short CLI command to its end; one that outlives ``timeout_s`` is killed. Its stdout goes through
+    ``stdout_file`` when one is given, and is read back from it."""
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=dict(env),
+        *cmd, stdout=stdout_file or asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=dict(env),
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
@@ -146,13 +159,22 @@ async def _communicate(*cmd: str, env: Mapping[str, str], timeout_s: int) -> tup
             proc.kill()
         await proc.wait()
         raise
+    if stdout_file is not None:
+        stdout_file.seek(0)
+        out = await asyncio.to_thread(stdout_file.read)
     return proc.returncode, out, err
 
 
 async def export_session(context_id: str, session_id: str, timeout_s: int = _CLI_TIMEOUT_S) -> bytes:
-    """`opencode export <session_id>` for the given context: the transcript JSON bytes."""
+    """`opencode export <session_id>` for the given context: the transcript JSON bytes.
+
+    Its stdout is a file, not a pipe: the CLI exits without waiting for a pipe to drain, so a piped export stops at
+    the pipe's buffer size."""
     env = cli_env(context_id, clock_armed=clock_armed())
-    code, out, err = await _communicate("opencode", "export", session_id, env=env, timeout_s=timeout_s)
+    with tempfile.TemporaryFile() as stdout_file:
+        code, out, err = await _communicate(
+            "opencode", "export", session_id, env=env, timeout_s=timeout_s, stdout_file=stdout_file,
+        )
     if code != 0:
         raise RuntimeError(f"opencode export failed: {err.decode(errors='replace')[:300]}")
     return out
@@ -313,6 +335,19 @@ def _permission(builtin_tools: OpenCodeTools | None, mcp_servers: dict[str, dict
     return {**rules, "question": "deny"}
 
 
+def input_modalities(model: str, environ: Mapping[str, str] = os.environ) -> list[str]:
+    """The input modalities ``model`` declares: INPUT_MODALITIES_ENV's (text always among them), else text alone for a
+    TEXT_ONLY_MODELS model, else DEFAULT_INPUT_MODALITIES. A name the CLI doesn't know is left out with a warning."""
+    named = [m.strip().lower() for m in (environ.get(INPUT_MODALITIES_ENV) or "").split(",") if m.strip()]
+    if named:
+        if unknown := [m for m in named if m not in _MODALITIES]:
+            logger.warning(f"ignoring unknown {INPUT_MODALITIES_ENV} entries {unknown!r}; known: {list(_MODALITIES)}")
+        return [m for m in _MODALITIES if m == "text" or m in named]
+    if any(marker in model for marker in TEXT_ONLY_MODELS):
+        return ["text"]
+    return list(DEFAULT_INPUT_MODALITIES)
+
+
 def _build_config(
     model: str,
     mcp_servers: dict[str, dict] | None,
@@ -351,6 +386,8 @@ def _build_config(
                 # image content to a custom openai-compatible provider: without
                 # it OpenCode treats the model as text-only and strips
                 # attachments (the model then falsely claims no image support).
+                # A text-only model must not declare it (input_modalities), or
+                # an MCP tool's image result reaches it and its endpoint 400s.
                 # Model-entry `options` are provider options. Two mapping rules
                 # (both verified against opencode-ai 1.17.18):
                 #   * reasoningEffort (camelCase) is a KNOWN option the provider
@@ -368,7 +405,7 @@ def _build_config(
                 # support it behave identically without it.
                 "models": {model: {
                     "name": model,
-                    "modalities": {"input": ["text", "image"], "output": ["text"]},
+                    "modalities": {"input": input_modalities(model, environ), "output": ["text"]},
                     "options": model_options(api, effort),
                     **({"limit": _compaction_limit(context_window)} if context_window else {}),
                 }},
@@ -1110,8 +1147,7 @@ class _EventParser:
             logger.error(f"opencode failed (no terminal stop): {err}")
 
         return OpencodeResult(
-            response=("\n".join(text for _, text in self.text_chunks)
-                      or "\n".join(text for _, text in self._answer_before_compaction)).strip(),
+            response=(_answer(self.text_chunks) or _answer(self._answer_before_compaction)).strip(),
             tool_call_count=len(self.tool_calls),
             session_id=self.session_id,
             trajectory=self.trajectory,
@@ -1133,6 +1169,13 @@ class _EventParser:
                   if isinstance(reasoning, int) and isinstance(text, int) else "")
         return (f"model hit the output token cap{counts} before finishing; "
                 "raise max_output_tokens on the prompt_agent step")
+
+
+def _answer(chunks: list[tuple[str | None, str]]) -> str:
+    """A turn's answer: the text of the last message that wrote any, its parts joined, as Codex and Claude Code answer
+    with their last message; what the steps before it said along the way isn't the answer."""
+    last = chunks[-1][0] if chunks else None
+    return "\n".join(text for message, text in chunks if message == last)
 
 
 _TAGS_HEADER = "x-litellm-tags"

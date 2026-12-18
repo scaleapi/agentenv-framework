@@ -32,6 +32,9 @@ import clockpage  # noqa: E402
 
 CONFIG = os.environ.get("AGENTENV_CLOCK_CONFIG", "/etc/agentenv/clock/follower.json")
 STATUS = os.environ.get("AGENTENV_CLOCK_STATUS", "/run/agentenv-clock/status.json")
+#: The header the read token also goes in, agentenv_protocol.CONTROL_TOKEN_HEADER: a front door that takes Authorization
+#: off every request (ARP's tunnels do) passes it, and the gateway takes it as the watch's bearer.
+CONTROL_TOKEN_HEADER = "AgentEnv-Control-Token"
 #: How long a watch may take: the gateway holds one up to 25 s (its card's ``hold_s``), plus a margin.
 WATCH_TIMEOUT_S = 35.0
 #: How often the config is read, during a watch too.
@@ -103,7 +106,7 @@ def watch(url: str, name: str, token: str, after: str, out: queue.Queue) -> None
     try:
         request = urllib.request.Request(
             f"{url}?{urllib.parse.urlencode({'after': after, 'follower': name})}",
-            headers={"Authorization": f"Bearer {token}"})
+            headers={"Authorization": f"Bearer {token}", CONTROL_TOKEN_HEADER: token})
         with OPENER.open(request, timeout=WATCH_TIMEOUT_S) as answer:
             body = json.loads(answer.read())
         out.put((t1, time.time(), body, None))

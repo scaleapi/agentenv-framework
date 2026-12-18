@@ -647,6 +647,19 @@ def test_retry_tries_again_while_a_registry_rate_limits_it(script, monkeypatch, 
     assert capsys.readouterr().out.count("::warning::a registry rate-limited `docker push img`; trying again in") == 2
 
 
+def test_retry_tries_again_while_mirror_gcr_io_is_over_its_quota(script, monkeypatch, capsys):
+    over_quota = ("docker: error from registry: Quota exceeded for quota metric 'Requests per project in the US "
+                  "multi-region' and limit 'Requests per project in the US multi-region per minute' of service "
+                  "'artifactregistry.googleapis.com'\n")
+    runs, waits = _attempts(script, monkeypatch, [(over_quota, 1), ("pulled\n", 0)])
+
+    assert _run(script, monkeypatch, "retry", "docker", "pull", "--quiet", "mirror.gcr.io/library/registry:2") == 0
+
+    assert len(runs) == 2 and waits == [script._RETRY_WAITS_SECONDS[0]]
+    assert "::warning::a registry rate-limited `docker pull --quiet mirror.gcr.io/library/registry:2`" in (
+        capsys.readouterr().out)
+
+
 def test_retry_tries_again_while_pypi_doesnt_list_the_protocol_a_build_installs(script, monkeypatch, capsys):
     """An agent image's build installs the agentenv-framework-protocol its release published moments earlier."""
     missing = ("#13 1.522 ERROR: No matching distribution found for agentenv-framework-protocol[agent]==0.1.359\n"

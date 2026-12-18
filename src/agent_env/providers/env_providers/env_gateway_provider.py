@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 import httpx
+import yaml
 from agentenv_protocol.client import control_headers
 from agentenv_protocol.website import (
     SESSION_SECRET_ENV,
@@ -45,6 +46,7 @@ from agent_env.env.gateway.constants import (
     CONTROL_TOKEN_ENV,
     DEFAULT_MCP_SERVER_NAME,
     GATEWAY_PROVIDER_HEADERS_ENV,
+    REQUIRE_ROLE_TOKENS_ENV,
     STATE_TOOL_NAME_CLASHES_KEY,
     WEBSITE_LISTED_BY_NAME_ENV,
     WEBSITE_NAMES_ENV,
@@ -52,6 +54,7 @@ from agent_env.env.gateway.constants import (
     random_mcp_server_name,
     tool_name_clashes_text,
 )
+from agent_env.env.envs._settings import settings_environment
 from agent_env.env.envs.service_db import (
     CONSOLE_SERVICE_NAMES,
     DATABASE_SERVICE_NAME,
@@ -74,8 +77,16 @@ from agent_env.providers.env_providers.env_provider import (
     _size_kwargs,
     _tool_names,
 )
+from agent_env.providers.sandbox_providers.images import (
+    asked,
+    identities,
+    identity_of,
+    note_compose_images,
+    note_image,
+    of_artifact,
+)
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
-from agent_env.providers.sandbox_providers.sandbox import Sandbox, VmSandbox, port_bindings
+from agent_env.providers.sandbox_providers.sandbox import RanImage, Sandbox, VmSandbox, port_bindings
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_CONTAINER,
     SANDBOX_MODE_VM,
@@ -130,6 +141,8 @@ class MCPServerConfig:
     environment_name: str
     extra_env_vars: dict[str, str] | None = None
     networks: tuple[str, ...] = (_ENV_NETWORK,)
+    settings: dict = field(default_factory=dict)
+    secret_settings: tuple[str, ...] = ()
 
     @property
     def uses_database(self) -> bool:
@@ -352,6 +365,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         mcp_server_name: str | None = None,
         external_children: tuple[ExternalChild, ...] = (),
         control_token: str | None = None,
+        require_role_tokens: bool = False,
     ) -> str:
         """Generate docker-compose.yml content for a gateway deployment onto a VM/laptop/arbitrary machine.
 
@@ -507,6 +521,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             if server.extra_env_vars:
                 for key, value in server.extra_env_vars.items():
                     lines.append(f"      - {key}={value}")
+            lines.extend(_environment_lines(settings_environment(server.settings)))
             lines.extend([
                 "    healthcheck:",
                 f'      test: ["CMD-SHELL", "python3 -c \\"import socket; s=socket.create_connection((\'localhost\',{gateway_port}),2); s.close()\\""]',
@@ -570,6 +585,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         gateway_env.append(f"      - SERVICE_DB_URL={state_provider.base_url(state_instance)}")
         gateway_env.extend(f"      - {key}={value}" for key, value in consoles_environment(state_provider.console_urls()).items())
         gateway_env.extend(f"      - {key}={value}" for key, value in control_token_environment(control_token).items())
+        gateway_env.extend(f"      - {key}={value}" for key, value in role_tokens_environment(require_role_tokens).items())
         gateway_env.extend(f"      - {key}={value}" for key, value in clock_followers_environment(external_children).items())
         gateway_env.extend(f"      - {key}={value}"
                            for key, value in child_control_tokens_environment(external_children).items())
@@ -686,6 +702,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         artifact_id: str | None = None,
         artifact_version: int | None = None,
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
+        require_role_tokens: bool = False,
     ) -> DeployedGatewayEnv:
         """A gateway in front of the env, with the state store it acquires (local Postgres by default); returns the record.
 
@@ -693,6 +710,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         ``children`` starts the env's children that run on sandboxes of their own, given the gateway's address where it's
         known before the gateway starts and the gateway's control token, which their framework-only routes take and the
         gateway passes on to them alone, and returns them; the gateway starts once they have, fronting them too.
+        With ``require_role_tokens`` the gateway serves a role other than the default one only to a request that presents
+        the role's token, which the record gives (``role_headers``), or the control token.
         """
         from agent_env.config import get_config, service_db_env_id
         from agent_env.env.env import Env
@@ -712,7 +731,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             website_images=topology.website_images, mcp_server_name=topology.mcp_server_name, gateway_mode=gateway_mode,
             ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu, memory_mb=memory_mb, attribution=attribution,
             children=children, website_browser=topology.website_browser,
-            control_token=new_control_token(),
+            control_token=new_control_token(), require_role_tokens=require_role_tokens,
         )
         return DeployedGatewayEnv(
             env_id=env.id,
@@ -728,6 +747,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             environment_card_read_at_utc=deployed.environment_card_read_at_utc,
             website_frontend_urls=deployed.website_frontend_urls,
             gateway_mode=gateway_mode.value,
+            require_role_tokens=require_role_tokens,
             env_state_instance_ids=deployed.env_state_instance_ids,
             control_token=deployed.control_token,
             stack_layout=self._stack_layout.to_record(),
@@ -754,6 +774,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         *,
         attribution: Optional[Attribution] = None,
         control_token: str | None = None,
+        require_role_tokens: bool = False,
     ) -> DeployedGateway:
         """Create and start a gateway from explicit topology, for a caller that builds its own record rather than calling ``deploy()``.
 
@@ -769,14 +790,15 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         4 random digits when the env declares none; the record takes it from the gateway's card.
 
         ``control_token`` is the token the gateway's control routes take, which the caller's record must keep; without one
-        they stay open.
+        they stay open. With ``require_role_tokens`` the gateway serves a role other than the default one only to a request
+        that presents the role's token (``role_token``) or ``control_token``, which it then needs.
         """
         return await self._launch(
             sandbox_provider, env_id, state_instance=state_instance, mcp_servers=mcp_servers, mcp_server_images=mcp_server_images,
             gateway_port=gateway_port, website_configs=website_configs, website_images=website_images,
             gateway_mode=gateway_mode, ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu, memory_mb=memory_mb,
             existing_sandbox=existing_sandbox, sidecars=sidecars, mcp_server_name=mcp_server_name,
-            attribution=attribution, control_token=control_token,
+            attribution=attribution, control_token=control_token, require_role_tokens=require_role_tokens,
         )
 
     async def _launch(self, sandbox_provider: SandboxProvider, env_id: str | None, *, mcp_server_name: str | None = None, **gateway) -> DeployedGateway:
@@ -838,6 +860,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         website_browser: "MCPServerEnv | None | object" = _THE_RUNS,
         control_token: str | None = None,
+        require_role_tokens: bool = False,
     ) -> DeployedGateway:
         from agent_env.env.env import Env
         from agent_env.config import gateway_env_id, get_config
@@ -939,9 +962,11 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             extra_hosts=sandbox.extra_hosts,
             mcp_server_name=mcp_server_name,
             control_token=control_token,
+            require_role_tokens=require_role_tokens,
         )
         compose_content = compose()
-        logger.info(f"Generated docker-compose.yml:\n{_redact_compose_secrets(compose_content)}")
+        services = _compose_services(compose_content)
+        logger.info(f"Generated docker-compose.yml with {len(services)} services: {', '.join(services)}")
 
         # Write files to VM
         logger.info("Writing files to VM...")
@@ -1032,6 +1057,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             logger.info(f"Website frontend ({svc_name}): {url}")
 
         logger.info(f"Gateway URL: {gateway_url}")
+        await note_compose_images(sandbox, layout.compose_argv, _service_images(compose_content),
+                                  identities(all_images))
         return DeployedGateway(
             gateway_url=gateway_url, mcp_url=mcp_url, db_web_gateway_url=consoles.get(PGWEB_SERVICE_NAME), db_mcp_gateway_url=consoles.get(DB_MCP_SERVICE_NAME),
             website_frontend_urls=website_frontend_urls, mcp_server_name=mcp_server_name,
@@ -1055,6 +1082,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         mcp_server_name: str | None = None,
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         control_token: str | None = None,
+        require_role_tokens: bool = False,
     ) -> DeployedGateway:
         from agent_env.env.env import Env
         from agent_env.config import gateway_env_id, get_config
@@ -1159,6 +1187,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 **consoles_environment(consoles),
                 "MCP_SERVER_NAME": mcp_server_name or DEFAULT_MCP_SERVER_NAME,
                 **control_token_environment(control_token),
+                **role_tokens_environment(require_role_tokens),
                 **clock_followers_environment(external),
                 **child_control_tokens_environment(external),
                 **computers_environment(external),
@@ -1175,6 +1204,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             )
             self._container_sandboxes.append(gateway_sb)
             self._sandbox = gateway_sb
+            await note_image(gateway_sb, GATEWAY_SERVICE_NAME, of_artifact(gateway_env.docker_image_artifact))
             gateway_url = gateway_sb.tunnel_urls[gateway_port]
             logger.info(f"Gateway URL: {gateway_url}")
 
@@ -1295,9 +1325,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
     @staticmethod
     async def _write_file(sandbox: VmSandbox, path: str, content: str) -> None:
-        """Write ``content`` and a newline to ``path`` on the sandbox host, the content one quoted argument so no byte
-        of it is shell."""
-        await sandbox.exec_script(f"printf '%s\\n' {shlex.quote(content)} > {shlex.quote(path)}", max_retries=2)
+        await sandbox.write_secret_file(f"{content}\n".encode(), path, max_retries=2)
 
     async def _compose_up(self, sandbox: VmSandbox, args: str = "") -> None:
         """``docker compose up -d`` the stack, whose failure names each service that went down and ends with its
@@ -1404,6 +1432,11 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         )
         return bool(stdout.strip()), stdout
 
+    def _asked_store_image(self, reference: str) -> RanImage:
+        """``reference``, an image the local state store starts, as asked for, with its artifact's identity if it's one
+        of the store's own."""
+        return asked(reference, identity_of(identities(self._state_provider.store_images_to_load()), reference))
+
     async def _provision_sidecar(self, deploy: _ContainerDeploy, spec) -> Sandbox:
         logger.info(f"Provisioning {spec.name} from {spec.image}...")
         sb = await deploy.sandbox_provider.create_container(
@@ -1418,6 +1451,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             private_network=True,
         )
         self._container_sandboxes.append(sb)
+        await note_image(sb, spec.name, self._asked_store_image(spec.image))
         return sb
 
     @property
@@ -1489,6 +1523,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         )
         self._container_sandboxes.append(db_sb)
         self._db_sandbox = db_sb
+        await note_image(db_sb, DATABASE_SERVICE_NAME,
+                         self._asked_store_image(self._state_provider.container_store_image()))
         host = db_sb.private_host
         if not host:
             raise RuntimeError("service-db has no address on the private network; cannot route postgres traffic")
@@ -1504,7 +1540,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         state_instance: "EnvStateInstance | None",
     ) -> tuple[str, Sandbox]:
         logger.info(f"Provisioning MCP server '{cfg.environment_name}' from {image_artifact.image_name}...")
-        env = dict(cfg.extra_env_vars or {})
+        env = {**(cfg.extra_env_vars or {}), **settings_environment(cfg.settings)}
         env["DATABASE_URL"] = self._state_provider.url_for_environment(cfg.environment_name, instance=state_instance)
         env["ENVIRONMENT_NAME"] = cfg.environment_name
         env.setdefault("MCP_HOST", "::")  # every address, IPv6 included, as a private network may use
@@ -1518,6 +1554,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             private_network=True,
         )
         self._container_sandboxes.append(sb)
+        await note_image(sb, cfg.environment_name, of_artifact(image_artifact))
         return cfg.environment_name, sb
 
     async def _deploy_gateway(
@@ -1539,6 +1576,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         sidecars: list[SidecarConfig] | None = None,
         mcp_server_name: str | None = None,
         control_token: str | None = None,
+        require_role_tokens: bool = False,
         attribution: Optional[Attribution] = None,
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         website_browser: "MCPServerEnv | None | object" = _THE_RUNS,
@@ -1578,7 +1616,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 gateway_port=gateway_port, website_configs=website_configs, gateway_mode=gateway_mode,
                 ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb,
                 cpu=cpu, memory_mb=memory_mb, mcp_server_name=mcp_server_name, children=children,
-                control_token=control_token, **deploy_kwargs,
+                control_token=control_token, require_role_tokens=require_role_tokens, **deploy_kwargs,
             )
         earlier_sandbox = self._sandbox
         try:
@@ -1588,7 +1626,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 gateway_mode=gateway_mode, ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb,
                 cpu=cpu, memory_mb=memory_mb, existing_sandbox=existing_sandbox, sidecars=sidecars,
                 mcp_server_name=mcp_server_name, children=children, website_browser=website_browser,
-                control_token=control_token, **deploy_kwargs,
+                control_token=control_token, require_role_tokens=require_role_tokens, **deploy_kwargs,
             )
         except BaseException:
             await self._terminate_new_sandbox(earlier_sandbox=earlier_sandbox, existing_sandbox=existing_sandbox)
@@ -1719,9 +1757,12 @@ def _with_browser(mcp_servers: list[MCPServerConfig], images: list[DockerImageAr
                   browser: "MCPServerEnv") -> tuple[list[MCPServerConfig], list[DockerImageArtifact]]:
     """``mcp_servers`` and their ``images`` with the website browser ``browser`` among them, on the network it shares
     with the gateway and the sites."""
-    server = MCPServerConfig(image=browser.docker_image_artifact.image_name, environment_name=browser.environment_name,
-                             networks=(_SITES_NETWORK,))
-    return [*mcp_servers, server], [*images, browser.docker_image_artifact]
+    return [*mcp_servers, mcp_server_config(browser, networks=(_SITES_NETWORK,))], [*images, browser.docker_image_artifact]
+
+
+def mcp_server_config(env: "MCPServerEnv", *, networks: tuple[str, ...] = (_ENV_NETWORK,)) -> MCPServerConfig:
+    return MCPServerConfig(image=env.docker_image_artifact.image_name, environment_name=env.environment_name,
+                           networks=networks, settings=dict(env.settings), secret_settings=tuple(env.secret_settings))
 
 
 def _gateway_topology(env: Env) -> _GatewayTopology:
@@ -1743,7 +1784,7 @@ def _gateway_topology(env: Env) -> _GatewayTopology:
     else:
         servers, websites, name, browser = [env], [], None, None
     return _GatewayTopology(
-        mcp_servers=[MCPServerConfig(image=s.docker_image_artifact.image_name, environment_name=s.environment_name) for s in servers],
+        mcp_servers=[mcp_server_config(s) for s in servers],
         mcp_server_images=[s.docker_image_artifact for s in servers],
         website_configs=[website_config(w, listed_by_name=by_name) for w in websites] or None,
         website_images=[image for w in websites
@@ -1788,11 +1829,7 @@ def _compose_name_problems(mcp_servers: list[MCPServerConfig], website_configs: 
     return problems
 
 
-# Compose `environment:` keys whose values are secrets and must be masked before the
-# rendered compose is logged. Matches the key to the left of the first '=' on an
-# `      - KEY=VALUE` env line.
-_SECRET_ENV_KEY_RE = re.compile(r"^(\s*-\s*)([A-Za-z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_KEY)[A-Za-z0-9_]*)=.*$")
-_SETTINGS_LINE_RE = re.compile(rf'^(\s*-\s*")({WEBSITE_SETTINGS_ENV})=.*$')
+_COMPOSE_SERVICE_RE = re.compile(r"^  ([^\s#][^:]*):\s*$")
 
 
 def _compose_ps_rows(text: str) -> list[dict]:
@@ -1852,12 +1889,21 @@ def _network_lines(*networks: str) -> list[str]:
     return ["    networks:", *(f"      - {network}" for network in networks)]
 
 
-def _redact_compose_secrets(compose_content: str) -> str:
-    """Mask secret-valued env lines so the logged compose never carries a live secret, a site's settings among them."""
-    return "\n".join(
-        _SETTINGS_LINE_RE.sub(r'\1\2=***"', _SECRET_ENV_KEY_RE.sub(r"\1\2=***", line))
-        for line in compose_content.splitlines()
-    )
+def _compose_services(compose_content: str) -> list[str]:
+    """The services a rendered compose runs, read off its lines rather than parsed, as a YAML error quotes its line."""
+    services, in_services = [], False
+    for line in compose_content.splitlines():
+        if line[:1].strip():
+            in_services = line == "services:"
+        elif in_services and (service := _COMPOSE_SERVICE_RE.match(line)):
+            services.append(service[1])
+    return services
+
+
+def _service_images(compose_content: str) -> dict[str, str]:
+    """The image each service of a rendered compose names, by its service; BaseLoader keeps every name a string."""
+    services = yaml.load(compose_content, Loader=yaml.BaseLoader)["services"]
+    return {name: service["image"] for name, service in services.items() if service.get("image")}
 
 
 def clock_followers_environment(children: Iterable[ExternalChild]) -> dict[str, str]:
@@ -1869,6 +1915,11 @@ def clock_followers_environment(children: Iterable[ExternalChild]) -> dict[str, 
 def control_token_environment(control_token: str | None) -> dict[str, str]:
     """The gateway's own control token, which its control routes, data plane and consoles take."""
     return {CONTROL_TOKEN_ENV: control_token} if control_token else {}
+
+
+def role_tokens_environment(require_role_tokens: bool) -> dict[str, str]:
+    """Whether the gateway serves a role other than the default one only to a request that presents the role's token."""
+    return {REQUIRE_ROLE_TOKENS_ENV: "true"} if require_role_tokens else {}
 
 
 def child_control_tokens_environment(children: Iterable[ExternalChild]) -> dict[str, str]:
@@ -1919,7 +1970,12 @@ def _settings_lines(settings: dict) -> list[str]:
     if not settings:
         return []
     resolved = {name: get_config().resolve_reference(value) for name, value in settings.items()}
-    return [f"      - {json.dumps(f'{WEBSITE_SETTINGS_ENV}={json.dumps(resolved)}'.replace('$', '$$'))}"]
+    return _environment_lines({WEBSITE_SETTINGS_ENV: json.dumps(resolved)})
+
+
+def _environment_lines(environment: Mapping[str, str]) -> list[str]:
+    """Quoted so any value is one YAML string, with each ``$`` doubled so Compose interpolates none."""
+    return [f"      - {json.dumps(f'{name}={value}'.replace('$', '$$'))}" for name, value in environment.items()]
 
 
 

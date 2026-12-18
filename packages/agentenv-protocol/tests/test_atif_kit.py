@@ -14,6 +14,8 @@ from agentenv_protocol.atif import (
     atif_adapter,
     check_adapter,
     native,
+    profile_of,
+    replay,
     strip_profile,
 )
 from atif_cases import CASES, FIXTURES, Toy
@@ -104,3 +106,18 @@ def test_the_kit_fails_a_from_atif_that_gives_no_native_log_and_warns_when_there
     result = check_adapter(Toy, recorded("late_result")[0])
     assert result.errors == []
     assert [(f.rule, f.severity) for f in result.findings] == [("kit-from-atif", "warning")]
+
+
+def test_the_kit_ends_each_task_as_the_sdk_does_live_with_its_data_and_error() -> None:
+    """A failed task's error and a final response's diagnostic data go on its last step, as the SDK writes them live
+    and ``replay`` replays them, so the kit's document is the one the agent served."""
+    tasks, media = recorded("coding")
+    failed = [RecordedTask(context=task.context, records=task.records, state="failed", final=task.final,
+                           ended_at=task.ended_at, data=[{"data": {"retries": 2}}],
+                           error={"kind": "agent_error", "message": "gave up", "code": "toy.gave_up"})
+              for task in tasks]
+    document = check_adapter(Reversible, failed, media=media).document
+    assert document == replay(Reversible, failed)
+    closing = profile_of(document["steps"][-1])
+    assert closing["error"] == {"kind": "agent_error", "message": "gave up", "code": "toy.gave_up"}
+    assert closing["data"] == [{"data": {"retries": 2}}]

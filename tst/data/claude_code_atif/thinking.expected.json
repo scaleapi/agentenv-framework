@@ -44,6 +44,13 @@
    "extra": {
     "agentenv": {
      "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 0
+       }
+      }
+     ],
      "reasoning": [
       {
        "chars": 0,

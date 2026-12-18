@@ -297,7 +297,8 @@ def gateway(monkeypatch, local_stores):
             raise made.fails
         return DeployedGatewayEnv(env_id=env.id, env_version=env.version, gateway_url=GATEWAY, sandbox_id="gw",
                                   sandbox_type="modal_vm", sandbox_ids={"gateway_server": "gw"},
-                                  environment_card_url=f"{GATEWAY}{WELL_KNOWN_PATH}", mcp_url=f"{GATEWAY}/mcp")
+                                  environment_card_url=f"{GATEWAY}{WELL_KNOWN_PATH}", mcp_url=f"{GATEWAY}/mcp",
+                                  require_role_tokens=bool(options.get("require_role_tokens")))
 
     async def close(self):
         made.log.append(("close", "gateway"))
@@ -690,6 +691,20 @@ async def test_a_computer_routing_sites_boots_held_and_routes_the_multi_envs_web
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("require_role_tokens", [True, False])
+async def test_a_computer_presents_its_token_to_the_sites_of_a_gateway_that_requires_role_tokens(
+        gateway, providers, routes, require_role_tokens):
+    desktop = FakeComputer("desktop")
+    desktop.route_sites = AsyncMock()
+
+    await _multi(desktop, websites=["shop"]).deploy(child_envs={"desktop": {"env_params": {"site_routing": True}}},
+                                                    require_role_tokens=require_role_tokens)
+
+    [site] = desktop.route_sites.await_args.args[0]
+    assert site.get("presents_token", False) is require_role_tokens
+
+
+@pytest.mark.asyncio
 async def test_a_routing_computers_start_tabs_are_checked_against_the_names_its_sites_cards_declare_before_it_routes(
         gateway, providers, monkeypatch):
     monkeypatch.setattr(_multi_computers.sites, "deployed_sites", AsyncMock(return_value=[
@@ -914,6 +929,16 @@ def test_a_browser_mcp_server_joins_the_gateways_mcp_servers_on_the_sites_networ
     assert servers == [MCPServerConfig(image="registry.example/playwright-image:v1", environment_name="playwright-mcp",
                                        networks=(env_gateway_provider._SITES_NETWORK,))]
     assert [image.id for image in images] == ["playwright-image"]
+
+
+def test_a_browser_mcp_server_keeps_its_settings_among_the_gateways_mcp_servers():
+    settings = {"BROWSER_TOKEN": "secret:browser-token", "BROWSER_HEADLESS": True}
+    browser = MCPServerEnv("playwright-mcp", 1, docker_image_artifact=_image("playwright-image"),
+                           environment_name="playwright-mcp", settings=settings, secret_settings=["BROWSER_TOKEN"])
+
+    [server], _ = env_gateway_provider._with_browser([], [], browser)
+
+    assert (server.settings, server.secret_settings) == (settings, ("BROWSER_TOKEN",))
 
 
 @pytest.mark.asyncio

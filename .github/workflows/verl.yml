@@ -51,9 +51,10 @@ jobs:
         run: |
           python -m pip install --quiet -r .github/ci-requirements.txt
           uv sync --locked --extra dev --extra verl --python "$(command -v python)"
+      # verl's main imports einops on its way to the agent loop without requiring it.
       - name: Install verl and CPU torch
         run: |
-          uv pip install --python .venv/bin/python "${{ matrix.requirement }}" torch \
+          uv pip install --python .venv/bin/python "${{ matrix.requirement }}" einops torch \
             --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
           .venv/bin/python -c "from importlib.metadata import version; print('verl', version('verl'), 'torch', version('torch'))"
       - name: verl tier

@@ -867,7 +867,7 @@ async def _stage_environment_payload_into_container(
 
 async def _load_universe_onto_vm(sandbox, universe, destination: str) -> list[str]:
     """Pull each file in `universe` from the object store straight onto the VM host — no temp file, no copy inward."""
-    file_artifacts = universe.get_file_artifacts()
+    file_artifacts = await asyncio.to_thread(universe.get_file_artifacts)
     if not file_artifacts:
         logger.warning(
             f"FileArtifactUniverse '{universe.id}' v{universe.version} has no files; nothing to load"

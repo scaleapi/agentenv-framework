@@ -180,6 +180,40 @@ class S3ObjectStore(ObjectStore):
     def signed_put_url(self, object_url: str, expires_in: int = 3600) -> str | None:
         return self._signed_url("put_object", object_url, expires_in)
 
+    def start_multipart_upload(
+        self, object_url: str, content_type: str = DEFAULT_CONTENT_TYPE
+    ) -> str | None:
+        if not self.supports_transfer_grants:
+            return None
+        bucket, key = self._split(object_url)
+        if self._head(bucket, key) is not None:
+            raise ObjectAlreadyExistsError(f"Object already exists at s3://{bucket}/{key}.")
+        return self._s3.create_multipart_upload(Bucket=bucket, Key=key, ContentType=content_type)["UploadId"]
+
+    def signed_upload_part_url(
+        self, object_url: str, upload_id: str, part_number: int, expires_in: int = 3600
+    ) -> str:
+        return self._signed_url(
+            "upload_part", object_url, expires_in, params={"UploadId": upload_id, "PartNumber": part_number}
+        )
+
+    def complete_multipart_upload(self, object_url: str, upload_id: str, etags: list[str]) -> str:
+        bucket, key = self._split(object_url)
+        parts = [{"PartNumber": n, "ETag": etag} for n, etag in enumerate(etags, start=1)]
+        try:
+            self._s3.complete_multipart_upload(
+                Bucket=bucket, Key=key, UploadId=upload_id, MultipartUpload={"Parts": parts}, IfNoneMatch="*"
+            )
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "PreconditionFailed":
+                raise ObjectAlreadyExistsError(f"Object already exists at s3://{bucket}/{key}.") from e
+            raise
+        return self._url(bucket, key)
+
+    def abort_multipart_upload(self, object_url: str, upload_id: str) -> None:
+        bucket, key = self._split(object_url)
+        self._s3.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+
     def issue_read_grant(
         self, object_url: str, *, expires_in: int | None = None
     ) -> HttpGetGrant:

@@ -245,9 +245,12 @@ async def test_a_deploy_that_fails_ends_the_episode_at_reset_in_an_error_observa
 
 @pytest.mark.asyncio
 async def test_a_run_that_fails_mid_turn_ends_the_episode_at_the_next_step(teardowns, tools):
-    env = _env(ITEMS, ALICE, {**TURN, "timeout_seconds": 1}, REPLIES)
-    await env.reset_async()
-    async with asyncio.timeout(5):
+    """The turn's deadline starts when the prompt is sent, before the reset has opened the turn, a few milliseconds
+    later when idle; 3 s leaves a loaded runner room, where 1 s ran out during the reset."""
+    env = _env(ITEMS, ALICE, {**TURN, "timeout_seconds": 3}, REPLIES)
+    reset = await env.reset_async()
+    assert not reset.done, reset.metadata
+    async with asyncio.timeout(10):
         while not env._episode.finished:
             await asyncio.sleep(0.01)
 
@@ -255,7 +258,7 @@ async def test_a_run_that_fails_mid_turn_ends_the_episode_at_the_next_step(teard
 
     assert (step.done, step.reward, step.metadata["status"]) == (True, None, "error")
     assert step.metadata["error"].startswith("TimeoutError: A2A task ")
-    assert step.metadata["error"].endswith(" did not complete within 1s")
+    assert step.metadata["error"].endswith(" did not complete within 3s")
     assert (await _call(env, "add_item")).metadata["error"] == ENDED
 
 

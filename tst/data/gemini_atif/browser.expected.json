@@ -207,7 +207,14 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "completed"
+     "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 3
+       }
+      }
+     ]
     }
    }
   }

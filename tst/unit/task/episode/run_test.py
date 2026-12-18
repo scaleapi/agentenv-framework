@@ -848,6 +848,31 @@ async def test_recorded_model_calls_are_held_to_the_calls_that_run(teardowns, mo
 
 
 @pytest.mark.asyncio
+async def test_a_run_that_prescribes_atif_stores_each_turn_of_the_proxy_as_its_atif_copy(teardowns, monkeypatch):
+    monkeypatch.setattr(Config, "get_trajectory_formats", lambda self: ("atif/1",))
+    _tool_sessions(monkeypatch, {ITEMS_MCP: ["items_add_item"]})
+    episode = await _spec(ITEMS, ALICE, TURN, REPLIES).start()
+    turn = await episode.next_turn()
+
+    async with turn.tools() as tools:
+        await turn.record_model_call(ADD_A_CRATE, model="qwen", usage={"prompt_tokens": 9, "completion_tokens": 4})
+        await tools.call("items_add_item", {"name": "crate"})
+    await turn.record_model_call("Added a crate.", model="qwen")
+    await turn.end("Added a crate.")
+    assert await episode.result() == {"replies": 1.0}
+
+    [response] = Task.get_instance(episode.id).context["prompt_responses"]
+    [copy] = response["target_agent_per_turn_trajectories"]
+    assert (copy["format"], copy["atif"]["status"]) == ("atif/1", "valid")
+    document = json.loads(get_config().get_object_store().get(copy["atif"]["url"]))
+    agent = [step for step in document["steps"] if step["source"] == "agent"]
+    assert [(step["model_name"], step["message"], [call["tool_call_id"] for call in step.get("tool_calls") or ()])
+            for step in agent] == [("qwen", "Adding one.", ["c1"]), ("qwen", "Added a crate.", [])]
+    [result] = agent[0]["observation"]["results"]
+    assert result["source_call_id"] == "c1" and result["content"].startswith("items_add_item on ")
+
+
+@pytest.mark.asyncio
 async def test_a_model_call_in_a_shape_the_proxy_cant_read_is_refused(teardowns):
     episode = await _spec(ITEMS, ALICE, TURN, REPLIES).start()
     turn = await episode.next_turn()

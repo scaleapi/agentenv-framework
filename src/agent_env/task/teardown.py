@@ -7,7 +7,9 @@ grants whatever env serves them, and what each env saves as it closes (``Env.clo
 that is registered from what its namespace holds. Then every sandbox is terminated by id, and a local one's work
 folder goes once it's down. ``agent-env run`` and ``agent-env eval run`` call it after each run, and the
 ``teardown_sandboxes`` step takes down part of a run the same way (``tear_down``). ``Task.run`` never does, so a
-caller that keeps a run's environment up, as the hub and the worker do, owns its teardown.
+caller that keeps a run's environment up, as the hub and the worker do, owns its teardown. What a retry rolls back is
+the exception: nothing the run keeps names it, so ``Task.run``'s rollback terminates it at once
+(``tear_down_rolled_back``).
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from agent_env.providers.sandbox_providers.sandbox_provider import (
 )
 from agent_env.store.routing import run_scope
 from agent_env.task.interrupts import tearing_down
-from agent_env.task.store import get_task_instance_store, record_usage
+from agent_env.task.store import TORN_DOWN_KEY, get_task_instance_store, record_torn_down, record_usage
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.task_steps.computer_recording import end_open_recordings, register_open_recordings
@@ -46,12 +48,11 @@ TEARDOWN_WAIT_SECONDS = 60
 PROVIDER_CLOSE_TIMEOUT_SECONDS = 5
 
 TERMINATE_TIMEOUT_SECONDS = 120
+#: How long a rollback waits for each sandbox it rolled back to terminate before the span runs again, in seconds.
+ROLLBACK_TERMINATE_TIMEOUT_SECONDS = 30
 #: How often ``record_teardown`` tries its write, backing off from the first wait, in seconds.
 _RECORD_ATTEMPTS, _RECORD_BACKOFF_SECONDS = 3, 0.5
 
-#: ``context.metadata[TORN_DOWN_KEY]``: the ids of the sandboxes a run has terminated, since its ``deployed_*``
-#: records stay (context list fields persist additions only).
-TORN_DOWN_KEY = "torn_down_sandbox_ids"
 #: ``context.metadata[LEFT_UP_KEY]``: the ids of the sandboxes the run's last teardown left up, as a run keeps it on its
 #: instance (``record_teardown``): those it didn't reach or terminate, and those whose local folder it couldn't remove.
 LEFT_UP_KEY = "left_up_sandbox_ids"
@@ -92,24 +93,57 @@ def recorded_sandboxes(context: TaskStepContext) -> tuple[RecordedSandbox, ...]:
     ``retry_resets`` marker still names. An agent placed on another record's sandbox shares its id, so the
     sandbox is attributed to whichever made it."""
     found: dict[str, RecordedSandbox] = {}
-    for sandbox in context.deployed_sandboxes:
-        found.setdefault(sandbox.sandbox_id, RecordedSandbox(sandbox.sandbox_id, sandbox.sandbox_type, "sandbox"))
-    for env in context.deployed_envs:
-        for sandbox_id, sandbox_type in env_sandbox_ids(env):
-            found.setdefault(sandbox_id, RecordedSandbox(sandbox_id, sandbox_type, "env"))
-    for agent in context.deployed_agents:
-        if agent.sandbox_id:
-            found.setdefault(agent.sandbox_id, RecordedSandbox(agent.sandbox_id, agent.sandbox_type, "agent"))
+    for sandbox in (*_deployed(context), *_rolled_back(context)):
+        found.setdefault(sandbox.sandbox_id, sandbox)
+    return tuple(found.values())
+
+
+async def tear_down_rolled_back(context: TaskStepContext) -> TeardownReport:
+    """Terminate the sandboxes ``context``'s retries rolled back that aren't torn down yet, each within
+    ``ROLLBACK_TERMINATE_TIMEOUT_SECONDS``, and record them as torn down on its instance, so the run's teardown and
+    ``recorded_still_up`` pass them by. A runner calls it once its undo has landed, before the span runs again. Only a
+    ``retry_resets`` marker still names them (never one a surviving record names: ``_rolled_back_sandboxes``), so no
+    env is closed and no recording ended first. One that fails to terminate is logged and left to the run's teardown,
+    and so is a local one's work folder, which that removes as it does any sandbox torn down before it, so the span waits
+    only for the terminates. Never raises but on cancellation."""
+    sandboxes = _pending(context, [*{sandbox.sandbox_id: sandbox for sandbox in _rolled_back(context)}.values()])
+    if not sandboxes:
+        return TeardownReport()
+    before = set(context.metadata.get(TORN_DOWN_KEY) or [])
+    terminated: list[RecordedSandbox] = []
+    failed: list[tuple[RecordedSandbox, str]] = []
+    await _take_down(context, sandboxes, ROLLBACK_TERMINATE_TIMEOUT_SECONDS, terminated, failed, folders=False)
+    if context.instance_id and (ids := [i for i in context.metadata.get(TORN_DOWN_KEY) or [] if i not in before]):
+        await record_torn_down(context.instance_id, ids)
+    logger.info("Rolled back sandboxes terminated: %s; left to the run's teardown: %s",
+                [sandbox.sandbox_id for sandbox in terminated], [sandbox.sandbox_id for sandbox, _ in failed])
+    return TeardownReport(tuple(terminated), tuple(failed))
+
+
+def _deployed(context: TaskStepContext) -> list[RecordedSandbox]:
+    """The sandboxes ``context``'s deployed sandbox, env and agent records name."""
+    found = [RecordedSandbox(sandbox.sandbox_id, sandbox.sandbox_type, "sandbox")
+             for sandbox in context.deployed_sandboxes]
+    found += [RecordedSandbox(sandbox_id, sandbox_type, "env")
+              for env in context.deployed_envs for sandbox_id, sandbox_type in env_sandbox_ids(env)]
+    found += [RecordedSandbox(agent.sandbox_id, agent.sandbox_type, "agent")
+              for agent in context.deployed_agents if agent.sandbox_id]
+    return found
+
+
+def _rolled_back(context: TaskStepContext) -> list[RecordedSandbox]:
+    """The sandboxes ``context``'s ``retry_resets`` markers name."""
+    found = []
     for reset in context.metadata.get("retry_resets") or []:
         gone = reset.get("rolled_back_sandboxes") or {}
-        for sandbox in gone.get("deployed_sandboxes") or []:
-            found.setdefault(sandbox["sandbox_id"], RecordedSandbox(sandbox["sandbox_id"], sandbox["sandbox_type"], "sandbox"))
-        for env in gone.get("deployed_envs") or []:
-            for sandbox_id, sandbox_type in _sandbox_ids_of(env["sandbox_id"], env["sandbox_type"], env["sandbox_ids"]):
-                found.setdefault(sandbox_id, RecordedSandbox(sandbox_id, sandbox_type, "env"))
-        for agent in gone.get("deployed_agents") or []:
-            found.setdefault(agent["sandbox_id"], RecordedSandbox(agent["sandbox_id"], agent["sandbox_type"], "agent"))
-    return tuple(found.values())
+        found += [RecordedSandbox(sandbox["sandbox_id"], sandbox["sandbox_type"], "sandbox")
+                  for sandbox in gone.get("deployed_sandboxes") or []]
+        found += [RecordedSandbox(sandbox_id, sandbox_type, "env") for env in gone.get("deployed_envs") or []
+                  for sandbox_id, sandbox_type in _sandbox_ids_of(env["sandbox_id"], env["sandbox_type"],
+                                                                  env["sandbox_ids"])]
+        found += [RecordedSandbox(agent["sandbox_id"], agent["sandbox_type"], "agent")
+                  for agent in gone.get("deployed_agents") or []]
+    return found
 
 
 def sandbox_ids(record) -> list[str]:
@@ -168,11 +202,28 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
         await asyncio.to_thread(register_open_browser_recordings, context, env_ids)
     except asyncio.CancelledError:
         return TeardownReport(left=pending)
-    terminated, failed = [], []
+    terminated: list[RecordedSandbox] = []
+    failed: list[tuple[RecordedSandbox, str]] = []
+    try:
+        await _take_down(context, sandboxes, timeout, terminated, failed)
+    except asyncio.CancelledError:
+        pass
+    reached = {sandbox.sandbox_id for sandbox in terminated} | {sandbox.sandbox_id for sandbox, _ in failed}
+    return TeardownReport(tuple(terminated), tuple(failed), tuple(s for s in pending if s.sandbox_id not in reached))
+
+
+async def _take_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbox], timeout: float,
+                     terminated: list[RecordedSandbox], failed: list[tuple[RecordedSandbox, str]], *,
+                     folders: bool = True) -> None:
+    """Terminate each of ``sandboxes`` not torn down yet by id, all at once and each within ``timeout`` seconds, adding
+    it to ``context``'s ``TORN_DOWN_KEY``, and with ``folders`` remove a local one's work folder once it's down, one
+    torn down already included. Fills ``terminated`` and ``failed``, each failure with why, so a caller that cancels it
+    keeps what it reached."""
+    pending = _pending(context, sandboxes)
 
     async def take_down(sandbox: RecordedSandbox) -> None:
         if sandbox not in pending:  # torn down already: only a local one's folder can be left
-            if why := await _remove_folder(sandbox):
+            if folders and (why := await _remove_folder(sandbox)):
                 failed.append((sandbox, why))
             return
         try:
@@ -184,17 +235,12 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
             failed.append((sandbox, reason))
             return
         context.metadata[TORN_DOWN_KEY] = [*context.metadata.get(TORN_DOWN_KEY, []), sandbox.sandbox_id]
-        if on_this_machine and (why := await _remove_folder(sandbox)):
+        if on_this_machine and folders and (why := await _remove_folder(sandbox)):
             failed.append((sandbox, why))
         else:
             terminated.append(sandbox)
 
-    try:
-        await asyncio.gather(*(take_down(sandbox) for sandbox in sandboxes))
-    except asyncio.CancelledError:
-        pass
-    reached = {sandbox.sandbox_id for sandbox in terminated} | {sandbox.sandbox_id for sandbox, _ in failed}
-    return TeardownReport(tuple(terminated), tuple(failed), tuple(s for s in pending if s.sandbox_id not in reached))
+    await asyncio.gather(*(take_down(sandbox) for sandbox in sandboxes))
 
 
 def record_teardown(instance_id: str, context: TaskStepContext, report: TeardownReport, attempt_epoch: int) -> None:

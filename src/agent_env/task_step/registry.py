@@ -96,6 +96,7 @@ def _builtin_registry() -> dict[str, type["TaskStep"]]:
     from agent_env.task_step.task_steps.a2a_agent_validator.verify_a2a_skill_config import VerifyA2ASkillConfigStep
     from agent_env.task_step.task_steps.a2a_agent_validator.verify_a2a_snapshot import VerifyA2ASnapshotStep
     from agent_env.task_step.task_steps.a2a_agent_validator.verify_a2a_trajectory import VerifyA2ATrajectoryStep
+    from agent_env.task_step.task_steps.a2a_agent_validator.verify_a2a_atif import VerifyA2AAtifStep
     from agent_env.task_step.task_steps.a2a_agent_validator.verify_a2a_builtin_tools import VerifyA2ABuiltinToolsStep
     from agent_env.task_step.task_steps.a2a_agent_validator.verify_a2a_control_token import VerifyA2AControlTokenStep
     from agent_env.task_step.task_steps.a2a_agent_validator.verify_a2a_role import VerifyA2ARoleStep
@@ -169,6 +170,7 @@ def _builtin_registry() -> dict[str, type["TaskStep"]]:
         _get_type(VerifyA2AAgentConfigIdentityStep): VerifyA2AAgentConfigIdentityStep,
         _get_type(VerifyA2AAgentMCPStep): VerifyA2AAgentMCPStep,
         _get_type(VerifyA2ATrajectoryStep): VerifyA2ATrajectoryStep,
+        _get_type(VerifyA2AAtifStep): VerifyA2AAtifStep,
         _get_type(VerifyA2AInstallStep): VerifyA2AInstallStep,
         _get_type(VerifyA2ASkillConfigStep): VerifyA2ASkillConfigStep,
         _get_type(AddSkillsTaskStep): AddSkillsTaskStep,

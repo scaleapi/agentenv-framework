@@ -4,6 +4,7 @@ names what it can't compare."""
 import asyncio
 import importlib
 import json
+from dataclasses import replace
 
 import pytest
 from click.testing import CliRunner
@@ -14,7 +15,7 @@ from agent_env.env.env import Env
 from agent_env.eval.lock import RoleModel
 from agent_env.task import Task
 from agent_env.task.record_writer import flush_run_records
-from agent_env.task.run_records import RunIntent, RunLock, RunRuntime, Stage, VerifierRecord
+from agent_env.task.run_records import RunIntent, RunLock, RunRuntime, SandboxRecord, Stage, VerifierRecord
 from agent_env.task.store import get_task_instance_store
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_step import TaskStep
@@ -67,17 +68,19 @@ def stores(local_stores):
     yield
 
 
-def _instance(*attempts) -> str:
-    """An instance whose attempts recorded the judge model and the threshold of each of ``attempts``."""
+def _instance(*attempts, sandboxes=()) -> str:
+    """An instance whose attempts recorded the judge model and the threshold of each of ``attempts``, and ran on
+    ``sandboxes``, with the config asking for modal,local."""
     store = get_task_instance_store()
     instance_id = store.create_instance("t", 1, 1).instance_id
     for epoch, (judge, threshold) in enumerate(attempts):
         intent = RunIntent(task_id="t", task_version=1, content_hash="sha256:c", steps_hash="sha256:s",
-                           roles={"judge": RoleModel(judge, "run", "models.example")}, result_rules_version=1)
+                           roles={"judge": RoleModel(judge, "run", "models.example")}, result_rules_version=1,
+                           sandbox_defaults={"default": "modal,local", "agent_default": "modal,local"})
         verifiers = {"score": VerifierRecord("grade", "agentenv-framework", "1.0", {"threshold": threshold})}
         store.record_run_records_sync(
             instance_id, RunRuntime(epoch, {"agentenv-framework": "1.0"}, "3.12.4", stage=Stage.FINISHED),
-            RunLock(epoch, intent, verifiers, reads=[], stage=Stage.FINISHED))
+            RunLock(epoch, intent, verifiers, reads=[], sandboxes=list(sandboxes), stage=Stage.FINISHED))
     return instance_id
 
 
@@ -124,6 +127,17 @@ def test_the_comparison_as_json():
     assert (result.exit_code, printed["like_for_like"], printed["regrade"]) == (1, False, False)
     assert printed["differences"] == [{"row": "role model", "key": ["judge"], "old": "j", "new": "k", "drift": "hard",
                                        "regrade": False}]
+
+
+def test_an_agent_a_fallback_deployed_on_another_provider_is_listed_and_ran_the_same_thing():
+    on_modal = SandboxRecord("agent", "solver", "first", "modal")
+
+    result = _diff(_instance(("j", 0.5), sandboxes=[on_modal]),
+                   _instance(("j", 0.5), sandboxes=[replace(on_modal, sandbox_id="second", type="local")]))
+
+    assert result.exit_code == 0, result.output
+    assert 'never  sandboxes ran on agent solver: ["modal"] -> ["local"]' in result.output
+    assert "0 hard, 0 soft, 1 never: the same thing ran" in result.output
 
 
 @pytest.mark.parametrize("args, message", [

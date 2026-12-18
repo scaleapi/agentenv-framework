@@ -789,7 +789,7 @@ def test_it_grades_a_built_in_user_sim_s_run_after_its_user_sim_judge_and_its_ra
 def test_it_is_recorded_only_never_the_reward_nor_a_grader_the_user_sim_judge_weighs():
     deploy, week = _user_sim_steps()
     grader, grading = _grader(), _step()
-    task = SimpleNamespace(id="t", steps=[deploy, week, grader, grading])
+    task = SimpleNamespace(id="t", version=None, headline_verifiers=None, steps=[deploy, week, grader, grading])
     reward, why = reward_of(task, None)
     assert why is None and reward({"grade": 0.25, "grading": 1.0}) == 0.25  # the task's grader, not this
     assert "checks the run and can't be its reward" in reward_of(task, "grading")[1]

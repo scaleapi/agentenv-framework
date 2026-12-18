@@ -187,7 +187,7 @@ async def test_a_script_builds_in_a_named_container_sandbox_and_its_output_round
     with tempfile.TemporaryDirectory() as d:
         # A non-root image user: the steps write as root, so collect has to read as root too.
         (Path(d) / "Dockerfile").write_text(
-            f'FROM python:3.12-slim\nUSER nobody\nCMD ["python", "-m", "http.server", "{port}"]\n'
+            f'FROM mirror.gcr.io/library/python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf\nUSER nobody\nCMD ["python", "-m", "http.server", "{port}"]\n'
         )
         built = _docker("build", "-t", f"run-code-box-{suffix}", d)
         assert built.returncode == 0, built.stderr

@@ -79,7 +79,14 @@
    "llm_call_count": 1,
    "extra": {
     "agentenv": {
-     "state": "completed"
+     "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 1
+       }
+      }
+     ]
     }
    }
   },
@@ -139,7 +146,14 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "completed"
+     "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 0
+       }
+      }
+     ]
     }
    }
   },
@@ -211,7 +225,14 @@
    "llm_call_count": 1,
    "extra": {
     "agentenv": {
-     "state": "completed"
+     "state": "completed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 1
+       }
+      }
+     ]
     }
    }
   }

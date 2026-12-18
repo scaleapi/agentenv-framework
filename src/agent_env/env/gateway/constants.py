@@ -69,15 +69,17 @@ METHOD_ADD = "data/add"
 METHOD_GET = "data/get"
 MCP_TRANSPORT = "mcp"
 CONTROL_TOKEN_ENV = "AGENTENV_CONTROL_TOKEN"
-# The computers that follow the gateway's clock, each as `name=read token`, comma-separated; TOKEN in the name keeps
-# it out of logged compose files.
+# The header a client also sends the env's control token in: a front door that takes Authorization off every request
+# (ARP's sandbox tunnels do) passes it on, and the gateway takes it as the request's bearer when the request carries no
+# Authorization of its own. At an A2A agent the same header carries the agent's own control token.
+CONTROL_TOKEN_HEADER = "AgentEnv-Control-Token"
+# The computers that follow the gateway's clock, each as `name=read token`, comma-separated.
 CLOCK_FOLLOWERS_ENV = "CLOCK_FOLLOWER_TOKENS"
 # The children the gateway passes its control token on to, comma-separated: a multi env's computers that an older
 # agent-env booted with it. Delete once no deploy sets it.
 CONTROL_TOKEN_CHILDREN_ENV = "CONTROL_TOKEN_CHILDREN"
 # Each child's own control token, as `name=token`, comma-separated: a multi env's computers, each booted with a token
-# of its own, which the gateway puts in place of its own on that child's /svc routes; TOKEN in the name keeps it out of
-# logged compose files.
+# of its own, which the gateway puts in place of its own on that child's /svc routes.
 CHILD_CONTROL_TOKENS_ENV = "CHILD_CONTROL_TOKENS"
 # The gateway's computers, comma-separated: a multi env's, each a child on a sandbox of its own, whose input calls set
 # who drives it, the role its browser's requests take.
@@ -181,9 +183,11 @@ TRIGGER_FIRES_IN_STATE = "fires_in_state"
 # a server's deferred calls (AGENT_ENV_DEFERRED_CALLS_META_KEY) are made, reported to the triggers, listed in state (each
 # `due` once the clock reaches it and until it is made) and counted in its next_event_at.
 TRIGGER_DEFERRED_CALLS = "deferred_calls"
+TRIGGER_SERVER_CONFIG = "server_config"
 TRIGGER_FEATURES = (TRIGGER_NAMED_EXECUTORS, TRIGGER_PROVOKING_ROLES, TRIGGER_ACTION_DELAY, TRIGGER_EXECUTOR_HOURS,
                     TRIGGER_UNLESS, TRIGGER_WEBSITE, TRIGGER_EXECUTOR_HOURS_TIME_ZONE, TRIGGER_NEXT_EVENT_AT,
-                    TRIGGER_NOTIFY, TRIGGER_WEBSITE_OP, TRIGGER_FIRES_IN_STATE, TRIGGER_DEFERRED_CALLS)
+                    TRIGGER_NOTIFY, TRIGGER_WEBSITE_OP, TRIGGER_FIRES_IN_STATE, TRIGGER_DEFERRED_CALLS,
+                    TRIGGER_SERVER_CONFIG)
 
 # The one `source` a /step call may name instead of step_api, with the id of the hook artifact that made it.
 STEP_SOURCE_POST_TURN_HOOK = "post_turn_hook"
@@ -197,6 +201,12 @@ GATEWAY_TRAJECTORY_FILE = os.environ.get(
 )
 
 AGENT_ENV_ROLE_HEADER = "AgentEnv-Role"
+# The header a request carries its role's token in (`role_tokens.role_token`). A gateway started with
+# REQUIRE_ROLE_TOKENS_ENV honors a role other than the default one when the request presents that role's token or the
+# env's control token. A computer's site proxy sends the computer's own control token in it, and such a gateway then
+# gives the request the role driving that computer.
+AGENT_ENV_ROLE_TOKEN_HEADER = "AgentEnv-Role-Token"
+REQUIRE_ROLE_TOKENS_ENV = "REQUIRE_ROLE_TOKENS"
 # Sent by a computer's site proxy: the computer whose browser made the request, which takes the role driving it now.
 AGENT_ENV_COMPUTER_HEADER = "AgentEnv-Computer"
 # Sent by a computer's site proxy, which serves a website's route at the root of the site's own name.
@@ -327,7 +337,7 @@ GATEWAY_EXTENSIONS = [
     },
     {
         "uri": EXT_STEP_URI,
-        "description": "Step (urn:agentenv:step/v1): list or call the env's tools over REST, filtered by the AgentEnv-Role header; a call a post-turn hook makes names it, and the trajectory records it as the hook's.",
+        "description": "Step (urn:agentenv:step/v1): list or call the env's tools over REST, filtered by the AgentEnv-Role header, which a gateway that requires role tokens honors for a role other than the default one when the request presents that role's token in AgentEnv-Role-Token or the env's control token; a call a post-turn hook makes names it, and the trajectory records it as the hook's.",
         "params": {"endpoint": "/step", "features": list(STEP_FEATURES), "methods": {
             "step": {"method": "POST", "endpoint": "/step", "request": _STEP_REQUEST}}},
         "required": False,

@@ -18,11 +18,13 @@ from agent_env.artifact.artifacts.file import FileArtifact
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
 from agent_env.artifact.artifacts.skill import SkillArtifact
 from agent_env.artifact.store import get_artifact_store
-from agent_env.bundle import BundleError
+from agent_env.bundle import BundleError, parse_bundle
 from agent_env.bundle import materialize as materialize_module
 from agent_env.bundle.ledger import LEDGER_COLLECTION, Ledger
 from agent_env.bundle.materialize import materialize
 from agent_env.bundle.parse import BundleKind
+from agent_env.bundle.plan import plan_bundle
+from agent_env.bundle.resolve import resolve_bundle
 from agent_env.bundle.run import _written
 from agent_env.config import configure
 from agent_env.config.paths import state_root
@@ -36,6 +38,7 @@ from agent_env.store.base import NotFoundError
 from agent_env.store.routing import disable_namespace_routing
 from agent_env.task import Task
 from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.templates import TemplateKind
 from agent_env.utils.docker.context import BuildContext
 from agent_env.env.published_images import EXAMPLE_IMAGES
 from tst.unit.bundle._support import (CLAUDE_CODE_IMAGE, DIGEST, GRADED_STEPS, RefusingStore, layout, local_builds,
@@ -98,6 +101,27 @@ class _Consuming(_Checked):
         return super().from_dict(data)
 
 
+class _Templated(TaskStep):
+    """A step whose ``note`` takes templates, as recorded text."""
+
+    type = "templated_materialize_test"
+    template_fields = {"note": TemplateKind.TEXT}
+
+    def __init__(self, note=None, **base):
+        super().__init__(**base)
+        self.note = note
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data), note=data.get("note"))
+
+    def to_dict(self):
+        return {**super().to_dict(), "note": self.note}
+
+    async def execute(self, context):
+        return context
+
+
 class _PluginFile(FileArtifact):
     """A plugin's file type that writes as FileArtifact does."""
 
@@ -122,7 +146,7 @@ class _OwnEnv(Env):
 
 @pytest.fixture(autouse=True)
 def registries(monkeypatch):
-    steps = {**Config().task_step_registry(), **{cls.type: cls for cls in (_Checked, _Writes, _Consuming)}}
+    steps = {**Config().task_step_registry(), **{cls.type: cls for cls in (_Checked, _Writes, _Consuming, _Templated)}}
     envs = {**Config().env_registry(), _OwnEnv.type: _OwnEnv}
     plugins = {cls.model_fields["type"].default: cls
                for cls in (_PluginFile, _DocumentOnly)}
@@ -804,6 +828,16 @@ def test_no_eval_is_written_when_a_task_fails_preflight(bundle_dir, monkeypatch)
     assert _problems(lambda: _run(bundle_dir)) == ("tasks/t.json: the script isn't there",)
     assert local_store().query("evals", Filter()) == []
     assert {row["id"] for row in local_store().query(LEDGER_COLLECTION, Filter())} == {f"{ROOT}/greeting"}
+
+
+def test_a_template_that_cant_resolve_as_written_fails_preflight_without_lint_and_no_task_is_written(bundle_dir):
+    _steps(bundle_dir, [{"id": "note", "type": "templated_materialize_test", "note": "${env:HOME}"}])
+    plan = plan_bundle(resolve_bundle(parse_bundle(bundle_dir)), lint=False)
+
+    assert _problems(lambda: materialize(plan, build_here=local_builds(plan))) == (
+        "tasks/t.json: templated_materialize_test 'note': note reads ${env:HOME}, but env values go only into env and "
+        "header fields, which are never recorded, and this is a text field",)
+    assert local_store().query("tasks", Filter()) == []
 
 
 def test_an_eval_may_share_its_tasks_name(bundle_dir):

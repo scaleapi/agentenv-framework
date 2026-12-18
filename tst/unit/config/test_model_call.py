@@ -116,6 +116,25 @@ async def test_a_call_no_one_billed_is_priced_from_litellms_map(monkeypatch, end
     assert reply.usage["completion_tokens"] == usage.get("completion_tokens", usage.get("output_tokens"))
 
 
+@pytest.mark.asyncio
+async def test_a_role_core_doesnt_name_is_recorded_by_its_name_beside_core_s(monkeypatch, endpoint):
+    """A step outside core records its calls under a role it names, as an embedder's check does, and core's roles
+    answer to their names too: each role is one entry, priced call by call."""
+    reply = await _call(monkeypatch, endpoint, "gpt-4.1-mini", billed=None, usage=_OPENAI_USAGE)
+    context = TaskStepContext()
+    usage = StepUsage(context, "check")
+
+    usage.reply("validator", reply)
+    usage.reply("validator", reply)
+    usage.reply(ModelRole.JUDGE, reply)
+    usage.reply("judge", reply)
+
+    entries = {entry["role"]: entry for entry in context.metadata["step_usage"]["check"]}
+    assert {role: entry["turns"] for role, entry in entries.items()} == {"validator": 2, "judge": 2}
+    assert entries["validator"]["cost_usd"] == pytest.approx(2 * reply.cost.usd)
+    assert entries["validator"]["input_tokens"] == 2 * _OPENAI_USAGE["prompt_tokens"]
+
+
 def _judge_entry(reply: model_call.ModelReply) -> dict:
     context = TaskStepContext()
     StepUsage(context, "grade").reply(ModelRole.JUDGE, reply)

@@ -166,6 +166,29 @@ class ObjectStore(ABC):
         or None if the backend can't produce one (e.g. local filesystem)."""
         return None
 
+    def start_multipart_upload(
+        self, object_url: str, content_type: str = DEFAULT_CONTENT_TYPE
+    ) -> str | None:
+        """Begin a write-once multipart upload to ``object_url`` whose parts a remote party sends
+        through ``signed_upload_part_url``; return its upload id, or None if the backend can't
+        presign parts. Raises ObjectAlreadyExistsError if the object exists."""
+        return None
+
+    def signed_upload_part_url(
+        self, object_url: str, upload_id: str, part_number: int, expires_in: int = 3600
+    ) -> str:
+        """A URL a remote party can PUT part ``part_number`` (from 1) of an upload to; its
+        response's ETag header is what ``complete_multipart_upload`` takes."""
+        raise NotImplementedError(f"{type(self).__name__} cannot presign multipart uploads")
+
+    def complete_multipart_upload(self, object_url: str, upload_id: str, etags: list[str]) -> str:
+        """Assemble the parts, ``etags[i]`` being part ``i + 1``'s, and return the object_url."""
+        raise NotImplementedError(f"{type(self).__name__} cannot presign multipart uploads")
+
+    def abort_multipart_upload(self, object_url: str, upload_id: str) -> None:
+        """Discard an unfinished upload and the parts already sent."""
+        raise NotImplementedError(f"{type(self).__name__} cannot presign multipart uploads")
+
     def shared_credentials_env(self) -> dict[str, str]:
         """Environment variables handing credentials to the agents and env services agent-env
         deploys, so they can use this store directly. None by default; a deployment that wants

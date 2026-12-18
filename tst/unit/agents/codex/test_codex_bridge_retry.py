@@ -345,7 +345,7 @@ def test_unterminated_completion_at_deadline_wins_over_timeout(
             proc, 1, b"prompt"
         )
 
-    events, _, timed_out, stalled = asyncio.run(exercise())
+    events, _, timed_out, stalled, _ = asyncio.run(exercise())
     assert {key: value for key, value in events[-1].items() if key != "timestamp"} == TURN_COMPLETED
     assert not timed_out and not stalled
 
@@ -631,7 +631,7 @@ def test_stderr_is_drained_with_bounded_retention(monkeypatch):
             proc, 1, b"prompt"
         )
 
-    _, stderr, timed_out, stalled = asyncio.run(exercise())
+    _, stderr, timed_out, stalled, _ = asyncio.run(exercise())
     assert not timed_out and not stalled
     assert stderr == b"x" * 10 + b"\n[stderr truncated]"
 

@@ -33,7 +33,7 @@ from .tool_access import DISABLE as TOOL_DISABLE, ENABLE as TOOL_ENABLE, PATHS a
 from .tool_access import extensions as tool_access_extensions
 from .tool_context import EMPTY, ToolContext, bound, context_from_http, context_from_mcp
 from .transfers import WriteNamespaceGrant
-from .types import CONTROL_TOKEN_ENV, CONTROL_TOKEN_SHA256_ENV, DATA_OBJECTS_EXTENSION_URI, MCP_TRANSPORT, SKILL_EXTENSION_URI, METHOD_ADD, METHOD_GET, METHOD_RESET, RPC_PATH, WELL_KNOWN_PATH, AddDataRequest, AddDataResponse, EnvironmentCapabilities, EnvironmentCard, EnvironmentExtension, EnvironmentInterface, EnvironmentTool, GetDataResponse, ResetDataResponse, error_body
+from .types import CONTROL_TOKEN_ENV, CONTROL_TOKEN_HEADER, CONTROL_TOKEN_SHA256_ENV, DATA_OBJECTS_EXTENSION_URI, MCP_TRANSPORT, SKILL_EXTENSION_URI, METHOD_ADD, METHOD_GET, METHOD_RESET, RPC_PATH, WELL_KNOWN_PATH, AddDataRequest, AddDataResponse, EnvironmentCapabilities, EnvironmentCard, EnvironmentExtension, EnvironmentInterface, EnvironmentTool, GetDataResponse, ResetDataResponse, error_body
 
 logger = logging.getLogger(__name__)
 
@@ -1675,12 +1675,21 @@ def _error_response(error: AgentEnvError) -> Response:
     return _json_response(error_body(**error.fields()), error.status)
 
 
+def _sent_authorization(headers: Any) -> str:
+    """A call's ``Authorization``, or, when it carries none, the token it carries in ``CONTROL_TOKEN_HEADER`` as its
+    bearer: what passes a front door that takes ``Authorization`` off every request (ARP's sandbox tunnels do)."""
+    if authorization := headers.get("authorization", ""):
+        return authorization
+    sent = headers.get(CONTROL_TOKEN_HEADER, "").strip()
+    return f"Bearer {sent}" if sent else ""
+
+
 def control_check() -> Callable[[Any], bool]:
-    """Whether a call's headers carry the env's control token as their bearer: one whose sha256 is
-    ``CONTROL_TOKEN_SHA256_ENV`` when that is set, else ``CONTROL_TOKEN_ENV``; with neither set, any do."""
+    """Whether a call's headers carry the env's control token as their bearer (``_sent_authorization``): one whose
+    sha256 is ``CONTROL_TOKEN_SHA256_ENV`` when that is set, else ``CONTROL_TOKEN_ENV``; with neither set, any do."""
     if digest := os.environ.get(CONTROL_TOKEN_SHA256_ENV, "").strip().lower():
         def verified(headers: Any) -> bool:
-            scheme, _, token = headers.get("authorization", "").partition(" ")
+            scheme, _, token = _sent_authorization(headers).partition(" ")
             sent = hashlib.sha256(token.encode()).hexdigest() if scheme == "Bearer" and token else ""
             return hmac.compare_digest(sent, digest)
         return verified
@@ -1688,7 +1697,7 @@ def control_check() -> Callable[[Any], bool]:
     if not token:
         return lambda headers: True
     expected = f"Bearer {token}".encode()
-    return lambda headers: hmac.compare_digest(headers.get("authorization", "").encode(), expected)
+    return lambda headers: hmac.compare_digest(_sent_authorization(headers).encode(), expected)
 
 
 def control_guard() -> Callable[[Callable], Callable]:

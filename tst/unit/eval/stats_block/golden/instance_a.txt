@@ -1,0 +1,17 @@
+Headline: resolved (min passing score 1.0), 49 tasks
+  mean        0.68   95% CI 0.62–0.75
+  pass rate   0.46   95% CI 0.36–0.56
+  pass@3      0.76   95% CI 0.62–0.86; 3 tasks with fewer than 3 graded runs left out
+  pass^3      0.15   95% CI 0.08–0.28
+  About 75% of the uncertainty is run to run. Doubling the tasks would narrow the 95% interval by 29%, doubling the runs per task by 20%.
+
+Runs: 150 slots · 144 graded · 4 ungraded (3 verifier_failed, 1 task_error) · 2 not run (budget)
+Coverage: 49 of 50 tasks graded; no graded run: summarize-receipt-07
+
+Tasks, lowest first   mean   passed
+  draft-invoice-09    0.08   0 of 3
+  forward-meeting-50  0.25   0 of 2
+  flag-invoice-21     0.33   0 of 3
+  merge-meeting-43    0.33   0 of 3
+  archive-meeting-42  0.42   0 of 3
+  ...                 (44 more)
