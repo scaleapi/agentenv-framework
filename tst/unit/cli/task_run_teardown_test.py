@@ -15,7 +15,7 @@ import pytest
 from click.testing import CliRunner
 
 from agent_env.cli import cli, submitted_runs
-from agent_env.runner import local_runner
+from agent_env.runner import execution, local_runner
 from agent_env.runner import store as run_store
 from agent_env.runner.runner import RunStatus
 from agent_env.task import Task
@@ -61,7 +61,7 @@ def torn_down(monkeypatch):
             RecordedSandbox(s.sandbox_id, s.sandbox_type, "sandbox") for s in context.deployed_sandboxes))
 
     monkeypatch.setattr(task_run, "teardown_run", teardown_run)
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     monkeypatch.setattr(submitted_runs, "POLL_SECONDS", 0.02)
     return torn
 

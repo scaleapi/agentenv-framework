@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from agent_env.cli import cli, submitted_runs
-from agent_env.runner import local_runner
+from agent_env.runner import execution
 from agent_env.task import Task
 from agent_env.task.teardown import TeardownReport
 
@@ -41,7 +41,7 @@ def stored(monkeypatch):
         return TeardownReport()
 
     monkeypatch.setattr(task_run, "teardown_run", teardown_run)
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     monkeypatch.setattr(submitted_runs, "POLL_SECONDS", 0.02)
 
     def store(*steps):

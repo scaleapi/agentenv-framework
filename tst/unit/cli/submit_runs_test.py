@@ -18,7 +18,7 @@ from agent_env.eval import Eval
 from agent_env.eval import resolve as resolve_module
 from agent_env.eval.lock import LockedRead, TaskLock
 from agent_env.eval.resolve import Resolution, intent_lock
-from agent_env.runner import local_runner
+from agent_env.runner import execution
 from agent_env.runner import store as run_store
 from agent_env.runner.runner import RunHandle, Runner, RunRecord, RunStatus
 from agent_env.task import Task
@@ -87,7 +87,7 @@ def torn_down(monkeypatch):
         torn.append(context)
         return TeardownReport()
 
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     monkeypatch.setattr(submitted_runs, "POLL_SECONDS", 0.02)
     return torn
 

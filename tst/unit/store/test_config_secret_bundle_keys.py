@@ -11,7 +11,7 @@ config (the platform plugin ships the ``secret:`` ref); the Mongo coordinates ri
 """
 
 from agent_env.config import Config
-from agent_env.store import LocalSecretStore
+from agent_env.store import LocalSecretStore, SecretStore
 
 
 def _config_with(bundle: dict) -> Config:
@@ -27,3 +27,16 @@ def test_modal_credentials_read_token_id_and_secret(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     cfg = _config_with({"modal_token_id": "tid", "modal_token_secret": "tsecret"})
     assert cfg.get_modal_credentials() == ("tid", "tsecret")
+
+
+def test_modal_credentials_need_only_the_public_secret_store_interface(monkeypatch, tmp_path):
+    class KeyStore(SecretStore):
+        def get(self, name):
+            return {"modal_token_id": "id", "modal_token_secret": "secret"}.get(name)
+
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = Config()
+    config.set_secret_store(KeyStore())
+    assert config.get_modal_credentials() == ("id", "secret")

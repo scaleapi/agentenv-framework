@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from agent_env.store import DuplicateKeyError, Eq, Filter, UpdateSpec, get_config
+from agent_env.store.document_store import IndexedStores
 
 logger = logging.getLogger(__name__)
 
@@ -27,21 +28,21 @@ _TTL = timedelta(days=7)
 
 class ReviewStore:
     def __init__(self) -> None:
-        self._indexed = None
+        self._indexed = IndexedStores()
 
     @property
     def _doc_store(self):
         # Resolved per call: a cached store outlives reset_config(), so a process that
         # re-pointed would read the new config and write the old backend.
         store = get_config().get_document_store()
-        if self._indexed is not store:
+        if store not in self._indexed:
             store.ensure_index(
                 REVIEWS_COLLECTION, ["instance_id", "step_id"], unique=True
             )
             store.ensure_index(
                 REVIEWS_COLLECTION, ["expires_at"], ttl_seconds=0
             )
-            self._indexed = store
+            self._indexed.add(store)
         return store
 
     @staticmethod

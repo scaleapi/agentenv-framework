@@ -7,10 +7,13 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from agent_env.config import Config, use_config
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import ChainedSandboxProvider
 from agent_env.providers.sandbox_providers.deployed import SandboxImage, recording
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, RanImage
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
+from agent_env.store import LocalSecretStore
+from agent_env.task import Task
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.task_steps import deploy_sandbox
 from agent_env.task_step.task_steps.deploy_sandbox import DeploySandboxTaskStep
@@ -24,6 +27,37 @@ def _provider(on_this_machine: bool):
     provider.links = (provider,)
     provider.create_container.return_value = sandbox
     return provider
+
+
+def test_a_stored_task_keeps_container_secret_references(local_stores):
+    local_stores.set_secret_store(LocalSecretStore(use_env=False))
+    step = DeploySandboxTaskStep(
+        id="s", version=1, sandbox_name="box", sandbox_mode="container",
+        image="example.com/box:v1", port=80, env_vars={"TOKEN": "secret:box_token"},
+    )
+    task = Task.put(id="task", steps=[step])
+    stored = Task.get(task.id, task.version).to_dict()
+    assert stored["steps"][0]["env_vars"] == {"TOKEN": "secret:box_token"}
+
+
+@pytest.mark.asyncio
+async def test_container_env_references_resolve_only_when_deploying(monkeypatch):
+    step = DeploySandboxTaskStep(
+        id="s", version=1, sandbox_name="box", sandbox_mode="container",
+        image="example.com/box:v1", port=80,
+        env_vars={"TOKEN": "secret:box_token", "REGION": "env:BOX_REGION", "MODE": "test"},
+    )
+    config = Config()
+    config.set_secret_store(LocalSecretStore(values={"box_token": "resolved"}, use_env=False))
+    monkeypatch.setenv("BOX_REGION", "west")
+    provider = _provider(on_this_machine=True)
+
+    with use_config(config), patch("agent_env.providers.sandbox_providers.sandbox_provider.get_sandbox_provider",
+                                   return_value=provider):
+        await step.execute(TaskStepContext())
+
+    assert provider.create_container.await_args.kwargs["env"] == {"TOKEN": "resolved", "REGION": "west", "MODE": "test"}
+    assert step.to_dict()["env_vars"] == {"TOKEN": "secret:box_token", "REGION": "env:BOX_REGION", "MODE": "test"}
 
 
 class _CustomContainerProvider(SandboxProvider):

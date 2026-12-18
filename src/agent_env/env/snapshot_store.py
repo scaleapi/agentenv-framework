@@ -14,7 +14,7 @@ from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT,
 from agent_env.providers.sandbox_providers.sandbox import upload_vm_file
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
 from agent_env.config import get_config
-from agent_env.store.document_store import AbsentOrNull, Filter, Sort
+from agent_env.store.document_store import AbsentOrNull, Filter, IndexedStores, Sort
 from agent_env.store.ids import derive_id, fs_safe, is_local_id, key_segment
 from agent_env.store.object_store import ObjectStore
 
@@ -276,14 +276,14 @@ def _tarball_destination(env_id: str, universe_id: str) -> tuple[ObjectStore, st
 
 class EnvSnapshotStore:
     def __init__(self) -> None:
-        self._indexed = None
+        self._indexed = IndexedStores()
 
     @property
     def _doc_store(self):
         # Resolved per call: a cached store outlives reset_config(), so a process that
         # re-pointed would read the new config and write the old backend.
         store = get_config().get_document_store()
-        if self._indexed is not store:
+        if store not in self._indexed:
             store.ensure_index(
                 ENV_SNAPSHOTS_COLLECTION,
                 ["env_id", "service_universe_id", "instance_id"],
@@ -295,7 +295,7 @@ class EnvSnapshotStore:
                 ENV_SNAPSHOTS_COLLECTION,
                 ["env_fingerprint", "service_universe_id", "service_universe_version", "is_clean"],
             )
-            self._indexed = store
+            self._indexed.add(store)
         return store
 
     def put(

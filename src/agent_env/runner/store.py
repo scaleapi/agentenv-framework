@@ -13,6 +13,7 @@ from typing import Optional
 from agent_env.config import get_config
 from agent_env.runner.runner import RunRecord, RunStatus
 from agent_env.store import Eq, Filter, In, Sort, UpdateSpec
+from agent_env.store.document_store import IndexedStores
 from agent_env.task_step.context import strip_redacted_keys
 
 RUNS_COLLECTION = "runs"
@@ -33,19 +34,18 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-_indexed = None
+_indexed = IndexedStores()
 
 
 def _docs():
     """The configured document store, with the indexes backing its reads (status-by-run-id, the per-task listing and
     the runs of an instance) made once per store: a caller that never ``start()``s a runner still gets them."""
-    global _indexed
     docs = get_config().get_document_store()
-    if _indexed is not docs:
+    if docs not in _indexed:
         docs.ensure_index(RUNS_COLLECTION, ["run_id"], unique=True)
         docs.ensure_index(RUNS_COLLECTION, ["task_id", "created_at_utc"])
         docs.ensure_index(RUNS_COLLECTION, ["instance_id"])
-        _indexed = docs
+        _indexed.add(docs)
     return docs
 
 

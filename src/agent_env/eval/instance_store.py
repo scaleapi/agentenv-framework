@@ -46,6 +46,7 @@ from agent_env.eval.instance import (
     SlotState,
 )
 from agent_env.store import DuplicateKeyError, Filter, Sort, UpdateSpec, compare_and_swap
+from agent_env.store.document_store import IndexedStores
 from agent_env.store.ids import local_namespace
 from agent_env.task_step.context import strip_redacted_keys
 
@@ -56,7 +57,7 @@ HOLDER_SUFFIX_BYTES = 6  # random bytes in a holder name, so names on one host a
 TAKE_ID_BYTES = 8  # random bytes naming one take of a lease
 
 _TAKE_TRIES = 20
-_indexed = None
+_indexed = IndexedStores()
 
 
 class StaleAttemptError(RuntimeError):
@@ -86,13 +87,12 @@ class WritesInFlightError(RuntimeError):
 
 def _docs():
     """The configured document store, with the indexes behind each read made once per store."""
-    global _indexed
     docs = get_config().get_document_store()
-    if _indexed is not docs:
+    if docs not in _indexed:
         docs.ensure_index(EVAL_INSTANCES_COLLECTION, ["id"], unique=True)
         docs.ensure_index(EVAL_INSTANCES_COLLECTION, ["eval_id", "created_at"])
         docs.ensure_index(EVAL_SLOTS_COLLECTION, ["eval_instance_id", "id"], unique=True)
-        _indexed = docs
+        _indexed.add(docs)
     return docs
 
 

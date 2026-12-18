@@ -11,7 +11,7 @@ from typing import Optional
 from agent_env.providers.env_state.env_state_provider import EnvStateInstance, TS_FMT
 from agent_env.store.base import NotFoundError
 from agent_env.config import get_config
-from agent_env.store.document_store import Filter, UpdateSpec
+from agent_env.store.document_store import Filter, IndexedStores, UpdateSpec
 
 logger = logging.getLogger(__name__)
 
@@ -21,18 +21,18 @@ _TS_FMT = TS_FMT
 
 class EnvStateInstanceStore:
     def __init__(self) -> None:
-        self._indexed = None
+        self._indexed = IndexedStores()
 
     @property
     def _doc_store(self):
         # Resolved per call: a cached store outlives reset_config(), so a process that
         # re-pointed would read the new config and write the old backend.
         store = get_config().get_document_store()
-        if self._indexed is not store:
+        if store not in self._indexed:
             store.ensure_index(
                 ENV_STATE_INSTANCES_COLLECTION, ["instance_id"], unique=True
             )
-            self._indexed = store
+            self._indexed.add(store)
         return store
 
     def create_instance(self, instance: EnvStateInstance, ttl_seconds: int) -> EnvStateInstance:

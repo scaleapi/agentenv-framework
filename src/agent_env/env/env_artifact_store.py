@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, Optional
 
 from agent_env.config import get_config
-from agent_env.store.document_store import Filter, UpdateSpec
+from agent_env.store.document_store import Filter, IndexedStores, UpdateSpec
 
 
 class EnvArtifactType(str, Enum):
@@ -18,21 +18,21 @@ ENV_ARTIFACTS_COLLECTION = "env_artifacts"
 
 class EnvArtifactStore:
     def __init__(self) -> None:
-        self._indexed = None
+        self._indexed = IndexedStores()
 
     @property
     def _doc_store(self):
         # Resolved per call: a cached store outlives reset_config(), so a process that
         # re-pointed would read the new config and write the old backend.
         store = get_config().get_document_store()
-        if self._indexed is not store:
+        if store not in self._indexed:
             store.ensure_index(
                 ENV_ARTIFACTS_COLLECTION,
                 ["env_id", "env_version", "artifact_id", "artifact_version", "type"],
                 unique=True,
             )
             store.ensure_index(ENV_ARTIFACTS_COLLECTION, ["artifact_id", "type"])
-            self._indexed = store
+            self._indexed.add(store)
         return store
 
     def put(self, env_id: str, env_version: int, artifact_id: str, artifact_version: int, type: str, data: dict[str, Any]) -> None:

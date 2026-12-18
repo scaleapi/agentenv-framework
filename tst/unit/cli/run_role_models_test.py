@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from agent_env.cli import cli, submitted_runs
 from agent_env.eval import Eval
-from agent_env.runner import local_runner
+from agent_env.runner import execution
 from agent_env.task import Task
 from agent_env.task.teardown import TeardownReport
 
@@ -40,7 +40,7 @@ def task(monkeypatch):
         return TeardownReport()
 
     monkeypatch.setattr(task_run, "teardown_run", teardown_run)
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     monkeypatch.setattr(submitted_runs, "POLL_SECONDS", 0.02)
     recorded = _Recorded()
     monkeypatch.setattr(Task, "get", classmethod(lambda cls, id, version=None: recorded))

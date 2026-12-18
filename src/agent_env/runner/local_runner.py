@@ -22,9 +22,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Collection, Optional
 
 from agent_env.runner import store as run_store
-from agent_env.runner.runner import KEEP_KEY, RunHandle, RunRecord, Runner, RunStatus, run_outcome
+from agent_env.runner.execution import execute_run, teardown_and_log
+from agent_env.runner.runner import RunHandle, RunRecord, Runner, RunStatus
 from agent_env.task.store import get_task_instance_store, new_instance_id
-from agent_env.task.teardown import TERMINATE_TIMEOUT_SECONDS, teardown_run
+from agent_env.task.teardown import TERMINATE_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
 ORPHANED_ERROR = "the process running it is gone, as after a restart"
@@ -147,7 +148,7 @@ class LocalRunner(Runner):
         try:
             async with asyncio.timeout(self.TEARDOWN_WAIT_SECONDS):
                 results = await asyncio.gather(
-                    *(self._tear_down(run_id, self._contexts[run_id]) for run_id in run_ids), return_exceptions=True)
+                    *(teardown_and_log(run_id, self._contexts[run_id]) for run_id in run_ids), return_exceptions=True)
         except TimeoutError:
             logger.warning("Gave up tearing down %s after %ss; what they deployed may still be up",
                            ", ".join(run_ids), self.TEARDOWN_WAIT_SECONDS)
@@ -217,120 +218,47 @@ class LocalRunner(Runner):
         task = self._inflight.get(run_id)
         if record is None or record.status.is_terminal or task is None:
             return False
-        # Signal only. `_run` is the sole writer of the terminal state, so a cancel that
-        # races the run's completion can't mislabel a finished run (see `_run`). This
-        # preempts Task.run() at its current await; it unwinds its in-flight step cleanly.
+        # Signal only. execute_run honors an outcome that raced this cancel.
         task.cancel()
         return True
 
     # --- execution ---------------------------------------------------------
 
     async def _run(self, record: RunRecord) -> None:
-        from agent_env.task import Task
-        from agent_env.task.store import find_task_instance
+        run_id = record.run_id
 
-        run_task: Optional[asyncio.Task] = None
-        context = None
+        def remember_context(context):
+            self._contexts[run_id] = context
+
+        def start_teardown():
+            slot.close()  # A run cleaning up no longer occupies a worker.
+            self._tearing_down.add(run_id)
+
         try:
-            async with self._sem:                     # bounded concurrency; the wait here IS the queue
-                if run_store.get_run(record.run_id).status == RunStatus.CANCELED:
-                    return                            # canceled while it waited for a slot
-                run_store.set_running(record.run_id)
-                logger.info("Run %s starting (task=%s v%s)", record.run_id, record.task_id, record.task_version)
-                stored = find_task_instance(record.instance_id)
-                version = record.task_version if record.task_version is not None or stored is None else stored.task_version
-                if stored is not None and (stored.task_id, stored.task_version) != (record.task_id, version):
-                    raise ValueError(f"Instance {record.instance_id} is a run of {stored.task_id} v{stored.task_version}, "
-                                     f"not of {record.task_id} v{version}")
-                task = Task.get(record.task_id, version)
-                if task is None:
-                    raise LookupError(f"Task {record.task_id} v{version} not found")
-
-                context = self._seed_context(record, stored)
-                self._contexts[record.run_id] = context
-                # start_step rides in metadata but Task.run takes it as a keyword;
-                # without lifting it out here every resume re-ran from zero.
-                run_task = asyncio.ensure_future(task.run(
-                    agent_model=record.overrides.get("agent_model"),
-                    agent_artifact_id=record.overrides.get("agent_artifact_id"),
-                    context=context,
-                    instance_id=record.instance_id,
-                    start_step=int(context.metadata.get("start_step") or 0),
-                ))
-                await run_task
-                self._finish(record.run_id, context)
-        except asyncio.CancelledError:
-            # cancel()/stop() cancelled us. `_run` is the single writer of the terminal state,
-            # decided here synchronously so no cancel can interpose: if Task.run() finished
-            # before the cancel landed, honor its outcome (its side effects are done, so
-            # CANCELED would misreport it); otherwise preempt the in-flight run and record
-            # CANCELED — or, on shutdown, leave it non-terminal for start() to reconcile.
-            if run_task is not None and run_task.done() and not run_task.cancelled():
-                self._finish(record.run_id, context, exc=run_task.exception())
-            else:
-                if run_task is not None:
-                    run_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await run_task
-                if self._stopping:
-                    logger.info("Run %s interrupted by shutdown", record.run_id)
-                else:
-                    run_store.mark_terminal(record.run_id, RunStatus.CANCELED)
-                    logger.info("Run %s canceled", record.run_id)
-        except Exception as e:
-            logger.exception("Run %s failed", record.run_id)
-            run_store.mark_terminal(record.run_id, RunStatus.FAILED, error=f"{type(e).__name__}: {e}")
-        finally:
             try:
-                kept = (context is not None and context.metadata.get(KEEP_KEY) and run_task is not None
-                        and run_task.done() and not run_task.cancelled())
-                if context is not None and record.run_id not in self._abandoned and not kept:
-                    self._tearing_down.add(record.run_id)
-                    try:
-                        async with asyncio.timeout(self.TEARDOWN_WAIT_SECONDS):
-                            await self._tear_down(record.run_id, context)
-                    except TimeoutError:
-                        logger.warning("Run %s: stopped waiting for its teardown after %ss; what it hadn't "
-                                       "removed is still up", record.run_id, self.TEARDOWN_WAIT_SECONDS)
-            finally:
-                self._tearing_down.discard(record.run_id)
-                self._abandoned.discard(record.run_id)
-                self._contexts.pop(record.run_id, None)
-                self._inflight.pop(record.run_id, None)
+                await self._sem.acquire()
+            except asyncio.CancelledError:
+                if self._stopping:
+                    logger.info("Run %s interrupted by shutdown", run_id)
+                else:
+                    run_store.mark_terminal(run_id, RunStatus.CANCELED)
+                    logger.info("Run %s canceled", run_id)
+                return
 
-    @staticmethod
-    async def _tear_down(run_id: str, context) -> None:
-        """Remove what the run deployed, however it ended: nothing resumes from a local run's sandboxes."""
-        report = await teardown_run(context)
-        for sandbox, why in report.failed:
-            logger.warning("Run %s: couldn't tear down %s: %s", run_id, sandbox.sandbox_id, why)
-        for sandbox in report.left:
-            logger.warning("Run %s: %s is still up", run_id, sandbox.sandbox_id)
-
-    def _finish(self, run_id: str, context, *, exc: Optional[BaseException] = None) -> None:
-        """Persist the terminal state of a finished Task.run(), by ``run_outcome``."""
-        status, error = run_outcome(context, exc)
-        run_store.mark_terminal(run_id, status, error=error)
-        if error:
-            logger.warning("Run %s failed: %s", run_id, error)
-        else:
-            logger.info("Run %s completed", run_id)
-
-    def _seed_context(self, record: RunRecord, stored):
-        """Build the context ``Task.run()`` mutates, from the ``stored`` instance it continues if any, carrying the run
-        identity in metadata.
-
-        ``workflow_id`` holds the run id — the hub, instance documents and UI all key off it —
-        so nothing downstream needs a special case for the local runner.
-        """
-        from agent_env.task_step import TaskStepContext
-
-        context = TaskStepContext.from_dict(stored.context) if stored and stored.context else TaskStepContext()
-        context.metadata.update(record.overrides.get("metadata") or {})
-        context.metadata["workflow_id"] = record.run_id
-        context.metadata["instance_id"] = record.instance_id
-        context.metadata["runner"] = self.type
-        return context
+            with contextlib.ExitStack() as slot:
+                slot.callback(self._sem.release)
+                await execute_run(
+                    record, runner_type=self.type, teardown_timeout=self.TEARDOWN_WAIT_SECONDS,
+                    on_context=remember_context,
+                    on_teardown_start=start_teardown,
+                    on_teardown_end=lambda: self._tearing_down.discard(run_id),
+                    skip_teardown=lambda: run_id in self._abandoned,
+                    is_stopping=lambda: self._stopping,
+                )
+        finally:
+            self._abandoned.discard(run_id)
+            self._contexts.pop(run_id, None)
+            self._inflight.pop(run_id, None)
 
 
 def _may_still_run(record: RunRecord, owned: tuple[str, ...]) -> bool:

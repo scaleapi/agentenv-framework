@@ -1,7 +1,7 @@
 """Centralized configuration for agent-env.
 
-Provides a singleton Config that manages store backends and model routing.
-Configure once at startup, then access via get_config().
+Configure process defaults at startup or scope a Config with use_config().
+Access the active Config via get_config().
 
 Backends resolve from ``.agentenv/config.toml`` (or ``AGENT_ENV_CONFIG``); with no
 config, every store defaults to its local backend — no external coordinates are
@@ -395,6 +395,12 @@ class Config:
             for profile in tomllib.loads(modal_toml.read_text()).values():
                 if isinstance(profile, dict) and profile.get("active") and profile.get("token_id") and profile.get("token_secret"):
                     return profile["token_id"], profile["token_secret"]
+
+        store = self.get_secret_store()
+        token_id = store.get("modal_token_id")
+        token_secret = store.get("modal_token_secret")
+        if token_id and token_secret:
+            return token_id, token_secret
 
         secret = self._get_secret()
         return secret["modal_token_id"], secret["modal_token_secret"]
@@ -1092,6 +1098,7 @@ ALIASED_SECTIONS = (
 )
 _BY_NAME = {section.name: section for section in ALIASED_SECTIONS}
 
+_scoped_config: ContextVar[Optional[Config]] = ContextVar("agent_env_scoped_config", default=None)
 _config: Optional[Config] = None
 _config_lock = threading.Lock()
 # Registry names this thread is building, on any Config; see Config._registry.
@@ -1114,10 +1121,11 @@ def configure(
     image_store: Optional[ImageStore] = None,
     object_store: Optional[ObjectStore] = None,
     secret_store: Optional[SecretStore] = None,
+    runner: Optional[Any] = None,
 ) -> None:
     """Rebuild the process-wide config from the config file ``AGENT_ENV_CONFIG`` resolves to.
 
-    Pass ``document_store`` / ``image_store`` / ``object_store`` / ``secret_store`` to install explicit backends on the new config.
+    Pass ``document_store``, ``image_store``, ``object_store``, ``secret_store`` or ``runner`` to install explicit backends.
 
     ``default_human_a2a_url`` overrides config.toml ``[conversations]`` but not
     ``AGENT_ENV_HUMAN_A2A_URL``. ``default_a2a_agent_id`` overrides config.toml ``[agents]``, and
@@ -1145,31 +1153,33 @@ def configure(
         _config.set_object_store(object_store)
     if secret_store is not None:
         _config.set_secret_store(secret_store)
+    if runner is not None:
+        _config.set_runner(runner)
     logger.info("Store config resolved: %s", config_path or "(no config file)")
 
 
 def set_document_store(store: DocumentStore) -> None:
-    """Override the process-wide control-plane document store backend."""
+    """Override the active config's control-plane document store backend."""
     get_config().set_document_store(store)
 
 
 def set_image_store(store: ImageStore) -> None:
-    """Override the process-wide image (registry) store backend."""
+    """Override the active config's image (registry) store backend."""
     get_config().set_image_store(store)
 
 
 def set_object_store(store: ObjectStore) -> None:
-    """Override the process-wide object (blob) store backend."""
+    """Override the active config's object (blob) store backend."""
     get_config().set_object_store(store)
 
 
 def set_secret_store(store: SecretStore) -> None:
-    """Override the process-wide secret store backend."""
+    """Override the active config's secret store backend."""
     get_config().set_secret_store(store)
 
 
 def set_runner(runner) -> None:
-    """Install an explicit Runner on the singleton config."""
+    """Install an explicit Runner on the active config."""
     get_config().set_runner(runner)
 
 
@@ -1219,13 +1229,26 @@ def website_browser_env_id(config: Config) -> str:
     return _RUN_ENV_IDS.get().get(WEBSITE_BROWSER_OVERRIDE) or config.default_website_browser_env_id
 
 
+@contextlib.contextmanager
+def use_config(config: Config) -> Iterator[Config]:
+    """Use this config in the current context and any tasks it spawns."""
+    token = _scoped_config.set(config)
+    try:
+        yield config
+    finally:
+        _scoped_config.reset(token)
+
+
 def get_config() -> Config:
-    """The process-wide Config, built on first use.
+    """The scoped Config, falling back to the process default built on first use.
 
     Locked: the Config owns a document now, so a losing racer's — and anything built from
     it — would be discarded while its caller kept using it.
     """
     global _config
+    scoped = _scoped_config.get()
+    if scoped is not None:
+        return scoped
     cached = _config
     if cached is not None:
         return cached

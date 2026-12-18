@@ -6,6 +6,7 @@ import logging
 from typing import TYPE_CHECKING, ClassVar, Optional
 
 from agent_env.artifact.artifacts.docker_image import pull_problem
+from agent_env.config import get_config
 from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
 from agent_env.providers.sandbox_providers.images import asked, note_image
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
@@ -169,7 +170,7 @@ class DeploySandboxTaskStep(TaskStep):
             sandbox = await provider.create_container(
                 image_name=self.image,
                 port=self.port,
-                env=self.env_vars or {},
+                env=get_config().resolve_reference(self.env_vars or {}),
                 cpu=cpu,
                 memory=memory_mb,
                 disk_size_gb=self.disk_size_gb,

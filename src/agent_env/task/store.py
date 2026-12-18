@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Self, TypeVar
 
 from agent_env.store.base import NotFoundError
 from agent_env.config import get_config
-from agent_env.store.document_store import DocumentStore, DuplicateKeyError, Filter, Lte, Ne, Sort, SortKey, UnknownDocumentTypeError, UpdateSpec, VersionedEntityStore, VersionedEntityStoreCache, compare_and_swap
+from agent_env.store.document_store import DocumentStore, DuplicateKeyError, Filter, IndexedStores, Lte, Ne, Sort, SortKey, UnknownDocumentTypeError, UpdateSpec, VersionedEntityStore, VersionedEntityStoreCache, compare_and_swap
 from agent_env.store.query import QueryBuilder, to_document_query
 from agent_env.task_step.usage import EXECUTOR_ROLE
 from agent_env.task.step_journal import (
@@ -402,7 +402,7 @@ def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[
 
 class TaskInstanceStore:
     def __init__(self) -> None:
-        self._indexed = None
+        self._indexed = IndexedStores()
 
     @property
     def _doc_store(self):
@@ -411,14 +411,14 @@ class TaskInstanceStore:
         # writes more than once resolves here once and passes ``store`` down, so a reset
         # between its writes cannot leave half of it in each backend.
         store = get_config().get_document_store()
-        if self._indexed is not store:
+        if store not in self._indexed:
             store.ensure_index(TASK_INSTANCES_COLLECTION, ["instance_id"], unique=True)
             store.ensure_index(TASK_INSTANCES_COLLECTION, ["task_id"])
             store.ensure_index(TASK_INSTANCES_COLLECTION, ["task_id", "created_at_utc", "instance_id"])
             store.ensure_index(TASK_INSTANCES_COLLECTION, ["task_id", "task_version", "created_at_utc", "instance_id"])
             store.ensure_index(TASK_STEP_JOURNAL_COLLECTION, ["instance_id", "step_id"], unique=True)
             store.ensure_index(TASK_STEP_JOURNAL_COLLECTION, ["instance_id", "seq"])
-            self._indexed = store
+            self._indexed.add(store)
         return store
 
     def create_instance(

@@ -6,10 +6,12 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Callable, Generic, Optional, TypeVar, Union
+from weakref import WeakKeyDictionary, WeakSet
 
 from agent_env.store.base import ConcurrentModificationError
 from agent_env.store.ids import local_namespace
@@ -249,6 +251,11 @@ def _apply_sort(docs: list[dict], sort: Optional[Sort]) -> list[dict]:
 
 class DocumentStore(ABC):
     """A backend-agnostic document store over named collections; backend id fields never leak."""
+
+    @cached_property
+    def _versioned_views(self) -> WeakKeyDictionary[VersionedEntityStoreCache, VersionedEntityStore]:
+        # A view holds its backend. Keeping the views here lets both go when the backend goes.
+        return WeakKeyDictionary()
 
     @classmethod
     def from_config(cls, **config) -> DocumentStore:
@@ -545,20 +552,25 @@ class VersionedEntityStore(Generic[T]):
         return self._doc_store.count(self._collection, filter)
 
 
+class IndexedStores:
+    """Remember indexed backends without retaining them. Unhashable stores can repeat idempotent index calls."""
+
+    def __init__(self) -> None:
+        self._stores: WeakSet[DocumentStore] = WeakSet()
+
+    def __contains__(self, store: DocumentStore) -> bool:
+        try:
+            return store in self._stores
+        except TypeError:
+            return False
+
+    def add(self, store: DocumentStore) -> None:
+        with suppress(TypeError):
+            self._stores.add(store)
+
+
 class VersionedEntityStoreCache(Generic[T]):
-    """The ``VersionedEntityStore`` for whichever backend is current.
-
-    Building one runs ``ensure_index``, so it is cached rather than rebuilt per call; but one
-    built on a previous backend goes on writing there after ``reset_config()`` re-points, so
-    the cache is keyed on the backend instead of filled once.
-
-    Lock-free, and deliberately so: constructing the view does I/O, which is not something to
-    hold a lock across. The backend and the view built for it are one tuple rebound in a
-    single assignment, so they cannot be seen apart; and ``for_store`` returns the view it
-    built rather than re-reading the field, so a builder that loses the race still hands its
-    caller a view on the backend that caller asked for. The loser's only cost is a redundant
-    ``ensure_index``, which is idempotent.
-    """
+    """One view per backend. Racing builders may repeat idempotent index calls without locking across I/O."""
 
     def __init__(
         self,
@@ -571,17 +583,17 @@ class VersionedEntityStoreCache(Generic[T]):
         self._serialize = serialize
         self._deserialize = deserialize
         self._secondary_indexes = secondary_indexes
-        self._cached: Optional[tuple[DocumentStore, VersionedEntityStore[T]]] = None
 
     def for_store(self, store: DocumentStore) -> VersionedEntityStore[T]:
-        cached = self._cached
-        if cached is not None and cached[0] is store:
-            return cached[1]
+        views = getattr(store, "_versioned_views", None)
+        if isinstance(views, WeakKeyDictionary) and (cached := views.get(self)) is not None:
+            return cached
         view: VersionedEntityStore[T] = VersionedEntityStore(
             store, self._collection, self._serialize, self._deserialize,
             secondary_indexes=self._secondary_indexes,
         )
-        self._cached = (store, view)
+        if isinstance(views, WeakKeyDictionary):
+            views[self] = view
         return view
 
 

@@ -15,10 +15,11 @@ import pytest
 
 from agent_env.config import configure, reset_config, set_document_store
 from agent_env.config.runtime import Config
-from agent_env.runner import store as run_store
+from agent_env.runner import execution, store as run_store
 from agent_env.runner.local_runner import LocalRunner
 from agent_env.runner.runner import KEEP_KEY, RunRecord, RunStatus
 from agent_env.store.document_store.sqlite_document_store import LocalSqliteDocumentStore
+from agent_env.task.teardown import TeardownReport
 from tst.runner import conformance
 
 
@@ -185,6 +186,28 @@ async def test_workers_bound_concurrency(docs, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_worker_can_start_the_next_run_while_the_previous_run_tears_down(docs, monkeypatch):
+    tearing_down, release = asyncio.Event(), asyncio.Event()
+
+    async def teardown_run(context):
+        tearing_down.set()
+        await release.wait()
+        return TeardownReport()
+
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
+    _install_task(monkeypatch, _FakeTask())
+    runner = LocalRunner(workers=1)
+    try:
+        await runner.submit("t1", 1)
+        await asyncio.wait_for(tearing_down.wait(), 5)
+        second = await runner.submit("t1", 1)
+        assert (await _drain(runner, second.run_id)).status is RunStatus.COMPLETED
+    finally:
+        release.set()
+        await runner.stop()
+
+
+@pytest.mark.asyncio
 async def test_with_no_workers_configured_it_runs_two_at_once_unless_a_caller_admits_more(docs, monkeypatch):
     gauge = {"cur": 0, "max": 0}
 
@@ -217,7 +240,7 @@ async def test_settle_waits_for_the_teardown_of_a_run_already_marked_ended(docs,
         torn_down.set()
 
     _install_task(monkeypatch, _FakeTask())
-    monkeypatch.setattr(LocalRunner, "_tear_down", staticmethod(slow_teardown))
+    monkeypatch.setattr(execution, "teardown_and_log", slow_teardown)
     runner = LocalRunner(workers=1)
     handle = await runner.submit("t1", 1)
     try:
@@ -386,9 +409,6 @@ async def test_start_spares_the_runs_a_live_runner_owns_and_fails_a_dead_process
 
 @pytest.mark.asyncio
 async def test_only_the_runner_running_a_run_can_cancel_it(docs, monkeypatch):
-    from agent_env.runner import local_runner
-    from agent_env.task.teardown import TeardownReport
-
     torn_down, started, release, cancelled = [], asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def teardown_run(context):
@@ -403,7 +423,7 @@ async def test_only_the_runner_running_a_run_can_cancel_it(docs, monkeypatch):
             cancelled.set()
             raise
 
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     _install_task(monkeypatch, _FakeTask(on_run=on_run))
     owner, other = LocalRunner(workers=2), LocalRunner(workers=1)
     finishes, stopped = await owner.submit("t1", 1), await owner.submit("t1", 1)
@@ -498,16 +518,13 @@ async def _settled(runner, run_id, timeout=5.0):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", ["completes", "raises", "is cancelled"])
 async def test_what_a_run_deployed_is_torn_down_however_it_ends(docs, monkeypatch, ending):
-    from agent_env.runner import local_runner
-    from agent_env.task.teardown import TeardownReport
-
     torn_down = []
 
     async def teardown_run(context):
         torn_down.append(context.metadata["workflow_id"])
         return TeardownReport()
 
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     started = asyncio.Event()
 
     async def on_run(_):
@@ -536,9 +553,6 @@ async def test_what_a_run_deployed_is_torn_down_however_it_ends(docs, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("ending", "torn_down_count"), [("completes", 0), ("is cancelled", 1)])
 async def test_a_kept_run_is_left_up_unless_it_is_cancelled(docs, monkeypatch, ending, torn_down_count):
-    from agent_env.runner import local_runner
-    from agent_env.task.teardown import TeardownReport
-
     torn_down = []
 
     async def teardown_run(context):
@@ -550,7 +564,7 @@ async def test_a_kept_run_is_left_up_unless_it_is_cancelled(docs, monkeypatch, e
         if ending == "is cancelled":
             await asyncio.sleep(30)
 
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     started = asyncio.Event()
     _install_task(monkeypatch, _FakeTask(on_run=on_run))
     runner = LocalRunner(workers=1)
@@ -610,9 +624,6 @@ async def test_a_run_given_an_instance_of_another_version_fails_without_running(
 
 @pytest.mark.asyncio
 async def test_stop_lets_a_teardown_under_way_finish(docs, monkeypatch):
-    from agent_env.runner import local_runner
-    from agent_env.task.teardown import TeardownReport
-
     tearing, finished = asyncio.Event(), []
 
     async def teardown_run(context):
@@ -621,7 +632,7 @@ async def test_stop_lets_a_teardown_under_way_finish(docs, monkeypatch):
         finished.append(context.metadata["workflow_id"])
         return TeardownReport()
 
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     _install_task(monkeypatch, _FakeTask())
     runner = LocalRunner(workers=1)
     await runner.start()
@@ -635,15 +646,13 @@ async def test_stop_lets_a_teardown_under_way_finish(docs, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_teardown_that_never_ends_is_given_up_on_so_stop_ends(docs, monkeypatch):
-    from agent_env.runner import local_runner
-
     tearing = asyncio.Event()
 
     async def teardown_run(context):
         tearing.set()
         await asyncio.sleep(3600)
 
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     monkeypatch.setattr(LocalRunner, "TEARDOWN_WAIT_SECONDS", 0.2)
     _install_task(monkeypatch, _FakeTask())
     runner = LocalRunner(workers=1)
@@ -659,9 +668,6 @@ async def test_a_teardown_that_never_ends_is_given_up_on_so_stop_ends(docs, monk
 
 @pytest.mark.asyncio
 async def test_a_teardown_gets_its_whole_wait_however_long_the_run_took_to_stop(docs, monkeypatch):
-    from agent_env.runner import local_runner
-    from agent_env.task.teardown import TeardownReport
-
     finished = []
 
     async def teardown_run(context):
@@ -676,7 +682,7 @@ async def test_a_teardown_gets_its_whole_wait_however_long_the_run_took_to_stop(
             await asyncio.sleep(0.3)  # a step that takes a while to unwind
             raise
 
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     monkeypatch.setattr(LocalRunner, "TEARDOWN_WAIT_SECONDS", 0.5)
     _install_task(monkeypatch, _FakeTask(on_run=slow_to_stop))
     runner = LocalRunner(workers=1)
@@ -692,9 +698,6 @@ async def test_a_teardown_gets_its_whole_wait_however_long_the_run_took_to_stop(
 
 @pytest.mark.asyncio
 async def test_stop_ends_even_when_a_step_ignores_its_cancel(docs, monkeypatch):
-    from agent_env.runner import local_runner
-    from agent_env.task.teardown import TeardownReport
-
     torn_down_at = []
 
     async def teardown_run(context):
@@ -714,7 +717,7 @@ async def test_stop_ends_even_when_a_step_ignores_its_cancel(docs, monkeypatch):
             except asyncio.CancelledError:
                 continue
 
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     monkeypatch.setattr(LocalRunner, "STOP_WAIT_SECONDS", 0.2)
     monkeypatch.setattr(LocalRunner, "TEARDOWN_WAIT_SECONDS", 0.1)
     monkeypatch.setattr(LocalRunner, "ABANDON_WAIT_SECONDS", 0.1)
@@ -737,8 +740,6 @@ async def test_stop_ends_even_when_a_step_ignores_its_cancel(docs, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_shutdown_teardown_that_runs_out_of_time_is_reported(docs, monkeypatch, caplog):
-    from agent_env.runner import local_runner
-
     async def teardown_run(context):
         await asyncio.sleep(10)
 
@@ -754,7 +755,7 @@ async def test_a_shutdown_teardown_that_runs_out_of_time_is_reported(docs, monke
             except asyncio.CancelledError:
                 continue
 
-    monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
+    monkeypatch.setattr(execution, "teardown_run", teardown_run)
     for name, value in (("STOP_WAIT_SECONDS", 0.1), ("TEARDOWN_WAIT_SECONDS", 0.1), ("ABANDON_WAIT_SECONDS", 0.1)):
         monkeypatch.setattr(LocalRunner, name, value)
     _install_task(monkeypatch, _FakeTask(on_run=stubborn))

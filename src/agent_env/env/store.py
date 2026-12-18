@@ -17,6 +17,7 @@ from agent_env.store.document_store import (
     AbsentOrNull,
     DocumentStore,
     Filter,
+    IndexedStores,
     LteOrAbsent,
     Sort,
     UnknownDocumentTypeError,
@@ -202,16 +203,16 @@ def reset_env_store() -> None:
 
 class EnvInstanceStore:
     def __init__(self) -> None:
-        self._indexed = None
+        self._indexed = IndexedStores()
 
     @property
     def _doc_store(self):
         # Resolved per call: a cached store outlives reset_config(), so a process that
         # re-pointed would read the new config and write the old backend.
         store = get_config().get_document_store()
-        if self._indexed is not store:
+        if store not in self._indexed:
             store.ensure_index(ENV_INSTANCES_COLLECTION, ["instance_id"], unique=True)
-            self._indexed = store
+            self._indexed.add(store)
         return store
 
     def create_instance(self, deployed_env: DeployedEnv, ttl_seconds: int) -> DeployedEnv:
