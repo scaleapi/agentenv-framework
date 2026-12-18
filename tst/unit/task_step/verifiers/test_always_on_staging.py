@@ -854,3 +854,16 @@ def test_a_failure_note_keeps_its_kind_and_its_text_inline_while_a_long_part_of_
     assert note["text"].startswith("The harness says this wake failed: gateway") and message in note["text"]
     assert ("- error: the harness says the wake failed (gateway); an infrastructure failure isn't the assistant's "
             "doing (wakes/wake_001.jsonl:") in staged.files[INDEX_FILE]
+
+
+def test_a_user_sim_read_s_trajectories_are_never_staged():
+    """A read's user sim trajectories, its calls' urls and their records, are the run's, not the user's or the
+    assistant's: the judge is shown the same run with them or without."""
+    read = {"event": "user_sim_read", "virtual_time": "2026-12-02T09:06:00Z", "version": "v3", "outcome": "reply",
+            "message": "Yes, refund it.", "mode": "scheduled"}
+    record = {"format": "atif/1", "atif": {"url": "mem://atif/user-sim/conversation.json", "task_id": "user-1",
+                                           "through_step": 4, "status": "valid", "rules": [], "reason": None}}
+    with_them = _one_wake([], {**read, "user_sim_trajectory_urls": ["mem://atif/user-sim/conversation.json"],
+                               "user_sim_trajectories": [record]})
+
+    assert with_them.files == _one_wake([], read).files

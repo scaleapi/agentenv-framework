@@ -81,6 +81,8 @@ class Peers:
             return self._a2a(origin, body)
         if path == "/ext/agent-config":
             return httpx.Response(200, json={"ok": True})
+        if path == "/ext/trajectory/prescribe":
+            return httpx.Response(200, json={"formats": body["formats"]})
         if path == "/ext/triggers/decide":
             return httpx.Response(200, json=self.decide.pop(0))
         if path == "/ext/triggers":

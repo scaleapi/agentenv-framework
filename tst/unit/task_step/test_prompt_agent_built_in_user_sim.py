@@ -3,13 +3,16 @@ the user's outcome decides the next prompt or the end; a user it can't run as de
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
+from agentenv_protocol.a2a_agent import TRAJECTORY_V1
 
 from agent_env.a2a_agent import A2AAgent, conversation_store
 from agent_env.store import Filter, get_config
-from agent_env.task_step.context import DeployedAgent, TaskStepContext
+from agent_env.task_step.context import AtifRecord, DeployedAgent, TaskStepContext
+from agent_env.task_step.snapshot_utils import atif_copies
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY
@@ -228,7 +231,7 @@ async def test_the_run_keeps_a_small_summary_of_each_read_and_stores_the_whole_r
     reads = _reads(ctx)
     assert [sorted(r) for r in reads] == [sorted([
         "turn", "outcome", "message", "used", "score", "schema_errors", "retried", "user_sim_error", "user_sim_turns",
-        "user_sim_trajectory_urls", "object_url"])] * 2
+        "user_sim_trajectory_urls", "user_sim_trajectories", "object_url"])] * 2
     # Neither the agent's reply nor the rendered input is kept, so the summary doesn't grow with them.
     assert all(len(json.dumps(r)) < 1_000 for r in reads)
     full = _full(reads[1])
@@ -461,6 +464,24 @@ async def test_the_gate_holds_back_a_built_in_users_answer_that_reads_as_the_ass
 
 
 @pytest.mark.asyncio
+async def test_a_gate_rewrite_keeps_its_own_call_s_atif_copy_in_the_read_and_the_stored_read(monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two"), text("you're welcome")],
+                        USER: [said("reply", _SWAP), said("reply", "do those numbers hold up?", "D1"),
+                               said("done", "great, thanks")]})
+    seen = _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+
+    await _gated().execute(ctx)
+
+    first = _reads(ctx)[0]
+    [rewrite] = first["gate_rewrites"]
+    assert len(seen["copies"]) == 3 and seen["native"] == []
+    assert rewrite["user_sim_trajectory_url"] == _SIM_DOCUMENT
+    assert rewrite["user_sim_trajectory"]["atif"]["task_id"] == seen["copies"][1]
+    assert _full(first)["gate_rewrites"] == first["gate_rewrites"]
+
+
+@pytest.mark.asyncio
 async def test_a_built_in_users_answer_that_still_fails_fails_the_step_as_a_failed_user_sim(monkeypatch):
     peers = Peers(monkeypatch, {AGENT: [text("draft one")], USER: [said("reply", _SWAP)] * 3})
     ctx = await _context(monkeypatch)
@@ -676,3 +697,149 @@ async def test_a_milestone_users_gate_rewrite_that_comes_back_as_no_reply_is_ask
     assert _to_agent(peers, ctx)[:2] == ["plan my parents' visit", "who else should be on it?"]
     assert _asked_user(peers, ctx)[2] == user_sim_versions.retry_line({"preset": "milestone"})
     assert "user_sim_invalid" not in ctx.metadata and result.prompt_responses[-1].error_type is None
+
+
+_OFFERS_ATIF = {"uri": TRAJECTORY_V1.uri, "params": {
+    "formats": ["shots/1", "atif/1"], "native": "shots/1", "default": "shots/1",
+    "methods": {"get": {"endpoint": "/ext/trajectory"}, "prescribe": {"endpoint": "/ext/trajectory/prescribe"}}}}
+_NATIVE_ONLY = {"uri": TRAJECTORY_V1.uri, "params": {
+    "formats": ["shots/1"], "native": "shots/1", "default": "shots/1", "methods": {"get": {"endpoint": "/ext/trajectory"}}}}
+_SIM_DOCUMENT = "file:///store/atif/instance_id=ti-1/hannah/conversation.json"
+
+
+def _trajectory_reads(monkeypatch, gate: asyncio.Event | None = None) -> dict[str, list]:
+    """The user sim's native reads and atif/1 copies, by task; each copy, once ``gate`` is set, a valid record of its
+    conversation's document in the run's folder for the user sim."""
+    seen: dict[str, list] = {"native": [], "copies": []}
+
+    async def native(url, ext, task_id, prefix, name, **kwargs):
+        seen["native"].append(task_id)
+        return StoredTrajectory(f"{prefix}{name}.json", "shots/1")
+
+    async def stored(self, task_id, name):
+        if gate is not None:
+            await gate.wait()
+        seen["copies"].append(task_id)
+        return AtifRecord(url=_SIM_DOCUMENT, task_id=task_id, through_step=2 * len(seen["copies"]), status="valid",
+                          rules=[], reason=None, validator_version="v", adapter_version="a", aux_url=None,
+                          turn_context_url=None)
+
+    monkeypatch.setattr(pa, "fetch_native_trajectory", native)
+    monkeypatch.setattr(atif_copies.AtifCopies, "_stored", stored)
+    return seen
+
+
+async def _offering(monkeypatch, extension: dict, *, prescribed: bool) -> TaskStepContext:
+    ctx = await _context(monkeypatch)
+    user = next(a for a in ctx.deployed_agents if a.agent_name == "hannah")
+    user.a2a_card = {"capabilities": {"extensions": [*_CONFIG_CARD["capabilities"]["extensions"], extension]}}
+    if prescribed:
+        ctx.metadata["user_overrides"] = {"trajectory_formats": ["atif/1"]}
+    return ctx
+
+
+def _calls(ctx: TaskStepContext) -> tuple[list, list]:
+    reads = _reads(ctx)
+    return ([u for r in reads for u in r["user_sim_trajectory_urls"]],
+            [t for r in reads for t in r["user_sim_trajectories"]])
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_prescribes_atif_to_a_user_sim_that_offers_it_keeps_each_call_s_copy_as_its_trajectory(
+        monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [said("reply", "more"), said("done")]})
+    seen = _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+
+    await _step().execute(ctx)
+
+    urls, records = _calls(ctx)
+    assert seen["native"] == [] and len(seen["copies"]) == len(records) == 2
+    assert urls == [_SIM_DOCUMENT] * 2
+    assert [(r["format"], r["atif"]["status"], r["atif"]["task_id"]) for r in records] == [
+        ("atif/1", "valid", task_id) for task_id in seen["copies"]]
+    # the stored reads have them too, stored again once the copies were
+    assert [(_full(r)["user_sim_trajectory_urls"], _full(r)["user_sim_trajectories"]) for r in _reads(ctx)] == [
+        (r["user_sim_trajectory_urls"], r["user_sim_trajectories"]) for r in _reads(ctx)]
+    prescribed = ctx.metadata["trajectory_formats"]
+    assert prescribed["talk/user_sim"] == {"agent": "hannah", "prescribed": ["atif/1"], "built": ["atif/1"]}
+    assert prescribed["talk"]["agent"] == "solver"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("extension", "prescribed", "atif"), [
+    (_NATIVE_ONLY, True, "format_not_offered"), (_OFFERS_ATIF, False, None), (_NATIVE_ONLY, False, None)],
+    ids=["not_offered", "not_prescribed", "neither"])
+async def test_a_user_sim_call_whose_copy_isn_t_had_keeps_its_native_trajectory_and_says_why(monkeypatch, extension,
+                                                                                               prescribed, atif):
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [said("reply", "more"), said("done")]})
+    seen = _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, extension, prescribed=prescribed)
+
+    await _step().execute(ctx)
+
+    urls, records = _calls(ctx)
+    assert seen["copies"] == [] and len(seen["native"]) == len(urls) == 2
+    assert all(url.endswith(".json") and "user_sim/" in url for url in urls)
+    assert [r["format"] for r in records] == ["shots/1"] * 2
+    assert [r["atif"] and (r["atif"]["status"], r["atif"]["reason"]) for r in records] == (
+        [("unavailable", atif)] * 2 if atif else [None] * 2)
+
+
+@pytest.mark.asyncio
+async def test_a_user_sim_call_s_copy_is_read_off_the_path_to_the_agent_s_next_message(monkeypatch):
+    peers = Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two"), text("draft three")],
+                                USER: [said("reply", "more"), said("reply", "again"), said("done")]})
+    gate = asyncio.Event()
+    seen = _trajectory_reads(monkeypatch, gate)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+
+    async def open_once_the_agent_has_its_third_prompt():
+        while sum(url.startswith(AGENT) and body["method"] == "message/send" for _, url, body, _ in peers.raw) < 3:
+            await asyncio.sleep(0.01)
+        gate.set()
+
+    opener = asyncio.create_task(open_once_the_agent_has_its_third_prompt())
+    await asyncio.wait_for(_step().execute(ctx), 10)
+    await opener
+
+    urls, records = _calls(ctx)
+    assert len(seen["copies"]) == 3 and seen["native"] == []
+    assert urls == [_SIM_DOCUMENT] * 3
+    assert [r["atif"]["status"] for r in records] == ["valid"] * 3
+
+
+@pytest.mark.asyncio
+async def test_a_user_sim_copy_the_agent_can_t_give_has_its_native_trajectory_read_in_its_place(monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [said("reply", "more"), said("done")]})
+    seen = _trajectory_reads(monkeypatch)
+
+    async def refused(self, task_id, name):
+        raise atif_copies._Unavailable("no_document")
+
+    monkeypatch.setattr(atif_copies.AtifCopies, "_stored", refused)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+
+    await _step().execute(ctx)
+
+    urls, records = _calls(ctx)
+    assert len(seen["native"]) == 2 and all(url.endswith(".json") and "user_sim/" in url for url in urls)
+    assert [(r["format"], r["atif"]["status"], r["atif"]["reason"]) for r in records] == [
+        ("shots/1", "unavailable", "no_document")] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_user_sim_copy_still_going_when_the_step_ends_is_left_without_a_url_as_the_agent_s_would_be(
+        monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [said("reply", "more"), said("done")]})
+    seen = _trajectory_reads(monkeypatch, asyncio.Event())
+    monkeypatch.setattr(pa, "_USER_SIM_TRAJECTORY_FETCH_SECONDS", 0.05)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+
+    await asyncio.wait_for(_step().execute(ctx), 10)
+
+    urls, records = _calls(ctx)
+    assert seen == {"native": [], "copies": []} and urls == [None, None]
+    assert [(r["format"], r["atif"]["status"], r["atif"]["reason"]) for r in records] == [
+        (None, "unavailable", "timeout")] * 2
+    assert [_full(r)["user_sim_trajectory_urls"] for r in _reads(ctx)] == [[None], [None]]
