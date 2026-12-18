@@ -11,6 +11,7 @@ tst/unit/agents/proxy/test_proxy_atif_recorded.py. Record the runs again with ``
 docstring has the steps."""
 from __future__ import annotations
 
+import base64
 import json
 import sys
 from pathlib import Path
@@ -22,8 +23,8 @@ REPO = Path(__file__).resolve().parents[4]
 if __name__ == "__main__":
     sys.path.insert(0, str(REPO))
 
-from agentenv_protocol.a2a_agent.proxy_atif import CALL_ID, ProxyAtif  # noqa: E402
-from agentenv_protocol.atif import check_media  # noqa: E402
+from agentenv_protocol.a2a_agent.proxy_atif import CALL_ID, CALL_INDEX, TOOL_CONTENT, ProxyAtif  # noqa: E402
+from agentenv_protocol.atif import check_media, tasks  # noqa: E402
 
 from tst.util.atif_recorded import (  # noqa: E402
     Recordings,
@@ -75,22 +76,31 @@ def test_each_recorded_thinking_blocks_signature_and_redacted_data_are_kept_byte
 
 
 @pytest.mark.parametrize("scenario", RECORDINGS.scenarios)
-def test_each_action_is_the_result_of_the_call_whose_id_it_carries(scenario):
+def test_each_action_is_the_result_of_the_call_it_places_among_its_turns_calls(scenario):
+    """An unrecorded turn's actions place no call."""
     document = RECORDINGS.replay(scenario).document
-    results = {result["source_call_id"] for step in agent_steps(document)
-               for result in (step.get("observation") or {}).get("results") or ()}
+    for turn, task in zip(RECORDINGS.data(scenario)["turns"], tasks(document), strict=True):
+        made = [call["tool_call_id"] for step in task.steps if step["source"] == "agent" and step["llm_call_count"]
+                for call in step.get("tool_calls") or ()]
+        answered = {result["source_call_id"] for step in task.steps
+                    for result in (step.get("observation") or {}).get("results") or ()}
+        actions = [span["attributes"] for span in turn["native"]
+                   if span["attributes"]["gen_ai.operation.name"] == "execute_tool"]
 
-    assert [span["attributes"][CALL_ID] for span in spans(scenario, "execute_tool")] == [
-        call["tool_call_id"] for step in agent_steps(document) for call in step.get("tool_calls") or ()
-        if call["tool_call_id"] in results]
+        assert all((CALL_INDEX in action) == (scenario in MODEL_DRIVEN) for action in actions)
+        assert all(made[action[CALL_INDEX]] == action[CALL_ID] and action[CALL_ID] in answered
+                   for action in actions if CALL_INDEX in action)
 
 
 def test_the_screenshot_the_browser_returned_is_a_media_file_of_the_copy():
     run = RECORDINGS.replay("browser")
+    returned = [block["data"] for span in spans("browser", "execute_tool") if TOOL_CONTENT in span["attributes"]
+                for block in json.loads(span["attributes"][TOOL_CONTENT]) if block["type"] == "image"]
 
     [shot, *_] = images(run.document)
     check_media(shot["source"]["path"], run.media[shot["source"]["path"]])
-    assert "base64" not in json.dumps(run.document)
+    written = json.dumps(run.document)
+    assert returned and all(base64.b64decode(data) in run.media.values() and data not in written for data in returned)
 
 
 def test_an_unrecorded_turns_actions_are_steps_with_no_model_call():

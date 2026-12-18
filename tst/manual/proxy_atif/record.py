@@ -5,8 +5,8 @@ run as an action. For each turn it writes the atif/1 final read's turn context, 
 read) and the usage the turn reported. Then it rebuilds the conversation from the copy with ``ProxyAtif.from_atif``,
 through the results of the latest call that thought, and sends it back for the next call: through the scenario's own
 route, and through chat completions, whose provider takes it only with that thinking's signature as the model gave it
-(the gateway's messages route drops thinking unchecked), so the same conversation with the signature changed must be
-refused there.
+(a LiteLLM proxy's messages route may send thinking on unchecked), so the same conversation with the signature changed
+must be refused there.
 
 The scenarios: ``messages`` (two coding turns of one conversation through Anthropic's Messages API, with thinking),
 ``chat`` (a coding turn through the OpenAI chat API, its thinking the blocks LiteLLM gives), ``browser`` (Playwright
@@ -299,8 +299,8 @@ def _assistant(blocks: list[dict], api: str) -> dict:
 
 def check_replay(recorded: dict[str, Any], api: str, model: Model) -> list[str]:
     """The copy's conversation sent back to go on from the results of its latest call that thought: through its own
-    route as it is, and through chat completions, whose provider checks the thinking's signature (the gateway's
-    messages route drops thinking unchecked), as it is and with that signature changed, which must be refused."""
+    route as it is, and through chat completions, whose provider checks the thinking's signature (a LiteLLM proxy's
+    messages route may send thinking on unchecked), as it is and with that signature changed, which must be refused."""
     document = recorded["turns"][-1]["document"]
     found = []
     for route, tampered in dict.fromkeys([(api, False), ("chat", False), ("chat", True)]):

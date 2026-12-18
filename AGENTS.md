@@ -586,8 +586,8 @@ orchestrators call it the same way. What callers rely on:
   in the proxy, which records the turn and checks it against the model calls the caller records, and
   serves a run that prescribes atif/1 its copy (`agentenv_protocol.a2a_agent.proxy_atif`): each recorded
   call a step, its thinking's signatures kept as the model gave them, and each action the result of the
-  call whose id it carries. Its record is tagged `context.metadata["episode"]` and names the original task, so it isn't resumable
-  with `start_step`. The episode tears down what its run deployed, and an abandoned one is recorded
+  call it places among the turn's recorded calls. Its record is tagged `context.metadata["episode"]` and names the
+  original task, so it isn't resumable with `start_step`. The episode tears down what its run deployed, and an abandoned one is recorded
   `cancelled`. It records itself in the run index as a runner would (runner `episode`, in the run group
   `start(run_group_id=...)` names), so the explorer lists it.
 

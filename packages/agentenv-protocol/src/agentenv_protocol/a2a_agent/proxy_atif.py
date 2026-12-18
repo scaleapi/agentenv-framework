@@ -1,12 +1,12 @@
 """The proxy's ATIF adapter: the spans the proxy records (``agentenv-proxy/v1``) as ATIF. A recorded model call, a
 ``chat`` span, is a step with its model, its usage, its thinking (a signed block's signature and a redacted block's
 data byte for byte), its text and its calls. An action the proxy ran, an ``execute_tool`` span, is the result of the
-call whose id it carries, the one with its tool and arguments where the model gave several calls that id, with what an
-env's tool returned besides text, an image say, as media. An action no recorded call made, as when its driver records
-none, is a step of its own with no model call. A call keeps its id, numbered (``<id>#2``) when the document already
-holds it, since a model may reuse ids. A span written before the proxy kept call ids finds its call by its tool and
-arguments. The turn's own ``chain`` span holds its prompt and
-reply, which the document takes from the task itself.
+call it names by its place among those its turn's recorded model calls made, with what an env's tool returned besides
+text, an image or a resource's bytes say, as media; a span written before the proxy named that finds its call by its
+tool and arguments. An action no recorded call made, as when its driver records none, is a step of its own with no
+model call. A call keeps the id its model gave it, numbered (``<id>#2``) when the document already holds it, since a
+model may reuse ids. The turn's own ``chain`` span holds its prompt and reply, which the document takes from the task
+itself.
 
 It sits beside the proxy rather than in an agent's folder: the proxy's runtime is this package's, and an episode
 serves it in process."""
@@ -18,16 +18,20 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from ..atif import Adapter, Native, atif_adapter, finish, is_token_count, native
+from ..atif import Adapter, Native, atif_adapter, finish, is_token_count, native, reasoning_blocks
 
 NATIVE_FORMAT = "agentenv-proxy/v1"
 #: The span attribute naming the call an ``execute_tool`` span ran, as OTel's GenAI conventions name it.
 CALL_ID = "gen_ai.tool.call.id"
+#: The span attribute placing the call an ``execute_tool`` span ran among those its turn's recorded model calls made,
+#: counted from 0 in the order made, since a model may give two calls one id.
+CALL_INDEX = "agentenv.tool.call.index"
 #: The span attribute holding a recorded call's whole ``Usage``, its input counting the cache when its flag says so.
 USAGE = "agentenv.usage"
 #: The span attribute holding an env tool's result content whole, when any of it isn't text.
 TOOL_CONTENT = "agentenv.tool.content"
 _MEDIA_PARTS = ("image", "audio")
+_UNTYPED = "application/octet-stream"
 
 
 def _json(value: Any) -> Any:
@@ -65,12 +69,11 @@ def _whole(value: Any) -> Any:
 
 @dataclass(frozen=True)
 class _Made:
-    """A call waiting for its result: its id in the document, the id the model gave it, and the call as its result's
-    span is compared, by its tool and arguments (``exact``) and, for ``bash``, by its command alone (``loose``), all
-    the proxy's own shell records."""
+    """A call a recorded model call made: its id in the document, and the call as a span that doesn't place it is
+    compared, by its tool and arguments (``exact``) and, for ``bash``, by its command alone (``loose``), all the
+    proxy's own shell records."""
 
     call_id: str
-    native_id: str | None
     exact: tuple[Any, str]
     loose: tuple[Any, str]
 
@@ -85,7 +88,8 @@ class ProxyAtif(Adapter):
     def __init__(self, turn: Any) -> None:
         self._steps = 0
         self._written: set[str] = set()
-        self._waiting: list[_Made] = []  # this task's calls without a result yet, in the order made
+        self._made: list[_Made] = []  # this task's calls, in the order made
+        self._answered: set[int] = set()
 
     @native()
     def span(self, record: Any, turn: Any) -> None:
@@ -101,7 +105,8 @@ class ProxyAtif(Adapter):
 
     @finish
     def end(self, turn: Any) -> None:
-        self._waiting.clear()
+        self._made.clear()
+        self._answered.clear()
 
     def _chat(self, span: dict[str, Any], attributes: dict[str, Any], turn: Any) -> None:
         key, when = self._key("chat"), span.get("start_time")
@@ -122,16 +127,18 @@ class ProxyAtif(Adapter):
                 call_id = self._claim(_string(block.get("id")) or "call")
                 turn.tool_call(step=key, tool_call_id=call_id, function_name=block["name"], arguments=arguments,
                                time=when)
-                self._waiting.append(_Made(call_id, _string(block.get("id")), *_compared(block["name"], arguments)))
+                self._made.append(_Made(call_id, *_compared(block["name"], arguments)))
 
     def _result(self, span: dict[str, Any], attributes: dict[str, Any], turn: Any) -> None:
         name = span.get("name")
         arguments = _mapping(_json(attributes.get("gen_ai.prompt"))).get("input")
-        native_id = _string(attributes.get(CALL_ID))
-        call_id = self._answered(native_id, *_compared(name, arguments))
-        if call_id is None:
+        index = self._answers(attributes.get(CALL_INDEX), name, arguments)
+        if index is not None:
+            self._answered.add(index)
+            call_id = self._made[index].call_id
+        else:
             key = self._key("action")
-            call_id = self._claim(native_id or "action")
+            call_id = self._claim(_string(attributes.get(CALL_ID)) or "action")
             turn.step(key=key, llm_call_count=0, time=span.get("start_time"))
             turn.tool_call(step=key, tool_call_id=call_id, function_name=name if isinstance(name, str) else "",
                            arguments=arguments, time=span.get("start_time"))
@@ -147,19 +154,17 @@ class ProxyAtif(Adapter):
         turn.tool_result(source_call_id=call_id, content=content, status=status, exit_code=exit_code,
                          time=span.get("end_time"))
 
-    def _answered(self, native_id: str | None, exact: tuple[Any, str], loose: tuple[Any, str]) -> str | None:
-        """The call a result answers, taken from those waiting in the order made: the first with its id and the same
-        tool and arguments, else the first with its id and the same command for ``bash``, else the first with its id,
-        since a model may give two calls one id and a call's result may end after the next call reused it. A span with
-        no id, written before the proxy kept them, answers the first call alike."""
-        ours = [made for made in self._waiting if native_id is None or made.native_id == native_id]
-        answered = (next((made for made in ours if made.exact == exact), None)
-                    or next((made for made in ours if made.loose == loose), None)
-                    or (ours[0] if ours and native_id is not None else None))
-        if answered is None:
-            return None
-        self._waiting.remove(answered)
-        return answered.call_id
+    def _answers(self, index: Any, name: Any, arguments: Any) -> int | None:
+        """The place of the call a result answers: the one its span names, else, for a span written before the proxy
+        named it, the first call without a result with the same tool and arguments, else with the same command for
+        ``bash``; None when no call without a result made it."""
+        if (isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(self._made)
+                and index not in self._answered):
+            return index
+        exact, loose = _compared(name, arguments)
+        waiting = [n for n in range(len(self._made)) if n not in self._answered]
+        found = next((n for n in waiting if self._made[n].exact == exact), None)
+        return found if found is not None else next((n for n in waiting if self._made[n].loose == loose), None)
 
     def _claim(self, wanted: str) -> str:
         call_id, n = wanted, 1
@@ -181,6 +186,7 @@ class ProxyAtif(Adapter):
         log: list[dict[str, Any]] = []
         prompt: dict[str, Any] | None = None
         started = reply = None
+        recorded = 0  # how many calls the turn's model steps made
 
         def end_turn() -> None:
             if prompt is not None:
@@ -195,13 +201,17 @@ class ProxyAtif(Adapter):
                 end_turn()
                 prompt, started, reply = {"prompt": _text(step.get("message")), "system_prompt": None}, \
                     step.get("timestamp"), None
+                recorded = 0
                 continue
             if step.get("source") != "agent":
                 continue
             when = step.get("timestamp")
             reply, reply_at = _text(step.get("message")) or reply, when
             calls = [call for call in step.get("tool_calls") or () if isinstance(call, dict)]
+            places: dict[Any, int] = {}
             if step.get("llm_call_count") != 0:
+                places = {call.get("tool_call_id"): recorded + n for n, call in enumerate(calls)}
+                recorded += len(calls)
                 chat = _span("chat", "chat", when, when, completion={"content": [
                     *_reasoning(step), *([{"type": "text", "text": text}] if (text := _text(step.get("message")))
                                          else []),
@@ -228,6 +238,8 @@ class ProxyAtif(Adapter):
                 span = _span(call.get("function_name") or "", "execute_tool", when, when,
                              prompt={"input": call.get("arguments") or {}}, completion=completion, failed=failed)
                 span["attributes"][CALL_ID] = call.get("tool_call_id")
+                if (place := places.get(call.get("tool_call_id"))) is not None:
+                    span["attributes"][CALL_INDEX] = place
                 log.append(span)
         end_turn()
         return Native(log=log)
@@ -251,48 +263,52 @@ def _counts(attributes: dict[str, Any]) -> dict[str, int]:
 
 
 def _content(blocks: list[Any], turn: Any) -> list[Any]:
-    """An env tool's result as content: its text, each image or audio as a media file, anything else as its JSON."""
+    """An env tool's result as content: its text, each image, audio or embedded resource's bytes as a media file,
+    anything else as its JSON."""
     parts: list[Any] = []
     for block in blocks:
         kind = block.get("type") if isinstance(block, dict) else None
         if kind == "text" and isinstance(block.get("text"), str):
             parts.append(block["text"])
-        elif kind in _MEDIA_PARTS and (media := _decoded(block)) is not None:
-            parts.append(turn.media(*media))
+        elif (media := _media(block)) is not None:
+            data, media_type, name = media
+            parts.append(turn.media(data, media_type, name=name))
         else:
             parts.append(json.dumps(block, ensure_ascii=False, default=str))
     return parts or [""]
 
 
-def _decoded(block: dict[str, Any]) -> tuple[bytes, str] | None:
-    data, media_type = block.get("data"), block.get("mimeType")
-    if not isinstance(data, str) or not isinstance(media_type, str):
+def _media(block: Any) -> tuple[bytes, str, str | None] | None:
+    """A block's bytes, their type and the resource's URI: an image's or audio's, or an embedded resource's blob,
+    typed only when the resource says; None for any other block."""
+    kind = block.get("type") if isinstance(block, dict) else None
+    if kind in _MEDIA_PARTS:
+        data, media_type, name = block.get("data"), block.get("mimeType"), None
+    elif kind == "resource" and "blob" in (resource := _mapping(block.get("resource"))):
+        data, media_type, name = resource["blob"], resource.get("mimeType") or _UNTYPED, _string(resource.get("uri"))
+    else:
+        return None
+    if not isinstance(data, str) or not isinstance(media_type, str) or "/" not in media_type:
         return None
     try:
-        return base64.b64decode(data, validate=True), media_type
+        return base64.b64decode(data, validate=True), media_type, name
     except (binascii.Error, ValueError):
         return None
 
 
 def _reasoning(step: dict[str, Any]) -> list[dict[str, Any]]:
-    """A step's reasoning as the content blocks it was recorded from: each block's share of ``reasoning_content``
-    (joined by a blank line), with its signature or redacted data, as the profile keeps them."""
-    text = step.get("reasoning_content") if isinstance(step.get("reasoning_content"), str) else ""
-    blocks = _mapping(_mapping(step.get("extra")).get("agentenv")).get("reasoning")
-    if not isinstance(blocks, list):
-        return [{"type": "thinking", "thinking": text}] if text else []
-    out, at = [], 0
-    for block in blocks:
-        block = _mapping(block)
-        chars = block.get("chars") if is_token_count(block.get("chars")) else 0
+    """A step's reasoning as the content blocks it was recorded from, each with its text, its signature or its
+    redacted data as the profile keeps them; its text alone when the profile keeps none."""
+    if not (blocks := reasoning_blocks(step)):
+        text = step.get("reasoning_content")
+        return [{"type": "thinking", "thinking": text}] if isinstance(text, str) and text else []
+    out = []
+    for block, text in blocks:
         if block.get("visibility") == "redacted":
             out.append({"type": "redacted_thinking", **({"data": block["data"]} if _string(block.get("data")) else {})})
         else:
-            thinking = {"type": "thinking", "thinking": text[at:at + chars]}
-            if _string(block.get("signature")):
-                thinking["signature"] = block["signature"]
-            out.append(thinking)
-        at += chars + (2 if chars else 0)
+            out.append({"type": "thinking", "thinking": text,
+                        **({"signature": block["signature"]} if _string(block.get("signature")) else {})})
     return out
 
 

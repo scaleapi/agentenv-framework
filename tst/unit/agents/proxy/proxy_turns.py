@@ -1,9 +1,8 @@
 """Two turns of one conversation driven through the proxy in process, its env's tools answered in process, and the
-spans it records for them, each span's times replaced by its place so two recordings compare. The first turn's model
-calls are recorded: an Anthropic message with signed and redacted thinking, an env tool that returns a screenshot, and
-an OpenAI message as LiteLLM gives one, its two thinking blocks signed and a call without an id among two alike. The
-second turn records none. Run as a script to write the spans the installed proxy records:
-``python tst/unit/agents/proxy/proxy_turns.py OUT``."""
+spans it records for them, each span's times replaced by its place so what a judge reads of them is the same every run.
+The first turn's model calls are recorded: an Anthropic message with signed and redacted thinking, an env tool that
+returns a screenshot, and an OpenAI message as LiteLLM gives one, its two thinking blocks signed and a call without an
+id among two alike. The second turn records none."""
 from __future__ import annotations
 
 import base64
@@ -11,7 +10,6 @@ import contextlib
 import hashlib
 import json
 import struct
-import sys
 import tempfile
 import time
 import zlib
@@ -77,7 +75,7 @@ class _InProcess(ProxyAgent):
 
 
 def record() -> list[list[dict[str, Any]]]:
-    """Each turn's spans, as the installed proxy records them."""
+    """Each turn's spans, as the proxy records them."""
     skills = proxy.SKILLS_DIR
     with tempfile.TemporaryDirectory() as folder, contextlib.chdir(folder):
         proxy.SKILLS_DIR = Path(folder) / "skills"
@@ -152,7 +150,3 @@ def _reply(client: TestClient, task_id: str, text: str) -> None:
 def _placed(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{**span, "start_time": f"2026-01-01T00:{index:02d}:00Z", "end_time": f"2026-01-01T00:{index:02d}:30Z"}
             for index, span in enumerate(spans)]
-
-
-if __name__ == "__main__":
-    Path(sys.argv[1]).write_text(json.dumps(record(), indent=1) + "\n")

@@ -2268,15 +2268,16 @@ lifespan stops what runs when it shuts down. The proxy writes the turn's traject
 goes, readable live, as OTel GenAI spans in format `agentenv-proxy/v1`: `chat` for each
 recorded call, with the call's whole `Usage` as `agentenv.usage`; `execute_tool` for each
 action, naming the call it ran as `gen_ai.tool.call.id` (in a turn that records no call, the
-action's own id) and, when an env tool's result isn't all text, holding it whole as
+action's own id) and its place among the calls the turn's recorded calls made, from 0, as
+`agentenv.tool.call.index`, and, when an env tool's result isn't all text, holding it whole as
 `agentenv.tool.content`; and `chain` for the turn, each with an
 OTel status: `ERROR` for an action that failed, a command that exited nonzero or timed out,
 and a turn that ended in an error. Its card offers atif/1 beside them, which `ProxyAtif`
 (`agentenv_protocol.a2a_agent.proxy_atif`) writes: a recorded call is a step with its model,
 counts and thinking, each block's signature or data in the profile; an action is the result
-of its call, an image or audio as a media file; and an action no recorded call made is a step
-with no model call. Skills it is given
-are written to `~/skills/<name>/`, once each, and a turn names each one's folder.
+of its call, an image, audio or an embedded resource's bytes as a media file; and an action no
+recorded call made is a step with no model call. Skills it is given are written to
+`~/skills/<name>/`, once each, and a turn names each one's folder.
 `ProxyAgent(shell=False)` is a proxy for an agent that works in no sandbox: it offers no
 `bash` and keeps no skills. It holds the env servers' headers as any agent does, so run it
 with no credentials in its environment and expose it only to the control plane that drives

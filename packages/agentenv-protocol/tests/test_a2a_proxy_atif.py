@@ -1,7 +1,7 @@
 """The proxy's atif/1 copy: what it records of a model call a driver gives it (its thinking's signature and redacted
-data byte for byte, its whole usage, each call's id, carried by the action that runs the call) and of an env tool's
-result (whole, when any of it isn't text), and its adapter (``proxy_atif.ProxyAtif``), which reads those spans as
-ATIF and back."""
+data byte for byte, its whole usage, each call's id and place, carried by the action that runs the call) and of an env
+tool's result (whole, when any of it isn't text), and its adapter (``proxy_atif.ProxyAtif``), which reads those spans
+as ATIF and back."""
 from __future__ import annotations
 
 import base64
@@ -17,7 +17,7 @@ from test_a2a_proxy import TOKEN, _attrs, _bash, _done, _Items, _proxy, _registe
 from agentenv_protocol import tool
 from agentenv_protocol.a2a_agent import proxy
 from agentenv_protocol.a2a_agent.proxy import ProxyAgent
-from agentenv_protocol.a2a_agent.proxy_atif import CALL_ID, NATIVE_FORMAT, TOOL_CONTENT, USAGE, ProxyAtif
+from agentenv_protocol.a2a_agent.proxy_atif import CALL_ID, CALL_INDEX, NATIVE_FORMAT, TOOL_CONTENT, USAGE, ProxyAtif
 from agentenv_protocol.atif import FORMAT, Fed, RecordedTask, TurnContext, check_adapter, errors_in, validate
 
 SHOT = _png(4, 3)
@@ -132,7 +132,7 @@ def test_a_recorded_calls_whole_usage_is_kept_on_its_span(client):
     assert USAGE not in second["attributes"]
 
 
-def test_each_action_records_the_id_of_the_call_it_ran_even_when_two_calls_are_alike(client, env):
+def test_each_action_records_the_id_and_place_of_the_call_it_ran_even_when_two_calls_are_alike(client, env):
     _register(client, env[1])
     task_id = _send(client, "go")
     message = {"role": "assistant", "content": None, "tool_calls": [
@@ -149,6 +149,32 @@ def test_each_action_records_the_id_of_the_call_it_ran_even_when_two_calls_are_a
     minted = _attrs(chat, "gen_ai.completion")["content"][2]["id"]
     assert minted.startswith("call_") and len(minted) == len("call_") + 16
     assert [span["attributes"][CALL_ID] for span in actions] == ["c1", "c2", minted]
+    assert [span["attributes"][CALL_INDEX] for span in actions] == [0, 1, 2]
+
+
+def test_a_result_that_ends_after_the_next_call_reused_its_id_answers_its_own_call(client):
+    """Each call's place counts on across the turn's recorded calls."""
+    task_id = _send(client, "go")
+    first, second = ({"role": "assistant", "content": None,
+                      "tool_calls": [_openai_call("bash", {"command": command}, "call_0")]}
+                     for command in ("sleep 1; echo one", "echo two"))
+
+    assert _proxy(client, "record", task_id=task_id, message=first).status_code == 200
+    started = _proxy(client, "act", task_id=task_id, action_id="slow", action=_bash("sleep 1; echo one"))
+    assert started.status_code == 200 and not started.json()["done"]
+    assert _proxy(client, "record", task_id=task_id, message=second).status_code == 200
+    _done(client, task_id, "quick", _bash("echo two"))
+    while not _proxy(client, "result", action_id="slow").json()["done"]:
+        pass
+    _reply(client, task_id)
+
+    actions = [span for span in _trajectory(client, task_id) if span["attributes"]["gen_ai.operation.name"]
+               == "execute_tool"]
+    assert [(span["attributes"][CALL_ID], span["attributes"][CALL_INDEX]) for span in actions] == [
+        ("call_0", 1), ("call_0", 0)]
+    document = _atif(client, task_id)
+    assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
+        "call_0": "one\n", "call_0#2": "two\n"}
 
 
 def test_an_action_no_recorded_call_made_records_its_own_id(client):
@@ -157,7 +183,8 @@ def test_an_action_no_recorded_call_made_records_its_own_id(client):
     _done(client, task_id, "b7", _bash("true"))
     _reply(client, task_id)
 
-    assert _trajectory(client, task_id)[0]["attributes"][CALL_ID] == "b7"
+    [action, _] = _trajectory(client, task_id)
+    assert action["attributes"][CALL_ID] == "b7" and CALL_INDEX not in action["attributes"]
 
 
 def test_an_env_tools_result_is_kept_whole_on_its_span_only_when_some_of_it_isnt_text(client, env, shots):
@@ -252,11 +279,13 @@ def _chat(at: str, *content: dict[str, Any], **attributes: Any) -> dict[str, Any
 
 
 def _tool_span(at: str, name: str, arguments: dict[str, Any], output: str, call_id: str | None = None,
-               **completion: Any) -> dict[str, Any]:
+               index: int | None = None, **completion: Any) -> dict[str, Any]:
     attributes = {"gen_ai.operation.name": "execute_tool", "gen_ai.prompt": json.dumps({"input": arguments}),
                   "gen_ai.completion": json.dumps({"output": output, **completion})}
     if call_id is not None:
         attributes[CALL_ID] = call_id
+    if index is not None:
+        attributes[CALL_INDEX] = index
     return {"name": name, "start_time": at, "end_time": at, "status": {"status_code": "OK"}, "attributes": attributes}
 
 
@@ -264,19 +293,23 @@ def _use(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     return {"type": "tool_use", "id": call_id, "name": name, "input": arguments}
 
 
-def _converted(*spans: dict[str, Any]) -> dict[str, Any]:
+def _run(*spans: dict[str, Any]):
     result = check_adapter(ProxyAtif, [RecordedTask(context=_context(), records=[Fed(span) for span in spans],
                                                     final=["Done."], ended_at="2026-01-01T00:01:00Z")])
     result.raise_for_errors()
-    return result.document
+    return result
+
+
+def _converted(*spans: dict[str, Any]) -> dict[str, Any]:
+    return _run(*spans).document
 
 
 def test_a_call_id_a_model_used_twice_is_numbered_and_each_result_answers_its_own(client):
     document = _converted(
         _chat("2026-01-01T00:00:01Z", _use("call_1", "add_item", {"item": "a"})),
-        _tool_span("2026-01-01T00:00:02Z", "add_item", {"item": "a"}, "1", "call_1"),
+        _tool_span("2026-01-01T00:00:02Z", "add_item", {"item": "a"}, "1", "call_1", 0),
         _chat("2026-01-01T00:00:03Z", _use("call_1", "add_item", {"item": "b"})),
-        _tool_span("2026-01-01T00:00:04Z", "add_item", {"item": "b"}, "2", "call_1"))
+        _tool_span("2026-01-01T00:00:04Z", "add_item", {"item": "b"}, "2", "call_1", 1))
 
     first, second, _ = _agent_steps(document)
     assert [call["tool_call_id"] for step in (first, second) for call in step["tool_calls"]] == ["call_1", "call_1#2"]
@@ -284,43 +317,29 @@ def test_a_call_id_a_model_used_twice_is_numbered_and_each_result_answers_its_ow
         "call_1": "1", "call_1#2": "2"}
 
 
-def test_two_calls_a_model_gave_one_id_are_each_answered_by_their_own_result_whichever_ends_first(client):
+def test_a_result_answers_the_call_its_span_places_even_among_equal_calls_under_one_id(client):
     document = _converted(
         _chat("2026-01-01T00:00:01Z", _use("call_0", "add_item", {"item": "a"}),
-              _use("call_0", "add_item", {"item": "b"})),
-        _tool_span("2026-01-01T00:00:02Z", "add_item", {"item": "b"}, "B", "call_0"),
-        _tool_span("2026-01-01T00:00:03Z", "add_item", {"item": "a"}, "A", "call_0"))
+              _use("call_0", "add_item", {"item": "a"})),
+        _tool_span("2026-01-01T00:00:02Z", "add_item", {"item": "a"}, "second", "call_0", 1),
+        _tool_span("2026-01-01T00:00:03Z", "add_item", {"item": "a"}, "first", "call_0", 0))
 
     assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
-        "call_0": "A", "call_0#2": "B"}
+        "call_0": "first", "call_0#2": "second"}
     assert len(_agent_steps(document)) == 2
 
 
-def test_a_result_that_ends_after_the_next_call_reused_its_id_answers_its_own_call(client):
+def test_a_result_placing_a_call_that_has_one_finds_a_call_alike_rather_than_failing_the_copy(client):
     document = _converted(
-        _chat("2026-01-01T00:00:01Z", _use("call_0", "bash", {"command": "sleep 5"})),
-        _chat("2026-01-01T00:00:02Z", _use("call_0", "bash", {"command": "echo hi"})),
-        _tool_span("2026-01-01T00:00:03Z", "bash", {"command": "echo hi"}, "hi", "call_0", exit_code=0),
-        _tool_span("2026-01-01T00:00:06Z", "bash", {"command": "sleep 5"}, "", "call_0", exit_code=0))
+        _chat("2026-01-01T00:00:01Z", _use("x", "add_item", {"item": "a"}), _use("y", "add_item", {"item": "a"})),
+        _tool_span("2026-01-01T00:00:02Z", "add_item", {"item": "a"}, "unplaced"),
+        _tool_span("2026-01-01T00:00:03Z", "add_item", {"item": "a"}, "placed", index=0))
 
     assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
-        "call_0": "", "call_0#2": "hi"}
-    assert len(_agent_steps(document)) == 3
+        "x": "unplaced", "y": "placed"}
 
 
-def test_an_envs_own_bash_calls_under_one_id_are_told_apart_by_all_their_arguments(client):
-    """Only the proxy's own shell records a command alone."""
-    document = _converted(
-        _chat("2026-01-01T00:00:01Z", _use("call_0", "bash", {"command": "ls", "cwd": "/a"}),
-              _use("call_0", "bash", {"command": "ls", "cwd": "/b"})),
-        _tool_span("2026-01-01T00:00:02Z", "bash", {"command": "ls", "cwd": "/b"}, "b.txt", "call_0"),
-        _tool_span("2026-01-01T00:00:03Z", "bash", {"command": "ls", "cwd": "/a"}, "a.txt", "call_0"))
-
-    assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
-        "call_0": "a.txt", "call_0#2": "b.txt"}
-
-
-def test_a_span_recorded_before_the_proxy_kept_call_ids_answers_the_first_call_alike(client):
+def test_a_span_recorded_before_the_proxy_placed_its_calls_answers_the_first_call_alike(client):
     """A bash call by its command alone, since the proxy's own bash span records nothing else."""
     document = _converted(
         _chat("2026-01-01T00:00:01Z", _use("x", "add_item", {"item": "a"}), _use("y", "add_item", {"item": "a"}),
@@ -332,6 +351,42 @@ def test_a_span_recorded_before_the_proxy_kept_call_ids_answers_the_first_call_a
     assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
         "z": "", "x": "1", "y": "2"}
     assert len(_agent_steps(document)) == 2
+
+
+def test_a_span_recorded_before_the_proxy_placed_its_calls_finds_an_envs_own_bash_call_by_all_its_arguments(client):
+    """Only the proxy's own shell records a command alone."""
+    document = _converted(
+        _chat("2026-01-01T00:00:01Z", _use("x", "bash", {"command": "ls", "cwd": "/a"}),
+              _use("y", "bash", {"command": "ls", "cwd": "/b"})),
+        _tool_span("2026-01-01T00:00:02Z", "bash", {"command": "ls", "cwd": "/b"}, "b.txt"),
+        _tool_span("2026-01-01T00:00:03Z", "bash", {"command": "ls", "cwd": "/a"}, "a.txt"))
+
+    assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
+        "x": "a.txt", "y": "b.txt"}
+
+
+def test_a_resources_bytes_are_a_media_file_and_a_block_whose_bytes_cant_be_typed_stays_as_written(client):
+    """A resource's blob typed as it says, else as bytes alone; its text, a link, or an image with no media type, as
+    its JSON."""
+    pdf = b"%PDF-1.4 a page"
+    content = [{"type": "resource", "resource": {"uri": "file:///r.pdf", "mimeType": "application/pdf",
+                                                 "blob": base64.b64encode(pdf).decode()}},
+               {"type": "resource", "resource": {"uri": "file:///r.bin", "blob": base64.b64encode(b"raw").decode()}},
+               {"type": "resource", "resource": {"uri": "file:///r.png", "mimeType": "image/png",
+                                                 "blob": base64.b64encode(SHOT).decode()}},
+               {"type": "resource", "resource": {"uri": "file:///r.txt", "text": "notes"}},
+               {"type": "resource_link", "uri": "file:///r.md", "name": "r.md"},
+               {"type": "image", "data": base64.b64encode(SHOT).decode(), "mimeType": "png"}]
+    span = _tool_span("2026-01-01T00:00:02Z", "read", {}, "", "r", 0)
+    span["attributes"][TOOL_CONTENT] = json.dumps(content)
+
+    run = _run(_chat("2026-01-01T00:00:01Z", _use("r", "read", {})), span)
+
+    pdf_note, raw_note, image, text, link, unnamed = _results(run.document)["r"]["content"]
+    assert [part["type"] for part in (pdf_note, raw_note, image)] == ["text", "text", "image"]
+    assert sorted(run.media.values()) == sorted([pdf, b"raw", SHOT])
+    assert [json.loads(part["text"]) for part in (text, link, unnamed)] == content[3:]
+    assert base64.b64encode(pdf).decode() not in json.dumps(run.document)
 
 
 @pytest.mark.parametrize(("usage", "metrics"), [
@@ -368,8 +423,8 @@ def test_from_atif_gives_back_the_spans_a_replay_sends_the_provider_signatures_a
         _chat("2026-01-01T00:00:01Z", *SIGNED_BLOCKS, {"type": "text", "text": "Looking."},
               _use("toolu_1", "shot", {}), **{"gen_ai.request.model": "claude-x", "gen_ai.usage.input_tokens": 50,
                                                "gen_ai.usage.output_tokens": 5}),
-        {**_tool_span("2026-01-01T00:00:02Z", "shot", {}, "The page.", "toolu_1"),
-         "attributes": {**_tool_span("2026-01-01T00:00:02Z", "shot", {}, "The page.", "toolu_1")["attributes"],
+        {**_tool_span("2026-01-01T00:00:02Z", "shot", {}, "The page.", "toolu_1", 0),
+         "attributes": {**_tool_span("2026-01-01T00:00:02Z", "shot", {}, "The page.", "toolu_1", 0)["attributes"],
                         TOOL_CONTENT: json.dumps([{"type": "text", "text": "The page."}, shot])}},
         _chat("2026-01-01T00:00:03Z", {"type": "text", "text": "Done."})]
     document = _converted(*recorded)
@@ -382,7 +437,7 @@ def test_from_atif_gives_back_the_spans_a_replay_sends_the_provider_signatures_a
     assert (chat["attributes"]["gen_ai.request.model"], chat["attributes"]["gen_ai.usage.input_tokens"]) == (
         "claude-x", 50)
     [result] = [span for span in spans if span["attributes"]["gen_ai.operation.name"] == "execute_tool"]
-    assert (result["name"], result["attributes"][CALL_ID]) == ("shot", "toolu_1")
+    assert (result["name"], result["attributes"][CALL_ID], result["attributes"][CALL_INDEX]) == ("shot", "toolu_1", 0)
     assert [span["attributes"]["gen_ai.operation.name"] for span in spans] == ["chat", "execute_tool", "chat", "chain"]
     assert json.loads(spans[-1]["attributes"]["gen_ai.prompt"])["prompt"] == "go"
 

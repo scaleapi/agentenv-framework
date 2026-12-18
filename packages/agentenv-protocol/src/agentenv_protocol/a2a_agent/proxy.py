@@ -59,7 +59,7 @@ from .extensions import (
     extension,
 )
 from .framework import AgentEnvAgent, AgentIdentity, a2a_agent
-from .proxy_atif import CALL_ID, NATIVE_FORMAT, TOOL_CONTENT, USAGE, ProxyAtif, canonical_arguments
+from .proxy_atif import CALL_ID, CALL_INDEX, NATIVE_FORMAT, TOOL_CONTENT, USAGE, ProxyAtif, canonical_arguments
 from .tasks.v1 import (
     SERVICE_LEVEL_FIELDS, TOKEN_COUNTS, AgentConfig, ModelUsage, TaskRequest, TaskResult, TextPart, TrajectoryLog,
     Usage, agreed_service_level, ttl_sum,
@@ -74,7 +74,6 @@ OUTPUT_GRACE_SECONDS = 1.0  # how long a done command's output may still arrive,
 EXIT_POLL_SECONDS = 0.05
 TOOL_TIMEOUT_SECONDS = 600
 SKILLS_DIR = Path.home() / "skills"
-TRAJECTORY_FORMAT = NATIVE_FORMAT
 BASH = "bash"
 BASH_TOOL = ProxyTool(
     name=BASH,
@@ -97,11 +96,13 @@ class ProxyConfig(AgentConfig):
 @dataclass(frozen=True)
 class _Pending:
     """A call the last recorded model call made, not yet run: its tool, its arguments as ``_call`` compares them,
-    and its id, which the action that runs it records."""
+    its id, and its place among the calls the turn's recorded model calls made, which the action that runs it
+    records."""
 
     name: str
     arguments: str
     call_id: str
+    index: int
 
 
 @dataclass
@@ -125,6 +126,7 @@ class _Turn:
     listing: asyncio.Lock = field(default_factory=asyncio.Lock)
     recorded: bool = False
     pending: list[_Pending] = field(default_factory=list)
+    made: int = 0  # how many calls the turn's recorded model calls made
     last_event: str = field(default_factory=lambda: _now())
     model: str | None = None
     # Each recorded model call's model, as it named it, and usage, its input counting the cache.
@@ -146,7 +148,7 @@ IDENTITY = AgentIdentity(
     description="An agent played from outside AgentEnv: a driver answers its turns.",
     version="1.0.0",
 )
-EXTENSIONS = (MCP_CONFIG_V1, enable(TRAJECTORY_V1, live=True, native=TRAJECTORY_FORMAT, atif=ProxyAtif), PROXY_V1)
+EXTENSIONS = (MCP_CONFIG_V1, enable(TRAJECTORY_V1, live=True, native=NATIVE_FORMAT, atif=ProxyAtif), PROXY_V1)
 
 
 @a2a_agent(identity=IDENTITY, config=ProxyConfig, extensions=EXTENSIONS, lifespan=stopping_actions)
@@ -234,7 +236,7 @@ class ProxyAgent(AgentEnvAgent):
         action = request.action
         if isinstance(action, ProxyBashAction) and not self._shell:
             raise HTTPException(status_code=409, detail="this proxy works in no sandbox, so it runs no commands")
-        call_id = request.action_id
+        call_id, index = request.action_id, None
         if turn.recorded:
             name, arguments = (_call(action.name, action.arguments) if isinstance(action, ProxyToolAction)
                                else _call(BASH, {"command": action.command}, own_shell=True))
@@ -243,8 +245,8 @@ class ProxyAgent(AgentEnvAgent):
                 raise HTTPException(status_code=409, detail=f"the last recorded model call didn't make this call to "
                                                             f"{name!r}")
             turn.pending.remove(made)
-            call_id = made.call_id
-        task = asyncio.create_task(self._perform(turn, action, call_id))
+            call_id, index = made.call_id, made.index
+        task = asyncio.create_task(self._perform(turn, action, call_id, index))
         turn.actions[request.action_id] = task
         self._actions[request.action_id] = (turn, task)
         return await self._state(request.action_id, task)
@@ -264,8 +266,10 @@ class ProxyAgent(AgentEnvAgent):
         turn = self._open_turn(request.token, request.task_id)
         if turn.pending:
             raise HTTPException(status_code=409, detail=_unrun(turn))
-        turn.pending = [_Pending(*_call(name, arguments, own_shell=offered[name].server is None), call_id)
-                        for call_id, name, arguments in calls if name in offered]
+        turn.pending = [
+            _Pending(*_call(name, arguments, own_shell=offered[name].server is None), call_id, turn.made + n)
+            for n, (call_id, name, arguments) in enumerate(calls) if name in offered]
+        turn.made += len(calls)
         turn.recorded = True
         turn.model = request.model or turn.model
         span = _span("chat", "chat", turn.last_event, turn.model, completion={"content": content})
@@ -359,10 +363,10 @@ class ProxyAgent(AgentEnvAgent):
                 turn.sessions[server] = session
             return turn.sessions[server]
 
-    async def _perform(self, turn: _Turn, action: ProxyToolAction | ProxyBashAction,
-                       call_id: str) -> ProxyBashResult | ProxyToolResult:
-        """Run the action and record it as the result of call ``call_id``: the recorded model call's that made it, or
-        the action's own id when no recorded call did."""
+    async def _perform(self, turn: _Turn, action: ProxyToolAction | ProxyBashAction, call_id: str,
+                       index: int | None) -> ProxyBashResult | ProxyToolResult:
+        """Run the action and record it as the result of call ``call_id``, the ``index``-th the turn's recorded model
+        calls made, or of the action's own id when no recorded call made it."""
         started = _now()
         if isinstance(action, ProxyBashAction):
             name, arguments = BASH, {"command": action.command}
@@ -373,6 +377,8 @@ class ProxyAgent(AgentEnvAgent):
         span = _span(name, "execute_tool", started, None, prompt={"input": arguments}, completion=completion,
                      failed=failed)
         span["attributes"][CALL_ID] = call_id
+        if index is not None:
+            span["attributes"][CALL_INDEX] = index
         if isinstance(result, ProxyToolResult) and any(block.get("type") != "text" for block in result.content):
             span["attributes"][TOOL_CONTENT] = json.dumps(result.content, default=str)
         turn.trajectory.append(span)
