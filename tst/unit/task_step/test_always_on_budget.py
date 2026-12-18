@@ -70,8 +70,26 @@ def test_a_budget_whose_closing_can_t_fit_the_job_is_refused():
 
 
 def test_a_wake_whose_worst_case_leaves_no_room_for_a_run_is_refused():
-    with pytest.raises(ValueError, match="no run fits the hub's 8 h job"):
+    with pytest.raises(ValueError, match="no run fits the 8 h job"):
         _step(timeout_seconds=4 * 3600)
+
+
+@pytest.mark.parametrize("timeout,hours", [(600, 7), (3600, 7)])
+def test_a_runner_with_a_longer_job_keeps_the_whole_default_budget(monkeypatch, timeout, hours):
+    monkeypatch.setenv(ao.JOB_LIMIT_ENV_VAR, str(24 * 3600))
+    step = _step(timeout_seconds=timeout)
+    assert step.job_limit_seconds() == 24 * 3600
+    assert step.effective_time_budget() == hours * 3600
+    assert _step(timeout_seconds=4 * 3600, time_budget_seconds=9 * 3600).effective_time_budget() == 9 * 3600
+    with pytest.raises(ValueError, match="inside the 24 h job"):
+        _step(time_budget_seconds=23 * 3600)
+
+
+@pytest.mark.parametrize("raw", ["soon", "0", "-5", "600"])
+def test_a_job_limit_that_is_not_a_time_above_the_headroom_is_refused(monkeypatch, raw):
+    monkeypatch.setenv(ao.JOB_LIMIT_ENV_VAR, raw)
+    with pytest.raises(ValueError, match="AGENT_ENV_ALWAYS_ON_JOB_LIMIT_SECONDS"):
+        _step()
 
 
 def test_the_budget_survives_a_round_trip():
@@ -153,7 +171,7 @@ async def test_a_contact_whose_limit_leaves_no_room_for_a_run_is_refused_when_th
     rig = Rig(monkeypatch, tmp_path)
     await rig.arm()
     _ask_live_oak(rig, rig.contact("liveoak", seconds=0, reply=_estimate, timeout_seconds=2 * 3600))
-    with pytest.raises(ValueError, match="no run fits the hub's 8 h job"):
+    with pytest.raises(ValueError, match="no run fits the 8 h job"):
         await rig.run(rig.step())
     assert rig.sent == []  # before the agent's first wake
 

@@ -49,6 +49,7 @@ metadata under its ``agent_name``. The ``always_on`` step names it with ``user_s
 - A real-time budget keeps the run inside the hub's 8-hour job (``effective_time_budget`` gives the rule): once one
   more wake might end past ``time_budget_seconds`` (7 h, lowered to fit the task's own timeouts), the agent gets its
   closing wake, with the step's wrap-up line and the last-turn notice, and the run ends with end reason time_budget.
+  A runner with no such job (a local run) names its own limit in ``AGENT_ENV_ALWAYS_ON_JOB_LIMIT_SECONDS``.
 - End reasons: end_time, user_done (one sitting), max_wakes, time_budget, finished_nothing_pending or stuck (nothing
   can wake the agent, with nothing pending or with something still pending), agent_turn_failed, agent_turn_timeout,
   agent_turn_infra_error, user_sim_error, user_sim_invalid, step_error. With no end_time, a world that only repeats ends the run too (``IDLE_JUMPS_MAX``, in the
@@ -209,6 +210,7 @@ CHECK_MIN_INTERVAL = "PT1H"  # the closest gap assistants with scheduled tasks a
 EMPTY_REPLIES = frozenset({"(The assistant's reply was empty.)"})  # a harness's stand-in for an empty final reply
 # The hub runs a step as one job of at most this long, retrying one that runs over; the step keeps this much of it spare.
 JOB_LIMIT_SECONDS = 8 * 3600
+JOB_LIMIT_ENV_VAR = "AGENT_ENV_ALWAYS_ON_JOB_LIMIT_SECONDS"
 JOB_HEADROOM_SECONDS = 600
 DEFAULT_TIME_BUDGET_SECONDS = 7 * 3600
 # The time limit of a contact (a trigger's executor) is the one it was registered with, read from each env's triggers
@@ -411,11 +413,27 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
         wake = turn * (2 if self.nudge else 1) + settle + GATEWAY_ALLOWANCE_SECONDS
         return settle + wake + self.read_cap_seconds() + GATEWAY_ALLOWANCE_SECONDS
 
+    @staticmethod
+    def job_limit_seconds() -> float:
+        """How long the runner gives the step: the hub's 8 h (``JOB_LIMIT_SECONDS``), or what ``JOB_LIMIT_ENV_VAR``
+        says where the step runs under no such job (a local run), so a long wake limit doesn't close the run early."""
+        raw = os.environ.get(JOB_LIMIT_ENV_VAR, "").strip()
+        if not raw:
+            return float(JOB_LIMIT_SECONDS)
+        try:
+            limit = float(raw)
+        except ValueError:
+            limit = 0.0
+        if not limit > JOB_HEADROOM_SECONDS:
+            raise ValueError(f"always_on: {JOB_LIMIT_ENV_VAR}={raw!r} must be a number of seconds above "
+                             f"{JOB_HEADROOM_SECONDS}")
+        return limit
+
     def effective_time_budget(self, contact_seconds: float = CONTACT_TIMEOUT_DEFAULT_SECONDS) -> float:
         """The real time after which the run closes: ``time_budget_seconds``, else 7 h, lowered so the closing still
         fits the hub's job. The rule:
 
-        The hub runs a step as one job of at most 8 h (``JOB_LIMIT_SECONDS``) and retries one that runs over, which
+        The hub runs a step as one job of at most 8 h (``job_limit_seconds``) and retries one that runs over, which
         would start the step again against a world whose clock has already moved. So the step never starts a wake or a
         read that might end past the budget: once the time spent plus one wake's worst case
         (``wake_reserve_seconds``) reaches it, it gives the agent its closing wake instead (whatever is due, the
@@ -427,17 +445,18 @@ class AlwaysOnTaskStep(PromptAgentTaskStep):
         ``contact_seconds`` is the longest contact time limit: the gateway's default when the task loads, the
         contacts' own once the run has read them (``_configure_contacts``), which checks the budget again."""
         reserve = self.wake_reserve_seconds(contact_seconds)
-        room = JOB_LIMIT_SECONDS - JOB_HEADROOM_SECONDS - reserve
+        limit = self.job_limit_seconds()
+        room = limit - JOB_HEADROOM_SECONDS - reserve
         if room <= reserve:
             raise ValueError(f"always_on: one wake can take up to {reserve:.0f}s (wake_reserve_seconds: a settle, the "
-                             f"agent's turn and nudge, a settle and a read), so no run fits the hub's "
-                             f"{JOB_LIMIT_SECONDS // 3600} h job; lower timeout_seconds or user_timeout_seconds")
+                             f"agent's turn and nudge, a settle and a read), so no run fits the "
+                             f"{limit / 3600:g} h job; lower timeout_seconds or user_timeout_seconds")
         if self.time_budget_seconds is None:
             return min(DEFAULT_TIME_BUDGET_SECONDS, room)
         if not 0 < self.time_budget_seconds <= room:
             raise ValueError(f"always_on: time_budget_seconds={self.time_budget_seconds:.0f} can't fit: with one wake's "
                              f"worst case ({reserve:.0f}s) after it, the run must close within {room:.0f}s to end "
-                             f"inside the hub's {JOB_LIMIT_SECONDS // 3600} h job")
+                             f"inside the {limit / 3600:g} h job")
         return self.time_budget_seconds
 
     def to_dict(self) -> dict:
@@ -2181,7 +2200,8 @@ class _Run:
                               "rules_via": "system_prompt" if self.rules_in_system_prompt else "first_wake",
                               "scheduled_checks": self.checks, "contacts": self.contacts,
                               "time_budget_seconds": self.time_budget,
-                              "wake_reserve_seconds": step.wake_reserve_seconds(self.contact_seconds)}
+                              "wake_reserve_seconds": step.wake_reserve_seconds(self.contact_seconds),
+                              "job_limit_seconds": step.job_limit_seconds()}
         if step.continue_after_wake_limit:
             # Each wake whose turn ended at its time or tool-call limit, and the wake that told the agent so (none
             # when it was the run's last).
