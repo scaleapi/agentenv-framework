@@ -27,7 +27,7 @@ from agent_env.task.teardown import (
     tear_down,
 )
 from agent_env.task_step.context import TaskStepContext
-from agent_env.a2a_agent.clock import retire_followers
+from agent_env.a2a_agent.clock import retire_followers, retire_server_followers
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,7 @@ class TeardownSandboxesTaskStep(TaskStep):
         doomed = {sandbox.sandbox_id for sandbox in sandboxes}
         await retire_followers(context, [*self.agent_names, *(a.agent_name for a in context.deployed_agents
                                                               if a.sandbox_id in doomed)])
+        await retire_server_followers(context, [env.env_id for env in envs])
         report = await tear_down(context, sandboxes, envs, timeout=TERMINATE_TIMEOUT_SECONDS)
         for sandbox, why in report.failed:
             logger.warning(f"teardown_sandboxes: {sandbox.sandbox_id}: {why}"[:300])
