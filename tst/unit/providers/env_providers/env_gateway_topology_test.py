@@ -89,12 +89,40 @@ def test_a_gateway_fronts_a_multi_env_with_the_topology_it_declares():
     assert env_gateway_provider._gateway_topology(server("shell")).segments is None
 
 
-def test_a_deploy_in_containers_refuses_a_topology_it_cant_keep():
+def test_a_deploy_in_containers_refuses_segments_before_it_acquires_state(monkeypatch):
+    env = MultiEnv(id="dev-world", version=1, mcp_server_envs=[_server("shell"), _server("github")], topology=ISOLATED)
+    acquired = MagicMock()
+    monkeypatch.setattr("agent_env.providers.env_state.acquire_state_for_deploy", acquired)
     containers_only = mock_provider(SUPPORTED_SANDBOX_MODES=("container",), PRIVATE_NETWORK=True)
+    assert EnvironmentGatewayProvider.sandbox_problem(containers_only, websites=False) is None
+    assert "doesn't support the segments" in EnvironmentGatewayProvider.sandbox_problem(
+        containers_only, websites=False, segments=True)
     with pytest.raises(ValueError, match="doesn't support the segments the env's topology sets"):
+        asyncio.run(EnvironmentGatewayProvider().deploy(env, containers_only))
+    acquired.assert_not_called()
+
+
+def test_a_state_store_that_takes_no_networks_cant_place_its_containers_in_segments():
+    class OldStore(LocalPostgresStateProvider):
+        def render_compose_containers(self, environment_names, *, instance, host_port=None, host_ips=None):
+            return []
+
+    assert env_gateway_provider._store_segment_problem(LocalPostgresStateProvider()) is None
+    assert "OldStore takes no networks in render_compose_containers" in env_gateway_provider._store_segment_problem(OldStore())
+
+
+def test_a_deploy_refuses_segments_on_such_a_store_before_it_creates_a_vm(monkeypatch):
+    class OldStore(LocalPostgresStateProvider):
+        def render_compose_containers(self, environment_names, *, instance, host_port=None, host_ips=None):
+            return []
+
+    monkeypatch.setattr("agent_env.providers.env_state.build_state_provider", lambda state_type: OldStore())
+    vm = mock_provider()
+    with pytest.raises(ValueError, match="OldStore takes no networks in render_compose_containers"):
         asyncio.run(EnvironmentGatewayProvider()._deploy_gateway(
-            containers_only, state_instance=None, mcp_servers=[MCPServerConfig(image="mcp-shell", environment_name="shell")],
+            vm, state_instance=MagicMock(state_type="old"), mcp_servers=[MCPServerConfig(image="mcp-shell", environment_name="shell")],
             mcp_server_images=[], topology=ISOLATED))
+    vm.create_vm.assert_not_called()
 
 
 def _server(name):
