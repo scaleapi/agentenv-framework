@@ -32,10 +32,20 @@ def refused(error: BaseException | None) -> bool:
     return isinstance(error, ApiException) and error.status is not None and (error.status < 500 or error.status == 503)
 
 
+def applied(request: Any, status: str = "enforced") -> SimpleNamespace:
+    """The network policy boat reports for a sandbox a create asked ``request`` of: open unless it names one."""
+    asked = getattr(request, "network", None)
+    if asked is None:
+        return SimpleNamespace(mode="open", allow=[], status="none", pending_reason=None)
+    return SimpleNamespace(mode=asked.mode, allow=list(asked.allow or []), status=status,
+                           pending_reason="host" if status == "pending" else None)
+
+
 @dataclass
 class FakeBoatApi:
     """Sandboxes, hosted ports and commands kept in memory. ``create_errors`` are raised by the next creates in turn;
-    with ``create_gate`` set, a create waits for it after setting ``create_entered``."""
+    with ``create_gate`` set, a create waits for it after setting ``create_entered``. A sandbox goes through
+    ``states``, one per read, and its host enforces its network policy once they are spent."""
 
     states: list[str] = field(default_factory=lambda: ["ready"])
     create_errors: list[BaseException] = field(default_factory=list)
@@ -72,7 +82,7 @@ class FakeBoatApi:
             raise error
         # Any other failure stands for an answer lost after boat made the sandbox.
         sandbox_id = f"bx_{next(self._ids)}"
-        self.sandboxes_by_id[sandbox_id] = SimpleNamespace(id=sandbox_id, state="provisioned",
+        self.sandboxes_by_id[sandbox_id] = SimpleNamespace(id=sandbox_id, state="provisioned", request=request,
                                                           labels=dict(request.labels or {}), states=list(self.states))
         if error is not None:
             raise error
@@ -89,7 +99,9 @@ class FakeBoatApi:
         raw = self.sandboxes_by_id[sandbox_id]
         if raw.states:
             raw.state = raw.states.pop(0)
-        return SimpleNamespace(sandbox=SimpleNamespace(id=sandbox_id, state=raw.state, labels=dict(raw.labels)))
+        network = applied(raw.request, "pending" if raw.states else "enforced")
+        return SimpleNamespace(sandbox=SimpleNamespace(id=sandbox_id, state=raw.state, labels=dict(raw.labels),
+                                                       network=network))
 
     def delete_sandbox(self, x_ascii_confirm_delete: str, sandbox_id: str) -> SimpleNamespace:
         assert x_ascii_confirm_delete == sandbox_id

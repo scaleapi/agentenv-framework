@@ -14,18 +14,21 @@ import httpx
 import pytest
 import urllib3
 
+from agent_env.providers.sandbox_providers import sandbox as base_module
 from agent_env.providers.sandbox_providers.boat import lifecycle
 from agent_env.providers.sandbox_providers.boat import sandbox as sandbox_module
 from agent_env.providers.sandbox_providers.boat.sandbox import UNKNOWN_EXIT_CODE, BoatSandbox
-from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
+from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
 
 from tst.unit.providers.sandbox_providers.boat_fakes import FakeBoatApi, FakeCommands, api_error
 
 RETRY = lifecycle.Retry(attempts=1, base_delay=0, max_delay=0, delete_attempts=1, delete_delay=0, cancel_wait=1)
+ALLOWLIST = NetworkMode.ALLOWLIST
 
 
-def sandbox(commands: FakeCommands, api: FakeBoatApi | None = None) -> BoatSandbox:
-    return BoatSandbox(api or FakeBoatApi(), "bx_1", tunnel_urls={}, network_policy=NetworkPolicy(), retry=RETRY,
+def sandbox(commands: FakeCommands, api: FakeBoatApi | None = None,
+            policy: NetworkPolicy | None = NetworkPolicy()) -> BoatSandbox:
+    return BoatSandbox(api or FakeBoatApi(), "bx_1", tunnel_urls={}, network_policy=policy, retry=RETRY,
                        run_command=commands)
 
 
@@ -195,3 +198,65 @@ async def test_an_object_the_store_cannot_sign_streams_through_an_upload_url(rec
     store = SimpleNamespace(open=lambda url: io.BytesIO(payload))
     await sandbox(moved(payload))._write_unsigned_object(store, "file:///images/env.tar.gz", "/opt/images/env.tar.gz")
     assert list(received.values()) == [payload]
+
+
+def stores(monkeypatch, signed: dict[str, str | None], payload: bytes) -> None:
+    """Every object is ``payload`` in one store, which signs each object URL as ``signed`` says."""
+    store = SimpleNamespace(signed_get_url=signed.get, open=lambda url: io.BytesIO(payload))
+    config = SimpleNamespace(get_object_store_at=lambda url: store)
+    for module in (sandbox_module, base_module):
+        monkeypatch.setattr(module, "get_config", lambda: config)
+
+
+SIGNED = "https://bucket.s3.amazonaws.com/obj?sig"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("policy", "signed", "curled"), [
+    (NetworkPolicy(), SIGNED, True),
+    (NetworkPolicy(mode=ALLOWLIST, allow_hosts=("bucket.s3.amazonaws.com",)), SIGNED, True),
+    (NetworkPolicy(mode=ALLOWLIST, allow_hosts=("*.amazonaws.com",)), SIGNED, True),
+    (NetworkPolicy(mode=ALLOWLIST, allow_cidrs=("8.8.8.0/24",)), "https://8.8.8.8/obj?sig", True),
+    (NetworkPolicy(mode=ALLOWLIST, allow_hosts=("pypi.org",)), SIGNED, False),
+    (NetworkPolicy(mode=ALLOWLIST), SIGNED, False),
+    (None, SIGNED, False),
+    (NetworkPolicy(), None, False),
+])
+async def test_an_object_is_downloaded_only_when_the_policy_admits_its_signed_url(monkeypatch, received, policy, signed,
+                                                                                  curled):
+    payload = os.urandom(1000)
+    stores(monkeypatch, {"s3://b/obj": signed}, payload)
+    api, commands = FakeBoatApi(), moved(payload)
+    await sandbox(commands, api, policy).load_object_file("s3://b/obj", "/opt/obj")
+    curls = [argv[-1] for argv in commands.commands if argv[-1].startswith("curl ")]
+    if curled:
+        assert len(curls) == 1 and signed in curls[0] and curls[0].endswith("-o /opt/obj")
+        assert api.uploads == [] and received == {}
+    else:
+        assert curls == [] and len(api.uploads) == 1 and list(received.values()) == [payload]
+
+
+@pytest.mark.asyncio
+async def test_each_image_tarball_takes_the_route_the_policy_leaves_it(monkeypatch, received):
+    payload = os.urandom(1000)
+    stores(monkeypatch, {"s3://b/open.tar.gz": "https://open.example.com/open?sig",
+                         "s3://b/shut.tar.gz": "https://shut.example.com/shut?sig",
+                         "file:///images/unsigned.tar.gz": None}, payload)
+    artifacts = [SimpleNamespace(image_name=f"{name}:1", tar_gz_object_url=url)
+                 for name, url in (("open", "s3://b/open.tar.gz"), ("shut", "s3://b/shut.tar.gz"),
+                                   ("unsigned", "file:///images/unsigned.tar.gz"))]
+    sha = hashlib.sha256(payload).hexdigest()
+
+    def handler(argv: list[str]) -> tuple[int, str, str]:
+        if argv == ["sudo", "docker", "images"]:
+            return (0, "open 1\nshut 1\nunsigned 1\n", "")
+        return (0, f"{sha}  moved\n" if "sha256sum" in argv[-1] else "", "")
+
+    api, commands = FakeBoatApi(), FakeCommands(handler=handler)
+    policy = NetworkPolicy(mode=ALLOWLIST, allow_hosts=("open.example.com",))
+    await sandbox(commands, api, policy)._load_tarballs(artifacts)
+    (load,) = [argv[-1] for argv in commands.commands if "docker load" in argv[-1]]
+    # The image the policy admits is downloaded by the sandbox; the other two reach it through upload URLs.
+    assert load.count("curl ") == 1 and "https://open.example.com/open?sig" in load
+    assert load.count("docker load") == 3 and "shut.example.com" not in " ".join(map(str, commands.commands))
+    assert len(api.uploads) == 2 and list(received.values()) == [payload, payload]

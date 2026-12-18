@@ -2,8 +2,9 @@
 
 Every sandbox is a boat.dev sandbox, an Ubuntu machine with Docker, created with none of the boat account's secrets
 (``noEnv``) and no snapshots, since agent-env never resumes one; boat stops it at agent-env's ``timeout``. Exposed ports
-are hosted on public HTTPS URLs, recorded in the sandbox's labels so a provider built fresh reconnects to them. boat has
-no egress controls, so a policy that restricts egress is refused.
+are hosted on public HTTPS URLs, recorded in the sandbox's labels so a provider built fresh reconnects to them. An
+egress allowlist is the sandbox's boat network policy, set by the create and enforced on its host before the sandbox
+runs anything. With ``snapshot`` configured, every sandbox starts from that saved snapshot's disk.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from boat_sdk.exceptions import ApiException
 from boat_sdk.models import CreateSandboxRequest, HostPortRequest
 
 from agent_env.attribution import PIPELINE_STEP_KEY, RUN_ID_KEY, Attribution
-from agent_env.providers.sandbox_providers.boat import lifecycle
+from agent_env.providers.sandbox_providers.boat import lifecycle, network
 from agent_env.providers.sandbox_providers.boat.config import (
     Settings,
     parse_settings,
@@ -30,12 +31,11 @@ from agent_env.providers.sandbox_providers.boat.config import (
     sandbox_type,
 )
 from agent_env.providers.sandbox_providers.boat.sandbox import BoatSandbox, RunCommand
-from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
+from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, NetworkPolicyUnsupportedError
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SandboxNotFoundError,
     SandboxProvider,
     apply_default_attribution,
-    refuse_unenforceable_policy,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,7 +65,8 @@ class BoatSandboxProvider(SandboxProvider):
     WEBSOCKETS = True
     _CREATE_ATTEMPTS = 6
     _RETRY_BASE_DELAY = 2.0
-    _RETRY_MAX_DELAY = 60.0
+    # The longest wait boat names for a refusal that clears by itself: a minute's start limit, a machine that failed.
+    _RETRY_MAX_DELAY = 120.0
     _DELETE_ATTEMPTS = 4
     _DELETE_DELAY = 1.0
     _CANCEL_WAIT = 120.0
@@ -105,10 +106,21 @@ class BoatSandboxProvider(SandboxProvider):
         if pool is not None:
             await lifecycle.call(pool.clear)
 
-    def _handle(self, sandbox_id: str, tunnel_urls: Mapping[int, str]) -> BoatSandbox:
-        # boat applies no egress policy, so every sandbox's is unrestricted.
-        return BoatSandbox(self._api, sandbox_id, tunnel_urls=tunnel_urls, network_policy=NetworkPolicy(),
-                           retry=self._retry, run_command=self._run_command)
+    @classmethod
+    def effective_network_policy(cls, policy: NetworkPolicy | None) -> NetworkPolicy:
+        """Every platform's hosts, as on the base, and always boat's own, where a sandbox's hosted ports answer."""
+        return super().effective_network_policy(policy).with_hosts(cls.EGRESS_HOSTS)
+
+    @classmethod
+    def supports_network_policy(cls, policy: NetworkPolicy) -> bool:
+        """Allow-all, or an allowlist of at most 100 domains, ``*.`` wildcards and public addresses or ranges."""
+        return network.policy_problem(policy) is None
+
+    def _handle(self, sandbox_id: str, tunnel_urls: Mapping[int, str], applied: Any) -> BoatSandbox:
+        """A sandbox whose policy is the one boat reports for it, ``applied``."""
+        return BoatSandbox(self._api, sandbox_id, tunnel_urls=tunnel_urls,
+                           network_policy=network.policy_from_sandbox(applied), retry=self._retry,
+                           run_command=self._run_command)
 
     async def _host(self, sandbox_id: str, port: int) -> str:
         """The public URL of ``port``; hosting a hosted port again answers its URL."""
@@ -127,18 +139,32 @@ class BoatSandboxProvider(SandboxProvider):
                 urls[port] = await self._host(sandbox_id, port)
         return urls
 
-    async def _wait_ready(self, sandbox_id: str) -> None:
-        """Poll until the sandbox accepts commands, within ``_READY_TIMEOUT``."""
+    async def _wait_ready(self, sandbox_id: str) -> Any:
+        """Poll until the sandbox accepts commands and its host enforces its network policy, within
+        ``_READY_TIMEOUT``; the policy boat reports for it."""
         deadline = asyncio.get_running_loop().time() + self._READY_TIMEOUT
         while True:
-            state = (await lifecycle.call(self._api.get, sandbox_id)).sandbox.state
-            if state in _READY_STATES:
-                return
+            raw = (await lifecycle.call(self._api.get, sandbox_id)).sandbox
+            state, applied = raw.state, raw.network
+            if state in _READY_STATES and network.enforced(applied):
+                return applied
             if state in _FAILED_STATES:
                 raise RuntimeError(f"boat sandbox {sandbox_id} went to state {state!r} while it started")
             if asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError(f"boat sandbox {sandbox_id} was not ready after {self._READY_TIMEOUT}s ({state!r})")
             await asyncio.sleep(self._READY_POLL_INTERVAL)
+
+    async def _create(self, request: CreateSandboxRequest, token: str, policy: NetworkPolicy) -> Any:
+        """Create the sandbox. A policy boat refuses, with nothing made, is one this provider cannot enforce, so a
+        fallback chain moves on."""
+        try:
+            return await lifecycle.create(self._api, request, token, self._retry)
+        except ApiException as exc:
+            if request.network is None or lifecycle.error_code(exc) not in network.REFUSALS:
+                raise
+            raise NetworkPolicyUnsupportedError(
+                f"boat refused the network policy {policy.to_dict()}: {lifecycle.error_message(exc)}"
+            ) from exc
 
     async def create_vm(
         self,
@@ -153,13 +179,20 @@ class BoatSandboxProvider(SandboxProvider):
         setup_for_gateway: bool = True,
         attribution: Attribution | None = None,
         network_policy: NetworkPolicy | None = None,
+        env: dict[str, str] | None = None,
     ) -> BoatSandbox:
-        """Create a sandbox of the smallest type that covers the request; ``timeout`` is when boat stops it."""
-        refuse_unenforceable_policy(self, network_policy)
+        """Create a sandbox of the smallest type that covers the request; ``timeout`` is when boat stops it. A VM's
+        ``image`` is a disk image, which boat does not boot: a sandbox starts boat's Ubuntu image or the configured
+        ``snapshot``, and runs a Docker image through ``create_container``."""
         if image is not None:
-            raise ValueError("the boat provider boots boat's Ubuntu image; image overrides are unsupported")
+            raise ValueError("boat sandboxes boot boat's Ubuntu image or the configured snapshot, not a disk image; "
+                             "run a Docker image with a container-mode sandbox instead")
+        del env  # variables for a disk image's guest
         if boot_mode is not None:
             logger.warning("Ignoring boot_mode=%s: boat sandboxes have no boot modes", boot_mode)
+        policy = self.effective_network_policy(network_policy)
+        if problem := network.policy_problem(policy):
+            raise NetworkPolicyUnsupportedError(f"boat cannot enforce the network policy: {problem}")
         size = sandbox_type(cpu=cpu, memory_mb=memory, disk_gb=disk_size_gb)
         ports = list(dict.fromkeys(exposed_ports or []))
         defaults = apply_default_attribution(dict(attribution or {}))
@@ -173,12 +206,17 @@ class BoatSandboxProvider(SandboxProvider):
             no_env=True,
             snapshots=False,
             hosted_ports=[{"port": port, "public": True} for port in ports] or None,
+            network=network.policy_request(policy),
+            var_from=self._settings.snapshot,
         )
-        created = await lifecycle.create(self._api, request, token, self._retry)
+        created = await self._create(request, token, policy)
         sandbox_id = created.sandbox.id
         try:
-            await self._wait_ready(sandbox_id)
-            sandbox = self._handle(sandbox_id, await self._hosted_urls(sandbox_id, ports, created.hosted_ports))
+            applied = await self._wait_ready(sandbox_id)
+            sandbox = self._handle(sandbox_id, await self._hosted_urls(sandbox_id, ports, created.hosted_ports),
+                                   applied)
+            if policy.restricts_egress and not sandbox.network_policy.restricts_egress:
+                raise RuntimeError(f"boat sandbox {sandbox_id} started without the network policy asked for it")
             logger.info(
                 "boat sandbox started: sandbox_id=%s type=%s ports=%s attribution=%s",
                 sandbox_id,
@@ -227,7 +265,8 @@ class BoatSandboxProvider(SandboxProvider):
         )
 
     async def get_sandbox(self, sandbox_id: str) -> BoatSandbox:
-        """Reconnect, restoring the ports and URLs the sandbox's labels record; it changes nothing."""
+        """Reconnect, restoring the ports and URLs the sandbox's labels record and the network policy boat reports; it
+        changes nothing."""
         try:
             raw = (await lifecycle.call(self._api.get, sandbox_id)).sandbox
         except ApiException as exc:
@@ -237,7 +276,8 @@ class BoatSandboxProvider(SandboxProvider):
         if raw.state in _GONE_STATES:
             raise SandboxNotFoundError(f"boat sandbox {sandbox_id!r} is stopped, and without snapshots its disk is gone")
         ports = ports_from_labels(raw.labels)
-        return self._handle(sandbox_id, {port: await self._host(sandbox_id, port) for port in ports})
+        urls = {port: await self._host(sandbox_id, port) for port in ports}
+        return self._handle(sandbox_id, urls, raw.network)
 
     async def terminate_sandbox(self, sandbox_id: str) -> None:
         """Delete by id, with nothing read first; a sandbox already gone is done."""

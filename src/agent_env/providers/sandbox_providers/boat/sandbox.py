@@ -3,7 +3,8 @@
 boat sandboxes boot Ubuntu with Docker and Compose running, as the user ``user``, who has passwordless sudo, so the
 ``sudo`` agent-env prefixes is kept. Every command runs detached and is followed to its end: a detached command has no
 time limit and its output stream reconnects without a gap, where a synchronous one stops at 600 s. Hosted ports reach
-the sandbox through boat's tunnel, so the sandbox opens no firewall ports.
+the sandbox through boat's tunnel, so the sandbox opens no firewall ports. boat enforces the network policy outside the
+sandbox, so one policy covers ``dockerd`` and every container; commands and uploads reach the sandbox whatever it is.
 """
 
 from __future__ import annotations
@@ -17,14 +18,17 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from typing import IO, TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import httpx
 from boat_sdk import run_command
 from boat_sdk.exceptions import ApiException
 from boat_sdk.models import FileUrlRequest
 
+from agent_env.config import get_config
 from agent_env.providers.sandbox_providers.boat import lifecycle
-from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, VmSandbox
+from agent_env.providers.sandbox_providers.boat.network import allows_host
+from agent_env.providers.sandbox_providers.sandbox import CURL_RETRY_FLAGS, NetworkPolicy, VmSandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_VM
 
 if TYPE_CHECKING:
@@ -194,6 +198,28 @@ class BoatSandbox(VmSandbox):
     async def setup_vm_for_gateway(self, exposed_ports: list[int] | None = None) -> None:
         """Wait for Docker and Compose; hosted ports need no firewall rule."""
         await self.wait_for_vm()
+
+    def _can_download(self, url: str | None) -> bool:
+        """Whether the sandbox can fetch ``url`` itself; an unknown policy counts as no."""
+        if url is None or self.network_policy is None:
+            return False
+        host = urlparse(url).hostname
+        return host is not None and allows_host(self.network_policy, host)
+
+    async def _download_object_to_vm(self, object_url: str, vm_path: str) -> None:
+        """Curl a signed URL the network policy admits; send anything else through an upload URL, which needs no
+        egress."""
+        object_store = get_config().get_object_store_at(object_url)
+        signed = await asyncio.to_thread(object_store.signed_get_url, object_url)
+        if self._can_download(signed):
+            await self.exec_script(f"curl -fsSL {CURL_RETRY_FLAGS} {shlex.quote(signed)} -o {shlex.quote(vm_path)}")
+            return
+        await self._write_unsigned_object(object_store, object_url, vm_path)
+
+    async def _load_tarballs(self, artifacts: list) -> None:
+        """Load image tarballs, uploading those the sandbox's network policy can't download."""
+        signed_urls = await self._signed_image_urls(artifacts)
+        await self._load_docker_images(artifacts, [url if self._can_download(url) else None for url in signed_urls])
 
     async def _write_bytes_to_vm_path(self, data: bytes, vm_path: str) -> None:
         """Bytes one exec carries go as base64 in it; more go through an upload URL."""
