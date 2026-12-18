@@ -60,6 +60,7 @@ from agent_env.store.image_store.oci_registry_credentials import image_reference
 from agent_env.providers.sandbox_providers.images import identities, note_compose_images
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
 from agent_env.env.registry import get_env_registry
+from agent_env.utils.paths import validate_file_name
 from agent_env.attribution import Attribution
 
 
@@ -662,6 +663,8 @@ class MultiEnv(Env):
         if metadata_artifacts:
             if self._sandbox is None:
                 raise RuntimeError("Environment not deployed - call deploy() first")
+            for file_artifact in metadata_artifacts.values():
+                validate_file_name(file_artifact.filename)
             dest_dir = f"/tmp/metadata-{uuid.uuid4().hex[:8]}"
             if self._sandbox.mode != SANDBOX_MODE_CONTAINER:
                 await self._sandbox.exec_script(f"mkdir -p {dest_dir}")
@@ -894,12 +897,16 @@ class MultiEnv(Env):
         if not isinstance(db_image, DockerImageArtifact):
             raise RuntimeError(f"Snapshot artifact {snapshot.db_image_artifact_id} is not a DockerImageArtifact")
         logger.info(f"Loading snapshot image {db_image.image_name} into sandbox...")
-        await self._sandbox.load_docker_images([db_image])
+        if layout.is_slot:
+            db_image_ref = (await self._sandbox.load_slot_images([db_image]))[db_image.image_name]
+        else:
+            await self._sandbox.load_docker_images([db_image])
+            db_image_ref = db_image.image_name
 
         logger.info("Pointing docker-compose.yml's servicedb at the snapshot image...")
         # The write adds back the newline cat returns, so the file doesn't grow a blank line each reload.
         deployed = (await self._sandbox.exec_script(f"cat {layout.compose_file}")).removesuffix("\n")
-        compose = snapshot_compose(deployed, db_image.image_name, compose_file=layout.compose_file)
+        compose = snapshot_compose(deployed, db_image_ref, compose_file=layout.compose_file)
         gw = EnvironmentGatewayProvider()
         gw._sandbox = self._sandbox
         gw._stack_layout = layout
@@ -1137,7 +1144,8 @@ def _record_grant(deployed: Optional[DeployedEnv]):
     name it shares with another keeps from the record (``_hand_record_to_child_envs``), whose calls go to the gateway."""
     if deployed is None:
         return protocol_v1.authorized({})
-    return protocol_v1.authorized({url: deployed.control_headers for url in (deployed.environment_url, gateway_url_of(deployed))})
+    return protocol_v1.authorized({**{url: deployed.control_headers for url in (deployed.environment_url, gateway_url_of(deployed))},
+                                   **deployed.control_grants})
 
 
 def _hand_record_to_child_envs(env: MultiEnv, deployed: DeployedEnv) -> None:

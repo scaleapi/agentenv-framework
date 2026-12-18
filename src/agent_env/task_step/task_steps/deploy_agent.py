@@ -522,7 +522,8 @@ class DeployAgentTaskStep(TaskStep):
                 card_name = None
                 role_headers = {AGENT_ENV_ROLE_HEADER: self.role} if self.role else None
             if mcp_ext:
-                body = _mcp_add_body(mcp_ext, url, sandbox_request_headers_for_url(url), card_name, role_headers)
+                door = deployed_env.door_headers_for(deployed_env.mcp_url or "") if deployed_env is not None else {}
+                body = _mcp_add_body(mcp_ext, url, {**sandbox_request_headers_for_url(url), **door}, card_name, role_headers)
                 if AGENT_ENV_ROLE_TOKEN_HEADER in (role_headers or {}) and AGENT_ENV_ROLE_TOKEN_HEADER not in body.get("headers", {}):
                     # Before the first request to the agent, as for a role that cannot reach the env.
                     raise RuntimeError(

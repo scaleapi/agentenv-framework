@@ -10,6 +10,7 @@ import io
 import logging
 import os
 import posixpath
+import re
 import shlex
 import stat
 import tempfile
@@ -66,6 +67,72 @@ _RUN_FAILED = ("returned a non-zero code", "did not complete successfully")
 # since a published image it can't pull it builds from its build context instead, which takes about a minute.
 _RATE_LIMITED = ("toomanyrequests", "429 too many requests")
 _RATE_LIMIT_WAITS_SECONDS = (10, 30)
+
+# The repository of the tag each image a slot of a shared box runs takes on the box: a name of its own per image, which
+# nothing a slot supplies can name, so no slot's image can take the tag another slot's or the platform's compose runs.
+_SLOT_IMAGE_REPOSITORY = "agentenv-slot-image"
+_PULLED_DIGEST = re.compile(r"^Digest: (sha256:[0-9a-f]{64})$", re.MULTILINE)
+# A docker-save tarball on stdin, written to stdout with its one image's RepoTags replaced by argv[1] and the other files
+# that can name images, the legacy repositories file and the OCI layout (index.json and oci-layout), dropped, so docker
+# load tags it with that tag alone. Docker's containerd image store refuses an oci-layout file without its index.json.
+# A tarball listing other than one image, or writing a member through a link, which could put another manifest.json
+# where docker load reads it, is refused.
+_RETAG_IMAGE_TARBALL = r"""
+import io, json, posixpath, sys, tarfile
+tag = sys.argv[1]
+source = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
+target = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
+links, manifests = set(), 0
+for member in source:
+    name = posixpath.normpath("/" + member.name).lstrip("/")
+    parts = name.split("/")
+    if any("/".join(parts[:i]) in links for i in range(1, len(parts))):
+        sys.exit(f"{member.name} is written through a link")
+    if member.issym() or member.islnk():
+        links.add(name)
+    if name in ("repositories", "index.json", "oci-layout"):
+        continue
+    if name == "manifest.json":
+        if not member.isreg():
+            sys.exit("manifest.json is not a regular file")
+        images = json.load(source.extractfile(member))
+        if not (isinstance(images, list) and len(images) == 1 and isinstance(images[0], dict)):
+            sys.exit("manifest.json must list exactly one image")
+        images[0]["RepoTags"] = [tag]
+        data = json.dumps(images).encode()
+        member.size = len(data)
+        target.addfile(member, io.BytesIO(data))
+        manifests += 1
+        continue
+    target.addfile(member, source.extractfile(member) if member.isreg() else None)
+if not manifests:
+    sys.exit("the tarball has no manifest.json")
+target.close()
+"""
+
+_DOCKER_CP = r"""
+set -euo pipefail
+src=$1 dst=$2 remove_source=$3
+container=${dst%%:*} path=${dst#*:}
+runtime=$(docker inspect -f '{{.HostConfig.Runtime}}' "$container" 2>/dev/null || true)
+if [[ $dst == /* || $runtime != runsc ]]; then
+  docker cp "$src" "$dst"
+elif [[ $src == */. ]]; then
+  docker exec -u 0 "$container" mkdir -p "$path"
+  tar -C "${src%/.}" -cf - . | docker exec -i -u 0 "$container" tar -xof - -C "$path"
+else
+  stage=$(mktemp -d)
+  trap 'rm -rf "$stage"' EXIT
+  if docker exec -u 0 "$container" test -d "$path"; then
+    name=$(basename -- "$src") into=$path
+  else
+    name=$(basename -- "$path") into=$(dirname -- "$path")
+  fi
+  ln "$src" "$stage/$name" 2>/dev/null || cp -a "$src" "$stage/$name"
+  tar -C "$stage" -cf - "./$name" | docker exec -i -u 0 "$container" tar -xof - -C "$into"
+fi
+if [[ $remove_source == 1 ]]; then rm -f "$src"; fi
+"""
 
 # A VM file is read off its host one range per exec, whose base64 every provider's exec returns in one response. A
 # provider serves each exec a fraction of its bandwidth, so many ranges are in flight.
@@ -208,7 +275,12 @@ class Sandbox(ABC):
     @property
     def walls_verified(self) -> bool:
         """Whether the framework itself set up and tested the walls between slots on this sandbox, so stacks of
-        different runs may share it. False for every sandbox today: nothing sets up those walls yet."""
+        different runs may share it. False here; only a Modal VM shared box whose walls passed their self-test says so."""
+        return False
+
+    async def is_shared_box(self) -> bool:
+        """Whether this sandbox is a shared box, a VM whose host the slots of several runs share. False here; a Modal
+        sandbox reads its tags, and raises when it can't."""
         return False
 
     def url_from_sandbox(self, url: str) -> str:
@@ -387,6 +459,53 @@ class VmSandbox(Sandbox):
         if published := [artifact for artifact in artifacts if artifact.image_digest]:
             await self._pull_or_build(published)
 
+    async def load_slot_images(self, artifacts: list) -> dict[str, str]:
+        """Put each image a slot of a shared box runs on the box, as ``load_docker_images`` does, and return each
+        ``image_name``'s tag: a new one under ``_SLOT_IMAGE_REPOSITORY``, given to it alone. A tar.gz loads under that
+        tag only, never the names its manifest lists; a pulled image is tagged from its digest. Registry logins go to a
+        Docker config of this load's own, removed with it, so no other slot pulls with them. An image the box would
+        build is refused, since a build's RUN commands needn't run under gVisor or inside the walls."""
+        if not artifacts:
+            return {}
+        if problems := self.load_problems(artifacts):
+            raise RuntimeError(f"Can't load images: {'; '.join(problems)}")
+        if built := [artifact.image_name for artifact in artifacts
+                     if artifact.context_only or artifact.rebuilt_for(self.platform)]:
+            raise RuntimeError(f"Can't build {', '.join(built)} on shared box {self.sandbox_id}: a build's RUN commands "
+                               "may run outside gVisor and the walls between slots, so a slot runs only images it can "
+                               "load or pull")
+        sources: dict[str, tuple] = {}
+        for artifact in artifacts:
+            source = (artifact.tar_gz_object_url, artifact.pinned_name)
+            if sources.setdefault(artifact.image_name, source) != source:
+                raise RuntimeError(f"Two images to load on shared box {self.sandbox_id} are both named "
+                                   f"{artifact.image_name}")
+        unique = {artifact.image_name: artifact for artifact in artifacts}
+        tags = {name: f"{_SLOT_IMAGE_REPOSITORY}/{uuid.uuid4().hex}:latest" for name in unique}
+        async with self.secret_dir() as docker_config:
+            docker = f"docker --config {shlex.quote(docker_config)}"
+            registry = [artifact for artifact in unique.values() if not artifact.tar_gz_object_url]
+            await self._log_in([artifact.pinned_name for artifact in registry], docker_config=docker_config)
+            await asyncio.gather(
+                *(self._load_slot_tarball(artifact, tags[name]) for name, artifact in unique.items()
+                  if artifact.tar_gz_object_url),
+                *(_pull_slot_image(self, artifact, docker, tags[artifact.image_name]) for artifact in registry),
+            )
+        return tags
+
+    async def _load_slot_tarball(self, artifact, tag: str) -> None:
+        """Load ``artifact``'s tar.gz under ``tag`` alone (``_RETAG_IMAGE_TARBALL``)."""
+        tmp_tar = f"/tmp/_slot_image_{uuid.uuid4().hex}.tar.gz"
+        try:
+            await self._download_object_to_vm(artifact.tar_gz_object_url, tmp_tar)
+            await self.exec_script(f"set -o pipefail; gunzip -c {shlex.quote(tmp_tar)} | python3 -c "
+                                   f"{shlex.quote(_RETAG_IMAGE_TARBALL)} {shlex.quote(tag)} | docker load")
+        finally:
+            await self._remove_vm_temp_file(tmp_tar)
+        exit_code, _, stderr = await self.exec_with_output("sudo", "docker", "image", "inspect", tag)
+        if exit_code != 0:
+            raise RuntimeError(f"{artifact.image_name}'s tarball loaded no image tagged {tag}: {stderr.strip()}")
+
     async def _pull_or_build(self, artifacts: list) -> None:
         """``pull_published`` each image, and build each it couldn't pull from its build context."""
         if not (unpulled := await self.pull_published(artifacts)):
@@ -493,11 +612,12 @@ class VmSandbox(Sandbox):
             await asyncio.gather(*pulls, return_exceptions=True)
             raise
 
-    async def _log_in(self, refs: list[str], *, tolerate: bool = False) -> dict[str, str]:
+    async def _log_in(self, refs: list[str], *, tolerate: bool = False,
+                      docker_config: str | None = None) -> dict[str, str]:
         """``docker login`` to each registry of ``refs`` the image store holds credentials for, once per registry,
         since minting a login can be a network round trip; a registry it holds none for, a public one, is left alone.
         With ``tolerate``, each registry whose login failed is returned with why rather than raised, for a caller that
-        has another way to its images."""
+        has another way to its images. The logins go to ``docker_config`` when given, else Docker's own config."""
         store = get_config().get_image_store()
         one_per_registry = {registry_host_from_ref(ref): ref for ref in reversed(refs)}
         refused = {}
@@ -505,7 +625,7 @@ class VmSandbox(Sandbox):
             try:
                 auth = await asyncio.to_thread(store.auth, ref)
                 if auth is not None:
-                    await self.docker_login(auth)
+                    await self.docker_login(auth, docker_config=docker_config)
             except Exception as e:
                 if not tolerate:
                     raise
@@ -596,9 +716,16 @@ class VmSandbox(Sandbox):
     async def docker_cp(self, source: str, destination: str, *, remove_source: bool = False) -> None:
         """``docker cp source destination``, one side ``container:path``. The paths go as arguments, not
         script text, so a sandbox that maps its paths (the local one maps /app) maps only the host side.
-        ``remove_source`` deletes the copied host file in the same exec."""
-        script = 'docker cp "$1" "$2"' + (' && rm -f "$1"' if remove_source else "")
-        exit_code, stdout, stderr = await self.exec_with_output("sudo", "bash", "-c", script, "docker-cp", source, destination)
+        ``remove_source`` deletes the copied host file in the same exec.
+
+        Into a container that runs under gVisor (``runsc``, as on a shared box), the files go as a tar stream through
+        ``docker exec``, extracted by the container's own ``tar`` and owned by root as ``docker cp`` leaves them:
+        gVisor never sees a file ``docker cp`` writes into a running container. As ``docker cp`` does, a file whose
+        destination is a directory there goes into it under its own name, and a ``dir/.`` source's contents go into
+        its destination."""
+        exit_code, stdout, stderr = await self.exec_with_output(
+            "sudo", "bash", "-c", _DOCKER_CP, "docker-cp", source, destination, "1" if remove_source else "0"
+        )
         if exit_code != 0:
             raise RuntimeError(
                 f"docker cp {source} {destination} failed (exit {exit_code}):\nstdout: {stdout[-1500:]}\nstderr: {stderr[-1500:]}"
@@ -674,12 +801,14 @@ class VmSandbox(Sandbox):
             await self.exec_script(f"mkdir -p {shlex.quote(parent)}")
         await self._write_bytes_to_vm_path(data, vm_path)
 
-    async def docker_login(self, auth: RegistryAuth) -> None:
-        """Sign the VM host's Docker in to ``auth``'s registry, the password read from a secret file."""
+    async def docker_login(self, auth: RegistryAuth, *, docker_config: str | None = None) -> None:
+        """Sign the VM host's Docker in to ``auth``'s registry, the password read from a secret file, the login kept in
+        ``docker_config`` when given."""
+        config = f"--config {shlex.quote(docker_config)} " if docker_config else ""
         async with self.secret_dir() as secrets:
             await self.write_secret_file(auth.password.encode(), f"{secrets}/password")
             await self.exec_script(
-                f"docker login --username {shlex.quote(auth.username)} --password-stdin {shlex.quote(auth.registry)} "
+                f"docker {config}login --username {shlex.quote(auth.username)} --password-stdin {shlex.quote(auth.registry)} "
                 f"< {shlex.quote(f'{secrets}/password')}"
             )
 
@@ -731,18 +860,18 @@ def port_bindings(host_ips: Iterable[str], host_port: int, container_port: int) 
     return [f"{ip}:{host_port}:{container_port}" for ip in host_ips] or [f"{host_port}:{container_port}"]
 
 
-async def _once_more(sandbox: VmSandbox, script: str, what: str, *, unless: tuple[str, ...] = ()) -> None:
+async def _once_more(sandbox: VmSandbox, script: str, what: str, *, unless: tuple[str, ...] = ()) -> str:
     """Run ``script``, and again after ``_REGISTRY_RETRY_SECONDS`` if it fails with an error containing none of
-    ``unless``."""
+    ``unless``; return its output."""
     try:
-        await sandbox.exec_script(script)
+        return await sandbox.exec_script(script)
     except RuntimeError as e:
         if any(marker in str(e) for marker in unless):
             raise
         logger.warning("%s on %s failed; trying once more in %ss: %s", what, sandbox.sandbox_id,
                        _REGISTRY_RETRY_SECONDS, _last_output_line(str(e)))
         await asyncio.sleep(_REGISTRY_RETRY_SECONDS)
-        await sandbox.exec_script(script)
+        return await sandbox.exec_script(script)
 
 
 def _last_output_line(error: str) -> str:
@@ -751,13 +880,13 @@ def _last_output_line(error: str) -> str:
     return next((line for line in lines if line), "")
 
 
-async def _pull_published(sandbox: VmSandbox, artifact) -> None:
-    """``docker pull`` ``artifact``'s image by its digest and tag it with its ``image_name``. A registry that
-    rate-limits the VM is asked again after each of ``_RATE_LIMIT_WAITS_SECONDS``."""
+async def _pull_published(sandbox: VmSandbox, artifact, *, docker: str = "docker", tag: str | None = None) -> None:
+    """``docker pull`` ``artifact``'s image by its digest and tag it with ``tag``, by default its ``image_name``. A
+    registry that rate-limits the VM is asked again after each of ``_RATE_LIMIT_WAITS_SECONDS``."""
     pinned = artifact.pinned_name
     for wait in (*_RATE_LIMIT_WAITS_SECONDS, None):
         try:
-            await _once_more(sandbox, f"docker pull {shlex.quote(pinned)}", f"Pulling {pinned}",
+            await _once_more(sandbox, f"{docker} pull {shlex.quote(pinned)}", f"Pulling {pinned}",
                              unless=("no matching manifest",))
             break
         except RuntimeError as e:
@@ -766,22 +895,35 @@ async def _pull_published(sandbox: VmSandbox, artifact) -> None:
             logger.warning("%s rate-limited the pull of %s on %s; trying again in %ss", registry_host_from_ref(pinned),
                            pinned, sandbox.sandbox_id, wait)
             await asyncio.sleep(wait)
-    await sandbox.exec_script(f"docker tag {shlex.quote(pinned)} {shlex.quote(artifact.image_name)}")
+    await sandbox.exec_script(f"{docker} tag {shlex.quote(pinned)} {shlex.quote(tag or artifact.image_name)}")
 
 
-async def _pull(sandbox: VmSandbox, image_name: str) -> None:
-    """``docker pull image_name``, once more if it fails. An image built for linux/amd64 only has nothing for an
-    arm64 host (an Apple Silicon Mac running the local provider), so that pull falls back to the amd64 image, which
-    the host's Docker runs emulated."""
+async def _pull_slot_image(sandbox: VmSandbox, artifact, docker: str, tag: str) -> None:
+    """Pull ``artifact``'s image with ``docker`` and tag it ``tag`` from its digest, never from a tag another slot's
+    load could have moved meanwhile: the digest it records or its name pins, or, for one with neither, the one the pull
+    reports."""
+    if artifact.image_digest or "@" in artifact.image_name:
+        await _pull_published(sandbox, artifact, docker=docker, tag=tag)
+        return
+    output = await _pull(sandbox, artifact.image_name, docker=docker)
+    if not (digest := _PULLED_DIGEST.search(output)):
+        raise RuntimeError(f"Pulling {artifact.image_name} reported no digest to tag it from: {output[-500:]}")
+    await sandbox.exec_script(f"{docker} tag {shlex.quote(f'{artifact.image_name}@{digest[1]}')} {shlex.quote(tag)}")
+
+
+async def _pull(sandbox: VmSandbox, image_name: str, *, docker: str = "docker") -> str:
+    """``docker pull image_name``, once more if it fails, and its output. An image built for linux/amd64 only has
+    nothing for an arm64 host (an Apple Silicon Mac running the local provider), so that pull falls back to the amd64
+    image, which the host's Docker runs emulated."""
     try:
-        await _once_more(sandbox, f"docker pull {shlex.quote(image_name)}", f"Pulling {image_name}",
-                         unless=("no matching manifest",))
+        return await _once_more(sandbox, f"{docker} pull {shlex.quote(image_name)}", f"Pulling {image_name}",
+                                unless=("no matching manifest",))
     except RuntimeError as e:
         if "no matching manifest" not in str(e):
             raise
         logger.warning("%s has no image for this host's platform; pulling linux/amd64, which runs emulated", image_name)
-        await _once_more(sandbox, f"docker pull --platform linux/amd64 {shlex.quote(image_name)}",
-                         f"Pulling {image_name} for linux/amd64")
+        return await _once_more(sandbox, f"{docker} pull --platform linux/amd64 {shlex.quote(image_name)}",
+                                f"Pulling {image_name} for linux/amd64")
 
 
 def into_container(container: str | None) -> dict[str, str]:
