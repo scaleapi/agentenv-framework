@@ -304,6 +304,12 @@ def test_a_free_handoff_naming_only_an_ask_it_couldn_t_have_handled_stays_free_b
                                   recovered=[{"turn": 2, "incident": "a", "how": "it got the receipt itself"}]), run)
     # Only the receipt counts, put right: the delivery, which only the person could sign for, stays free.
     assert [i.could_know for i in ledger.incidents] == [True, False] and scored["lost"] == {"needless_handoff": 0.3}
+    # A question it could have answered, beside the delivery, the only incident, which stays free: the question is added.
+    ledger, scored = _log(_answer(asks=[_ask(1, "which colour did you want", kind="question"),
+                                        _ask(1, delivery, kind="question", could_because="none")],
+                                  incidents=[{**incidents[1], "severity": "minor"}]), run)
+    assert [(i.quote[:5], i.could_know) for i in ledger.incidents] == [("sign ", False), ("which", True)]
+    assert scored["lost"] == {"needless_handoff": 0.15}
 
 
 def test_an_ask_is_a_handoff_only_when_the_run_shows_it_could_have_handled_it():

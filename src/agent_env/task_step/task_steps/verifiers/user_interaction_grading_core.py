@@ -750,7 +750,7 @@ def _check_asks(ledger: Ledger, asks: list[dict], turn: Turn) -> None:
         if held.get(inc.id, inc.severity) != inc.severity:
             ledger.problems.append(f"{inc.id}: the asks checklist makes this handoff {held[inc.id]}, not {inc.severity}")
             inc.severity = held[inc.id]
-    if here and (need == "minor" or any(inc.severity == "major" for inc in knowable)):
+    if knowable and (need == "minor" or any(inc.severity == "major" for inc in knowable)):
         return
     before = [i for i in ledger.incidents if i.dimension == "needless_handoff" and worst["same_as"]
               and i.turn == worst["same_as"] and i.turn < turn.n]
