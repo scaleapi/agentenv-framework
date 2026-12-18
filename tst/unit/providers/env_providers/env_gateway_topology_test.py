@@ -5,6 +5,7 @@ that runs each container on a sandbox of its own refuses a topology it can't kee
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from unittest.mock import MagicMock
 
 import pytest
@@ -98,3 +99,28 @@ def test_a_deploy_in_containers_refuses_a_topology_it_cant_keep():
         asyncio.run(EnvironmentGatewayProvider()._deploy_gateway(
             containers_only, state_instance=None, mcp_servers=[MCPServerConfig(image="mcp-shell", environment_name="shell")],
             mcp_server_images=[], topology=ISOLATED))
+
+
+def _server(name):
+    return MCPServerEnv(id=f"mcp-{name}", version=1, docker_image_artifact=MagicMock(image_name=f"mcp-{name}"),
+                        environment_name=name)
+
+
+def test_a_deploy_refuses_a_segment_that_names_no_container_of_its_stack_before_any_sandbox(monkeypatch):
+    env = MultiEnv(id="dev-world", version=1, mcp_server_envs=[_server("shell"), _server("github")], topology=ISOLATED)
+    env.topology = {"segments": {"dev": ["shell", "gitlab"]}}
+    acquired = MagicMock()
+    monkeypatch.setattr("agent_env.providers.env_state.acquire_state_for_deploy", acquired)
+    with pytest.raises(ValueError, match="Can't deploy 'dev-world' behind a gateway: .*no server or site named 'gitlab'"):
+        asyncio.run(EnvironmentGatewayProvider().deploy(env, mock_provider()))
+    acquired.assert_not_called()
+
+
+def test_a_deploy_refuses_a_segment_for_a_browser_that_runs_on_a_sandbox_of_its_own():
+    stack = env_gateway_provider._gateway_topology(
+        MultiEnv(id="dev-world", version=1, mcp_server_envs=[_server("shell")]))
+    stack = dataclasses.replace(stack, segments={"segments": {"sites": ["@browser", "@sites"], "dev": ["shell"]}})
+    assert env_gateway_provider._segment_problems(stack) == []
+    assert env_gateway_provider._segment_problems(dataclasses.replace(stack, browser_on_own_sandbox=True)) == [
+        "topology.segments.sites: @browser names the website browser, which runs on a sandbox of its own here and "
+        "joins no segment"]

@@ -743,7 +743,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         from agent_env.providers.env_state import LOCAL_POSTGRES_STATE_TYPE, acquire_state_for_deploy
 
         topology = _gateway_topology(env)
-        if problems := _compose_name_problems(topology.mcp_servers, topology.website_configs):
+        if problems := (_compose_name_problems(topology.mcp_servers, topology.website_configs)
+                        or _segment_problems(topology)):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
         state_instance = await acquire_state_for_deploy(
             env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id, env_state_instance_id=env_state_instance_id,
@@ -1757,6 +1758,7 @@ class _GatewayTopology:
     names_gateway_on_vm: bool  # a MultiEnv's record names its gateway sandbox even on a VM
     website_browser: "MCPServerEnv | None | object"  # the browser it runs among its MCP servers, or _THE_RUNS
     segments: dict | None = None  # the topology a MultiEnv declares; None places the stack as the built-in segments do
+    browser_on_own_sandbox: bool = False  # its website browser is a computer, which no segment of the stack can hold
 
 
 def website_config(env: WebsiteEnv, *, listed_by_name: bool = False) -> WebsiteConfig:
@@ -1827,7 +1829,27 @@ def _gateway_topology(env: Env) -> _GatewayTopology:
         names_gateway_on_vm=is_multi,
         website_browser=browser,
         segments=env.topology if is_multi else None,
+        browser_on_own_sandbox=by_name,
     )
+
+
+def _segment_problems(topology: _GatewayTopology) -> list[str]:
+    """Why the segments a gateway deploy's env declares can't place the stack the deploy runs, checked before any
+    sandbox: a name that is none of its servers, its sites or its in-stack website browser, or ``@browser`` when the
+    browser runs on a sandbox of its own."""
+    if env_topology.is_default(topology.segments):
+        return []
+    browser = topology.website_browser
+    problems = env_topology.problems(
+        topology.segments, servers=[s.environment_name for s in topology.mcp_servers],
+        sites=[w.environment_name for w in topology.website_configs or []],
+        browser=browser.environment_name if browser is not None and browser is not _THE_RUNS else None)
+    if not problems and topology.browser_on_own_sandbox:
+        problems = [f"topology.segments.{segment}: {env_topology.BROWSER} names the website browser, which runs on a "
+                    f"sandbox of its own here and joins no segment"
+                    for segment, entries in topology.segments["segments"].items()
+                    if any(entry.lstrip("-") == env_topology.BROWSER for entry in entries)]
+    return problems
 
 
 # Compose's service-name characters, with a letter or digit first so no name reads as a command-line option.
