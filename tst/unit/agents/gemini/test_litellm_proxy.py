@@ -471,3 +471,64 @@ def test_an_error_answer_is_passed_back_whole_and_counts_nothing(upstream, agent
 
     assert (response.status_code, response.json()) == (429, {"error": "slow down"})
     assert calls.running == 0 and [(r["outcome"], r["status"]) for r in calls.records] == [("refused", 429)]
+
+
+@pytest.mark.asyncio
+async def test_a_cli_gone_before_the_answer_starts_still_closes_the_upstream_and_counts_the_call(upstream, agent, app):
+    """Sending the response's start fails when the CLI already hung up, before the relay's first chunk is read."""
+    held = _HeldAnswer()
+    upstream.response = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=held)
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+    body = json.dumps(_GREQ).encode()
+    requests = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        if requests:
+            return requests.pop(0)
+        await asyncio.Event().wait()
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            raise OSError("client gone")
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": STREAM, "raw_path": STREAM.encode(), "query_string": b"alt=sse", "root_path": "",
+             "headers": [(b"content-length", str(len(body)).encode())],
+             "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8000)}
+    with pytest.raises(OSError):
+        await asyncio.wait_for(app(scope, receive, send), 5)
+
+    assert calls.running == 0 and held.closed
+    assert [(r["outcome"], r["status"]) for r in calls.records] == [("refused", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_cli_disconnect_mid_answer_closes_the_upstream_and_counts_the_call_refused(upstream, agent, app):
+    """The ASGI server reports the hang-up as an ``http.disconnect`` while the relay waits for more of the answer."""
+    held = _HeldAnswer()
+    upstream.response = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=held)
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+    body = json.dumps(_GREQ).encode()
+    requests = [{"type": "http.request", "body": body, "more_body": False}]
+    first_body = asyncio.Event()
+
+    async def receive():
+        if requests:
+            return requests.pop(0)
+        await first_body.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            first_body.set()
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": STREAM, "raw_path": STREAM.encode(), "query_string": b"alt=sse", "root_path": "",
+             "headers": [(b"content-length", str(len(body)).encode())],
+             "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8000)}
+    await asyncio.wait_for(app(scope, receive, send), 5)
+
+    assert calls.running == 0 and held.closed
+    assert [(r["outcome"], r["status"]) for r in calls.records] == [("refused", None)]

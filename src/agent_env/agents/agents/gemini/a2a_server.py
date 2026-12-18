@@ -141,9 +141,9 @@ _SNAPSHOT_LOCK_TIMEOUT_S = 0.05
 # gemini-cli / @google/genai has no custom-header hook, so each run's
 # GOOGLE_GEMINI_BASE_URL names this route and the run. It injects
 # x-litellm-customer-id/-tags from the run's own config and forwards to LiteLLM's
-# /gemini passthrough. Responses are buffered (headless `gemini -p` is single-shot):
-# the CLI prints each model call's events once that call returns, so the live
-# trajectory advances per call.
+# /gemini passthrough. A successful answer streams back as it arrives: the CLI gives
+# up on a call that sends nothing for 300 s. The CLI still prints each model call's
+# events once that call returns, so the live trajectory advances per call.
 _LITELLM_PROXY_PATH = "/litellm-gemini"
 _UPSTREAM_ERROR_BODY_LOG_LIMIT = 500
 _LITELLM_PROXY_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -482,44 +482,66 @@ def _answer(uploaded: Uploaded) -> dict[str, Any]:
     return uploaded.model_dump(mode="json")
 
 
-async def _relay_answer(client: httpx.AsyncClient, upstream: httpx.Response, calls: _Calls | None,
-                        model: str | None) -> AsyncIterator[bytes]:
-    """Yield an answer's bytes as LiteLLM sends them; once it ends, record the call in ``calls`` (counted from the
-    whole answer, or refused when it broke off) and stop counting it running before the connection is closed.
+class _RelayedAnswer:
+    """One answer relayed from LiteLLM: ``chunks()`` yields its bytes as they arrive, and ``close()`` records the call
+    in ``calls`` (counted from the whole answer, or refused when it broke off or never finished), stops counting it
+    running and closes the connection, once, whether or not the answer was ever read.
 
     An answer that breaks off ends the stream rather than raising: the CLI retries a stream that stops without a
     finish reason, but not a connection the server tears down."""
-    received = bytearray()
-    ended = False
-    try:
-        async for chunk in upstream.aiter_bytes():
-            received += chunk
-            yield chunk
-        ended = True
-    except httpx.HTTPError as e:
-        _log_transport_error("gemini", e)
-    finally:
+
+    def __init__(self, client: httpx.AsyncClient, upstream: httpx.Response, calls: _Calls | None,
+                 model: str | None) -> None:
+        self._client, self._upstream, self._calls, self._model = client, upstream, calls, model
+        self._received = bytearray()
+        self._ended = False
+        self._closed = False
+
+    async def chunks(self) -> AsyncIterator[bytes]:
         try:
-            if calls is not None:
-                calls.running -= 1
-                calls.record(via="passthrough", model=model, status=upstream.status_code if ended else None,
-                             counts=native_call_usage(bytes(received)) if ended else None)
+            async for chunk in self._upstream.aiter_bytes():
+                self._received += chunk
+                yield chunk
+            self._ended = True
+        except httpx.HTTPError as e:
+            _log_transport_error("gemini", e)
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._calls is not None:
+                self._calls.running -= 1
+                self._calls.record(via="passthrough", model=self._model,
+                                   status=self._upstream.status_code if self._ended else None,
+                                   counts=native_call_usage(bytes(self._received)) if self._ended else None)
         finally:
             try:
-                await upstream.aclose()
+                await self._upstream.aclose()
             finally:
-                await client.aclose()
+                await self._client.aclose()
 
 
-class _ClosingStreamingResponse(StreamingResponse):
-    """A streamed answer whose iterator is closed when the response ends, however it ends: a CLI that hangs up while
-    a send is blocked cancels the send, not the iterator, which would otherwise stay open until it is collected."""
+class _RelayedAnswerResponse(StreamingResponse):
+    """A relayed answer streamed to the CLI, closed when the response ends however it ends: before its first chunk
+    (closing a generator that never started skips its ``finally``), or when a CLI that hangs up cancels a blocked
+    send rather than the iterator."""
+
+    def __init__(self, answer: _RelayedAnswer, *, status_code: int, headers: dict[str, str]) -> None:
+        super().__init__(answer.chunks(), status_code=status_code, headers=headers)
+        self._answer = answer
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self.body_iterator.aclose()
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                await self._answer.close()
 
 
 async def _vertex_openai_bridge(
@@ -1006,8 +1028,8 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
                     calls.record(via="passthrough", model=model, status=upstream.status_code, counts=None)
                 return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
             streaming = True
-            return _ClosingStreamingResponse(_relay_answer(client, upstream, calls, model),
-                                             status_code=upstream.status_code, headers=resp_headers)
+            return _RelayedAnswerResponse(_RelayedAnswer(client, upstream, calls, model),
+                                          status_code=upstream.status_code, headers=resp_headers)
         finally:
             if not streaming:
                 if calls is not None:
