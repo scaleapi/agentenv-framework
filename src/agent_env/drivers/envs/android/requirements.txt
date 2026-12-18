@@ -1,0 +1,4 @@
+# What a composed computer installs into the driver's venv, beside the device. A release pins agentenv-framework-protocol
+# to the version it ships, which serves the driver with agentenv_protocol.computer.serve, and AndroidDriver with its
+# android extra: the emulator's gRPC API. A checkout composes with its own protocol, so this floor stays at or below it.
+agentenv-framework-protocol[computer,android]>=0.1.714

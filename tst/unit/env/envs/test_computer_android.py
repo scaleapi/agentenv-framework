@@ -1,8 +1,15 @@
 """An Android computer: the android-13 artifact as shipped, and the gate's rules for a driver on it."""
 
 import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
 import tomllib
 import zipfile
+from pathlib import Path
 from importlib.resources import files
 from types import SimpleNamespace
 
@@ -11,12 +18,12 @@ from pydantic import ValidationError
 
 from agentenv_protocol.computer import DriverDeclaration
 
-from agent_env.artifact.artifacts.computer import ComputerArtifact
+from agent_env.artifact.artifacts.computer import ComputerArtifact, EmulatorSdk
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
 from agent_env.env.env import Env
 from agent_env.env.envs.computer.driver_env import ComputerDriverEnv
 from agent_env.env.envs.computer.env import ComputerEnv
-from agent_env.env.envs.computer.utils import gate
+from agent_env.env.envs.computer.utils import android_emulator, composer, gate, pinned
 from agent_env.env.envs.computer.utils.composer import Composing
 from agent_env.env.envs.computer.utils.install import (APP_INSTALLS, AndroidInstall, AndroidService, Apk,
                                                        folder_problems, installs)
@@ -110,17 +117,243 @@ def test_an_app_install_for_android_is_refused_as_unsupported_rather_than_crashe
         {}, ["install.android: this layer can't install on android yet"])
 
 
-def test_an_emulator_build_fails_at_once_saying_its_unsupported_rather_than_staying_building(
-        local_stores, cli_routing, tmp_path):
-    (tmp_path / "driver.py").write_text("class Phone: ...\n")
+class FakeNoKvm(FakeKvm):
+    """A machine without KVM, such as a Mac, which boots no Android emulator."""
+
+    def disk_image_platforms(self):
+        return frozenset({"linux/amd64"})
+
+
+def _composed(tmp_path, monkeypatch, provider: SandboxProvider, held: dict[str, str] | None = None,
+              driver_code: str = "class Phone: ...\n") -> tuple[dict, list[str]]:
+    """The amd64 emulator an env of the shipped android-13 and a phone driver of ``driver_code`` composes on
+    ``provider``, with an image store holding ``held``'s images by key; and the keys it looked up."""
+    looked_up: list[str] = []
+
+    def stored(env, key):
+        looked_up.append(key)
+        return None, None, (held or {}).get(key)
+
+    monkeypatch.setattr(composer, "_stored", stored)
+    (tmp_path / "driver.py").write_text(driver_code)
     bundle = FileArtifactUniverse.put_bundled("@local/~/kit/phone__files", files={"driver.py": tmp_path / "driver.py"})
     install = AndroidInstall(services=[AndroidService(name="driver", command="venv/bin/python driver.py")])
     put = ComputerDriverEnv.put(id="@local/~/kit/phone", module="driver.py:Phone", files=bundle, port=18765,
                                 install={"android": install}, placement="beside", declaration=DECLARATION)
     base = ComputerArtifact.put(**_android_13().model_dump(exclude_none=True))
     env = ComputerEnv.put(id="@local/~/kit/phone-env", computer=base, driver=Env.get(put.id, put.version),
-                          environment_name="phone", composing=Composing(sandbox_provider=FakeKvm()))
+                          environment_name="phone", composing=Composing(sandbox_provider=provider))
+    return Env.get(env.id, env.version).metadata["composed"]["emulator"]["amd64"], looked_up
 
-    result = Env.get(env.id, env.version).metadata["composed"]["emulator"]["amd64"]
 
-    assert (result["status"], result["reason"]) == ("failed", "composing an Android emulator isn't supported yet")
+def test_an_emulator_its_store_holds_is_reused_on_a_machine_without_kvm(local_stores, cli_routing, tmp_path,
+                                                                         monkeypatch):
+    _, (key,) = _composed(tmp_path, monkeypatch, FakeNoKvm())
+
+    result, _ = _composed(tmp_path, monkeypatch, FakeNoKvm(), held={key: f"registry.example/phone@{key}"})
+
+    assert (result["status"], result["reused"], result["image"]) == ("unverified", True, f"registry.example/phone@{key}")
+
+
+def test_an_emulator_no_store_holds_is_refused_on_a_machine_without_kvm_saying_where_to_compose_it(
+        local_stores, cli_routing, tmp_path, monkeypatch):
+    result, _ = _composed(tmp_path, monkeypatch, FakeNoKvm())
+
+    assert result["status"] == "failed"
+    assert "compose it on a Linux machine with KVM" in result["reason"]
+
+
+def test_an_emulators_key_is_the_same_for_the_same_inputs_and_new_when_its_driver_changes(
+        local_stores, cli_routing, tmp_path, monkeypatch):
+    _, first = _composed(tmp_path, monkeypatch, FakeNoKvm())
+    _, again = _composed(tmp_path, monkeypatch, FakeNoKvm())
+    _, changed = _composed(tmp_path, monkeypatch, FakeNoKvm(), driver_code="class Phone:\n    tapped = True\n")
+
+    assert first == again != changed
+
+
+def test_the_sdk_packages_are_fetched_into_the_cache_by_name_once(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    bodies = {f"https://dl.google.com/android/repository/{name}.zip": name.encode()
+              for name in ("emulator", "system_image", "platform_tools")}
+    fetched = []
+
+    def urlopen(url, timeout):
+        fetched.append(url)
+        return io.BytesIO(bodies[url])
+
+    monkeypatch.setattr(pinned.urllib.request, "urlopen", urlopen)
+    pins = EmulatorSdk.model_validate({url.rsplit("/", 1)[1][:-4]: {"url": url, "sha256": hashlib.sha256(body).hexdigest()}
+                                       for url, body in bodies.items()})
+
+    paths = android_emulator.sdk(pins, lambda line: None)
+    android_emulator.sdk(pins, lambda line: None)
+
+    assert {name: path.read_bytes() for name, path in paths.items()} == {
+        "emulator": b"emulator", "system_image": b"system_image", "platform_tools": b"platform_tools"}
+    assert all(path.is_relative_to(tmp_path) and path.parent.parts[-2:] == ("android", "sdk")
+               for path in paths.values())
+    assert sorted(fetched) == sorted(bodies)
+
+
+SDK = "https://dl.google.com/android/repository"
+
+
+def _zip(path, files: dict[str, int]):
+    """A zip at ``path`` holding each of ``files``, a name and its unix mode, as Google's SDK archives record them."""
+    with zipfile.ZipFile(path, "w") as zipped:
+        for name, mode in files.items():
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (0o100000 | mode) << 16
+            zipped.writestr(info, name)
+    return path
+
+
+def _with_link(path, name: str, target: str):
+    """A zip at ``path`` holding one symlink, ``name`` to ``target``, as zip records one."""
+    with zipfile.ZipFile(path, "w") as zipped:
+        info = zipfile.ZipInfo(name)
+        info.external_attr = (0o120777) << 16
+        zipped.writestr(info, target)
+    return path
+
+
+def test_a_symlink_is_unpacked_as_one_and_one_pointing_outside_what_it_unpacks_is_refused(tmp_path):
+    android_emulator.unzip(_with_link(tmp_path / "in.zip", "lib/libfoo.so", "libfoo.so.1"), tmp_path / "in")
+    assert (tmp_path / "in" / "lib" / "libfoo.so").readlink() == Path("libfoo.so.1")
+
+    with pytest.raises(ValueError, match=r"out.zip: lib/evil links to '../../etc/passwd', outside what it unpacks"):
+        android_emulator.unzip(_with_link(tmp_path / "out.zip", "lib/evil", "../../etc/passwd"), tmp_path / "out")
+
+
+def test_the_recipe_pins_each_library_the_emulator_opens_and_the_drivers_cpython_by_sha256():
+    pins = android_emulator.libraries()
+    python_url, python_sha256 = android_emulator.python()
+
+    assert len(pins) == 6 and all(url.startswith("https://snapshot.ubuntu.com/") and url.endswith("_amd64.deb")
+                                  and len(sha256) == 64 for url, sha256 in pins)
+    assert "x86_64-unknown-linux-gnu-install_only" in python_url and len(python_sha256) == 64
+
+
+def _tarball(path, members: dict[str, int]):
+    """A tar.gz at ``path`` holding each of ``members``, a name and its mode."""
+    with tarfile.open(path, "w:gz") as tar:
+        for name, mode in members.items():
+            info = tarfile.TarInfo(name)
+            info.mode, info.size = mode, len(name)
+            tar.addfile(info, io.BytesIO(name.encode()))
+    return path
+
+
+def test_cpython_is_unpacked_with_its_programs_executable_and_a_member_outside_its_folder_refused(tmp_path):
+    python = android_emulator.unpack_python(
+        _tarball(tmp_path / "py.tar.gz", {"python/bin/python3": 0o755, "python/lib/os.py": 0o644}), tmp_path / "base")
+
+    assert python == tmp_path / "base" / "python"
+    assert oct((python / "bin" / "python3").stat().st_mode & 0o777) == "0o755"
+    with pytest.raises(tarfile.OutsideDestinationError):
+        android_emulator.unpack_python(_tarball(tmp_path / "evil.tar.gz", {"../escaped": 0o644}), tmp_path / "safe")
+    assert not (tmp_path / "escaped").exists()
+
+
+def test_the_sdk_is_laid_out_where_the_emulator_looks_its_programs_still_executable(tmp_path):
+    packages = {"emulator": _zip(tmp_path / "e.zip", {"emulator/emulator": 0o755, "emulator/NOTICE": 0o644}),
+                "platform_tools": _zip(tmp_path / "p.zip", {"platform-tools/adb": 0o755}),
+                "system_image": _zip(tmp_path / "s.zip", {"x86_64/system.img": 0o644})}
+
+    root = android_emulator.laid_out(packages, f"{SDK}/sys-img/google_apis/x86_64-33_r17.zip", 33, tmp_path / "sdk")
+
+    assert {path.relative_to(root).as_posix(): oct(path.stat().st_mode & 0o777)
+            for path in root.rglob("*") if path.is_file()} == {
+        "emulator/emulator": "0o755", "emulator/NOTICE": "0o644", "platform-tools/adb": "0o755",
+        "system-images/android-33/google_apis/x86_64/system.img": "0o644"}
+
+
+def _manifest(*listed: tuple[str, str]) -> bytes:
+    """A repository XML listing each archive of ``listed`` in its channel: ``(file name, channel id)``."""
+    packages = "".join(f'<remotePackage path="p{i}"><channelRef ref="{ref}"/><archives><archive><complete>'
+                       f'<url>{name}</url></complete></archive></archives></remotePackage>'
+                       for i, (name, ref) in enumerate(listed))
+    return (f'<sdk:repository xmlns:sdk="http://schemas.android.com/repository/android/common/02">'
+            f'<channel id="channel-0">stable</channel><channel id="channel-1">beta</channel>{packages}'
+            f'</sdk:repository>').encode()
+
+
+def test_the_channel_a_manifest_lists_an_archive_in_is_read_by_its_file_name():
+    manifest = _manifest(("emulator-1.zip", "channel-0"), ("emulator-2.zip", "channel-1"))
+
+    assert [android_emulator.channel(manifest, name) for name in ("emulator-1.zip", "emulator-2.zip", "gone.zip")] == [
+        "stable", "beta", None]
+
+
+def test_a_system_images_manifest_is_its_own_beside_it_and_the_rest_are_the_repositorys():
+    assert android_emulator.manifest_url(f"{SDK}/sys-img/google_apis/x86_64-33_r17.zip") == (
+        f"{SDK}/sys-img/google_apis/sys-img2-3.xml")
+    assert android_emulator.manifest_url(f"{SDK}/emulator-linux_x64-1.zip") == f"{SDK}/repository2-3.xml"
+
+
+@pytest.mark.parametrize("emulator_channel, refused", [("channel-0", None), ("channel-1", "beta channel, not stable")],
+                         ids=["stable", "beta"])
+def test_a_pin_google_lists_in_a_channel_but_stable_is_refused_and_one_it_no_longer_lists_passes_with_a_note(
+        monkeypatch, emulator_channel, refused):
+    manifests = {f"{SDK}/repository2-3.xml": _manifest(("emulator.zip", emulator_channel), ("tools.zip", "channel-0")),
+                 f"{SDK}/sys-img/google_apis/sys-img2-3.xml": _manifest()}
+    opened, said = [], []
+
+    def urlopen(url, timeout):
+        opened.append(url)
+        return io.BytesIO(manifests[url])
+
+    monkeypatch.setattr(android_emulator.urllib.request, "urlopen", urlopen)
+    pins = EmulatorSdk.model_validate({
+        "emulator": {"url": f"{SDK}/emulator.zip", "sha256": "a" * 64},
+        "system_image": {"url": f"{SDK}/sys-img/google_apis/image.zip", "sha256": "b" * 64},
+        "platform_tools": {"url": f"{SDK}/tools.zip", "sha256": "c" * 64}})
+
+    if refused:
+        with pytest.raises(ValueError, match=f"forms.emulator.sdk.emulator: emulator.zip is in Google's {refused}"):
+            android_emulator.check_stable(pins, said.append)
+        return
+    android_emulator.check_stable(pins, said.append)
+
+    assert said == [f"android: {SDK}/sys-img/google_apis/sys-img2-3.xml no longer lists image.zip; its sha256 pins it"]
+    assert sorted(opened) == sorted(manifests)
+
+
+def test_a_layers_venv_python_runs_bases_cpython_with_its_packages_wherever_the_launcher_unpacks_them(tmp_path):
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "driver.py").write_text("")
+    composed = android_emulator.composed_layer(tmp_path / "ro", "config", {"driver-phone": (staged, ["x"])})
+    (composed / "beside" / "driver-phone" / "venv" / "lib").mkdir()
+    (composed / "beside" / "driver-phone" / "venv" / "lib" / "packaged.py").write_text("WHERE = 'venv/lib'\n")
+    (tmp_path / "ro" / "base" / "python" / "bin").mkdir(parents=True)
+    (tmp_path / "ro" / "base" / "sdk").mkdir()
+    (tmp_path / "ro" / "base" / "python" / "bin" / "python3").symlink_to(sys.executable)
+    moved = tmp_path / "elsewhere"
+    (tmp_path / "ro").rename(moved)
+
+    ran = subprocess.run(["venv/bin/python", "-c", "import packaged; print(packaged.WHERE)"],
+                         cwd=moved / "composed" / "beside" / "driver-phone", capture_output=True, text=True,
+                         env={"ANDROID_SDK_ROOT": str(moved / "base" / "sdk"), "PATH": os.environ["PATH"]})
+
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, "venv/lib\n", "")
+
+
+def test_the_composed_layer_holds_the_avd_and_each_layer_beside_run_from_its_own_folder(tmp_path):
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "driver.py").write_text("class Phone: ...\n")
+    config = android_emulator.avd_config("pixel_6", 33, "google_apis", "1080x2400", 420)
+
+    composed = android_emulator.composed_layer(tmp_path / "disk", config, {
+        "driver-phone": (staged, ["venv/bin/python -m agentenv_protocol.computer.serve driver.py:Phone"])})
+
+    assert {"hw.lcd.width=1080", "hw.lcd.height=2400", "hw.lcd.density=420", "hw.device.name=pixel_6",
+            "image.sysdir.1=system-images/android-33/google_apis/x86_64/"} <= set(config.splitlines())
+    assert (composed / "avd" / "config.ini").read_text() == config
+    assert (composed / "beside" / "services").read_text() == (
+        "env -C driver-phone venv/bin/python -m agentenv_protocol.computer.serve driver.py:Phone\n")
+    assert (composed / "beside" / "driver-phone" / "driver.py").read_text() == "class Phone: ...\n"
+    assert (tmp_path / "disk" / "guest").read_text() == "android"
+    assert json.loads((composed / "layout.json").read_text())["version"] == android_emulator.LAYOUT_VERSION

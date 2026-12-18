@@ -43,6 +43,7 @@ from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniv
 from agent_env.config import get_config
 from agent_env.entity.export import Unwritable, checked_path
 from agent_env.env.envs.computer.utils import (
+    android_emulator,
     boot,
     builder,
     clashes,
@@ -64,6 +65,8 @@ from agent_env.store.image_store.image_contents import image_config, labels
 from agent_env.store.image_store.oci_registry_credentials import names_registry
 from agent_env.store.image_store.image_store import ImageStore
 from agent_env.store.image_store.registry_api import copy_image, pin_digest, pin_if_served, write_index
+from agent_env.providers.sandbox_providers.local_docker.disk import launcher
+from agent_env.env.envs.computer.utils.pinned import fetched as pinned_fetched
 from agent_env.store.local_state import holding_locks
 from agent_env.utils.docker.build import DockerBuildError
 
@@ -152,7 +155,7 @@ def compose(env: ComputerEnv, pairs: list[tuple[str, str]] | None = None,
                     for form, arch in pairs if form == "disk" and built_from is not None}
         futures |= {pool.submit(_composed_vm_bundle, env, base, driver, arch, provider, progress): ("vm_bundle", arch)
                     for form, arch in pairs if form == "vm_bundle"}
-        futures |= {pool.submit(_composed_emulator, env, arch): ("emulator", arch)
+        futures |= {pool.submit(_composed_emulator, env, base, driver, arch, provider, progress): ("emulator", arch)
                     for form, arch in pairs if form == "emulator"}
         for future in as_completed(futures):
             form, arch = futures[future]
@@ -305,10 +308,76 @@ def held_or_composed_here(env: ComputerEnv, arch: str, link: SandboxProvider,
                            f"{result.get('reason')}")
 
 
-def _composed_emulator(env: ComputerEnv, arch: str) -> dict:
-    """An Android emulator's build, which this agent-env checks but doesn't compose yet: failed at once, saying so,
-    rather than left building."""
-    return failed(env, "emulator", arch, "build", None, "composing an Android emulator isn't supported yet")
+def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: ComputerDriverEnv, arch: str,
+                       provider: SandboxProvider, progress: _Progress) -> dict:
+    """The Android emulator of ``arch``: its keys computed from what it's made of, without booting; one of its key held
+    by the env's image store or the computer image mirror, reused, from any machine; else composed on this one, which
+    needs KVM."""
+    with (_attempting(env, "emulator", arch) as attempt,
+          tempfile.TemporaryDirectory(prefix="agentenv-compose-") as work):
+        emulator = base.forms.emulator
+        base_key = _key(recipe=_digest(android_emulator.RECIPE), sdk=emulator.sdk.model_dump(),
+                        form="android-base", format=FORMAT)
+        context = Path(work) / "build" / "context"
+        context.mkdir(parents=True)
+        protocol = _stage_protocol(context)
+        layer = _stage_driver(context, driver, base, {})
+        for app in env.composed_apps():
+            _stage_app(context, app, base, {})
+        settings = _build_settings_with_defaults(env, base)
+        cpus, memory_mb = boot.DISK_SIZES["android"]
+        key = attempt.key = _key(base=base_key, context=_digest(context), build_settings=settings,
+                                 emulator=emulator.model_dump(exclude={"sdk"}),
+                                 size=[cpus, memory_mb], layout=android_emulator.LAYOUT_VERSION, form="emulator",
+                                 arch=arch, format=FORMAT)
+        _, _, pinned = _stored(env, key)
+        if pinned is not None:
+            result = {"status": "unverified", "key": key, "image": pinned, "reused": True, "built_at": now()}
+            return _probed(env, driver, "emulator", arch, result, provider, progress)
+        if not boot.native_links(provider, arch, "emulator", env.stored_id, "android"):
+            raise builder.Unbuildable(f"no link of {' or '.join(type(link).__name__ for link in provider.links)} boots "
+                                      f"android/{arch} emulators, so it can't be composed here: compose it on a Linux "
+                                      "machine with KVM, with the local sandbox provider")
+        pair, launcher_image = f"emulator/{arch}", launcher()
+        registry = thin_disk.Registry(_image_store(env), REPOSITORY)
+
+        def say(line: str) -> None:
+            progress.say(f"{pair}: {line}")
+
+        attempt.stage = "base"
+        base_tag = base_key.removeprefix("sha256:")
+        with holding_locks([f"android-base:{base_tag}"], lambda: progress.at(
+                pair, "waiting", "waiting for the compose of the same base under way on this machine")):
+            if (base_image := registry.served(base_tag)) is None:
+                progress.at(pair, "composing", "laying out the SDK, the emulator's libraries and the driver's Python")
+                android_emulator.check_stable(emulator.sdk, say)
+                base_root = Path(work) / "base"
+                android_emulator.base_layer(emulator.sdk, base.os.api, base_root, launcher_image, say)
+                base_image = registry.push(android_emulator.built(
+                    base_root, android_emulator.BASE_DOCKERFILE, f"agentenv-android-base:{base_tag[:16]}",
+                    {KEY_LABEL: base_key}), base_tag)
+        attempt.stage = "build"
+        progress.at(pair, "composing", "composing the device and the driver beside it")
+        registry.pull(base_image)
+        root, name, install = Path(work) / "composed", f"driver-{gate.driver_folder(driver)}", layer.install
+        config = android_emulator.avd_config(emulator.device, base.os.api,
+                                             android_emulator.image_tag(emulator.sdk.system_image.url),
+                                             settings.get("resolution"), settings.get("density"))
+        android_emulator.composed_layer(root, config, {
+            name: (context / layer.folder, [service.command for service in install.services])})
+        url, sha256 = android_emulator.python()
+        python_folder = android_emulator.unpack_python(
+            pinned_fetched(url, sha256, android_emulator.python_path(sha256), say), Path(work) / "python")
+        android_emulator.install_packages(root / "composed" / "beside" / name, install.python,
+                                          context / "protocol" if protocol else None, python_folder, launcher_image)
+        attempt.stage = "push"
+        image = registry.push(android_emulator.built(
+            root, android_emulator.composed_dockerfile(base_image), f"agentenv-android:{key[7:23]}", {KEY_LABEL: key}),
+            key.removeprefix("sha256:"))
+        result = {"status": "unverified", "key": key, "image": image, "reused": False,
+                  "builder": "LocalSandboxProvider", "built_at": now()}
+        return _probed(env, driver, "emulator", arch, result, provider, progress)
+    return attempt.result
 
 
 def _composed_vm_bundle(env: ComputerEnv, base: ComputerArtifact, driver: ComputerDriverEnv, arch: str,
