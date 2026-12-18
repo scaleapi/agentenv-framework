@@ -4,6 +4,17 @@ A caller that booked slot ``index`` of a box made by ``create_shared_box`` deplo
 ``MultiEnv.deploy(slot=SharedBoxSlot(...))`` and releases it with ``release_slot``. The framework reattaches the box by its
 id and refuses one whose walls it hasn't verified itself (``walls_verified``), one whose slot has no capped cgroup, and a
 slot that another owner claimed or that still holds a stack (``claim_slot``).
+
+A deploy into a slot that raises tells its caller what to do by the error's type. Each leaves the env free to deploy
+on a sandbox of its own:
+
+- ``SlotRefused``: refused before the slot was touched, so there is nothing to tear down.
+- ``SlotContended``, a ``ClaimRefused``: another owner claimed the slot, or another deploy holds it. The box is
+  sound, and the slot is the other deploy's to tear down.
+- Any other error, another ``ClaimRefused`` included: the deploy may have left a stack in the slot, and the box may be
+  what failed. Tear the slot down under the deploy's claim, or under a ``new_claim()`` when no record kept one
+  (``tear_down_slot_of_box``). A teardown under a claim leaves a slot another deploy holds as it is, so it never ends
+  that deploy's stack.
 """
 
 from __future__ import annotations
@@ -22,6 +33,7 @@ from agent_env.providers.sandbox_providers.slot_limits import slot_cgroup
 TEARDOWN_RETRIES = 2
 SLOT_DISK_SIZE_GB = 10
 _OWNER = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_CONTENDED_EXIT = 75
 
 
 class SlotRefused(ValueError):
@@ -31,7 +43,14 @@ class SlotRefused(ValueError):
 
 
 class ClaimRefused(RuntimeError):
-    """A slot's claim, refused by its box (``claim_slot``): the box answered, and the slot was left as it is."""
+    """A slot's claim, refused by its box (``claim_slot``): the box answered, and the slot was left as it is. Unless it
+    is a ``SlotContended``, the slot still holds something that a teardown clears: a stack, or an owner the box
+    could not record."""
+
+
+class SlotContended(ClaimRefused):
+    """A slot's claim, refused because another owner claimed the slot or another deploy holds its lease. The box
+    worked as it should."""
 
 
 @dataclass(frozen=True)
@@ -121,11 +140,12 @@ def new_claim() -> str:
 async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str, claim: str) -> str:
     """Take slot ``layout`` of shared box ``sandbox`` for one deploy by ``owner`` under ``claim`` (``new_claim``) and
     return it; or raise ``ClaimRefused``, leaving the slot as it is: when any container, volume or network still
-    carries its compose project, which a deploy would adopt (another run's database volume, say), when another owner
-    claimed the slot first, or when another deploy holds its lease. The owner is linked into place whole and only
-    once, and the lease is a directory made at once, so of deploys racing for a slot only one gets it, whoever owns
-    them; the lease goes only with the slot's teardown (``StackLayout.teardown_script``). Any other error leaves it
-    unknown whether the box granted the claim; a teardown under ``claim`` ends it either way."""
+    carries its compose project, which a deploy would adopt (another run's database volume, say), or, as
+    ``SlotContended``, when another owner claimed the slot first or another deploy holds its lease. The owner is
+    linked into place whole and only once, and the lease is a directory made at once, so of deploys racing for a slot
+    only one gets it, whoever owns them; the lease goes only with the slot's teardown
+    (``StackLayout.teardown_script``). Any other error leaves it unknown whether the box granted the claim; a teardown
+    under ``claim`` ends it either way."""
     check_owner(owner)
     project = layout.compose_project
     label = shlex.quote(f"label=com.docker.compose.project={project}")
@@ -142,14 +162,15 @@ async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str, claim:
         '{ rm -f "$offer"; echo "its owner could not be recorded:" $linked; exit 1; }',
         'rm -f "$offer"',
         f"current=$(cat {claim_dir}/owner)",
-        f'[ "$current" = {shlex.quote(owner)} ] || {{ echo "another owner claimed it"; exit 1; }}',
-        f'mkdir {claim_dir}/lease 2>/dev/null || {{ echo "another deploy holds it"; exit 1; }}',
+        f'[ "$current" = {shlex.quote(owner)} ] || {{ echo "another owner claimed it"; exit {_CONTENDED_EXIT}; }}',
+        f'mkdir {claim_dir}/lease 2>/dev/null || {{ echo "another deploy holds it"; exit {_CONTENDED_EXIT}; }}',
         f"printf %s {shlex.quote(claim)} > {claim_dir}/lease/claim",
     ])
     code, stdout, stderr = await sandbox.exec_with_output("bash", "-c", script)
     if code:
-        raise ClaimRefused(f"Can't deploy into slot {project} of shared box {sandbox.sandbox_id}: "
-                           f"{(stdout.strip() or stderr.strip())[-300:]}")
+        refused = SlotContended if code == _CONTENDED_EXIT else ClaimRefused
+        raise refused(f"Can't deploy into slot {project} of shared box {sandbox.sandbox_id}: "
+                      f"{(stdout.strip() or stderr.strip())[-300:]}")
     return claim
 
 

@@ -302,7 +302,8 @@ class MultiEnv(Env):
     async def deploy(self, ttl_seconds: int = 10800, disk_size_gb: float = 10, gateway_mode: GatewayMode = GatewayMode.PERFORMANCE, cpu: float | None = None, memory_mb: int | None = None, sandbox_type: str | None = None, env_state_type: str | None = None, env_state_instance_id: str | None = None, artifact_id: str | None = None, artifact_version: int | None = None, *, attribution: Optional[Attribution] = None, require_role_tokens: bool = False,
                      child_envs: Optional[dict] = None, slot: Optional[SharedBoxSlot] = None) -> DeployedEnv:
         """Deploy the env and its children. ``slot`` puts the stack in that slot of a shared box instead of a sandbox of
-        its own (``EnvironmentGatewayProvider.deploy``) unless ``slot_refusal`` refuses it."""
+        its own (``EnvironmentGatewayProvider.deploy``) unless ``slot_refusal`` refuses it, as a ``SlotRefused``. What a
+        caller does when a deploy into a slot fails depends on its error's type (``shared_box_slot``)."""
         if slot is not None and (refusal := self.slot_refusal(sandbox_type=sandbox_type, disk_size_gb=disk_size_gb)):
             raise SlotRefused(refusal)
         browser = self.website_browser()

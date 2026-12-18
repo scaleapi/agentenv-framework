@@ -763,7 +763,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         """A gateway in front of the env, with the state store it acquires (local Postgres by default); returns the record.
 
         With ``slot``, the stack goes into that slot of a shared box, reattached by its id, on that box's backend. It is
-        refused unless the box's walls are verified and the slot has its capped cgroup (``shared_box_slot``).
+        refused unless the box's walls are verified and the slot has its capped cgroup. What a caller does when a deploy
+        into a slot fails depends on its error's type (``shared_box_slot``).
 
         A MultiEnv's gateway fronts its MCP servers and websites, a WebsiteEnv's its website, and any other env's its one MCP server.
         ``children`` starts the env's children that run on sandboxes of their own, given the gateway's address where it's

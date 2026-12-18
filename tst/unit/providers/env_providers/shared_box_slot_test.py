@@ -7,6 +7,7 @@ import asyncio
 import os
 import re
 import shutil
+import signal
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,7 +19,9 @@ from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.providers.env_providers import env_gateway_provider
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
 from agent_env.providers.env_providers.shared_box_slot import (
+    ClaimRefused,
     SharedBoxSlot,
+    SlotContended,
     SlotRefused,
     claim_slot,
     new_claim,
@@ -96,8 +99,10 @@ async def test_a_slot_that_still_holds_anothers_stack_or_was_used_before_is_refu
     vm = _box()
     _answering(vm, (1, "it still holds cid-postgres vol-pgdata\n", ""), script_with="claimed")
 
-    with pytest.raises(RuntimeError, match="slot s1 of shared box vm-1: it still holds cid-postgres vol-pgdata"):
+    with pytest.raises(ClaimRefused, match="slot s1 of shared box vm-1: it still holds cid-postgres vol-pgdata") as refused:
         await _deploy(stack_layout=SLOT_1, existing_sandbox=vm)
+
+    assert not isinstance(refused.value, SlotContended)
 
     assert not [c for c in vm.calls if c[0].startswith("load")]
     assert _torn_down(vm) == 0
@@ -574,6 +579,8 @@ async def test_a_retry_that_rolls_back_a_slot_deploy_releases_that_slot_and_neve
     backend.terminate_sandbox.assert_not_awaited()
 
 
+_SCRIPT_TIMEOUT_S = 30
+
 _CLAIM_DOCKER = """#!/bin/sh
 echo "$*" >> "$DOCKER_LOG"
 [ "$1 $2" = "ps -aq" ] && [ -n "$LEFT" ] && echo "$LEFT"
@@ -630,8 +637,15 @@ class _LocalBox:
         ran = await asyncio.create_subprocess_exec("bash", "-c", script,
                                                    env={"PATH": self.path, "LEFT": self.left, "DOCKER_LOG": self.log,
                                                         "ROOT": str(self.root)},
-                                                   stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await ran.communicate()
+                                                   stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                   start_new_session=True)
+        try:
+            async with asyncio.timeout(_SCRIPT_TIMEOUT_S):
+                stdout, stderr = await ran.communicate()
+        except TimeoutError:
+            os.killpg(ran.pid, signal.SIGKILL)
+            await ran.wait()
+            raise
         return ran.returncode, stdout.decode(), stderr.decode()
 
     async def exec_script(self, script: str, *, max_retries: int = 0) -> str:
@@ -668,15 +682,17 @@ async def test_a_slot_is_its_first_owners_for_the_boxs_life_who_may_claim_it_aga
     assert await _claims(box, "booking-1", "booking-2") == [None, None]
     await tear_down_slot(box, SLOT_1)
     box.left = "cid-postgres"
-    assert await _claims(box, "booking-1") == [None]
+    with pytest.raises(ClaimRefused, match="it still holds cid-postgres") as refused:
+        await claim_slot(box, SLOT_1, "booking-1", new_claim())
+    assert not isinstance(refused.value, SlotContended)
     box.left = ""
     other, again = await _claims(box, "booking-2"), await _claims(box, "booking-1")
 
     assert other == [None]
     assert again[0] is not None and again[0] != first
-    with pytest.raises(RuntimeError, match="another owner claimed it"):
+    with pytest.raises(SlotContended, match="another owner claimed it"):
         await claim_slot(box, SLOT_1, "booking-2", new_claim())
-    with pytest.raises(RuntimeError, match="another deploy holds it"):
+    with pytest.raises(SlotContended, match="another deploy holds it"):
         await claim_slot(box, SLOT_1, "booking-1", new_claim())
 
 
@@ -709,7 +725,7 @@ async def test_a_stale_teardown_of_a_slot_its_owner_claimed_again_leaves_the_new
 
     assert not box.removed("cid-second")
     box.left = ""
-    with pytest.raises(RuntimeError, match="another deploy holds it"):
+    with pytest.raises(SlotContended, match="another deploy holds it"):
         await claim_slot(box, SLOT_1, "booking-1", new_claim())
     box.left = "cid-second"
     await tear_down_slot(box, SLOT_1, second)
@@ -723,17 +739,20 @@ async def test_a_slot_stays_held_until_every_teardown_of_its_claim_has_finished(
     (tmp_path / "left").write_text("cid-first")
     (tmp_path / "pause").touch()
     slow = asyncio.create_task(tear_down_slot(box, SLOT_1, first))
-    while not (tmp_path / "paused").exists():
-        await asyncio.sleep(0.01)
-    repeat = asyncio.create_task(tear_down_slot(box, SLOT_1, first))
+    repeat = None
     try:
+        async with asyncio.timeout(_SCRIPT_TIMEOUT_S):
+            while not (tmp_path / "paused").exists() and not slow.done():
+                await asyncio.sleep(0.01)
+        assert not slow.done()
+        repeat = asyncio.create_task(tear_down_slot(box, SLOT_1, first))
         await asyncio.wait({repeat}, timeout=1)
         (tmp_path / "left").write_text("")
-        with pytest.raises(RuntimeError, match="another deploy holds it"):
+        with pytest.raises(SlotContended, match="another deploy holds it"):
             await claim_slot(box, SLOT_1, "booking-1", new_claim())
     finally:
         (tmp_path / "go").touch()
-        await asyncio.gather(slow, repeat)
+        await asyncio.gather(slow, *[task for task in (repeat,) if task is not None])
 
     assert await claim_slot(box, SLOT_1, "booking-1", new_claim()) != first
 
@@ -765,5 +784,7 @@ async def test_a_claim_whose_owner_cant_be_recorded_is_refused_as_that_not_as_an
     (tmp_path / "claimed" / "s1").mkdir(parents=True)
     os.symlink(tmp_path / "nowhere", tmp_path / "claimed" / "s1" / "owner")
 
-    with pytest.raises(RuntimeError, match="its owner could not be recorded"):
+    with pytest.raises(ClaimRefused, match="its owner could not be recorded") as refused:
         await claim_slot(box, SLOT_1, "booking-1", new_claim())
+
+    assert not isinstance(refused.value, SlotContended)

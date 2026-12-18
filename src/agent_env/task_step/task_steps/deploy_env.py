@@ -209,7 +209,8 @@ class DeployEnvTaskStep(TaskStep):
         return env.slot_refusal(sandbox_type=self.run_sandbox_type(user_overrides), disk_size_gb=self.disk_size_gb)
 
     async def execute(self, context: TaskStepContext, *, slot: SharedBoxSlot | None = None) -> TaskStepContext:
-        """Deploy the env, into ``slot`` of a shared box when given one, which ``takes_slot`` says a run can."""
+        """Deploy the env, into ``slot`` of a shared box when given one, which ``takes_slot`` says a run can. What a
+        caller does when a deploy into a slot fails depends on its error's type (``shared_box_slot``)."""
         from agent_env.env.env import Env
         from agent_env.providers.env_providers.shared_box_slot import SlotRefused
 
