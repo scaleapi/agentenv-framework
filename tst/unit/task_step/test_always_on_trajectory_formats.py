@@ -365,3 +365,23 @@ async def test_the_agent_s_next_wake_doesn_t_wait_for_the_user_sim_s_copy(monkey
     assert rig.sent[1] and any("blue" in text for text in rig.sent[1])
     [read] = _sim_reads(rig, context)
     assert read["user_sim_trajectory_urls"] == [SIM_DOCUMENT] and "user-1" in seen["copies"]
+
+
+@pytest.mark.asyncio
+async def test_a_user_sim_copy_still_going_when_the_run_is_stopped_before_it_settles_is_cancelled(monkeypatch,
+                                                                                                   tmp_path):
+    seen = _reads(monkeypatch, gate=asyncio.Event())  # never set: every copy is still going
+
+    async def stopped(self):  # a second stop, landing in the run's end before its copies are settled
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(ao._Run, "_pending_at_end", stopped)
+    rig = _asking_rig(monkeypatch, tmp_path)
+    await rig.arm()
+
+    with pytest.raises(asyncio.CancelledError):
+        await rig.run(rig.step(), _offering(rig, prescribed=True, user_sim=TRAJECTORY))
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert "user-1" in seen["cancelled"] and "user-1" not in seen["copies"]

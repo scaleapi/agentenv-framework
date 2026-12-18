@@ -708,17 +708,21 @@ _SIM_DOCUMENT = "file:///store/atif/instance_id=ti-1/hannah/conversation.json"
 
 
 def _trajectory_reads(monkeypatch, gate: asyncio.Event | None = None) -> dict[str, list]:
-    """The user sim's native reads and atif/1 copies, by task; each copy, once ``gate`` is set, a valid record of its
-    conversation's document in the run's folder for the user sim."""
-    seen: dict[str, list] = {"native": [], "copies": []}
+    """The user sim's native reads and atif/1 copies, by task, and the copies cancelled while waiting; each copy, once
+    ``gate`` is set, a valid record of its conversation's document in the run's folder for the user sim."""
+    seen: dict[str, list] = {"native": [], "copies": [], "cancelled": []}
 
     async def native(url, ext, task_id, prefix, name, **kwargs):
         seen["native"].append(task_id)
         return StoredTrajectory(f"{prefix}{name}.json", "shots/1")
 
     async def stored(self, task_id, name):
-        if gate is not None:
-            await gate.wait()
+        try:
+            if gate is not None:
+                await gate.wait()
+        except asyncio.CancelledError:
+            seen["cancelled"].append(task_id)
+            raise
         seen["copies"].append(task_id)
         return AtifRecord(url=_SIM_DOCUMENT, task_id=task_id, through_step=2 * len(seen["copies"]), status="valid",
                           rules=[], reason=None, validator_version="v", adapter_version="a", aux_url=None,
@@ -839,7 +843,29 @@ async def test_a_user_sim_copy_still_going_when_the_step_ends_is_left_without_a_
     await asyncio.wait_for(_step().execute(ctx), 10)
 
     urls, records = _calls(ctx)
-    assert seen == {"native": [], "copies": []} and urls == [None, None]
+    assert (seen["native"], seen["copies"]) == ([], []) and urls == [None, None]
     assert [(r["format"], r["atif"]["status"], r["atif"]["reason"]) for r in records] == [
         (None, "unavailable", "timeout")] * 2
     assert [_full(r)["user_sim_trajectory_urls"] for r in _reads(ctx)] == [[None], [None]]
+
+
+@pytest.mark.asyncio
+async def test_a_user_sim_copy_still_going_when_the_step_is_cancelled_is_cancelled_with_it(monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("draft one"), HANG], USER: [said("reply", "more")]})
+    seen = _trajectory_reads(monkeypatch, asyncio.Event())
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    step = asyncio.ensure_future(_step().execute(ctx))
+
+    async def read_once():  # the user sim answered once, so its copy is going and the agent's next turn hangs
+        while not ctx.metadata.get("user_sim_reads", {}).get("talk"):
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(read_once(), 10)
+
+    step.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await step
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert len(seen["cancelled"]) == 1 and seen["copies"] == []

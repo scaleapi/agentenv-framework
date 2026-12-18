@@ -28,8 +28,8 @@ from tst.unit.task_step.always_on_harness import Fail, Rig
 from tst.unit.task_step.test_deploy_user_sim_agent import DESCRIPTION, HANNAH, _always_on, _Deploy, _rig_context
 from tst.unit.task_step.test_deploy_user_sim_agent import _step as _deploy_step
 from tst.unit.task_step.test_prompt_agent_built_in_user_sim import (
-    _NATIVE_ONLY, _OFFERS_ATIF, _SIM_DOCUMENT, AGENT, USER, Peers, _context, _offering, _step, _trajectory_reads, said,
-    text)
+    _NATIVE_ONLY, _OFFERS_ATIF, _SIM_DOCUMENT, AGENT, HANG, USER, Peers, _context, _offering, _step, _trajectory_reads,
+    said, text)
 
 pytestmark = pytest.mark.usefixtures("local_stores")
 
@@ -642,3 +642,27 @@ async def test_a_rating_whose_copy_isn_t_had_keeps_its_native_trajectory(monkeyp
     assert seen["copies"] == [] and len(seen["native"]) == 2 and url.endswith(".json")
     assert record["format"] == "shots/1"
     assert (record["atif"] and (record["atif"]["status"], record["atif"]["reason"])) == atif
+
+
+@pytest.mark.asyncio
+async def test_a_rating_s_copy_still_going_when_the_step_is_cancelled_is_cancelled_with_it(monkeypatch):
+    peers = Peers(monkeypatch, {AGENT: [text("draft one")], USER: [said("no_reply"), text("a solid 4"), HANG]})
+    _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    await _step().execute(ctx)
+    seen = _trajectory_reads(monkeypatch, asyncio.Event())  # the rating's copies never arrive
+    rating = asyncio.ensure_future(_hannah_rater().execute(ctx))
+
+    async def asked_again():  # the malformed answer's copy is going and the retry hangs
+        while len(_user_asks(peers)) < 3:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(asked_again(), 10)
+
+    rating.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await rating
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert len(seen["cancelled"]) == 1 and seen["copies"] == []
