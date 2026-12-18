@@ -1,0 +1,136 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-proxy-chat",
+ "agent": {
+  "name": "agentenv-proxy",
+  "version": "1.0.0"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-18T00:41:45.554811Z",
+   "source": "user",
+   "message": "Create hello.py that prints the sum of the integers 1 to 100, run it with python3 using the bash tool, and reply with only the number it prints.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-proxy-chat",
+     "task_id": "24ded1ee-bcda-4962-be52-3950d4b2f6c6",
+     "message_id": "c070ccc198504371b23456a009e79a94",
+     "turn": 2
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-18T00:41:45.554941Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "",
+   "reasoning_content": "The user wants me to:\n1. Create a file called hello.py that prints the sum of integers 1 to 100\n2. Run it with python3\n3. Reply with only the number it prints\n\nLet me first create the file, then run it.\n\nThe sum of integers 1 to 100 can be calculated using the formula n*(n+1)/2 = 100*101/2 = 5050, but I can also use a simple loop or the sum() function in Python.\n\nLet me create the file and run it.",
+   "tool_calls": [
+    {
+     "tool_call_id": "toolu_vrtx_01JVknUCU5QjEjMK2FrDrDem",
+     "function_name": "bash",
+     "arguments": {
+      "command": "cat > hello.py << 'EOF'\nprint(sum(range(1, 101)))\nEOF\n"
+     }
+    },
+    {
+     "tool_call_id": "toolu_vrtx_01XiuijHVc87Uzywj3R2FtS6",
+     "function_name": "bash",
+     "arguments": {
+      "command": "python3 hello.py"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "toolu_vrtx_01JVknUCU5QjEjMK2FrDrDem",
+      "content": "",
+      "extra": {
+       "agentenv": {
+        "exit_code": 0
+       }
+      }
+     },
+     {
+      "source_call_id": "toolu_vrtx_01XiuijHVc87Uzywj3R2FtS6",
+      "content": "5050\n",
+      "extra": {
+       "agentenv": {
+        "exit_code": 0
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 648,
+    "cached_tokens": 0,
+    "completion_tokens": 245,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "reasoning": [
+      {
+       "chars": 400,
+       "visibility": "raw",
+       "signature": "EvgECoQBCCQQAhgCKkA3LdonzFIW6IC6+1L2vCzPcb46OVsOr3xgTwh+7k2RqBYwzJxanenuwFbnfMkk47wcs3YRdvCURE8W9Kc1peJXMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAcqCktkGEgxO/Tub/T0YdsrS7WsaDEi7Mpgf6glPialOnCIwJTUk05JFEvUvy0vVeiOvdBUoImQ0AIMTIeuBTWYJ6vRvwPC4NuXflDHT9iHE/QKUKqADjm6pSopk5x+qnIIBBCYAP5p6WYUerN5TBGj3GsGt69rhjwvqWvdhG7JE35WD+urcsLYzjEicck3z5UVXpyafLndg7PpHMXuArd6rAv2kTYYvesg3D/Bo9Xv1X7w8q3Lz+yLRW2hv4AhFDNu/gNRWiW5XdhOsGzdYlL92Jjh/vPP9v8rToRqd6AMo8L2MHiDRryC8rZ+pDSXe9+lquZXjqIudkwNk2AM/O21zO9E2AWXAU3dLKSWgkPSsVP25vaYfNxj48Rjqyv/LmsLKPQDP2nTVc5aUC9UpC8u8sbXuiB5CbKpVHz3VZjjDC2LiD+9DW5+moW/U0vo9FAU439tWQnbfSY5vJCMGXGzuBgkNJz3cG+yxFYgdVzir0HnS+rhWBXCJPLUDGMbWjSrchS7hyuHbZV4hdRBIPn4EmFTqo22phE+2XvJgN2SoM8WH6ozsr0AHOtokbnXVSoqJlGStr4YyXD0IPkpWp0W2VMpsX7YQh8isvuLmtsOR7rpMF52R1qSmeeFXcotvBax0kc0A6XI05egaZSKIRfgfUC+MW0gYAQ=="
+      }
+     ]
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-18T00:41:47.533163Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "5050",
+   "metrics": {
+    "prompt_tokens": 963,
+    "cached_tokens": 0,
+    "completion_tokens": 5,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 1611,
+  "total_completion_tokens": 250,
+  "total_cached_tokens": 0,
+  "total_steps": 3,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "agentenv-proxy/v1",
+   "adapter": {
+    "name": "agentenv-proxy-atif",
+    "version": "1.0.0"
+   }
+  }
+ }
+}

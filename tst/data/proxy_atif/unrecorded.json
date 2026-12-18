@@ -4,27 +4,27 @@
  "turns": [
   {
    "turn": {
-    "index": 0,
+    "index": 2,
     "context_id": "ctx-proxy-unrecorded",
-    "task_id": "d3b53496-ae06-4e1b-beb8-6cd0266e664b",
-    "message_id": "bc2b0a06e8e04c3abc38bed87b3bc0f8",
+    "task_id": "99fa9ad9-5507-4940-a6c7-bf34cc03313c",
+    "message_id": "962aa3d98bf14a09936ca1bf48e83ad8",
     "agent_name": "agentenv-proxy",
     "agent_version": "1.0.0",
-    "started_at": "2026-12-18T00:29:11.283094Z",
+    "started_at": "2026-12-18T00:41:57.280535Z",
     "inbound": [
      "Run echo hi."
     ],
     "state": "completed",
     "final": [
-     "hi\nexit code 0"
+     "hi"
     ],
-    "ended_at": "2026-12-18T00:29:11.340350Z"
+    "ended_at": "2026-12-18T00:41:57.335218Z"
    },
    "native": [
     {
      "name": "bash",
-     "start_time": "2026-12-18T00:29:11.284012+00:00",
-     "end_time": "2026-12-18T00:29:11.338560+00:00",
+     "start_time": "2026-12-18T00:41:57.281975+00:00",
+     "end_time": "2026-12-18T00:41:57.333838+00:00",
      "status": {
       "status_code": "OK"
      },
@@ -37,15 +37,15 @@
     },
     {
      "name": "turn",
-     "start_time": "2026-12-18T00:29:11.283161+00:00",
-     "end_time": "2026-12-18T00:29:11.340096+00:00",
+     "start_time": "2026-12-18T00:41:57.280649+00:00",
+     "end_time": "2026-12-18T00:41:57.335037+00:00",
      "status": {
       "status_code": "OK"
      },
      "attributes": {
       "gen_ai.operation.name": "chain",
       "gen_ai.prompt": "{\"prompt\": \"Run echo hi.\", \"system_prompt\": null}",
-      "gen_ai.completion": "{\"content\": [{\"type\": \"text\", \"text\": \"hi\\nexit code 0\"}]}"
+      "gen_ai.completion": "{\"content\": [{\"type\": \"text\", \"text\": \"hi\"}]}"
      }
     }
    ],

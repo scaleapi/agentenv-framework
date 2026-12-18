@@ -8,21 +8,21 @@
  "steps": [
   {
    "step_id": 1,
-   "timestamp": "2026-12-18T00:29:11.283094Z",
+   "timestamp": "2026-12-18T00:41:57.280535Z",
    "source": "user",
    "message": "Run echo hi.",
    "extra": {
     "agentenv": {
      "context_id": "ctx-proxy-unrecorded",
-     "task_id": "d3b53496-ae06-4e1b-beb8-6cd0266e664b",
-     "message_id": "bc2b0a06e8e04c3abc38bed87b3bc0f8",
-     "turn": 0
+     "task_id": "99fa9ad9-5507-4940-a6c7-bf34cc03313c",
+     "message_id": "962aa3d98bf14a09936ca1bf48e83ad8",
+     "turn": 2
     }
    }
   },
   {
    "step_id": 2,
-   "timestamp": "2026-12-18T00:29:11.284012Z",
+   "timestamp": "2026-12-18T00:41:57.281975Z",
    "source": "agent",
    "message": "",
    "tool_calls": [
@@ -51,9 +51,9 @@
   },
   {
    "step_id": 3,
-   "timestamp": "2026-12-18T00:29:11.340350Z",
+   "timestamp": "2026-12-18T00:41:57.335218Z",
    "source": "agent",
-   "message": "hi\nexit code 0",
+   "message": "hi",
    "llm_call_count": 0,
    "extra": {
     "agentenv": {

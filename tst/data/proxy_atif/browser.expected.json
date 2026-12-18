@@ -1,0 +1,174 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-proxy-browser",
+ "agent": {
+  "name": "agentenv-proxy",
+  "version": "1.0.0"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-18T00:41:49.357065Z",
+   "source": "user",
+   "message": "Use the browser tools to open https://example.com, then call the screenshot tool with no filename so the image comes back to you, and reply with the main heading you see in it.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-proxy-browser",
+     "task_id": "339db20f-e448-4920-9fac-a4579bdbfea0",
+     "message_id": "e3fcdd3e78d64fecb530bc65663a582f",
+     "turn": 2
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-18T00:41:49.357217Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "",
+   "reasoning_content": "The user wants me to:\n1. Open https://example.com using browser navigation\n2. Take a screenshot with no filename (so it comes back in the response)\n3. Tell them what the main heading is\n\nLet me start by navigating to the URL, then taking a screenshot.",
+   "tool_calls": [
+    {
+     "tool_call_id": "toolu_vrtx_011ei9ibWtvacjo7pxEd9NAT",
+     "function_name": "browser_navigate",
+     "arguments": {
+      "url": "https://example.com"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "toolu_vrtx_011ei9ibWtvacjo7pxEd9NAT",
+      "content": "### Ran Playwright code\n```js\nawait page.goto('https://example.com');\n```\n### Page\n- Page URL: https://example.com/\n- Page Title: Example Domain\n### Snapshot\n- [Snapshot](.playwright-mcp/page-2026-12-18T00-41-51-005Z.yml)"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 5767,
+    "cached_tokens": 0,
+    "completion_tokens": 127,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "reasoning": [
+      {
+       "chars": 251,
+       "visibility": "raw",
+       "signature": "EuMDCoQBCCQQAhgCKkBzYZbq0i1Ewe7hLP+aWmIDpIi36KSrJp38homznAvnCD5y3rJCxoRDmlBRn/1MhbHUleGBL5pzngyZwThZgAv8MhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAc6CktkGEgwGnV2RHqggjn91Wm0aDCqBcxFo4jzlgLZbvSIwoMcKxUD5Zyj/04aBEQE6W02riyWSKIlenSgLuESp+lWGMbQtS+4FcKHQb1XC6KdsKosCDnGibfl5sT58CcqtRdHIlspMK8sZmZBgdhzji8sxNxuYPqWFEJlkGlEiDdw6ln29TA82SbxXrZeZqSAxicWZzEgCQm6QzueQgYgf5R9thceDpaGPSMM1gbY0Tbp7Cuh1v1bWRWDomLvY4Mi7wOhMe5ILp8ikwaBbJDUe+Ij4/tve+t0+9ATOhnbvdxMjaEKAO6C/FrnrJih/6iHyIYiSbBFtmxmvslHQjqgseqXRJ6KxgulgqmsugUQhI4M1I7Lq3Lwky/ImyMk77V3LwcU3phfQKYu02x5WZ8y9ewmZWCo+zqAb0nrIeyjn48e9zFUq0qA04mQcfkxvUo5Ref4jolBbk6RNPLKX/+MHGAE="
+      }
+     ]
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-18T00:41:51.008947Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "Now let me take a screenshot:",
+   "tool_calls": [
+    {
+     "tool_call_id": "toolu_vrtx_01KFYJNP6Di1kAQ7rPvotrcC",
+     "function_name": "browser_take_screenshot",
+     "arguments": {
+      "scale": "css"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "toolu_vrtx_01KFYJNP6Di1kAQ7rPvotrcC",
+      "content": [
+       {
+        "type": "text",
+        "text": "### Result\n- [Screenshot of viewport](.playwright-mcp/page-2026-12-18T00-41-51-933Z.png)\n### Ran Playwright code\n```js\n// Screenshot viewport and save it as .playwright-mcp/page-2026-12-18T00-41-51-933Z.png\nawait page.screenshot({\n  path: '.playwright-mcp/page-2026-12-18T00-41-51-933Z.png',\n  scale: 'css',\n  type: 'png'\n});\n```"
+       },
+       {
+        "type": "image",
+        "source": {
+         "media_type": "image/png",
+         "path": "media/8757b6f760d44b0bb96f10cac556a38aec68c21fb7f8a715ece0cb6e02148c6d.png"
+        }
+       }
+      ],
+      "extra": {
+       "agentenv": {
+        "media": {
+         "media/8757b6f760d44b0bb96f10cac556a38aec68c21fb7f8a715ece0cb6e02148c6d.png": {
+          "sha256": "8757b6f760d44b0bb96f10cac556a38aec68c21fb7f8a715ece0cb6e02148c6d",
+          "bytes": 73860,
+          "width": 1280,
+          "height": 720
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 5985,
+    "cached_tokens": 0,
+    "completion_tokens": 63,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-12-18T00:41:51.939209Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "Perfect! I can see the screenshot of https://example.com. \n\nLooking at the image, the main heading is not prominently displayed as a large H1 on the page. However, based on the page title shown in the browser and the content visible, this is the **Example Domain** page. The page displays explanatory text about the domain being reserved for documentation examples, shown in multiple languages (English, Arabic, Chinese, French, Russian, and Spanish).",
+   "metrics": {
+    "prompt_tokens": 7411,
+    "cached_tokens": 0,
+    "completion_tokens": 100,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 19163,
+  "total_completion_tokens": 290,
+  "total_cached_tokens": 0,
+  "total_steps": 4,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "agentenv-proxy/v1",
+   "adapter": {
+    "name": "agentenv-proxy-atif",
+    "version": "1.0.0"
+   }
+  }
+ }
+}
