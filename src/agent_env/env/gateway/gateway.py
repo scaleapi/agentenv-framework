@@ -80,6 +80,7 @@ from .constants import (
     SITE_LEGACY_STATE_ROUTES,
     tool_name_clashes_text,
 )
+from .activity import ServerActivity, in_state as activity_in_state
 from .browser_proxy import PING_INTERVAL_S, BrowserRoutes, TokenRedaction
 from .caller import Caller
 from .changes import ChangeAttribution
@@ -286,6 +287,7 @@ class Gateway:
         self._mcp.settings.transport_security.enable_dns_rebinding_protection = False
         self._trigger_engine = TriggerEngine(self)
         self._deferred = DeferredCalls(self)
+        self._server_activity = ServerActivity()
         if self.website_urls:
             @self._mcp.tool(name="list_website_urls", description="List available website URLs that can be browsed.")
             async def list_website_urls() -> list[str]:
@@ -408,7 +410,15 @@ class Gateway:
 
         @self._mcp.custom_route("/triggers/state", methods=["GET"])
         async def triggers_state(request: Request) -> Response:
-            return self._json_response(self._deferred.in_state(self._trigger_engine.state()), 200)
+            names = {key: self._environment_name(key) for key in self.rest_proxy_urls}
+            # Read before the servers are asked: a server that drops a release its own clock reading has reached
+            # then never lists one this reading has passed.
+            now = self._clock.now()
+            activity = await self._server_activity.read(
+                [(names[key], url) for key, url in self.rest_proxy_urls.items()],
+                {names[key]: headers for key in names if (headers := self._child_control_headers(key))})
+            state = self._deferred.in_state(self._trigger_engine.state())
+            return self._json_response(activity_in_state(state, activity, now), 200)
 
         @self._mcp.custom_route("/triggers/usage", methods=["GET"])
         async def triggers_usage(request: Request) -> Response:
@@ -652,6 +662,14 @@ class Gateway:
         if owner is None:
             return value
         return value if path == CLOCK_WATCH_PATH or child == owner else None
+
+    def _child_control_headers(self, child: str) -> dict[str, str] | None:
+        """The headers that carry the control token the backing server ``child`` takes, for a call the gateway makes to
+        it itself: the child's own token, or the gateway's for a child that takes that; None for one that takes none."""
+        bearer = self._child_bearers.get(child) or (self._control_bearer if child in self._control_token_children else None)
+        if bearer is None:
+            return None
+        return {"Authorization": bearer.decode(), CONTROL_TOKEN_HEADER: bearer.decode().removeprefix("Bearer ")}
 
     def _with_token_header(self, path: str, headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
         """``headers`` going on to ``path``, with the token they carry to a child's /svc route in ``CONTROL_TOKEN_HEADER``

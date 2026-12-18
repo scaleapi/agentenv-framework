@@ -8,9 +8,12 @@ proxy >= actual load time.
 """
 
 import os
+from datetime import datetime
 from enum import Enum
 from uuid import uuid4
 import secrets
+
+from .clock import _parse_rfc3339
 
 # Max end-to-end time for a single service's data load (seconds).
 #
@@ -106,6 +109,8 @@ EXT_DISABLE_TOOL_URI = "urn:agentenv:disable-tool/v1"
 EXT_ENABLE_TOOL_URI = "urn:agentenv:enable-tool/v1"
 EXT_TRIGGERS_URI = "urn:agentenv:triggers/v1"
 EXT_CLOCK_URI = "urn:agentenv:clock/v1"
+# What a backing server serves, not the gateway: what it is doing now, which GET /triggers/state passes on.
+EXT_ACTIVITY_URI = "urn:agentenv:activity/v1"
 EXT_TRAJECTORY_URI = "urn:agentenv:trajectory/v1"
 EXT_STEP_URI = "urn:agentenv:step/v1"
 EXT_STATE_URI = "urn:agentenv:state/v1"
@@ -155,6 +160,18 @@ TRIGGER_STATUSES = ("armed", "firing", "queued", "fired", "failed", "cancelled")
 
 # A fire is in flight; `queued` also has further provoking calls already waiting to be drained.
 TRIGGER_IN_FLIGHT_STATUSES = ("firing", "queued")
+
+
+
+def trigger_in_flight(row: dict, now: datetime) -> bool:
+    """Whether a trigger's row in a GET /triggers/state shows it at work at ``now``: checking its state, or with a fire in
+    flight that isn't just waiting for a later time."""
+    if row.get("evaluating"):
+        return True
+    if row["status"] not in TRIGGER_IN_FLIGHT_STATUSES and not row.get("pending"):
+        return False
+    return not (row.get("waiting") and row.get("resumes_at") and _parse_rfc3339(row["resumes_at"]) > now)
+
 
 # Deferred-call status vocabulary, part of the GET /triggers/state contract (each of `deferred_calls`).
 DEFERRED_CALL_PENDING = "pending"
@@ -303,7 +320,7 @@ GATEWAY_EXTENSIONS = [
     },
     {
         "uri": EXT_TRIGGERS_URI,
-        "description": "Register (additive add-by-id), remove, clear, or read (state) typed Action/State triggers + the firing log (harness control path); usage lists every call made to an executor so far with the usage it reported, under the gateway's boot id. config sets the engine's opt-in setting concurrent_fires (a repeat trigger whose actions are all contact replies (nl) or notifications (notify) runs its fires side by side instead of queueing).",
+        "description": "Register (additive add-by-id), remove, clear, or read (state) typed Action/State triggers + the firing log (harness control path); state also passes on what the backing servers report through urn:agentenv:activity/v1: at_work lists work under way that takes real time, and a held release counts in next_event_at; usage lists every call made to an executor so far with the usage it reported, under the gateway's boot id. config sets the engine's opt-in setting concurrent_fires (a repeat trigger whose actions are all contact replies (nl) or notifications (notify) runs its fires side by side instead of queueing).",
         "params": {"endpoint": "/triggers/register", "features": list(TRIGGER_FEATURES), "methods": {
             "register": {"method": "POST", "endpoint": "/triggers/register", "request": {"type": "object", "properties": {"watch_roles": {"type": "array", "items": {"type": "string"}}, "executor": {"type": "object"}, "executors": {"type": "object"}, "triggers": {"type": "array"}}, "required": ["triggers"]}},
             "config": {"method": "POST", "endpoint": "/triggers/config", "request": {"type": "object", "properties": {"concurrent_fires": {"type": "boolean"}}}},

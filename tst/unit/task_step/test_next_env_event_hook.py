@@ -14,6 +14,7 @@ from mcp.types import CallToolResult, TextContent
 import agent_env
 from agent_env.env.env import DeployedGatewayEnv
 from agent_env.env.gateway import gateway as gw_mod
+from agent_env.env.gateway.activity import Activity
 from agent_env.env.gateway.clock import Clock
 from agent_env.env.gateway.constants import EXT_CLOCK_URI, GATEWAY_EXTENSIONS, WELL_KNOWN_PATH
 from agent_env.env.gateway.gateway import Gateway
@@ -316,3 +317,27 @@ class _StateEnv:
         made = self.due_reads and not due
         return {"triggers": [], "next_event_at": None if made else "2026-03-03T09:00:01Z", "deferred_calls": [
             {"key": "m1", "at": "2026-03-03T09:00:01Z", "status": "done" if made else "pending", "due": due}]}
+
+
+@pytest.mark.asyncio
+async def test_work_a_server_has_under_way_ends_before_the_clock_jumps(hook, gateway, monkeypatch):
+    _register(gateway, {"id": "w-1", "when": {"type": "time", "at": "2026-03-03T09:00:00Z"},
+                        "actions": _add("rug listed")})
+    running = ["build: unit tests"]
+
+    async def read(*_):
+        return Activity(running=list(running))
+
+    monkeypatch.setattr(gateway._server_activity, "read", read)
+    turn = Turn(context=_context(), step_id="week", hook=PostTurnHook("next-env-event", None, {}, hook.post_turn),
+                answer=_Answer(None, _no_trigger), number=1, last=False, agent_reply="ok",
+                agent_parts=[{"kind": "text", "text": "ok"}])
+    decided = asyncio.create_task(hook.post_turn(turn, {}))
+    await asyncio.sleep(0.1)
+    assert not decided.done() and gateway._clock.read()["virtual_time"] == MONDAY
+    running.clear()
+    assert await decided == _nudge("2026-03-03T09:00:00Z")
+
+
+async def _no_trigger():
+    return None
