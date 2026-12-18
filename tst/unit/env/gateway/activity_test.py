@@ -173,6 +173,25 @@ async def test_a_held_release_the_clock_has_reached_is_at_work_until_its_server_
 
 
 @pytest.mark.asyncio
+async def test_a_release_the_clock_passes_while_its_server_answers_is_still_ahead(tmp_path, monkeypatch):
+    async with _chat(tmp_path, monkeypatch) as (gw, _):
+        await _arm(gw, rate=0)
+        build = _Build(monkeypatch, gw)
+        build.held = [AFTER_T0]
+        answer = build.handle
+
+        def answer_then_pass_the_release(request: httpx.Request) -> httpx.Response:
+            response = answer(request)
+            if request.url.path == build.path:
+                gw._clock.advance("2100-01-02T00:00:00Z")
+            return response
+
+        build.handle = answer_then_pass_the_release
+        state = await _state(gw)
+        assert state["at_work"] == [] and state["next_event_at"] == AFTER_T0
+
+
+@pytest.mark.asyncio
 async def test_with_no_clock_a_held_release_has_no_time_to_wait_for(tmp_path, monkeypatch):
     async with _chat(tmp_path, monkeypatch) as (gw, _):
         build = _Build(monkeypatch, gw)
