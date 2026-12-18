@@ -850,6 +850,12 @@ class PromptAgentTaskStep(TaskStep):
             resumed_entry = context.metadata[checkpoints.RESUMED_KEY][self.id][-1]
             for restored, saved in zip(resumed_entry["envs"], (resumed.get("envs") or {}).values()):
                 await checkpoints.start_clock(context, saved, restored.get("clock"))
+
+        def stop_copies() -> None:
+            atif_copies.cancel()
+            if sim is not None:
+                sim.trajectories.cancel()
+
         try:
             for turn in range(start_turn, self.max_conversation_turns):
                 if checkpointer is not None and turn > start_turn and checkpointer.due():
@@ -1006,9 +1012,7 @@ class PromptAgentTaskStep(TaskStep):
                     conversation_store.mark_closed(conversation_id)
                     break
         except BaseException:
-            atif_copies.cancel()
-            if sim is not None:
-                sim.trajectories.cancel()
+            stop_copies()
             raise
         finally:
             # Before any await, so a cancellation landing in this cleanup can't skip it.
@@ -1020,11 +1024,18 @@ class PromptAgentTaskStep(TaskStep):
                 logger.warning(f"Could not close conversation {conversation_id}", exc_info=True)
             # On failure too, so a reader of the last turn knows no other follows.
             if live_turns is not None:
-                await live_turns.end()
-        for index, url in (await atif_copies.join()).items():
-            per_turn_trajectory_urls[index] = url
-        if sim is not None:
-            await sim.settle()
+                try:
+                    await live_turns.end()
+                except BaseException:
+                    stop_copies()
+                    raise
+        try:
+            for index, url in (await atif_copies.join()).items():
+                per_turn_trajectory_urls[index] = url
+            if sim is not None:
+                await sim.settle()
+        finally:
+            stop_copies()
 
         await self._persist_env_trigger_state(context)
         await capture_server_fault_logs(context, self.id)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 
 import pytest
 from agentenv_protocol.a2a_agent import TRAJECTORY_V1
@@ -869,3 +870,58 @@ async def test_a_user_sim_copy_still_going_when_the_step_is_cancelled_is_cancell
         await asyncio.sleep(0)
 
     assert len(seen["cancelled"]) == 1 and seen["copies"] == []
+
+
+
+class _LiveEndHeld:
+    def __init__(self, reached: asyncio.Event):
+        self._reached = reached
+
+    def following(self, task_id):
+        return nullcontext(None)
+
+    async def end(self):
+        self._reached.set()
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["agent_s_copies", "live_trajectory_end"])
+async def test_copies_still_going_when_the_step_is_cancelled_as_it_ends_are_cancelled_with_it(monkeypatch, held):
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [said("reply", "more"), said("done")]})
+    seen = _trajectory_reads(monkeypatch, asyncio.Event())
+    copying, joining = atif_copies.AtifCopies._stored, atif_copies.AtifCopies.join
+    cancelled: list[str] = []
+    reached = asyncio.Event()
+
+    async def stored(self, task_id, name):
+        try:
+            return await copying(self, task_id, name)
+        except asyncio.CancelledError:
+            cancelled.append(self._agent.agent_name)
+            raise
+
+    async def join(self, timeout=None):
+        if self._agent.agent_name == "solver":
+            reached.set()
+        return await joining(self, timeout)
+
+    monkeypatch.setattr(atif_copies.AtifCopies, "_stored", stored)
+    if held == "agent_s_copies":
+        monkeypatch.setattr(atif_copies.AtifCopies, "join", join)
+    else:
+        monkeypatch.setattr(pa, "LiveTurns", lambda *args, **kwargs: _LiveEndHeld(reached))
+        monkeypatch.setattr(PromptAgentTaskStep, "_live_trajectory_target", lambda *args: ("live", None, "key"))
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    next(a for a in ctx.deployed_agents if a.agent_name == "solver").a2a_card = {
+        "capabilities": {"extensions": [_OFFERS_ATIF]}}
+    step = asyncio.ensure_future(_step().execute(ctx))
+    await asyncio.wait_for(reached.wait(), 10)
+
+    step.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await step
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert sorted(cancelled) == ["hannah", "solver"] and seen["copies"] == []
