@@ -786,6 +786,16 @@ async def test_a_checkpoint_exports_every_service_whose_changes_the_changelog_do
 
 
 @pytest.mark.asyncio
+async def test_a_checkpoint_exports_a_service_the_envs_topology_keeps_out_of_the_database(monkeypatch):
+    deployed, calls = _multi_env_world(monkeypatch, [])
+    Env.get(deployed.env_id).off_database = lambda: {("gdrive", True)}
+
+    entry = await cp.save_env(TaskStepContext(instance_id="ti-1"), deployed, "talk", "cp/", 0)
+
+    assert entry["reused"] == ["gdocs"] and "gdrive" in entry["exported"]
+
+
+@pytest.mark.asyncio
 async def test_a_checkpoint_exports_everything_when_the_changelog_names_a_service_it_doesnt_know(monkeypatch):
     deployed, calls = _multi_env_world(monkeypatch, ["gdocs", "unknown_schema"])
     await cp.save_env(TaskStepContext(instance_id="ti-1"), deployed, "talk", "cp/", 0)
