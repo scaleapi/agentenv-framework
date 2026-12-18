@@ -904,6 +904,21 @@ async def test_a_disk_is_mounted_into_the_launcher_where_docker_mounts_images_el
     assert local_disk.machine_image.await_count == (0 if mounts else 1)
 
 
+@pytest.mark.asyncio
+async def test_a_disk_whose_ref_is_too_long_for_docker_to_mount_is_mounted_by_a_short_name_of_its_own(monkeypatch):
+    ref = f"localhost:5000/agentenv-computers:{'a' * 64}@sha256:{'b' * 64}"
+    tagged = []
+    monkeypatch.setattr(local_disk, "mounts_images", lambda: True)
+    monkeypatch.setattr(local_disk, "launcher", lambda: "launcher:1")
+    monkeypatch.setattr(local_disk, "docker", lambda *args, **kwargs: tagged.append(args))
+
+    first, again = await local_disk.machine_for(ref), await local_disk.machine_for(ref)
+
+    (source,) = {arg.split(",")[1].removeprefix("source=") for arg in first.args[1:]}
+    assert len(source) <= local_disk.MOUNTABLE_NAME and first == again
+    assert tagged == [("tag", ref, source)] * 2
+
+
 @pytest.mark.parametrize("info, mounts", [
     ('29.9.3 29.9.3 [["driver-type","io.containerd.snapshotter.v1"]]', True),
     ('28.0.0 28.0.0 [["driver-type","io.containerd.snapshotter.v1"]]', True),
