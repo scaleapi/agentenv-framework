@@ -167,8 +167,6 @@ class MultiEnv(Env):
         problems = browser_problems(self.browser_envs or [])
         if not problems:
             problems = self._name_problems(placed(self.browser_envs[0] if self.browser_envs else None))
-        # Which of its gateway's containers reach which, as named segments (``agent_env.env.topology``); None is the
-        # built-in segments, which place every container where it has always been.
         self.topology = None if env_topology.is_default(topology) else topology
         if not problems:
             problems = self.topology_problems()
@@ -208,8 +206,6 @@ class MultiEnv(Env):
                                                      for env in computer_envs}, [*servers, *computers])]
 
     def topology_problems(self) -> list[str]:
-        """Why its ``topology`` can't place its gateway's containers: its shape, and each name against its MCP
-        servers, its websites and the MCP server ``browser_envs`` names as its website browser."""
         browser = placed(self.browser_envs[0] if self.browser_envs else None).server
         return env_topology.problems(self.topology,
                                      servers=[env.environment_name for env in self.mcp_server_envs],
