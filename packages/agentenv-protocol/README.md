@@ -2239,10 +2239,14 @@ operations:
   "timed_out"}`, with no `exit_code` when the command was stopped and 126 when it couldn't
   start; a tool's is `{"content", "is_error"}`.
 - `record` (`{"token", "task_id", "message", "model", "usage"}`) records one model call: an
-  OpenAI chat message, an Anthropic message or a string; anything else gets 400. Once a turn
+  OpenAI chat message, an Anthropic message or a string; anything else gets 400. A thinking
+  block keeps its signature and a redacted one its data, byte for byte, as a replay sends them
+  back; an OpenAI message's `thinking_blocks`, as LiteLLM gives them, are taken over its
+  `reasoning_content`. A call the message gives no id gets one, `call_<16 hex>`. Once a turn
   records a call, each action must be one the last recorded call made, by name and
   arguments (a `bash` call by its command alone, a whole float equal to its int), and all of
-  them must run before the next `record` or the `reply`, else 409.
+  them must run before the next `record` or the `reply`, else 409. Each action is recorded as
+  the result of the call it matched, the first of two alike going to the first to run.
   Calls to tools the turn doesn't offer aren't checked. `usage` is the call's: a `Usage` the
   driver reports under `REPORTED_USAGE_KEY` (`{"agentenv_usage": usage.to_dict()}`), taken as
   given, or else the model response's own, read by `Usage.from_model_response`. It rides in
@@ -2262,9 +2266,16 @@ A turn's actions belong to it: when it closes, by reply or withdrawal, those sti
 are stopped, their whole process groups killed, and its results forgotten; the app's
 lifespan stops what runs when it shuts down. The proxy writes the turn's trajectory as it
 goes, readable live, as OTel GenAI spans in format `agentenv-proxy/v1`: `chat` for each
-recorded call, `execute_tool` for each action, and `chain` for the turn, each with an
+recorded call, with the call's whole `Usage` as `agentenv.usage`; `execute_tool` for each
+action, naming the call it ran as `gen_ai.tool.call.id` (in a turn that records no call, the
+action's own id) and, when an env tool's result isn't all text, holding it whole as
+`agentenv.tool.content`; and `chain` for the turn, each with an
 OTel status: `ERROR` for an action that failed, a command that exited nonzero or timed out,
-and a turn that ended in an error. Skills it is given
+and a turn that ended in an error. Its card offers atif/1 beside them, which `ProxyAtif`
+(`agentenv_protocol.a2a_agent.proxy_atif`) writes: a recorded call is a step with its model,
+counts and thinking, each block's signature or data in the profile; an action is the result
+of its call, an image or audio as a media file; and an action no recorded call made is a step
+with no model call. Skills it is given
 are written to `~/skills/<name>/`, once each, and a turn names each one's folder.
 `ProxyAgent(shell=False)` is a proxy for an agent that works in no sandbox: it offers no
 `bash` and keeps no skills. It holds the env servers' headers as any agent does, so run it

@@ -297,17 +297,16 @@ def _assistant(blocks: list[dict], api: str) -> dict:
 
 def check_replay(recorded: dict[str, Any], api: str, model: Model) -> list[str]:
     """The copy's conversation sent back to go on from its last call's results, as it is and with the signature of
-    the thinking that made the call changed, which the provider must refuse."""
+    its latest thinking changed, which the provider must refuse: a model thinks as its turn starts, so that thinking
+    is the turn's, which the provider checks."""
     messages = replayed(recorded["turns"][-1]["document"], api)
-    last = next((message for message in reversed(messages) if message["role"] == "assistant"), None)
-    if last is None or not any(block.get("signature") for block in _blocks(last, api)):
-        return [f"FAIL {recorded['scenario']}: the copy's last call came with no signed thinking to replay"]
+    if not _signed(messages, api):
+        return [f"FAIL {recorded['scenario']}: the copy's conversation has no signed thinking to replay"]
     found = []
     for tampered in (False, True):
         sent = json.loads(json.dumps(messages))
         if tampered:
-            assistant = next(message for message in reversed(sent) if message["role"] == "assistant")
-            block = next(block for block in _blocks(assistant, api) if block.get("signature"))
+            block = _signed(sent, api)[-1]
             block["signature"] = block["signature"][:-12] + ("A" * 12 if block["signature"][-12:] != "A" * 12
                                                               else "B" * 12)
         response = (model.messages(None, sent, recorded["tools"]) if api == "messages"
@@ -317,6 +316,11 @@ def check_replay(recorded: dict[str, Any], api: str, model: Model) -> list[str]:
                      f"{'with a changed signature ' if tampered else ''}answered {response.status_code}"
                      f"{'' if accepted else ': ' + mask(response.text)[:200]}")
     return found
+
+
+def _signed(messages: list[dict], api: str) -> list[dict]:
+    return [block for message in messages if message["role"] == "assistant" for block in _blocks(message, api)
+            if block.get("signature")]
 
 
 def _blocks(message: dict, api: str) -> list[dict]:
