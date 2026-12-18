@@ -63,4 +63,6 @@ sets `GROK_BACKEND_SEARCH=0`, which take the CLI's `web_search` and `x_search` o
 
 A task the endpoint cuts short after the CLI's own retries (a 5xx, 408 or 425, or an outage) is resumed in its session,
 up to `GROK_API_ERROR_RETRIES` times (2 by default), while its time and turn limit allow. A CLI that prints nothing for
-`AGENT_CLI_INACTIVITY_TIMEOUT_S` (600 by default) while no tool call runs is stopped as stalled.
+`AGENT_CLI_INACTIVITY_TIMEOUT_S` (600 by default) while no tool call runs is stopped as stalled. A background
+`monitor` the model started counts as running until its timeout: the CLI prints nothing while it waits for one (a
+`sleep 1500 && echo ...` to wait for a reply), though the monitor's call completes as soon as it starts.
