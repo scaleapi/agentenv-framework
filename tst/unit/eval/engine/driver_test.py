@@ -580,3 +580,22 @@ async def test_the_lease_is_renewed_between_the_final_summarys_ledger_reads(stor
 
     monkeypatch.setattr(driver_module, "read_summary_inputs", final_read_renewing_each_time)
     assert (await driver.run()).status is EvalInstanceStatus.FINISHED
+
+
+@pytest.mark.asyncio
+async def test_a_start_whose_running_mark_fails_releases_the_instance_interrupted(stores, monkeypatch):
+    update, calls = DriverLease.update, []
+
+    def fails_once(self, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise ConnectionError("the store timed out")
+        return update(self, **kwargs)
+
+    monkeypatch.setattr(DriverLease, "update", fails_once)
+    runner = FakeRunner()
+    driver = EvalDriver(plan_eval(request(task("tasks/a")), runner), runner)
+    with pytest.raises(ConnectionError):
+        await driver.run()
+    stored = get_eval_instance(driver.instance_id)
+    assert (stored.status, stored.driver, runner.submitted) == ("interrupted", None, [])

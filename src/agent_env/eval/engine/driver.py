@@ -139,12 +139,21 @@ class EvalDriver:
         return self.plan.instance.id
 
     def start(self) -> None:
-        """Record the instance and its slots, planning, take its lease and mark it running."""
+        """Record the instance and its slots, planning, take its lease and mark it running. Should marking it fail,
+        but for a lease that moved on, it releases the instance interrupted, nothing having run, and raises."""
         create_eval_instance(self.plan.instance, self.plan.slots)
         self._event(EventKind.CREATED)
         self._lease = take_driver(self.instance_id, new_driver_holder())
-        self._lease.update(status=EvalInstanceStatus.RUNNING)
         self._renewed = time.monotonic()
+        try:
+            self._lease.update(status=EvalInstanceStatus.RUNNING)
+        except LeaseLostError as e:
+            self.failure = e
+            raise
+        except Exception as e:
+            self.failure = e
+            self._release(EvalInstanceStatus.INTERRUPTED)
+            raise
 
     async def run(self) -> EvalRun:
         """Every slot's attempt to its end, then the instance released finished. Cancelled, or failed but for a lease
