@@ -32,6 +32,7 @@ from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.artifact.registry import canonical_type, get_artifact_registry
 from agent_env.config import get_config
 from agent_env.entity.refs import EntityKind, RefRole, default_agent_refs, ref_sites
+from agent_env.env import topology as env_topology
 from agent_env.env.env import Env
 from agent_env.env.envs._deployment import provider_refusal
 from agent_env.env.envs.computer.env import ComputerEnv
@@ -943,6 +944,8 @@ class _Planner:
             named: dict[str, set[str]] = {}  # the environment_names of each list's envs
             computers: list[str] = []  # the computers' environment_names, in order
             apps: dict[str, set[str]] = {}  # each computer's apps' environment_names, when they're known
+            browser: str | None = None
+            has_unnamed_child = False
             claimed = [sites.Claim(domain, sites.SYNTHETIC, ref.where) for ref in source.references
                        if ref.where.startswith("website_envs[")
                        for domain in dict.fromkeys(self._domains(ref, store_latest))]
@@ -952,10 +955,12 @@ class _Planner:
             for ref in source.references:
                 name = self._environment_name(ref, store_latest)
                 if name is None:
+                    has_unnamed_child = has_unnamed_child or ref.kind is EntityKind.ENV
                     continue
                 group = ref.where.partition("[")[0]
                 if group == "browser_envs":  # a browser computer runs as a computer, any other browser as an MCP server
                     group = "computer_envs" if self._is_computer(ref, store_latest) else "mcp_server_envs"
+                    browser = name if group == "mcp_server_envs" else None
                 named.setdefault(group, set()).add(name)
                 if group == "computer_envs":
                     computers.append(name)
@@ -974,6 +979,11 @@ class _Planner:
                 computers, mcp_servers=named.get("mcp_server_envs", ()), websites=named.get("website_envs", ()))]
             self.problems += [f"{where}: computer_envs: {problem}" for problem in _multi_computers.app_name_problems(
                 apps, [*named.get("mcp_server_envs", ()), *named.get("website_envs", ()), *computers])]
+            topology = source.config.get("topology")
+            if not has_unnamed_child and not env_topology.shape_problems(topology):
+                self.problems += [f"{where}: {problem}" for problem in env_topology.problems(
+                    topology, servers=sorted(named.get("mcp_server_envs", set()) - {browser}),
+                    sites=sorted(named.get("website_envs", ())), browser=browser)]
             provider_type = source.config.get("env_provider_type", EnvironmentGatewayProvider.type)
             try:
                 provider = _env_provider_class(provider_type)
@@ -981,6 +991,8 @@ class _Planner:
                 continue  # the env's toml check refuses a type no installed provider has
             if provider_refusal(provider, MultiEnv) is not None:
                 continue  # and one that deploys no multi at all
+            if (reason := provider_refusal(provider, MultiEnv, topology=topology)) is not None:
+                self.problems.append(f"{where}: env_provider_type {provider_type!r} {reason}")
             reason = provider_refusal(provider, MultiEnv, mcp_names=named.get("mcp_server_envs", ()),
                                       website_names=named.get("website_envs", ()))
             if reason is not None:

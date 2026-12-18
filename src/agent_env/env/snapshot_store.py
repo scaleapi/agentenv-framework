@@ -104,6 +104,9 @@ class EnvSnapshot:
             )
 
         env_id = deployed_env.env_id
+        if off := sorted(name for name, _ in env.off_database()):
+            raise NotImplementedError(f"A snapshot holds the state store alone, and env '{env_id}' has a topology that "
+                                      f"keeps {', '.join(off)} out of it")
         without_our_gateway = (f"Snapshot capture needs our gateway and its local Postgres store; env '{env_id}' was deployed by "
                                f"env_provider_type '{deployed_env.env_provider_type}'")
         if not isinstance(deployed_env, DeployedSandboxEnv):

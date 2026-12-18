@@ -133,6 +133,17 @@ def problems(topology: Any, *, servers: list[str], sites: list[str], browser: st
     return found
 
 
+def off_database(topology: Any, *, servers: list[str], sites: list[str],
+                 browser: str | None = None) -> tuple[frozenset[str], frozenset[str]]:
+    """The servers and the sites that share no segment with the state store."""
+    if is_default(topology):
+        return frozenset(), frozenset()
+    placement = realize(topology, Stack(servers=tuple(servers), sites=tuple(Site(name, backend=name) for name in sites),
+                                        browser=browser))
+    return (frozenset(name for name in servers if not placement.server_gets_schema(name)),
+            frozenset(name for name in sites if not placement.site_gets_schema(name)))
+
+
 def realize(topology: Any, stack: Stack) -> Placement:
     """``stack`` placed as ``topology`` says: a named segment replaces the built-in of that name, an unnamed built-in
     keeps its members, and any other name adds a segment. A site's backend joins only a segment that holds the state
