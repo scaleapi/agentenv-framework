@@ -4,6 +4,7 @@ bridge for provider-prefixed models, and its errors."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -305,3 +306,168 @@ def test_an_endpoint_ending_in_v1_gets_litellms_routes_once(upstream, agent, cli
 
     assert [str(request.url) for request in upstream.requests] == [
         f"{BASE}/gemini/v1beta/models/gemini-3.1-pro-preview:generateContent?alt=json", f"{BASE}/v1/chat/completions"]
+
+
+# ── a generate answer is streamed back as it arrives ─────────────────────────────
+
+
+_FIRST = b'data: {"candidates":[{"content":{"parts":[{"text":"a"}]}}]}\n\n'
+_LAST = (b'data: {"candidates":[{"content":{"parts":[{"text":"b"}]}}],'
+         b'"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":5,"totalTokenCount":12}}\n\n')
+
+
+class _HeldAnswer(httpx.AsyncByteStream):
+    """An answer whose first event comes at once and whose last waits for ``release``, as a model's long answer
+    does; with ``fail``, the connection breaks instead of the last event."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.release = asyncio.Event()
+        self.fail = fail
+        self.closed = False
+
+    async def __aiter__(self):
+        yield _FIRST
+        await self.release.wait()
+        if self.fail:
+            raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+        yield _LAST
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def _call(app, path: str, query: str = "alt=sse"):
+    """Drive one call through the app over ASGI, as the CLI's HTTP request reaches it, and hand back the queue of
+    ASGI messages it sends, as they are sent, with the task serving it."""
+    sent: asyncio.Queue = asyncio.Queue()
+    body = json.dumps(_GREQ).encode()
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": path, "raw_path": path.encode(), "query_string": query.encode(), "root_path": "",
+             "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+             "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8000)}
+    messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        if messages:
+            return messages.pop(0)
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(app(scope, receive, sent.put))
+    return sent, task
+
+
+async def _next_body(sent: asyncio.Queue) -> bytes:
+    while True:
+        message = await asyncio.wait_for(sent.get(), 5)
+        if message["type"] == "http.response.body" and (message.get("body") or not message.get("more_body")):
+            return message.get("body", b"")
+
+
+@pytest.mark.asyncio
+async def test_a_generate_answer_reaches_the_cli_before_the_model_has_finished_it(upstream, agent, app):
+    held = _HeldAnswer()
+    upstream.response = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=held)
+    _route(agent, model="gemini-4-neon", project_id="p-1")
+    calls = agent._routes[TOKEN].calls
+
+    sent, task = await _call(app, STREAM)
+    start = await asyncio.wait_for(sent.get(), 5)
+
+    assert (start["type"], start["status"]) == ("http.response.start", 200)
+    assert (b"content-type", b"text/event-stream") in start["headers"]
+    assert await _next_body(sent) == _FIRST
+    assert (calls.running, calls.records) == (1, [])
+
+    held.release.set()
+    assert await _next_body(sent) == _LAST
+    await asyncio.wait_for(task, 5)
+
+    assert calls.running == 0 and held.closed
+    (record,) = calls.records
+    assert (record["outcome"], record["status"], record["model"]) == ("answered", 200, "gemini-3.1-pro-preview")
+    assert (record["usage"]["input_tokens"], record["usage"]["output_tokens"]) == (7, 5)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_breaks_off_ends_the_stream_short_and_is_a_refused_call(upstream, agent, app):
+    """The stream ends without the rest of the answer, which the CLI retries as a stream with no finish reason,
+    rather than the connection being torn down, which it would not retry."""
+    held = _HeldAnswer(fail=True)
+    upstream.response = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=held)
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+
+    sent, task = await _call(app, STREAM)
+    assert await _next_body(sent) == _FIRST
+    held.release.set()
+    assert await _next_body(sent) == b""
+    await asyncio.wait_for(task, 5)
+
+    assert calls.running == 0 and held.closed
+    assert [(r["outcome"], r["status"]) for r in calls.records] == [("refused", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_cli_that_hangs_up_mid_answer_closes_the_upstream_and_counts_the_call_refused(upstream, agent, app):
+    held = _HeldAnswer()
+    upstream.response = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=held)
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+    first_body = asyncio.Event()
+    body = json.dumps(_GREQ).encode()
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            first_body.set()
+            await asyncio.Event().wait()
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": STREAM, "raw_path": STREAM.encode(), "query_string": b"alt=sse", "root_path": "",
+             "headers": [(b"content-length", str(len(body)).encode())],
+             "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8000)}
+    requests = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def first_receive():
+        return requests.pop(0) if requests else await receive()
+
+    task = asyncio.create_task(app(scope, first_receive, send))
+    await asyncio.wait_for(first_body.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert calls.running == 0 and held.closed
+    assert [(r["outcome"], r["status"]) for r in calls.records] == [("refused", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_waits_for_a_streaming_answer_and_counts_it_once_ended(upstream, agent, app):
+    held = _HeldAnswer()
+    upstream.response = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=held)
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+
+    sent, task = await _call(app, STREAM)
+    await _next_body(sent)
+    settled = asyncio.create_task(a2a_server._settled(calls))
+    await asyncio.sleep(0.2)
+    assert not settled.done()
+
+    held.release.set()
+    await asyncio.wait_for(task, 5)
+    await asyncio.wait_for(settled, 1)
+    assert a2a_server._turn_usage(calls, 0, []).output_tokens == 5
+
+
+def test_an_error_answer_is_passed_back_whole_and_counts_nothing(upstream, agent, client):
+    upstream.response = httpx.Response(429, json={"error": "slow down"})
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+
+    response = client.post(STREAM + "?alt=sse", json=_GREQ)
+
+    assert (response.status_code, response.json()) == (429, {"error": "slow down"})
+    assert calls.running == 0 and [(r["outcome"], r["status"]) for r in calls.records] == [("refused", 429)]
