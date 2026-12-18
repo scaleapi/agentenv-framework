@@ -95,7 +95,7 @@ def test_a_gateway_fronts_a_multi_env_with_the_topology_it_declares():
 
 def test_a_deploy_in_containers_refuses_a_topology_it_cant_keep():
     containers_only = mock_provider(SUPPORTED_SANDBOX_MODES=("container",), PRIVATE_NETWORK=True)
-    with pytest.raises(ValueError, match="can't keep them to the segments the env's topology names"):
+    with pytest.raises(ValueError, match="doesn't support the segments the env's topology sets"):
         asyncio.run(EnvironmentGatewayProvider()._deploy_gateway(
             containers_only, state_instance=None, mcp_servers=[MCPServerConfig(image="mcp-shell", environment_name="shell")],
             mcp_server_images=[], topology=ISOLATED))

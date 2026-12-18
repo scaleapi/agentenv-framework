@@ -1641,8 +1641,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 raise NotImplementedError("sidecars are only supported for VM-mode gateway deploys")
             if not env_topology.is_default(topology):
                 raise ValueError(f"Can't deploy a gateway on {type(sandbox_provider).__name__}, which runs each of "
-                                 "its containers on a sandbox of its own, so it can't keep them to the segments the "
-                                 "env's topology names")
+                                 "its containers on a sandbox of its own, so it doesn't support the segments the env's "
+                                 "topology sets. Deploy on a VM sandbox instead")
             if website_browser is not _THE_RUNS and website_browser is not None:
                 mcp_servers, mcp_server_images = _with_browser(mcp_servers, mcp_server_images, website_browser)
             return await self._deploy_via_containers(
