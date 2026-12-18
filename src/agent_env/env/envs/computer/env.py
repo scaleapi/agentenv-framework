@@ -63,7 +63,8 @@ DEFAULT_DESTINATIONS = {"linux": "Downloads", "macos": "Downloads", "windows": "
 APP_TYPE = "computer_app"
 #: The statuses of a build a deploy boots, by form: a disk may also boot unprobed, as KVM is where a disk is probed, and
 #: so may a VM bundle, which a Mac probes.
-_DEPLOYABLE = {"container": ("ready",), "disk": ("ready", "unverified"), "vm_bundle": ("ready", "unverified")}
+_DEPLOYABLE = {"container": ("ready",), "disk": ("ready", "unverified"), "vm_bundle": ("ready", "unverified"),
+               "emulator": ("ready", "unverified")}
 #: Every ``computer_*`` tool a driver can serve.
 #: What a computer env's ``tools`` gives its agents, as the tool-access changes a deploy makes for them: ``standard``,
 #: AgentEnv's ``computer_*`` tools alone; ``driver``, the driver's own alone; ``both``, every tool it serves.
@@ -287,7 +288,8 @@ class ComputerEnv(Env):
 
     def disk_size_refusal(self, form: str, disk_size_gb: float) -> Optional[str]:
         """Why a deploy of ``form`` can't have ``disk_size_gb``: a disk is the size its base makes it, which a deploy
-        doesn't enlarge."""
+        doesn't enlarge. An emulator has no size of its own: what it needs is ``min_free_gb`` free on the host that
+        boots it, which only that host can check, so no size asked of it is refused here."""
         if form in ("disk", "vm_bundle") and disk_size_gb > (size := getattr(self.computer.forms, form).min_disk_gb):
             return f"{self.id}'s disk is {size} GB, which a deploy doesn't enlarge, and it asks for {disk_size_gb:g} GB"
         return None

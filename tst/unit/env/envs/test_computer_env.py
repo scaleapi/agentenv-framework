@@ -1763,7 +1763,7 @@ async def test_site_routing_on_a_disk_computer_is_refused_before_it_boots_and_a_
     monkeypatch.setattr(ComputerEnv, "deployable_builds", lambda self, form=None: disk)
     params = {"site_routing": True, "sites": [{"name": "a", "url": "http://gw/website/a/", "domains": ["a.test"]}]}
 
-    with pytest.raises(DeployRefused, match="a disk computer runs inside a launcher container"):
+    with pytest.raises(DeployRefused, match="a disk or emulator computer runs inside a launcher container"):
         await Env.get(env.id).deploy(env_params=params)
 
     assert boots.boots == [] and routes == []
