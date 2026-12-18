@@ -418,6 +418,26 @@ async def test_a_template_error_in_a_retried_span_fails_once_with_no_rollback(st
     assert [failed.get("retried") for failed in context.metadata["failed_steps"]] == [None]
 
 
+@pytest.mark.asyncio
+async def test_a_seed_placeholder_inside_a_reference_fails_the_run_before_it_registers(store, monkeypatch):
+    registered = []
+    real_register = store_mod.register_task_instance
+
+    def _spy(*args, **kwargs):
+        registered.append(kwargs.get("task_id", args[:1]))
+        return real_register(*args, **kwargs)
+
+    monkeypatch.setattr(store_mod, "register_task_instance", _spy)
+    context = TaskStepContext(metadata={"seed": {"k": "HOME"}})
+    with pytest.raises(TemplateError, match=r"env\.V reads \$\{env:<k>\}, which holds <k>: a seed placeholder"):
+        await Task(id="t", version=1, steps=[_Templated("s", env={"V": "${env:<k>}"})]).run(context=context)
+    assert (registered, context.instance_id) == ([], None)
+
+    await Task(id="t", version=1, steps=[_Templated("s", env={"V": "<k>"})]).run(
+        context=TaskStepContext(metadata={"seed": {"k": "v"}}))
+    assert len(registered) == 1
+
+
 # --------------------------------------------------------------------------- #
 # Fields that never take templates                                              #
 # --------------------------------------------------------------------------- #
