@@ -492,6 +492,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             environment_names, instance=state_instance, host_port=host_port, host_ips=host_ips
         )
         placement = self._placement(mcp_servers, website_configs, sidecars, db_containers=bool(store_lines))
+        for warning in placement.warnings:
+            logger.warning("topology: %s", warning)
         if placement.db_networks != (_ENV_NETWORK,) and store_lines:
             store_lines = state_provider.render_compose_containers(
                 environment_names, instance=state_instance, host_port=host_port, host_ips=host_ips,

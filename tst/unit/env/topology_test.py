@@ -121,3 +121,21 @@ def test_a_topology_names_the_browser_by_its_name_or_its_group():
     assert topology.problems(_segments(web=["playwright-mcp", "@sites"]), servers=[], sites=["shop"],
                              browser="playwright-mcp") == []
     assert topology.problems(_segments(web=["@browser", "@sites"]), servers=[], sites=["shop"]) == []
+
+
+def test_the_gateway_keeps_a_network_when_the_stack_runs_nothing_beside_it():
+    assert realize(None, Stack(db_containers=False)).names == ("env-network",)
+    assert realize({"segments": {"env": []}}, Stack(db_containers=False)).names == ("env-network",)
+
+
+def test_a_live_sites_frontend_stays_where_the_site_is_placed():
+    stack = Stack(sites=(Site("shop", backend="shop-backend", frontend="shop-frontend", live=True),), browser="playwright-mcp")
+    placement = realize(None, stack)
+    assert placement.of("shop-frontend") == ("env-network", "website-network")
+    assert placement.of("shop-backend") == ("env-network",)
+
+
+def test_segments_that_are_not_a_table_are_refused_rather_than_read_as_none():
+    assert not topology.is_default({"segments": None}) and not topology.is_default({"segments": []})
+    assert topology.shape_problems({"segments": None}) == ["topology.segments is a table of segment names, each a list of entries"]
+    assert topology.is_default(None) and topology.is_default({}) and topology.is_default({"segments": {}})
