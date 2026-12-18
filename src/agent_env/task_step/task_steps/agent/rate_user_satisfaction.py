@@ -55,6 +55,7 @@ from agent_env.env.gateway.constants import EXT_CLOCK_URI
 from agent_env.config.model import ModelRole
 from agent_env.store import get_config
 from agent_env.task_step.context import DeployedAgent, PromptResponse, StepContextError, TaskStepContext
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, DeployUserSimAgentTaskStep
@@ -186,7 +187,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
         usage.start(ModelRole.USER_SIMULATOR, us.get("model"), agent)
 
         async def ask(text: str) -> dict:
-            got = await self._ask(agent, session, text, deadline, usage)
+            got = await self._ask(agent, session, text, deadline, usage, context.scrub_registry)
             calls.append(got)
             return got
 
@@ -241,7 +242,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
         return session
 
     async def _ask(self, agent: DeployedAgent, session: _Session, text: str, deadline: float,
-                   usage: StepUsage) -> dict:
+                   usage: StepUsage, secrets: ScrubRegistry) -> dict:
         """One user sim turn on ``text`` in the run's session, cut off at the step's ``deadline`` (time.monotonic()):
         ``{"text", "structured", "trajectory_url"}``, or ``{"text": None, "structured": None, "error"}``. Its usage
         goes into ``usage``, a turn cut off counting as one whose usage is unknown."""
@@ -264,14 +265,14 @@ class RateUserSatisfactionTaskStep(TaskStep):
         term = turn.reply
         usage.turn(ModelRole.USER_SIMULATOR, term)
         if turn.state != TaskState.completed and str(turn.state) != "completed":
-            return {"text": None, "structured": None, "error": ended_turn_error(turn.state, term)}
+            return {"text": None, "structured": None, "error": ended_turn_error(turn.state, term, secrets)}
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         structured = term.structured_output if isinstance(term.structured_output, dict) else None
         return {"text": raw, "structured": structured,
-                "trajectory_url": await self._trajectory(agent, session, turn.task_id, message_id, deadline)}
+                "trajectory_url": await self._trajectory(agent, session, turn.task_id, message_id, deadline, secrets)}
 
     async def _trajectory(self, agent: DeployedAgent, session: _Session, task_id: str, message_id: str,
-                          deadline: float) -> Optional[str]:
+                          deadline: float, secrets: ScrubRegistry) -> Optional[str]:
         """The user sim's trajectory for one turn, stored where the run stored its reads'; None when its card offers
         none or the run left no trajectory prefix."""
         card = agent.a2a_card or {}
@@ -281,7 +282,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
         try:
             stored = await asyncio.wait_for(fetch_native_trajectory(
                 agent.a2a_url or agent.api_url, ext, task_id, session.trajectory_prefix, message_id,
-                card=card, sandbox_type=agent.sandbox_type, headers=agent.control_headers),
+                card=card, sandbox_type=agent.sandbox_type, headers=agent.control_headers, secrets=secrets),
                 max(0.0, min(TRAJECTORY_FETCH_SECONDS, deadline - time.monotonic())))
             return stored.url
         except Exception as e:

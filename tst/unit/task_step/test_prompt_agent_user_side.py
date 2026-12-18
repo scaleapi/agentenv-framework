@@ -223,6 +223,19 @@ async def test_malformed_user_sim_output_is_sent_on_as_raw_text(monkeypatch):
     assert _stored(ctx, peers)["messages"][2] == {"role": "user", "parts": text("not json at all")}
 
 
+
+@pytest.mark.asyncio
+async def test_malformed_user_sim_output_is_logged_with_the_runs_scrubbed_values_redacted(monkeypatch, caplog):
+    secret = "sk-user-sim-0123"
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [text(f"not json {secret}")]})
+    ctx = _context(user_card=_USER_SIM_CARD)
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+
+    await _step(turns=2).execute(ctx)
+
+    [warning] = [r.getMessage() for r in caplog.records if "malformed output" in r.getMessage()]
+    assert secret not in warning and f"[redacted:{len(secret)}]" in warning
+
 @pytest.mark.asyncio
 async def test_a_user_sim_reply_missing_done_is_malformed_too(monkeypatch):
     raw = json.dumps({"message": "shorter"})
@@ -573,6 +586,24 @@ async def test_on_fail_end_closes_the_conversation_without_failing_the_step(monk
 
     assert ctx.metadata["user_sim_invalid"]["talk"]["turn"] == 1
     assert len(ctx.metadata["user_sim_gate"]["talk"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_gate_verdict_is_logged_with_the_runs_scrubbed_values_redacted(monkeypatch, caplog):
+    secret = "sk-gate-reason-0123"
+
+    async def judge(self, candidate, history, call_config, **_):
+        return {"in_role": candidate != _TAKEOVER, "reason": f"it hands over {secret}"}
+
+    monkeypatch.setattr(UserSimGate, "_judge", judge)
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [sim(_TAKEOVER), sim("shorter, please")]})
+    ctx = _context(user_card=_USER_SIM_CARD)
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+
+    await _gated(judge_model="judge-model").execute(ctx)
+
+    [warning] = [r.getMessage() for r in caplog.records if "failed the gate" in r.getMessage()]
+    assert warning.endswith(f"it hands over [redacted:{len(secret)}]")
 
 
 @pytest.mark.asyncio

@@ -26,6 +26,7 @@ from agent_env.a2a_agent.object_transfer import DEFAULT_TRAJECTORY_MAX_BYTES
 from agent_env.config import configure
 from agent_env.store.object_store import LocalFilesystemObjectStore
 from agent_env.task_step.context import DeployedAgent, PromptResponse, StepContextError, TaskStepContext
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.snapshot_utils import agent_state_capture
 from agent_env.task_step.task_steps import prompt_agent as pa
 from agent_env.task_step.task_steps.prompt_agent import (
@@ -141,9 +142,29 @@ def test_fetch_trajectory_object_named_by_target_a2a_task_id(monkeypatch):
 
     uri = asyncio.run(pa.fetch_native_trajectory(
         "http://a", {"params": {"endpoint": "/t"}}, "SERVER-ID", "s3://b/traj/",
-        "CLIENT-ID", sandbox_type="local", headers={})).url
+        "CLIENT-ID", sandbox_type="local", headers={}, secrets=ScrubRegistry())).url
     assert uri == "s3://b/traj/trajectory-CLIENT-ID.json"
     assert puts_on_loop == [False]
+
+
+def test_a_native_trajectory_returned_inline_is_stored_with_the_runs_scrubbed_values_redacted(monkeypatch):
+    client = MagicMock()
+    client.__aenter__.return_value.post = AsyncMock(return_value=SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: {"trajectory": [{"said": "sk-native-0123"}]}))
+    monkeypatch.setattr(pa.httpx, "AsyncClient", lambda *a, **k: client)
+    stored = []
+    store = SimpleNamespace(get_object_key=lambda p: "traj/",
+                            put=lambda key, body, **kwargs: stored.append(body) or f"s3://b/{key}")
+    config = SimpleNamespace(get_object_store=lambda: store)
+    monkeypatch.setattr(pa, "get_config", lambda: config)
+    monkeypatch.setattr(agent_state_capture, "get_config", lambda: config)
+    secrets = ScrubRegistry()
+    secrets.add("sk-native-0123", "API_TOKEN")
+
+    asyncio.run(pa.fetch_native_trajectory("http://a", {"params": {"endpoint": "/t"}}, "SERVER-ID", "s3://b/traj/",
+                                           "CLIENT-ID", sandbox_type="local", headers={}, secrets=secrets))
+
+    assert [json.loads(body) for body in stored] == [[{"said": "[redacted:14]"}]]
 
 
 def test_fetch_trajectory_prefers_advertised_object_mode(monkeypatch):
@@ -215,7 +236,7 @@ def test_fetch_trajectory_prefers_advertised_object_mode(monkeypatch):
             "SERVER-ID",
             "s3://b/traj/",
             "CLIENT-ID",
-            sandbox_type="local", headers={},
+            sandbox_type="local", headers={}, secrets=ScrubRegistry(),
         )
     ).url
 

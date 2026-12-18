@@ -257,6 +257,21 @@ def test_a_large_output_goes_to_the_object_store_from_a_worker_thread(monkeypatc
     assert context.metadata["verifications"]["check"]["log"] == output["log"]
 
 
+def test_a_large_output_is_stored_with_the_runs_scrubbed_values_redacted(monkeypatch):
+    store = _Store()
+    _with_store(monkeypatch, store)
+    secret = "sk-output-0123456789"
+    output = {"log": secret + "x" * verifier_module.OUTPUT_INLINE_BYTES}
+    context = TaskStepContext(instance_id="i1")
+    context.scrub_registry.add(secret, "API_TOKEN")
+
+    grade = _run(_Toy(outcome=Verification(score=1, output=output)), context).metadata["grades"]["check"]
+
+    [(body, _)] = store.puts.values()
+    assert json.loads(body) == {"log": f"[redacted:{len(secret)}]" + "x" * verifier_module.OUTPUT_INLINE_BYTES}
+    assert grade["verifier_output_ref"]["sha256"] == hashlib.sha256(body).hexdigest()
+
+
 def test_an_output_the_store_refuses_stays_inline_and_the_step_still_passes(monkeypatch):
     _with_store(monkeypatch, _Store(fail=True))
     output = {"log": "x" * (verifier_module.OUTPUT_INLINE_BYTES + 1)}

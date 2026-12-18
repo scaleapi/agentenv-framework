@@ -24,6 +24,7 @@ from agent_env.task.store import (
 from agent_env.task.task import Task, substitute_seed_in_steps
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.registry import get_task_step_registry
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.templates import (
     ESCAPED,
@@ -76,7 +77,7 @@ class _Templated(TaskStep):
 def _resolve(text: str, environ: dict[str, str] | None = None, kind: str = "env") -> str:
     step = _Templated("s")
     data = {"env": {"V": text}} if kind == "env" else {"prompt": text}
-    resolve_fields(step, data, environ or {})
+    resolve_fields(step, data, environ or {}, ScrubRegistry())
     return data["env"]["V"] if kind == "env" else data["prompt"]
 
 
@@ -115,7 +116,7 @@ def test_a_string_with_no_reference_or_escape_start_resolves_to_itself(text):
 def test_a_resolved_value_is_never_scanned_again(value):
     step = _Templated("s")
     data = {"env": {"V": "${env:X}${env:Y?d}"}}
-    read = resolve_fields(step, data, {"X": value})
+    read = resolve_fields(step, data, {"X": value}, ScrubRegistry())
     assert data["env"]["V"] == value + "d"
     assert read == {"env.V": [{"ref": "env:X", "default_used": False}, {"ref": "env:Y", "default_used": True}]}
 
@@ -197,7 +198,7 @@ def test_a_reference_that_cant_resolve_as_written_is_a_config_problem_and_fails_
     (problem,) = template_problems(step)
     assert problem.startswith(f"test_templated 's': {where} reads {reference}") and reason in problem
     with pytest.raises(TemplateError) as raised:
-        resolve_fields(step, json.loads(json.dumps(step.to_dict())), _ENVIRON)
+        resolve_fields(step, json.loads(json.dumps(step.to_dict())), _ENVIRON, ScrubRegistry())
     assert str(raised.value) == problem
     assert SENTINEL not in str(raised.value)
 
@@ -211,7 +212,7 @@ def test_a_reference_the_host_cant_satisfy_fails_the_step_naming_it_never_its_va
     step = _Templated("s", **fields)
     assert template_problems(step) == []
     with pytest.raises(TemplateError) as raised:
-        resolve_fields(step, step.to_dict(), _ENVIRON)
+        resolve_fields(step, step.to_dict(), _ENVIRON, ScrubRegistry())
     message = str(raised.value)
     assert message.startswith(f"test_templated 's': {where} reads {reference}") and reason in message
     assert SENTINEL not in message
@@ -220,7 +221,7 @@ def test_a_reference_the_host_cant_satisfy_fails_the_step_naming_it_never_its_va
 def test_every_failure_is_named_in_one_error():
     step = _Templated("s", env={"V": "${env:UNSET_X}", "W": "${secret:K}"}, prompt="${env:A}")
     with pytest.raises(TemplateError) as raised:
-        resolve_fields(step, step.to_dict(), _ENVIRON)
+        resolve_fields(step, step.to_dict(), _ENVIRON, ScrubRegistry())
     assert [failure.split(" reads ")[0] for failure in raised.value.failures] == [
         "test_templated 's': env.V", "test_templated 's': env.W", "test_templated 's': prompt"]
 
@@ -235,7 +236,7 @@ def test_a_long_reference_is_cut_in_the_message():
 def test_a_message_quotes_a_reference_on_one_line():
     step = _Templated("s", env={"V": "${env:UNSET_X?a\0b}"}, headers={"H": "${env:UNSET_X?x\r\ny}"})
     with pytest.raises(TemplateError) as raised:
-        resolve_fields(step, step.to_dict(), {})
+        resolve_fields(step, step.to_dict(), {}, ScrubRegistry())
     assert raised.value.failures == [
         "test_templated 's': env.V reads ${env:UNSET_X?a\\x00b}, whose value holds a NUL, which an environment "
         "variable can't",
@@ -261,7 +262,7 @@ def test_a_seed_value_in_a_declared_field_arrives_as_given_and_elsewhere_as_befo
     assert seeded.prompt == "cost {env:A} ${$}5 ${$}{env:A}"
     assert seeded.note == "${env:A} $5 ${env:A}"
     assert seeded.data == {"<k>": ["{env:A} ${$}5 ${$}{env:A}"]}
-    resolved = resolve_fields(seeded, data := seeded.to_dict(), {"A": "a"}) and data
+    resolved = resolve_fields(seeded, data := seeded.to_dict(), {"A": "a"}, ScrubRegistry()) and data
     assert resolved["env"] == {"V": "${env:A} $5 ${env:A}", "W": "a {env:A} $5 ${env:A}"}
     assert resolved["prompt"] == "cost {env:A} $5 ${env:A}"
 

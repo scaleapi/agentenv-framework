@@ -35,6 +35,7 @@ from agentenv_protocol.atif import FORMAT as ATIF
 from agent_env.a2a_agent.trajectory_follower import TrajectoryBatch, follow_trajectory
 from agent_env.store.base import ObjectAlreadyExistsError
 from agent_env.store.object_store import ObjectStore
+from agent_env.task_step.scrub import ScrubRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -63,11 +64,12 @@ class LiveAtif:
 
 
 class LiveTrajectoryChunks:
-    """The ``follow_trajectory`` sink that stores one turn's pages."""
+    """The ``follow_trajectory`` sink that stores one turn's pages, the run's scrubbed values (``secrets``) redacted."""
 
-    def __init__(self, store: ObjectStore, prefix_key: str, turn_id: str, *, atif: Optional[LiveAtif] = None,
-                 stop: Optional[asyncio.Event] = None) -> None:
+    def __init__(self, store: ObjectStore, prefix_key: str, turn_id: str, *, secrets: ScrubRegistry,
+                 atif: Optional[LiveAtif] = None, stop: Optional[asyncio.Event] = None) -> None:
         self._store = store
+        self._secrets = secrets
         self._directory = f"{prefix_key}{turn_id}/live/"
         self._format_written = False
         self._stored = 0
@@ -168,7 +170,7 @@ class LiveTrajectoryChunks:
         self._ended = True
 
     async def _put(self, name: str, body: bytes, content_type: str) -> None:
-        await _put(self._store, self._directory + name, body, content_type)
+        await _put(self._store, self._directory + name, self._secrets.scrub_bytes(body), content_type)
 
 
 class LiveTurn:
@@ -185,11 +187,13 @@ class LiveTurn:
         poll_interval_seconds: float,
         previous_turn_id: str | None,
         headers: Mapping[str, str],
+        secrets: ScrubRegistry,
         format: str | None = None,
         atif: Optional[LiveAtif] = None,
     ) -> None:
         self._endpoint = endpoint
         self._headers = headers
+        self._secrets = secrets
         self._format = format
         self._atif = atif
         self._store = store
@@ -209,7 +213,8 @@ class LiveTurn:
             self.links.append(
                 asyncio.create_task(_in_passing(linking, self._previous_turn_id, f"linked to turn {self._turn_id}"))
             )
-        sink = LiveTrajectoryChunks(self._store, self._prefix_key, self._turn_id, atif=self._atif, stop=self.stop)
+        sink = LiveTrajectoryChunks(self._store, self._prefix_key, self._turn_id, secrets=self._secrets,
+                                    atif=self._atif, stop=self.stop)
         self.sinks.append(sink)
         self.followers.append(
             asyncio.create_task(
@@ -236,6 +241,7 @@ async def following_live_trajectory(
     *,
     poll_interval_seconds: float,
     headers: Mapping[str, str],
+    secrets: ScrubRegistry,
     previous_turn_id: str | None = None,
     format: str | None = None,
     atif: Optional[LiveAtif] = None,
@@ -250,7 +256,7 @@ async def following_live_trajectory(
     logged and never fails the turn. The media pulls a turn's atif/1 pages started are cancelled once it ends: the
     turn's copy pulls what's left, off the turn's path."""
     turn = LiveTurn(endpoint, store, prefix_key, turn_id, poll_interval_seconds=poll_interval_seconds,
-                    previous_turn_id=previous_turn_id, headers=headers, format=format, atif=atif)
+                    previous_turn_id=previous_turn_id, headers=headers, secrets=secrets, format=format, atif=atif)
     stopped_as = TrajectoryState.FAILED
 
     try:
@@ -293,9 +299,11 @@ class LiveTurns:
     with ``atif``."""
 
     def __init__(self, endpoint: str, store: ObjectStore, prefix_key: str, *, poll_interval_seconds: float,
-                 headers: Mapping[str, str], format: str | None = None, atif: Optional[LiveAtif] = None) -> None:
+                 headers: Mapping[str, str], secrets: ScrubRegistry, format: str | None = None,
+                 atif: Optional[LiveAtif] = None) -> None:
         self._endpoint = endpoint
         self._headers = headers
+        self._secrets = secrets
         self._format = format
         self._atif = atif
         self._store = store
@@ -313,6 +321,7 @@ class LiveTurns:
             turn_id,
             poll_interval_seconds=self._poll_interval_seconds,
             headers=self._headers,
+            secrets=self._secrets,
             previous_turn_id=self._last_sent,
             format=self._format,
             atif=self._atif,

@@ -5,6 +5,8 @@ infrastructure reason is recorded the same way, then fails its step."""
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from agent_env.a2a_agent import conversation_store
@@ -89,6 +91,25 @@ async def test_the_conversation_is_what_she_saw_her_messages_and_the_agent_s_mes
     for never_shown in ("PRIVATE", "Sam: shh", "noor 30", ao.WAKE_REMINDER_TEXT, ao.MESSAGE_RULES,
                         "Any other date you see"):
         assert never_shown not in seen, never_shown
+
+
+@pytest.mark.asyncio
+async def test_the_conversation_and_timeline_record_both_sides_with_the_runs_scrubbed_values_redacted(monkeypatch, tmp_path):
+    secret = "sk-weekend-0123"
+    rig = Rig(monkeypatch, tmp_path, agent=_agent(t1=_message(f"the code is {secret}")),
+              answers=[{"outcome": "reply", "message": f"use {secret}"}])
+    await rig.arm()
+    ctx = rig.context()
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+    await rig.run(rig.step(), ctx)
+
+    chat = [text for message in rig.chat(ctx) for text in message["texts"]]
+    assert secret not in repr(chat)
+    assert any(text.endswith(f"the code is [redacted:{len(secret)}]") for text in chat)
+    assert any(text.endswith(f"Linda: use [redacted:{len(secret)}]") for text in chat)
+    assert any(text.endswith(f"Linda: use {secret}") for texts in rig.sent for text in texts)
+    timeline = json.dumps(rig.stored(ctx))
+    assert secret not in timeline and f"[redacted:{len(secret)}]" in timeline
 
 
 @pytest.mark.asyncio

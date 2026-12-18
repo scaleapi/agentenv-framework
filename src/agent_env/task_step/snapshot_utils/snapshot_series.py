@@ -462,7 +462,7 @@ class SnapshotSeries:
             try:
                 uploaded = await asyncio.to_thread(
                     capture.upload_trajectory, traj.trajectory,
-                    self.trajectory_output_prefix,
+                    self.trajectory_output_prefix, secrets=context.scrub_registry,
                 )
                 row.update(dual_keyed("trajectory_s3_uri", "trajectory_object_url", uploaded))
             except Exception as exc:

@@ -2,6 +2,7 @@
 conversation takes no new turn; and each turn records how the agent's reply ended."""
 
 import asyncio
+import logging
 from contextlib import nullcontext
 from unittest.mock import MagicMock
 
@@ -14,6 +15,8 @@ from agent_env.task_step.task_steps import prompt_agent as pa_mod
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 
 HUMAN_URL = "http://human-peer"
+SECRET = "sk-conversation-0123"
+REDACTED = f"[redacted:{len(SECRET)}]"
 
 
 def _reply(state, text):
@@ -88,6 +91,28 @@ async def test_a_failed_agent_turn_is_recorded_failed_not_completed(monkeypatch,
     assert [t["state"] for t in _conversation(ctx)["a2a_tasks"]] == [TaskState.failed.value]
 
 
+
+@pytest.mark.asyncio
+async def test_a_failed_agent_turn_is_logged_and_raised_with_the_runs_scrubbed_values_redacted(monkeypatch, sent,
+                                                                                              caplog):
+    async def poll(url, task_id, timeout, interval, **_):
+        return _reply(TaskState.failed, f"it broke on {SECRET}")
+
+    async def logs(agent):
+        return f"Traceback: token {SECRET} refused"
+
+    _poll(monkeypatch, poll)
+    monkeypatch.setattr(pa_mod, "fetch_container_logs", logs)
+    ctx = _context()
+    ctx.scrub_registry.add(SECRET, "API_TOKEN")
+    caplog.set_level(logging.ERROR)
+
+    with pytest.raises(RuntimeError) as failed:
+        await PromptAgentTaskStep(id="solve", version=None, prompt="hi", agent_name="solver").execute(ctx)
+
+    assert SECRET not in caplog.text and caplog.text.count(REDACTED) == 2
+    assert str(failed.value).endswith(f"it broke on {REDACTED}\nTraceback: token {REDACTED} refused")
+
 @pytest.mark.asyncio
 async def test_a_conversation_the_human_closes_while_answering_takes_no_further_turn(monkeypatch, sent):
     ctx = _context()
@@ -107,6 +132,47 @@ async def test_a_conversation_the_human_closes_while_answering_takes_no_further_
     assert [t["state"] for t in conversation["a2a_tasks"]] == [TaskState.completed.value]
     assert conversation["pending"] is False
     assert sent == [("http://solver", "hi"), (HUMAN_URL, "answer")]
+
+
+@pytest.mark.asyncio
+async def test_each_turn_is_sent_as_it_is_and_recorded_with_the_runs_scrubbed_values_redacted(monkeypatch, sent,
+                                                                                               caplog):
+    caplog.set_level(logging.INFO)
+
+    async def poll(url, task_id, timeout, interval, **_):
+        return _reply(TaskState.completed, f"{'human' if url == HUMAN_URL else 'agent'} has {SECRET}")
+
+    _poll(monkeypatch, poll)
+    ctx = _context()
+    ctx.scrub_registry.add(SECRET, "API_TOKEN")
+
+    await PromptAgentTaskStep(id="solve", version=None, prompt=f"use {SECRET}", agent_name="solver",
+                              max_conversation_turns=2).execute(ctx)
+
+    assert [m["parts"][0]["text"] for m in _conversation(ctx)["messages"]] == [
+        f"use {REDACTED}", f"agent has {REDACTED}", f"human has {REDACTED}", f"agent has {REDACTED}"]
+    assert sent == [("http://solver", f"use {SECRET}"), (HUMAN_URL, f"agent has {SECRET}"),
+                    ("http://solver", f"human has {SECRET}")]
+    assert SECRET not in caplog.text and f"agent has {REDACTED}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_closing_message_is_recorded_with_the_runs_scrubbed_values_redacted(monkeypatch, sent):
+    async def poll(url, task_id, timeout, interval, **_):
+        return _reply(TaskState.completed, "answer")
+
+    async def ask(self, number, solver_message, agent_parts, note=None):
+        return {"end": "user_done", "message": [{"kind": "text", "text": f"bye {SECRET}"}]}
+
+    _poll(monkeypatch, poll)
+    monkeypatch.setattr(pa_mod._UserSide, "ask", ask)
+    ctx = _context()
+    ctx.scrub_registry.add(SECRET, "API_TOKEN")
+
+    await PromptAgentTaskStep(id="solve", version=None, prompt="hi", agent_name="solver",
+                              max_conversation_turns=2).execute(ctx)
+
+    assert [m["parts"][0]["text"] for m in _conversation(ctx)["messages"]] == ["hi", "answer", f"bye {REDACTED}"]
 
 
 def test_a_closed_conversation_refuses_a_new_a2a_task(local_stores):

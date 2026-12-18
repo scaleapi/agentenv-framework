@@ -18,6 +18,7 @@ import pytest
 
 from agent_env.a2a_agent import protocol
 from agent_env.task_step.context import DeployedAgent, PromptResponse, TaskStepContext
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_steps.verifiers.judge_utils import judge_inputs, judge_usage
 from tst.unit.task_step import test_always_on_agent_verifier as A
 from tst.unit.task_step.verifiers.test_rubrics_verifier_golden import _binary, _context, _direct_judge, _step
@@ -170,6 +171,25 @@ async def test_the_staging_recorder_keeps_each_file_put_in_the_judges_sandbox(st
 
 
 @pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_from_what_the_judges_inputs_store_but_not_from_the_judge(store):
+    context = TaskStepContext()
+    context.scrub_registry.add("sk-judge-0123456789", "API_TOKEN")
+    judge = judge_usage.JudgeUsage(context, "verify")
+    sandbox = _Sandbox()
+    recorder = judge.recording(sandbox)
+
+    await recorder.write_file_from_text("saw sk-judge-0123456789", "/tmp/run/turn_01.json")
+    sent = await judge.uploads.put_json({"messages": [{"content": "saw sk-judge-0123456789"}]})
+    await recorder.terminate()
+    await judge.settle()
+
+    assert sandbox.files == {"/tmp/run/turn_01.json": "saw sk-judge-0123456789"}
+    assert _opened(store, sent) == {"messages": [{"content": "saw [redacted:19]"}]}
+    assert store.objects[judge.staged[0]["object_url"].removeprefix("mem://")] == b"saw [redacted:19]"
+    assert not any(b"sk-judge" in data for data in store.objects.values())
+
+
+@pytest.mark.asyncio
 async def test_an_agent_calls_record_opens_to_its_message_and_the_files_staged_for_it(monkeypatch, store):
     async def send(url, **kwargs):
         return "task-1", None
@@ -186,7 +206,7 @@ async def test_an_agent_calls_record_opens_to_its_message_and_the_files_staged_f
         verifier = _step(use_agent_judge=True, criteria=[{"id": "c1", "title": "asked"}])
         await verifier._invoke_judge_a2a(eval_prompt="grade it", judge_a2a_url="http://judge.test",
                                          judge_agent_card={}, judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}),
-                                         model="m", usage=judge)
+                                         model="m", usage=judge, secrets=ScrubRegistry())
         await judge.settle()
 
     [call] = judge.calls
@@ -319,7 +339,7 @@ async def test_the_judge_is_sent_its_message_while_its_staged_files_are_still_up
         verifier = _step(use_agent_judge=True, criteria=[{"id": "c1", "title": "asked"}])
         await verifier._invoke_judge_a2a(eval_prompt="grade it", judge_a2a_url="http://judge.test",
                                          judge_agent_card={}, judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}),
-                                         model="m", usage=judge)
+                                         model="m", usage=judge, secrets=ScrubRegistry())
         await judge.settle()
 
     assert sent_while_uploading == [True]
@@ -354,7 +374,7 @@ async def test_a_staged_file_that_wasnt_stored_is_marked_in_the_manifest_and_in_
         verifier = _step(use_agent_judge=True)
         await verifier._invoke_judge_a2a(eval_prompt="grade it", judge_a2a_url="http://judge.test",
                                          judge_agent_card={}, judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}),
-                                         model="m", usage=judge)
+                                         model="m", usage=judge, secrets=ScrubRegistry())
         await judge.settle()
 
     failed, stored = judge.staged
@@ -391,7 +411,7 @@ async def test_settling_stops_at_its_deadline_even_when_an_input_is_slow_to_enco
         verifier = _step(use_agent_judge=True)
         await verifier._invoke_judge_a2a(eval_prompt="grade it", judge_a2a_url="http://judge.test",
                                          judge_agent_card={}, judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}),
-                                         model="m", usage=judge)
+                                         model="m", usage=judge, secrets=ScrubRegistry())
         started = time.monotonic()
         await judge.settle()
 
@@ -404,7 +424,7 @@ async def test_settling_stops_at_its_deadline_even_when_an_input_is_slow_to_enco
 async def test_uploads_held_up_by_a_slow_store_leave_the_event_loops_threads_free(monkeypatch):
     released = threading.Event()
     _using(monkeypatch, _Store(gate=released))
-    uploads = judge_inputs.Uploads()
+    uploads = judge_inputs.Uploads(ScrubRegistry())
     try:
         for n in range(judge_inputs.UPLOAD_CONCURRENCY + 8):
             uploads.put(f"file {n}".encode(), "text/plain")

@@ -265,7 +265,7 @@ class VerifierTaskStep(TaskStep):
         which never fails the step."""
         if output is None:
             return {}
-        body = json.dumps(output).encode()
+        body = json.dumps(context.scrub(output)).encode()
         if len(body) <= OUTPUT_INLINE_BYTES:
             return {"verifier_output": output}
         try:

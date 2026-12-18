@@ -31,6 +31,7 @@ from agent_env.a2a_agent.object_transfer import (
 from agent_env.a2a_agent.staging import transfer_store
 from agent_env.config import get_config
 from agent_env.store.ids import key_segment
+from agent_env.task_step.scrub import ScrubRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -216,9 +217,10 @@ async def read_partial_trajectory(
 
 
 def upload_trajectory(
-    trajectory: Any, trajectory_output_prefix: str, *, name: Optional[str] = None
+    trajectory: Any, trajectory_output_prefix: str, *, secrets: ScrubRegistry, name: Optional[str] = None
 ) -> str:
-    """Serialize a trajectory payload and store it, returning its object URL.
+    """Serialize a trajectory payload and store it, with the run's scrubbed values (``secrets``) redacted, returning
+    its object URL.
 
     Always uploaded from the worker side, never by the agent: sandbox VMs hold
     static STS env vars with a fixed expiry, and long runs exceed it.
@@ -230,18 +232,19 @@ def upload_trajectory(
 
     store = get_config().get_object_store()
     key = f"{trajectory_prefix_key(store, trajectory_output_prefix)}trajectory-{name or uuid.uuid4().hex[:12]}.json"
-    body = json.dumps(trajectory, indent=2, default=str).encode()
+    body = json.dumps(secrets.scrub(trajectory), indent=2, default=str).encode()
     return store.put(key, body, content_type="application/json")
 
 
 def store_trajectory(
-    fetched: FetchedTrajectory, trajectory_output_prefix: str, *, name: Optional[str] = None
+    fetched: FetchedTrajectory, trajectory_output_prefix: str, *, secrets: ScrubRegistry, name: Optional[str] = None
 ) -> str | None:
-    """The URL of a fetched trajectory, storing it first when the agent returned it inline."""
+    """The URL of a fetched trajectory, storing it first, scrubbed, when the agent returned it inline; one the agent
+    stored itself under a grant is as it wrote it."""
     if fetched.object_url is not None:
         return fetched.object_url
     if fetched.inline is not None:
-        return upload_trajectory(fetched.inline, trajectory_output_prefix, name=name)
+        return upload_trajectory(fetched.inline, trajectory_output_prefix, secrets=secrets, name=name)
     return None
 
 

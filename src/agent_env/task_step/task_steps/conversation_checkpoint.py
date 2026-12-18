@@ -1013,7 +1013,7 @@ class Checkpointer:
                     "state": state, "context": {"instance_id": self._instance, "metadata": metadata},
                 }
                 url = await asyncio.to_thread(store.put, prefix_key + CHECKPOINT_FILE,
-                                              json.dumps(record, default=str).encode(),
+                                              json.dumps(self._context.scrub(record), default=str).encode(),
                                               content_type="application/json")
             except Exception as e:  # noqa: BLE001 - a checkpoint never fails the conversation
                 logger.warning(f"prompt_agent '{self._step_id}': checkpoint after turn {turn} failed (continuing): "

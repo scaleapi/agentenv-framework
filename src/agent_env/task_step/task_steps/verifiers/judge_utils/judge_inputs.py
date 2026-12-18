@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 from agent_env.config import get_config
+from agent_env.task_step.scrub import ScrubRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +29,11 @@ _POOL = ThreadPoolExecutor(max_workers=UPLOAD_CONCURRENCY, thread_name_prefix="j
 
 
 class Uploads:
-    """A judge run's uploads: each distinct body put once, in the background."""
+    """A judge run's uploads: each distinct body put once, in the background, the run's scrubbed values (``secrets``)
+    redacted from a JSON body or a staged text first."""
 
-    def __init__(self) -> None:
+    def __init__(self, secrets: ScrubRegistry) -> None:
+        self.secrets = secrets
         self._tasks: dict[str, asyncio.Future] = {}
         self._late: set[str] = set()
 
@@ -55,7 +58,7 @@ class Uploads:
 
     async def put_json(self, body: Any) -> dict[str, Any]:
         """``body`` as JSON (``put``), encoded and hashed off the event loop, since a call's input may be tens of MB."""
-        data, digest = await asyncio.to_thread(_encoded, body)
+        data, digest = await asyncio.to_thread(_encoded, self.secrets.scrub(body))
         return self.put(data, "application/json", digest)
 
     @staticmethod
@@ -105,7 +108,8 @@ class StagingRecorder:
 
     async def write_file_from_text(self, text: str, path: str, **kwargs: Any) -> Any:
         written = await self._sandbox.write_file_from_text(text, path, **kwargs)
-        self._record({"path": path, **self._uploads.put(text.encode(), "text/plain; charset=utf-8")})
+        self._record({"path": path, **self._uploads.put(self._uploads.secrets.scrub(text).encode(),
+                                                        "text/plain; charset=utf-8")})
         return written
 
     async def write_file_from_object(self, object_url: str, path: str, **kwargs: Any) -> Any:

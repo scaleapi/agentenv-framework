@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 
 import pytest
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 
 from agent_env.a2a_agent import protocol
 from agent_env.task_step.context import PromptResponse, TaskStepContext
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import (
     RubricsVerifierTaskStep,
@@ -263,10 +265,37 @@ async def test_a_cancelled_batch_cancels_its_remote_judge_task(monkeypatch):
     monkeypatch.setattr(protocol, "cancel_a2a_task", fake_cancel)
     call = asyncio.create_task(v._invoke_judge_a2a(
         eval_prompt="grade", judge_a2a_url="http://judge", judge_agent_card={},
-        judge_agent=SimpleNamespace(sandbox_id="sb-1", control_headers={}), model=None, usage=StepUsage(TaskStepContext(), "verify")))
+        judge_agent=SimpleNamespace(sandbox_id="sb-1", control_headers={}), model=None, usage=StepUsage(TaskStepContext(), "verify"),
+        secrets=ScrubRegistry()))
     await polling.wait()
     call.cancel()
     with pytest.raises(asyncio.CancelledError):
         await call
 
     assert cancelled == [("http://judge", "a2a-task-1")]
+
+
+
+JUDGE_SECRET = "sk-judge-reply-0123"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replies", [
+    [lambda ids: f"not json {JUDGE_SECRET}",
+     lambda ids: _graded(ids, justification=lambda cid: f"Addressed {JUDGE_SECRET}."),
+     _graded],
+    [lambda ids: _graded([*ids, f"id-{JUDGE_SECRET}"]), _graded],
+], ids=["unparsed-then-bulk", "unknown-id"])
+async def test_the_judges_replies_are_logged_with_the_runs_scrubbed_values_redacted(caplog, replies):
+    v = _verifier(criteria=_criteria(6), judge_batch_size=6)
+    prompts: list[str] = []
+    _fake_judge(v, prompts, respond=lambda ids: replies[len(prompts) - 1](ids))
+    ctx = _context()
+    ctx.scrub_registry.add(JUDGE_SECRET, "API_TOKEN")
+    caplog.set_level(logging.INFO)
+
+    await v.execute(ctx)
+
+    assert len(prompts) == len(replies)
+    assert JUDGE_SECRET not in caplog.text
+    assert f"[redacted:{len(JUDGE_SECRET)}]" in caplog.text

@@ -106,6 +106,19 @@ async def test_a_command_that_fails_fails_the_step_with_the_end_of_its_stderr_an
 
 
 @pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_from_the_record_and_the_failure(computer):
+    ctx = _context(computer.deployed())
+    ctx.scrub_registry.add("sk-exec-0123456789", "API_TOKEN")
+
+    with pytest.raises(RuntimeError) as raised:
+        await _step("echo sk-exec-0123456789; echo sk-exec-0123456789 >&2; exit 3").execute(ctx)
+
+    record = ctx.metadata[RECORDS_KEY]["exec"]
+    assert (record["stdout"], record["stderr"]) == ("[redacted:18]\n", "[redacted:18]\n")
+    assert str(raised.value).endswith(": [redacted:18]")
+
+
+@pytest.mark.asyncio
 async def test_with_check_off_a_failure_is_recorded_and_the_step_goes_on(computer):
     ctx = await _step("exit 4", check=False).execute(_context(computer.deployed()))
 

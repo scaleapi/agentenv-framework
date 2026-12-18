@@ -17,6 +17,7 @@ import functools
 import logging
 import os
 import socket
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Collection, Optional
@@ -278,8 +279,9 @@ class LocalRunner(Runner):
                     run_store.mark_terminal(record.run_id, RunStatus.CANCELED)
                     logger.info("Run %s canceled", record.run_id)
         except Exception as e:
-            logger.exception("Run %s failed", record.run_id)
-            run_store.mark_terminal(record.run_id, RunStatus.FAILED, error=f"{type(e).__name__}: {e}")
+            scrub = context.scrub if context is not None else str
+            logger.error("Run %s failed\n%s", record.run_id, scrub("".join(traceback.format_exception(e)).rstrip("\n")))
+            run_store.mark_terminal(record.run_id, RunStatus.FAILED, error=scrub(f"{type(e).__name__}: {e}"))
         finally:
             try:
                 kept = (context is not None and context.metadata.get(KEEP_KEY) and run_task is not None

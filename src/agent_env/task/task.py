@@ -40,7 +40,13 @@ from agent_env.task_step.context import (
 )
 from agent_env.task_step.context_ops import ContextUpdateOps, build_context_update_ops
 from agent_env.task_step.task_step import RetryConfig, TaskStep, attach_base_fields
-from agent_env.task_step.templates import TemplateError, declared_strings, seed_template, step_problems
+from agent_env.task_step.templates import (
+    TemplateError,
+    declared_strings,
+    register_run_secrets,
+    seed_template,
+    step_problems,
+)
 from agent_env.task_step.usage import STEP_USAGE_KEY
 
 if TYPE_CHECKING:
@@ -639,6 +645,7 @@ class Task:
         # literal `<multienv_id>` strings.
         seed = context.metadata.get("seed") or {}
         steps = substitute_seed_in_steps(self.steps, seed) if seed else self.steps
+        register_run_secrets(steps, context)
         if start_step < 0 or start_step >= len(steps):
             raise ValueError(f"start_step={start_step} out of range [0, {len(steps)})")
         if end_step is not None and (end_step <= start_step or end_step > len(steps)):
@@ -795,9 +802,9 @@ class Task:
                 step_ended(step.id, exc)
                 duration = time.monotonic() - started_mono
                 fatal = getattr(step, "fail_task_on_error", True)
-                context.metadata.setdefault("failed_steps", []).append(FailedStep.from_exception(
+                context.metadata.setdefault("failed_steps", []).append(context.scrub(FailedStep.from_exception(
                     step, exc, started_at_utc=started_utc, duration_seconds=duration, is_fatal=fatal,
-                ).to_dict())
+                ).to_dict()))
                 if not fatal:
                     await _heartbeat_step(step, pre_context, _store.TaskStepStatus.FAILURE, dispatch_epoch)
                 raise
@@ -859,7 +866,7 @@ class Task:
                     step_obj = state.step_by_id[step_id]
                     if isinstance(exc, _store.SupersededAttemptError):
                         # A later attempt owns the instance: no retry or tolerance makes this run's writes land.
-                        logger.error("%sStep %s failed (superseded): %s", log_prefix, step_id, exc)
+                        logger.error("%sStep %s failed (superseded): %s", log_prefix, step_id, context.scrub(str(exc)))
                         if first_error is None:
                             first_error, first_error_step_id = exc, step_id
                         continue
@@ -870,12 +877,12 @@ class Task:
                         continue
                     if not getattr(step_obj, "fail_task_on_error", True):
                         logger.warning(
-                            "%sStep %s failed (tolerant, continuing): %s", log_prefix, step_id, exc,
+                            "%sStep %s failed (tolerant, continuing): %s", log_prefix, step_id, context.scrub(str(exc)),
                         )
                         _unblock_dependents(step_id)
                         continue
                     # Every fatal failure is logged; only the first is the task's error.
-                    logger.error("%sStep %s failed (fatal): %s", log_prefix, step_id, exc)
+                    logger.error("%sStep %s failed (fatal): %s", log_prefix, step_id, context.scrub(str(exc)))
                     if first_error is None:
                         first_error, first_error_step_id = exc, step_id
 
