@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from typing import Any
 
 import pytest
@@ -194,6 +195,31 @@ def test_the_proxys_own_bash_calls_under_one_id_are_each_answered_by_their_own_r
         "call_0": "1\n", "call_0#2": "2\n"}
 
 
+def test_an_action_no_recorded_call_made_answers_none_that_a_call_alike_recorded_while_it_ran_makes(client, tmp_path):
+    """One started before the turn's first recorded call, ending after that call made the same call."""
+    command = ("if mkdir held 2>/dev/null; then while [ ! -e go ]; do sleep 0.05; done; echo early; "
+               "else touch go; sleep 0.5; echo made; fi")
+    task_id = _send(client, "go")
+    started = _proxy(client, "act", task_id=task_id, action_id="early", action=_bash(command))
+    assert started.status_code == 200 and not started.json()["done"]
+    deadline = time.monotonic() + 10
+    while not (tmp_path / "held").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    message = {"role": "assistant", "content": None,
+               "tool_calls": [_openai_call("bash", {"command": command}, "call_0")]}
+    assert _proxy(client, "record", task_id=task_id, message=message).status_code == 200
+    _done(client, task_id, "made", _bash(command))
+    while not _proxy(client, "result", action_id="early").json()["done"]:
+        pass
+    _reply(client, task_id)
+
+    document = _atif(client, task_id)
+    assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
+        "call_0": "made\n", "early": "early\n"}
+    assert [step["llm_call_count"] for step in _agent_steps(document)] == [1, 0, 0]
+
+
 def test_an_action_no_recorded_call_made_records_its_own_id(client):
     task_id = _send(client, "go")
 
@@ -346,14 +372,15 @@ def test_a_result_answers_the_call_its_span_places_even_among_equal_calls_under_
     assert len(_agent_steps(document)) == 2
 
 
-def test_a_result_placing_a_call_that_has_one_finds_a_call_alike_rather_than_failing_the_copy(client):
+def test_a_result_placing_a_call_that_has_one_is_a_step_of_its_own_rather_than_failing_the_copy(client):
     document = _converted(
         _chat("2026-01-01T00:00:01Z", _use("x", "add_item", {"item": "a"}), _use("y", "add_item", {"item": "a"})),
-        _tool_span("2026-01-01T00:00:02Z", "add_item", {"item": "a"}, "unplaced"),
-        _tool_span("2026-01-01T00:00:03Z", "add_item", {"item": "a"}, "placed", index=0))
+        _tool_span("2026-01-01T00:00:02Z", "add_item", {"item": "a"}, "first", "x", 0),
+        _tool_span("2026-01-01T00:00:03Z", "add_item", {"item": "a"}, "again", "x", 0))
 
     assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
-        "x": "unplaced", "y": "placed"}
+        "x": "first", "x#2": "again"}
+    assert [step["llm_call_count"] for step in _agent_steps(document)] == [1, 0, 0]
 
 
 def test_a_span_recorded_before_the_proxy_placed_its_calls_answers_the_first_call_alike(client):

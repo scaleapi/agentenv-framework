@@ -2,11 +2,11 @@
 ``chat`` span, is a step with its model, its usage, its thinking (a signed block's signature and a redacted block's
 data byte for byte), its text and its calls. An action the proxy ran, an ``execute_tool`` span, is the result of the
 call it names by its place among those its turn's recorded model calls made, with what an env's tool returned besides
-text, an image or a resource's bytes say, as media; a span written before the proxy named that finds its call by its
-tool and arguments. An action no recorded call made, as when its driver records none, is a step of its own with no
-model call. A call keeps the id its model gave it, numbered (``<id>#2``) when the document already holds it, since a
-model may reuse ids. The turn's own ``chain`` span holds its prompt and reply, which the document takes from the task
-itself.
+text, an image or a resource's bytes say, as media; a span written before the proxy named calls at all finds its call
+by its tool and arguments. An action no recorded call made, as when its driver records none or before the turn's first
+recorded call, is a step of its own with no model call, however alike a call recorded while it ran. A call keeps the id
+its model gave it, numbered (``<id>#2``) when the document already holds it, since a model may reuse ids. The turn's own
+``chain`` span holds its prompt and reply, which the document takes from the task itself.
 
 It sits beside the proxy rather than in an agent's folder: the proxy's runtime is this package's, and an episode
 serves it in process."""
@@ -69,9 +69,9 @@ def _whole(value: Any) -> Any:
 
 @dataclass(frozen=True)
 class _Made:
-    """A call a recorded model call made: its id in the document, and the call as a span that doesn't place it is
-    compared, by its tool and arguments (``exact``) and, for ``bash``, by its command alone (``loose``), all the
-    proxy's own shell records."""
+    """A call a recorded model call made: its id in the document, and the call as a span written before the proxy named
+    calls is compared, by its tool and arguments (``exact``) and, for ``bash``, by its command alone (``loose``), all
+    the proxy's own shell records."""
 
     call_id: str
     exact: tuple[Any, str]
@@ -132,7 +132,7 @@ class ProxyAtif(Adapter):
     def _result(self, span: dict[str, Any], attributes: dict[str, Any], turn: Any) -> None:
         name = span.get("name")
         arguments = _mapping(_json(attributes.get("gen_ai.prompt"))).get("input")
-        index = self._answers(attributes.get(CALL_INDEX), name, arguments)
+        index = self._answers(attributes, name, arguments)
         if index is not None:
             self._answered.add(index)
             call_id = self._made[index].call_id
@@ -154,13 +154,17 @@ class ProxyAtif(Adapter):
         turn.tool_result(source_call_id=call_id, content=content, status=status, exit_code=exit_code,
                          time=span.get("end_time"))
 
-    def _answers(self, index: Any, name: Any, arguments: Any) -> int | None:
-        """The place of the call a result answers: the one its span names, else, for a span written before the proxy
-        named it, the first call without a result with the same tool and arguments, else with the same command for
-        ``bash``; None when no call without a result made it."""
+    def _answers(self, attributes: dict[str, Any], name: Any, arguments: Any) -> int | None:
+        """The place of the call a result answers: the one its span names. A span that names its call but no place is
+        an action no recorded call made, which may end after the turn's next recorded call, and has none, as has a span
+        placing a call that already has its result. One written before the proxy named calls at all answers the first
+        call without a result with the same tool and arguments, else with the same command for ``bash``."""
+        index = attributes.get(CALL_INDEX)
         if (isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(self._made)
                 and index not in self._answered):
             return index
+        if CALL_ID in attributes or CALL_INDEX in attributes:
+            return None
         exact, loose = _compared(name, arguments)
         waiting = [n for n in range(len(self._made)) if n not in self._answered]
         found = next((n for n in waiting if self._made[n].exact == exact), None)
