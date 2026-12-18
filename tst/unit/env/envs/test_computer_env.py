@@ -1442,9 +1442,10 @@ async def test_a_computer_with_site_routing_reaches_the_websites_the_run_deploye
     ((sandbox, sites, options),) = routes
     assert sandbox is boots.sandboxes[0]
     assert [site.model_dump() for site in sites] == [{"name": "notes", "url": "http://localhost:8080/website/notes/",
-                                                      "domains": ["notes.test"], "sign_in_headers": []}]
+                                                      "domains": ["notes.test"], "sign_in_headers": [],
+                                                      "presents_token": False}]
     assert options == {"user": "user", "network": None, "label": "desktop", "os_type": "linux", "display": "x11",
-                       "live_hosts": ()}
+                       "live_hosts": (), "token": context.deployed_envs[-1].control_token}
     assert boots.boots[0]["environment"][HOLD_BOOT_LAUNCH_ENV] == "1"
     record = context.deployed_envs[-1].metadata["computer"]
     assert record["sites"] == {"names": {"routes": {"notes": ["notes.test"]}}, "ca": "CA PEM"}
@@ -1762,7 +1763,7 @@ async def test_site_routing_on_a_disk_computer_is_refused_before_it_boots_and_a_
     monkeypatch.setattr(ComputerEnv, "deployable_builds", lambda self, form=None: disk)
     params = {"site_routing": True, "sites": [{"name": "a", "url": "http://gw/website/a/", "domains": ["a.test"]}]}
 
-    with pytest.raises(DeployRefused, match="a disk computer runs inside a launcher container"):
+    with pytest.raises(DeployRefused, match="a disk or emulator computer runs inside a launcher container"):
         await Env.get(env.id).deploy(env_params=params)
 
     assert boots.boots == [] and routes == []

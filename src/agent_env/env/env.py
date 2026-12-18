@@ -19,7 +19,7 @@ from agent_env.store.base import NotFoundError
 from agent_env.store.routing import namespace_routing_enabled
 from agent_env.utils.paths import validate_relative_filename
 
-from .gateway import GatewayMode
+from .gateway import AGENT_ENV_ROLE_HEADER, AGENT_ENV_ROLE_TOKEN_HEADER, DEFAULT_ROLE, GatewayMode, role_token
 from .door_headers import door_headers, slot_token_headers
 from .gateway.console_session import LINK_DEFAULT_SECONDS, LINK_PARAM, ConsoleSession
 from .gateway.constants import EXT_TRIGGERS_URI, WELL_KNOWN_PATH
@@ -121,6 +121,11 @@ class DeployedEnv:
     def control_headers(self) -> dict[str, str]:
         """What a call to the env's framework-only routes sends: its control token, when it has one."""
         return protocol_v1.control_headers(self.control_token)
+
+    def role_headers(self, role: str) -> dict[str, str]:
+        """What a call to the env as ``role`` sends: the role, and with a role other than the default one its token
+        where the env requires role tokens."""
+        return {AGENT_ENV_ROLE_HEADER: role}
 
     @property
     def control_grants(self) -> dict[Optional[str], dict[str, str]]:
@@ -295,6 +300,9 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
     env_provider_type: Optional[str] = "gateway"
     gateway_url: str
     gateway_mode: str = GatewayMode.PERFORMANCE.value
+    # Whether the gateway serves a role other than the default one only to a request that presents the role's token
+    # (``role_headers``) or the control token.
+    require_role_tokens: bool = False
     # pgweb's and db-mcp's direct URLs, which only a record an older deploy wrote carries; nothing writes them now.
     # Kept for one release so a consumer can still read an env deployed before then. Remove in the release after.
     db_web_url: Optional[str] = None
@@ -326,6 +334,12 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
     def _door_header(self) -> dict[str, str]:
         return slot_token_headers(self.door_token)
 
+    def role_headers(self, role: str) -> dict[str, str]:
+        headers = super().role_headers(role)
+        if self.require_role_tokens and self.control_token and role != DEFAULT_ROLE:
+            headers[AGENT_ENV_ROLE_TOKEN_HEADER] = role_token(self.control_token, role)
+        return headers
+
     @property
     def control_grants(self) -> dict[Optional[str], dict[str, str]]:
         """The gateway's address with its control token, and under it each child's /svc route with the child's own,
@@ -348,6 +362,7 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
             "env_provider_type": data.get("env_provider_type") or "gateway",
             "gateway_url": data.get("gateway_url"),
             "gateway_mode": data.get("gateway_mode", GatewayMode.PERFORMANCE.value),
+            "require_role_tokens": bool(data.get("require_role_tokens")),
             "db_web_url": data.get("db_web_url"),
             "db_mcp_url": data.get("db_mcp_url"),
             "db_web_gateway_url": data.get("db_web_gateway_url"),
@@ -704,4 +719,4 @@ def _record_class(data: dict) -> type[DeployedEnv]:
 # A record carrying any of these is a gateway's. Not gateway_mode: an older kernel writes its default into any record it round-trips.
 _GATEWAY_ONLY_FIELDS = ("gateway_url", "db_web_url", "db_mcp_url", "db_web_gateway_url", "db_mcp_gateway_url",
                         "website_frontend_urls", "vnc_url", "env_state_instance_ids", "child_envs", "stack_layout",
-                        "door_token")
+                        "door_token", "require_role_tokens")

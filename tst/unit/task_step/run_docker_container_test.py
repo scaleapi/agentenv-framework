@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -359,6 +360,7 @@ def test_a_step_naming_two_sources_is_refused(sources):
     ({"image_tag": "task:latest"}, "image_tag"),
     ({"build_args": {"PY": "3.12"}}, "build_args"),
     ({"image_tag": "task:latest", "build_args": {"PY": "3.12"}}, "image_tag and build_args"),
+    ({"build_timeout_sec": 600}, "build_timeout_sec"),
 ])
 def test_build_options_beside_an_image_artifact_are_a_config_problem(build_only, named):
     step = Step(id="s", version=None, sandbox_name="h", image_artifact_id="img", **build_only)
@@ -395,3 +397,94 @@ async def test_an_image_artifact_is_put_on_the_sandbox_and_run_with_nothing_stag
     (run,) = [s for s in sandbox.scripts if "docker run -d" in s]
     assert run.endswith(" ota/task-7:base sleep infinity")
     assert context.metadata["deployed_docker_containers"][0]["image_tag"] == "ota/task-7:base"
+
+
+def test_a_build_timeout_roundtrips_and_a_step_without_one_writes_none():
+    assert Step.from_dict(_step(build_timeout_sec=1800).to_dict()).build_timeout_sec == 1800
+    assert "build_timeout_sec" not in _step().to_dict()
+    assert Step.from_dict(_step().to_dict()).build_timeout_sec is None
+
+
+@pytest.mark.parametrize("source", [{}, {"docker_context_artifact_id": None, "image_artifact_id": "img"}],
+                         ids=["build", "image-artifact"])
+@pytest.mark.parametrize("value", [0, -1, True, False, "", "600", float("inf"), float("nan")])
+def test_a_build_timeout_that_isnt_a_positive_number_of_seconds_is_a_config_problem(value, source):
+    step = Step.from_dict(_step(build_timeout_sec=value, **source).to_dict())
+
+    assert (f"run_docker_container 's': build_timeout_sec must be a positive number of seconds, not {value!r}"
+            in step.config_problems())
+
+
+class _BuildSandbox(_RunSandbox):
+    """Each ``docker build`` takes the next of ``builds``: seconds it runs, or an error it fails with."""
+
+    def __init__(self, *builds):
+        super().__init__()
+        self.builds, self.cancelled = list(builds), 0
+
+    async def exec_script(self, script):
+        self.scripts.append(script)
+        if "docker build" in script:
+            build = self.builds.pop(0)
+            if isinstance(build, Exception):
+                raise build
+            try:
+                await asyncio.sleep(build)
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+        return ""
+
+
+def _on(monkeypatch, sandbox) -> TaskStepContext:
+    monkeypatch.setattr(sandbox_provider, "build_sandbox_provider",
+                        lambda _type: SimpleNamespace(get_sandbox=AsyncMock(return_value=sandbox)))
+    monkeypatch.setattr(Step, "_stage_from_universe", AsyncMock(return_value=SimpleNamespace(id="u", version=1)))
+    return TaskStepContext(deployed_sandboxes=[
+        DeployedSandbox(sandbox_name="h", sandbox_id="local-1", sandbox_mode="vm", sandbox_type="local"),
+    ])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("builds", [(30,), (RuntimeError("no match for platform in manifest"), 30)],
+                         ids=["build", "amd64-fallback"])
+async def test_a_build_past_its_timeout_is_cancelled_and_fails_the_step_naming_the_build_and_the_limit(monkeypatch,
+                                                                                                    builds):
+    sandbox = _BuildSandbox(*builds)
+    context = _on(monkeypatch, sandbox)
+
+    with pytest.raises(TimeoutError, match=r"^run_docker_container 's': building 'c:latest' from Dockerfile ran past "
+                                           r"build_timeout_sec, 0\.05s$"):
+        await _step(build_timeout_sec=0.05).execute(context)
+
+    assert sandbox.cancelled == 1
+    assert not [s for s in sandbox.scripts if "docker run" in s] and "deployed_docker_containers" not in context.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_step_with_a_build_timeout_it_cant_use_is_refused_before_it_builds(monkeypatch):
+    sandbox = _BuildSandbox(0.01)
+
+    with pytest.raises(ValueError, match="build_timeout_sec must be a positive number of seconds, not -1$"):
+        await _step(build_timeout_sec=-1).execute(_on(monkeypatch, sandbox))
+
+    assert not sandbox.scripts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("build_timeout_sec", [None, 5])
+async def test_a_build_within_its_timeout_or_with_none_runs_the_container(monkeypatch, build_timeout_sec):
+    sandbox = _BuildSandbox(0.01)
+
+    await _step(build_timeout_sec=build_timeout_sec).execute(_on(monkeypatch, sandbox))
+
+    assert [s for s in sandbox.scripts if "docker run -d" in s] and sandbox.cancelled == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("build_timeout_sec", [None, 60])
+async def test_a_timeout_the_build_raises_itself_is_not_reported_as_the_steps_limit(monkeypatch, build_timeout_sec):
+    sandbox = _BuildSandbox(TimeoutError("the provider's exec timed out"))
+
+    with pytest.raises(TimeoutError, match="^the provider's exec timed out$"):
+        await _step(build_timeout_sec=build_timeout_sec).execute(_on(monkeypatch, sandbox))
