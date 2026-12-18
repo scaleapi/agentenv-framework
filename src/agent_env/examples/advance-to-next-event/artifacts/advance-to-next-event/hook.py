@@ -61,7 +61,14 @@ async def post_turn(turn, params):
             continue
         if jumps == max_jumps:  # checked above: what the last jump made due still wakes the agent
             return _end(turn, "max_jumps_per_turn", at=_iso(now))
-        nxt = await _next(envs, role, person, now, sent)
+        nxt, passed = await _next(envs, role, person, now, sent)
+        if nxt is None and time.monotonic() < hold_until and (passed or await _at_work(envs)):
+            # the clock reached something between the reads above and this one (a trigger's mark, a held release now
+            # being applied): what it sends is found on the next pass, so the conversation does not end on a reading
+            # that is already old
+            turn.heartbeat()
+            await asyncio.sleep(POLL_SECONDS)
+            continue
         if nxt is None:
             return _end(turn, "nothing_can_wake_the_agent", at=_iso(now), **({"still_at_work": work} if work else {}))
         if end is not None and nxt > end:
@@ -133,7 +140,7 @@ async def _due(envs, role, now):
 
 async def _next(envs, role, person, now, sent):
     """The earliest instant after now at which anything happens: a world event (silent), a check or notification due
-    for ``role``, or a person's message."""
+    for ``role``, or a person's message; and whether an env names an instant that ``now`` has already reached."""
     candidates = [m["at"] for m in person if m["at"] > now and _iso(m["at"]) not in sent]
     for env in envs:
         notes = await env.invoke(NOTIFICATIONS, "state", {"to": role})
@@ -144,7 +151,7 @@ async def _next(envs, role, person, now, sent):
             if world.get("next_event_at"):
                 candidates.append(_utc(world["next_event_at"]))
     later = [c for c in candidates if c > now]
-    return min(later) if later else None
+    return (min(later) if later else None), len(later) < len(candidates)
 
 
 async def _at_work(envs):

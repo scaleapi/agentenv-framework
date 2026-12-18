@@ -298,6 +298,28 @@ async def test_work_under_way_holds_the_clock_until_it_ends(hook, gateway, monke
 
 
 @pytest.mark.asyncio
+async def test_a_release_the_clock_reaches_between_reads_keeps_the_conversation_open(hook, gateway, monkeypatch):
+    servers = _servers(gateway, monkeypatch)
+    servers.release_at = datetime(2026, 3, 2, 8, 10, tzinfo=timezone.utc)
+    read = gateway._server_activity.read
+
+    async def read_then_reach_the_release(*args):
+        activity = await read(*args)
+        if len(servers.read_at) == 2:  # the first read is the settle before the loop
+            gateway._clock.advance("2026-03-02T08:11:00Z")
+        return activity
+
+    monkeypatch.setattr(gateway._server_activity, "read", read_then_reach_the_release)
+    woken = asyncio.create_task(hook.post_turn(_turn(hook, _context()), {}))
+    await asyncio.sleep(0.1)
+    assert not woken.done()
+    gateway._notifications.schedule("see what the release did", at="2026-03-02T08:20:00Z")
+    servers.release_at = None
+    assert await woken == {"message": []}
+    assert gateway._clock.read()["virtual_time"] == "2026-03-02T08:20:00Z"
+
+
+@pytest.mark.asyncio
 async def test_a_running_clock_reaching_the_check_wakes_the_agent_while_work_is_under_way(hook, gateway, monkeypatch):
     gateway._clock.set_time(MONDAY, rate=6000)
     gateway._notifications.schedule("see if the build passed", at="2026-03-02T08:10:00Z")
