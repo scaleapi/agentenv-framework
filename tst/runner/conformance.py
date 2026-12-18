@@ -2,7 +2,9 @@
 
 Each case is ``await case(runner)`` on a runner the caller never started, as the CLI holds one, and stops after.
 The cases store their tasks with ``Task.put`` and read the run index and the task instances, so the runner's worker
-must share the caller's stores and have ``Step`` in its task-step registry. One case submits from a second process,
+must share the caller's stores, have ``Step`` in its task-step registry and ``Provider`` in its sandbox registry under
+``Provider.type``, as ``register_step`` puts them. A run's teardown terminates the sandboxes ``Step`` records through
+``Provider``, which records each id in the stores. One case submits from a second process,
 ``python -m tst.runner.conformance``, which builds the configured ``[runner]`` and exits as soon as its run starts, so
 the runner under test must be the configured one. Every runner must pass every case in ``CASES``.
 """
@@ -16,43 +18,64 @@ from pathlib import Path
 
 from agent_env.config import get_config
 from agent_env.config.runtime import Config
+from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER, SandboxProvider
 from agent_env.runner import store as run_store
-from agent_env.runner.runner import RunStatus
+from agent_env.runner.runner import KEEP_KEY, RunStatus
 from agent_env.store import Filter
 from agent_env.task import Task
 from agent_env.task.store import find_task_instance
+from agent_env.task_step.context import DeployedSandbox
 from agent_env.task_step.task_step import TaskStep
 
 ENDED_WITHIN_SECONDS = 60
 POLL_SECONDS = 0.05
 # How long the step a submitter stops under naps, and so how long a run that outlives it takes to end.
 OUTLIVED_NAP_SECONDS = 1
+# How long after a kept run ends a case waits for a teardown that must not come.
+KEPT_WAIT_SECONDS = 1
 ATTEMPTS_COLLECTION = "runner_conformance_attempts"
+SANDBOXES_COLLECTION = "runner_conformance_sandboxes"
 _RUN_ID = "run_id="
 _REPO = Path(__file__).resolve().parents[2]
+
+
+class Provider(SandboxProvider):
+    """The provider of ``Step``'s sandboxes: terminating one records its id, so a case sees a teardown without a real
+    sandbox."""
+
+    type = "runner_conformance"
+
+    async def terminate_sandbox(self, sandbox_id):
+        _record(terminated=sandbox_id)
 
 
 class Step(TaskStep):
     """Naps ``nap`` seconds, fails unless the run's metadata sets each key in ``needs``, and records that it ran
     under its id. With ``flaky`` set it records each attempt under that marker, and its first attempt fails as an
-    infrastructure failure does, with a ConnectionError."""
+    infrastructure failure does, with a ConnectionError. With ``sandbox`` set it first deploys a ``Provider`` sandbox
+    of that id."""
 
     type = "runner_conformance"
     entity_refs = ()
 
-    def __init__(self, nap=0, needs=(), flaky=None, **base):
+    def __init__(self, nap=0, needs=(), flaky=None, sandbox=None, **base):
         super().__init__(**base)
-        self.nap, self.needs, self.flaky = nap, list(needs), flaky
+        self.nap, self.needs, self.flaky, self.sandbox = nap, list(needs), flaky, sandbox
 
     @classmethod
     def from_dict(cls, data):
         return cls(**cls._base_from_dict(data), nap=data.get("nap", 0), needs=data.get("needs", []),
-                   flaky=data.get("flaky"))
+                   flaky=data.get("flaky"), sandbox=data.get("sandbox"))
 
     def to_dict(self):
-        return {**super().to_dict(), "nap": self.nap, "needs": self.needs, "flaky": self.flaky}
+        return {**super().to_dict(), "nap": self.nap, "needs": self.needs, "flaky": self.flaky, "sandbox": self.sandbox}
 
     async def execute(self, context):
+        if self.sandbox:
+            context.deployed_sandboxes.append(DeployedSandbox(
+                sandbox_name=self.id, sandbox_id=self.sandbox, sandbox_mode=SANDBOX_MODE_CONTAINER,
+                sandbox_type=Provider.type))
+            _record(deployed=self.sandbox)
         if self.flaky:
             get_config().get_document_store().insert(ATTEMPTS_COLLECTION, {"flaky": self.flaky})
             if _attempts(self.flaky) == 1:
@@ -140,6 +163,28 @@ async def a_run_is_retried_after_an_infrastructure_failure_only_when_the_runner_
         assert "ConnectionError" in record.error
 
 
+async def a_kept_run_that_ends_on_its_own_is_left_up(runner):
+    """Passed or failed, a kept run is left up for whoever submitted it to tear down."""
+    passed, failed = uuid.uuid4().hex, uuid.uuid4().hex
+    handles = [await runner.submit(task.id, task.version, metadata={KEEP_KEY: True}) for task in (
+        _put(Step(id="a", version=None, sandbox=passed)),
+        _put(Step(id="a", version=None, sandbox=failed, needs=["never"])))]
+    assert [(await _until_ended(runner, handle.run_id)).status for handle in handles] == [
+        RunStatus.COMPLETED, RunStatus.FAILED]
+    await asyncio.sleep(KEPT_WAIT_SECONDS)
+    assert not any(_recorded(terminated=sandbox) for sandbox in (passed, failed))
+
+
+async def a_kept_run_that_is_cancelled_is_torn_down(runner):
+    sandbox = uuid.uuid4().hex
+    task = _put(Step(id="a", version=None, sandbox=sandbox, nap=10 * ENDED_WITHIN_SECONDS))
+    handle = await runner.submit(task.id, task.version, metadata={KEEP_KEY: True})
+    await _eventually(lambda: _recorded(deployed=sandbox), f"run {handle.run_id} never deployed its sandbox")
+    assert await runner.cancel(handle.run_id) is True
+    assert (await _until_ended(runner, handle.run_id)).status is RunStatus.CANCELED
+    await _eventually(lambda: _recorded(terminated=sandbox), f"cancelled run {handle.run_id} was never torn down")
+
+
 CASES = [
     a_run_completes_and_is_recorded_under_its_handle,
     a_run_whose_step_fails_fails_with_its_error,
@@ -148,6 +193,8 @@ CASES = [
     a_run_it_does_not_have_or_that_ended_cannot_be_cancelled,
     a_run_outlives_its_submitter_only_when_the_runner_says_so,
     a_run_is_retried_after_an_infrastructure_failure_only_when_the_runner_says_so,
+    a_kept_run_that_ends_on_its_own_is_left_up,
+    a_kept_run_that_is_cancelled_is_torn_down,
 ]
 
 
@@ -188,13 +235,30 @@ def child_env() -> dict[str, str]:
 
 
 def register_step() -> None:
-    """Put ``Step`` in this process's task-step registry."""
+    """Put ``Step`` in this process's task-step registry and ``Provider`` in its sandbox registry."""
     steps = {**Config().task_step_registry(), Step.type: Step}
+    sandboxes = {**Config().sandbox_registry(), Provider.type: {"impl": Provider}}
     Config.task_step_registry = lambda self: steps
+    Config.sandbox_registry = lambda self: sandboxes
 
 
 def _attempts(marker: str) -> int:
     return get_config().get_document_store().count(ATTEMPTS_COLLECTION, Filter.of(flaky=marker))
+
+
+def _record(**event) -> None:
+    get_config().get_document_store().insert(SANDBOXES_COLLECTION, event)
+
+
+def _recorded(**event) -> bool:
+    return get_config().get_document_store().count(SANDBOXES_COLLECTION, Filter.of(**event)) > 0
+
+
+async def _eventually(check, failure: str) -> None:
+    deadline = time.monotonic() + ENDED_WITHIN_SECONDS
+    while not check():
+        assert time.monotonic() < deadline, failure
+        await asyncio.sleep(POLL_SECONDS)
 
 
 async def _until(runner, run_id, done):
