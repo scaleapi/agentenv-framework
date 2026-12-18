@@ -78,6 +78,7 @@ from agent_env.providers.env_providers.env_provider import (
     _size_kwargs,
     _tool_names,
 )
+from agent_env.providers.sandbox_providers.chained_sandbox_provider import skip_refusing
 from agent_env.providers.sandbox_providers.images import (
     asked,
     identities,
@@ -371,8 +372,12 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port, host_ips=host_ips)
         placement = self._placement(mcp_servers, website_configs, sidecars, db_containers=bool(lines))
         if placement.db_networks != (_ENV_NETWORK,) and lines:
-            lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port,
-                                                             host_ips=host_ips, networks=placement.db_networks)
+            try:
+                lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port,
+                                                                 host_ips=host_ips, networks=placement.db_networks)
+            except TypeError as e:
+                raise ValueError(f"State store {type(state_provider).__name__} can't place its containers in the "
+                                 f"segments the env's topology sets ({e})") from e
         return lines, placement
 
     def create_docker_compose(
@@ -751,11 +756,11 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
         segments = not env_topology.is_default(topology.segments)
         if segments:
-            refused = [(link, problem) for link in sandbox_provider.links
-                       if (problem := self.sandbox_problem(link, websites=bool(topology.website_configs), segments=True))]
-            if len(refused) == len(sandbox_provider.links):
-                link, problem = refused[0]
-                raise ValueError(f"Can't deploy a gateway on {type(link).__name__}, which {problem}")
+            # A link that can't keep the segments is never tried: one that refused mid-deploy would release the store.
+            def refusal(link: SandboxProvider) -> str | None:
+                problem = self.sandbox_problem(link, websites=bool(topology.website_configs), segments=True)
+                return f"which {problem}" if problem else None
+            sandbox_provider = skip_refusing(sandbox_provider, refusal, what=f"{env.id!r} behind a gateway")
         state_instance = await acquire_state_for_deploy(
             env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id, env_state_instance_id=env_state_instance_id,
         )
@@ -1626,7 +1631,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
         ``stack_layout`` places the stack in a VM; the provider keeps it for the commands it later runs on that stack.
         """
-        from agent_env.providers.env_state import LOCAL_POSTGRES_STATE_TYPE, LocalPostgresStateProvider, build_state_provider
+        from agent_env.providers.env_state import LocalPostgresStateProvider, build_state_provider
 
         if stack_layout.is_slot and (existing_sandbox is None or not existing_sandbox.walls_verified):
             raise ValueError(f"Can't deploy into slot {stack_layout.compose_project}: a slot needs an existing sandbox "
@@ -1640,14 +1645,6 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             if state_instance is not None
             else LocalPostgresStateProvider()
         )
-        if not env_topology.is_default(topology) and state_instance is not None \
-                and state_instance.state_type != LOCAL_POSTGRES_STATE_TYPE:
-            # A plugin's store is rendered once before any sandbox: one that can't take the segments' networks fails here.
-            try:
-                self._placed_store(mcp_servers, website_configs, sidecars, self._state_provider, state_instance)
-            except TypeError as e:
-                raise ValueError(f"Can't deploy a gateway: its state store {type(self._state_provider).__name__} can't "
-                                 f"place its containers in the segments the env's topology sets ({e})") from e
         deploy_kwargs = {"attribution": dict(attribution or {})}
         if not self.in_vm(sandbox_provider):
             if problem := self.sandbox_problem(sandbox_provider, websites=bool(website_configs),
