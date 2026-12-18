@@ -268,6 +268,16 @@ def test_a_seed_value_in_a_declared_field_arrives_as_given_and_elsewhere_as_befo
     assert resolved["prompt"] == "cost {env:A} $5 ${env:A}"
 
 
+def test_seeding_never_changes_the_step_it_seeds():
+    step = _Templated("s", env={"V": "$<k>"}, data={"rows": ["<k>"]})
+    before = json.loads(json.dumps(step.to_dict()))
+    (first,) = substitute_seed_in_steps([step], {"k": "{env:A}"})
+    (second,) = substitute_seed_in_steps([step], {"k": "{env:B}"})
+    assert (first.env, first.data, second.env, second.data) == (
+        {"V": "${$}{env:A}"}, {"rows": ["{env:A}"]}, {"V": "${$}{env:B}"}, {"rows": ["{env:B}"]})
+    assert step.to_dict() == before
+
+
 def test_a_seed_leaves_a_step_with_no_declared_field_as_it_was():
     class _Plain(_Templated):
         type = "test_plain"
@@ -320,6 +330,11 @@ def test_a_declaration_must_be_a_field_path_with_a_kind():
         type("_Bad", (_Templated,), {"type": "bad", "template_fields": {"bad path": TemplateKind.ENV}})
     with pytest.raises(ValueError, match="'env' is not a TemplateKind"):
         type("_Bad", (_Templated,), {"type": "bad", "template_fields": {"x": "env"}})
+    for paths in (("env", "env{}"), ("headers{}", "headers.X"), ("a[].b", "a")):
+        with pytest.raises(ValueError, match=re.escape(f"{paths[0]!r} and {paths[1]!r} overlap")):
+            type("_Bad", (_Templated,), {"type": "bad", "template_fields": dict.fromkeys(paths, TemplateKind.ENV)})
+    type("_Fine", (_Templated,), {"type": "fine", "template_fields": {"a[].b": TemplateKind.ENV,
+                                                                       "a[].c": TemplateKind.TEXT}})
 
 
 def test_template_fields_are_never_inherited_or_serialized():

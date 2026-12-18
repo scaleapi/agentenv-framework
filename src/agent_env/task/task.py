@@ -156,7 +156,7 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
 
     out: list["TaskStep"] = []
     for step in steps:
-        data = step.to_dict()
+        data = copy.deepcopy(step.to_dict())
         seeded_in_place.clear()
         for where, _kind, holder, key in list(declared_strings(type(step), data)):
             holder[key] = seed_template(step, where, holder[key], placeholders, seed)

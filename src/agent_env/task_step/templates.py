@@ -325,10 +325,18 @@ def _seed_literal(run: str, placeholders: re.Pattern[str], seed: Mapping[str, An
 
 
 def check_declarations(step_type: type[TaskStep]) -> None:
-    """Refuse a ``template_fields`` entry that isn't a field path with a ``TemplateKind``, when the class is made."""
+    """Refuse a ``template_fields`` entry that isn't a field path with a ``TemplateKind``, or one that overlaps another,
+    as ``env`` and ``env{}`` do, where a string under both would resolve twice, when the class is made."""
+    keys: dict[str, tuple[str, ...]] = {}
     for path, kind in step_type.template_fields.items():
         if not isinstance(path, str) or not PATH.fullmatch(path):
             raise ValueError(f"{step_type.__name__}.template_fields: {path!r} is not dotted keys with optional [] or "
                              "{} suffixes")
         if not isinstance(kind, TemplateKind):
             raise ValueError(f"{step_type.__name__}.template_fields[{path!r}]: {kind!r} is not a TemplateKind")
+        key = tuple(segment.removesuffix("[]").removesuffix("{}") for segment in path.split("."))
+        for other, other_key in keys.items():
+            if key[:len(other_key)] == other_key or other_key[:len(key)] == key:
+                raise ValueError(f"{step_type.__name__}.template_fields: {other!r} and {path!r} overlap, so a string "
+                                 "under both would resolve twice")
+        keys[path] = key
