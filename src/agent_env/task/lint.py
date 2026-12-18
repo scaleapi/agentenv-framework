@@ -16,6 +16,7 @@ from agent_env.store.ids import is_local_id
 from agent_env.task.task import Task, _ancestor_ids, _dependency_ids
 from agent_env.task_step.registry import get_task_step_registry
 from agent_env.task_step.task_step import StepRole, TaskStep, attach_base_fields
+from agent_env.task_step.templates import step_problems, template_warnings
 from agent_env.task_step.task_steps.install_agent import InstallAgentTaskStep
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.prompt_agent import agent_name_of, is_prompt_step, solver_agents
@@ -213,13 +214,13 @@ def unknown_fields(step_dicts: Sequence[Mapping[str, Any]]) -> Iterator[Finding]
 
 def _step_configs(steps: Sequence[TaskStep]) -> Iterator[Finding]:
     for step in steps:
-        for problem in step.config_problems():
+        for problem in step_problems(step):
             yield Finding(Severity.ERROR, "step-config", problem, step.id)
 
 
 def _step_warnings(steps: Sequence[TaskStep]) -> Iterator[Finding]:
     for step in steps:
-        for doubt in step.config_warnings():
+        for doubt in [*template_warnings(step), *step.config_warnings()]:
             yield Finding(Severity.WARNING, "step-config", doubt, step.id)
 
 
