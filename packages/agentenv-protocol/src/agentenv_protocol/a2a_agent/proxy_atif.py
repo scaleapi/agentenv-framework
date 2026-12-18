@@ -1,10 +1,11 @@
 """The proxy's ATIF adapter: the spans the proxy records (``agentenv-proxy/v1``) as ATIF. A recorded model call, a
 ``chat`` span, is a step with its model, its usage, its thinking (a signed block's signature and a redacted block's
 data byte for byte), its text and its calls. An action the proxy ran, an ``execute_tool`` span, is the result of the
-call whose id it carries, with what an env's tool returned besides text, an image say, as media. An action no
-recorded call made, as when its driver records none, is a step of its own with no model call. A call keeps its id,
-numbered (``<id>#2``) when the document already holds it, since a model may reuse ids. A span written before the
-proxy kept call ids finds its call by its tool and arguments. The turn's own ``chain`` span holds its prompt and
+call whose id it carries, the one with its tool and arguments where the model gave several calls that id, with what an
+env's tool returned besides text, an image say, as media. An action no recorded call made, as when its driver records
+none, is a step of its own with no model call. A call keeps its id, numbered (``<id>#2``) when the document already
+holds it, since a model may reuse ids. A span written before the proxy kept call ids finds its call by its tool and
+arguments. The turn's own ``chain`` span holds its prompt and
 reply, which the document takes from the task itself.
 
 It sits beside the proxy rather than in an agent's folder: the proxy's runtime is this package's, and an episode
@@ -74,9 +75,9 @@ class ProxyAtif(Adapter):
     def __init__(self, turn: Any) -> None:
         self._steps = 0
         self._written: set[str] = set()
-        # This task's calls still waiting for a result: by the id the model gave, and in order for a span with none.
-        self._waiting: dict[str, str] = {}
-        self._unanswered: list[tuple[str, tuple[Any, str]]] = []
+        # This task's calls still waiting for a result, in the order made: each one's id in the document, the id the
+        # model gave it, and the call as its result's span is compared.
+        self._waiting: list[tuple[str, str | None, tuple[Any, str]]] = []
 
     @native()
     def span(self, record: Any, turn: Any) -> None:
@@ -93,7 +94,6 @@ class ProxyAtif(Adapter):
     @finish
     def end(self, turn: Any) -> None:
         self._waiting.clear()
-        self._unanswered.clear()
 
     def _chat(self, span: dict[str, Any], attributes: dict[str, Any], turn: Any) -> None:
         key, when = self._key("chat"), span.get("start_time")
@@ -114,9 +114,7 @@ class ProxyAtif(Adapter):
                 call_id = self._claim(_string(block.get("id")) or "call")
                 turn.tool_call(step=key, tool_call_id=call_id, function_name=block["name"], arguments=arguments,
                                time=when)
-                if (native_id := _string(block.get("id"))) is not None:
-                    self._waiting[native_id] = call_id
-                self._unanswered.append((call_id, _canonical(block["name"], arguments)))
+                self._waiting.append((call_id, _string(block.get("id")), _canonical(block["name"], arguments)))
 
     def _result(self, span: dict[str, Any], attributes: dict[str, Any], turn: Any) -> None:
         name = span.get("name")
@@ -136,24 +134,22 @@ class ProxyAtif(Adapter):
         text = completion.get("error") if "error" in completion else completion.get("output")
         whole = _json(attributes.get(TOOL_CONTENT))
         content = _content(whole, turn) if isinstance(whole, list) else [text if isinstance(text, str) else ""]
-        turn.tool_result(source_call_id=call_id, content=content, status=status,
-                         exit_code=exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
+        if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+            exit_code = None
+        turn.tool_result(source_call_id=call_id, content=content, status=status, exit_code=exit_code,
                          time=span.get("end_time"))
 
     def _answered(self, native_id: str | None, call: tuple[Any, str]) -> str | None:
-        """The call a result answers, taken from those waiting: by its id, or, for a span with none, the first made
-        with the same tool and arguments."""
-        if native_id is not None:
-            call_id = self._waiting.pop(native_id, None)
-            if call_id is not None:
-                self._unanswered = [entry for entry in self._unanswered if entry[0] != call_id]
-            return call_id
-        for index, (call_id, made) in enumerate(self._unanswered):
-            if made == call:
-                del self._unanswered[index]
-                self._waiting = {key: value for key, value in self._waiting.items() if value != call_id}
-                return call_id
-        return None
+        """The call a result answers, taken from those waiting in the order made: the first with its id and the same
+        tool and arguments, else the first with its id, since a model may give two calls one id and a call's result
+        may end after the next call reused it; for a span with no id, the first alike."""
+        ours = [entry for entry in self._waiting if native_id is None or entry[1] == native_id]
+        answered = next((entry for entry in ours if entry[2] == call), None if native_id is None else
+                        next(iter(ours), None))
+        if answered is None:
+            return None
+        self._waiting.remove(answered)
+        return answered[0]
 
     def _claim(self, wanted: str) -> str:
         call_id, n = wanted, 1
@@ -229,14 +225,17 @@ class ProxyAtif(Adapter):
 
 def _counts(attributes: dict[str, Any]) -> dict[str, int]:
     """A model step's token counts. Its input counts its cache, as the proxy records it, unless its call's usage
-    doesn't say whether its input holds its cache while it has some: then its prompt's size isn't known, and only its
-    output is written."""
+    doesn't say whether its input holds its cache while it has some, or says so of an input smaller than its cache, as
+    a driver may report: then its prompt's size isn't known, and only its output is written."""
     usage = _mapping(_json(attributes.get(USAGE)))
     counts = {"input_tokens": attributes.get("gen_ai.usage.input_tokens"),
               "output_tokens": attributes.get("gen_ai.usage.output_tokens"),
-              "cache_read_tokens": usage.get("cache_read_tokens"), "cache_write_tokens": usage.get("cache_write_tokens")}
-    cached = any(is_token_count(usage.get(name)) and usage[name] for name in ("cache_read_tokens", "cache_write_tokens"))
-    if cached and usage.get("input_includes_cache") is not True:
+              "cache_read_tokens": usage.get("cache_read_tokens"),
+              "cache_write_tokens": usage.get("cache_write_tokens")}
+    cache = sum(usage[name] for name in ("cache_read_tokens", "cache_write_tokens") if is_token_count(usage.get(name)))
+    known = usage.get("input_includes_cache") is True and (not is_token_count(counts["input_tokens"])
+                                                          or cache <= counts["input_tokens"])
+    if cache and not known:
         counts = {"output_tokens": counts["output_tokens"]}
     return {name: value for name, value in counts.items() if is_token_count(value)}
 

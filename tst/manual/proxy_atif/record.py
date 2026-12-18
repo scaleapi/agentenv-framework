@@ -10,8 +10,8 @@ refused there.
 
 The scenarios: ``messages`` (two coding turns of one conversation through Anthropic's Messages API, with thinking),
 ``chat`` (a coding turn through the OpenAI chat API, its thinking the blocks LiteLLM gives), ``browser`` (Playwright
-MCP's screenshot returned to the model as an image) and ``unrecorded`` (a turn whose driver records no model call). Needs
-Docker for ``browser``. Run by hand from a checkout with agent-env installed:
+MCP's screenshot returned to the model as an image) and ``unrecorded`` (a turn whose driver records no model call).
+Needs Docker for ``browser``. Run by hand from a checkout with agent-env installed:
 
     LITELLM_BASE_URL=... LITELLM_API_KEY=... python tst/manual/proxy_atif/record.py [--only a,b] [--model M]
     python tst/unit/agents/proxy/test_proxy_atif_recorded.py
@@ -130,8 +130,8 @@ class Driver:
     def run_call(self, task_id: str, tools: dict[str, dict], name: str, arguments: dict) -> dict[str, Any]:
         server = tools[name].get("server")
         if server is None:
-            return self.act(task_id, {"kind": "bash", "command": arguments.get("command", ""),
-                                      **({"timeout_seconds": arguments["timeout"]} if arguments.get("timeout") else {})})
+            timeout = {"timeout_seconds": arguments["timeout"]} if arguments.get("timeout") else {}
+            return self.act(task_id, {"kind": "bash", "command": arguments.get("command", ""), **timeout})
         return self.act(task_id, {"kind": "tool", "server": server, "name": name, "arguments": arguments})
 
     def task(self, task_id: str) -> dict[str, Any]:

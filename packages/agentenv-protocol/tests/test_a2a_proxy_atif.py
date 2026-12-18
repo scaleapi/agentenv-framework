@@ -119,7 +119,8 @@ def test_a_recorded_calls_whole_usage_is_kept_on_its_span(client):
     task_id = _send(client, "go")
     usage = {"input_tokens": 3, "output_tokens": 9, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20}
 
-    assert _proxy(client, "record", task_id=task_id, message="Thinking.", model="claude", usage=usage).status_code == 200
+    recorded = _proxy(client, "record", task_id=task_id, message="Thinking.", model="claude", usage=usage)
+    assert recorded.status_code == 200
     assert _proxy(client, "record", task_id=task_id, message="More.").status_code == 200
     _reply(client, task_id)
 
@@ -283,6 +284,30 @@ def test_a_call_id_a_model_used_twice_is_numbered_and_each_result_answers_its_ow
         "call_1": "1", "call_1#2": "2"}
 
 
+def test_two_calls_a_model_gave_one_id_are_each_answered_by_their_own_result_whichever_ends_first(client):
+    document = _converted(
+        _chat("2026-01-01T00:00:01Z", _use("call_0", "add_item", {"item": "a"}),
+              _use("call_0", "add_item", {"item": "b"})),
+        _tool_span("2026-01-01T00:00:02Z", "add_item", {"item": "b"}, "B", "call_0"),
+        _tool_span("2026-01-01T00:00:03Z", "add_item", {"item": "a"}, "A", "call_0"))
+
+    assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
+        "call_0": "A", "call_0#2": "B"}
+    assert len(_agent_steps(document)) == 2
+
+
+def test_a_result_that_ends_after_the_next_call_reused_its_id_answers_its_own_call(client):
+    document = _converted(
+        _chat("2026-01-01T00:00:01Z", _use("call_0", "bash", {"command": "sleep 5"})),
+        _chat("2026-01-01T00:00:02Z", _use("call_0", "bash", {"command": "echo hi"})),
+        _tool_span("2026-01-01T00:00:03Z", "bash", {"command": "echo hi"}, "hi", "call_0", exit_code=0),
+        _tool_span("2026-01-01T00:00:06Z", "bash", {"command": "sleep 5"}, "", "call_0", exit_code=0))
+
+    assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
+        "call_0": "", "call_0#2": "hi"}
+    assert len(_agent_steps(document)) == 3
+
+
 def test_a_span_recorded_before_the_proxy_kept_call_ids_answers_the_first_call_alike(client):
     """A bash call by its command alone, since the proxy's own bash span records nothing else."""
     document = _converted(
@@ -302,8 +327,11 @@ def test_a_span_recorded_before_the_proxy_kept_call_ids_answers_the_first_call_a
      {"prompt_tokens": 120, "completion_tokens": 7, "cached_tokens": 100}),
     ({"input_tokens": 120, "cache_read_tokens": 100}, {"completion_tokens": 7}),
     (None, {"prompt_tokens": 120, "completion_tokens": 7}),
+    ({"input_tokens": 120, "cache_read_tokens": 100, "cache_write_tokens": 30, "input_includes_cache": True},
+     {"completion_tokens": 7}),
 ])
 def test_a_model_steps_prompt_is_written_only_when_its_call_says_whether_it_holds_its_cache(client, usage, metrics):
+    """Nor when it says its input holds more cache than the input counts, as a driver may report."""
     attributes = {"gen_ai.usage.input_tokens": 120, "gen_ai.usage.output_tokens": 7,
                   **({USAGE: json.dumps(usage)} if usage else {})}
 
