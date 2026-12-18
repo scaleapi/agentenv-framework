@@ -15,6 +15,7 @@ import hmac
 import json
 import math
 import os
+import secrets
 import shutil
 import signal
 from collections import defaultdict
@@ -58,6 +59,7 @@ from .extensions import (
     extension,
 )
 from .framework import AgentEnvAgent, AgentIdentity, a2a_agent
+from .proxy_atif import CALL_ID, NATIVE_FORMAT, TOOL_CONTENT, USAGE, ProxyAtif, canonical_arguments
 from .tasks.v1 import (
     SERVICE_LEVEL_FIELDS, TOKEN_COUNTS, AgentConfig, ModelUsage, TaskRequest, TaskResult, TextPart, TrajectoryLog,
     Usage, agreed_service_level, ttl_sum,
@@ -72,7 +74,7 @@ OUTPUT_GRACE_SECONDS = 1.0  # how long a done command's output may still arrive,
 EXIT_POLL_SECONDS = 0.05
 TOOL_TIMEOUT_SECONDS = 600
 SKILLS_DIR = Path.home() / "skills"
-TRAJECTORY_FORMAT = "agentenv-proxy/v1"
+TRAJECTORY_FORMAT = NATIVE_FORMAT
 BASH = "bash"
 BASH_TOOL = ProxyTool(
     name=BASH,
@@ -90,6 +92,16 @@ BASH_TOOL_ON_SH = BASH_TOOL.model_copy(update={
 
 class ProxyConfig(AgentConfig):
     system_prompt: str | None = None
+
+
+@dataclass(frozen=True)
+class _Pending:
+    """A call the last recorded model call made, not yet run: its tool, its arguments as ``_call`` compares them,
+    and its id, which the action that runs it records."""
+
+    name: str
+    arguments: str
+    call_id: str
 
 
 @dataclass
@@ -112,7 +124,7 @@ class _Turn:
     tools: dict[str, ProxyTool] | None = None
     listing: asyncio.Lock = field(default_factory=asyncio.Lock)
     recorded: bool = False
-    pending: list[tuple[str, str]] = field(default_factory=list)  # (tool, its canonical arguments) not yet run
+    pending: list[_Pending] = field(default_factory=list)
     last_event: str = field(default_factory=lambda: _now())
     model: str | None = None
     # Each recorded model call's model, as it named it, and usage, its input counting the cache.
@@ -134,7 +146,7 @@ IDENTITY = AgentIdentity(
     description="An agent played from outside AgentEnv: a driver answers its turns.",
     version="1.0.0",
 )
-EXTENSIONS = (MCP_CONFIG_V1, enable(TRAJECTORY_V1, live=True, native=TRAJECTORY_FORMAT), PROXY_V1)
+EXTENSIONS = (MCP_CONFIG_V1, enable(TRAJECTORY_V1, live=True, native=TRAJECTORY_FORMAT, atif=ProxyAtif), PROXY_V1)
 
 
 @a2a_agent(identity=IDENTITY, config=ProxyConfig, extensions=EXTENSIONS, lifespan=stopping_actions)
@@ -222,14 +234,17 @@ class ProxyAgent(AgentEnvAgent):
         action = request.action
         if isinstance(action, ProxyBashAction) and not self._shell:
             raise HTTPException(status_code=409, detail="this proxy works in no sandbox, so it runs no commands")
+        call_id = request.action_id
         if turn.recorded:
-            call = (_call(action.name, action.arguments) if isinstance(action, ProxyToolAction)
-                    else _call(BASH, {"command": action.command}, own_shell=True))
-            if call not in turn.pending:
+            name, arguments = (_call(action.name, action.arguments) if isinstance(action, ProxyToolAction)
+                               else _call(BASH, {"command": action.command}, own_shell=True))
+            made = next((call for call in turn.pending if (call.name, call.arguments) == (name, arguments)), None)
+            if made is None:
                 raise HTTPException(status_code=409, detail=f"the last recorded model call didn't make this call to "
-                                                            f"{call[0]!r}")
-            turn.pending.remove(call)
-        task = asyncio.create_task(self._perform(turn, action))
+                                                            f"{name!r}")
+            turn.pending.remove(made)
+            call_id = made.call_id
+        task = asyncio.create_task(self._perform(turn, action, call_id))
         turn.actions[request.action_id] = task
         self._actions[request.action_id] = (turn, task)
         return await self._state(request.action_id, task)
@@ -249,8 +264,8 @@ class ProxyAgent(AgentEnvAgent):
         turn = self._open_turn(request.token, request.task_id)
         if turn.pending:
             raise HTTPException(status_code=409, detail=_unrun(turn))
-        turn.pending = [_call(name, arguments, own_shell=offered[name].server is None)
-                        for name, arguments in calls if name in offered]
+        turn.pending = [_Pending(*_call(name, arguments, own_shell=offered[name].server is None), call_id)
+                        for call_id, name, arguments in calls if name in offered]
         turn.recorded = True
         turn.model = request.model or turn.model
         span = _span("chat", "chat", turn.last_event, turn.model, completion={"content": content})
@@ -258,6 +273,8 @@ class ProxyAgent(AgentEnvAgent):
         for key in ("input_tokens", "output_tokens"):
             if (count := getattr(usage, key)) is not None:
                 span["attributes"][f"gen_ai.usage.{key}"] = count
+        if whole := usage.to_dict():
+            span["attributes"][USAGE] = json.dumps(whole, default=str)
         turn.trajectory.append(span)
         turn.last_event = span["end_time"]
 
@@ -342,7 +359,10 @@ class ProxyAgent(AgentEnvAgent):
                 turn.sessions[server] = session
             return turn.sessions[server]
 
-    async def _perform(self, turn: _Turn, action: ProxyToolAction | ProxyBashAction) -> ProxyBashResult | ProxyToolResult:
+    async def _perform(self, turn: _Turn, action: ProxyToolAction | ProxyBashAction,
+                       call_id: str) -> ProxyBashResult | ProxyToolResult:
+        """Run the action and record it as the result of call ``call_id``: the recorded model call's that made it, or
+        the action's own id when no recorded call did."""
         started = _now()
         if isinstance(action, ProxyBashAction):
             name, arguments = BASH, {"command": action.command}
@@ -352,6 +372,9 @@ class ProxyAgent(AgentEnvAgent):
             result, completion, failed = await self._tool(turn, action)
         span = _span(name, "execute_tool", started, None, prompt={"input": arguments}, completion=completion,
                      failed=failed)
+        span["attributes"][CALL_ID] = call_id
+        if isinstance(result, ProxyToolResult) and any(block.get("type") != "text" for block in result.content):
+            span["attributes"][TOOL_CONTENT] = json.dumps(result.content, default=str)
         turn.trajectory.append(span)
         turn.last_event = span["end_time"]
         return result
@@ -427,16 +450,20 @@ class ProxyAgent(AgentEnvAgent):
             self._changed = None
 
 
-def _read_message(message: str | dict[str, Any]) -> tuple[list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
-    """A model call's content blocks (thinking, text, tool_use) and the tool calls it made, from an OpenAI chat message,
-    an Anthropic message or a string. Raises a 400 for anything else."""
+_Calls = list[tuple[str, str, dict[str, Any]]]
+
+
+def _read_message(message: str | dict[str, Any]) -> tuple[list[dict[str, Any]], _Calls]:
+    """A model call's content blocks (thinking with its signature, redacted thinking with its data, text, tool_use)
+    and the tool calls it made, each with its id, from an OpenAI chat message, an Anthropic message or a string. A call
+    the message gives no id gets one, so the action that runs it names it. Raises a 400 for anything else."""
     if isinstance(message, str):
         return [{"type": "text", "text": message}], []
     if message.get("role", "assistant") != "assistant":
         raise HTTPException(status_code=400, detail="a recorded model call is the assistant's message")
     content = message.get("content")
     if isinstance(content, list) and not any(key in message for key in ("tool_calls", "reasoning_content",
-                                                                         "reasoning")):
+                                                                         "reasoning", "thinking_blocks")):
         return _anthropic(content)
     if content is None or isinstance(content, (str, list)):
         return _openai(message)
@@ -444,9 +471,13 @@ def _read_message(message: str | dict[str, Any]) -> tuple[list[dict[str, Any]], 
                                                 "message or a string")
 
 
-def _openai(message: dict[str, Any]) -> tuple[list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
+def _openai(message: dict[str, Any]) -> tuple[list[dict[str, Any]], _Calls]:
+    """An OpenAI chat message's blocks: its reasoning as the ``thinking_blocks`` LiteLLM gives with their signatures
+    and redacted data, else as its text alone."""
     content: list[dict[str, Any]] = []
-    if isinstance(reasoning := message.get("reasoning_content") or message.get("reasoning"), str) and reasoning:
+    if isinstance(blocks := message.get("thinking_blocks"), list) and blocks:
+        content += [_reasoning_block(block) for block in blocks]
+    elif isinstance(reasoning := message.get("reasoning_content") or message.get("reasoning"), str) and reasoning:
         content.append({"type": "thinking", "thinking": reasoning})
     text = message.get("content")
     if isinstance(text, str) and text:
@@ -468,12 +499,13 @@ def _openai(message: dict[str, Any]) -> tuple[list[dict[str, Any]], list[tuple[s
         if not isinstance(arguments, dict):
             raise HTTPException(status_code=400, detail=f"tool call {function['name']!r}: its arguments aren't an "
                                                         "object")
-        content.append({"type": "tool_use", "id": call.get("id"), "name": function["name"], "input": arguments})
-        calls.append((function["name"], arguments))
+        call_id = _call_id(call.get("id"))
+        content.append({"type": "tool_use", "id": call_id, "name": function["name"], "input": arguments})
+        calls.append((call_id, function["name"], arguments))
     return content, calls
 
 
-def _anthropic(blocks: list[Any]) -> tuple[list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
+def _anthropic(blocks: list[Any]) -> tuple[list[dict[str, Any]], _Calls]:
     content: list[dict[str, Any]] = []
     calls = []
     for block in blocks:
@@ -481,16 +513,32 @@ def _anthropic(blocks: list[Any]) -> tuple[list[dict[str, Any]], list[tuple[str,
         if kind == "tool_use":
             if not isinstance(block.get("name"), str) or not isinstance(block.get("input", {}), dict):
                 raise HTTPException(status_code=400, detail="a tool_use block needs a name and an input object")
-            content.append({"type": "tool_use", "id": block.get("id"), "name": block["name"],
-                            "input": block.get("input", {})})
-            calls.append((block["name"], block.get("input", {})))
-        elif kind == "thinking" and isinstance(block.get("thinking"), str):
-            content.append({"type": "thinking", "thinking": block["thinking"]})
-        elif kind == "redacted_thinking":
-            content.append({"type": "redacted_thinking"})
+            call_id = _call_id(block.get("id"))
+            content.append({"type": "tool_use", "id": call_id, "name": block["name"], "input": block.get("input", {})})
+            calls.append((call_id, block["name"], block.get("input", {})))
+        elif kind in ("thinking", "redacted_thinking"):
+            content.append(_reasoning_block(block))
         else:
             content.append(_text_block(block))
     return content, calls
+
+
+def _reasoning_block(block: Any) -> dict[str, Any]:
+    """A thinking block with its signature, or a redacted one with its data, each kept byte for byte, as a replay sends
+    them back to the provider."""
+    kind = block.get("type") if isinstance(block, dict) else None
+    if kind == "thinking" and isinstance(block.get("thinking"), str):
+        signature = block.get("signature")
+        return {"type": "thinking", "thinking": block["thinking"],
+                **({"signature": signature} if isinstance(signature, str) and signature else {})}
+    if kind == "redacted_thinking":
+        data = block.get("data")
+        return {"type": "redacted_thinking", **({"data": data} if isinstance(data, str) and data else {})}
+    raise HTTPException(status_code=400, detail=f"unreadable thinking block: {block!r:.200}")
+
+
+def _call_id(given: Any) -> str:
+    return given if isinstance(given, str) and given else f"call_{secrets.token_hex(8)}"
 
 
 def _text_block(block: Any) -> dict[str, Any]:
@@ -500,25 +548,15 @@ def _text_block(block: Any) -> dict[str, Any]:
 
 
 def _unrun(turn: _Turn) -> str:
-    return f"the last recorded model call's calls to {sorted({name for name, _ in turn.pending})} haven't run"
+    return f"the last recorded model call's calls to {sorted({call.name for call in turn.pending})} haven't run"
 
 
 def _call(name: str, arguments: dict[str, Any], *, own_shell: bool = False) -> tuple[str, str]:
     """A call as recorded calls and actions are compared: the proxy's own ``bash`` by its command alone, since its
-    action carries nothing else, and a whole float equal to the int a driver may have written for it."""
+    action carries nothing else."""
     if own_shell:
         arguments = {"command": arguments.get("command")}
-    return name, json.dumps(_whole(arguments), sort_keys=True, separators=(",", ":"), default=str)
-
-
-def _whole(value: Any) -> Any:
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, dict):
-        return {key: _whole(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_whole(item) for item in value]
-    return value
+    return name, canonical_arguments(arguments)
 
 
 def _tool_error(message: str) -> ProxyToolResult:
