@@ -265,7 +265,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
         term = turn.reply
         usage.turn(ModelRole.USER_SIMULATOR, term)
         if turn.state != TaskState.completed and str(turn.state) != "completed":
-            return {"text": None, "structured": None, "error": ended_turn_error(turn.state, term)}
+            return {"text": None, "structured": None, "error": ended_turn_error(turn.state, term, secrets)}
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         structured = term.structured_output if isinstance(term.structured_output, dict) else None
         return {"text": raw, "structured": structured,

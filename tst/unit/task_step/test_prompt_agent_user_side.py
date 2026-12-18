@@ -589,6 +589,24 @@ async def test_on_fail_end_closes_the_conversation_without_failing_the_step(monk
 
 
 @pytest.mark.asyncio
+async def test_a_gate_verdict_is_logged_with_the_runs_scrubbed_values_redacted(monkeypatch, caplog):
+    secret = "sk-gate-reason-0123"
+
+    async def judge(self, candidate, history, call_config, **_):
+        return {"in_role": candidate != _TAKEOVER, "reason": f"it hands over {secret}"}
+
+    monkeypatch.setattr(UserSimGate, "_judge", judge)
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [sim(_TAKEOVER), sim("shorter, please")]})
+    ctx = _context(user_card=_USER_SIM_CARD)
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+
+    await _gated(judge_model="judge-model").execute(ctx)
+
+    [warning] = [r.getMessage() for r in caplog.records if "failed the gate" in r.getMessage()]
+    assert warning.endswith(f"it hands over [redacted:{len(secret)}]")
+
+
+@pytest.mark.asyncio
 async def test_the_judge_fails_a_message_the_patterns_pass_and_sees_the_conversation(monkeypatch):
     from agent_env.task_step.task_steps import user_sim_gate
 

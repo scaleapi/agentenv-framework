@@ -15,6 +15,7 @@ from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import (
     fetch_container_logs,
 )
 from agent_env.a2a_agent.protocol import TerminalResponse
+from agent_env.task_step.scrub import ScrubRegistry
 
 
 class FakeSandbox:
@@ -123,14 +124,23 @@ async def test_no_sandbox_id_is_none():
 
 
 def test_agent_error_text_prefers_the_error_message():
-    assert agent_error_text("budget exceeded", "partial answer") == "budget exceeded"
-    assert agent_error_text(None, "partial answer") == "partial answer"
-    assert agent_error_text(None, None) == ""
+    assert agent_error_text("budget exceeded", "partial answer", ScrubRegistry()) == "budget exceeded"
+    assert agent_error_text(None, "partial answer", ScrubRegistry()) == "partial answer"
+    assert agent_error_text(None, None, ScrubRegistry()) == ""
 
 
 def test_agent_error_text_is_bounded():
-    assert len(agent_error_text("e" * 2000, None)) == 2000
-    assert len(agent_error_text("e" * 2001, None)) == 2000
+    assert len(agent_error_text("e" * 2000, None, ScrubRegistry())) == 2000
+    assert len(agent_error_text("e" * 2001, None, ScrubRegistry())) == 2000
+
+
+def test_agent_error_text_is_scrubbed_before_it_is_cut_so_no_part_of_a_value_survives():
+    secrets = ScrubRegistry()
+    secrets.add("sk-cut-0123456789", "API_TOKEN")
+
+    text = agent_error_text("e" * 1995 + "sk-cut-0123456789", None, secrets)
+
+    assert text == "e" * 1995 + "[reda"
 
 
 @pytest.mark.parametrize("reply,expected", [
@@ -141,4 +151,4 @@ def test_agent_error_text_is_bounded():
     (TerminalResponse(response_text=""), "state failed"),
 ], ids=["full", "text-only", "nothing"])
 def test_a_turn_that_ended_without_completing_keeps_the_agents_own_error(reply, expected):
-    assert ended_turn_error("failed", reply) == expected
+    assert ended_turn_error("failed", reply, ScrubRegistry()) == expected

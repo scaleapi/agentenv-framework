@@ -91,6 +91,28 @@ async def test_a_failed_agent_turn_is_recorded_failed_not_completed(monkeypatch,
     assert [t["state"] for t in _conversation(ctx)["a2a_tasks"]] == [TaskState.failed.value]
 
 
+
+@pytest.mark.asyncio
+async def test_a_failed_agent_turn_is_logged_and_raised_with_the_runs_scrubbed_values_redacted(monkeypatch, sent,
+                                                                                              caplog):
+    async def poll(url, task_id, timeout, interval, **_):
+        return _reply(TaskState.failed, f"it broke on {SECRET}")
+
+    async def logs(agent):
+        return f"Traceback: token {SECRET} refused"
+
+    _poll(monkeypatch, poll)
+    monkeypatch.setattr(pa_mod, "fetch_container_logs", logs)
+    ctx = _context()
+    ctx.scrub_registry.add(SECRET, "API_TOKEN")
+    caplog.set_level(logging.ERROR)
+
+    with pytest.raises(RuntimeError) as failed:
+        await PromptAgentTaskStep(id="solve", version=None, prompt="hi", agent_name="solver").execute(ctx)
+
+    assert SECRET not in caplog.text and caplog.text.count(REDACTED) == 2
+    assert str(failed.value).endswith(f"it broke on {REDACTED}\nTraceback: token {REDACTED} refused")
+
 @pytest.mark.asyncio
 async def test_a_conversation_the_human_closes_while_answering_takes_no_further_turn(monkeypatch, sent):
     ctx = _context()

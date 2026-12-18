@@ -2011,7 +2011,7 @@ class _Run:
             verdicts.append({"attempt": attempt, "chars": len(text), **verdict.to_dict()})
             if not verdict.passed:
                 logger.warning(f"always_on wake {self.wakes}: user-sim answer failed the gate (attempt {attempt + 1}/"
-                               f"{gate.max_rewrites + 1}): {'; '.join(verdict.reasons())[:300]}")
+                               f"{gate.max_rewrites + 1}): {self.ctx.scrub('; '.join(verdict.reasons()))[:300]}")
 
         outcome = await run_gate(gate, ans["message"], self.gate_history, rewrite, call_config=self.gate_call_config,
                                  instructions=self.user_sim_prompt, on_verdict=on_verdict,
@@ -2055,7 +2055,8 @@ class _Run:
         user_task_id, term = turn.task_id, turn.reply
         self.usage.turn(ModelRole.USER_SIMULATOR, term)
         if turn.state != TaskState.completed and str(turn.state) != "completed":
-            return {"text": None, "structured": None, "error": ended_turn_error(turn.state, term)}
+            return {"text": None, "structured": None,
+                    "error": ended_turn_error(turn.state, term, self.ctx.scrub_registry)}
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         structured = term.structured_output
         if structured is None:

@@ -231,13 +231,14 @@ async def test_result_is_stored_under_result_id():
 
 
 @pytest.mark.asyncio
-async def test_a_value_the_run_scrubs_is_redacted_from_the_stored_result():
+async def test_a_value_the_run_scrubs_stays_in_the_result_later_scripts_read_and_is_redacted_where_it_is_stored():
     context = _make_context()
     context.scrub_registry.add("sk-run-0123456789", "API_TOKEN")
     with _sandbox([(0, "", ""), (0, "37", ""), (0, '{"said": "sk-run-0123456789", "n": 2}', "")]):
         ctx = await _step(result_id="filter").execute(context)
 
-    assert ctx.metadata["script_results"]["filter"] == {"said": "[redacted:17]", "n": 2}
+    assert ctx.metadata["script_results"]["filter"] == {"said": "sk-run-0123456789", "n": 2}
+    assert ctx.to_safe_dict()["metadata"]["script_results"]["filter"] == {"said": "[redacted:17]", "n": 2}
 
 
 @pytest.mark.asyncio

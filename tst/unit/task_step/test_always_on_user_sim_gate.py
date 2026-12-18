@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from agent_env.task_step.task_steps.user_sim_gate import UserSimGate
 from tst.unit.task_step.always_on_harness import Rig
 from tst.unit.task_step.test_prompt_agent_user_side import _SWAP, pattern_judge  # noqa: F401
 
@@ -55,6 +56,26 @@ async def test_an_answer_that_reads_as_the_assistants_is_held_back_and_the_rewri
     assert "user_sim_invalid" not in ctx.metadata
     assert rig.record(ctx)["end_reason"] != "user_sim_invalid"
 
+
+
+@pytest.mark.asyncio
+async def test_a_gate_verdict_is_logged_with_the_runs_scrubbed_values_redacted(monkeypatch, tmp_path, caplog):
+    secret = "sk-gate-reason-0123"
+
+    async def judge(self, candidate, history, call_config, **_):
+        return {"in_role": candidate != _SWAP, "reason": f"it reports {secret}"}
+
+    monkeypatch.setattr(UserSimGate, "_judge", judge)
+    rig = Rig(monkeypatch, tmp_path, agent=_messages_once, answers=[{"outcome": "reply", "message": _SWAP}],
+              user_texts=(_answer("reply", "do those numbers hold up?"),))
+    await rig.arm()
+    ctx = rig.context()
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+
+    await rig.run(_gated(rig), ctx)
+
+    [warning] = [r.getMessage() for r in caplog.records if "failed the gate" in r.getMessage()]
+    assert warning.endswith(f"it reports [redacted:{len(secret)}]")
 
 @pytest.mark.asyncio
 async def test_an_answer_that_still_fails_never_reaches_the_agent_and_ends_the_run_as_an_error(monkeypatch, tmp_path):

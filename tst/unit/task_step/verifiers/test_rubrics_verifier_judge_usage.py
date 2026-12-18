@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 
 import litellm
@@ -139,6 +140,27 @@ async def test_an_agent_judges_failed_reply_still_counts_its_usage(monkeypatch):
     [entry] = context.metadata["step_usage"]["verify"]
     assert (entry["role"], entry["turns"], entry["input_tokens"]) == ("judge", 1, 900)
 
+
+
+@pytest.mark.asyncio
+async def test_an_agent_judges_failure_is_logged_and_raised_with_the_runs_scrubbed_values_redacted(monkeypatch, caplog):
+    secret = "sk-judge-failed-0123"
+    verifier = _agent_judge(monkeypatch, "failed", f"it broke on {secret}", {"input_tokens": 1, "output_tokens": 0})
+
+    async def logs(agent):
+        return f"Traceback: token {secret} refused"
+
+    monkeypatch.setattr(rubrics_verifier, "fetch_container_logs", logs)
+    context = TaskStepContext()
+    context.scrub_registry.add(secret, "API_TOKEN")
+    caplog.set_level(logging.ERROR)
+
+    with pytest.raises(RuntimeError) as failed:
+        await _judge_once(verifier, context)
+
+    redacted = f"[redacted:{len(secret)}]"
+    assert secret not in caplog.text and caplog.text.count(redacted) == 2
+    assert str(failed.value).endswith(f"it broke on {redacted}\nTraceback: token {redacted} refused")
 
 def test_a_billed_call_without_counts_keeps_its_bill():
     context = TaskStepContext()

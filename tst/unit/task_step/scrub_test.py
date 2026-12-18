@@ -229,6 +229,26 @@ def test_a_key_that_holds_a_scrubbed_value_is_redacted_from_each_path_a_diff_wri
         {f"context.metadata.gone.{REDACTED}"})
 
 
+@pytest.mark.parametrize("value,grades", [
+    ("metadata", {"context.metadata.grades.[redacted:8]": 1}),
+    ("prompt_responses", {"context.metadata.grades.[redacted:16]": 1}),
+    ("context.metadata", {"context.metadata.grades": {"[redacted:16]": 1}}),
+    ("ontext.prompt_re", {"context.metadata.grades": {"[redacted:16]": 1}}),
+])
+def test_a_value_the_field_s_own_name_holds_leaves_the_field_a_diff_writes_to_as_it_is(value, grades):
+    pre = TaskStepContext(metadata={"set": {}}, prompt_responses=[])
+    post = copy.deepcopy(pre)
+    post.scrub_registry.add(value, "API_TOKEN")
+    post.metadata["grades"] = {value: 1}
+    post.metadata["set"]["k"] = value
+    post.prompt_responses.append(PromptResponse(prompt_id="p", response="r"))
+
+    ops = build_context_update_ops(pre, post)
+
+    assert ops.sets == {"context.metadata.set.k": f"[redacted:{len(value)}]", **grades}
+    assert [*ops.add_to_sets] == ["context.prompt_responses"]
+
+
 def test_agent_env_run_prints_a_failed_steps_error_with_the_value_redacted(tmp_path, monkeypatch, local_stores):
     steps = {**Config().task_step_registry(), _Templated.type: _Templated, _Leaky.type: _Leaky}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)

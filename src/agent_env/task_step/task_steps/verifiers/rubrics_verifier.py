@@ -2061,7 +2061,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 "Judge A2A task %s failed (verifier=%s sandbox=%s error_type=%s exception=%s). "
                 "Raw A2A status message: %s",
                 task_id, self.verifier_id, sandbox_id,
-                tr.error_type, tr.error_class, json.dumps(status_msg, default=str)[:4000],
+                tr.error_type, tr.error_class, secrets.scrub(json.dumps(status_msg, default=str))[:4000],
             )
             detail = ", ".join(filter(None, [
                 f"error_type={tr.error_type}" if tr.error_type else None,
@@ -2069,10 +2069,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 f"task_id={task_id}",
                 f"judge_sandbox={sandbox_id}" if sandbox_id else None,
             ]))
-            body = agent_error_text(tr.error_message, tr.response_text)
+            body = agent_error_text(tr.error_message, tr.response_text, secrets)
             # Fetched here, inside execute()'s try, so it runs before the finally
             # terminates an auto-deployed judge sandbox.
-            container_logs = await fetch_container_logs(judge_agent)
+            container_logs = secrets.scrub(await fetch_container_logs(judge_agent))
             if container_logs:
                 logger.error(
                     "Judge container logs for failed A2A task %s (verifier=%s):\n%s",

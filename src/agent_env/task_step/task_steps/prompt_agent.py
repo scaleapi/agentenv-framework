@@ -1043,9 +1043,10 @@ class PromptAgentTaskStep(TaskStep):
                 "A2A task %s failed (agent=%s sandbox=%s error_type=%s exception=%s). "
                 "Raw A2A status message: %s",
                 final_task_id, self.agent_name, getattr(agent, "sandbox_id", None),
-                final_terminal.error_type, final_terminal.error_class, json.dumps(status_msg, default=str)[:4000],
+                final_terminal.error_type, final_terminal.error_class,
+                context.scrub(json.dumps(status_msg, default=str))[:4000],
             )
-            container_logs = await fetch_container_logs(agent)
+            container_logs = context.scrub(await fetch_container_logs(agent))
             if container_logs:
                 logger.error(
                     "Agent container logs for failed A2A task %s (agent=%s):\n%s",
@@ -1055,7 +1056,7 @@ class PromptAgentTaskStep(TaskStep):
         final_error_for_response: Optional[str] = None
         if final_state == TaskState.failed:
             final_error_for_response = (
-                agent_error_text(final_terminal.error_message, final_terminal.response_text)
+                agent_error_text(final_terminal.error_message, final_terminal.response_text, context.scrub_registry)
                 or container_logs
                 or None
             )
@@ -1116,7 +1117,7 @@ class PromptAgentTaskStep(TaskStep):
             if sandbox_id:
                 detail_parts.append(f"agent_sandbox={sandbox_id}")
             detail = ", ".join(detail_parts)
-            body = agent_error_text(final_terminal.error_message, final_terminal.response_text)
+            body = agent_error_text(final_terminal.error_message, final_terminal.response_text, context.scrub_registry)
             if container_logs:
                 body = f"{body}\n{container_logs}" if body else container_logs
             if not body:
@@ -1565,7 +1566,7 @@ class _UserSide:
             return {"text": None, "error": f"timeout: {e}"}
         self._record_usage(turn.reply)
         if turn.state != TaskState.completed:
-            return {"text": None, "error": ended_turn_error(turn.state, turn.reply)}
+            return {"text": None, "error": ended_turn_error(turn.state, turn.reply, self._context.scrub_registry)}
         term = turn.reply
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         return {"text": raw, "structured": term.structured_output if isinstance(term.structured_output, dict) else None,
@@ -1635,7 +1636,7 @@ class _UserSide:
             self._record("user_sim_gate", {"turn": number, "attempt": attempt, "chars": len(text), **verdict.to_dict()})
             if not verdict.passed:
                 logger.warning(f"Turn {number}: user-sim message failed the gate (attempt {attempt + 1}/"
-                               f"{gate.max_rewrites + 1}): {'; '.join(verdict.reasons())[:300]}")
+                               f"{gate.max_rewrites + 1}): {self._context.scrub('; '.join(verdict.reasons()))[:300]}")
 
         outcome = await run_gate(gate, _text_of(answer["message"]), self._history, rewrite,
                                  call_config=self._gate_call_config, on_verdict=on_verdict, user_note=hook_note,

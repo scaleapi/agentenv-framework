@@ -164,9 +164,13 @@ def build_context_update_ops(
 
 
 def _scrubbed(context: TaskStepContext, path: str, value: Any) -> tuple[str, Any]:
-    """A write's path and value with ``context``'s scrubbed values redacted, the path too, since a mapping key that
-    holds one is a segment of it; a key holding ``.`` never is, as its parent is set whole."""
-    return (context.scrub(path), context.scrub(value)) if path.startswith(_SCRUBBED) else (path, value)
+    """A write's path and value with ``context``'s scrubbed values redacted, and each key of the path below its field,
+    since a mapping key that holds one is a segment of it; a key holding ``.`` never is, as its parent is set whole."""
+    field = next((f for f in _SCRUBBED if path == f or path.startswith(f"{f}.")), None)
+    if field is None:
+        return path, value
+    keys = path[len(field) + 1:].split(".") if path != field else []
+    return ".".join([field, *map(context.scrub, keys)]), context.scrub(value)
 
 
 def _stored(item: Any) -> Any:
