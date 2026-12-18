@@ -184,3 +184,21 @@ async def test_a_scripted_verify_can_ask_for_each_turns_label(monkeypatch):
     step = EnvOutcomeVerifierTaskStep(id="outcome", version=None, env_id="e", file_artifact_id="s", verifier_id="v")
     given = (await step.execute(context)).metadata["verifications"]["v"]["results"][0]["given"]
     assert given == ["claude-code-stream-json", "atif/1"]
+
+
+@pytest.mark.asyncio
+async def test_a_compacted_turn_is_stored_with_the_runs_scrubbed_values_redacted():
+    said = "Added test_offset."
+    judged = []
+
+    def scrubbing(context):
+        context.scrub_registry.add(said, "API_TOKEN")
+        judged.append(context)
+        return context
+
+    await J._model_judged({"use_trajectory": True, "trajectory_filter": TrajectoryFilter()},
+                          lambda: J._atif_run(tasks=("task-91c3",)))(scrubbing)
+
+    [url] = set(re.findall(r'"compact_trajectory_object_url": "([^"]+)"', json.dumps(judged[0].metadata)))
+    body = get_config().get_object_store_at(url).get(url).decode()
+    assert said not in body and f"[redacted:{len(said)}]" in body

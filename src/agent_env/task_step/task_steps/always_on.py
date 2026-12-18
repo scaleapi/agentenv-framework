@@ -1463,13 +1463,13 @@ class _Run:
         """Write the agent's message_user texts not yet in the conversation, as one agent message."""
         if self.chat_pending:
             parts, self.chat_pending = self.chat_pending, []
-            conversation_store.complete_a2a_task(conversation_id=self.conversation_id, parts=parts, role="agent",
-                                                 **(await self.step._env_clock(self.clock_envs)))
+            conversation_store.complete_a2a_task(conversation_id=self.conversation_id, parts=self.ctx.scrub(parts),
+                                                 role="agent", **(await self.step._env_clock(self.clock_envs)))
 
     async def _chat_user(self, parts: list[dict]) -> None:
         """Write a user turn: what she said, after what the agent sent before it."""
         await self._chat_flush()
-        conversation_store.add_a2a_task(conversation_id=self.conversation_id, parts=parts,
+        conversation_store.add_a2a_task(conversation_id=self.conversation_id, parts=self.ctx.scrub(parts),
                                         a2a_task_id=uuid.uuid4().hex, role="user",
                                         **(await self.step._env_clock(self.clock_envs)))
 
@@ -1630,7 +1630,8 @@ class _Run:
         record = TurnTrajectory(format=None, atif=None, wake=self.wakes, nudge=nudge)  # which turn: k needn't be wake k
         native = functools.partial(fetch_native_trajectory, self.target_url, extension, task_id,
                                    step._trajectory_prefix(), msg_id, card=card, sandbox_type=self.agent.sandbox_type,
-                                   headers=self.agent.control_headers) if extension else _no_trajectory
+                                   headers=self.agent.control_headers,
+                                   secrets=self.ctx.scrub_registry) if extension else _no_trajectory
         index = len(self.per_turn_trajectory_urls)
         self.per_turn_trajectories.append(record)
         self.copies.turn(index, task_id, msg_id, record, native=native)
@@ -2071,7 +2072,8 @@ class _Run:
                     fetch_native_trajectory(self.user_url, traj_ext, user_task_id,
                                             self.step._trajectory_prefix() + "user_sim/", msg_id,
                                             card=card, sandbox_type=self.user_agent.sandbox_type,
-                                            headers=self.user_agent.control_headers),
+                                            headers=self.user_agent.control_headers,
+                                            secrets=self.ctx.scrub_registry),
                     max(0.0, min(TRAJECTORY_FETCH_SECONDS, deadline - time.monotonic())))).url
             except Exception as e:
                 logger.warning(f"user sim trajectory fetch failed (continuing): {e}")
@@ -2226,7 +2228,7 @@ class _Run:
             store = get_config().get_object_store()
             key = (f"{get_config().get_artifact_key_prefix()}always_on_timeline/"
                    f"instance_id={ctx.instance_id or 'adhoc'}/{step.id}-{uuid.uuid4().hex[:8]}.json")
-            full = {**record, "timeline": self.timeline}
+            full = ctx.scrub({**record, "timeline": self.timeline})
             record["object_url"] = await asyncio.to_thread(store.put, key,
                                                            json.dumps(full, indent=1, default=str).encode(),
                                                            content_type="application/json")

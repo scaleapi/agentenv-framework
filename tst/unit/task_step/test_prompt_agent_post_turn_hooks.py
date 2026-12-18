@@ -704,7 +704,7 @@ async def test_a_hook_sees_each_turns_trajectory_so_far_and_can_read_it(monkeypa
     ctx.deployed_agents[0].a2a_card = {"capabilities": {"extensions": [{"uri": A2AAgent.EXT_TRAJECTORY, "params": {}}]}}
     stored = {"task-1": b'[{"turn": 1}]', "task-3": b'[{"turn": 3}]'}  # turn 2's agent returned none
 
-    async def fetch(url, ext, task_id, prefix, name, *, sandbox_type, headers, card=None):
+    async def fetch(url, ext, task_id, prefix, name, *, sandbox_type, headers, secrets, card=None):
         if task_id not in stored:
             return pa.StoredTrajectory()
         return pa.StoredTrajectory(get_config().get_object_store().put(f"traj/{task_id}.json", stored[task_id]))

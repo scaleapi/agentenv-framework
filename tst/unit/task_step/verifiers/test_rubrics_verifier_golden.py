@@ -81,7 +81,7 @@ def _direct_judge(step: RubricsVerifierTaskStep, respond: Callable[[list[str], i
 
     step._prompt_llm_judge = judge
     step._read_trajectory_text = lambda url: trajectory
-    step._filter_trajectory = lambda url, trajectory_filter: ("mem://compact/1.json", [])
+    step._filter_trajectory = lambda url, trajectory_filter, secrets: ("mem://compact/1.json", [])
     return step
 
 

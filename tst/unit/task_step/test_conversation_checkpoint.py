@@ -141,13 +141,17 @@ async def _configurable_context(monkeypatch) -> TaskStepContext:
     return ctx
 
 
-async def _dead_run(monkeypatch, model: str = "model-a") -> tuple[TaskStepContext, Sessions]:
-    """A run whose agent answers twice, then is rate limited on its third turn."""
+async def _dead_run(monkeypatch, model: str = "model-a",
+                    scrubbed: tuple[str, ...] = ()) -> tuple[TaskStepContext, Sessions]:
+    """A run whose agent answers twice, then is rate limited on its third turn; ``scrubbed`` are the run's scrubbed
+    values."""
     global _PEERS
     _PEERS = Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two"), _RATE_LIMITED],
                                  USER: [said("reply", "make it shorter", "D1"), said("reply", "add the dates")]})
     sessions = Sessions(monkeypatch)
     ctx = await _configurable_context(monkeypatch)
+    for value in scrubbed:
+        ctx.scrub_registry.add(value, "API_TOKEN")
     ctx.metadata["user_overrides"] = {cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0,
                                       "litellm_api_key": "sk-secret", "litellm_base_url": "https://u:pw@llm.test/v1"}
     ctx.deployed_agents[0].control_token = "agent-control-token"
@@ -198,6 +202,15 @@ async def test_a_checkpoint_is_written_at_each_turn_boundary_with_what_a_resume_
     assert saved_md["user_overrides"]["litellm_base_url"] == "llm.test"
     # Each agent's session is saved below the checkpoint's own folder, an attempt's own.
     assert all(f"/{record['attempt']}/turn-0002/agent-" in prefix for *_, prefix in sessions.saved[2:])
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_is_stored_with_the_runs_scrubbed_values_redacted(monkeypatch):
+    ctx, _ = await _dead_run(monkeypatch, scrubbed=("add the dates",))
+
+    record = _checkpoint(ctx)
+    assert record["state"]["next_parts"] == text("[redacted:13]")
+    assert "add the dates" not in json.dumps(record)
 
 
 @pytest.mark.asyncio

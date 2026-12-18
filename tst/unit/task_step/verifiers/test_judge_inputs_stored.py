@@ -206,7 +206,7 @@ async def test_an_agent_calls_record_opens_to_its_message_and_the_files_staged_f
         verifier = _step(use_agent_judge=True, criteria=[{"id": "c1", "title": "asked"}])
         await verifier._invoke_judge_a2a(eval_prompt="grade it", judge_a2a_url="http://judge.test",
                                          judge_agent_card={}, judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}),
-                                         model="m", usage=judge)
+                                         model="m", usage=judge, secrets=ScrubRegistry())
         await judge.settle()
 
     [call] = judge.calls
@@ -339,7 +339,7 @@ async def test_the_judge_is_sent_its_message_while_its_staged_files_are_still_up
         verifier = _step(use_agent_judge=True, criteria=[{"id": "c1", "title": "asked"}])
         await verifier._invoke_judge_a2a(eval_prompt="grade it", judge_a2a_url="http://judge.test",
                                          judge_agent_card={}, judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}),
-                                         model="m", usage=judge)
+                                         model="m", usage=judge, secrets=ScrubRegistry())
         await judge.settle()
 
     assert sent_while_uploading == [True]
@@ -374,7 +374,7 @@ async def test_a_staged_file_that_wasnt_stored_is_marked_in_the_manifest_and_in_
         verifier = _step(use_agent_judge=True)
         await verifier._invoke_judge_a2a(eval_prompt="grade it", judge_a2a_url="http://judge.test",
                                          judge_agent_card={}, judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}),
-                                         model="m", usage=judge)
+                                         model="m", usage=judge, secrets=ScrubRegistry())
         await judge.settle()
 
     failed, stored = judge.staged
@@ -411,7 +411,7 @@ async def test_settling_stops_at_its_deadline_even_when_an_input_is_slow_to_enco
         verifier = _step(use_agent_judge=True)
         await verifier._invoke_judge_a2a(eval_prompt="grade it", judge_a2a_url="http://judge.test",
                                          judge_agent_card={}, judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}),
-                                         model="m", usage=judge)
+                                         model="m", usage=judge, secrets=ScrubRegistry())
         started = time.monotonic()
         await judge.settle()
 

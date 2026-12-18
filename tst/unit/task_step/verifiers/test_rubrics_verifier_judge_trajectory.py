@@ -11,6 +11,7 @@ from agent_env.a2a_agent import A2AAgent
 from agent_env.store import GrantUnavailableError
 from agent_env.a2a_agent.object_transfer import DEFAULT_TRAJECTORY_MAX_BYTES
 from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep
 from agent_env.task_step.usage import StepUsage
 
@@ -113,6 +114,7 @@ async def test_no_extension_on_card_skips_the_fetch_entirely(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "request", boom)
 
     uri = await verifier._fetch_judge_trajectory(
+        secrets=ScrubRegistry(),
         judge_a2a_url="http://judge.example", judge_agent_card={}, a2a_server_task_id="t1",
         sandbox_type="local", headers={},
     )
@@ -130,6 +132,7 @@ async def test_extension_without_an_endpoint_skips_the_fetch_without_guessing_on
 
     card = {"capabilities": {"extensions": [{"uri": A2AAgent.EXT_TRAJECTORY, "params": {}}]}}
     uri = await verifier._fetch_judge_trajectory(
+        secrets=ScrubRegistry(),
         judge_a2a_url="http://judge.example", judge_agent_card=card, a2a_server_task_id="t1",
         sandbox_type="local", headers={},
     )
@@ -151,15 +154,17 @@ async def test_inline_trajectory_gets_uploaded_and_its_url_returned(monkeypatch)
 
     monkeypatch.setattr(httpx.AsyncClient, "request", fake_request)
 
-    def fake_upload(trajectory, prefix, *, name=None):
-        captured.update(trajectory=trajectory, prefix=prefix, name=name)
+    def fake_upload(trajectory, prefix, *, secrets, name=None):
+        captured.update(trajectory=trajectory, prefix=prefix, name=name, secrets=secrets)
         return "s3://bucket/judge_trajectories/verifier_id=verifier-test/trajectory-t1.json"
 
     monkeypatch.setattr(
         "agent_env.task_step.snapshot_utils.agent_state_capture.upload_trajectory", fake_upload,
     )
 
+    secrets = ScrubRegistry()
     uri = await verifier._fetch_judge_trajectory(
+        secrets=secrets,
         judge_a2a_url="http://judge.example",
         judge_agent_card=_card_with_trajectory_ext(),
         a2a_server_task_id="t1",
@@ -168,6 +173,7 @@ async def test_inline_trajectory_gets_uploaded_and_its_url_returned(monkeypatch)
 
     assert uri == "s3://bucket/judge_trajectories/verifier_id=verifier-test/trajectory-t1.json"
     assert captured["trajectory"] == [{"span": "x"}]
+    assert captured["secrets"] is secrets
     assert "/judge_trajectories/verifier_id=verifier-test" in captured["prefix"]
 
 
@@ -195,6 +201,7 @@ async def test_a_judge_naming_its_own_trajectory_prefix_yields_no_trajectory(mon
     _use_store(monkeypatch, FakeStore())
 
     uri = await verifier._fetch_judge_trajectory(
+        secrets=ScrubRegistry(),
         judge_a2a_url="http://judge.example",
         judge_agent_card=_card_with_trajectory_ext(),
         a2a_server_task_id="t1",
@@ -226,6 +233,7 @@ async def test_advertised_object_trajectory_writes_to_the_judge_prefix(monkeypat
     _use_store(monkeypatch, store)
 
     uri = await verifier._fetch_judge_trajectory(
+        secrets=ScrubRegistry(),
         judge_a2a_url="http://judge.example",
         judge_agent_card=_card_with_object_trajectory_ext(),
         a2a_server_task_id="t1",
@@ -247,6 +255,7 @@ async def test_the_judge_prefix_is_under_the_fixture_prefix(monkeypatch):
     _use_store(monkeypatch, GrantingStore(), key_prefix="fx/")
 
     uri = await _verifier()._fetch_judge_trajectory(
+        secrets=ScrubRegistry(),
         judge_a2a_url="http://judge.example",
         judge_agent_card=_card_with_object_trajectory_ext(),
         a2a_server_task_id="t1",
@@ -277,6 +286,7 @@ async def test_each_call_names_its_trajectory_apart_from_the_judge_task_id(monke
 
     uris = [
         await verifier._fetch_judge_trajectory(
+            secrets=ScrubRegistry(),
             judge_a2a_url="http://judge.example", judge_agent_card=card, a2a_server_task_id="t1",
             sandbox_type="local", headers={},
         )
@@ -304,6 +314,7 @@ async def test_a_store_without_grants_asks_an_object_capable_judge_inline(monkey
     _use_store(monkeypatch, store)
 
     uri = await verifier._fetch_judge_trajectory(
+        secrets=ScrubRegistry(),
         judge_a2a_url="http://judge.example",
         judge_agent_card=_card_with_object_trajectory_ext(),
         a2a_server_task_id="t1",
@@ -328,6 +339,7 @@ async def test_a_grant_that_cannot_be_issued_is_not_retried(monkeypatch):
     _use_store(monkeypatch, store)
 
     uri = await verifier._fetch_judge_trajectory(
+        secrets=ScrubRegistry(),
         judge_a2a_url="http://judge.example",
         judge_agent_card=_card_with_object_trajectory_ext(),
         a2a_server_task_id="t1",
@@ -351,6 +363,7 @@ async def test_a_transport_failure_is_retried_then_swallowed_not_raised(monkeypa
     monkeypatch.setattr(httpx.AsyncClient, "request", boom)
 
     uri = await verifier._fetch_judge_trajectory(
+        secrets=ScrubRegistry(),
         judge_a2a_url="http://judge.example",
         judge_agent_card=_card_with_trajectory_ext(),
         a2a_server_task_id="t1",
@@ -378,10 +391,11 @@ async def test_a_transient_failure_is_retried_until_it_succeeds(monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "request", flaky)
     monkeypatch.setattr(
         "agent_env.task_step.snapshot_utils.agent_state_capture.upload_trajectory",
-        lambda trajectory, prefix, *, name=None: "s3://bucket/trajectory.json",
+        lambda trajectory, prefix, *, secrets, name=None: "s3://bucket/trajectory.json",
     )
 
     uri = await verifier._fetch_judge_trajectory(
+        secrets=ScrubRegistry(),
         judge_a2a_url="http://judge.example",
         judge_agent_card=_card_with_trajectory_ext(),
         a2a_server_task_id="t1",
@@ -407,7 +421,7 @@ async def test_invoke_judge_a2a_wires_the_captured_trajectory_onto_the_result(mo
     monkeypatch.setattr(protocol, "poll_a2a_task", fake_poll)
 
     async def fake_fetch(
-        self, *, judge_a2a_url, judge_agent_card, a2a_server_task_id, sandbox_type, headers
+        self, *, judge_a2a_url, judge_agent_card, a2a_server_task_id, sandbox_type, headers, secrets
     ):
         assert judge_a2a_url == "http://judge.example"
         assert a2a_server_task_id == "task-1"
@@ -418,6 +432,7 @@ async def test_invoke_judge_a2a_wires_the_captured_trajectory_onto_the_result(mo
     monkeypatch.setattr(RubricsVerifierTaskStep, "_fetch_judge_trajectory", fake_fetch)
 
     result = await verifier._invoke_judge_a2a(
+        secrets=ScrubRegistry(),
         eval_prompt="evaluate",
         judge_a2a_url="http://judge.example",
         judge_agent_card=_card_with_trajectory_ext(),

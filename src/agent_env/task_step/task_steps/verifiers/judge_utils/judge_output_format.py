@@ -744,7 +744,6 @@ def _parse_judge_results(
         parsed = json.loads(text)
     except ValueError as e:  # JSONDecodeError, or an integer literal past sys.get_int_max_str_digits()
         logger.error(f"Failed to parse judge response as JSON: {e}")
-        logger.error(f"Raw response: {response_text[:500]}")
         return None, None, _parse_failure_discrepancy(criteria, str(e))
 
     results = _extract_rubric_binary_results(parsed)

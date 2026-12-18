@@ -25,6 +25,7 @@ from agent_env.task_step.context import PromptResponse, TaskStepContext
 from agent_env.task_step.task_steps.verifiers import rubrics_verifier
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep
 from agent_env.config import get_config, set_object_store
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import CompactionType, TrajectoryFilter
 from tst.unit.event_loop_probe import on_event_loop
 from tst.unit.store.fakes import ConfiguredObjectStore
@@ -117,21 +118,21 @@ def test_compact_trajectory_prefers_agent_trajectory_uri():
     v = _verifier()
     pr = _pr(agent_trajectory_object_url="s3://a/last.json",
              target_agent_per_turn_trajectory_object_urls=["s3://a/1.json", "s3://a/last.json"])
-    assert v._compact_trajectory(pr, None).container_object_url == "s3://a/last.json"
+    assert v._compact_trajectory(pr, None, secrets=ScrubRegistry()).container_object_url == "s3://a/last.json"
 
 
 def test_compact_trajectory_falls_back_to_last_per_turn_uri():
     v = _verifier()
     pr = _pr(agent_trajectory_object_url=None,
              target_agent_per_turn_trajectory_object_urls=["s3://a/1.json", "s3://a/2.json"])
-    assert v._compact_trajectory(pr, None).container_object_url == "s3://a/2.json"
+    assert v._compact_trajectory(pr, None, secrets=ScrubRegistry()).container_object_url == "s3://a/2.json"
 
 
 def test_compact_trajectory_fallback_skips_none_entries():
     v = _verifier()
     pr = _pr(agent_trajectory_object_url=None,
              target_agent_per_turn_trajectory_object_urls=["s3://a/1.json", None])
-    assert v._compact_trajectory(pr, None).container_object_url == "s3://a/1.json"
+    assert v._compact_trajectory(pr, None, secrets=ScrubRegistry()).container_object_url == "s3://a/1.json"
 
 
 # --- gate / guard fail-fast (via execute; raises before judge/sandbox) --------
@@ -364,6 +365,20 @@ async def test_the_direct_judge_does_not_hold_the_externalized_tool_results_thro
     assert held and alive == [False]
 
 
+def test_a_compacted_trajectory_is_stored_with_the_runs_scrubbed_values_redacted(cli_routing):
+    set_object_store(ConfiguredObjectStore())
+    secret = "sk-compact-0123456789"
+    url = get_config().get_object_store().put("trajectories/raw.json",
+                                              json.dumps([_tool_span("t", {"result": secret})]).encode())
+    secrets = ScrubRegistry()
+    secrets.add(secret, "API_TOKEN")
+
+    compacted, _ = _verifier(trajectory_filter=TrajectoryFilter())._filter_trajectory(url, TrajectoryFilter(), secrets)
+
+    body = get_config().get_object_store_at(compacted).get(compacted).decode()
+    assert secret not in body and f"[redacted:{len(secret)}]" in body
+
+
 def test_a_trajectory_the_local_store_holds_is_read_from_it(cli_routing):
     """Read from the store holding the handed-in url; the compacted copy is a new object, minted in the
     configured store."""
@@ -374,5 +389,5 @@ def test_a_trajectory_the_local_store_holds_is_read_from_it(cli_routing):
     v = _verifier(trajectory_filter=TrajectoryFilter())
 
     assert json.loads(v._read_trajectory_text(url)) == spans
-    compacted, _ = v._filter_trajectory(url, TrajectoryFilter())
+    compacted, _ = v._filter_trajectory(url, TrajectoryFilter(), ScrubRegistry())
     assert configured.owns(compacted)
