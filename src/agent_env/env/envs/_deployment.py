@@ -355,7 +355,7 @@ def deploy_refusal(env: Env, provider: EnvironmentProvider | type[EnvironmentPro
                               website_names=[child.environment_name for child in getattr(env, "website_envs", ())],
                               computer_names=[child.environment_name for child in getattr(env, "computer_envs", ())])
     if (reason is None and not env_topology.is_default(getattr(env, "topology", None))
-            and not provider_class.supports_topology):
+            and not getattr(provider_class, "supports_topology", False)):
         reason = "doesn't support the segments the env's topology sets"
     if reason is not None:
         return f"env '{env.id}' has env_provider_type '{env.env_provider_type}', which {reason}"
