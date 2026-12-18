@@ -496,7 +496,9 @@ async with ToolSession(mcp_url=mcp_url, role="alice@example.com") as session:
 - **Roles:** `role` is sent as `AgentEnv-Role` (`ROLE_HEADER`) and says who the caller is. A gateway lists only the
   tools that role may use, answers a call to a hidden one with an error result, and forwards the role to the servers
   behind it; a server reached directly reads the header itself. Either way a tool reads it as `ctx.caller.role`
-  ([Who is calling](#who-is-calling)), where `default`, like no role, is `None`. `headers` adds any others.
+  ([Who is calling](#who-is-calling)), where `default`, like no role, is `None`. `headers` adds any others: a
+  gateway that requires role tokens serves a role other than `default` to a client that also sends the role's
+  token in `AgentEnv-Role-Token`, which the env's deployer gives it.
 - **Errors:**
   - A tool that fails, or a call the server refuses (a tool hidden from the role, or an `on_tool_call` refusal),
     returns a result with `isError` set and the server's text.

@@ -83,6 +83,18 @@ _REDACTED_KEYS = {
 }
 
 
+# The redacted keys, the per-deploy control tokens, and the capability URLs that reach past an env's front door: a
+# sandbox port, a VNC session or a staged store.
+_CREDENTIAL_KEYS = frozenset(_REDACTED_KEYS | {
+    "control_token", "vnc_url", "tunnel_urls", "staging_url", "db_web_url", "db_mcp_url", "egress_proxy"})
+
+
+def credential_key(key: str) -> bool:
+    """Whether ``key`` names a credential agent-env handed out in the run, wherever it appears. Unlike storage, which
+    keeps a bare reference to a redacted secret, what shows a run's values to a model withholds it whatever it holds."""
+    return key in _CREDENTIAL_KEYS
+
+
 def redacted_key(key: str) -> bool:
     """Whether ``key`` names a secret kept out of storage, as a run's API key: a bare reference to one is kept, naming
     which secret a run used rather than what it ran."""

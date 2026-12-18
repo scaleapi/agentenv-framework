@@ -7,7 +7,7 @@ from agent_env.store.base import NotFoundError
 from agent_env.task.store import get_task_instance_store
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.snapshot_utils.atif_copies import ATIF_COPIES_KEY
-from agent_env.trajectory import RUN_SECRET, export_copies, export_traces, run_secrets
+from agent_env.trajectory import RUN_SECRET, export_copies, export_traces, renormalized_copies, run_secrets
 
 
 @click.command("export")
@@ -16,9 +16,11 @@ from agent_env.trajectory import RUN_SECRET, export_copies, export_traces, run_s
               help="An empty or new folder to write into; by default one named after the instance, here.")
 @click.option("--format", "format_", type=click.Choice(["atif", "otel"]), default="atif", show_default=True,
               help="atif: Harbor's trial layout. otel: OpenTelemetry traces, `traces.jsonl`.")
+@click.option("--renormalized", "attempt", default=None, metavar="ATTEMPT",
+              help="Export the copies this `agent-env trajectory renormalize` attempt wrote instead; `latest` names its newest.")
 @click.option("--reasoning", is_flag=True,
               help="Keep reasoning signatures and redacted reasoning data, which resume a session; left out by default.")
-def export(instance_id: str, out: Path | None, format_: str, reasoning: bool):
+def export(instance_id: str, out: Path | None, format_: str, attempt: str | None, reasoning: bool):
     """Write the atif/1 copies a run stored (INSTANCE_ID, as `agent-env run` names it) in Harbor's trial layout: a
     folder per agent and A2A context, `<agent>__<context>/agent/trajectory.json`, its later documents after a restart
     as `trajectory.cont-<n>.json`, and the media they name in `media/`. Harbor's trajectory readers read a trial
@@ -39,7 +41,10 @@ def export(instance_id: str, out: Path | None, format_: str, reasoning: bool):
         raise click.ClickException(f"no task instance {instance_id!r}") from None
     context = TaskStepContext.from_dict(instance.context or {})
     metadata = context.metadata
-    copies = metadata.get(ATIF_COPIES_KEY)
+    if attempt is not None:
+        copies = renormalized_copies(instance_id, context, attempt)
+    else:
+        copies = metadata.get(ATIF_COPIES_KEY)
     if not copies or not copies.get("agents"):
         raise click.ClickException(
             f"instance {instance_id} stored no atif/1 copies: a run stores them for each agent that offers atif/1 "

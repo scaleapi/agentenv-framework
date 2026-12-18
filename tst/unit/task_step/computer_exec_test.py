@@ -234,6 +234,8 @@ async def test_a_system_command_is_refused_on_a_disk_computer_and_on_a_sandbox_w
         computer, sandbox):
     with pytest.raises(RuntimeError, match="boots from a disk"):
         await _step("true", scope="system").execute(_context(computer.deployed(form="disk")))
+    with pytest.raises(RuntimeError, match="Android emulator"):
+        await _step("true", scope="system").execute(_context(computer.deployed(form="emulator")))
 
     sandbox.uid = "1000"
     with pytest.raises(RuntimeError, match="as uid 1000; deploy it on a VM sandbox"):

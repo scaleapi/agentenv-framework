@@ -112,7 +112,7 @@ from gemini_kit import (
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import Response, StreamingResponse
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -141,9 +141,9 @@ _SNAPSHOT_LOCK_TIMEOUT_S = 0.05
 # gemini-cli / @google/genai has no custom-header hook, so each run's
 # GOOGLE_GEMINI_BASE_URL names this route and the run. It injects
 # x-litellm-customer-id/-tags from the run's own config and forwards to LiteLLM's
-# /gemini passthrough. Responses are buffered (headless `gemini -p` is single-shot):
-# the CLI prints each model call's events once that call returns, so the live
-# trajectory advances per call.
+# /gemini passthrough. A successful answer streams back as it arrives: the CLI gives
+# up on a call that sends nothing for 300 s. The CLI still prints each model call's
+# events once that call returns, so the live trajectory advances per call.
 _LITELLM_PROXY_PATH = "/litellm-gemini"
 _UPSTREAM_ERROR_BODY_LOG_LIMIT = 500
 _LITELLM_PROXY_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -480,6 +480,68 @@ def _chat_call_usage(response: Any) -> dict[str, Any] | None:
 def _answer(uploaded: Uploaded) -> dict[str, Any]:
     """An upload, as agent-env reads it back."""
     return uploaded.model_dump(mode="json")
+
+
+class _RelayedAnswer:
+    """One answer relayed from LiteLLM: ``chunks()`` yields its bytes as they arrive, and ``close()`` records the call
+    in ``calls`` (counted from the whole answer, or refused when it broke off or never finished), stops counting it
+    running and closes the connection, once, whether or not the answer was ever read.
+
+    An answer that breaks off ends the stream rather than raising: the CLI retries a stream that stops without a
+    finish reason, but not a connection the server tears down."""
+
+    def __init__(self, client: httpx.AsyncClient, upstream: httpx.Response, calls: _Calls | None,
+                 model: str | None) -> None:
+        self._client, self._upstream, self._calls, self._model = client, upstream, calls, model
+        self._received = bytearray()
+        self._ended = False
+        self._closed = False
+
+    async def chunks(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._upstream.aiter_bytes():
+                self._received += chunk
+                yield chunk
+            self._ended = True
+        except httpx.HTTPError as e:
+            _log_transport_error("gemini", e)
+        finally:
+            await self.close()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._calls is not None:
+                self._calls.running -= 1
+                self._calls.record(via="passthrough", model=self._model,
+                                   status=self._upstream.status_code if self._ended else None,
+                                   counts=native_call_usage(bytes(self._received)) if self._ended else None)
+        finally:
+            try:
+                await self._upstream.aclose()
+            finally:
+                await self._client.aclose()
+
+
+class _RelayedAnswerResponse(StreamingResponse):
+    """A relayed answer streamed to the CLI, closed when the response ends however it ends: before its first chunk
+    (closing a generator that never started skips its ``finally``), or when a CLI that hangs up cancels a blocked
+    send rather than the iterator."""
+
+    def __init__(self, answer: _RelayedAnswer, *, status_code: int, headers: dict[str, str]) -> None:
+        super().__init__(answer.chunks(), status_code=status_code, headers=headers)
+        self._answer = answer
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                await self._answer.close()
 
 
 async def _vertex_openai_bridge(
@@ -909,18 +971,22 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
         route_model = (route.model or "").strip()
         if not is_generate_path(rest):
             return await self._passthrough(request, rest, base, route, None)
+        if not needs_openai_route(route_model):
+            return await self._passthrough(request, rest, base, route, route.calls)
         route.calls.running += 1
         try:
-            if needs_openai_route(route_model):
-                return await _vertex_openai_bridge(rest, request, base, route_model, route.project_id,
-                                                   route.task_id, route.calls)
-            return await self._passthrough(request, rest, base, route, route.calls)
+            return await _vertex_openai_bridge(rest, request, base, route_model, route.project_id,
+                                               route.task_id, route.calls)
         finally:
             route.calls.running -= 1
 
     @staticmethod
     async def _passthrough(request: Request, rest: str, base: str, route: _Route, calls: _Calls | None) -> Response:
-        """Forward a call verbatim to LiteLLM's /gemini route; a generate call is recorded in ``calls``."""
+        """Forward a call verbatim to LiteLLM's /gemini route, a successful answer streamed back as its bytes arrive;
+        a generate call is recorded in ``calls`` once its answer has ended, and counted running until then.
+
+        The CLI gives up on a call that sends nothing for 300 s (gemini-cli's fetch dispatcher), so an answer held
+        here until it was whole failed every call the model took longer than that to finish, and with it the turn."""
         fwd_headers = _upstream_headers(
             {k: v for k, v in request.headers.items() if k.lower() not in _PROXY_DROP_REQ_HEADERS},
             route.project_id, route.task_id,
@@ -928,24 +994,48 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
         body, textualized = _textualize_mislabeled_media(await request.body())
         if textualized:
             logger.info("gemini: sent %d tool files whose bytes aren't their declared type as text", textualized)
-        status = None
-        try:
-            async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT_S) as client:
-                async with client.stream(request.method, f"{base}/gemini/{rest}", params=request.query_params,
-                                         headers=fwd_headers, content=body) as upstream:
-                    status = upstream.status_code
-                    await upstream.aread()
-        except httpx.HTTPError as e:
-            if calls is not None:
-                calls.record(via="passthrough", model=call_model(rest), status=status, counts=None)
-            raise HTTPException(status_code=502, detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
-        if upstream.status_code >= 400:
-            _log_upstream_error("gemini", upstream)
+        model = call_model(rest)
+        client: httpx.AsyncClient | None = None
+        streaming = False
         if calls is not None:
-            calls.record(via="passthrough", model=call_model(rest), status=status,
-                         counts=native_call_usage(upstream.content) if status < 400 else None)
-        resp_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _PROXY_DROP_RESP_HEADERS}
-        return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+            calls.running += 1
+        try:
+            client = httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT_S)
+            try:
+                upstream = await client.send(
+                    client.build_request(request.method, f"{base}/gemini/{rest}", params=request.query_params,
+                                         headers=fwd_headers, content=body),
+                    stream=True,
+                )
+            except httpx.HTTPError as e:
+                if calls is not None:
+                    calls.record(via="passthrough", model=model, status=None, counts=None)
+                raise HTTPException(status_code=502,
+                                    detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
+            resp_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _PROXY_DROP_RESP_HEADERS}
+            if upstream.status_code >= 400:
+                try:
+                    await upstream.aread()
+                except httpx.HTTPError as e:
+                    if calls is not None:
+                        calls.record(via="passthrough", model=model, status=None, counts=None)
+                    raise HTTPException(status_code=502,
+                                        detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
+                finally:
+                    await upstream.aclose()
+                _log_upstream_error("gemini", upstream)
+                if calls is not None:
+                    calls.record(via="passthrough", model=model, status=upstream.status_code, counts=None)
+                return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+            streaming = True
+            return _RelayedAnswerResponse(_RelayedAnswer(client, upstream, calls, model),
+                                          status_code=upstream.status_code, headers=resp_headers)
+        finally:
+            if not streaming:
+                if calls is not None:
+                    calls.running -= 1
+                if client is not None:
+                    await client.aclose()
 
 
 class GeminiChangelogAgent(GeminiAgent):

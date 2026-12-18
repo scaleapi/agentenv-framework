@@ -65,6 +65,7 @@ class RunDockerContainerTaskStep(TaskStep):
         shm_size: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
+        build_timeout_sec: Optional[float] = None,
     ):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
         if sum(source is not None for source in (docker_context_artifact_id, docker_context_url, image_artifact_id)) > 1:
@@ -99,6 +100,7 @@ class RunDockerContainerTaskStep(TaskStep):
         self.privileged = privileged
         self.volumes = list(volumes or [])
         self.shm_size = shm_size
+        self.build_timeout_sec = build_timeout_sec
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -124,6 +126,8 @@ class RunDockerContainerTaskStep(TaskStep):
         base["privileged"] = self.privileged
         base["volumes"] = self.volumes
         base["shm_size"] = self.shm_size
+        if self.build_timeout_sec is not None:
+            base["build_timeout_sec"] = self.build_timeout_sec
         return base
 
     @classmethod
@@ -152,19 +156,27 @@ class RunDockerContainerTaskStep(TaskStep):
             privileged=data.get("privileged", False),
             volumes=data.get("volumes"),
             shm_size=data.get("shm_size"),
+            build_timeout_sec=data.get("build_timeout_sec"),
         )
 
     def config_problems(self) -> list[str]:
-        """A step naming no image or build context to run, or build options beside an image it runs as it is."""
+        """A step naming no image or build context to run, build options beside an image it runs as it is, or a
+        ``build_timeout_sec`` that isn't a positive number of seconds."""
+        problems = []
+        limit = self.build_timeout_sec
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, (int, float))
+                                  or not 0 < limit < float("inf")):
+            problems.append(f"run_docker_container '{self.id}': build_timeout_sec must be a positive number of "
+                            f"seconds, not {limit!r}")
         if self.image_artifact_id is not None:
-            build_only = [name for name in ("image_tag", "build_args") if getattr(self, name)]
-            return [f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a build, and "
-                    f"image_artifact_id names an image it runs as it is"] if build_only else []
-        if self.docker_context_artifact_id is None and self.docker_context_url is None:
-            return [f"run_docker_container '{self.id}': names no image or build context; set image_artifact_id, "
-                    "docker_context_artifact_id or docker_context_url (docker_context_url is user scope, so an import "
-                    "leaves it out)"]
-        return []
+            if build_only := [name for name in ("image_tag", "build_args", "build_timeout_sec") if getattr(self, name)]:
+                problems.append(f"run_docker_container '{self.id}': {' and '.join(build_only)} only apply to a "
+                                "build, and image_artifact_id names an image it runs as it is")
+        elif self.docker_context_artifact_id is None and self.docker_context_url is None:
+            problems.append(f"run_docker_container '{self.id}': names no image or build context; set "
+                            "image_artifact_id, docker_context_artifact_id or docker_context_url (docker_context_url "
+                            "is user scope, so an import leaves it out)")
+        return problems
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
         from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -335,7 +347,14 @@ class RunDockerContainerTaskStep(TaskStep):
             f"Building docker image '{image_tag}' on sandbox {sandbox_id} "
             f"(dockerfile={self.dockerfile_path})"
         )
-        await _build(sandbox, build_cmd)
+        try:
+            async with asyncio.timeout(self.build_timeout_sec) as limit:
+                await _build(sandbox, build_cmd)
+        except TimeoutError:
+            if not limit.expired():
+                raise
+            raise TimeoutError(f"run_docker_container '{self.id}': building '{image_tag}' from {self.dockerfile_path} "
+                               f"ran past build_timeout_sec, {self.build_timeout_sec:g}s") from None
         await sandbox.exec_script(f"rm -rf {shlex.quote(work_dir)}")
         return image_tag, identity
 

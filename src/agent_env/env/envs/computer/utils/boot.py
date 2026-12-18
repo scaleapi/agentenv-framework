@@ -97,7 +97,7 @@ def native_links(sandbox_provider: SandboxProvider, arch: str, form: str, store_
     """The providers a boot of ``form`` for ``arch`` of the env stored as ``store_id``, an ``os_type`` computer, may run
     on, in the order a chain tries them: those that boot its disk natively, which they carry themselves, or run its
     container natively and pull it from the env's image store."""
-    if form == "disk":
+    if form in ("disk", "emulator"):
         return [link for link in sandbox_provider.links if f"{os_type}/{arch}" in link.disk_image_platforms()]
     if form == "vm_bundle":
         return [link for link in sandbox_provider.links if f"macos/{arch}" in link.vm_bundle_platforms()]
@@ -225,7 +225,7 @@ async def boot(sandbox_provider: SandboxProvider, *, image: str, port: int, envi
         sandbox = await sandbox_provider.create_vm(
             image=image, env=environment, exposed_ports=[port], network_policy=network_policy,
             disk_size_gb=disk_size_gb, timeout=timeout, attribution=dict(attribution or {}), cpu=cpu, memory=memory_mb)
-    elif form == "disk":
+    elif form in ("disk", "emulator"):
         sandbox = await sandbox_provider.create_vm(
             image=image, env=environment, exposed_ports=[port], network_policy=network_policy,
             disk_size_gb=disk_size_gb, timeout=timeout, attribution=dict(attribution or {}),

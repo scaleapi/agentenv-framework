@@ -1,0 +1,40 @@
+type = "computer"
+description = "Android 13 (API 33) with Google APIs on a Pixel 6 profile, run headless by the Android Emulator under KVM, composed from Google's SDK packages (stable channel, pinned by sha256)"
+arch = ["amd64"]
+os = { type = "android", version = "13", api = 33, display = "surfaceflinger" }
+session = { user = "shell" }
+
+[forms.emulator]
+device = "pixel_6"
+gpu = "swiftshader_indirect"
+snapshot = true
+min_free_gb = 20
+
+[forms.emulator.sdk]
+emulator = { url = "https://dl.google.com/android/repository/emulator-linux_x64-16970787.zip", sha256 = "a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26" }
+system_image = { url = "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-33_r17.zip", sha256 = "0455f853dcaf23e89b44f810e4b6391e8ef356326ec0e6c25b7f3f9de9ff5659" }
+platform_tools = { url = "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip", sha256 = "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1" }
+
+[config.resolution]
+default = "1080x2400"
+phase = "build"
+
+[config.density]
+default = 420
+phase = "build"
+
+[config.locale]
+default = "en-US"
+phase = "build"
+
+[config.animations]
+default = false
+phase = "build"
+
+[config.frame_size]
+default = "720x1600"
+phase = "deploy"
+
+[config.timezone]
+default = "UTC"
+phase = "deploy"
