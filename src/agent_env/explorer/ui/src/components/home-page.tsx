@@ -10,7 +10,13 @@ import {
   BookOpen,
 } from 'lucide-react';
 import Link from 'next/link';
-import { type Page, type HomeCardGroup, PAGE_PATH } from './shared';
+import { type Page, type HomeCardGroup, CopyButton, PAGE_PATH } from './shared';
+
+export const QUICK_START_COMMANDS: { purpose: string; command: string }[] = [
+  { purpose: 'Open this explorer', command: 'agent-env up' },
+  { purpose: 'Deploy an environment', command: 'agent-env env deploy --id <env-id>' },
+  { purpose: 'Run a task against it', command: 'agent-env task run --id <task-id>' },
+];
 
 export const HOME_CARD_GROUPS: HomeCardGroup[] = [
   {
@@ -84,6 +90,29 @@ export function HomePage({
   return (
     <div className="p-8">
       <h1 className="text-2xl font-semibold mb-8">Home</h1>
+      <section
+        aria-labelledby="quick-start-heading"
+        className="mb-8 max-w-4xl p-6 rounded-lg border border-[var(--border)]"
+      >
+        <h2
+          id="quick-start-heading"
+          className="text-base font-semibold text-[var(--foreground)] mb-4"
+        >
+          Quick start
+        </h2>
+        <ol className="flex flex-col gap-3">
+          {QUICK_START_COMMANDS.map(({ purpose, command }, i) => (
+            <li key={command} className="flex items-center gap-3">
+              <span className="w-5 text-sm text-[var(--muted-foreground)]">{i + 1}.</span>
+              <span className="w-48 text-sm text-[var(--muted-foreground)]">{purpose}</span>
+              <code className="flex-1 px-3 py-1.5 rounded bg-[var(--muted)] font-mono text-sm text-[var(--foreground)]">
+                {command}
+              </code>
+              <CopyButton text={command} label={`Copy ${command}`} />
+            </li>
+          ))}
+        </ol>
+      </section>
       {groups.map(group => (
         <div key={group.label} className="mb-8">
           <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-3">
