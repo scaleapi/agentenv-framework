@@ -1,0 +1,100 @@
+"""A gateway deploy keeps its containers to the segments its env's topology names: the compose file puts each on its
+segments' networks and the gateway on them all, hands the database only to what shares a segment with it, and a deploy
+that runs each container on a sandbox of its own refuses a topology it can't keep."""
+
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import MagicMock
+
+import pytest
+import yaml
+
+from agent_env.env.envs.mcp_server import MCPServerEnv
+from agent_env.env.envs.multi_env import MultiEnv
+from agent_env.env.envs.service_db import ServiceDBConfig
+from agent_env.providers.env_providers import env_gateway_provider
+from agent_env.providers.env_providers.env_gateway_provider import (
+    EnvironmentGatewayProvider,
+    MCPServerConfig,
+    WebsiteConfig,
+)
+from agent_env.providers.env_state import LocalPostgresStateProvider
+from tst.util.sandbox_providers import mock_provider
+
+ISOLATED = {"segments": {"env": ["@servers", "-shell", "@sites", "@db", "@sidecars"], "dev": ["shell", "github"]}}
+
+
+def _compose(topology: dict | None, *, sites: bool = False, browser: bool = False) -> dict:
+    provider = EnvironmentGatewayProvider()
+    provider._topology = topology
+    servers = [MCPServerConfig(image=f"mcp-{name}", environment_name=name) for name in ("slack", "github", "shell")]
+    if browser:
+        servers.append(MCPServerConfig(image="browser", environment_name="playwright-mcp", browser=True))
+    websites = [WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop")] if sites else None
+    return yaml.safe_load(provider.create_docker_compose(
+        mcp_servers=servers, website_configs=websites,
+        state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig(db_web_image="pgweb", db_mcp_image="db-mcp")),
+        state_instance=LocalPostgresStateProvider.default_instance(),
+    ))
+
+
+def _environment(service: dict) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in service["environment"])
+
+
+def test_a_segment_keeps_a_server_to_the_gateway_and_the_server_it_names():
+    compose = _compose(ISOLATED)
+    services = compose["services"]
+    assert list(compose["networks"]) == ["env-network", "dev-segment"]
+    assert services["shell"]["networks"] == ["dev-segment"]
+    assert services["github"]["networks"] == ["env-network", "dev-segment"]
+    assert services["slack"]["networks"] == ["env-network"]
+    assert services["gateway"]["networks"] == ["env-network", "dev-segment"]
+    assert {services[name]["networks"][0] for name in ("servicedb", "pgweb", "db-mcp")} == {"env-network"}
+
+
+def test_a_server_off_the_databases_segment_gets_no_database():
+    services = _compose(ISOLATED)["services"]
+    assert "DATABASE_URL" not in _environment(services["shell"]) and "depends_on" not in services["shell"]
+    assert "DATABASE_URL" in _environment(services["github"])
+    assert "shell" in services["gateway"]["depends_on"]  # the gateway still fronts it
+
+
+def test_the_database_joins_every_segment_that_names_it():
+    compose = _compose({"segments": {"env": ["@servers", "-shell", "@db"], "tools": ["shell", "@db"]}})
+    for name in ("servicedb", "pgweb", "db-mcp"):
+        assert compose["services"][name]["networks"] == ["env-network", "tools-segment"]
+    assert "DATABASE_URL" in _environment(compose["services"]["shell"])
+
+
+def test_a_site_off_the_databases_segment_gets_no_database_and_its_frontend_still_reaches_its_backend():
+    compose = _compose({"segments": {"env": ["@servers", "@db"], "web": ["shell", "@sites"]}}, sites=True)
+    backend, frontend = compose["services"]["shop-website-backend"], compose["services"]["shop-website-frontend"]
+    assert "DATABASE_URL" not in _environment(backend) and "depends_on" not in backend
+    assert frontend["networks"] == ["web-segment", "shop-site"] and backend["networks"] == ["shop-site"]
+
+
+def test_the_browsers_segment_stays_as_it_was_beside_a_named_one():
+    compose = _compose(ISOLATED, sites=True, browser=True)
+    assert list(compose["networks"]) == ["env-network", "website-network", "dev-segment"]
+    assert compose["services"]["playwright-mcp"]["networks"] == ["website-network"]
+    assert compose["services"]["shop-website-frontend"]["networks"] == ["env-network", "website-network"]
+
+
+def test_a_gateway_fronts_a_multi_env_with_the_topology_it_declares():
+    def server(name):
+        return MCPServerEnv(id=f"mcp-{name}", version=1, docker_image_artifact=MagicMock(image_name=f"mcp-{name}"),
+                            environment_name=name)
+
+    env = MultiEnv(id="dev-world", version=1, mcp_server_envs=[server("shell"), server("github")], topology=ISOLATED)
+    assert env_gateway_provider._gateway_topology(env).segments == ISOLATED
+    assert env_gateway_provider._gateway_topology(server("shell")).segments is None
+
+
+def test_a_deploy_in_containers_refuses_a_topology_it_cant_keep():
+    containers_only = mock_provider(SUPPORTED_SANDBOX_MODES=("container",), PRIVATE_NETWORK=True)
+    with pytest.raises(ValueError, match="can't keep them to the segments the env's topology names"):
+        asyncio.run(EnvironmentGatewayProvider()._deploy_gateway(
+            containers_only, state_instance=None, mcp_servers=[MCPServerConfig(image="mcp-shell", environment_name="shell")],
+            mcp_server_images=[], topology=ISOLATED))
