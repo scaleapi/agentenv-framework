@@ -542,3 +542,22 @@ async def test_the_runs_in_flight_are_asked_about_all_at_once(stores):
 
     await drive(request(*(task(f"tasks/{i}") for i in range(5)), max_concurrency=5), SlowStatus(polls=2))
     assert SlowStatus.most == 5
+
+
+@pytest.mark.asyncio
+async def test_the_lease_is_renewed_within_a_poll_whose_status_reads_answer_one_after_another(stores, monkeypatch):
+    monkeypatch.setattr(EvalDriver, "RENEW_SECONDS", 0)
+    renew, renewals = DriverLease.renew, []
+    monkeypatch.setattr(DriverLease, "renew", lambda self, **kw: (renewals.append(1), renew(self, **kw)))
+
+    runner = FakeRunner(polls=None)  # its status reads don't await, so a poll answers them one after another
+    driver = EvalDriver(plan_eval(request(*(task(f"tasks/{i}") for i in range(4)), max_concurrency=4), runner),
+                        runner)
+    running = asyncio.ensure_future(driver.run())
+    await until(lambda: len(runner.submitted) == 4)
+    before = len(renewals)
+    await driver._poll()
+    assert len(renewals) - before >= 4
+    for run_id in list(runner.runs):
+        runner.end(run_id, passed(runner.runs[run_id]))
+    await asyncio.wait_for(running, 5)

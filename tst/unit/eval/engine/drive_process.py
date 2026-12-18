@@ -1,11 +1,14 @@
 """``drive`` in a process of its own, for the signal tests: two tasks of two replicas, two at a time, on a fake runner
 whose runs last until cancelled, ignoring the cancel when asked. It touches ``started`` in the folder it's given once
-two runs are in flight and ``cancelling`` once a signal has reached it, then prints how it ended.
+two runs are in flight and ``cancelling`` once a signal has reached it, then prints how it ended. It takes Ctrl-C back
+first, as a command run from a terminal has it: a test runner started as a background job, as some CI is, passes its
+children SIGINT ignored, which ``drive`` leaves ignored.
 
     python -m tst.unit.eval.engine.drive_process FOLDER IGNORE_CANCEL
 """
 
 import json
+import signal
 import sys
 from pathlib import Path
 
@@ -14,6 +17,7 @@ from tst.unit.eval.engine.helpers import FakeRunner, request, task
 
 
 def main(folder: Path, ignore_cancel: bool) -> None:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     runner = FakeRunner(polls=None, ignore_cancel=ignore_cancel)
     EvalDriver.POLL_SECONDS = 0.01
 

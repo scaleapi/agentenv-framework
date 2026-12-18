@@ -229,16 +229,21 @@ class EvalDriver:
 
     async def _poll(self) -> bool:
         """End the attempt of every run in flight the runner says ended, asking about them all at once; whether any
-        did."""
-        self._renew_if_due()
+        did. The lease is renewed when due before each read and each write, since a runner whose reads don't await
+        answers them one after another."""
         flights = list(self._in_flight.items())
-        records = await asyncio.gather(*(self.runner.status(run_id) for run_id, _ in flights))
+        records = await asyncio.gather(*(self._status(run_id) for run_id, _ in flights))
         ended = False
         for (run_id, flight), record in zip(flights, records):
             if record is not None and record.status.is_terminal:
+                self._renew_if_due()
                 self._end(run_id, flight, record)
                 ended = True
         return ended
+
+    async def _status(self, run_id: str) -> Optional[RunRecord]:
+        self._renew_if_due()
+        return await self.runner.status(run_id)
 
     def _end(self, run_id: str, flight: _InFlight, record: RunRecord) -> None:
         run = find_task_instance(flight.handle.instance_id)
