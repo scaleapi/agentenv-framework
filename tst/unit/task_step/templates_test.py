@@ -189,6 +189,7 @@ _ENVIRON = {"A": SENTINEL, "CR": f"{SENTINEL}\r\n", "NUL": f"{SENTINEL}\0"}
     ({"headers": {"H": "${ctx:a.b}"}}, "headers.H", "${ctx:a.b}", "source ctx: isn't in this release"),
     ({"env": {"V": "${env:A?x{y}"}}, "env.V", "${env:A?x{y}", "default holds {"),
     ({"env": {"V": "${env:A?<k>}"}}, "env.V", "${env:A?<k>}", "holds <k>: a seed placeholder"),
+    ({"env": {"V": "${env:<k>}"}}, "env.V", "${env:<k>}", "holds <k>: a seed placeholder"),
     ({"prompt": "say ${env:A}"}, "prompt", "${env:A}", "this is a text field"),
     ({"data": {"rows": ["${env:A}"]}}, "data.rows[0]", "${env:A}", "this is a json field"),
 ])
@@ -231,6 +232,18 @@ def test_a_long_reference_is_cut_in_the_message():
     (problem,) = template_problems(step)
     assert "d" * 72 + "…, which has no closing }" in problem
     assert "d" * 80 not in problem
+
+
+def test_a_message_quotes_a_reference_on_one_line():
+    step = _Templated("s", env={"V": "${env:UNSET_X?a\0b}"}, headers={"H": "${env:UNSET_X?x\r\ny}"})
+    with pytest.raises(TemplateError) as raised:
+        resolve_fields(step, step.to_dict(), {})
+    assert raised.value.failures == [
+        "test_templated 's': env.V reads ${env:UNSET_X?a\\x00b}, whose value holds a NUL, which an environment "
+        "variable can't",
+        "test_templated 's': headers.H reads ${env:UNSET_X?x\\r\\ny}, whose value holds a CR or LF, which a header "
+        "can't",
+    ]
 
 
 def test_a_seed_placeholder_inside_a_reference_refuses_the_seed():

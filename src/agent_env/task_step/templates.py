@@ -47,6 +47,7 @@ _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _UNKNOWN = re.compile(r"\$\{([a-z][a-z0-9_]*):")
 _PLACEHOLDER = re.compile(r"<[^<>\s]+>")
 _SHOWN = 80
+_CONTROL = {**{code: f"\\x{code:02x}" for code in (*range(32), 127)}, 9: "\\t", 10: "\\n", 13: "\\r"}
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,9 @@ class Reference:
 
     @property
     def shown(self) -> str:
-        return self.raw if len(self.raw) <= _SHOWN else self.raw[:_SHOWN] + "…"
+        """``raw`` as a message quotes it: on one line, control characters escaped, cut at 80 characters."""
+        raw = self.raw if len(self.raw) <= _SHOWN else self.raw[:_SHOWN] + "…"
+        return raw.translate(_CONTROL)
 
 
 class _Escape:
@@ -119,14 +122,14 @@ def _reference(text: str, at: int, start: str) -> tuple[Reference, int]:
 def _problem(source: str, name: str, default: str, raw: str) -> str | None:
     if source in RESERVED:
         return f", but the source {source}: isn't in this release"
+    if placeholder := _PLACEHOLDER.search(raw):
+        return f", which holds {placeholder.group(0)}: a seed placeholder can't go inside a reference"
     if not name:
         return ", which names no variable"
     if not _NAME.fullmatch(name):
         return ", whose name isn't an environment variable's (letters, digits and _, not starting with a digit)"
     if "{" in default:
         return ", whose default holds {: a default ends at the first }, so it can't hold {"
-    if placeholder := _PLACEHOLDER.search(raw):
-        return f", which holds {placeholder.group(0)}: a seed placeholder can't go inside a reference"
     return None
 
 
