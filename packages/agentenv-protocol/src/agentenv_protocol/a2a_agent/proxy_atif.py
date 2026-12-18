@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from ..atif import Adapter, Native, atif_adapter, finish, is_token_count, native
@@ -62,12 +63,21 @@ def _whole(value: Any) -> Any:
     return value
 
 
-def _canonical(name: Any, arguments: Any) -> tuple[Any, str]:
-    """A call as a span without an id is matched to it: ``bash`` by its command alone, as the proxy's own records
-    nothing else."""
-    if name == "bash" and isinstance(arguments, dict):
-        arguments = {"command": arguments.get("command")}
-    return name, canonical_arguments(arguments)
+@dataclass(frozen=True)
+class _Made:
+    """A call waiting for its result: its id in the document, the id the model gave it, and the call as its result's
+    span is compared, by its tool and arguments (``exact``) and, for ``bash``, by its command alone (``loose``), all
+    the proxy's own shell records."""
+
+    call_id: str
+    native_id: str | None
+    exact: tuple[Any, str]
+    loose: tuple[Any, str]
+
+
+def _compared(name: Any, arguments: Any) -> tuple[tuple[Any, str], tuple[Any, str]]:
+    loose = {"command": arguments.get("command")} if name == "bash" and isinstance(arguments, dict) else arguments
+    return (name, canonical_arguments(arguments)), (name, canonical_arguments(loose))
 
 
 @atif_adapter(native_format=NATIVE_FORMAT, version="1.0.0", input_includes_cache=True)
@@ -75,9 +85,7 @@ class ProxyAtif(Adapter):
     def __init__(self, turn: Any) -> None:
         self._steps = 0
         self._written: set[str] = set()
-        # This task's calls still waiting for a result, in the order made: each one's id in the document, the id the
-        # model gave it, and the call as its result's span is compared.
-        self._waiting: list[tuple[str, str | None, tuple[Any, str]]] = []
+        self._waiting: list[_Made] = []  # this task's calls without a result yet, in the order made
 
     @native()
     def span(self, record: Any, turn: Any) -> None:
@@ -114,13 +122,13 @@ class ProxyAtif(Adapter):
                 call_id = self._claim(_string(block.get("id")) or "call")
                 turn.tool_call(step=key, tool_call_id=call_id, function_name=block["name"], arguments=arguments,
                                time=when)
-                self._waiting.append((call_id, _string(block.get("id")), _canonical(block["name"], arguments)))
+                self._waiting.append(_Made(call_id, _string(block.get("id")), *_compared(block["name"], arguments)))
 
     def _result(self, span: dict[str, Any], attributes: dict[str, Any], turn: Any) -> None:
         name = span.get("name")
         arguments = _mapping(_json(attributes.get("gen_ai.prompt"))).get("input")
         native_id = _string(attributes.get(CALL_ID))
-        call_id = self._answered(native_id, _canonical(name, arguments))
+        call_id = self._answered(native_id, *_compared(name, arguments))
         if call_id is None:
             key = self._key("action")
             call_id = self._claim(native_id or "action")
@@ -139,17 +147,19 @@ class ProxyAtif(Adapter):
         turn.tool_result(source_call_id=call_id, content=content, status=status, exit_code=exit_code,
                          time=span.get("end_time"))
 
-    def _answered(self, native_id: str | None, call: tuple[Any, str]) -> str | None:
+    def _answered(self, native_id: str | None, exact: tuple[Any, str], loose: tuple[Any, str]) -> str | None:
         """The call a result answers, taken from those waiting in the order made: the first with its id and the same
-        tool and arguments, else the first with its id, since a model may give two calls one id and a call's result
-        may end after the next call reused it; for a span with no id, the first alike."""
-        ours = [entry for entry in self._waiting if native_id is None or entry[1] == native_id]
-        answered = next((entry for entry in ours if entry[2] == call), None if native_id is None else
-                        next(iter(ours), None))
+        tool and arguments, else the first with its id and the same command for ``bash``, else the first with its id,
+        since a model may give two calls one id and a call's result may end after the next call reused it. A span with
+        no id, written before the proxy kept them, answers the first call alike."""
+        ours = [made for made in self._waiting if native_id is None or made.native_id == native_id]
+        answered = (next((made for made in ours if made.exact == exact), None)
+                    or next((made for made in ours if made.loose == loose), None)
+                    or (ours[0] if ours and native_id is not None else None))
         if answered is None:
             return None
         self._waiting.remove(answered)
-        return answered[0]
+        return answered.call_id
 
     def _claim(self, wanted: str) -> str:
         call_id, n = wanted, 1

@@ -308,6 +308,18 @@ def test_a_result_that_ends_after_the_next_call_reused_its_id_answers_its_own_ca
     assert len(_agent_steps(document)) == 3
 
 
+def test_an_envs_own_bash_calls_under_one_id_are_told_apart_by_all_their_arguments(client):
+    """Only the proxy's own shell records a command alone."""
+    document = _converted(
+        _chat("2026-01-01T00:00:01Z", _use("call_0", "bash", {"command": "ls", "cwd": "/a"}),
+              _use("call_0", "bash", {"command": "ls", "cwd": "/b"})),
+        _tool_span("2026-01-01T00:00:02Z", "bash", {"command": "ls", "cwd": "/b"}, "b.txt", "call_0"),
+        _tool_span("2026-01-01T00:00:03Z", "bash", {"command": "ls", "cwd": "/a"}, "a.txt", "call_0"))
+
+    assert {call_id: result["content"] for call_id, result in _results(document).items()} == {
+        "call_0": "a.txt", "call_0#2": "b.txt"}
+
+
 def test_a_span_recorded_before_the_proxy_kept_call_ids_answers_the_first_call_alike(client):
     """A bash call by its command alone, since the proxy's own bash span records nothing else."""
     document = _converted(
