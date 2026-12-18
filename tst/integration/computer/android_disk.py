@@ -4,6 +4,7 @@ with a Pixel-6-sized AVD and a stand-in service beside it, which writes its envi
 
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -11,6 +12,8 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -197,16 +200,32 @@ def _protocol_digest() -> str:
     return digest.hexdigest()
 
 
+#: Seconds to wait before each further attempt at a download whose host failed to serve it.
+RETRY_WAITS = (5, 10, 20, 40, 80)
+
+
 def _download(url: str, sha256: str, folder: Path) -> Path:
     path = folder / f"{sha256[:16]}-{url.rsplit('/', 1)[1]}"
     if path.exists():
         return path
     folder.mkdir(parents=True, exist_ok=True)
-    part, digest = path.with_name(f"{path.name}.part"), hashlib.sha256()
-    with urllib.request.urlopen(url, timeout=60) as response, part.open("wb") as out:
-        while chunk := response.read(1 << 20):
-            digest.update(chunk)
-            out.write(chunk)
+    part = path.with_name(f"{path.name}.part")
+    for wait in (*RETRY_WAITS, None):
+        digest = hashlib.sha256()
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response, part.open("wb") as out:
+                while chunk := response.read(1 << 20):
+                    digest.update(chunk)
+                    out.write(chunk)
+            break
+        except urllib.error.HTTPError as error:
+            # The host's own failure (a 5xx) or its asking to slow down passes; any other answer will not change.
+            if wait is None or not (error.code >= 500 or error.code == 429):
+                raise
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError):
+            if wait is None:
+                raise
+        time.sleep(wait)
     if digest.hexdigest() != sha256:
         part.unlink()
         raise RuntimeError(f"{url} has sha256 {digest.hexdigest()}, not the pinned {sha256}")
