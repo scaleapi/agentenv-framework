@@ -407,6 +407,48 @@ async def test_an_answer_that_breaks_off_ends_the_stream_short_and_is_a_refused_
     assert [(r["outcome"], r["status"]) for r in calls.records] == [("refused", None)]
 
 
+class _SilentAnswer(httpx.AsyncByteStream):
+    """An answer that sends ``first`` (or nothing) and then goes silent for good, as a model that hangs does."""
+
+    def __init__(self, first: bytes | None) -> None:
+        self.first = first
+        self.closed = False
+
+    async def __aiter__(self):
+        if self.first is not None:
+            yield self.first
+        await asyncio.Event().wait()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [_FIRST, None], ids=["mid-answer", "before-any-of-it"])
+async def test_an_answer_that_goes_silent_is_ended_short_before_the_cli_gives_up_and_is_a_refused_call(
+        monkeypatch, upstream, agent, app, first):
+    """The CLI tears down a body silent for 300 s and does not retry that; ended short, the stream has no finish
+    reason, which it does retry."""
+    monkeypatch.setattr(a2a_server, "_STALL_S", 0.2, raising=False)
+    silent = _SilentAnswer(first)
+    upstream.response = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=silent)
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+
+    sent, task = await _call(app, STREAM)
+    if first is not None:
+        assert await _next_body(sent) == first
+    assert await _next_body(sent) == b""
+    await asyncio.wait_for(task, 5)
+
+    assert calls.running == 0 and silent.closed
+    assert [(r["outcome"], r["status"]) for r in calls.records] == [("refused", None)]
+
+
+def test_an_answer_is_ended_short_well_before_the_clis_300_s_silence_limit():
+    assert a2a_server._STALL_S <= 270
+
+
 @pytest.mark.asyncio
 async def test_a_cli_that_hangs_up_mid_answer_closes_the_upstream_and_counts_the_call_refused(upstream, agent, app):
     held = _HeldAnswer()

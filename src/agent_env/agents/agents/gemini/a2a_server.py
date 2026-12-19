@@ -133,6 +133,7 @@ SKILLS_DIR = gemini_home() / "skills"
 INPUTS_DIR = Path(GEMINI_CWD) / "inputs"
 
 _DEFAULT_TIMEOUT_S = 600
+_STALL_S = 240
 # What agent-env keeps of a failed task's error_message.
 _ERROR_MESSAGE_LIMIT = 1000
 # A snapshot save waits this long for the context's turn to finish before refusing.
@@ -488,7 +489,9 @@ class _RelayedAnswer:
     running and closes the connection, once, whether or not the answer was ever read.
 
     An answer that breaks off ends the stream rather than raising: the CLI retries a stream that stops without a
-    finish reason, but not a connection the server tears down."""
+    finish reason, but not a connection the server tears down. So does one that sends nothing for ``_STALL_S``: the
+    CLI tears down a body silent for 300 s and does not retry that, so a model that hangs mid-answer would fail the
+    turn instead of being asked again."""
 
     def __init__(self, client: httpx.AsyncClient, upstream: httpx.Response, calls: _Calls | None,
                  model: str | None) -> None:
@@ -498,11 +501,20 @@ class _RelayedAnswer:
         self._closed = False
 
     async def chunks(self) -> AsyncIterator[bytes]:
+        pieces = self._upstream.aiter_bytes()
         try:
-            async for chunk in self._upstream.aiter_bytes():
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(anext(pieces), _STALL_S)
+                except StopAsyncIteration:
+                    break
                 self._received += chunk
                 yield chunk
             self._ended = True
+        except TimeoutError:
+            logger.warning("gemini: upstream sent nothing for %ds, ending the answer short so the CLI retries it "
+                           "event=litellm_upstream_stall", _STALL_S,
+                           extra={"event": "litellm_upstream_stall", "proxy": "gemini", "model": self._model})
         except httpx.HTTPError as e:
             _log_transport_error("gemini", e)
         finally:
