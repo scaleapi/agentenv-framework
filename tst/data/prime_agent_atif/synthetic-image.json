@@ -1,0 +1,623 @@
+{
+ "scenario": "synthetic-image",
+ "cli": "0.10.10",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-prime-agent-synthetic-image",
+    "task_id": "task-synthetic-image-0",
+    "message_id": "msg-synthetic-image-0",
+    "agent_name": "Prime Agent",
+    "agent_version": "1.0.0",
+    "agent_model": "openai/gpt-5.4-mini",
+    "started_at": "2026-12-21T13:59:59.600Z",
+    "inbound": [
+     "Attach /app/shot.png with attach_image and reply with the colour of its one pixel."
+    ],
+    "state": "completed",
+    "final": [
+     "Green."
+    ],
+    "ended_at": "2026-12-21T14:00:01.300Z"
+   },
+   "native": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "019b2a70-7384-7b16-8e8c-2f3a4b5c6d08",
+     "timestamp": "2026-12-21T14:00:00.000Z",
+     "cwd": "/app"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "user",
+      "content": "Attach /app/shot.png with attach_image and reply with the colour of its one pixel.",
+      "timestamp": 1797861600000
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": "Attach /app/shot.png with attach_image and reply with the colour of its one pixel.",
+      "timestamp": 1797861600000
+     }
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "call_0",
+        "name": "python_repl",
+        "arguments": {
+         "code": "attach_image('/app/shot.png')"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "openai/gpt-5.4-mini",
+      "usage": {
+       "input": 3500,
+       "output": 20,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 3520,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797861600100
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "call_0",
+        "name": "python_repl",
+        "arguments": {
+         "code": "attach_image('/app/shot.png')"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "openai/gpt-5.4-mini",
+      "usage": {
+       "input": 3500,
+       "output": 20,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 3520,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797861600100
+     }
+    },
+    {
+     "type": "tool_execution_start",
+     "toolCallId": "call_0",
+     "toolName": "python_repl",
+     "args": {
+      "code": "attach_image('/app/shot.png')"
+     }
+    },
+    {
+     "type": "tool_execution_end",
+     "toolCallId": "call_0",
+     "toolName": "python_repl",
+     "result": {
+      "content": [
+       {
+        "type": "text",
+        "text": "Attached /app/shot.png"
+       },
+       {
+        "type": "image",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "mimeType": "image/png"
+       }
+      ]
+     },
+     "isError": false
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "toolResult",
+      "toolCallId": "call_0",
+      "toolName": "python_repl",
+      "content": [
+       {
+        "type": "text",
+        "text": "Attached /app/shot.png"
+       },
+       {
+        "type": "image",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "mimeType": "image/png"
+       }
+      ],
+      "isError": false,
+      "timestamp": 1797861600700
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "toolResult",
+      "toolCallId": "call_0",
+      "toolName": "python_repl",
+      "content": [
+       {
+        "type": "text",
+        "text": "Attached /app/shot.png"
+       },
+       {
+        "type": "image",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "mimeType": "image/png"
+       }
+      ],
+      "isError": false,
+      "timestamp": 1797861600700
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "call_0",
+        "name": "python_repl",
+        "arguments": {
+         "code": "attach_image('/app/shot.png')"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "openai/gpt-5.4-mini",
+      "usage": {
+       "input": 3500,
+       "output": 20,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 3520,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797861600100
+     },
+     "toolResults": [
+      {
+       "role": "toolResult",
+       "toolCallId": "call_0",
+       "toolName": "python_repl",
+       "content": [
+        {
+         "type": "text",
+         "text": "Attached /app/shot.png"
+        },
+        {
+         "type": "image",
+         "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+         "mimeType": "image/png"
+        }
+       ],
+       "isError": false,
+       "timestamp": 1797861600700
+      }
+     ]
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "Green."
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "openai/gpt-5.4-mini",
+      "usage": {
+       "input": 3600,
+       "output": 4,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 3604,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797861600800
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "Green."
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "openai/gpt-5.4-mini",
+      "usage": {
+       "input": 3600,
+       "output": 4,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 3604,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797861600800
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "Green."
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "openai/gpt-5.4-mini",
+      "usage": {
+       "input": 3600,
+       "output": 4,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 3604,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797861600800
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": []
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "model": "openai/gpt-5.4-mini",
+      "effort": "medium",
+      "session_id": null
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "medium"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "openai/gpt-5.4-mini",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 3500,
+       "output_tokens": 20,
+       "total_tokens": 3520,
+       "cache_read_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-12-21T14:00:00.100Z",
+      "timestamp": "2026-12-21T14:00:00.600Z"
+     },
+     "after": 5
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a70-7384-7b16-8e8c-2f3a4b5c6d08",
+      "parent": null,
+      "entry": {
+       "type": "session",
+       "version": 3,
+       "id": "019b2a70-7384-7b16-8e8c-2f3a4b5c6d08",
+       "timestamp": "2026-12-21T14:00:00.000Z",
+       "cwd": "/app"
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a70-7384-7b16-8e8c-2f3a4b5c6d08",
+      "parent": null,
+      "entry": {
+       "type": "model_change",
+       "id": "1a2b3c30",
+       "parentId": null,
+       "timestamp": "2026-12-21T14:00:00.000Z",
+       "provider": "agentenv",
+       "modelId": "openai/gpt-5.4-mini"
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a70-7384-7b16-8e8c-2f3a4b5c6d08",
+      "parent": null,
+      "entry": {
+       "type": "thinking_level_change",
+       "id": "1a2b3c31",
+       "parentId": null,
+       "timestamp": "2026-12-21T14:00:00.000Z",
+       "thinkingLevel": "medium"
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a70-7384-7b16-8e8c-2f3a4b5c6d08",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c2f",
+       "parentId": null,
+       "timestamp": "2026-12-21T14:00:00.000Z",
+       "message": {
+        "role": "user",
+        "content": "Attach /app/shot.png with attach_image and reply with the colour of its one pixel.",
+        "timestamp": 1797861600000
+       }
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a70-7384-7b16-8e8c-2f3a4b5c6d08",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c32",
+       "parentId": "1a2b3c2f",
+       "timestamp": "2026-12-21T14:00:00.600Z",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "toolCall",
+          "id": "call_0",
+          "name": "python_repl",
+          "arguments": {
+           "code": "attach_image('/app/shot.png')"
+          }
+         }
+        ],
+        "api": "openai-completions",
+        "provider": "agentenv",
+        "model": "openai/gpt-5.4-mini",
+        "usage": {
+         "input": 3500,
+         "output": 20,
+         "cacheRead": 0,
+         "cacheWrite": 0,
+         "totalTokens": 3520,
+         "cost": {
+          "input": 0.0,
+          "output": 0.0,
+          "cacheRead": 0.0,
+          "cacheWrite": 0.0,
+          "total": 0.0
+         }
+        },
+        "stopReason": "toolUse",
+        "timestamp": 1797861600100
+       }
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "medium"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "openai/gpt-5.4-mini",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 3600,
+       "output_tokens": 4,
+       "total_tokens": 3604,
+       "cache_read_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-12-21T14:00:00.800Z",
+      "timestamp": "2026-12-21T14:00:01.200Z"
+     },
+     "after": 13
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a70-7384-7b16-8e8c-2f3a4b5c6d08",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c33",
+       "parentId": null,
+       "timestamp": "2026-12-21T14:00:00.700Z",
+       "message": {
+        "role": "toolResult",
+        "toolCallId": "call_0",
+        "toolName": "python_repl",
+        "content": [
+         {
+          "type": "text",
+          "text": "Attached /app/shot.png"
+         },
+         {
+          "type": "image",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+          "mimeType": "image/png"
+         }
+        ],
+        "isError": false,
+        "timestamp": 1797861600700
+       }
+      }
+     },
+     "after": 17
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a70-7384-7b16-8e8c-2f3a4b5c6d08",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c34",
+       "parentId": null,
+       "timestamp": "2026-12-21T14:00:01.200Z",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "Green."
+         }
+        ],
+        "api": "openai-completions",
+        "provider": "agentenv",
+        "model": "openai/gpt-5.4-mini",
+        "usage": {
+         "input": 3600,
+         "output": 4,
+         "cacheRead": 0,
+         "cacheWrite": 0,
+         "totalTokens": 3604,
+         "cost": {
+          "input": 0.0,
+          "output": 0.0,
+          "cacheRead": 0.0,
+          "cacheWrite": 0.0,
+          "total": 0.0
+         }
+        },
+        "stopReason": "stop",
+        "timestamp": 1797861600800
+       }
+      }
+     },
+     "after": 17
+    }
+   ],
+   "usage": {
+    "tool_call_count": 1,
+    "input_tokens": 7100,
+    "output_tokens": 24,
+    "total_tokens": 7124,
+    "cache_read_tokens": 0,
+    "input_includes_cache": true,
+    "models": [
+     {
+      "model": "openai/gpt-5.4-mini",
+      "calls": 2,
+      "input_tokens": 7100,
+      "output_tokens": 24,
+      "cache_read_tokens": 0,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 2
+    }
+   }
+  }
+ ]
+}

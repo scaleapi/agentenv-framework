@@ -1,0 +1,141 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-prime-agent-synthetic-compaction",
+ "agent": {
+  "name": "Prime Agent",
+  "version": "1.0.0",
+  "model_name": "PrimeIntellect/INTELLECT-4"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-21T12:59:59.600Z",
+   "source": "user",
+   "message": "Run `seq 1 20000` with bash() and reply with only the last line it printed.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-prime-agent-synthetic-compaction",
+     "task_id": "task-synthetic-compaction-0",
+     "message_id": "msg-synthetic-compaction-0",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-21T13:00:00.100Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "reasoning_effort": "high",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_0",
+     "function_name": "python_repl",
+     "arguments": {
+      "code": "print(bash('seq 1 20000'))"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_0",
+      "content": "1\n2\n...\n20000\n"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 4100,
+    "cached_tokens": 0,
+    "completion_tokens": 30,
+    "cost_usd": 0.000422,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-21T13:00:03.800Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "message": "The user asked for the last line of `seq 1 20000`; the cell ran it and printed 1 through 20000.",
+   "metrics": {
+    "prompt_tokens": 120400,
+    "cached_tokens": 0,
+    "completion_tokens": 410,
+    "cost_usd": 0.012204,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "compaction": {
+      "written_by": "assistant",
+      "trigger": "auto",
+      "tokens_before": 120400
+     }
+    }
+   }
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-12-21T13:00:04.000Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "reasoning_effort": "high",
+   "message": "20000",
+   "metrics": {
+    "prompt_tokens": 2300,
+    "cached_tokens": 0,
+    "completion_tokens": 6,
+    "cost_usd": 0.0002324,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 126800,
+  "total_completion_tokens": 446,
+  "total_cached_tokens": 0,
+  "total_cost_usd": 0.0128584,
+  "total_steps": 4,
+  "extra": {
+   "agentenv": {
+    "cost_source": "harness",
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "prime-agent-json/1",
+   "adapter": {
+    "name": "prime-agent-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}
