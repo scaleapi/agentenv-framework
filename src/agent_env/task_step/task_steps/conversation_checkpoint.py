@@ -627,6 +627,7 @@ def changelog_tracked(env, servers: list, loaded: set[str]) -> set[str]:
     browser, or a service the env never loaded keeps changes no changelog row shows, so a checkpoint exports it
     every time."""
     db_clients = {(server.environment_name, server.mcp) for server in legacy_protocol.definition_servers(env)}
+    db_clients -= getattr(env, "off_database", set)()
     return {server.environment_name for server in servers
             if server.record is None and (server.environment_name, server.mcp) in db_clients
             and server.environment_name in loaded}

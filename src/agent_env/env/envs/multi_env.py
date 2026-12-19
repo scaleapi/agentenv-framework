@@ -59,6 +59,7 @@ from agent_env.store.ids import derive_id
 from agent_env.store.image_store.oci_registry_credentials import image_reference_problem
 from agent_env.providers.sandbox_providers.images import identities, note_compose_images
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
+from agent_env.env import topology as env_topology
 from agent_env.env.registry import get_env_registry
 from agent_env.attribution import Attribution
 
@@ -139,10 +140,12 @@ class MultiEnv(Env):
                                                   EntityRef.env("computer_envs[]", env_type=COMPUTER_ENV_TYPE),
                                                   EntityRef.env("browser_envs[]"))
     toml_keys: ClassVar[dict[str, type]] = {"mcp_server_envs": list, "website_envs": list, "computer_envs": list,
-                                            "browser_envs": list, "name": str, "env_provider_type": str}
+                                            "browser_envs": list, "name": str, "env_provider_type": str,
+                                            "topology": dict}
 
     def __init__(self, id: str, version: Optional[int], mcp_server_envs: list[MCPServerEnv], website_envs: list[WebsiteEnv] | None = None, metadata: Optional[dict[str, str]] = None, name: Optional[str] = None, env_provider_type: str = "gateway",
-                 computer_envs: list[ComputerEnv] | None = None, browser_envs: list[Env] | None = None):
+                 computer_envs: list[ComputerEnv] | None = None, browser_envs: list[Env] | None = None,
+                 topology: Optional[dict] = None):
         super().__init__(id, version, metadata=metadata)
         if name is not None and (not name or any(ch.isspace() for ch in name)):
             raise ValueError("name must be non-empty with no whitespace")
@@ -164,6 +167,9 @@ class MultiEnv(Env):
         problems = browser_problems(self.browser_envs or [])
         if not problems:
             problems = self._name_problems(placed(self.browser_envs[0] if self.browser_envs else None))
+        self.topology = None if env_topology.is_default(topology) else topology
+        if not problems:
+            problems = self.topology_problems()
         if problems:
             raise ValueError(f"multi env {id!r}: {'; '.join(problems)}")
         self._sandbox = None
@@ -199,6 +205,19 @@ class MultiEnv(Env):
                                                                             if app is not env]  # an app deployed alone
                                                      for env in computer_envs}, [*servers, *computers])]
 
+    def _topology_nodes(self) -> dict:
+        browser = placed(self.browser_envs[0] if self.browser_envs else None).server
+        return dict(servers=[env.environment_name for env in self.mcp_server_envs],
+                    sites=[env.environment_name for env in self.website_envs],
+                    browser=browser.environment_name if browser is not None else None)
+
+    def topology_problems(self) -> list[str]:
+        return env_topology.problems(self.topology, **self._topology_nodes())
+
+    def off_database(self) -> set[tuple[str, bool]]:
+        servers, sites = env_topology.off_database(self.topology, **self._topology_nodes())
+        return {(name, True) for name in servers} | {(name, False) for name in sites}
+
     def website_browser(self) -> WebsiteBrowser:
         """The website browser a deploy adds, and where it runs: the one ``browser_envs`` names, none when it names
         none, and without it the run's (``website_browser_env_id``) when it has websites, as every env with websites
@@ -229,6 +248,8 @@ class MultiEnv(Env):
                                     for env in self.browser_envs]
         if self.name:
             base["name"] = self.name
+        if self.topology is not None:
+            base["topology"] = self.topology
         base["env_provider_type"] = self.env_provider_type
         return base
 
@@ -247,7 +268,7 @@ class MultiEnv(Env):
                         if data.get("browser_envs") is not None else None)
         return cls(id=data["id"], version=data.get("version"), mcp_server_envs=mcp_server_envs, website_envs=website_envs, metadata=data.get("metadata", {}),
                    name=data.get("name"), env_provider_type=data.get("env_provider_type", "gateway"),
-                   computer_envs=computer_envs, browser_envs=browser_envs)
+                   computer_envs=computer_envs, browser_envs=browser_envs, topology=data.get("topology"))
 
     @classmethod
     def from_toml(cls, data: dict, ctx: AuthoringContext) -> MultiEnv:
@@ -261,7 +282,8 @@ class MultiEnv(Env):
                    computer_envs=[ctx.env(ref, computer) for ref in fields.get("computer_envs", [])],
                    browser_envs=([ctx.env(ref) for ref in fields["browser_envs"]] if "browser_envs" in fields
                                  else None),
-                   name=fields.get("name"), env_provider_type=fields["env_provider_type"])
+                   name=fields.get("name"), env_provider_type=fields["env_provider_type"],
+                   topology=fields.get("topology"))
         try:
             refusal = cls(id=ctx.id, version=None, **env).save_refusal()
         except ValueError as e:
@@ -281,6 +303,8 @@ class MultiEnv(Env):
             toml["browser_envs"] = [out.ref(env) for env in self.browser_envs]
         if self.name:
             toml["name"] = self.name
+        if self.topology is not None:
+            toml["topology"] = self.topology
         return {**toml, **self.provider_toml(out, self.env_provider_type)}
 
     @classmethod
@@ -293,6 +317,7 @@ class MultiEnv(Env):
         name = fields.get("name")
         if name is not None and (not name or any(ch.isspace() for ch in name)):
             problems.append(ctx.config_problem(f"name must be non-empty with no whitespace, not {name!r}"))
+        problems += [ctx.config_problem(problem) for problem in env_topology.shape_problems(fields.get("topology"))]
         if problems:
             ctx.refuse(problems)
         return fields
@@ -518,7 +543,8 @@ class MultiEnv(Env):
         # a remote-backed deploy has no local servicedb container to swap, so it falls through to
         # the normal load. So does a plugin's deployment, which has no state provider of ours.
         state_provider = _gateway_state_provider(self)
-        can_restore = state_provider is not None and state_provider.supports_restore_from_snapshot
+        can_restore = (state_provider is not None and state_provider.supports_restore_from_snapshot
+                       and not self.off_database())
         # Keyed on the service images rather than self.id, so re-registering the same
         # servers under a new env id still hits (and a rebuilt server correctly misses).
         env_fingerprint = compute_env_fingerprint(self) if can_restore else None
@@ -729,7 +755,7 @@ class MultiEnv(Env):
                     total,
                 )
                 return set()
-            return recorded
+            return recorded - {name for name, _ in self.off_database()}
         except Exception as e:  # noqa: BLE001 -- an optimisation, not a dependency
             logger.warning("Could not determine resumable services (%s); loading all of them", e)
             return set()
