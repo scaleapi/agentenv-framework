@@ -1,0 +1,11 @@
+{
+  "entry": "view.json",
+  "id": "report-review",
+  "metadata": {},
+  "title": "Review the draft report",
+  "type": "view",
+  "version": 2,
+  "view_files_id": "report-review__files",
+  "view_files_version": 2,
+  "view_object_url": "s3://artifact-bucket/artifacts/view/report-review/2/"
+}

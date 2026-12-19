@@ -20,6 +20,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ExternalLink,
+  Inbox,
 } from 'lucide-react';
 import {
   type Page,
@@ -38,6 +39,9 @@ import { AgentsHubPage } from '../components/agents-hub-page';
 import { AgentDetailPage } from '../components/agent-detail-page';
 import { TaskRunnerPage } from '../components/task-runner-page';
 import { DocsPage } from '../components/docs-page';
+import { ReviewInboxPage } from '../components/review-inbox-page';
+import { ReviewPage } from '../components/review-page';
+import type { ReviewSummary } from '../lib/review-api';
 
 /* ------------------------------------------------------------------ */
 /*  URL <-> Page mapping                                               */
@@ -49,6 +53,7 @@ const SECTION_MAP: Record<string, { list: Page; detail: Page }> = {
   tasks: { list: 'tasks', detail: 'task-detail' },
   agents: { list: 'agents', detail: 'agent-detail' },
   'task-runner': { list: 'task-runner', detail: 'task-runner' },
+  reviews: { list: 'reviews', detail: 'review' },
   docs: { list: 'docs', detail: 'docs' },
 };
 
@@ -59,6 +64,9 @@ function slugToRoute(segments: string[]): {
   if (!segments || segments.length === 0)
     return { page: 'home', entityId: null };
   const section = segments[0] as string;
+  // A review's page is /reviews/{instance_id}/{step_id}; its id keeps both segments, still encoded.
+  if (section === 'reviews' && segments[1] && segments[2])
+    return { page: 'review', entityId: `${segments[1]}/${segments[2]}` };
   const entityId = segments[1] ? decodeURIComponent(segments[1]) : null;
   const mapping = section ? SECTION_MAP[section] : undefined;
   if (!mapping) return { page: 'home', entityId: null };
@@ -79,6 +87,7 @@ const DETAIL_TO_PARENT: Partial<Record<Page, Page>> = {
   'universe-detail': 'universes',
   'task-detail': 'tasks',
   'agent-detail': 'agents',
+  review: 'reviews',
 };
 
 const NAV_GROUPS: NavGroup[] = [
@@ -100,6 +109,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: 'Evaluations',
     items: [
       { page: 'tasks', label: 'Tasks Hub', icon: ClipboardList },
+      { page: 'reviews', label: 'Reviews', icon: Inbox },
     ],
   },
   {
@@ -149,6 +159,7 @@ export default function App() {
     string | null
   >(null);
   const [taskRunnerTaskId, setTaskRunnerTaskId] = useState<string | null>(null);
+  const [selectedReviewKey, setSelectedReviewKey] = useState<string | null>(null);
   /* --- Initialize state from URL on mount --- */
   useEffect(() => {
     const { page, entityId } = currentRoute();
@@ -158,6 +169,7 @@ export default function App() {
     if (page === 'task-detail') setSelectedTaskId(entityId);
     if (page === 'agent-detail') setSelectedAgentId(entityId);
     if (page === 'task-runner') setTaskRunnerTaskId(entityId);
+    if (page === 'review') setSelectedReviewKey(entityId);
     setInitialized(true);
   }, []);
 
@@ -180,6 +192,7 @@ export default function App() {
       setSelectedTaskId(page === 'task-detail' ? entityId : null);
       setSelectedAgentId(page === 'agent-detail' ? entityId : null);
       setTaskRunnerTaskId(page === 'task-runner' ? entityId : null);
+      setSelectedReviewKey(page === 'review' ? entityId : null);
       setEnvHistory([]);
     };
     router.events.on('routeChangeComplete', handleRouteChange);
@@ -253,6 +266,19 @@ export default function App() {
 
 
 
+
+  const navigateToReview = useCallback(
+    (review: ReviewSummary) => {
+      const key = `${encodeURIComponent(review.instance_id)}/${encodeURIComponent(review.step_id)}`;
+      setSelectedReviewKey(key);
+      setActivePage('review');
+      pushRoute('review', key);
+    },
+    [pushRoute],
+  );
+  const selectedReview = selectedReviewKey
+    ? (selectedReviewKey.split('/').map(part => decodeURIComponent(part)) as [string, string])
+    : null;
 
   const sidebarActivePage = DETAIL_TO_PARENT[activePage] ?? activePage;
 
@@ -337,6 +363,7 @@ export default function App() {
                     setPlaygroundInitUniverseId(null);
                     setPlaygroundInstanceId(null);
                     setTaskRunnerTaskId(null);
+                    setSelectedReviewKey(null);
                     setSelectedDeliveryId(null);
                     pushRoute(page);
                   }}
@@ -449,6 +476,20 @@ export default function App() {
             )}
             {activePage === 'task-runner' && (
               <TaskRunnerPage taskId={taskRunnerTaskId} />
+            )}
+            {activePage === 'reviews' && (
+              <ReviewInboxPage onOpen={navigateToReview} />
+            )}
+            {activePage === 'review' && selectedReview && (
+              <ReviewPage
+                key={selectedReviewKey}
+                instanceId={selectedReview[0]}
+                stepId={selectedReview[1]}
+                onBack={() => {
+                  setActivePage('reviews');
+                  pushRoute('reviews');
+                }}
+              />
             )}
         </>
       </main>

@@ -78,6 +78,26 @@ const config = {
   // all — .env is gitignored, and when this was undefined the rewrites silently went
   // away and every /api/v1 call fell through to the catch-all route as 200 text/html.
   // Override AGENT_ENV_HUB_BACKEND_PROXY_URL to point at a hub elsewhere.
+  // In `next dev` the runtime is served by Next, so it gets the policy the explorer gives it here; the static export
+  // can't carry headers, and the explorer's own route serves it there.
+  ...(process.env.NEXT_STATIC_EXPORT === '1'
+    ? {}
+    : {
+        async headers() {
+          return [
+            {
+              source: '/view-runtime.js',
+              headers: [
+                {
+                  key: 'Content-Security-Policy',
+                  value: "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'",
+                },
+              ],
+            },
+          ];
+        },
+      }),
+
   async rewrites() {
     const proxyUrl =
       process.env.AGENT_ENV_HUB_BACKEND_PROXY_URL ?? 'http://127.0.0.1:8234';

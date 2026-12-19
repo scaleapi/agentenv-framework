@@ -1,0 +1,12 @@
+{
+  "format": "agentenv-view/v1",
+  "title": "Review the draft report",
+  "description": "The report, what changed since the last round, its data and overview, a ranking, a risk call, an edit and a comment.",
+  "inputs": {
+    "report": { "ref": "report.md", "as": "text" },
+    "report_before": { "ref": "report.md", "as": "text", "round": "previous" },
+    "data": { "ref": "data.csv", "as": "csv" }
+  },
+  "values": { "risk": "low" },
+  "script": "view.js"
+}

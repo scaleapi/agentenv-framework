@@ -1,0 +1,9 @@
+{
+  "format": "agentenv-view/v1",
+  "title": "A hostile view",
+  "inputs": {
+    "report": { "ref": "report.md", "as": "text" },
+    "data": { "ref": "data.csv", "as": "csv" }
+  },
+  "script": "view.js"
+}

@@ -1,0 +1,158 @@
+{
+  "stack": {
+    "direction": [
+      "row",
+      "column"
+    ],
+    "gap": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "align": [
+      "start",
+      "center",
+      "end"
+    ],
+    "children": "nodes"
+  },
+  "box": {
+    "title": "str",
+    "tone": [
+      "info",
+      "good",
+      "warn",
+      "bad"
+    ],
+    "children": "nodes"
+  },
+  "tabs": {
+    "labels": "strs",
+    "children": "nodes"
+  },
+  "text": {
+    "value": "str",
+    "tone": [
+      "muted",
+      "small",
+      "large",
+      "strong"
+    ],
+    "mono": "bool",
+    "children": "strs"
+  },
+  "markdown": {
+    "value": "str",
+    "input": "input"
+  },
+  "table": {
+    "columns": "strs",
+    "rows": "rows",
+    "input": "input",
+    "on": "event",
+    "selected": "str",
+    "limit": "num"
+  },
+  "meter": {
+    "value": "num",
+    "max": "num",
+    "label": "str"
+  },
+  "badge": {
+    "value": "str",
+    "tone": [
+      "info",
+      "good",
+      "warn",
+      "bad",
+      "muted"
+    ]
+  },
+  "metric": {
+    "label": "str",
+    "value": "str",
+    "tone": [
+      "info",
+      "good",
+      "warn",
+      "bad",
+      "muted"
+    ]
+  },
+  "chart": {
+    "title": "str",
+    "values": "nums",
+    "index": "num",
+    "input": "input"
+  },
+  "map_plot": {
+    "title": "str",
+    "points": "points",
+    "index": "num",
+    "input": "input"
+  },
+  "file": {
+    "ref": "ref"
+  },
+  "files": {
+    "refs": "refs",
+    "compare": [
+      "previous"
+    ]
+  },
+  "diff": {
+    "before": "str",
+    "after": "str",
+    "label": "str"
+  },
+  "html": {
+    "ref": "ref",
+    "title": "str"
+  },
+  "input": {
+    "name": "name",
+    "label": "str",
+    "kind": [
+      "text",
+      "multiline",
+      "number",
+      "boolean"
+    ],
+    "on": "event",
+    "placeholder": "str"
+  },
+  "slider": {
+    "name": "name",
+    "label": "str",
+    "min": "num",
+    "max": "num",
+    "step": "num",
+    "on": "event"
+  },
+  "choice": {
+    "name": "name",
+    "label": "str",
+    "options": "strs",
+    "multiple": "bool",
+    "on": "event"
+  },
+  "editor": {
+    "name": "name",
+    "ref": "ref",
+    "label": "str"
+  },
+  "button": {
+    "label": "str",
+    "tone": [
+      "info",
+      "good",
+      "warn",
+      "bad"
+    ],
+    "on": "event",
+    "payload": "json",
+    "submit": "verdict",
+    "open": "ref"
+  }
+}

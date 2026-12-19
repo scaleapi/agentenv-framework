@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
-from agent_env.artifact.registry import canonical_type, equivalent_types
+from agent_env.artifact.registry import equivalent_types
 from agent_env.config import get_config
 from agent_env.explorer.entity_ids import EntityId
 from agent_env.store import Filter, Sort
@@ -33,10 +33,6 @@ def _id_matches(doc: dict, id_field: str, needle: str) -> bool:
     return isinstance(value, str) and needle.lower() in value.lower()
 
 
-_UNIVERSE_FILE_TYPES = {"file_artifact_universe"}
-_UNIVERSE_ENVIRONMENT_TYPES = {"environment_universe"}
-
-
 def _ref_id_version(ref: Any) -> tuple[Optional[str], Optional[int]]:
     if isinstance(ref, dict):
         return ref.get("id"), ref.get("version")
@@ -54,44 +50,19 @@ def _resolve_doc(store, collection: str, ref: Any) -> Optional[dict]:
     return found[0] if found else None
 
 
-def _enrich_universe(doc: dict, store, collection: str) -> dict:
-    """Resolve a universe's artifact refs into the ``files``/``services`` arrays the UI renders.
-
-    Each file's ``object_url`` is the FileArtifact's seam location, served via /objects/content.
-    """
-    t = doc.get("type")
-    if collection == "artifacts" and isinstance(t, str):
-        t = canonical_type(t)
-    if t in _UNIVERSE_FILE_TYPES:
-        refs = doc.get("file_artifact_refs") or doc.get("file_artifact_ids") or {}
-        files = []
-        for filename, ref in refs.items():
-            fa = _resolve_doc(store, collection, ref)
-            rid, ver = _ref_id_version(ref)
-            files.append({
-                "filename": filename,
-                "artifact_id": rid,
-                "version": ver,
-                "content_type": fa.get("content_type") if fa else None,
-                # Legacy key first, as the model reads it: a raw-doc writer that knows only s3_url leaves the twin stale.
-                "object_url": (fa.get("s3_url") or fa.get("object_url")) if fa else None,
-            })
-        doc["files"] = files
-    elif t in _UNIVERSE_ENVIRONMENT_TYPES:
-        refs = doc.get("service_artifact_refs")
-        if not refs:
-            refs = [{"id": sid} for sid in (doc.get("service_artifact_ids") or [])]
-        services = []
-        for ref in refs:
-            sa = _resolve_doc(store, collection, ref)
-            rid, ver = _ref_id_version(ref)
-            services.append({
-                "service_name": (sa.get("service_name") if sa else None) or rid,
-                "artifact_id": rid,
-                "version": ver,
-            })
-        doc["services"] = services
-    return doc
+def _file_entry(store, collection: str, filename: Optional[str], ref: Any, listed_as: Optional[str] = None) -> dict:
+    """One file as the UI lists it; ``filename`` defaults to the file's own, and a file with no stored document is
+    named by ``listed_as`` or its id's last segment so the UI can show it as missing."""
+    fa = _resolve_doc(store, collection, ref)
+    rid, ver = _ref_id_version(ref)
+    return {
+        "filename": filename or (fa.get("filename") if fa else None) or listed_as or (rid or "").rsplit("/", 1)[-1],
+        "artifact_id": rid,
+        "version": ver,
+        "content_type": fa.get("content_type") if fa else None,
+        # Legacy key first, as the model reads it: a raw-doc writer that knows only s3_url leaves the twin stale.
+        "object_url": (fa.get("s3_url") or fa.get("object_url")) if fa else None,
+    }
 
 
 def versioned_router(
@@ -101,6 +72,7 @@ def versioned_router(
     collection: str,
     noun: str,
     id_field: str = "id",
+    enrich: Optional[Callable] = None,
 ) -> APIRouter:
     """List / get / versions over one ``(id, version)`` collection (artifacts, envs, tasks,
     agents, evals). ``noun`` names the entity in each route's summary, which the Docs nav
@@ -156,7 +128,7 @@ def versioned_router(
             doc = found[0] if found else None
         if doc is None:
             raise HTTPException(status_code=404, detail=f"{tag} {entity_id} not found")
-        return _enrich_universe(doc, store, collection)
+        return enrich(doc, store, collection) if enrich else doc
 
     @router.get("/{entity_id}/versions", summary=f"List {noun.title()} Versions")
     def list_versions(

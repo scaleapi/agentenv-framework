@@ -37,6 +37,7 @@ from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniv
 from agent_env.artifact.artifacts.environment import EnvironmentArtifact
 from agent_env.artifact.artifacts.environment_universe import EnvironmentUniverseArtifact
 from agent_env.artifact.artifacts.skill import SkillArtifact
+from agent_env.artifact.artifacts.view import ViewArtifact
 from agent_env.artifact.ref import ArtifactRef
 from agent_env.artifact.registry import get_artifact_registry
 from agent_env.env.envs.computer.env import ComputerEnv
@@ -157,6 +158,14 @@ ARTIFACT_FIXTURES = {
         compatibility="claude-code",
         allowed_tools="Read,Write",
         skill_metadata={"category": "documents"},
+    ),
+    "view": lambda: ViewArtifact(
+        id="report-review",
+        version=2,
+        title="Review the draft report",
+        view_files_id="report-review__files",
+        view_files_version=2,
+        view_object_url=f"{_BUCKET}/artifacts/view/report-review/2/",
     ),
 }
 

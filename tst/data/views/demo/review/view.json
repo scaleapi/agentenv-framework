@@ -1,0 +1,6 @@
+{
+  "format": "agentenv-view/v1",
+  "title": "Checklist the run wrote",
+  "inputs": { "report": { "ref": "report.md", "as": "text" } },
+  "script": "view.js"
+}

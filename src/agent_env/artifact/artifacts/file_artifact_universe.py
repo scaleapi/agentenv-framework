@@ -81,6 +81,7 @@ class FileArtifactUniverse(Universe):
         *,
         file_artifacts: dict[str, "FileArtifact"],
         bundle_object_url: str | None = None,
+        view: str | None = None,
     ) -> "FileArtifactUniverse":
         from agent_env.artifact.store import get_artifact_store
 
@@ -97,6 +98,7 @@ class FileArtifactUniverse(Universe):
             },
             file_artifact_ids={fname: fa.id for fname, fa in file_artifacts.items()},
             bundle_object_url=bundle_object_url,
+            view=view,
         )
         return store.put_document(instance)
 

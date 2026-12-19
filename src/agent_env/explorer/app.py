@@ -19,13 +19,19 @@ from fastapi.responses import JSONResponse
 from agent_env.config import get_config, get_runner, runtime
 from agent_env.config.errors import ConfigError
 from agent_env.explorer.entity_ids import EncodedIdRouting
+from agent_env.explorer.identity import load_identity_resolver
 from agent_env.explorer.openapi_docs import docs_metadata, enrich_openapi_schema, package_version
 from agent_env.explorer.plugin import load_plugins
+from agent_env.explorer.routers import asks as asks_router
 from agent_env.explorer.routers import conversations as conversations_router
+from agent_env.explorer.routers import identity as identity_router
 from agent_env.explorer.routers import objects as objects_router
+from agent_env.explorer.routers import reviews as reviews_router
 from agent_env.explorer.routers import runs as runs_router
 from agent_env.explorer.routers import triggers as triggers_router
+from agent_env.explorer.routers import views as views_router
 from agent_env.explorer.routers.common import versioned_router
+from agent_env.explorer.routers.universes import enrich_universe
 from agent_env.store import NotFoundError
 from agent_env.store.routing import configured_store
 
@@ -34,7 +40,8 @@ logger = logging.getLogger(__name__)
 API = "/api/v1"
 
 # The routes that take an entity or instance id in the path (see explorer/entity_ids.py).
-_ENTITY_ID_PREFIXES = tuple(f"{API}/{c}/" for c in ("artifacts", "envs", "tasks", "agents", "evals", "task-instances"))
+_ENTITY_ID_PREFIXES = tuple(f"{API}/{c}/" for c in (
+    "artifacts", "envs", "tasks", "agents", "evals", "task-instances", "reviews", "views"))
 
 # Host headers we always accept; everything else is refused — a DNS-rebinding defense.
 # (The packaged explorer binds loopback only — see LOCAL_BIND_HOST — so this is
@@ -44,6 +51,10 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 # FastAPI's own API-docs pages, exempted from the app CSP (see the guard middleware).
 # Keep in step with the docs_url / redoc_url / openapi_url passed to FastAPI below.
 _DOCS_PATHS = frozenset({"/api/docs", "/api/redoc", "/openapi.json"})
+
+# The view runtime's own policy: no network at all, even for its own code, and WebAssembly for QuickJS. A dedicated
+# worker runs under the policy of the response that served its script, not the page's, which allows neither.
+VIEW_RUNTIME_POLICY = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'"
 
 # The packaged explorer is an unauthenticated local control plane, so it always binds
 # loopback — a ``0.0.0.0`` footgun is simply unrepresentable. A hosted deployment that
@@ -140,6 +151,8 @@ def create_app(static_dir: Optional[str] = None) -> FastAPI:
         allow_headers=["*"],
     )
     app.add_middleware(EncodedIdRouting, prefixes=_ENTITY_ID_PREFIXES)
+    # Built here, so a resolver config.toml names wrongly stops the explorer at startup.
+    app.state.identity_resolver = load_identity_resolver()
 
     # A no-auth local explorer needs two guards CORS alone doesn't give (CORS withholds
     # the *response*, not the *request*). The bind is loopback-only, so the Host allow-list
@@ -209,7 +222,8 @@ def create_app(static_dir: Optional[str] = None) -> FastAPI:
 
     # The five (id, version) collections behind Task/Env/Agent/Universe/Evals Hub.
     # Universes Hub reads /artifacts?type=environment_universe — no route of its own.
-    app.include_router(versioned_router(prefix=f"{API}/artifacts", tag="artifacts", collection="artifacts", noun="artifact"))
+    app.include_router(versioned_router(prefix=f"{API}/artifacts", tag="artifacts", collection="artifacts",
+                                        noun="artifact", enrich=enrich_universe))
     app.include_router(versioned_router(prefix=f"{API}/envs", tag="envs", collection="envs", noun="environment"))
     app.include_router(versioned_router(prefix=f"{API}/tasks", tag="tasks", collection="tasks", noun="task"))
     app.include_router(versioned_router(prefix=f"{API}/agents", tag="agents", collection="a2a_agents", noun="agent"))
@@ -218,6 +232,11 @@ def create_app(static_dir: Optional[str] = None) -> FastAPI:
     app.include_router(triggers_router.router)
     app.include_router(objects_router.router)
     app.include_router(conversations_router.router)
+    app.include_router(identity_router.router)
+    app.include_router(reviews_router.router)
+    app.include_router(asks_router.router)
+    app.include_router(asks_router.human_router)
+    app.include_router(views_router.router)
 
     @app.get(f"{API}/docs/openapi", include_in_schema=False)
     def openapi_document() -> dict:
@@ -270,6 +289,16 @@ def _mount_spa(app: FastAPI, root: Path) -> None:
     for sub in ("_next", "logos"):
         if (root / sub).is_dir():
             app.mount(f"/{sub}", StaticFiles(directory=root / sub), name=f"ui-{sub}")
+
+    runtime = root / "view-runtime.js"
+
+    @app.get("/view-runtime.js", include_in_schema=False)
+    def view_runtime():
+        """The worker that runs a view's script, under its own policy rather than the app's."""
+        if not runtime.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(runtime, media_type="text/javascript",
+                            headers={"Content-Security-Policy": VIEW_RUNTIME_POLICY, "X-Content-Type-Options": "nosniff"})
 
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str):

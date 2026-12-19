@@ -17,17 +17,13 @@
  * file still green, which is why those two versions are pinned exactly in
  * package.json. Catching that needs a real render of a crafted file, not a grep.
  *
- * Runner: yarn test:smoke
+ * Runner: npm run test:smoke
  */
 import * as fs from 'fs';
 import * as path from 'path';
 
-const VIEWER = path.join(
-  __dirname,
-  '..',
-  'components',
-  'task-instance-viewer.tsx',
-);
+const SRC = path.join(__dirname, '..');
+const SELF = path.basename(__filename);
 
 let failures = 0;
 function assert(cond: unknown, msg: string): void {
@@ -39,22 +35,49 @@ function assert(cond: unknown, msg: string): void {
   }
 }
 
-const src = fs.readFileSync(VIEWER, 'utf-8');
+// Every source file under src/ is scanned, so a frame added or moved anywhere stays
+// guarded. This file is left out: its patterns and prose name frames it does not render.
+const all = (fs.readdirSync(SRC, { recursive: true }) as string[])
+  .filter(f => /\.tsx?$/.test(f) && path.basename(f) !== SELF)
+  .sort()
+  .map(f => ({ file: f, src: fs.readFileSync(path.join(SRC, f), 'utf-8') }));
+const sources = all.filter(({ src }) => /<iframe\s/.test(src));
+const src = sources.map(s => s.src).join('\n');
+
+// A frame built in code carries its sandbox where no scan can read it, so none may be.
+const built = all
+  .filter(({ src }) => /createElement\(\s*['"`]iframe['"`]/i.test(src))
+  .map(({ file }) => file);
+assert(
+  built.length === 0,
+  `no file makes a frame with createElement('iframe')${built.length ? `: ${built.join(', ')}` : ''}`,
+);
 
 // Scan the <iframe ...> tags themselves rather than grepping for `sandbox=` anywhere
 // in the file: the docstrings discuss sandbox values in prose, and matching those
 // would both inflate the count and let a real unsandboxed frame hide behind them.
-const frames = [...src.matchAll(/<iframe\b([\s\S]*?)\/>/g)].map(m => m[1] ?? '');
+const frames = sources.flatMap(({ file, src }) => {
+  const tags = [...src.matchAll(/<iframe\b([\s\S]*?)\/>/g)].map(m => m[1] ?? '');
+  const opened = (src.match(/<iframe\s/g) ?? []).length;
+  assert(opened === tags.length, `${file}: every <iframe> is a self-closing tag the scan can read`);
+  return tags.map(tag => ({ file, tag }));
+});
 const sandboxOf = (tag: string): string | null => {
-  const m = tag.match(/sandbox="([^"]*)"/);
+  const m = tag.match(/\ssandbox="([^"]*)"/);
   return m ? (m[1] ?? '') : null;
 };
 
+const hostFrames = frames.filter(({ file }) => file.startsWith(path.join('components', 'view-host') + path.sep));
+assert(
+  hostFrames.length === 1 && /\ssandbox=""(?:\s|$)/.test(hostFrames[0]!.tag) && !hostFrames[0]!.tag.includes('{...'),
+  'the view host has one literal iframe with sandbox=""',
+);
+
 assert(frames.length >= 4, `found ${frames.length} preview frames (>= 4)`);
 
-for (const tag of frames) {
+for (const { file, tag } of frames) {
   const value = sandboxOf(tag);
-  const label = (tag.match(/title="([^"]*)"/)?.[1] ?? 'untitled').trim();
+  const label = `${file} ${(tag.match(/title="([^"]*)"/)?.[1] ?? 'untitled').trim()}`;
   assert(value !== null, `<iframe "${label}"> carries a sandbox attribute`);
   assert(
     value === null || !value.includes('allow-scripts'),
@@ -65,6 +88,29 @@ for (const tag of frames) {
     `<iframe "${label}"> sandbox="${value}" is an expected value`,
   );
 }
+
+// Only the view host starts a Worker, and only the view runtime, which the explorer serves under a policy of its own
+// that allows no network. Any other worker would run under the explorer's page policy, which reaches its own API.
+const VIEW_RUNTIME_CLIENT = path.join('components', 'view-host', 'runtime.ts');
+const workers = all
+  .filter(({ src }) => /new\s+(?:Shared)?Worker\s*\(/.test(src))
+  .map(({ file }) => file);
+assert(
+  workers.length === 1 && workers[0] === VIEW_RUNTIME_CLIENT,
+  `only the view host starts a Worker (${workers.join(', ') || 'none'})`,
+);
+const runtimeClient =
+  all.find(({ file }) => file === VIEW_RUNTIME_CLIENT)?.src ?? '';
+assert(
+  /VIEW_RUNTIME_URL = '\/view-runtime\.js'/.test(runtimeClient) &&
+    (runtimeClient.match(/new\s+Worker\s*\(/g) ?? []).length === 1 &&
+    /new\s+Worker\(VIEW_RUNTIME_URL\)/.test(runtimeClient),
+  'the one Worker it starts is the view runtime at /view-runtime.js',
+);
+assert(
+  !all.some(({ src }) => /navigator\.serviceWorker|new\s+SharedWorker/.test(src)),
+  'no file registers a service worker or a shared worker',
+);
 
 // A preview must never be written straight into the host document again.
 assert(

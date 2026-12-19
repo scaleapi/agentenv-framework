@@ -1,8 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   FlaskConical,
-  Download,
   ChevronDown,
 } from 'lucide-react';
 import {
@@ -10,8 +9,11 @@ import {
   apiFetch,
   MetadataTable,
   formatCellValue,
-  objectContentUrl,
 } from './shared';
+import { UniverseFilesView } from './universe-files-view';
+import { ViewHost } from './view-host/view-host';
+import { useStoredView } from './view-host/stored-view';
+import { universeFiles, type UniverseFile } from '../lib/universe-files';
 import { isEnvironmentUniverseType } from '../lib/universe-types';
 import { safeHref } from '../lib/safe-url';
 
@@ -78,13 +80,10 @@ export function UniverseDetailPage({
     service_name: string;
     version?: number;
   }[];
-  const files = (artifact?.files ?? []) as {
-    filename: string;
-    artifact_id: string;
-    version?: number;
-    content_type?: string;
-    object_url?: string;
-  }[];
+  const universeFileList = useMemo(
+    () => (artifact ? universeFiles(artifact) : []),
+    [artifact],
+  );
   const metadataRefs = (artifact?.metadata_refs ?? null) as Record<
     string,
     { id: string; version: number }
@@ -102,6 +101,7 @@ export function UniverseDetailPage({
   const currentVersion = artifact?.version as number | undefined;
   const isLatest =
     versions.length > 0 && currentVersion === versions[0]?.version;
+  const viewRef = typeof artifact?.view === 'string' && artifact.view ? artifact.view : null;
 
   return (
     <div className="p-8 flex flex-col h-full">
@@ -218,42 +218,21 @@ export function UniverseDetailPage({
             </div>
           ) : null}
 
-          {files.length > 0 && (
-            <div className="mb-6">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">
-                Files ({files.length})
-              </h3>
-              <div className="flex flex-col gap-1.5 max-w-3xl">
-                {files.map(f => (
-                  <div
-                    key={f.filename}
-                    className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg bg-[var(--secondary)]"
-                  >
-                    <div className="flex flex-col min-w-0">
-                      <span className="font-mono text-sm text-[var(--foreground)] truncate">
-                        {f.filename}
-                      </span>
-                      <span className="text-[var(--muted-foreground)] font-mono text-xs truncate">
-                        {f.artifact_id}
-                        {f.version != null ? ` v${f.version}` : ''}
-                        {f.content_type ? ` · ${f.content_type}` : ''}
-                      </span>
-                    </div>
-                    {f.object_url && (
-                      <a
-                        href={objectContentUrl(f.object_url)}
-                        download={f.filename}
-                        className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--accent)] transition-colors"
-                        title={`Download ${f.filename}`}
-                      >
-                        <Download size={12} />
-                        Download
-                      </a>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
+          {viewRef ? (
+            <UniverseViewTabs
+              key={`${universeId}@${String(currentVersion)}`}
+              viewRef={viewRef}
+              universeId={universeId}
+              version={currentVersion}
+              files={universeFileList}
+            />
+          ) : (
+            universeFileList.length > 0 && (
+              <UniverseFilesView
+                key={`${universeId}@${String(currentVersion)}`}
+                files={universeFileList}
+              />
+            )
           )}
 
           {artifactType === 'coding_task_harbor' && (
@@ -268,6 +247,67 @@ export function UniverseDetailPage({
         </>
       )}
 
+    </div>
+  );
+}
+
+/** A Universe that names its view: the view, drawn over the Universe's files, and the Files view beside it. */
+function UniverseViewTabs({
+  viewRef,
+  universeId,
+  version,
+  files,
+}: {
+  viewRef: string;
+  universeId: string;
+  version?: number;
+  files: UniverseFile[];
+}) {
+  const view = useStoredView(viewRef);
+  const [tab, setTab] = useState<'view' | 'files'>('view');
+  const scope = useMemo(() => ({ files }), [files]);
+  return (
+    <div className="mb-6 flex flex-col gap-3">
+      <div className="flex gap-1 border-b border-[var(--border)]" role="tablist">
+        {(
+          [
+            ['view', 'View'],
+            ['files', `Files (${files.length})`],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            onClick={() => setTab(key)}
+            className={`px-3 py-1.5 text-sm -mb-px border-b-2 transition-colors ${
+              tab === key
+                ? 'border-[var(--foreground)] text-[var(--foreground)] font-medium'
+                : 'border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {tab === 'files' ? (
+        <UniverseFilesView files={files} />
+      ) : !view || view.state === 'loading' ? (
+        <p className="text-sm text-[var(--muted-foreground)]">Loading the view {viewRef}…</p>
+      ) : view.state === 'error' ? (
+        <p className="text-sm text-amber-700">
+          {view.error}. The Files tab still shows every file.
+        </p>
+      ) : (
+        <ViewHost
+          document={view.document}
+          identity={view.identity}
+          mode="object"
+          scope={scope}
+          context={{ kind: 'universe', id: universeId, version }}
+        />
+      )}
     </div>
   );
 }

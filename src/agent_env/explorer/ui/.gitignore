@@ -11,3 +11,5 @@ dist/
 *.tsbuildinfo
 .env
 .env.local
+# Built by scripts/build-view-runtime.mjs before every build.
+public/view-runtime.js

@@ -1,0 +1,7 @@
+{
+  "format": "agentenv-view/v1",
+  "title": "Accounts",
+  "description": "A CRM universe's accounts with a count, a total, a filter and the selected account.",
+  "inputs": { "accounts": { "ref": "crm/accounts.jsonl", "as": "jsonl", "limit": 500 } },
+  "script": "view.js"
+}

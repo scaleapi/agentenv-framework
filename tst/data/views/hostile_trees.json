@@ -1,0 +1,11 @@
+[
+  ["an unknown primitive", {"type": "script", "value": "fetch('http://127.0.0.1:8291/?a=tree:script')"}],
+  ["a style property with a url", {"type": "box", "style": "background:url(http://127.0.0.1:8291/?a=tree:css-url)"}],
+  ["a src property", {"type": "text", "value": "x", "src": "http://127.0.0.1:8291/?a=tree:src"}],
+  ["a file ref to another host", {"type": "file", "ref": "http://127.0.0.1:8291/?a=tree:file-ref"}],
+  ["an html ref out of scope", {"type": "html", "ref": "../../etc/passwd"}],
+  ["an html ref to a file not in scope", {"type": "html", "ref": "secret.html"}],
+  ["an open of a file not in scope", {"type": "button", "label": "open", "open": "../secret.txt"}],
+  ["a raw frame", {"type": "iframe", "src": "http://127.0.0.1:8291/?a=tree:iframe"}],
+  ["an image node", {"type": "img", "src": "http://127.0.0.1:8291/?a=tree:img"}]
+]

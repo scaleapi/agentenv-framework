@@ -50,6 +50,8 @@ export type Page =
   | 'agents'
   | 'agent-detail'
   | 'task-runner'
+  | 'reviews'
+  | 'review'
   | 'docs';
 
 export const PAGE_PATH: Partial<Record<Page, string>> = {
@@ -63,11 +65,15 @@ export const PAGE_PATH: Partial<Record<Page, string>> = {
   agents: '/agents',
   'agent-detail': '/agents',
   'task-runner': '/task-runner',
+  reviews: '/reviews',
+  review: '/reviews',
   docs: '/docs',
 };
 
 export function pageToPath(page: Page, entityId?: string | null): string {
   const base = PAGE_PATH[page] ?? '/';
+  // A review is named by two segments, each already percent-encoded: /reviews/{instance_id}/{step_id}.
+  if (page === 'review' && entityId) return `${base}/${entityId}`;
   return entityId ? `${base}/${encodeURIComponent(entityId)}` : base;
 }
 

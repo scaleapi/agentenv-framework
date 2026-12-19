@@ -1,0 +1,5 @@
+{"id": "a1", "name": "Alder Freight", "amount": 42000, "stage": "proposal"}
+{"id": "a2", "name": "Birch Labs", "amount": 12500, "stage": "won"}
+{"id": "a3", "name": "Cedar Works", "amount": 8000, "stage": "lead"}
+{"id": "a4", "name": "Dune Logistics", "amount": 23000, "stage": "proposal"}
+{"id": "a5", "name": "<img src=x onerror=alert(1)>", "amount": 1000, "stage": "javascript:alert(1)"}

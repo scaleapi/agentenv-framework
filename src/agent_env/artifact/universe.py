@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Optional
+
+from pydantic import Field
 
 from agent_env.artifact.artifact import Artifact
 
@@ -16,6 +18,9 @@ class Universe(Artifact):
     existing versioning / query / registry machinery); its payload is a set
     of references (IDs) to other artifacts.
     """
+
+    view: Optional[str] = Field(default=None, exclude_if=lambda view: view is None, description=(
+        "The view that draws this universe, as written: a view's id, latest when read, or 'id:version'"))
 
     # Marker flipped to False on any subclass that declares a concrete
     # ``type`` literal default (e.g. ``type: Literal["environment_universe"] = "environment_universe"``).
