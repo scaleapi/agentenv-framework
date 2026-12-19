@@ -224,29 +224,21 @@ def _safe_name(candidate: str | None, fallback_ext: str = "") -> str:
 
 def _download_uri_to(uri: str, target: Path, deadline: float) -> None:
     """Streams ``uri`` to ``target``, stopping at ``deadline`` (``time.monotonic()``). httpx's timeout bounds each read,
-    not the whole download: the response's headers get the time left, and a body read still pending at the deadline is
-    cut by shutting its socket down, which wakes a blocked read where closing it wouldn't."""
+    not the whole download, so a _Cutoff ends any read still pending at the deadline, the response's headers included."""
     parsed = urlparse(uri)
     if parsed.scheme not in ("http", "https"):
         raise FilePartMaterializeError(f"unsupported file URI scheme {parsed.scheme!r}")
     left = max(deadline - time.monotonic(), _MIN_READ_TIMEOUT_S)
     try:
-        with _redacting_logged_urls(), httpx.Client(timeout=min(_FILE_DOWNLOAD_TIMEOUT_S, left),
-                                                    follow_redirects=True) as client, \
-                client.stream("GET", uri) as response:
+        with _redacting_logged_urls(), _Cutoff(deadline) as cutoff, \
+                httpx.Client(timeout=min(_FILE_DOWNLOAD_TIMEOUT_S, left), follow_redirects=True) as client, \
+                client.stream("GET", uri, extensions={"trace": cutoff.trace}) as response:
             response.raise_for_status()
-            stream = response.extensions.get("network_stream")
-            sock = stream.get_extra_info("socket") if stream is not None else None
-            cutoff = threading.Timer(max(deadline - time.monotonic(), 0), _shut_down, (sock,))
-            cutoff.start()
-            try:
-                with target.open("wb") as out:
-                    for chunk in response.iter_bytes():
-                        if time.monotonic() > deadline:
-                            raise _OutOfTime
-                        out.write(chunk)
-            finally:
-                cutoff.cancel()
+            with target.open("wb") as out:
+                for chunk in response.iter_bytes():
+                    if time.monotonic() > deadline:
+                        raise _OutOfTime
+                    out.write(chunk)
     except _OutOfTime:
         target.unlink(missing_ok=True)
         raise
@@ -259,12 +251,48 @@ def _download_uri_to(uri: str, target: Path, deadline: float) -> None:
         raise
 
 
-def _shut_down(sock: socket.socket | None) -> None:
-    if sock is not None:
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass  # already closed: the download ended on its own
+class _Cutoff:
+    """Shuts down every connection a download opens once ``deadline`` (``time.monotonic()``) passes, which wakes a read
+    blocked on it where closing it wouldn't. Connections join through httpcore's trace hook as they connect, so the timer
+    runs from before the request: headers trickled in under the read timeout are cut too, and so is a redirect's hop."""
+
+    def __init__(self, deadline: float) -> None:
+        self._lock = threading.Lock()
+        self._socks: list[socket.socket] = []
+        self._expired = False
+        self._timer = threading.Timer(max(deadline - time.monotonic(), 0), self._expire)
+
+    def __enter__(self) -> _Cutoff:
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._timer.cancel()
+
+    def trace(self, event: str, info: Mapping[str, Any]) -> None:
+        stream = info.get("return_value") if event == "connection.connect_tcp.complete" else None
+        sock = stream.get_extra_info("socket") if stream is not None else None
+        if sock is None:
+            return
+        with self._lock:
+            self._socks.append(sock)
+            expired = self._expired
+        if expired:  # it connected just as the time ran out
+            _shut_down(sock)
+
+    def _expire(self) -> None:
+        with self._lock:
+            self._expired = True
+            socks = list(self._socks)
+        for sock in socks:
+            _shut_down(sock)
+
+
+def _shut_down(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # already closed: the download ended on its own
 
 
 def _materialize_and_render(part: FilePart, task_id: str, deadline: float) -> list[str]:

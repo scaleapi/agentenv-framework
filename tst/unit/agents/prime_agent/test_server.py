@@ -209,6 +209,35 @@ def test_a_read_still_pending_at_the_deadline_is_cut_there_not_at_the_read_timeo
     assert time.monotonic() - started < 3 and not target.exists()
 
 
+def test_headers_trickled_in_under_the_read_timeout_are_cut_at_the_deadline(tmp_path):
+    enable_socket()  # the server is on loopback; the suite's autouse fixture blocks IP sockets and restores them after
+    class Trickle(BaseHTTPRequestHandler):
+        def do_GET(self):
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Pad: ")
+                for _ in range(50):  # 10 s of header, a byte every 0.2 s: each read is well inside its timeout
+                    self.wfile.flush()
+                    time.sleep(0.2)
+                    self.wfile.write(b"a")
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    target = tmp_path / "slow-headers.bin"
+    started = time.monotonic()
+    try:
+        with pytest.raises(a2a_server._OutOfTime):
+            a2a_server._download_uri_to(f"http://127.0.0.1:{server.server_port}/slow.bin", target, started + 0.5)
+    finally:
+        server.shutdown()
+
+    assert time.monotonic() - started < 3 and not target.exists()
+
+
 @pytest.mark.asyncio
 async def test_the_turns_usage_reaches_the_task(prime_agent, runs):
     _, answer = runs
