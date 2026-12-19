@@ -3,13 +3,16 @@ resumes it; a turn's settings, failure, usage and structured output reach the ta
 does, and its agent-config takes a selection of the CLI's bundled skills and a Claude Code web-tools selection as
 web_tools off; skills go where the CLI looks; a snapshot carries a context's agent dir, its subagents' sessions
 included, to another context, which resumes the session it held; turns wait for memory rather than run out of it;
-and a turn still waiting for a slot when its time runs out fails rather than wait on."""
+a turn still waiting for a slot when its time runs out fails rather than wait on, and one whose time runs out
+while an attachment is written lets the write finish first."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -129,6 +132,29 @@ async def test_a_turn_still_waiting_for_a_slot_when_its_time_runs_out_fails_rath
 
     state, text, _ = prime_agent.terminal(task)
     assert state == "failed" and "ran out before Prime Agent could start" in text and calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_attachment_being_written_when_the_time_runs_out_is_finished_before_the_turn_lets_go(
+        prime_agent, runs, monkeypatch):
+    calls, _ = runs
+    written: list[str] = []
+
+    def slow_materialize(part, task_id):
+        time.sleep(1.5)  # a worker thread a cancel can't stop
+        written.append(part.name)
+        return []
+
+    monkeypatch.setattr(a2a_server, "_materialize_and_render", slow_materialize)
+    file_part = {"kind": "file", "file": {"name": "notes.txt", "mimeType": "text/plain",
+                                          "bytes": base64.b64encode(b"hi").decode()}}
+    async with prime_agent.client() as client:
+        await client.post("/ext/agent-config", json={"timeout_seconds": 1})
+        task = await prime_agent.send(client, [{"kind": "text", "text": "go"}, file_part], "ctx-1")
+
+    state, text, _ = prime_agent.terminal(task)
+    assert state == "failed" and "ran out before Prime Agent could start" in text
+    assert written == ["notes.txt"] and calls == []
 
 
 @pytest.mark.asyncio

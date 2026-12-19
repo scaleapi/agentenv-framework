@@ -19,7 +19,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -415,17 +414,21 @@ class PrimeAgent(DurableSessionRefs, AgentEnvAgent):
         context_id = request.context_id
         # The task's time runs from here, so a turn that waited for its context, a snapshot or a slot gets what's left.
         # Those waits are bounded by it too; once the CLI starts, run_prime enforces what's left itself.
-        deadline = time.monotonic() + request.config.timeout_seconds
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + request.config.timeout_seconds
         not_started = TaskResult.failure(
             "timeout", f"the task's {request.config.timeout_seconds}s ran out before Prime Agent could start",
             error_type="infra_error")
         try:
-            async with asyncio.timeout(request.config.timeout_seconds) as waiting:
+            async with asyncio.timeout_at(deadline) as waiting:
                 async with self._workspace.shared(), self._turn_lock(context_id):
                     # Read under the lock rather than from the request: a snapshot load that held it may have just bound
                     # this context to an imported session. A new session's id is bound as soon as the CLI prints it, so
                     # a cancel after that can't lose it.
                     session_id = self.session_ref_for_context(context_id)
+                    # Attachments are written in a worker thread a cancel wouldn't stop, so they finish before the
+                    # workspace is let go; the deadline holds again from the slot wait on.
+                    waiting.reschedule(None)
                     try:
                         attachments = []
                         for part in request.parts:
@@ -434,10 +437,11 @@ class PrimeAgent(DurableSessionRefs, AgentEnvAgent):
                                     await asyncio.to_thread(_materialize_and_render, part, request.task_id))
                     except FilePartMaterializeError as exc:
                         return TaskResult.failure("filepart_error", str(exc), error_type="infra_error")
+                    waiting.reschedule(deadline)
                     try:
                         async with self._turn_slots:
                             waiting.reschedule(None)
-                            remaining = round(deadline - time.monotonic())
+                            remaining = round(deadline - loop.time())
                             if remaining <= 0:
                                 return not_started
                             result = await run_prime(
