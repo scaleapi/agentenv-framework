@@ -76,6 +76,20 @@ def test_a_compaction_runs_from_its_start_to_its_end():
     assert not parser.tools_running()
 
 
+def test_the_root_loop_waits_quietly_between_its_runs():
+    """Once a run ends the CLI may hold the turn open, printing nothing, for a cell it auto-backgrounded: the stall
+    watchdog waits until the cell's notice starts the next run, whose silence it watches again."""
+    parser = prime_bridge.EventParser()
+    parser.on_line(json.dumps(r.header(SESSION)))
+    assert not parser.waiting()
+    parser.on_line(json.dumps(r.event("agent_start")))
+    assert not parser.waiting()
+    parser.on_line(json.dumps(r.event("agent_end", messages=[])))
+    assert parser.waiting() and not parser.tools_running()
+    parser.on_line(json.dumps(r.event("agent_start")))
+    assert not parser.waiting()
+
+
 def test_the_streaming_events_are_neither_kept_nor_handed_on():
     """A message_update repeats the whole partial message at each delta; the message_end after it holds it whole."""
     seen: list[dict] = []

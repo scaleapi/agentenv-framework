@@ -102,7 +102,10 @@ kernel. A PDF goes as its pages' images.
 headless runs choose it; one that ended in an error fails the task with the error. A task the endpoint cuts short after
 the CLI's own retries (a 5xx, 408 or 425, or an outage) is resumed in its session, up to `PRIME_AGENT_API_ERROR_RETRIES`
 times (2 by default), while its time and turn limit allow. A CLI that prints nothing and writes no session log for
-`AGENT_CLI_INACTIVITY_TIMEOUT_S` (600 by default) while no tool call runs is stopped as stalled. A cancel or a timeout
+`AGENT_CLI_INACTIVITY_TIMEOUT_S` (600 by default) in a run of its root loop while no tool call runs is stopped as
+stalled. Between runs it may wait quietly as long as the turn's timeout allows: it holds the turn open for work the
+model started, such as a Python cell auto-backgrounded past its call's wait budget, until that work's notice wakes a
+continuation run. A cancel or a timeout
 kills the CLI's process group and every process under it, the kernel's commands included.
 
 **Usage and atif/1.** Each CLI run calls the endpoint through a model relay of its own on loopback (`model_relay.py`,

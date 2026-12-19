@@ -51,6 +51,14 @@ class FakeCLI:
         await self._exited.wait()
         return self.returncode
 
+    def finish(self, stdout: bytes = b"") -> None:
+        """End a hung run as the CLI ends one: the rest of its output, then exit 0."""
+        self.stdout.feed_data(stdout)
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
+        self.returncode = 0
+        self._exited.set()
+
 
 @pytest.fixture
 def endpoint():
@@ -303,6 +311,48 @@ def test_a_cli_that_prints_and_logs_nothing_while_no_tool_runs_is_killed_as_stal
         hung.append(FakeCLI(r.lines(r.header(SESSION), r.event("agent_start")), hang=True))
         return hung[-1]
     queue.append(hang)
+
+    result, _ = _run(model=I4, timeout_s=30)
+
+    assert result.error.startswith("prime-agent printed nothing and wrote no session log") and hung[0].killed
+
+
+def test_a_cli_holding_the_turn_between_its_runs_for_a_backgrounded_cell_is_not_stalled(cli, monkeypatch):
+    """Prime Agent auto-backgrounds a Python cell that outlives its call's wait budget, and its root loop may end its
+    run while the cell still polls: the CLI holds the turn open, printing nothing and writing no log, until the cell's
+    completion notice wakes a continuation run."""
+    queue, _ = cli
+    monkeypatch.setattr(prime_bridge, "_INACTIVITY_TIMEOUT_S", 0.2)
+    backgrounded = ("The cell outlived this call's 60s wait budget; the cell was auto-backgrounded (cell c1) and keeps "
+                    "running")
+    first = r.run_events(SESSION, "go", r.assistant(r.tool_call("call_0", "result = await task")),
+                         r.result("call_0", r.text(backgrounded)), r.assistant(r.text("Holding the turn for the poll.")))
+    notice = '<harness_notice kind="cell_completed" id="c1" status="ok" duration="900.0s">OK</harness_notice>'
+    woken = r.run_events(SESSION, notice, r.assistant(r.text("Carlos approved; done.")))[1:]
+    held: list[FakeCLI] = []
+
+    async def holds(run):
+        held.append(FakeCLI(r.lines(first), hang=True))
+        asyncio.get_running_loop().call_later(1.0, held[-1].finish, r.lines(woken))
+        return held[-1]
+    queue.append(holds)
+
+    result, _ = _run(model=I4, timeout_s=30)
+
+    assert (result.error, result.response, result.tool_call_count) == (None, "Carlos approved; done.", 1)
+    assert not held[0].killed
+
+
+def test_a_continuation_run_that_goes_quiet_is_killed_as_stalled(cli, monkeypatch):
+    queue, _ = cli
+    monkeypatch.setattr(prime_bridge, "_INACTIVITY_TIMEOUT_S", 0.2)
+    hung: list[FakeCLI] = []
+
+    async def wakes_then_hangs(run):
+        hung.append(FakeCLI(_answer("Holding the turn for the poll."), hang=True))
+        asyncio.get_running_loop().call_later(0.5, hung[-1].stdout.feed_data, r.lines(r.event("agent_start")))
+        return hung[-1]
+    queue.append(wakes_then_hangs)
 
     result, _ = _run(model=I4, timeout_s=30)
 

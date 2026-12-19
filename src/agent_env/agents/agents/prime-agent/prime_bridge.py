@@ -735,8 +735,8 @@ _RESUME_PROMPT = (
     "The conversation above is intact. Continue the original request from where you "
     "stopped, without redoing work that is already complete, and finish it."
 )
-# Seconds the CLI may print nothing and write no session log, while no tool call is running, before the turn is
-# declared stalled.
+# Seconds the CLI may print nothing and write no session log, inside a run of its root loop while no tool call is
+# running, before the turn is declared stalled.
 _INACTIVITY_TIMEOUT_S = int(os.environ.get("AGENT_CLI_INACTIVITY_TIMEOUT_S", "600"))
 _MAX_STDERR_BYTES = 1024 * 1024
 _STDOUT_READ_BYTES = 64 * 1024
@@ -958,8 +958,8 @@ async def _drain(proc, parser: EventParser, timeout_s: float,
                  activity: Callable[[], float] = lambda: 0.0) -> tuple[bytes, str | None]:
     """Read the CLI's events until it exits, handing each to ``parser``; its stderr, and what stopped it early, if
     anything: the turn's ``timeout``, a ``stall``, no event and no session log written for ``_INACTIVITY_TIMEOUT_S``
-    while no tool call runs (a subagent writes its log while the root waits on it, printing nothing), or the turn
-    limit (``turns``). The CLI ends its run by exiting, once its subagents have settled; what is still in the pipe
+    while ``parser`` sees nothing the CLI waits on (``EventParser.waiting``; a subagent writes its log while the root
+    waits on it, printing nothing), or the turn limit (``turns``). The CLI ends its run by exiting, once its subagents have settled; what is still in the pipe
     then is read for ``_EXIT_DRAIN_S`` at most, since a process its kernel started may hold the pipe open."""
     async def read_stderr() -> bytes:
         kept = bytearray()
@@ -979,7 +979,7 @@ async def _drain(proc, parser: EventParser, timeout_s: float,
             if remaining <= 0:
                 stopped = "timeout"
                 break
-            wait = remaining if parser.tools_running() else min(remaining, _INACTIVITY_TIMEOUT_S)
+            wait = remaining if parser.waiting() else min(remaining, _INACTIVITY_TIMEOUT_S)
             if exited.done():
                 wait = min(wait, _EXIT_DRAIN_S)
             try:
@@ -1067,7 +1067,12 @@ class EventParser:
     handed to ``event_callback`` as it is parsed: a ``message_update`` repeats the whole partial message at each delta
     and a ``tool_execution_update`` the partial output, both kept whole by the ``_end`` event that follows, so keeping
     them would grow a long turn's trajectory with the square of its output. A compaction counts as running, as a tool
-    call does, from its ``compaction_start`` to its ``compaction_end``: it prints nothing while its summary is written."""
+    call does, from its ``compaction_start`` to its ``compaction_end``: it prints nothing while its summary is written.
+    So does the time between the root loop's runs, from an ``agent_end`` to the next ``agent_start``: the CLI then
+    holds the turn open, printing nothing, for work the model started, a Python cell it auto-backgrounded past its
+    call's wait budget or a subagent, until that work's notice wakes a continuation run or nothing is left and it
+    exits (crates/pa-cli/src/print_rlm.rs ``has_unsettled_rlm_work``). No model call of the root's is in flight then,
+    so only the turn's timeout bounds the wait."""
 
     # A failed run's error is the end of its stderr, up to this many characters; the log line carries a shorter cut.
     STDERR_ERROR_CHARS = 600
@@ -1083,10 +1088,16 @@ class EventParser:
         self.assistant: list[dict] = []
         self._running: set[str] = set()
         self._compacting = False
+        self._between_runs = False
         self.tool_calls = 0
 
     def tools_running(self) -> bool:
         return bool(self._running) or self._compacting
+
+    def waiting(self) -> bool:
+        """Whether the CLI may rightly print nothing for now: a tool call or a compaction runs, or the root loop is
+        between runs."""
+        return self.tools_running() or self._between_runs
 
     def limited(self) -> bool:
         """Whether the root loop has made its last allowed response and that response asked for tools, so the next
@@ -1125,6 +1136,10 @@ class EventParser:
             self._compacting = True
         elif kind == "compaction_end":
             self._compacting = False
+        elif kind == "agent_start":
+            self._between_runs = False
+        elif kind == "agent_end":
+            self._between_runs = True
         if self._event_callback is not None:
             self._event_callback(record)
 
@@ -1141,8 +1156,8 @@ class EventParser:
         if stopped == "timeout":
             error = f"prime-agent timed out after {timeout_s:.0f}s"
         elif stopped == "stall":
-            error = (f"prime-agent printed nothing and wrote no session log for {_INACTIVITY_TIMEOUT_S}s with no tool "
-                     "call running (stalled, likely a hung model call)")
+            error = (f"prime-agent printed nothing and wrote no session log for {_INACTIVITY_TIMEOUT_S}s in a run "
+                     "with no tool call running (stalled, likely a hung model call)")
         elif stopped == "turns":
             # Claude Code's words, which callers already read as the turn limit.
             error = f"Reached maximum number of turns ({self._max_turns})"
