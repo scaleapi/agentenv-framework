@@ -4,7 +4,8 @@ does, and its agent-config takes a selection of the CLI's bundled skills and a C
 web_tools off; skills go where the CLI looks; a snapshot carries a context's agent dir, its subagents' sessions
 included, to another context, which resumes the session it held; turns wait for memory rather than run out of it;
 a turn still waiting for a slot when its time runs out fails rather than wait on, one whose time runs out
-while an attachment is written lets the write finish first, and a download stops at the turn's deadline."""
+while an attachment is written lets the write finish first, and a download stops at the turn's deadline, a read
+still pending then included."""
 
 from __future__ import annotations
 
@@ -12,12 +13,15 @@ import asyncio
 import base64
 import json
 import tarfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
 import pytest
 from agentenv_protocol.a2a_agent import Usage
+from pytest_socket import enable_socket
 
 from agent_env.a2a_agent import A2AAgent
 from agent_env.task_step.task_steps.deploy_agent import _check_builtin_tools, _web_tools_from_selection
@@ -171,6 +175,36 @@ def test_a_download_still_running_at_its_deadline_stops_and_leaves_no_file(tmp_p
     started = time.monotonic()
     with pytest.raises(a2a_server._OutOfTime):
         a2a_server._download_uri_to("https://files.example/big.bin", target, started + 0.5)
+
+    assert time.monotonic() - started < 3 and not target.exists()
+
+
+def test_a_read_still_pending_at_the_deadline_is_cut_there_not_at_the_read_timeout(tmp_path):
+    enable_socket()  # the server is on loopback; the suite's autouse fixture blocks IP sockets and restores them after
+    class Stall(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            try:
+                self.wfile.write(b"x" * 10)
+                self.wfile.flush()
+                time.sleep(10)  # well inside the 60 s read timeout
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Stall)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    target = tmp_path / "stalled.bin"
+    started = time.monotonic()
+    try:
+        with pytest.raises(a2a_server._OutOfTime):
+            a2a_server._download_uri_to(f"http://127.0.0.1:{server.server_port}/stalled.bin", target, started + 0.5)
+    finally:
+        server.shutdown()
 
     assert time.monotonic() - started < 3 and not target.exists()
 

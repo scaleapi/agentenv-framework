@@ -17,8 +17,10 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -111,6 +113,8 @@ _SYSTEM_DIRS = frozenset({"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib",
 _NOT_SNAPSHOTTED = ("models.json", "settings.json", "session-leases")
 _TAR_VERSION_TIMEOUT_S = 10
 _FILE_DOWNLOAD_TIMEOUT_S = 60
+# The least a download's connect and headers get when the task's time is nearly out.
+_MIN_READ_TIMEOUT_S = 0.1
 _PDF_RENDER_TIMEOUT_S = 60
 # The least time a PDF's rendering gets when the task's time is nearly out.
 _PDF_RENDER_MIN_TIMEOUT_S = 1
@@ -219,29 +223,48 @@ def _safe_name(candidate: str | None, fallback_ext: str = "") -> str:
 
 
 def _download_uri_to(uri: str, target: Path, deadline: float) -> None:
-    """Streams ``uri`` to ``target``, stopping at ``deadline`` (``time.monotonic()``): httpx's timeout bounds each read,
-    not the whole download."""
+    """Streams ``uri`` to ``target``, stopping at ``deadline`` (``time.monotonic()``). httpx's timeout bounds each read,
+    not the whole download: the response's headers get the time left, and a body read still pending at the deadline is
+    cut by shutting its socket down, which wakes a blocked read where closing it wouldn't."""
     parsed = urlparse(uri)
     if parsed.scheme not in ("http", "https"):
         raise FilePartMaterializeError(f"unsupported file URI scheme {parsed.scheme!r}")
-    read_timeout = min(_FILE_DOWNLOAD_TIMEOUT_S, max(deadline - time.monotonic(), 0.1))
+    left = max(deadline - time.monotonic(), _MIN_READ_TIMEOUT_S)
     try:
-        with _redacting_logged_urls(), httpx.Client(timeout=read_timeout, follow_redirects=True) as client, \
+        with _redacting_logged_urls(), httpx.Client(timeout=min(_FILE_DOWNLOAD_TIMEOUT_S, left),
+                                                    follow_redirects=True) as client, \
                 client.stream("GET", uri) as response:
             response.raise_for_status()
-            with target.open("wb") as out:
-                for chunk in response.iter_bytes():
-                    if time.monotonic() > deadline:
-                        raise _OutOfTime
-                    out.write(chunk)
+            stream = response.extensions.get("network_stream")
+            sock = stream.get_extra_info("socket") if stream is not None else None
+            cutoff = threading.Timer(max(deadline - time.monotonic(), 0), _shut_down, (sock,))
+            cutoff.start()
+            try:
+                with target.open("wb") as out:
+                    for chunk in response.iter_bytes():
+                        if time.monotonic() > deadline:
+                            raise _OutOfTime
+                        out.write(chunk)
+            finally:
+                cutoff.cancel()
     except _OutOfTime:
         target.unlink(missing_ok=True)
         raise
-    except httpx.HTTPError as exc:
+    except Exception as exc:  # a read cut at the deadline surfaces as whatever the closed connection raises
         target.unlink(missing_ok=True)
         if time.monotonic() > deadline:
             raise _OutOfTime from exc
-        raise FilePartMaterializeError("HTTP file download failed") from exc
+        if isinstance(exc, httpx.HTTPError):
+            raise FilePartMaterializeError("HTTP file download failed") from exc
+        raise
+
+
+def _shut_down(sock: socket.socket | None) -> None:
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # already closed: the download ended on its own
 
 
 def _materialize_and_render(part: FilePart, task_id: str, deadline: float) -> list[str]:
