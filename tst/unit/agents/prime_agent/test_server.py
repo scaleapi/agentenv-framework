@@ -4,17 +4,20 @@ does, and its agent-config takes a selection of the CLI's bundled skills and a C
 web_tools off; skills go where the CLI looks; a snapshot carries a context's agent dir, its subagents' sessions
 included, to another context, which resumes the session it held; turns wait for memory rather than run out of it;
 a turn still waiting for a slot when its time runs out fails rather than wait on, one whose time runs out
-while an attachment is written lets the write finish first, and a download stops at the turn's deadline, a read
-still pending then included."""
+while an attachment is written lets the write finish first, and a download stops at the turn's deadline, over HTTP or
+HTTPS, with its headers or a read still pending then."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
+import ssl
 import tarfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -24,6 +27,7 @@ from agentenv_protocol.a2a_agent import Usage
 from pytest_socket import enable_socket
 
 from agent_env.a2a_agent import A2AAgent
+from agent_env.store.object_store.local.tls import local_ca, server_context
 from agent_env.task_step.task_steps.deploy_agent import _check_builtin_tools, _web_tools_from_selection
 from tst.unit.agents.prime_agent.agent import a2a_server, prime_bridge
 
@@ -179,61 +183,26 @@ def test_a_download_still_running_at_its_deadline_stops_and_leaves_no_file(tmp_p
     assert time.monotonic() - started < 3 and not target.exists()
 
 
-def test_a_read_still_pending_at_the_deadline_is_cut_there_not_at_the_read_timeout(tmp_path):
-    enable_socket()  # the server is on loopback; the suite's autouse fixture blocks IP sockets and restores them after
-    class Stall(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-Length", "1000")
-            self.end_headers()
-            try:
-                self.wfile.write(b"x" * 10)
-                self.wfile.flush()
-                time.sleep(10)  # well inside the 60 s read timeout
-            except OSError:
-                pass
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Stall)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_a_read_still_pending_at_the_deadline_is_cut_there_not_at_the_read_timeout(tmp_path, monkeypatch, scheme):
     target = tmp_path / "stalled.bin"
-    started = time.monotonic()
-    try:
+    with _loopback(_StalledBody, scheme, monkeypatch) as url:
+        started = time.monotonic()
         with pytest.raises(a2a_server._OutOfTime):
-            a2a_server._download_uri_to(f"http://127.0.0.1:{server.server_port}/stalled.bin", target, started + 0.5)
-    finally:
-        server.shutdown()
+            a2a_server._download_uri_to(f"{url}/stalled.bin", target, started + 1)
+        elapsed = time.monotonic() - started
 
-    assert time.monotonic() - started < 3 and not target.exists()
+    # The read timeout is the second left at the start, so the stalled read alone would end only at about 1.8 s.
+    assert elapsed < 1.5 and not target.exists()
 
 
-def test_headers_trickled_in_under_the_read_timeout_are_cut_at_the_deadline(tmp_path):
-    enable_socket()  # the server is on loopback; the suite's autouse fixture blocks IP sockets and restores them after
-    class Trickle(BaseHTTPRequestHandler):
-        def do_GET(self):
-            try:
-                self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Pad: ")
-                for _ in range(50):  # 10 s of header, a byte every 0.2 s: each read is well inside its timeout
-                    self.wfile.flush()
-                    time.sleep(0.2)
-                    self.wfile.write(b"a")
-            except OSError:
-                pass
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_headers_trickled_in_under_the_read_timeout_are_cut_at_the_deadline(tmp_path, monkeypatch, scheme):
     target = tmp_path / "slow-headers.bin"
-    started = time.monotonic()
-    try:
+    with _loopback(_TrickledHeaders, scheme, monkeypatch) as url:
+        started = time.monotonic()
         with pytest.raises(a2a_server._OutOfTime):
-            a2a_server._download_uri_to(f"http://127.0.0.1:{server.server_port}/slow.bin", target, started + 0.5)
-    finally:
-        server.shutdown()
+            a2a_server._download_uri_to(f"{url}/slow.bin", target, started + 0.5)
 
     assert time.monotonic() - started < 3 and not target.exists()
 
@@ -364,3 +333,56 @@ def test_turns_wait_for_memory_rather_than_run_out_of_it(monkeypatch, tmp_path):
     monkeypatch.setattr(a2a_server, "memory_mb", lambda: 8192)
     assert a2a_server.max_concurrent_turns({}) == (8192 - 1024) // 900
     assert a2a_server.max_concurrent_turns({"PRIME_AGENT_MAX_CONCURRENT_TURNS": "3"}) == 3
+
+
+
+class _StalledBody(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "1000")
+        self.end_headers()
+        try:
+            for _ in range(4):  # a byte every 0.2 s, then a stall: the last read starts 0.8 s in
+                self.wfile.write(b"x")
+                self.wfile.flush()
+                time.sleep(0.2)
+            time.sleep(10)
+        except OSError:
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+class _TrickledHeaders(BaseHTTPRequestHandler):
+    def do_GET(self):
+        try:
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Pad: ")
+            for _ in range(50):  # 10 s of header, a byte every 0.2 s: each read is well inside its timeout
+                self.wfile.flush()
+                time.sleep(0.2)
+                self.wfile.write(b"a")
+        except OSError:
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def _loopback(handler: type[BaseHTTPRequestHandler], scheme: str, monkeypatch) -> Iterator[str]:
+    """The URL ``handler`` is served at on loopback over ``scheme``; for HTTPS, with a certificate from the local CA,
+    which the download then trusts."""
+    enable_socket()  # the suite's autouse fixture blocks IP sockets and restores them after
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    if scheme == "https":
+        ca = local_ca()
+        server.socket = server_context(ca, ["127.0.0.1"]).wrap_socket(server.socket, server_side=True)
+        trusted, client = ssl.create_default_context(cafile=ca.cert_path), httpx.Client
+        monkeypatch.setattr(a2a_server.httpx, "Client", lambda **kwargs: client(verify=trusted, **kwargs))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"{scheme}://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()

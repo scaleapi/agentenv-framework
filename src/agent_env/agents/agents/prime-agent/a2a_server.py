@@ -254,7 +254,8 @@ def _download_uri_to(uri: str, target: Path, deadline: float) -> None:
 class _Cutoff:
     """Shuts down every connection a download opens once ``deadline`` (``time.monotonic()``) passes, which wakes a read
     blocked on it where closing it wouldn't. Connections join through httpcore's trace hook as they connect, so the timer
-    runs from before the request: headers trickled in under the read timeout are cut too, and so is a redirect's hop."""
+    runs from before the request: headers trickled in under the read timeout are cut too, and so is a redirect's hop.
+    A TLS connection joins again with its TLS socket, which takes over the TCP one's descriptor and detaches it."""
 
     def __init__(self, deadline: float) -> None:
         self._lock = threading.Lock()
@@ -270,7 +271,7 @@ class _Cutoff:
         self._timer.cancel()
 
     def trace(self, event: str, info: Mapping[str, Any]) -> None:
-        stream = info.get("return_value") if event == "connection.connect_tcp.complete" else None
+        stream = info.get("return_value") if event.endswith((".connect_tcp.complete", ".start_tls.complete")) else None
         sock = stream.get_extra_info("socket") if stream is not None else None
         if sock is None:
             return
@@ -290,9 +291,10 @@ class _Cutoff:
 
 def _shut_down(sock: socket.socket) -> None:
     try:
-        sock.shutdown(socket.SHUT_RDWR)
+        # The plain socket's shutdown even for a TLS socket, whose own would also drop its TLS state under the reader.
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
     except OSError:
-        pass  # already closed: the download ended on its own
+        pass  # already closed or detached: the download ended on its own, or TLS took the descriptor over
 
 
 def _materialize_and_render(part: FilePart, task_id: str, deadline: float) -> list[str]:
