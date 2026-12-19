@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -111,6 +112,8 @@ _NOT_SNAPSHOTTED = ("models.json", "settings.json", "session-leases")
 _TAR_VERSION_TIMEOUT_S = 10
 _FILE_DOWNLOAD_TIMEOUT_S = 60
 _PDF_RENDER_TIMEOUT_S = 60
+# The least time a PDF's rendering gets when the task's time is nearly out.
+_PDF_RENDER_MIN_TIMEOUT_S = 1
 _PDF_RENDER_DPI = 150
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 # A FilePart URI may be presigned, so its userinfo and query are credentials: httpx's log of a download names its origin.
@@ -205,29 +208,46 @@ class FilePartMaterializeError(Exception):
     """A supplied file cannot be passed to Prime Agent."""
 
 
+class _OutOfTime(Exception):
+    """The task's time ran out while a supplied file was being written; what was written of it is removed."""
+
+
 def _safe_name(candidate: str | None, fallback_ext: str = "") -> str:
     if candidate:
         candidate = _SAFE_NAME_RE.sub("_", Path(candidate).name)
     return candidate or f"{uuid.uuid4().hex}{fallback_ext}"
 
 
-def _download_uri_to(uri: str, target: Path) -> None:
+def _download_uri_to(uri: str, target: Path, deadline: float) -> None:
+    """Streams ``uri`` to ``target``, stopping at ``deadline`` (``time.monotonic()``): httpx's timeout bounds each read,
+    not the whole download."""
     parsed = urlparse(uri)
-    if parsed.scheme in ("http", "https"):
-        try:
-            with _redacting_logged_urls(), httpx.Client(timeout=_FILE_DOWNLOAD_TIMEOUT_S, follow_redirects=True) as client:
-                response = client.get(uri)
-                response.raise_for_status()
-                target.write_bytes(response.content)
-        except httpx.HTTPError as exc:
-            raise FilePartMaterializeError("HTTP file download failed") from exc
-    else:
+    if parsed.scheme not in ("http", "https"):
         raise FilePartMaterializeError(f"unsupported file URI scheme {parsed.scheme!r}")
+    read_timeout = min(_FILE_DOWNLOAD_TIMEOUT_S, max(deadline - time.monotonic(), 0.1))
+    try:
+        with _redacting_logged_urls(), httpx.Client(timeout=read_timeout, follow_redirects=True) as client, \
+                client.stream("GET", uri) as response:
+            response.raise_for_status()
+            with target.open("wb") as out:
+                for chunk in response.iter_bytes():
+                    if time.monotonic() > deadline:
+                        raise _OutOfTime
+                    out.write(chunk)
+    except _OutOfTime:
+        target.unlink(missing_ok=True)
+        raise
+    except httpx.HTTPError as exc:
+        target.unlink(missing_ok=True)
+        if time.monotonic() > deadline:
+            raise _OutOfTime from exc
+        raise FilePartMaterializeError("HTTP file download failed") from exc
 
 
-def _materialize_and_render(part: FilePart, task_id: str) -> list[str]:
+def _materialize_and_render(part: FilePart, task_id: str, deadline: float) -> list[str]:
     """The paths a supplied file reaches the CLI as: an image as itself, which goes to a model that reads images as an
-    image, a PDF as its pages' images, and anything else as the file, which the prompt names for the model to read."""
+    image, a PDF as its pages' images, and anything else as the file, which the prompt names for the model to read.
+    Its download and rendering stop by ``deadline`` (``time.monotonic()``), raising _OutOfTime."""
     directory = INPUTS_DIR / task_id
     directory.mkdir(parents=True, exist_ok=True)
     # The declared type names the file's extension where its name gives none, so an image goes as an image.
@@ -245,14 +265,15 @@ def _materialize_and_render(part: FilePart, task_id: str) -> list[str]:
         except (binascii.Error, ValueError, OSError) as exc:
             raise FilePartMaterializeError(f"invalid file attachment {name!r}") from exc
     else:
-        _download_uri_to(part.uri, target)
+        _download_uri_to(part.uri, target, deadline)
     if (part.mime_type or "").lower() != "application/pdf" and target.suffix.lower() != ".pdf":
         return [str(target)]
     prefix = str(target.with_suffix("")) + "_page"
     try:
         subprocess.run(
             ["pdftoppm", "-png", "-r", str(_PDF_RENDER_DPI), str(target), prefix],
-            check=True, capture_output=True, timeout=_PDF_RENDER_TIMEOUT_S,
+            check=True, capture_output=True,
+            timeout=min(_PDF_RENDER_TIMEOUT_S, max(deadline - time.monotonic(), _PDF_RENDER_MIN_TIMEOUT_S)),
         )
     except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
         logger.warning("PDF rendering failed for %s; passing the PDF's path", target)
@@ -426,15 +447,18 @@ class PrimeAgent(DurableSessionRefs, AgentEnvAgent):
                     # this context to an imported session. A new session's id is bound as soon as the CLI prints it, so
                     # a cancel after that can't lose it.
                     session_id = self.session_ref_for_context(context_id)
-                    # Attachments are written in a worker thread a cancel wouldn't stop, so they finish before the
-                    # workspace is let go; the deadline holds again from the slot wait on.
+                    # Attachments are written in a worker thread a cancel wouldn't stop, so rather than be cancelled it
+                    # stops itself at the deadline, and finishes before the workspace is let go.
                     waiting.reschedule(None)
+                    files_deadline = time.monotonic() + (deadline - loop.time())
                     try:
                         attachments = []
                         for part in request.parts:
                             if isinstance(part, FilePart):
-                                attachments.extend(
-                                    await asyncio.to_thread(_materialize_and_render, part, request.task_id))
+                                attachments.extend(await asyncio.to_thread(
+                                    _materialize_and_render, part, request.task_id, files_deadline))
+                    except _OutOfTime:
+                        return not_started
                     except FilePartMaterializeError as exc:
                         return TaskResult.failure("filepart_error", str(exc), error_type="infra_error")
                     waiting.reschedule(deadline)

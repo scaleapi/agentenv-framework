@@ -121,7 +121,8 @@ scripts, `pdftoppm`, `ripgrep` and the agent. It starts as root (`start-agent`),
 as the `agent` user; started as another user, it runs the server alone, as before. Deploy it with `memory_mb: 2048`
 and `cpu: 0.5` or more: a run, the CLI and its kernel with the skills pre-imported, is estimated at 900 MB, and turns
 past what memory fits wait (`PRIME_AGENT_MAX_CONCURRENT_TURNS` sets the number). The wait counts against the
-turn's `timeout_seconds`, and a turn whose time runs out before it gets a slot fails without starting.
+turn's `timeout_seconds`, and a turn whose time runs out before it gets a slot, or while a supplied file downloads
+(the partial file is removed), fails without starting.
 
 The image follows a task env's clock as the agents README describes, once a `sync_env_clock` sets `agent_clock`. The
 CLI is a glibc binary and the kernel's Python a glibc build, so the preloaded libfaketime reaches both: the date the

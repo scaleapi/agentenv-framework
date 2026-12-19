@@ -3,8 +3,8 @@ resumes it; a turn's settings, failure, usage and structured output reach the ta
 does, and its agent-config takes a selection of the CLI's bundled skills and a Claude Code web-tools selection as
 web_tools off; skills go where the CLI looks; a snapshot carries a context's agent dir, its subagents' sessions
 included, to another context, which resumes the session it held; turns wait for memory rather than run out of it;
-a turn still waiting for a slot when its time runs out fails rather than wait on, and one whose time runs out
-while an attachment is written lets the write finish first."""
+a turn still waiting for a slot when its time runs out fails rather than wait on, one whose time runs out
+while an attachment is written lets the write finish first, and a download stops at the turn's deadline."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import tarfile
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from agentenv_protocol.a2a_agent import Usage
 
@@ -140,8 +141,8 @@ async def test_an_attachment_being_written_when_the_time_runs_out_is_finished_be
     calls, _ = runs
     written: list[str] = []
 
-    def slow_materialize(part, task_id):
-        time.sleep(1.5)  # a worker thread a cancel can't stop
+    def slow_materialize(part, task_id, deadline):
+        time.sleep(1.5)  # a worker thread a cancel can't stop, past its deadline
         written.append(part.name)
         return []
 
@@ -155,6 +156,23 @@ async def test_an_attachment_being_written_when_the_time_runs_out_is_finished_be
     state, text, _ = prime_agent.terminal(task)
     assert state == "failed" and "ran out before Prime Agent could start" in text
     assert written == ["notes.txt"] and calls == []
+
+
+def test_a_download_still_running_at_its_deadline_stops_and_leaves_no_file(tmp_path, monkeypatch):
+    def trickle():
+        for _ in range(100):  # 10 s of 10-byte chunks, each well inside a read timeout
+            time.sleep(0.1)
+            yield b"x" * 10
+
+    client = httpx.Client
+    monkeypatch.setattr(a2a_server.httpx, "Client", lambda **kwargs: client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=trickle())), **kwargs))
+    target = tmp_path / "big.bin"
+    started = time.monotonic()
+    with pytest.raises(a2a_server._OutOfTime):
+        a2a_server._download_uri_to("https://files.example/big.bin", target, started + 0.5)
+
+    assert time.monotonic() - started < 3 and not target.exists()
 
 
 @pytest.mark.asyncio
