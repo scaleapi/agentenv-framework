@@ -414,56 +414,66 @@ class PrimeAgent(DurableSessionRefs, AgentEnvAgent):
         prompt = "\n".join(part.text for part in request.parts if isinstance(part, TextPart) and part.text)
         context_id = request.context_id
         # The task's time runs from here, so a turn that waited for its context, a snapshot or a slot gets what's left.
+        # Those waits are bounded by it too; once the CLI starts, run_prime enforces what's left itself.
         deadline = time.monotonic() + request.config.timeout_seconds
-        async with self._workspace.shared(), self._turn_lock(context_id):
-            # Read under the lock rather than from the request: a snapshot load that held it may have just bound this
-            # context to an imported session. A new session's id is bound as soon as the CLI prints it, so a cancel
-            # after that can't lose it.
-            session_id = self.session_ref_for_context(context_id)
-            try:
-                attachments = []
-                for part in request.parts:
-                    if isinstance(part, FilePart):
-                        attachments.extend(await asyncio.to_thread(_materialize_and_render, part, request.task_id))
-            except FilePartMaterializeError as exc:
-                return TaskResult.failure("filepart_error", str(exc), error_type="infra_error")
-            try:
-                async with self._turn_slots:
-                    remaining = round(deadline - time.monotonic())
-                    if remaining <= 0:
+        not_started = TaskResult.failure(
+            "timeout", f"the task's {request.config.timeout_seconds}s ran out before Prime Agent could start",
+            error_type="infra_error")
+        try:
+            async with asyncio.timeout(request.config.timeout_seconds) as waiting:
+                async with self._workspace.shared(), self._turn_lock(context_id):
+                    # Read under the lock rather than from the request: a snapshot load that held it may have just bound
+                    # this context to an imported session. A new session's id is bound as soon as the CLI prints it, so
+                    # a cancel after that can't lose it.
+                    session_id = self.session_ref_for_context(context_id)
+                    try:
+                        attachments = []
+                        for part in request.parts:
+                            if isinstance(part, FilePart):
+                                attachments.extend(
+                                    await asyncio.to_thread(_materialize_and_render, part, request.task_id))
+                    except FilePartMaterializeError as exc:
+                        return TaskResult.failure("filepart_error", str(exc), error_type="infra_error")
+                    try:
+                        async with self._turn_slots:
+                            waiting.reschedule(None)
+                            remaining = round(deadline - time.monotonic())
+                            if remaining <= 0:
+                                return not_started
+                            result = await run_prime(
+                                prompt,
+                                context_id,
+                                session_id=session_id,
+                                on_session=lambda session: self.set_session_ref_for_context(context_id, session),
+                                model=request.config.model,
+                                effort=request.config.effort,
+                                context_window=request.config.context_window,
+                                max_output_tokens=request.config.max_output_tokens,
+                                mcp_servers=dict(request.mcp_servers),
+                                system_prompt=request.config.system_prompt,
+                                output_format=request.config.output_format,
+                                timeout_s=remaining,
+                                project_id=request.config.project_id,
+                                task_id=request.config.task_id,
+                                role=request.config.role,
+                                attachment_paths=attachments,
+                                builtin_tools=request.config.builtin_tools,
+                                web_tools=request.config.web_tools,
+                                event_callback=request.trajectory.append,
+                                aux_callback=request.trajectory.aux if request.trajectory.builds_atif else None,
+                                workspace=str(WORKSPACE_DIR),
+                                max_turns=request.config.max_turns,
+                            )
+                    except Exception:
+                        logger.exception("Prime Agent invocation failed")
                         return TaskResult.failure(
-                            "timeout", f"the task's {request.config.timeout_seconds}s ran out before Prime Agent "
-                            "could start", error_type="infra_error")
-                    result = await run_prime(
-                        prompt,
-                        context_id,
-                        session_id=session_id,
-                        on_session=lambda session: self.set_session_ref_for_context(context_id, session),
-                        model=request.config.model,
-                        effort=request.config.effort,
-                        context_window=request.config.context_window,
-                        max_output_tokens=request.config.max_output_tokens,
-                        mcp_servers=dict(request.mcp_servers),
-                        system_prompt=request.config.system_prompt,
-                        output_format=request.config.output_format,
-                        timeout_s=remaining,
-                        project_id=request.config.project_id,
-                        task_id=request.config.task_id,
-                        role=request.config.role,
-                        attachment_paths=attachments,
-                        builtin_tools=request.config.builtin_tools,
-                        web_tools=request.config.web_tools,
-                        event_callback=request.trajectory.append,
-                        aux_callback=request.trajectory.aux if request.trajectory.builds_atif else None,
-                        workspace=str(WORKSPACE_DIR),
-                        max_turns=request.config.max_turns,
-                    )
-            except Exception:
-                logger.exception("Prime Agent invocation failed")
-                return TaskResult.failure(
-                    "prime_agent_invocation_error", "Prime Agent invocation failed", error_type="infra_error"
-                )
-            await self._capture_changelog()
+                            "prime_agent_invocation_error", "Prime Agent invocation failed", error_type="infra_error"
+                        )
+                    await self._capture_changelog()
+        except TimeoutError:
+            if not waiting.expired():
+                raise
+            return not_started
 
         session_id = result.session_id or session_id
         parts = [TextPart(text=result.response or result.error or "")]

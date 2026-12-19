@@ -2,10 +2,12 @@
 resumes it; a turn's settings, failure, usage and structured output reach the task; the card offers what Muse Code's
 does, and its agent-config takes a selection of the CLI's bundled skills and a Claude Code web-tools selection as
 web_tools off; skills go where the CLI looks; a snapshot carries a context's agent dir, its subagents' sessions
-included, to another context, which resumes the session it held; and turns wait for memory rather than run out of it."""
+included, to another context, which resumes the session it held; turns wait for memory rather than run out of it;
+and a turn still waiting for a slot when its time runs out fails rather than wait on."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tarfile
 from pathlib import Path
@@ -110,6 +112,23 @@ async def test_an_invocation_that_raises_fails_the_task_as_infra(prime_agent, mo
         task = await prime_agent.send(client, "go", "ctx-1")
 
     assert task["status"]["state"] == "failed" and "boom" not in json.dumps(task)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_still_waiting_for_a_slot_when_its_time_runs_out_fails_rather_than_wait_on(prime_agent, runs):
+    calls, _ = runs
+    agent = prime_agent.agent
+    agent._turn_slots = asyncio.Semaphore(1)
+    await agent._turn_slots.acquire()  # another context's long turn holds the only slot
+    try:
+        async with prime_agent.client() as client:
+            await client.post("/ext/agent-config", json={"timeout_seconds": 1})
+            task = await asyncio.wait_for(prime_agent.send(client, "go", "ctx-1"), 10)
+    finally:
+        agent._turn_slots.release()
+
+    state, text, _ = prime_agent.terminal(task)
+    assert state == "failed" and "ran out before Prime Agent could start" in text and calls == []
 
 
 @pytest.mark.asyncio

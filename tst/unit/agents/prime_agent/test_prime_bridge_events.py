@@ -39,6 +39,16 @@ def test_a_run_answers_with_its_last_response_and_counts_its_calls_and_responses
     assert result.trajectory == seen and seen[0]["type"] == "session" and seen[-1]["type"] == "agent_end"
 
 
+def test_a_call_id_a_later_response_reuses_is_counted_again():
+    """vLLM numbers each response's calls from zero (``functions.python_repl:0``)."""
+    call = "functions.python_repl:0"
+    parser = _parse(*r.run_events(SESSION, "go", r.assistant(r.tool_call(call, "print(1)")), r.result(call, r.text("1")),
+                                  r.assistant(r.tool_call(call, "print(2)")), r.result(call, r.text("2")),
+                                  r.assistant(r.text("Done"))))
+
+    assert (parser.result(b"", 0).tool_call_count, parser.tools_running()) == (2, False)
+
+
 def test_a_response_with_text_and_calls_answers_when_nothing_follows_it():
     parser = _parse(*r.run_events(SESSION, "go", r.assistant(r.text("Partial."), r.tool_call("call_0", "x")),
                                   r.result("call_0", r.text("ok"))))

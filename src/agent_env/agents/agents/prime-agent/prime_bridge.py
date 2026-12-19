@@ -1061,12 +1061,17 @@ class EventParser:
     first, then the root loop's agent events; a subagent's never reach stdout. The answer is the run's last assistant
     message with text, or without tool calls, as the CLI's headless runs choose it
     (crates/pa-core/src/session_engine/headless.rs), which is an error when it ended in one. Tool calls are the root
-    loop's ``tool_execution_*`` events, counted once each and running from their start to their end, and model
+    loop's ``tool_execution_*`` events, each start counted (vLLM numbers each response's calls from zero, so an id
+    recurs across responses) and running from its start to its end, and model
     responses its assistant ``message_end`` events. Every event but the streaming ones is kept as the trajectory and
     handed to ``event_callback`` as it is parsed: a ``message_update`` repeats the whole partial message at each delta
     and a ``tool_execution_update`` the partial output, both kept whole by the ``_end`` event that follows, so keeping
     them would grow a long turn's trajectory with the square of its output. A compaction counts as running, as a tool
     call does, from its ``compaction_start`` to its ``compaction_end``: it prints nothing while its summary is written."""
+
+    # A failed run's error is the end of its stderr, up to this many characters; the log line carries a shorter cut.
+    STDERR_ERROR_CHARS = 600
+    LOGGED_ERROR_CHARS = 500
 
     def __init__(self, event_callback: Callable[[dict], None] | None = None, *,
                  on_session: Callable[[str], None] | None = None, max_turns: int | None = None) -> None:
@@ -1078,7 +1083,7 @@ class EventParser:
         self.assistant: list[dict] = []
         self._running: set[str] = set()
         self._compacting = False
-        self.tool_calls: set[str] = set()
+        self.tool_calls = 0
 
     def tools_running(self) -> bool:
         return bool(self._running) or self._compacting
@@ -1112,7 +1117,7 @@ class EventParser:
         elif kind == "message_end" and message.get("role") == "assistant":
             self.assistant.append(message)
         elif kind == "tool_execution_start" and isinstance(record.get("toolCallId"), str):
-            self.tool_calls.add(record["toolCallId"])
+            self.tool_calls += 1
             self._running.add(record["toolCallId"])
         elif kind == "tool_execution_end":
             self._running.discard(record.get("toolCallId"))
@@ -1146,12 +1151,12 @@ class EventParser:
             error = failure
         elif answer is None or returncode not in (0, None):
             tail = " | ".join(line.strip() for line in stderr.decode(errors="replace").splitlines() if line.strip())
-            error = tail[-600:] or f"prime-agent exited with code {returncode} without an answer"
+            error = tail[-self.STDERR_ERROR_CHARS:] or f"prime-agent exited with code {returncode} without an answer"
         if error:
-            logger.error(f"prime-agent failed: {_redact(error)[:500]}")
+            logger.error(f"prime-agent failed: {_redact(error)[:self.LOGGED_ERROR_CHARS]}")
         return PrimeResult(
             response=_text(answer).strip() if answer is not None else "",
-            tool_call_count=len(self.tool_calls),
+            tool_call_count=self.tool_calls,
             session_id=self.session_id,
             trajectory=self.trajectory,
             error=error,
