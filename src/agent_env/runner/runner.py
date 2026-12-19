@@ -21,6 +21,7 @@ class RunStatus(StrEnum):
 
     QUEUED = "QUEUED"
     RUNNING = "RUNNING"
+    WAITING = "WAITING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     CANCELED = "CANCELED"
@@ -56,6 +57,13 @@ class RunRecord:
     error: Optional[str] = None
     overrides: dict[str, Any] = field(default_factory=dict)
     owner: Optional[dict[str, Any]] = None
+    waiting: Optional[dict[str, Any]] = None
+    decisions: dict[str, Any] = field(default_factory=dict)
+    resumed_at_utc: Optional[str] = None
+
+    @property
+    def wait_info(self) -> Optional[dict[str, Any]]:
+        return self.waiting
 
     def to_dict(self) -> dict:
         return {
@@ -71,6 +79,9 @@ class RunRecord:
             "error": self.error,
             "overrides": self.overrides,
             "owner": self.owner,
+            "waiting": self.waiting,
+            "decisions": self.decisions,
+            "resumed_at_utc": self.resumed_at_utc,
         }
 
     @classmethod
@@ -88,6 +99,9 @@ class RunRecord:
             error=data.get("error"),
             overrides=data.get("overrides") or {},
             owner=data.get("owner"),
+            waiting=data.get("waiting", data.get("wait_info")),
+            decisions=data.get("decisions") or {},
+            resumed_at_utc=data.get("resumed_at_utc"),
         )
 
 
@@ -106,6 +120,11 @@ class Runner(ABC):
     type: str = "runner"
     runs_outlive_submitter: ClassVar[bool] = False
     retries_infra: ClassVar[bool] = False
+    saves_waiting_runs: ClassVar[bool] = False
+
+    async def continue_run(self, run_id: str) -> bool:
+        """Start another pass of a saved run. A runner that polls in process has nothing to start."""
+        return False
 
     @classmethod
     def from_config(cls, **config) -> Runner:

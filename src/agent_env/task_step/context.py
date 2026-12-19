@@ -18,6 +18,8 @@ from agent_env.providers.sandbox_providers.local_docker.provider import LocalSan
 from agent_env.providers.sandbox_providers.sandbox_provider import reachable_url
 
 HEARTBEAT_KEY = "_heartbeat_fn"
+REVIEW_DECISIONS_KEY = "review_decisions"
+SUSPEND_ON_WAIT_KEY = "_suspend_on_wait"
 # The attempt epoch the step running in this task was dispatched under, which ``Task.run`` sets for it; None for a
 # step run outside it.
 ATTEMPT_EPOCH: ContextVar[int | None] = ContextVar("agentenv_attempt_epoch", default=None)
@@ -79,7 +81,7 @@ class AgentTurnInfraError(RuntimeError):
 
 _REDACTED_KEYS = {
     "litellm_api_key", "judge_litellm_api_key", "usersim_api_key", "remote_tokens", "cf_access_client_secret",
-    "model_headers", HEARTBEAT_KEY,
+    "model_headers", HEARTBEAT_KEY, SUSPEND_ON_WAIT_KEY,
 }
 
 

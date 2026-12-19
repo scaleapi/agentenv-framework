@@ -62,6 +62,10 @@ USED = (
     "agent_env.runner.store.ensure_indexes", "agent_env.runner.store.insert_run", "agent_env.runner.store.get_run",
     "agent_env.runner.store.list_runs", "agent_env.runner.store.count_runs", "agent_env.runner.store.active_runs",
     "agent_env.runner.store.set_running", "agent_env.runner.store.mark_terminal",
+    "agent_env.runner.store.set_waiting", "agent_env.runner.store.resume", "agent_env.runner.store.end_waiting",
+    "agent_env.runner.store.waiting_runs", "agent_env.runner.execution.execute_run",
+    "agent_env.runner.execution.cancel_waiting_run", "agent_env.runner.execution.RunExecutionResult",
+    "agent_env.task_step.context.SUSPEND_ON_WAIT_KEY", "agent_env.task_step.suspend.StepSuspended",
     # What a service that shows an eval's results builds, stores, checks and prints the stats block with.
     "agent_env.eval.stats_block.block.stats_block", "agent_env.eval.stats_block.block.StatsBlock",
     "agent_env.eval.stats_block.block.StatsOptions", "agent_env.eval.stats_block.block.is_current",

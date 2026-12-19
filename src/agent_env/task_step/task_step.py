@@ -179,6 +179,12 @@ class TaskStep(ABC):
         fine. Task lint reports them as warnings, as it reports ``config_problems`` as errors."""
         return []
 
+    def skip_refusal(self, instance_id: Optional[str]) -> Optional[str]:
+        """Why a run of ``instance_id`` (None for a new one) must not start past this step (``Task.run``'s
+        ``start_step``), as a review whose decision no record outside the run holds; None when it may, as by
+        default. Read from stores, never from a context a caller supplies."""
+        return None
+
     def default_retry_config(self, ancestors: list["TaskStep"]) -> Optional["RetryConfig"]:
         """The retry a step of this type takes when its task gives it none (``ancestors``: the steps it depends on,
         directly or not, in task order); None for no retry. A task's own ``retry_config`` always wins."""

@@ -142,24 +142,38 @@ def _run_metadata(body: "RunRequest") -> dict:
     return metadata
 
 
-def _resolve_task_version(task_id: str, version: Optional[int]) -> int:
-    """The concrete version to run; 404 if the task (at ``version``, else latest) is absent."""
+def _resolve_task(task_id: str, version: Optional[int]) -> Task:
+    """The task version to run; 404 if the task (at ``version``, else latest) is absent."""
     task = Task.get(task_id, version)
     if task is None:
         label = f"v{version}" if version is not None else "latest"
         raise HTTPException(status_code=404, detail=f"Task {task_id} {label} not found")
-    return task.version
+    return task
+
+
+def _refuse_skipping(task: Task, metadata: dict) -> None:
+    """409 for a new run that would start past a step that refuses to be skipped (``TaskStep.skip_refusal``), as a
+    review whose decision no store holds, before any run is created."""
+    start_step = metadata.get("start_step")
+    if not start_step:
+        return
+    for step in task.steps[:start_step]:
+        if (refusal := step.skip_refusal(None)) is not None:
+            raise HTTPException(status_code=409,
+                                detail=f"start_step={start_step} would skip step {step.id!r}: {refusal}")
 
 
 @router.post("/{task_id}/run", response_model=RunResponse)
 async def start_run(task_id: EntityId, body: RunRequest | None = None) -> RunResponse:
     body = body or RunRequest()
-    version = _resolve_task_version(task_id, body.version)
+    task = _resolve_task(task_id, body.version)
+    metadata = _run_metadata(body)
+    _refuse_skipping(task, metadata)
     handle = await get_runner().submit(
-        task_id, version,
+        task_id, task.version,
         agent_model=body.agent_model,
         agent_artifact_id=body.agent_artifact_id,
-        metadata=_run_metadata(body),
+        metadata=metadata,
     )
     return RunResponse(workflow_id=handle.run_id, instance_id=handle.instance_id, status=RunStatus.QUEUED)
 
@@ -197,7 +211,8 @@ async def start_runs(task_id: EntityId, body: StartRunsRequest | None = None) ->
     """Start a group of runs, returning their handles immediately. ``seeds`` wins over
     ``count`` when both are given (one run per seed)."""
     body = body or StartRunsRequest()
-    version = _resolve_task_version(task_id, body.version)  # 404 the whole group if the task is absent
+    task = _resolve_task(task_id, body.version)  # 404 the whole group if the task is absent
+    version = task.version
     requested = len(body.seeds) if body.seeds is not None else max(body.count or 1, 1)
     if requested > MAX_RUNS_PER_REQUEST:
         raise HTTPException(status_code=422,
@@ -205,6 +220,7 @@ async def start_runs(task_id: EntityId, body: StartRunsRequest | None = None) ->
     seeds = body.seeds if body.seeds is not None else [None] * requested
     run_group_id = f"rg-{uuid.uuid4().hex}"
     base_metadata = _run_metadata(body)
+    _refuse_skipping(task, base_metadata)
 
     runs: list[RunInfo] = []
     for index, seed in enumerate(seeds):
@@ -410,12 +426,14 @@ def _instances_for_group(run_group_id: str, task_id: str) -> tuple[list[dict], d
 
 # Run-group funnel buckets keyed by RunStatus, so the tally tracks the enum — adding a
 # status is a deliberate edit here, not a silent fall-through. CANCELED folds into
-# "failed"; QUEUED is "provisioning" (accepted, not yet picked up by a worker).
+# "failed"; QUEUED is "provisioning" (accepted, not yet picked up by a worker); WAITING is
+# "waiting" (saved while a step waits for an outside decision, no worker on it).
 _FUNNEL_BUCKET: dict[RunStatus, str] = {
     RunStatus.COMPLETED: "completed",
     RunStatus.FAILED: "failed",
     RunStatus.CANCELED: "failed",
     RunStatus.RUNNING: "running",
+    RunStatus.WAITING: "waiting",
     RunStatus.QUEUED: "provisioning",
 }
 
@@ -433,8 +451,8 @@ def _group_status(task_id: str, run_group_id: str) -> dict:
 
 
 def _funnel_counts(instances: list[dict]) -> dict[str, int]:
-    """Tally current run statuses into the UI's four funnel buckets."""
-    tally = {"completed": 0, "failed": 0, "running": 0, "provisioning": 0}
+    """Tally current run statuses into the UI's funnel buckets."""
+    tally = dict.fromkeys(_FUNNEL_BUCKET.values(), 0)
     for inst in instances:
         try:
             run_status: Optional[RunStatus] = RunStatus(str(inst["status"]).upper())
@@ -487,13 +505,7 @@ def list_run_groups(
             "task_version": group["task_version"],
             "earliest_created_at_utc": group["created_at_utc"],
             "total": len(instances),
-            "counts": {
-                "completed": tally["completed"],
-                "failed": tally["failed"],
-                "running": tally["running"],
-                "provisioning": tally["provisioning"],
-                "waiting": 0,
-            },
+            "counts": tally,
             "step_counts": step_counts,
             "instances": instances,
         })

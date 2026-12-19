@@ -80,6 +80,10 @@ params = { temperature = 0.2 }
 [conversations]
 default_human_a2a_url = "https://example.invalid/a2a"
 
+[conversations.default_human_a2a_headers]
+Authorization = "secret:human_a2a_authorization"
+X-Any-Header = "anything"
+
 [agents]
 default_a2a_agent_id = "an-agent"
 
@@ -175,7 +179,7 @@ def test_a_key_beside_a_seams_impl_says_where_the_class_settings_go(tmp_path, mo
 def test_a_key_with_no_near_name_lists_what_its_table_takes(tmp_path, monkeypatch):
     assert _warnings(tmp_path, monkeypatch, '[conversations]\nurl = "https://x"\n') == [
         "[conversations] has a key named 'url', which agent-env does not read: [conversations] "
-        "takes 'default_human_a2a_url'."
+        "takes 'default_human_a2a_url' and 'default_human_a2a_headers'."
     ]
 
 

@@ -1,6 +1,9 @@
 """Run a Python script in a deployed sandbox and store its JSON result.
 
-The script defines ``run(input) -> JSON``, where ``input = {"args", "results"}``.
+The script defines ``run(input) -> JSON``, where ``input = {"args", "results"}``: ``results`` are the earlier
+scripts' results by ``result_id``. In a run whose reviews recorded decisions it also gets ``input["reviews"]``, those
+decisions by step id (``context.metadata["review_decisions"]``: each one's ``verdict``, ``comment``, form ``values``
+and ``edits``).
 The result is stored at ``context.metadata["script_results"][result_id]``.
 A script run for an env also gets ``input["env"] = {"id", "url", "mcp_url", "headers"}``: the env's
 address, where its card is at ``/.well-known/agent-env.json``, and its MCP endpoint, as the script
@@ -42,7 +45,7 @@ from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniv
 from agent_env.env.env import DeployedSandboxEnv, require_sandbox
 from agent_env.env.envs.computer.utils import inside
 from agent_env.providers.sandbox_providers.sandbox import into_container
-from agent_env.task_step.context import StepContextError, TaskStepContext
+from agent_env.task_step.context import REVIEW_DECISIONS_KEY, StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 
@@ -313,11 +316,14 @@ class RunCodeTaskStep(TaskStep):
         return (script_file, files)
 
     def _build_input(self, context: TaskStepContext, target: _ExecTarget) -> dict:
-        """Build the {args, results} input passed to the script, and its env's endpoints on an env's host."""
+        """Build the {args, results} input passed to the script, the run's review decisions when it has any, and its
+        env's endpoints on an env's host."""
         script_input = {
             "args": self.args,
             "results": context.metadata.get("script_results", {}),
         }
+        if decisions := context.metadata.get(REVIEW_DECISIONS_KEY):
+            script_input["reviews"] = decisions
         if self.env_id is not None:
             script_input["env"] = target.endpoints(self._deployed_env(context))
         return script_input

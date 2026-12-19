@@ -572,6 +572,18 @@ orchestrators call it the same way. What callers rely on:
   field is in a row or in `NOT_COMPARED`, and what a row can't compare it says why (`Comparison.not_compared`).
   `agent-env task diff` lists them, exiting 0 when the two ran the same thing, 1 on hard drift and 2 when they can't be
   compared.
+- A runner that saves waiting runs sets `saves_waiting_runs` and calls `execute_run` in
+  `runner/execution.py` with `suspend_on_wait=True`. A review raises `StepSuspended`. The task lets
+  siblings finish and saves the context and step journal. The runner tears down the sandboxes before
+  publishing `WAITING`. A worker that continues the run calls `execute_run` again on the same record.
+  Only one worker can claim it. The review keeps its deadline and the task skips completed branches.
+  `cancel_waiting_run` closes any pending reviews. The local runner polls in the same process.
+- The review store checks verdicts and form values and saves edits in a new file universe. A later
+  step reads `review_decisions` from the context. Only a stored decision can let a task start past a
+  review. The explorer resolves the caller through `[explorer.identity]`. Requests to the configured
+  human endpoint use `[conversations.default_human_a2a_headers]`.
+- A file universe may name a view. The explorer and `view/schema.py` share the primitive definitions
+  for `agentenv-view/v1`. Keep the two tables in sync when adding a primitive.
 - A runner that must hear from a long step puts a zero-argument callable at
   `context.metadata[HEARTBEAT_KEY]` (`task_step/context.py`); a step that blocks for long calls
   `context.heartbeat()`, a no-op without one. The key is in `_REDACTED_KEYS`, so it is never persisted.
@@ -621,8 +633,8 @@ orchestrators call it the same way. What callers rely on:
 - The suite is backend-agnostic: a test about one particular backend lives with that backend, not
   here. A custom store must pass `tst/store/{conformance,object_conformance,image_conformance,secret_conformance}.py`
   (a document store `tst/store/eval_instance_conformance.py` too),
-  the same kits the built-ins pass, and a custom `[runner]` must pass `tst/runner/conformance.py`, which
-  `LocalRunner` passes.
+  the same kits the built-ins pass, and a custom `[runner]` must pass `tst/runner/conformance.py` and
+  `tst/runner/waiting_conformance.py`. The local runner passes both.
 - Shared helpers live in `tst/util/` (`config.py` installs a config document, `a2a_test_agent.py` builds
   the echo A2A agent, `capabilities.py`, `image_cache.py`); fixtures and mock services in `tst/data/`.
   Nothing test-only ships under `src/`.

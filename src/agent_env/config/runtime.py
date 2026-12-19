@@ -42,6 +42,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
+from urllib.parse import unquote, urlsplit
 
 from agent_env.config import loader as config_loader
 from agent_env.config import model as model_config
@@ -82,6 +83,8 @@ def _default_sandbox_mode() -> str:
 
 _HUMAN_A2A_CONFIG_SECTION = "conversations"
 _HUMAN_A2A_CONFIG_KEY = "default_human_a2a_url"
+_HUMAN_A2A_HEADERS_KEY = "default_human_a2a_headers"
+_HTTP_DEFAULT_PORTS = {"http": 80, "https": 443}
 _AGENTS_CONFIG_SECTION = "agents"
 _AGENTS_CONFIG_KEY = "default_a2a_agent_id"
 _DEFAULT_A2A_AGENT_ID = "@local/agentenv-framework/agents/claude-code"  # the agents bundle's Claude Code
@@ -96,6 +99,29 @@ def _validated_human_a2a_url(value: object, source: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{source} must be a non-empty string URL, got {value!r}")
     return value
+
+
+def _within_endpoint(url: str, endpoint: str) -> bool:
+    """Whether ``url`` is ``endpoint`` or below it: the same scheme, host and port, the case of scheme and host and a
+    default port aside, and a path that is ``endpoint``'s or continues it past a ``/``, both read as a server decodes
+    them. A path with a ``.`` or ``..`` segment is within nothing, since whoever resolves it may land elsewhere."""
+    origins, paths = [], []
+    for each in (url, endpoint):
+        try:
+            parts = urlsplit(each.strip())
+            port = parts.port
+        except ValueError:
+            return False
+        scheme = parts.scheme.lower()
+        if scheme not in _HTTP_DEFAULT_PORTS or not parts.hostname:
+            return False
+        segments = [s for s in unquote(parts.path).replace("\\", "/").split("/") if s]
+        if any(s in (".", "..") for s in segments):
+            return False
+        origins.append((scheme, parts.hostname, port or _HTTP_DEFAULT_PORTS[scheme]))
+        paths.append(segments)
+    (origin, endpoint_origin), (path, endpoint_path) = origins, paths
+    return origin == endpoint_origin and path[:len(endpoint_path)] == endpoint_path
 
 
 def _validated_a2a_agent_id(value: object, source: str) -> str:
@@ -168,6 +194,8 @@ RESOLVED_KEYS: tuple[ResolvedKey, ...] = (
     ResolvedKey(("model", "base_url"), env_var=model_config.ENV_BASE_URL),
     ResolvedKey(("conversations", "default_human_a2a_url"),
                 env_var="AGENT_ENV_HUMAN_A2A_URL", field="default_human_a2a_url"),
+    # The file alone: a credential is chosen in config.toml, as an env:/secret: reference, never in code.
+    ResolvedKey(("conversations", "default_human_a2a_headers")),
     ResolvedKey(("agents", "default_a2a_agent_id"), field="default_a2a_agent_id",
                 default=_DEFAULT_A2A_AGENT_ID, default_label="built-in default in config.runtime"),
     *(ResolvedKey((_ENVS_CONFIG_SECTION, name), field=name, default=env_id,
@@ -446,6 +474,37 @@ class Config:
             resolved = config_loader.interpolate(layer.raw, secret_resolver=self._resolve_secret)
             return _validated_human_a2a_url(resolved, key.file_label)
         raise ConfigError(f"No human-A2A URL configured: set [{_HUMAN_A2A_CONFIG_SECTION}] {_HUMAN_A2A_CONFIG_KEY} or AGENT_ENV_HUMAN_A2A_URL")
+
+    def get_human_a2a_headers(self, url: Optional[str]) -> dict[str, str]:
+        """The headers the framework sends with its own request to the A2A peer at ``url``:
+        ``[conversations.default_human_a2a_headers]``, resolved, when ``url`` is the human endpoint
+        ``get_default_human_a2a_url`` names or below it (``_within_endpoint``); none for any other URL, since a header
+        may carry a credential, such as the one an endpoint's identity resolver needs.
+
+        Read and resolved on every call and never kept, so a ``secret:`` reference reads the secret store as each
+        request is made and a value the store rotates is never sent stale. Unconfigured, it resolves no URL. A table
+        that is malformed or won't resolve fails only a request to the endpoint, naming the key, never a value.
+        """
+        key = _KEY_BY_NAME[f"{_HUMAN_A2A_CONFIG_SECTION}.{_HUMAN_A2A_HEADERS_KEY}"]
+        layer = next(iter(self.key_candidates(key)), None)
+        if layer is None or not isinstance(url, str) or not url:
+            return {}
+        try:
+            endpoint = self.get_default_human_a2a_url()
+        except ConfigError:
+            return {}  # no endpoint to scope them to, so they go nowhere
+        if not _within_endpoint(url, endpoint):
+            return {}
+        if layer.error is not None:
+            raise ConfigError(layer.error)
+        self.section(_HUMAN_A2A_CONFIG_SECTION)
+        headers = layer.raw
+        if not isinstance(headers, dict) or not all(isinstance(value, str) for value in headers.values()):
+            raise ConfigError(f"{key.file_label} maps header names to strings (an env:/secret: reference is fine)")
+        resolved = config_loader.interpolate(dict(headers), secret_resolver=self._resolve_secret)
+        for name, value in resolved.items():
+            model_config.check_header(name, value, key.file_label)
+        return resolved
 
     def get_trajectory_formats(self) -> tuple[str, ...]:
         """The trajectory formats beside native a run prescribes to each agent whose trajectory it reads:

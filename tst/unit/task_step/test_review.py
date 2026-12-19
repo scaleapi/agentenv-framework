@@ -8,9 +8,10 @@ from unittest.mock import patch
 
 import pytest
 
-from agent_env.task_step.review_store import ABORT, AWAITING, CONTINUE, ReviewStore
+from agent_env.task_step.review_store import ABORT, AWAITING, CONTINUE, ReviewStore, get_review_store
 from agent_env.config import set_document_store
 from agent_env.task_step.context import HEARTBEAT_KEY, TaskStepContext
+from agent_env.task_step.suspend import StepSuspended
 from agent_env.task_step.task_steps.review import (
     ReviewAbortedError,
     ReviewTaskStep,
@@ -24,7 +25,7 @@ class FakeStore:
         self._states = list(states)
         self.awaiting_calls = []
 
-    def put_awaiting(self, instance_id, step_id, *, label=None, upstream=None):
+    def put_awaiting(self, instance_id, step_id, *, label=None, upstream=None, **fields):
         self.awaiting_calls.append(
             {"instance_id": instance_id, "step_id": step_id, "label": label, "upstream": upstream}
         )
@@ -171,3 +172,41 @@ def test_put_awaiting_stamps_future_datetime_expiry_for_ttl():
     expires_at = captured["expires_at"]
     assert isinstance(expires_at, datetime)
     assert expires_at > datetime.now(timezone.utc)
+
+@pytest.mark.asyncio
+async def test_suspension_registers_the_review_packet_and_applies_the_saved_decision(local_stores):
+    fields = dict(instructions="Check the output", form_schema={"type": "object"}, view="form",
+                  assigned_reviewers=["r1"], assigned_groups=["editors"], verdicts=["approve", "revise"])
+    step = ReviewTaskStep.from_dict(_step(label="Check", **fields).to_dict())
+    ctx = _ctx([SimpleNamespace(step_id="prior", structured_output=None, response="x" * 5000)])
+    ctx.metadata.update(_suspend_on_wait=True)
+    with pytest.raises(StepSuspended) as paused:
+        await step.execute(ctx)
+    store = get_review_store()
+    doc = store.get("inst-1", "cp1")
+    assert fields.items() <= doc.items()
+    assert paused.value.to_dict() == {
+        "step_id": "cp1", "kind": "review", "wait_id": "inst-1:cp1", "label": "Check",
+        "summary": {"step_id": "prior", "response": "x" * 4000},
+        "deadline": doc["deadline"], "since": doc["awaiting_at"], "timeout_seconds": 5,
+        "assigned_reviewers": ["r1"], "assigned_groups": ["editors"], "verdicts": ["approve", "revise"],
+        "view": "form", "review_url": "/reviews/inst-1/cp1",
+    }
+    details = dict(decided_by="r1", via="web", decision_id="request", values={"score": 2}, comment="Use this version")
+    decided = store.record_decision("inst-1", "cp1", "revise", **details)
+    assert await step.execute(ctx) is ctx
+    assert ctx.metadata["review_decisions"]["cp1"] == {
+        "decision": "continue", "verdict": "revise", "decided_at": decided.record["decided_at"], **details,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["abort", "reject"])
+async def test_saved_halt_records_the_reason_and_aborts_immediately(local_stores, decision):
+    store = get_review_store()
+    store.put_awaiting("inst-1", "cp1")
+    store.record_decision("inst-1", "cp1", decision, comment="Incomplete")
+    ctx = _ctx()
+    with pytest.raises(ReviewAbortedError):
+        await _step(timeout_seconds=0).execute(ctx)
+    assert ctx.metadata["review_decisions"]["cp1"]["comment"] == "Incomplete"

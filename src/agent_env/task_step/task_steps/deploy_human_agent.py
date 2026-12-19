@@ -10,6 +10,7 @@ from typing import ClassVar, Optional
 
 import httpx
 
+from agent_env.a2a_agent.protocol import request_options
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
@@ -82,10 +83,13 @@ class DeployHumanAgentTaskStep(TaskStep):
         return context
 
     async def _resolve_card(self, url: str) -> dict:
-        """Best-effort card fetch — a human endpoint may not serve one, and a peer needs no card, so fall back to a synthesized card."""
+        """Best-effort card fetch — a human endpoint may not serve one, and a peer needs no card, so fall back to a synthesized card.
+        The fetch carries the configured human endpoint's headers when ``url`` is that endpoint (``request_options``); a
+        broken ``[conversations.default_human_a2a_headers]`` fails the step rather than synthesizing a card."""
+        options = request_options(url)
         try:
             async with httpx.AsyncClient() as client:
-                resp = await client.get(f"{url}/.well-known/agent.json", timeout=_CARD_FETCH_TIMEOUT_SECONDS)
+                resp = await client.get(f"{url}/.well-known/agent.json", timeout=_CARD_FETCH_TIMEOUT_SECONDS, **options)
             if resp.status_code == 200:
                 return resp.json()
             logger.warning(f"Human agent card at {url} returned {resp.status_code}; using a synthesized card")

@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import TYPE_CHECKING, Callable, Optional, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Optional, Self, TypeVar
 
 from agent_env.store.base import NotFoundError
 from agent_env.config import get_config
@@ -218,6 +218,12 @@ class TaskInstance:
     # An entry per attempt a process started, by attempt_epoch: the code that ran it and what it was asked and read.
     runtimes: list[RunRuntime] = field(default_factory=list)
     run_locks: list[RunLock] = field(default_factory=list)
+    waiting_step_id: str | None = None
+    wait_info: dict[str, Any] | None = None
+
+    @property
+    def waiting(self) -> dict[str, Any] | None:
+        return self.wait_info
 
     @classmethod
     def from_dict(cls, data: dict) -> TaskInstance:
@@ -244,6 +250,8 @@ class TaskInstance:
             result=data.get(RESULT_KEY) or [],
             runtimes=_readable(data, RUNTIMES_KEY, RunRuntime),
             run_locks=_readable(data, RUN_LOCKS_KEY, RunLock),
+            waiting_step_id=data.get("waiting_step_id"),
+            wait_info=data.get("wait_info", data.get("waiting")),
         )
 
 
@@ -298,6 +306,8 @@ def _fresh_run_state(start_step: int, completed_step_docs: list[dict]) -> dict:
         "error": None,
         "completed_at_utc": None,
         "current_step": start_step,
+        "waiting_step_id": None,
+        "wait_info": None,
         # Present from birth: undo reads this as the authoritative record, so *absent* has to
         # mean "predates the journal", not "no re-records yet".
         _RERECORDED: [],
@@ -889,6 +899,35 @@ class TaskInstanceStore:
             logger.warning("%s", error)
             raise error
 
+    def record_waiting_sync(
+        self, instance_id: str, waiting: dict[str, Any], context: TaskStepContext, attempt_epoch: int,
+    ) -> bool:
+        """Checkpoint the entire context after the last in-flight sibling has finished."""
+        safe = context.to_safe_dict()
+        usage = entries_of(context.metadata.get(STEP_USAGE_KEY))
+        updated = compare_and_swap(
+            self._doc_store, TASK_INSTANCES_COLLECTION,
+            Filter.of(instance_id=instance_id, status="running", attempt_epoch=attempt_epoch),
+            lambda doc: UpdateSpec(set={
+                "status": "waiting", "waiting_step_id": waiting["step_id"], "wait_info": waiting,
+                "context": safe, **ledger_fields(doc, usage),
+            }),
+            counter_field=_REV,
+        )
+        return updated is not None
+
+    def resume_paused_instance(self, instance_id: str) -> TaskInstance:
+        """Claim the waiting instance without retiring its step journal or resetting its progress."""
+        updated = compare_and_swap(
+            self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id, status="waiting"),
+            lambda doc: UpdateSpec(set={"status": "running"}, unset={"waiting_step_id", "wait_info"},
+                                   inc={"attempt_epoch": 1}),
+            counter_field=_REV,
+        )
+        if updated is None:
+            raise RuntimeError(f"Instance {instance_id!r} is not waiting")
+        return TaskInstance.from_dict(updated)
+
     def record_task_failure_sync(
         self,
         instance_id: str,
@@ -923,7 +962,8 @@ class TaskInstanceStore:
         either way. ``result``, the run's cancelled result, is set in the same write unless a later attempt owns the
         instance, a completed run's included, since a run cancelled as it ended is taken as cancelled."""
         self._end_write(instance_id, usage or [],
-                        lambda doc: {"status": "cancelled", "error": reason, "completed_at_utc": completed_at_utc},
+                        lambda doc: {"status": "cancelled", "error": reason, "completed_at_utc": completed_at_utc,
+                                     "waiting_step_id": None, "wait_info": None},
                         owns=lambda doc: _owns(doc, attempt_epoch),
                         also=None if result is None else lambda doc: (
                             {RESULT_KEY: result} if _owns_attempt(doc, attempt_epoch) else {}))
@@ -1242,6 +1282,19 @@ async def undo_steps(
     except Exception:
         logger.error("Failed to undo steps %s for instance_id=%s", sorted(step_ids), instance_id, exc_info=True)
         return None
+
+
+async def record_task_waiting(
+    instance_id: str, step_id: str, context: TaskStepContext, wait_info: dict[str, Any], attempt_epoch: int,
+) -> None:
+    if not await asyncio.to_thread(
+        get_task_instance_store().record_waiting_sync, instance_id, wait_info, context, attempt_epoch,
+    ):
+        raise SupersededAttemptError(instance_id, step_id, f"attempt {attempt_epoch} is no longer running")
+
+
+def resume_paused_instance(instance_id: str) -> TaskInstance:
+    return get_task_instance_store().resume_paused_instance(instance_id)
 
 
 _FAILURE_WRITE_MAX_ATTEMPTS = 3

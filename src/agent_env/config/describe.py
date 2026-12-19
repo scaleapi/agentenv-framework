@@ -289,7 +289,7 @@ _FILE_SECTIONS: tuple[FileSection, ...] = (
                 {"console_frame_ancestors": None}),
     FileSection("explorer", ("explorer",), "explorer.app",
                 {**dict.fromkeys(("port", "cors_origins", "allowed_hosts", "static_dir")),
-                 "plugins": {"impls": None}}),
+                 "plugins": {"impls": None}, "identity": _SEAM}),
 )
 
 _TOP_LEVEL_SECTIONS = ({s.toml_path[0] for s in _FILE_SECTIONS}

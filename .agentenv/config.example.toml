@@ -99,6 +99,15 @@ agent_default = "local"   # agents too
 # [model.headers]
 # "X-HF-Bill-To" = "my-org"   # bill an organization instead of the token's account
 
+# Where a run asks a person: the explorer's human A2A endpoint, or another that speaks A2A.
+# [conversations]
+# default_human_a2a_url = "https://explorer.example.com/api/v1/human"
+# The headers agent-env sends with its own requests to that endpoint and below it, and nowhere else: the credential the
+# endpoint's identity resolver needs. Each value is read for each request; a secret holds the whole value, such as
+# "Bearer <token>". An agent's peer tool is never given them.
+# [conversations.default_human_a2a_headers]
+# Authorization = "secret:human_a2a_authorization"
+
 [runner]
 impl = "agent_env.runner.local_runner:LocalRunner"
 

@@ -24,16 +24,23 @@ from agent_env.plugins import _registration
 from agent_env.plugins._requirements import unmet_problems
 from agent_env.store.document_store import UnknownDocumentTypeError
 from agent_env.store.routing import run_scope
+from agent_env.task_step import review_store
 from agent_env.task_step.preflight import pinned
+from agent_env.task_step.suspend import StepSuspended
+from agent_env.task_step.task_steps.review import (
+    ReviewAbortedError, ReviewGateBypassError, ReviewTaskStep, decision_metadata,
+)
 from agent_env.task.outcome import FailedStep
 from agent_env.task.result import record_cancelled_run, record_run_end
 from agent_env.task.run_lock import run_recorded, step_dispatched, step_ended
+from agent_env.task.store import find_task_instance
 from agent_env.task.teardown import TORN_DOWN_KEY, env_record_ids, tear_down_rolled_back
 from agent_env.task.usage.ledger import entries_of
 from agent_env.task.usage.running import running_usage
 from agent_env.task_step.context import (
     ATTEMPT_EPOCH,
     ENTITY_IDS_KEY,
+    REVIEW_DECISIONS_KEY,
     TaskStepContext,
     VerifierNotPassingError,
     regraft_redacted_keys,
@@ -178,6 +185,30 @@ def _dependency_ids(steps: list["TaskStep"]) -> dict[str, set[str]]:
         else:
             deps[step.id] = {d.task_step_id for d in step.depends_on}
     return deps
+
+
+def _verify_review_gates(
+    steps: list[TaskStep], active_ids: set[str], completed_ids: set[str], instance_id: str | None,
+) -> dict[str, dict]:
+    """Walk dependencies backwards. Only a stored decision can satisfy a skipped review."""
+    verified = {}
+    if not completed_ids:
+        return verified
+    needed = set(active_ids)
+    all_prior = False
+    for step in reversed(steps):
+        if not all_prior and step.id not in needed:
+            continue
+        if step.id in completed_ids and isinstance(step, ReviewTaskStep):
+            record = review_store.get_review_store().get(instance_id, step.id) if instance_id else None
+            if not record or record["state"] != review_store.CONTINUE:
+                raise ReviewGateBypassError(f"Cannot skip review '{step.id}' without a decision to proceed")
+            verified[step.id] = decision_metadata(record)
+        if step.depends_on is None:
+            all_prior = True
+        elif not all_prior:
+            needed.update(dep.task_step_id for dep in step.depends_on)
+    return verified
 
 
 def _ancestor_ids(step_id: str, deps: dict[str, set[str]]) -> set[str]:
@@ -347,7 +378,7 @@ class _SchedulerState:
     - `dependencies[step_id]`: steps `step_id` waits on; a retry's rearm recounts `pending` from it.
     - `dependents[step_id]`: steps released when `step_id` completes.
     - `pending[step_id]`: count of deps that still need to complete before `step_id` runs.
-    - `completed`: seeded with steps skipped by `start_step`.
+    - `completed`: steps skipped by position or already finished on the instance.
     - `ready`: steps whose deps are all satisfied and can launch immediately.
     - `epoch`: the attempt epoch steps dispatch under; registration and each rollback set it.
     """
@@ -358,6 +389,32 @@ class _SchedulerState:
     completed: set[str]
     ready: list["TaskStep"]
     epoch: int = 0
+    review_epochs: dict[str, int] = dataclasses.field(default_factory=dict)
+
+    def rearm(self) -> None:
+        """Recompute readiness in task order. A skipped step still waits for its ancestors."""
+        satisfied: set[str] = set()
+        self.ready.clear()
+        for step_id, deps in self.dependencies.items():
+            self.pending[step_id] = len(deps - satisfied)
+            if self.pending[step_id] == 0:
+                if step_id in self.completed:
+                    satisfied.add(step_id)
+                else:
+                    self.ready.append(self.step_by_id[step_id])
+
+    def complete(self, step_id: str) -> None:
+        """Release dependents through any skipped steps whose last dependency just finished."""
+        self.completed.add(step_id)
+        released = [step_id]
+        while released:
+            for dependent in self.dependents[released.pop()]:
+                self.pending[dependent] -= 1
+                if self.pending[dependent] == 0:
+                    if dependent in self.completed:
+                        released.append(dependent)
+                    else:
+                        self.ready.append(self.step_by_id[dependent])
 
 
 class UnknownStepTypeError(UnknownDocumentTypeError):
@@ -581,19 +638,26 @@ class Task:
         end_step: int | None = None,
         context: TaskStepContext | None = None,
         instance_id: str | None = None,
+        completed_step_ids: Optional[set[str]] = None,
     ) -> TaskStepContext:
-        """Run steps per their depends_on DAG. Per-step `fail_task_on_error`
+        """Run steps per their depends_on DAG. Skip the prefix before `start_step` and any
+        steps in `completed_step_ids` that finished on parallel branches. Per-step `fail_task_on_error`
         (default True) controls halt-on-failure; failures land in
         context.metadata['failed_steps']. The run is scoped to this task's id, so under namespace
         routing an ``@local`` task's records stay in the local stores, and an env, agent or artifact
         it reads at its latest is read at the version its ``user_overrides["pins"]`` name, if any.
         """
-        overrides = (context.metadata.get("user_overrides") or {}) if context else {}
-        with run_scope(self.id), run_env_ids(overrides), run_pins(overrides):
-            return await self._run(
-                on_step_start, on_step_complete, agent_model, agent_artifact_id,
-                start_step, end_step, context, instance_id,
-            )
+        with run_scope(self.id):
+            stored = find_task_instance(instance_id) if instance_id else None
+            paused = stored if stored and stored.status == "waiting" else None
+            if paused and context is None:
+                context = TaskStepContext.from_dict(paused.context or {})
+            overrides = (context.metadata.get("user_overrides") or {}) if context else {}
+            with run_env_ids(overrides), run_pins(overrides):
+                return await self._run(
+                    on_step_start, on_step_complete, agent_model, agent_artifact_id,
+                    start_step, end_step, context, instance_id, completed_step_ids, paused,
+                )
 
     async def _run(
         self,
@@ -605,15 +669,23 @@ class Task:
         end_step: int | None,
         context: TaskStepContext | None,
         instance_id: str | None,
+        completed_step_ids: Optional[set[str]] = None,
+        paused: TaskInstance | None = None,
     ) -> TaskStepContext:
         from .store import (
             EVAL_SLOT_KEY,
             TaskStepResult,
             TaskStepStatus,
             register_task_instance,
+            resume_paused_instance,
             seed_task_instance_context,
         )
 
+        if paused:
+            if (paused.task_id, paused.task_version) != (self.id, self.version):
+                raise ValueError(f"Waiting instance {instance_id!r} belongs to a different task or version")
+            # A waiting pass has no fatal failure. Its journal includes completed, tolerated failures.
+            completed_step_ids = {entry.step_id for entry in paused.completed_steps}
         if context is None:
             context = TaskStepContext()
         context.metadata.setdefault("run_group_id", uuid.uuid4().hex)
@@ -647,7 +719,14 @@ class Task:
             context.agent_model = agent_model
         if agent_artifact_id is not None:
             context.agent_artifact_id = agent_artifact_id
-        rerun = {step.id for step in steps[start_step:end_step]}
+        for step in steps[:start_step]:
+            refuses = getattr(step, "skip_refusal", None)
+            if refuses is not None and (reason := refuses(instance_id)) is not None:
+                raise ReviewGateBypassError(f"start_step={start_step} would skip step {step.id!r}: {reason}")
+        state = self._build_scheduler_state(steps, start_step, end_step, completed_step_ids)
+        rerun = set(state.step_by_id) - state.completed
+        if verified := _verify_review_gates(steps, rerun, state.completed, instance_id):
+            context.metadata.setdefault(REVIEW_DECISIONS_KEY, {}).update(verified)
         if context.metadata.get("failed_steps"):
             context.metadata["failed_steps"] = [
                 f for f in context.metadata["failed_steps"] if not (isinstance(f, dict) and f.get("step_id") in rerun)]
@@ -662,25 +741,23 @@ class Task:
         log_prefix = f"[{pass_at_k_execution_id}] " if pass_at_k_execution_id else ""
 
         total = len(steps)
-        completed_steps = [
-            TaskStepResult(step_id=step.id, status=TaskStepStatus.SUCCESS)
-            for step in steps[:start_step]
-        ]
-        instance = register_task_instance(
-            self.id,
-            self.version,
-            total,
-            start_step,
-            instance_id=instance_id,
-            completed_steps=completed_steps,
-            eval_slot=context.metadata.get(EVAL_SLOT_KEY),
-        )
+        if paused:
+            instance = resume_paused_instance(paused.instance_id)
+            state.review_epochs = dict((paused.wait_info or {}).get("review_epochs", {}))
+        else:
+            completed_steps = [
+                TaskStepResult(step_id=step.id, status=TaskStepStatus.SUCCESS)
+                for step in steps if step.id in state.completed
+            ]
+            instance = register_task_instance(
+                self.id, self.version, total, len(completed_steps), instance_id=instance_id,
+                completed_steps=completed_steps, eval_slot=context.metadata.get(EVAL_SLOT_KEY),
+            )
         instance_id = instance.instance_id if instance else None
         context.instance_id = instance_id
-        if instance_id:
+        if instance_id and not paused:
             seed_task_instance_context(instance_id, context, instance.attempt_epoch)
 
-        state = self._build_scheduler_state(steps, start_step, end_step)
         if instance:
             state.epoch = instance.attempt_epoch
         async with run_recorded(instance_id, self, steps, context, state.epoch):
@@ -726,10 +803,11 @@ class Task:
 
         implied = self._run_implied_retries(steps)
         index_of = {s.id: i for i, s in enumerate(steps)}
-        active_ids = set(state.step_by_id)
 
         in_flight: dict[str, asyncio.Task] = {}
         task_to_step_id: dict[asyncio.Task, str] = {}
+        suspensions: dict[str, StepSuspended] = {}
+        review_epochs: dict[str, int] = {}
         first_error: BaseException | None = None
         first_error_step_id: str | None = None
         retry_counts: dict[str, int] = {}
@@ -753,24 +831,6 @@ class Task:
                 status=status, attempt_epoch=dispatch_epoch,
             )
 
-        def _unblock_dependents(step_id: str) -> None:
-            state.completed.add(step_id)
-            for dep_id in state.dependents[step_id]:
-                state.pending[dep_id] -= 1
-                if state.pending[dep_id] == 0 and dep_id not in state.completed:
-                    state.ready.append(state.step_by_id[dep_id])
-
-        def _rearm() -> None:
-            """Recompute readiness from ``state.completed`` after a rollback so the
-            re-dispatched span (and any other uncompleted, dep-satisfied step) runs.
-            Nothing is in flight here: the drain preceding a rollback emptied it."""
-            for sid in state.step_by_id:
-                state.pending[sid] = sum(1 for d in state.dependencies[sid] if d not in state.completed)
-            state.ready = [
-                state.step_by_id[s.id] for s in steps
-                if s.id in active_ids and s.id not in state.completed and state.pending[s.id] == 0
-            ]
-
         async def _run_one(step: TaskStep, idx: int, dispatch_epoch: int) -> None:
             if on_step_start:
                 result = on_step_start(idx, total, step, context)
@@ -783,18 +843,24 @@ class Task:
             started_mono = time.monotonic()
             started_utc = datetime.now(timezone.utc).isoformat()
             # This step's own asyncio task, so a sibling dispatched alongside it doesn't see it.
-            ATTEMPT_EPOCH.set(dispatch_epoch)
+            # Resuming fences old step writes with a new epoch, but it still answers the same review.
+            ATTEMPT_EPOCH.set(state.review_epochs.pop(step.id, dispatch_epoch))
             step_dispatched(step.id)
             try:
                 with protocol_v1.authorized({url: sent for d in context.deployed_envs for url, sent in d.control_grants.items()}):
                     async with running_usage(instance_id, step.id, context):
                         await step.execute(context)
+            except StepSuspended:
+                step_ended(step.id)
+                if isinstance(step, ReviewTaskStep):
+                    review_epochs[step.id] = ATTEMPT_EPOCH.get()
+                raise
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
                 step_ended(step.id, exc)
                 duration = time.monotonic() - started_mono
-                fatal = getattr(step, "fail_task_on_error", True)
+                fatal = isinstance(exc, ReviewAbortedError) or getattr(step, "fail_task_on_error", True)
                 context.metadata.setdefault("failed_steps", []).append(FailedStep.from_exception(
                     step, exc, started_at_utc=started_utc, duration_seconds=duration, is_fatal=fatal,
                 ).to_dict())
@@ -833,7 +899,7 @@ class Task:
 
         try:
             while state.ready or in_flight:
-                while state.ready and first_error is None:
+                while state.ready and first_error is None and not suspensions:
                     step = state.ready.pop(0)
                     started[step.id] = next(clock)
                     t = asyncio.create_task(_run_one(step, index_of[step.id], state.epoch))
@@ -854,7 +920,14 @@ class Task:
                     ended[step_id] = next(clock)
                     exc = t.exception()
                     if exc is None:
-                        _unblock_dependents(step_id)
+                        state.complete(step_id)
+                        continue
+                    if isinstance(exc, StepSuspended):
+                        suspensions[step_id] = exc
+                        continue
+                    if isinstance(exc, ReviewAbortedError):
+                        if first_error is None:
+                            first_error, first_error_step_id = exc, step_id
                         continue
                     step_obj = state.step_by_id[step_id]
                     if isinstance(exc, _store.SupersededAttemptError):
@@ -872,7 +945,7 @@ class Task:
                         logger.warning(
                             "%sStep %s failed (tolerant, continuing): %s", log_prefix, step_id, exc,
                         )
-                        _unblock_dependents(step_id)
+                        state.complete(step_id)
                         continue
                     # Every fatal failure is logged; only the first is the task's error.
                     logger.error("%sStep %s failed (fatal): %s", log_prefix, step_id, exc)
@@ -911,7 +984,7 @@ class Task:
                     else:
                         for sid in outcome:
                             state.completed.discard(sid)
-                        _rearm()
+                        state.rearm()
         except (asyncio.CancelledError, Exception) as exc:
             await _drain_in_flight()
             if instance_id and first_error is None and isinstance(exc, asyncio.CancelledError):
@@ -931,16 +1004,27 @@ class Task:
                                      headlines=self.headline_verifiers)
             raise
 
+        if suspensions and first_error is None:
+            suspension = suspensions[min(suspensions, key=index_of.get)]
+            suspension.payload["steps"] = sorted(suspensions, key=index_of.get)
+            suspension.payload["review_epochs"] = review_epochs
+            if instance_id:
+                await _store.record_task_waiting(
+                    instance_id, suspension.step_id, context, suspension.to_dict(), state.epoch,
+                )
+            raise suspension
         return first_error, first_error_step_id
 
-    def _build_scheduler_state(self, steps: list, start_step: int, end_step: int | None = None) -> _SchedulerState:
+    def _build_scheduler_state(
+        self, steps: list, start_step: int, end_step: int | None = None,
+        completed_step_ids: Optional[set[str]] = None,
+    ) -> _SchedulerState:
         # Truncate steps at end_step (exclusive); depends_on only ever points at
         # earlier steps, so active steps never reference truncated ones.
         active_steps = steps[:end_step] if end_step is not None else steps
         step_by_id = {s.id: s for s in active_steps}
         dependencies: dict[str, set[str]] = {}
         dependents: dict[str, list[str]] = {step_id: [] for step_id in step_by_id}
-        pending: dict[str, int] = {}
         implicit_dependencies = all(step.depends_on is None for step in active_steps)
         previous_step_id: str | None = None
         for i, step in enumerate(active_steps):
@@ -955,27 +1039,17 @@ class Task:
             dependencies[step.id] = dependency_step_ids
             for dependency_step_id in dependency_step_ids:
                 dependents[dependency_step_id].append(step.id)
-            pending[step.id] = len(dependency_step_ids)
             previous_step_id = step.id
 
-        completed: set[str] = set()
-        for s in active_steps[:start_step]:
-            completed.add(s.id)
-            for dependent_step_id in dependents[s.id]:
-                pending[dependent_step_id] = max(0, pending[dependent_step_id] - 1)
-
-        ready: list[TaskStep] = [
-            s for i, s in enumerate(active_steps)
-            if i >= start_step and pending[s.id] == 0
-        ]
-        return _SchedulerState(
-            step_by_id=step_by_id,
-            dependencies=dependencies,
-            dependents=dependents,
-            pending=pending,
-            completed=completed,
-            ready=ready,
+        completed = {s.id for s in active_steps[:start_step]}
+        if completed_step_ids:
+            completed.update(completed_step_ids.intersection(step_by_id))
+        state = _SchedulerState(
+            step_by_id=step_by_id, dependencies=dependencies, dependents=dependents,
+            pending={}, completed=completed, ready=[],
         )
+        state.rearm()
+        return state
 
     @staticmethod
     async def _handle_failure(

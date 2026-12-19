@@ -413,7 +413,8 @@ async def send_and_wait(
     """Send ``parts`` to the A2A peer at ``a2a_url`` and wait for its task to end, returning the turn with its
     reply and the reply's usage. A peer that is an ``agent`` agent-env deployed is sent each file part a configured store
     owns, of those ``shareable`` names when given, as an HTTPS URL it can read (``readable_parts``); any
-    other peer, such as a human's hub, reads the store itself and is sent the parts as they are.
+    other peer, such as a human's hub, reads the store itself and is sent the parts as they are. Each request to the
+    configured human endpoint carries its headers (``protocol.request_options``).
     ``before_send`` runs once the parts are ready, just before the message goes out, and ``on_sent`` with the
     peer's task id once it is accepted. An ``agent``'s sandbox is watched while it works, so one that dies is
     given up on (``poll_a2a_task``)."""

@@ -1,5 +1,5 @@
 """Run-index invariants: a terminal run is never overwritten,
-and set_running only advances a still-queued one."""
+and a waiting run can resume."""
 
 import pytest
 
@@ -39,7 +39,7 @@ def test_mark_terminal_advances_a_running_run(docs):
     assert got.finished_at_utc is not None
 
 
-def test_set_running_advances_only_a_queued_run(docs):
+def test_set_running_advances_a_queued_run_but_preserves_cancellation(docs):
     run_store.insert_run(_record("q", RunStatus.QUEUED))
     run_store.set_running("q")
     assert run_store.get_run("q").status == RunStatus.RUNNING
@@ -66,3 +66,25 @@ def test_count_runs_counts_one_task_or_every_task(docs):
     assert run_store.count_runs("t") == 1
     assert run_store.count_runs("missing") == 0
     assert run_store.count_runs() == 2
+
+
+@pytest.mark.parametrize("initial", [RunStatus.QUEUED, RunStatus.RUNNING])
+def test_waiting_can_resume_or_be_canceled(docs, initial):
+    run_store.insert_run(_record("r", initial))
+    info = {"kind": "review", "step_id": "check"}
+    assert run_store.set_waiting("r", info)
+    waiting = run_store.get_run("r")
+    assert waiting.status == RunStatus.WAITING
+    assert not waiting.status.is_terminal
+    assert waiting.wait_info == info
+    assert waiting.finished_at_utc is None
+    assert not run_store.set_waiting("r")
+
+    run_store.set_running("r")
+    assert run_store.get_run("r").status == RunStatus.RUNNING
+    assert run_store.get_run("r").wait_info is None
+    assert run_store.set_waiting("r", info)
+    run_store.mark_terminal("r", RunStatus.CANCELED)
+    assert not run_store.set_waiting("r")
+    assert run_store.get_run("r").status == RunStatus.CANCELED
+    assert run_store.get_run("r").wait_info is None

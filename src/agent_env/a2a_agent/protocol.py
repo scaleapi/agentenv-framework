@@ -15,6 +15,8 @@ import httpx
 from a2a.types import TaskState
 from agentenv_protocol.a2a_agent import Usage
 
+from agent_env.config import get_config
+
 logger = logging.getLogger(__name__)
 
 _TERMINAL_TASK_STATES = frozenset({
@@ -50,6 +52,15 @@ class AgentUnreachableError(TimeoutError):
 
 _ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _REFUSED = " (the agent refused its control token: the record it was sent from has none, or another deployment's)"
+
+
+def request_options(a2a_url: str) -> dict[str, Any]:
+    """The keyword arguments for a request the framework makes to the A2A peer at ``a2a_url``: ``headers=`` the human
+    endpoint's ``[conversations.default_human_a2a_headers]``, resolved now (``Config.get_human_a2a_headers``), when
+    ``a2a_url`` is that endpoint or below it; nothing for any other peer, whose request goes out as it always has.
+    Called for each request and never kept, so a secret the store rotates is never sent stale."""
+    headers = get_config().get_human_a2a_headers(a2a_url)
+    return {"headers": headers} if headers else {}
 
 
 def extension_error_code(response: httpx.Response) -> str | None:
@@ -144,7 +155,8 @@ async def send_a2a_message(
     for attempt in range(1, max_attempts + 1):
         try:
             async with httpx.AsyncClient() as client:
-                resp = await client.post(f"{a2a_url}/a2a", json=payload, timeout=timeout_seconds)
+                resp = await client.post(f"{a2a_url}/a2a", json=payload, timeout=timeout_seconds,
+                                         **request_options(a2a_url))
             resp.raise_for_status()
             send_body = resp.json()
             if "error" in send_body:
@@ -214,7 +226,7 @@ async def _poll(
                 resp = await client.post(f"{a2a_url}/a2a", json={
                     "jsonrpc": "2.0", "id": "poll", "method": "tasks/get",
                     "params": {"id": task_id},
-                }, timeout=30)
+                }, timeout=30, **request_options(a2a_url))
             resp.raise_for_status()
             data = resp.json()
         except httpx.HTTPStatusError as e:
@@ -264,11 +276,12 @@ async def cancel_a2a_task(a2a_url: str, task_id: str) -> bool:
     """POST /a2a tasks/cancel, so the agent stops working on ``task_id``; whether the agent answered it. Best
     effort: an agent that can't be reached, or won't cancel, is only logged."""
     try:
+        options = request_options(a2a_url)  # a ConfigError is a ValueError, so a broken credential is only logged too
         async with httpx.AsyncClient() as client:
             resp = await client.post(f"{a2a_url}/a2a", json={
                 "jsonrpc": "2.0", "id": "cancel", "method": "tasks/cancel",
                 "params": {"id": task_id},
-            }, timeout=_CANCEL_TIMEOUT_SECONDS)
+            }, timeout=_CANCEL_TIMEOUT_SECONDS, **options)
         resp.raise_for_status()
         error = resp.json().get("error")
     except (httpx.HTTPError, ValueError) as e:

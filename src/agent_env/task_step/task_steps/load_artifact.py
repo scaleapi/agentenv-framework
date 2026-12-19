@@ -18,7 +18,7 @@ from agent_env.env.env import Env
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.providers.sandbox_providers.sandbox import into_container
 from agent_env.providers.sandbox_providers.sandbox_provider import reachable_url
-from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
+from agent_env.task_step.context import REVIEW_DECISIONS_KEY, DeployedAgent, StepContextError, TaskStepContext
 from agent_env.task_step.preflight import stored_env
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
@@ -48,6 +48,8 @@ logger = logging.getLogger(__name__)
 _STEP_ARTIFACT_SOURCES: tuple[tuple[str, Callable[[dict], Optional[dict]]], ...] = (
     ("collected_artifacts", lambda entry: entry.get("file_artifact_universe")),
     ("env_snapshotted_universes", lambda entry: entry),
+    # A review's decision: the files its reviewer edited, as one universe (``ReviewStore.set_decision``).
+    (REVIEW_DECISIONS_KEY, lambda entry: entry.get("edits_universe")),
 )
 
 # A `urls` entry: a bare URL, saved under the name its path ends in, or
@@ -337,7 +339,7 @@ class LoadArtifactTaskStep(TaskStep):
             return {"id": ref["id"], "version": ref.get("version")} if ref else None
         raise StepContextError(
             f"No artifact recorded by step '{step_id}'. Ensure a step that produces "
-            f"one (e.g. `collect_artifacts`, `snapshot_env`) ran with that id before "
+            f"one (e.g. `collect_artifacts`, `snapshot_env`, `review`) ran with that id before "
             f"this load step."
         )
 

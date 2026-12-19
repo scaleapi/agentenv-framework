@@ -31,6 +31,9 @@ Only regular files are read, and a link is not one.
 
 This allows the same step definition to collect different artifacts per seed.
 
+The files collected are stored as one FileArtifactUniverse, which names the step's `view`, when it has one, as the
+view that draws it (`Universe.view`): the explorer draws that Universe with it, and so does a review that shows it.
+
 Files of DIRECT_UPLOAD_THRESHOLD_BYTES or more go straight from the sandbox to the object store as
 a presigned multipart upload, each part read with `dd` and PUT with `curl`, so the bytes never
 cross the exec channel. Smaller files, stores that can't presign (local, dev), sandboxes
@@ -300,6 +303,7 @@ class CollectArtifactsTaskStep(TaskStep):
         universe_id_suffix: Optional[str] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
+        view: Optional[str] = None,
     ):
         # Three mutually exclusive collection modes: `agent_name` (agent container), `env_id` (CUA
         # controller) and `container_name` (a plain container started by run_docker_container on a
@@ -328,7 +332,12 @@ class CollectArtifactsTaskStep(TaskStep):
                 raise ValueError(
                     "collect_artifacts: `container_name` requires `sandbox_name`"
                 )
+        if view is not None and (not isinstance(view, str) or not view.strip()):
+            raise ValueError(f"collect_artifacts: `view` names a view by its id or 'id:version', got {view!r}")
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
+        # The view that draws the FileArtifactUniverse this step writes, stored on it (`Universe.view`), so the data
+        # names its view: an id, read at its latest version, or 'id:version'.
+        self.view = view
         # Appended to the run's artifact id so two collect steps in one run produce two
         # named artifacts instead of two versions of one. A suffix rather than an absolute
         # id because the latter would be identical across every seed in a batch.
@@ -355,6 +364,8 @@ class CollectArtifactsTaskStep(TaskStep):
         base["sandbox_name"] = self.sandbox_name
         base["container_name"] = self.container_name
         base["universe_id_suffix"] = self.universe_id_suffix
+        if self.view is not None:
+            base["view"] = self.view
         return base
 
     @classmethod
@@ -371,6 +382,7 @@ class CollectArtifactsTaskStep(TaskStep):
             sandbox_name=data.get("sandbox_name"),
             container_name=data.get("container_name"),
             universe_id_suffix=data.get("universe_id_suffix"),
+            view=data.get("view"),
         )
 
     def _resolve_filenames(self, context: TaskStepContext) -> list[str]:
@@ -1197,6 +1209,7 @@ class CollectArtifactsTaskStep(TaskStep):
                 universe = FileArtifactUniverse.put(
                     id=artifact_id,
                     file_artifacts=file_artifacts,
+                    **({"view": self.view} if self.view is not None else {}),
                 )
                 universe_ref = {"id": universe.id, "version": universe.version}
                 context.metadata["file_artifact_universe"] = universe_ref
