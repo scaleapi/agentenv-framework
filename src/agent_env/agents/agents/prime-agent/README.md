@@ -20,8 +20,9 @@ prime-agent --mode json --provider agentenv --model <model> --session-dir <agent
 ```
 
 Its JSON events go to stdout. Each A2A context has an agent dir of its own under `$HOME/contexts/`
-(`PRIME_AGENT_CODING_AGENT_DIR`), which holds its sessions, every subagent's session and the harness's state under
-`session-artifacts/`, and the `models.json` and `settings.json` each task writes. A context's first task starts a
+(`PRIME_AGENT_CODING_AGENT_DIR`), which holds its sessions, every subagent's session under `session-artifacts/`, the
+state of the CLI's harness (the memories, skills and subagent specs it refines, `harness/` and each session's own), and
+the `models.json` and `settings.json` each task writes. A context's first task starts a
 session, whose id the CLI prints first and the context is bound to at once; each later one resumes it by its log's path.
 `PRIME_AGENT_DAEMON_SOCKET` names a socket that never exists, so the run is the CLI's own process. The task's
 `system_prompt` is appended to the CLI's, never replacing it; the CLI's skills, session and harness stay on.
@@ -110,7 +111,8 @@ input tokens, $0.40 output, $0.01 cache reads, cache writes as input), as the en
 doesn't; another model's cost is left to agent-env. `atif/1` comes from the session logs, tailed while the task runs: a
 step per model call, with its thinking, text, tool calls, results and usage, each subagent's session (under
 `session-artifacts/<parent session>/<child>/`) as a subagent trajectory under the `python_repl` call that spawned it,
-and a step for any relayed call no log holds.
+a system step for each message the CLI puts in the model's context (the harness digest before each prompt, a resume
+prompt), and a step for any relayed call no log holds.
 
 The image is `python:3.11-slim` with the CLI under `/opt/prime-agent` (its runtime and bundled skills beside it,
 `PI_PACKAGE_DIR`), uv, the kernel's venv with the Python packages `model-requirements.txt` pins for the model's

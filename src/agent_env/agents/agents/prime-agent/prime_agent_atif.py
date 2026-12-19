@@ -38,6 +38,12 @@ _REASONING_FIELDS = frozenset({"reasoning", "reasoning_content", "reasoning_text
 _ENDED = ("error", "aborted")
 #: The CLI's one native tool, which runs the model's code, ``rlm.spawn`` among it.
 _PYTHON = ("python_repl", "python", "ipython")
+#: The custom messages the CLI keeps out of the model's context, its own bookkeeping
+#: (crates/pa-core/src/session_engine/messages.rs ``convert_to_llm``); every other one reaches the model as a user
+#: message, the harness digest it writes before each prompt among them.
+_UNSEEN = frozenset({"session_slash_command", "session_slash_command_result", "compaction_outcome",
+                     "mcp_connection_outcome", "refinement_outcome", "provider_retry_outcome", "model_prompt_error",
+                     "skill_problems", "model_resolution_warning"})
 
 
 def counted(usage: Mapping[str, Any]) -> tuple[int, int, int, int] | None:
@@ -200,7 +206,7 @@ class PrimeAgentAtif(Adapter):
             state.level = _string(entry.get("thinkingLevel")) or state.level
         elif kind == "compaction":
             self._compaction(state, entry, turn)
-        elif kind == "custom_message":
+        elif kind == "custom_message" and entry.get("customType") not in _UNSEEN:
             self._harness_message(state, entry.get("content"), entry.get("timestamp"), turn)
         elif kind == "message" and _is_mapping(entry.get("message")):
             message = entry["message"]
@@ -211,7 +217,7 @@ class PrimeAgentAtif(Adapter):
                 self._result(state, message, turn)
             elif role == "user":
                 self._user(state, message, turn)
-            elif role == "custom":
+            elif role == "custom" and message.get("customType") not in _UNSEEN:
                 self._harness_message(state, message.get("content"), _iso(message.get("timestamp")), turn)
 
     def _assistant(self, state: _Session, entry: dict[str, Any], message: dict[str, Any], turn: Any) -> None:
