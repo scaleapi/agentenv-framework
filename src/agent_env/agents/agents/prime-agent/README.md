@@ -15,8 +15,8 @@ Each task runs the CLI once in `/app`, headless and without its daemon:
 
 ```
 prime-agent --mode json --provider agentenv --model <model> --session-dir <agent dir>/sessions
-  [--resume <agent dir>/sessions/<id>.jsonl] [--thinking <level>] [--append-system-prompt <system_prompt>]
-  [--append-system-prompt <output_format's ask>] [@<image> ...]  < <prompt file>
+  [--resume <agent dir>/sessions/<id>.jsonl] [--thinking <level>] [--append-system-prompt <file: system_prompt>]
+  [--append-system-prompt <file: output_format's ask>] [@<image> ...]  < <prompt file>
 ```
 
 Its JSON events go to stdout. Each A2A context has an agent dir of its own under `$HOME/contexts/`
@@ -34,11 +34,12 @@ session, whose id the CLI prints first and the context is bound to at once; each
   runs whatever the model writes. The provider isn't one Prime knows, so every value the CLI runs the model with is the
   entry's.
 - **INTELLECT-4** (any id whose last segment is `intellect-4`, in any case: `PrimeIntellect/INTELLECT-4`,
-  `daytona/intellect-4`, ...) runs with exactly the pinned CLI's compiled catalog entry (`crates/pa-ai/src/models_generated.rs`):
+  `hosted_vllm/intellect-4`, ...) runs with exactly the pinned CLI's compiled catalog entry (`crates/pa-ai/src/models_generated.rs`):
   reasoning, its effort map (`off` as `none`, `low`, `high`, `max`; the other levels clamp to the nearest), text input,
   a 1,048,576-token window and 131,072 output tokens a request, declared, so the CLI sends them all rather than capping
   a catalog value, and its compat flags (`max_tokens`, `reasoning_effort`, no developer role, no `store`, no strict
-  mode). The task's `context_window` and `max_output_tokens` don't change it.
+  mode). A task's `context_window` (an endpoint serving fewer tokens) replaces the window and keeps the output cap
+  within half of it, and its `max_output_tokens` sets the cap.
 - **Another model** reasons when the task sets an effort other than `none`/`off`, reads images, runs in the task's
   `context_window` (128,000 tokens, the CLI's own default for a models.json model, else) and writes up to
   `max_output_tokens` a request (32,000 else), which is what the CLI auto-compacts against.
@@ -64,7 +65,7 @@ session, whose id the CLI prints first and the context is bound to at once; each
 
 | Extension | Implementation |
 |---|---|
-| `agent-config/v1` | `PrimeAgentConfig`: `model` (else `PRIME_AGENT_MODEL`, else `PrimeIntellect/INTELLECT-4`), `effort` (`--thinking`: `none`/`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; below), `context_window` and `max_output_tokens` (another model than INTELLECT-4), `system_prompt`, `output_format` (a JSON schema the system prompt asks the answer to match, checked against it), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `max_turns` (the root loop's model responses), `builtin_tools`, `web_tools` |
+| `agent-config/v1` | `PrimeAgentConfig`: `model` (else `PRIME_AGENT_MODEL`, else `PrimeIntellect/INTELLECT-4`), `effort` (`--thinking`: `none`/`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; below), `context_window` and `max_output_tokens` (INTELLECT-4's catalog values when unset), `system_prompt`, `output_format` (a JSON schema the system prompt asks the answer to match, checked against it), `project_id`, `task_id`, `timeout_seconds` (1800 by default), `max_turns` (the root loop's model responses), `builtin_tools`, `web_tools` |
 | `mcp-config/v1` | SDK default; written to the context's `settings.json` before each task |
 | `skill-config/v1` | inline and bundle skills installed as `~/.agents/skills/<name>/SKILL.md`, where the CLI finds them |
 | `trajectory/v1` | the task's `--mode json` events, live while it runs (format `prime-agent-json/1`); `atif/1` too when the run prescribes it, built by `prime_agent_atif.py` (below) |

@@ -29,7 +29,9 @@ from jsonschema import Draft202012Validator, SchemaError, ValidationError
 
 from agent_egress import clock_armed, egress_env
 from agentenv_protocol.a2a_agent import BuiltinTools, Usage
-from model_relay import Calls, model_relay
+from agentenv_protocol.a2a_agent.clock import follows
+from agentenv_protocol.computer.clock import session_time
+from model_relay import Calls, model_relay, utc_now
 from tail_follow import following
 
 logger = logging.getLogger(__name__)
@@ -112,7 +114,7 @@ def bare_model(model: str) -> str:
 
 
 def is_intellect_4(model: str) -> bool:
-    """Whether the endpoint's ``model`` is INTELLECT-4, by its bare id, as each endpoint names it (``daytona/intellect-4``,
+    """Whether the endpoint's ``model`` is INTELLECT-4, by its bare id, as each endpoint names it (``hosted_vllm/intellect-4``,
     ``PrimeIntellect/INTELLECT-4``, ``prime-intellect/intellect-4``)."""
     return bare_model(model).lower() == "intellect-4"
 
@@ -128,13 +130,21 @@ def thinking_for(model: str, effort: str | None) -> str | None:
 
 def model_entry(model: str, *, effort: str | None = None, context_window: int | None = None,
                 max_output_tokens: int | None = None) -> dict[str, Any]:
-    """The run's model as models.json declares it. INTELLECT-4 takes its catalog entry whole, whatever the run asks:
-    its own window and output cap are what it was trained to run with. Another model reasons when the run sets an
-    effort other than off, reads images, runs in the run's ``context_window`` (128,000 tokens else) and may write
-    ``max_output_tokens`` a request (32,000 else), and takes the CLI's defaults for an OpenAI-compatible endpoint."""
+    """The run's model as models.json declares it. INTELLECT-4 takes its catalog entry, the window and output cap it
+    was trained to run with, unless the run sets its own: a ``context_window`` (an endpoint serving less than 1M
+    tokens) also keeps the output cap within half of it, and a ``max_output_tokens`` sets the cap. Another model
+    reasons when the run sets an effort other than off, reads images, runs in the run's ``context_window`` (128,000
+    tokens else) and may write ``max_output_tokens`` a request (32,000 else), and takes the CLI's defaults for an
+    OpenAI-compatible endpoint."""
     entry: dict[str, Any] = {"id": model, "name": bare_model(model)}
     if is_intellect_4(model):
-        return {**entry, **json.loads(json.dumps(INTELLECT_4))}
+        entry = {**entry, **json.loads(json.dumps(INTELLECT_4))}
+        if context_window:
+            entry["contextWindow"] = context_window
+            entry["maxTokens"] = min(entry["maxTokens"], context_window // 2)
+        if max_output_tokens:
+            entry["maxTokens"] = max_output_tokens
+        return entry
     return {**entry, "reasoning": effort not in (None, "none", "off"), "input": ["text", "image"],
             "contextWindow": context_window or DEFAULT_CONTEXT_WINDOW, "maxTokens": max_output_tokens or DEFAULT_MAX_TOKENS}
 
@@ -792,11 +802,16 @@ async def run_prime(prompt: str, context_id: str, *, aux_callback: Callable[[str
                         max_output_tokens=kwargs.pop("max_output_tokens", None))
     deadline = time.monotonic() + timeout_s
     retries_left = _configured_api_error_retries()
-    calls = Calls() if aux_callback is None else Calls(sink=priced_calls(aux_callback))
-    feed = SessionFeed(context_id, session_id) if aux_callback is not None else None
+    # The relay stamps its calls on the clock the CLI's session log keeps, the env's when the image follows one.
+    calls = (Calls() if aux_callback is None
+             else Calls(sink=priced_calls(aux_callback), clock=_session_now if follows() else utc_now))
+    # A session the CLI named but never wrote (its first turn failed before a response) has no log to follow: the
+    # turn starts a new one, which the feed roots at once the CLI names it.
+    live = session_id if session_id is not None and session_file(context_id, session_id).is_file() else None
+    feed = SessionFeed(context_id, live) if aux_callback is not None else None
     if aux_callback is not None:
         level = running_level(entry, thinking_for(model, kwargs.get("effort")))
-        aux_callback("turn", {"type": "agentenv.turn", "model": model, "effort": level, "session_id": session_id})
+        aux_callback("turn", {"type": "agentenv.turn", "model": model, "effort": level, "session_id": live})
 
     def named(session: str) -> None:
         if feed is not None:
@@ -901,10 +916,14 @@ async def _run_prime(
         cmd += ["--resume", str(session_file(context_id, session_id))]
     if level := thinking_for(model, effort):
         cmd += ["--thinking", level]
-    if system_prompt:
-        cmd += ["--append-system-prompt", system_prompt]
-    if schema is not None:
-        cmd += ["--append-system-prompt", schema_instruction(schema)]
+    # Appended prompts go as files, which the CLI reads whole (crates/pa-core/src/resources/mod.rs
+    # resolve_prompt_input): one argument may hold at most 128 KiB, and a text naming an existing path would be read.
+    appended = [text for text in (system_prompt, schema_instruction(schema) if schema is not None else None) if text]
+    appended_files = []
+    for extra in appended:
+        appended_files.append(turn_dir / f"{uuid.uuid4().hex}.append.md")
+        appended_files[-1].write_text(extra)
+        cmd += ["--append-system-prompt", str(appended_files[-1])]
     cmd += [f"@{image}" for image in images]
     env = cli_env(context_id, secrets=secrets, urls=[info["url"] for info in (mcp_servers or {}).values()],
                   armed=clock_armed())
@@ -927,6 +946,8 @@ async def _run_prime(
             _RUNNING.discard(proc)
     finally:
         prompt_file.unlink(missing_ok=True)
+        for path in appended_files:
+            path.unlink(missing_ok=True)
     result = parser.result(stderr, proc.returncode, stopped, timeout_s)
     if schema is not None and result.error is None:
         _check_structured_output(result, schema)
@@ -1031,14 +1052,21 @@ def _calls_tools(message: Mapping[str, Any]) -> bool:
     return any(isinstance(block, dict) and block.get("type") == "toolCall" for block in message.get("content") or ())
 
 
+# The --mode json events that stream a message or a tool's output as it grows; the _end event after each holds it whole.
+_STREAMING_EVENTS = frozenset({"message_update", "tool_execution_update"})
+
+
 class EventParser:
     """Parses the ``--mode json`` events one line at a time (crates/pa-core/src/session_events.rs): the session header
     first, then the root loop's agent events; a subagent's never reach stdout. The answer is the run's last assistant
     message with text, or without tool calls, as the CLI's headless runs choose it
     (crates/pa-core/src/session_engine/headless.rs), which is an error when it ended in one. Tool calls are the root
     loop's ``tool_execution_*`` events, counted once each and running from their start to their end, and model
-    responses its assistant ``message_end`` events. Every event is kept as the trajectory and handed to
-    ``event_callback`` as it is parsed."""
+    responses its assistant ``message_end`` events. Every event but the streaming ones is kept as the trajectory and
+    handed to ``event_callback`` as it is parsed: a ``message_update`` repeats the whole partial message at each delta
+    and a ``tool_execution_update`` the partial output, both kept whole by the ``_end`` event that follows, so keeping
+    them would grow a long turn's trajectory with the square of its output. A compaction counts as running, as a tool
+    call does, from its ``compaction_start`` to its ``compaction_end``: it prints nothing while its summary is written."""
 
     def __init__(self, event_callback: Callable[[dict], None] | None = None, *,
                  on_session: Callable[[str], None] | None = None, max_turns: int | None = None) -> None:
@@ -1049,10 +1077,11 @@ class EventParser:
         self.session_id: str | None = None
         self.assistant: list[dict] = []
         self._running: set[str] = set()
+        self._compacting = False
         self.tool_calls: set[str] = set()
 
     def tools_running(self) -> bool:
-        return bool(self._running)
+        return bool(self._running) or self._compacting
 
     def limited(self) -> bool:
         """Whether the root loop has made its last allowed response and that response asked for tools, so the next
@@ -1071,8 +1100,10 @@ class EventParser:
             return
         if not isinstance(record, dict):
             return
-        self.trajectory.append(record)
         kind = record.get("type")
+        if kind in _STREAMING_EVENTS:
+            return
+        self.trajectory.append(record)
         message = record.get("message") if isinstance(record.get("message"), dict) else {}
         if kind == "session" and isinstance(record.get("id"), str) and self.session_id is None:
             self.session_id = record["id"]
@@ -1085,6 +1116,10 @@ class EventParser:
             self._running.add(record["toolCallId"])
         elif kind == "tool_execution_end":
             self._running.discard(record.get("toolCallId"))
+        elif kind == "compaction_start":
+            self._compacting = True
+        elif kind == "compaction_end":
+            self._compacting = False
         if self._event_callback is not None:
             self._event_callback(record)
 
@@ -1123,3 +1158,8 @@ class EventParser:
             responses=len(self.assistant),
             failure=failure,
         )
+
+
+def _session_now() -> datetime:
+    """Now on the env's clock, which the CLI and its kernel keep through libfaketime."""
+    return datetime.fromtimestamp(session_time(), timezone.utc)

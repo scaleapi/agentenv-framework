@@ -171,8 +171,8 @@ class PrimeAgentConfig(AgentConfig):
     # The CLI's thinking level (``--thinking``), ``none`` for ``off``; None leaves the CLI's default, medium, which a
     # model runs at its nearest supported level (high, for INTELLECT-4).
     effort: str | None = None
-    # The window another model than INTELLECT-4 runs in, and the output tokens it may write a request; INTELLECT-4 runs
-    # with its catalog's own (prime_bridge.model_entry).
+    # The window the model runs in, and the output tokens it may write a request; unset, INTELLECT-4 runs with its
+    # catalog's own (prime_bridge.model_entry).
     context_window: int | None = Field(default=None, gt=0)
     max_output_tokens: int | None = Field(default=None, gt=0)
     system_prompt: str | None = None

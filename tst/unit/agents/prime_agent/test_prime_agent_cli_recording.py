@@ -63,7 +63,9 @@ def test_the_events_answer_with_the_last_response_and_count_the_cell(turn):
 
     assert (result.response, result.error, result.session_id) == (ANSWER, None, SESSION)
     assert (result.tool_call_count, result.responses) == (1, 2)
-    assert not parser.tools_running() and len(result.trajectory) == len(_lines("events.jsonl"))
+    kept = [line for line in _lines("events.jsonl") if json.loads(line)["type"] not in prime_bridge._STREAMING_EVENTS]
+    assert not parser.tools_running() and len(result.trajectory) == len(kept) < len(_lines("events.jsonl"))
+    assert {event["type"] for event in result.trajectory}.isdisjoint({"message_update", "tool_execution_update"})
 
 
 def test_every_entry_the_session_log_holds_is_fed_once(turn):

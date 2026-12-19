@@ -57,6 +57,26 @@ def test_a_tool_runs_from_its_start_to_its_end():
     assert not parser.tools_running()
 
 
+def test_a_compaction_runs_from_its_start_to_its_end():
+    """The CLI prints nothing while it writes a compaction's summary: the stall watchdog waits as for a tool call."""
+    parser = prime_bridge.EventParser()
+    parser.on_line(json.dumps(r.event("compaction_start", reason="threshold")))
+    assert parser.tools_running()
+    parser.on_line(json.dumps(r.event("compaction_end", reason="threshold", aborted=False, willRetry=False)))
+    assert not parser.tools_running()
+
+
+def test_the_streaming_events_are_neither_kept_nor_handed_on():
+    """A message_update repeats the whole partial message at each delta; the message_end after it holds it whole."""
+    seen: list[dict] = []
+    parser = prime_bridge.EventParser(seen.append)
+    for kind in ("message_update", "tool_execution_update"):
+        parser.on_line(json.dumps(r.event(kind, message={"role": "assistant", "content": [r.text("x" * 1000)]})))
+    parser.on_line(json.dumps(r.event("turn_start")))
+
+    assert [event["type"] for event in parser.trajectory] == ["turn_start"] and seen == parser.trajectory
+
+
 def test_a_response_that_ended_in_an_error_fails_the_run_with_its_message():
     failed = r.assistant(stop="error", error="502 upstream connect error")
 

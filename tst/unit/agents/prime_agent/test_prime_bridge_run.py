@@ -74,7 +74,10 @@ def cli(monkeypatch, tmp_path, endpoint):
 
     async def _exec(*cmd, stdin=None, env=None, cwd=None, **kwargs):
         folder = Path(env["PRIME_AGENT_CODING_AGENT_DIR"])
+        # Each appended system prompt is a file the CLI reads, removed when the turn ends: kept as it was read here.
+        appended = [Path(cmd[i + 1]).read_text() for i, arg in enumerate(cmd) if arg == "--append-system-prompt"]
         run = {"cmd": list(cmd), "env": env, "cwd": cwd, "prompt": stdin.read().decode(), "folder": folder,
+               "appended": appended,
                "models": json.loads((folder / "models.json").read_text()),
                "settings": json.loads((folder / "settings.json").read_text())}
         started.append(run)
@@ -127,8 +130,10 @@ def test_a_turn_runs_the_cli_headless_and_daemonless_in_the_contexts_agent_dir(c
 
     assert (one.response, two.response, one.session_id) == ("hi", "again", SESSION)
     sessions = str(prime_bridge.agent_dir("ctx") / "sessions")
-    assert started[0]["cmd"] == ["prime-agent", "--mode", "json", "--provider", "agentenv", "--model", I4,
-                                 "--session-dir", sessions, "--thinking", "max", "--append-system-prompt", "Be terse."]
+    assert started[0]["cmd"][:-1] == ["prime-agent", "--mode", "json", "--provider", "agentenv", "--model", I4,
+                                      "--session-dir", sessions, "--thinking", "max", "--append-system-prompt"]
+    appended = Path(started[0]["cmd"][-1])
+    assert started[0]["appended"] == ["Be terse."] and appended.parent.name == "turns" and not appended.exists()
     assert started[1]["cmd"] == ["prime-agent", "--mode", "json", "--provider", "agentenv", "--model", I4,
                                  "--session-dir", sessions, "--resume", f"{sessions}/{SESSION}.jsonl"]
     for run in started:
@@ -312,8 +317,7 @@ def test_structured_output_is_asked_for_in_the_system_prompt_and_held_to_the_sch
     good, _ = _run(model=I4, output_format={"type": "json_schema", "schema": schema})
     bad, _ = _run(model=I4, output_format={"type": "json_schema", "schema": schema})
 
-    cmd = started[0]["cmd"]
-    assert cmd[cmd.index("--append-system-prompt") + 1] == prime_bridge.schema_instruction(schema)
+    assert started[0]["appended"] == [prime_bridge.schema_instruction(schema)]
     assert good.structured_output == {"n": 3} and good.error is None
     assert bad.error_code == "invalid_output_format"
 
@@ -340,3 +344,16 @@ def test_the_session_logs_the_turn_writes_are_fed_as_aux_and_an_earlier_turns_ar
 
     fed = [(record["session"], record["parent"], record["entry"]["type"]) for kind, record in aux if kind == "session"]
     assert fed == [(child, SESSION, "session"), (SESSION, None, "message")]
+
+
+def test_a_session_the_cli_named_but_never_wrote_starts_the_turn_unbound(cli):
+    """A first turn that failed before any response leaves a named session with no log: the next turn starts a new
+    one, and neither its turn record nor its feed claims the old one."""
+    queue, started = cli
+    queue.append(lambda run: FakeCLI(_answer("fresh")))
+    aux: list[tuple[str, dict]] = []
+
+    result, _ = _run(model=I4, session_id="0000-never-written", aux_callback=lambda kind, record: aux.append((kind, record)))
+
+    assert result.response == "fresh" and "--resume" not in started[0]["cmd"]
+    assert aux[0] == ("turn", {"type": "agentenv.turn", "model": I4, "effort": "high", "session_id": None})

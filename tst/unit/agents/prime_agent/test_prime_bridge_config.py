@@ -18,7 +18,7 @@ RELAY = "http://127.0.0.1:4000/token"
 I4 = "PrimeIntellect/INTELLECT-4"
 
 
-@pytest.mark.parametrize("model", ["PrimeIntellect/INTELLECT-4", "prime-intellect/intellect-4", "daytona/intellect-4",
+@pytest.mark.parametrize("model", ["PrimeIntellect/INTELLECT-4", "prime-intellect/intellect-4", "hosted_vllm/intellect-4",
                                    "INTELLECT-4", "litellm/PrimeIntellect/Intellect-4"])
 def test_intellect_4_is_known_by_its_bare_id_whatever_the_endpoint_calls_it(model):
     assert prime_bridge.is_intellect_4(model)
@@ -29,10 +29,10 @@ def test_another_model_is_not_intellect_4(model):
     assert not prime_bridge.is_intellect_4(model)
 
 
-def test_intellect_4_runs_with_the_pinned_catalogs_values_whatever_the_run_asks():
+def test_intellect_4_runs_with_the_pinned_catalogs_values_when_the_run_sets_none():
     """No sandbagging: its window, its whole 131,072-token output cap, its reasoning map and its compat are the
-    catalog's (crates/pa-ai/src/models_generated.rs), never a run's smaller ones."""
-    entry = prime_bridge.model_entry(I4, effort="low", context_window=8_000, max_output_tokens=1_000)
+    catalog's (crates/pa-ai/src/models_generated.rs)."""
+    entry = prime_bridge.model_entry(I4, effort="low")
 
     assert entry == {
         "id": I4, "name": "INTELLECT-4", "reasoning": True,
@@ -44,6 +44,17 @@ def test_intellect_4_runs_with_the_pinned_catalogs_values_whatever_the_run_asks(
                    "maxTokensField": "max_tokens", "supportsStrictMode": False}}
     entry["compat"]["supportsStore"] = True
     assert prime_bridge.INTELLECT_4["compat"]["supportsStore"] is False
+
+
+def test_intellect_4_takes_the_runs_own_window_and_output_cap():
+    """An endpoint serving a smaller window: the output cap stays within half of it, unless the run sets its own."""
+    entry = prime_bridge.model_entry(I4, context_window=262_144)
+    assert (entry["contextWindow"], entry["maxTokens"]) == (262_144, 131_072)
+    entry = prime_bridge.model_entry(I4, context_window=200_000)
+    assert (entry["contextWindow"], entry["maxTokens"]) == (200_000, 100_000)
+    entry = prime_bridge.model_entry(I4, context_window=8_000, max_output_tokens=1_000)
+    assert (entry["contextWindow"], entry["maxTokens"]) == (8_000, 1_000)
+    assert entry["thinkingLevelMap"]["max"] == "max"
 
 
 def test_another_model_reasons_reads_images_and_takes_the_runs_window_and_output_cap():
