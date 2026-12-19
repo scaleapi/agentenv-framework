@@ -24,7 +24,7 @@ INSTALLABLE = sorted(path.name for path in AGENTS.iterdir()
 
 def test_the_bundled_agents_that_install_are_the_ones_this_test_knows():
     assert INSTALLABLE == ["antigravity", "claude-code", "codex", "gemini", "grok-build", "letta-code", "muse-code",
-                           "opencode", "openhands", "pi", "proxy", "pydantic-ai"]
+                           "opencode", "openhands", "pi", "prime-agent", "proxy", "pydantic-ai"]
 
 
 @pytest.mark.parametrize("agent", INSTALLABLE)
