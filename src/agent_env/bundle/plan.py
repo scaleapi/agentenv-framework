@@ -980,7 +980,8 @@ class _Planner:
             self.problems += [f"{where}: computer_envs: {problem}" for problem in _multi_computers.app_name_problems(
                 apps, [*named.get("mcp_server_envs", ()), *named.get("website_envs", ()), *computers])]
             topology = source.config.get("topology")
-            if not has_unnamed_child and not env_topology.shape_problems(topology):
+            well_shaped = not env_topology.shape_problems(topology)
+            if well_shaped and not has_unnamed_child:
                 self.problems += [f"{where}: {problem}" for problem in env_topology.problems(
                     topology, servers=sorted(named.get("mcp_server_envs", set()) - {browser}),
                     sites=sorted(named.get("website_envs", ())), browser=browser)]
@@ -991,7 +992,7 @@ class _Planner:
                 continue  # the env's toml check refuses a type no installed provider has
             if provider_refusal(provider, MultiEnv) is not None:
                 continue  # and one that deploys no multi at all
-            if (reason := provider_refusal(provider, MultiEnv, topology=topology)) is not None:
+            if well_shaped and (reason := provider_refusal(provider, MultiEnv, topology=topology)) is not None:
                 self.problems.append(f"{where}: env_provider_type {provider_type!r} {reason}")
             reason = provider_refusal(provider, MultiEnv, mcp_names=named.get("mcp_server_envs", ()),
                                       website_names=named.get("website_envs", ()))

@@ -30,8 +30,6 @@ _BROWSER_ID, _DB_ID = "browser", "db"
 
 @dataclass(frozen=True)
 class Site:
-    """A ``live`` site serves no pages in the stack, so it has no front door."""
-
     name: str
     backend: str
     frontend: str | None = None
@@ -39,7 +37,6 @@ class Site:
 
     @property
     def front_door(self) -> str | None:
-        """The service a browser opens the site at. A live site's backend serves no pages, so only its frontend can be one."""
         if self.frontend:
             return self.frontend
         return None if self.live else self.backend
@@ -47,14 +44,11 @@ class Site:
 
 @dataclass(frozen=True)
 class Stack:
-    """The nodes one gateway deploy runs beside the gateway, each by its service's name. ``db_containers`` says the
-    state store runs in the stack, as the local one does; an external store has no container to place."""
-
     servers: tuple[str, ...] = ()
     sites: tuple[Site, ...] = ()
     browser: str | None = None
     sidecars: tuple[str, ...] = ()
-    db_containers: bool = True
+    store_in_stack: bool = True
 
 
 @dataclass(frozen=True)
@@ -66,11 +60,8 @@ class Network:
 
 @dataclass(frozen=True)
 class Placement:
-    """Where a stack's containers sit: its networks, in the order a service lists them, and which nodes the state
-    store serves."""
-
     networks: tuple[Network, ...]
-    database: frozenset[str] = frozenset()
+    schema_nodes: frozenset[str] = frozenset()
     warnings: tuple[str, ...] = field(default=(), compare=False)
 
     @property
@@ -85,10 +76,10 @@ class Placement:
         return tuple(network.name for network in self.networks if network.holds_db)
 
     def server_gets_schema(self, name: str) -> bool:
-        return _SERVER + name in self.database
+        return _SERVER + name in self.schema_nodes
 
     def site_gets_schema(self, name: str) -> bool:
-        return _SITE + name in self.database
+        return _SITE + name in self.schema_nodes
 
 
 def is_default(topology: Any) -> bool:
@@ -135,7 +126,6 @@ def problems(topology: Any, *, servers: list[str], sites: list[str], browser: st
 
 def off_database(topology: Any, *, servers: list[str], sites: list[str],
                  browser: str | None = None) -> tuple[frozenset[str], frozenset[str]]:
-    """The servers and the sites that share no segment with the state store."""
     if is_default(topology):
         return frozenset(), frozenset()
     placement = realize(topology, Stack(servers=tuple(servers), sites=tuple(Site(name, backend=name) for name in sites),
@@ -145,9 +135,6 @@ def off_database(topology: Any, *, servers: list[str], sites: list[str],
 
 
 def realize(topology: Any, stack: Stack) -> Placement:
-    """``stack`` placed as ``topology`` says: a named segment replaces the built-in of that name, an unnamed built-in
-    keeps its members, and any other name adds a segment. A site's backend joins only a segment that holds the state
-    store; a frontend cut off from its backend, and a container in no segment, each get a network of their own."""
     if found := shape_problems(topology):
         raise ValueError(f"Can't place the stack: {'; '.join(found)}")
     named = {} if is_default(topology) else dict(topology["segments"])
@@ -166,7 +153,7 @@ def realize(topology: Any, stack: Stack) -> Placement:
         services = _services(ids, stack, holds_db)
         if holds_db:
             database |= {node for node in ids if node.startswith((_SERVER, _SITE))}
-        if services or (holds_db and stack.db_containers) or segment == ENV_SEGMENT and segment not in named:
+        if services or (holds_db and stack.store_in_stack) or segment == ENV_SEGMENT and segment not in named:
             networks.append(Network(name=_BUILTIN_NETWORKS.get(segment, f"{segment}-segment"), services=services,
                                     holds_db=holds_db))
         elif segment in named:
@@ -189,7 +176,7 @@ def realize(topology: Any, stack: Stack) -> Placement:
         if not placed(service):
             networks.append(Network(name=f"{service}-link", services=(service,)))
             warnings.append(f"{service} is in no segment, so it reaches the gateway alone")
-    if stack.db_containers and not any(network.holds_db for network in networks):
+    if stack.store_in_stack and not any(network.holds_db for network in networks):
         networks.append(Network(name=DB_LINK_NETWORK, services=(), holds_db=True))
         warnings.append(f"no segment holds {DB}, so the state store reaches the gateway alone")
     if not networks:
@@ -198,7 +185,7 @@ def realize(topology: Any, stack: Stack) -> Placement:
     if stack.browser and doors and not any(stack.browser in n.services and door in n.services
                                            for n in networks for door in doors):
         warnings.append("the browser shares no segment with any site, so it can open none of them")
-    return Placement(networks=tuple(networks), database=frozenset(database), warnings=tuple(warnings))
+    return Placement(networks=tuple(networks), schema_nodes=frozenset(database), warnings=tuple(warnings))
 
 
 def _resolve(segment: str, entries: list[str], stack: Stack) -> tuple[set[str], list[str]]:

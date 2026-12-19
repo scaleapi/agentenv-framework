@@ -215,8 +215,6 @@ class MultiEnv(Env):
         return env_topology.problems(self.topology, **self._topology_nodes())
 
     def off_database(self) -> set[tuple[str, bool]]:
-        """Its MCP servers and websites that the topology keeps out of the state store, each by its environment_name
-        and whether it is an MCP server."""
         servers, sites = env_topology.off_database(self.topology, **self._topology_nodes())
         return {(name, True) for name in servers} | {(name, False) for name in sites}
 
