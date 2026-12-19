@@ -82,11 +82,11 @@ def test_a_site_off_the_databases_segment_keeps_its_frontend_reaching_its_backen
 def test_a_database_in_no_segment_keeps_a_network_with_the_gateway():
     placement = realize(_segments(env=["@servers"]), Stack(servers=("slack",)))
     assert placement.db_networks == ("servicedb-link",) and not placement.server_gets_schema("slack")
-    assert realize(_segments(env=["@servers"]), Stack(servers=("slack",), db_containers=False)).db_networks == ()
+    assert realize(_segments(env=["@servers"]), Stack(servers=("slack",), store_in_stack=False)).db_networks == ()
 
 
 def test_an_external_store_still_serves_only_the_nodes_that_share_a_segment_with_it():
-    placement = realize(_segments(env=["@servers", "-shell", "@db"]), Stack(servers=("slack", "shell"), db_containers=False))
+    placement = realize(_segments(env=["@servers", "-shell", "@db"]), Stack(servers=("slack", "shell"), store_in_stack=False))
     assert placement.server_gets_schema("slack") and not placement.server_gets_schema("shell")
 
 
@@ -124,8 +124,8 @@ def test_a_topology_names_the_browser_by_its_name_or_its_group():
 
 
 def test_the_gateway_keeps_a_network_when_the_stack_runs_nothing_beside_it():
-    assert realize(None, Stack(db_containers=False)).names == ("env-network",)
-    assert realize({"segments": {"env": []}}, Stack(db_containers=False)).names == ("env-network",)
+    assert realize(None, Stack(store_in_stack=False)).names == ("env-network",)
+    assert realize({"segments": {"env": []}}, Stack(store_in_stack=False)).names == ("env-network",)
 
 
 def test_a_live_sites_frontend_stays_where_the_site_is_placed():

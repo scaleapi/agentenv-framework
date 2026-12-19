@@ -106,8 +106,6 @@ SPLIT_DB = {"segments": {"env": ["@servers", "-shell"], "data": ["shell", "@db"]
 
 
 class _OldStore(LocalPostgresStateProvider):
-    """A store written before segments: its render takes no ``networks``."""
-
     def render_compose_containers(self, environment_names, *, instance, host_port=None, host_ips=None):
         return ["  servicedb:", "    image: postgres:16"]
 

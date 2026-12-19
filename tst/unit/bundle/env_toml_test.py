@@ -346,9 +346,14 @@ def test_a_plugin_provider_multi_that_sets_segments_is_refused_before_any_write(
     assert not local_store().path.exists()
 
 
-def test_a_topology_of_the_wrong_shape_is_reported_once(bundle_dir):
+@pytest.mark.parametrize("provider", ["", 'env_provider_type = "one_card_test"\n'], ids=["gateway", "plugin"])
+def test_a_topology_of_the_wrong_shape_is_reported_once(bundle_dir, monkeypatch, provider):
+    real = env_provider_module._env_provider_class
+    providers = lambda name: _OneCard if name == "one_card_test" else real(name)
+    for module in (env_provider_module, authoring_module, plan_module):
+        monkeypatch.setattr(module, "_env_provider_class", providers)
     _bundle(bundle_dir, {**_mcp("a", "shell"), "envs/x/env.toml":
-                         'type = "multi"\nmcp_server_envs = ["a"]\n[topology.segments]\ndev = ["@nope"]\n'}, "x")
+                         f'type = "multi"\nmcp_server_envs = ["a"]\n{provider}[topology.segments]\ndev = ["@nope"]\n'}, "x")
 
     (problem,) = _problems(bundle_dir)
     assert "there is no group @nope" in problem

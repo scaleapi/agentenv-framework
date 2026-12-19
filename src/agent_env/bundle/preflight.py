@@ -131,7 +131,7 @@ class _Deployment:
     images: list[_Image]  # what it runs, its children's included
     websites: bool
     one_server: bool  # a single MCP server, which a provider that deploys one server can take
-    segments: bool = False  # its topology sets segments, which only a gateway on a VM keeps
+    segments: bool = False
 
 
 class _Walk:

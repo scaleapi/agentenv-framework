@@ -271,9 +271,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
     @classmethod
     def sandbox_problem(cls, sandbox_provider: SandboxProvider, *, websites: bool, segments: bool = False) -> str | None:
-        """Why a deploy, with ``websites`` or without, can't run on ``sandbox_provider``, or None when it can: in
-        containers, it needs their private network, serves no websites, and keeps no ``segments`` an env's topology
-        sets."""
+        """Why a deploy, with ``websites`` or without, can't run on ``sandbox_provider``, or None when it can."""
         if cls.in_vm(sandbox_provider):
             return None
         if not sandbox_provider.PRIVATE_NETWORK:
@@ -351,9 +349,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             logger.warning(f"Failed to install changelog triggers for schema '{environment_name}': {type(e).__name__}: {e}")
 
     def _all_environments(self, mcp_servers, website_configs) -> list[str]:
-        """The DB-client services (one schema each) for a deploy: the MCP servers that use the database and the website
-        backends, deduped. This is the authoritative list: it drives the rendered compose, the local store's schemas
-        and the state provider's ``prepare``."""
+        """The DB-client services (one schema each) for a deploy: the MCP servers other than the website browser,
+        and the website backends, that share a segment with the database, deduped. This is the authoritative list: it drives the rendered compose,
+        the local store's schemas and the state provider's ``prepare``."""
         placement = self._placement(mcp_servers, website_configs)
         return list(dict.fromkeys(
             [s.environment_name for s in mcp_servers if placement.server_gets_schema(s.environment_name)]
@@ -361,7 +359,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         ))
 
     def _placement(self, mcp_servers: list[MCPServerConfig], website_configs: list[WebsiteConfig] | None = None,
-                   sidecars: list[SidecarConfig] | None = None, *, db_containers: bool = True) -> env_topology.Placement:
+                   sidecars: list[SidecarConfig] | None = None, *, store_in_stack: bool = True) -> env_topology.Placement:
         browser = next((s.environment_name for s in mcp_servers if s.is_website_browser), None)
         stack = env_topology.Stack(
             servers=tuple(s.environment_name for s in mcp_servers if not s.is_website_browser),
@@ -370,18 +368,15 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 frontend=f"{wc.environment_name}-{AGENT_ENV_WEBSITE_FRONTEND_SUFFIX}" if wc.frontend_image else None,
                 live=wc.live) for wc in (website_configs or [])),
             browser=browser, sidecars=tuple(sc.environment_name for sc in (sidecars or [])),
-            db_containers=db_containers,
+            store_in_stack=store_in_stack,
         )
         return env_topology.realize(self._topology, stack)
 
     def _placed_store(self, mcp_servers, website_configs, sidecars, state_provider, state_instance, *,
                       host_port, host_ips) -> tuple[list[str], env_topology.Placement]:
-        """The state store's compose lines on the networks the deploy's topology gives it, and that placement. The
-        store is handed ``networks`` only when they aren't the env's network alone, so one written before segments
-        still renders for an env that sets none."""
         names = self._all_environments(mcp_servers, website_configs)
         lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port, host_ips=host_ips)
-        placement = self._placement(mcp_servers, website_configs, sidecars, db_containers=bool(lines))
+        placement = self._placement(mcp_servers, website_configs, sidecars, store_in_stack=bool(lines))
         if placement.db_networks != (_ENV_NETWORK,) and lines:
             try:
                 lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port,
@@ -413,11 +408,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
     ) -> str:
         """Generate docker-compose.yml content for a gateway deployment onto a VM/laptop/arbitrary machine.
 
-        Supports MCP servers, websites, or both. Each container joins the networks the deploy's topology gives it
-        (``agent_env.env.topology``), and the gateway joins them all. With no topology declared, every container
-        shares the env's network, and the website browser sits on a network of its own with the gateway and each
-        site's frontend (its backend when it has none), so it reaches no backing server and no database, and it
-        gets no schema or DATABASE_URL. The gateway receives WEBSITE_URLS env var for discovery.
+        Supports MCP servers, websites, or both. The gateway receives WEBSITE_URLS env var for discovery.
 
         Args:
             mcp_servers: List of MCP server configurations for internal servers.
@@ -767,7 +758,6 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
         segments = not env_topology.is_default(topology.segments)
         if segments:
-            # A link that can't keep the segments is never tried: one that refused mid-deploy would release the store.
             def refusal(link: SandboxProvider) -> str | None:
                 problem = self.sandbox_problem(link, websites=bool(topology.website_configs), segments=True)
                 return f"which {problem}" if problem else None
