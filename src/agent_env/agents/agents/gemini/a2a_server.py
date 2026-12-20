@@ -133,6 +133,8 @@ SKILLS_DIR = gemini_home() / "skills"
 INPUTS_DIR = Path(GEMINI_CWD) / "inputs"
 
 _DEFAULT_TIMEOUT_S = 600
+_KEEPALIVE_S = 60
+_STALL_S = 240
 # What agent-env keeps of a failed task's error_message.
 _ERROR_MESSAGE_LIMIT = 1000
 # A snapshot save waits this long for the context's turn to finish before refusing.
@@ -488,7 +490,11 @@ class _RelayedAnswer:
     running and closes the connection, once, whether or not the answer was ever read.
 
     An answer that breaks off ends the stream rather than raising: the CLI retries a stream that stops without a
-    finish reason, but not a connection the server tears down."""
+    finish reason, but not a connection the server tears down. The CLI also tears down, without retrying, a body
+    silent for 300 s, which a model writing one long tool call can be. So while LiteLLM is silent between events the
+    CLI gets a bare newline every ``_KEEPALIVE_S``, which its parser skips; a model that never speaks again is cut
+    by LiteLLM's read timeout, and one silent for ``_STALL_S`` inside a half-sent event, where a newline would
+    corrupt it, is ended short."""
 
     def __init__(self, client: httpx.AsyncClient, upstream: httpx.Response, calls: _Calls | None,
                  model: str | None) -> None:
@@ -498,15 +504,42 @@ class _RelayedAnswer:
         self._closed = False
 
     async def chunks(self) -> AsyncIterator[bytes]:
+        pieces = self._upstream.aiter_bytes()
+        pending: asyncio.Future[bytes] | None = None
+        silent_s = 0.0
         try:
-            async for chunk in self._upstream.aiter_bytes():
+            while True:
+                pending = pending or asyncio.ensure_future(anext(pieces))
+                done, _ = await asyncio.wait({pending}, timeout=_KEEPALIVE_S)
+                if not done:
+                    silent_s += _KEEPALIVE_S
+                    if self._between_events():
+                        yield b"\n"
+                    elif silent_s >= _STALL_S:
+                        logger.warning("gemini: upstream went silent mid-event for %ds, ending the answer short so "
+                                       "the CLI retries it event=litellm_upstream_stall", _STALL_S,
+                                       extra={"event": "litellm_upstream_stall", "proxy": "gemini",
+                                              "model": self._model})
+                        return
+                    continue
+                try:
+                    chunk = pending.result()
+                except StopAsyncIteration:
+                    break
+                pending, silent_s = None, 0.0
                 self._received += chunk
                 yield chunk
             self._ended = True
         except httpx.HTTPError as e:
             _log_transport_error("gemini", e)
         finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
             await self.close()
+
+    def _between_events(self) -> bool:
+        return not self._received or self._received.endswith((b"\n\n", b"\r\n\r\n"))
 
     async def close(self) -> None:
         if self._closed:
