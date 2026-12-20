@@ -543,14 +543,17 @@ class PromptAgentTaskStep(TaskStep):
             instance_id=context.instance_id,
         )
         self._warn_on_snapshot_budget()
-        series.start(context)
+        if resumed is None:
+            series.start(context)   # a resumed conversation's starts once its restore is checked (_converse)
         try:
             result = await self._execute_conversation(
                 context, a2a_context_id=a2a_context_id, series=series, **resuming
             )
         finally:
-            # On failure too: a run that died is still a point worth grading.
-            await series.finish(context)
+            # On failure too: a run that died is still a point worth grading. A resume refused before its series
+            # started has no point to grade: its env and agents are half restored.
+            if series.started:
+                await series.finish(context)
         # After the finally, so it cannot replace the agent's own exception.
         series.raise_if_final_capture_missing()
         return result
@@ -846,6 +849,10 @@ class PromptAgentTaskStep(TaskStep):
             resumed_entry = context.metadata[checkpoints.RESUMED_KEY][self.id][-1]
             for restored, saved in zip(resumed_entry["envs"], (resumed.get("envs") or {}).values()):
                 await checkpoints.start_clock(context, saved, restored.get("clock"))
+            if series is not None:
+                # This run's series starts at the resume point; the captures before the checkpoint are the dead run's.
+                resumed_entry["snapshot_series"] = "starts at the resume point, after the restore was checked"
+                series.start(context)
         try:
             for turn in range(start_turn, self.max_conversation_turns):
                 if checkpointer is not None and turn > start_turn and checkpointer.due():
@@ -1139,6 +1146,11 @@ class PromptAgentTaskStep(TaskStep):
         if record.get("step_id") != self.id or record.get("prompt_id") != self.prompt_id:
             raise StepContextError(f"prompt_agent '{self.id}': the checkpoint is of step {record.get('step_id')!r} "
                                    f"(prompt {record.get('prompt_id')!r}), not this one")
+        task_id, task_version = checkpoints.task_of(context)
+        if record.get("task_version") is None or (record.get("task_id"), record["task_version"]) != (task_id, task_version):
+            raise StepContextError(f"prompt_agent '{self.id}': the checkpoint was written by task "
+                                   f"{record.get('task_id')!r} v{record.get('task_version')}, and this run is "
+                                   f"{task_id!r} v{task_version}")
         if not 1 <= int(record["turn"]) < self.max_conversation_turns:
             raise StepContextError(f"prompt_agent '{self.id}': the checkpoint is after turn {record['turn']}, and the "
                                    f"step has {self.max_conversation_turns} turns")

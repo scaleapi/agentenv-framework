@@ -141,6 +141,7 @@ class SnapshotSeries:
         self._lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._ticker: Optional[asyncio.Task] = None
+        self.started = False
         self._started_monotonic = time.monotonic()
         # Interior captures attempted — what `max_snapshots` bounds. Not a
         # row ordinal: failed rows consume attempts too, and the final is exempt.
@@ -152,7 +153,9 @@ class SnapshotSeries:
     # ------------------------------------------------------------- lifecycle
 
     def start(self, context: TaskStepContext) -> None:
-        """Start ticking, if a cadence was configured."""
+        """Start ticking, if a cadence was configured; the series' clock starts here."""
+        self.started = True
+        self._started_monotonic = time.monotonic()
         if self.config.ticks:
             self._ticker = asyncio.create_task(self._tick_loop(context))
 
